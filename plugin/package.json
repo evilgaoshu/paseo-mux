@@ -1,7 +1,7 @@
 {
   "name": "paseo4herdr",
-  "version": "0.1.0-alpha.1",
-  "description": "Paseo plugin: chat with OMP agents running in Herdr terminal sessions",
+  "version": "0.1.0-alpha.3",
+  "description": "Paseo plugin: chat with OMP and other agents running in Herdr terminal sessions",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -30,19 +30,17 @@
     "install:omp-companion": "node scripts/install-omp-companion.mjs",
     "sync:companion-hash": "node scripts/sync-companion-hash.mjs"
   },
-  "dependencies": {
-    "@getpaseo/plugin": "0.11.2",
-    "@getpaseo/protocol": "0.11.2",
-    "zod": "^4.4.3"
-  },
   "devDependencies": {
     "@getpaseo/client": "^0.11.2",
+    "@getpaseo/plugin": "0.11.2",
+    "@getpaseo/protocol": "0.11.2",
     "@tanstack/react-query": "^5.104.2",
     "@types/node": "^20.9.0",
     "@types/react": "~19.2.0",
     "react": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.6"
+    "vitest": "^4.1.6",
+    "zod": "^4.4.3"
   }
 }
