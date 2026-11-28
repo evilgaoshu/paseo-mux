@@ -37,6 +37,8 @@ export interface Binding {
   allowShellEpoch?: number;
   /** Optional, newest last, at most {@link MAX_DECISIONS}. */
   decisions?: StoredDecision[];
+  /** Set once an imported session emits its synthetic title row, so unvalidated resumes do not re-emit it. */
+  importTitled?: true;
 }
 
 /** The `{kind, value}` session identity from a wire agent (strips `source`/`agent`). */
@@ -80,6 +82,7 @@ export function persistenceOf(binding: Binding): ProviderPersistence {
       ...(binding.occupant ? { occupant: binding.occupant } : {}),
       ...(binding.allowShell ? { allowShell: true, ...(binding.allowShellEpoch !== undefined ? { allowShellEpoch: binding.allowShellEpoch } : {}) } : {}),
       ...(binding.decisions?.length ? { decisions: binding.decisions.slice(-MAX_DECISIONS) as unknown as ProviderPersistence["data"] } : {}),
+      ...(binding.importTitled ? { importTitled: true } : {}),
     },
   };
 }
@@ -99,6 +102,7 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
     allowShellEpoch: z.number().int().nonnegative().optional(),
     // Rows are cosmetic: a malformed entry is dropped rather than failing the whole binding.
     decisions: z.array(z.unknown()).optional(),
+    importTitled: z.literal(true).optional(),
   }).parse(persistence.data);
   if (parsed.harness !== adapter.id) throw new Error("Herdr session belongs to another harness");
   return {
@@ -112,6 +116,7 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
     ...(parsed.occupant ? { occupant: parsed.occupant } : {}),
     ...(parsed.allowShell ? { allowShell: true, ...(parsed.allowShellEpoch !== undefined ? { allowShellEpoch: parsed.allowShellEpoch } : {}) } : {}),
     ...(parsed.decisions ? { decisions: storedDecisionsOf(parsed.decisions) } : {}),
+    ...(parsed.importTitled ? { importTitled: true } : {}),
   };
 }
 

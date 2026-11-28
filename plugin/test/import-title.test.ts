@@ -76,16 +76,40 @@ describe("herdr-generic import title", () => {
     expect(tabTitle(events)).toBe(listed.title);
   });
 
-  it("names a plain shell pane after its terminal title, else its pane", async () => {
-    const titled = pane({ agent: null, agent_status: "unknown", terminal_title: "me@host: ~/work" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter, null), [titled]))).toBe("me@host: ~/work");
+  it("names a plain shell pane after its agent name or pane, never its live terminal title", async () => {
+    const titled = pane({ agent: null, agent_status: "unknown", terminal_title: "mysql -pSecret", terminal_title_stripped: "mysql -pSecret" });
+    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter, null), [titled]))).toBe("Generic · pane w3N:p1");
+    const named = pane({ agent: null, agent_status: "unknown", name: "dev-shell", terminal_title: "curl -H 'Authorization: Bearer x'" });
+    expect(tabTitle(await open(genericAdapter, bindingOf(named, genericAdapter, null), [named]))).toBe("dev-shell");
     const bare = pane({ agent: null, agent_status: "unknown" });
     expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter, null), [bare]))).toBe("Generic · pane w3N:p1");
   });
 
-  it("still names a chat whose pane is gone", async () => {
+  it("still names a chat whose pane is gone, and does not re-emit the title row on a later resume without an occupant", async () => {
     const events = await open(genericAdapter, bindingOf(pane(), genericAdapter, null), []);
     expect(tabTitle(events)).toBe("Generic agent");
+    const opened = events.find((e) => e.type === "session.opened");
+    expect(opened?.type).toBe("session.opened");
+    if (opened?.type !== "session.opened" || !opened.persistence) throw new Error("expected persistence");
+    const persisted = parseBinding(opened.persistence, genericAdapter);
+    expect(persisted.occupant).toBeUndefined();
+    expect(persisted.importTitled).toBe(true);
+    // Resuming with the persisted binding must not re-emit the synthetic title row or query listAgents for it.
+    let listCalls = 0;
+    const resumeEvents: ProviderEvent[] = [];
+    const resumed = new HerdrHarnessSession("s2", persisted, {
+      adapter: genericAdapter,
+      listAgents: async () => { listCalls += 1; return []; },
+      request,
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => resumeEvents.push(event),
+      bindHistoryDelayMs: 0,
+    });
+    sessions.push(resumed);
+    await resumed.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
+    expect(userRows(resumeEvents)).toEqual([]);
+    // Only validateAgent calls listAgents once; importTitleRow must not add a second call.
+    expect(listCalls).toBe(1);
   });
 
   it.each(["skip", "replay-live"] as const)("adds no row when history is %s (create, bind)", async (history) => {
@@ -143,8 +167,9 @@ describe("chatTitle", () => {
     expect(chatTitle({ harnessLabel: "OMP" })).toBe("OMP agent");
   });
 
-  it("is one clean line", () => {
-    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\u001b\u0007\n a\r\nb c " })).toBe("a b c");
-    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\u0007\n" })).toBe("OMP agent");
+  it("is one clean line and strips bidi and zero-width characters", () => {
+    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\u001b\u0007\n a\r\nb\u2028c " })).toBe("a b c");
+    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\ufeff\u202eFix\u200b \u2066tests\u2069" })).toBe("Fix tests");
+    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\u0007\u200b\u202e\n" })).toBe("OMP agent");
   });
 });

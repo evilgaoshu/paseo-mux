@@ -70,7 +70,8 @@ export async function discoverSessions(
           }
         }
         // Same naming as the plugin's Herdr screen, so the user can match rows across the two.
-        const title = chatTitle({ terminalTitle: agent.terminal_title_stripped ?? agent.terminal_title, transcriptTitle,
+        // Skip live terminal titles on plain shell panes so preexec commands are not exposed as chat titles.
+        const title = chatTitle({ terminalTitle: agent.agent ? (agent.terminal_title_stripped ?? agent.terminal_title) : undefined, transcriptTitle,
           agentName: agent.name, harnessLabel: adapter.label, paneId: agent.pane_id });
         const place = [`${agentPlace(`${adapter.label} in Herdr`, agent.pane_id)}`, agent.agent_status, history].filter(Boolean).join(" · ");
         const prompt = lastPrompt?.replace(/\s+/g, " ").trim();

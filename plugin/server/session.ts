@@ -242,8 +242,9 @@ export class HerdrHarnessSession {
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     const paneBound = this.adapter.binding === "pane";
     // An import replays a binding no occupant was ever validated for (discovery builds it that way), and is not
-    // this session's own launch. Read before validation, which records the occupant.
-    const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant;
+    // this session's own launch. Read before validation, which records the occupant; `importTitled` guards later
+    // resumes of chats that never validated an occupant.
+    const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant && !this.state.binding.importTitled;
     if (paneBound) {
       // A pane reader needs the validated pane, so validate first. Its events (a freeze notice, persistence) must
       // not reach the host before `session.opened`: hold them and replay them right after it.
@@ -276,6 +277,7 @@ export class HerdrHarnessSession {
       const titleRow = imported && !snapshot.items.some((item) => item.type === "user_message" && item.text.trim())
         ? await this.importTitleRow(snapshot.title) : null;
       if (!this.current(generation)) { this.deferred = null; return; }
+      if (titleRow) this.state.binding.importTitled = true;
       const seeded = seedTimeline(snapshot, this.state.binding.submittedMessages);
       this.state.timeline = seeded.state;
       emitOpened();
@@ -287,6 +289,7 @@ export class HerdrHarnessSession {
     } else {
       const titleRow = imported ? await this.importTitleRow() : null;
       if (!this.current(generation)) { this.deferred = null; return; }
+      if (titleRow) this.state.binding.importTitled = true;
       emitOpened();
       if (titleRow) this.emit(titleRow);
       this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
@@ -326,8 +329,16 @@ export class HerdrHarnessSession {
     // The name is cosmetic: an unreadable pane list falls back to what the binding already knows.
     try { agent = (await this.deps.listAgents(this.signal, { includeShells: true })).find((candidate) => candidate.terminal_id === terminalId); }
     catch { agent = undefined; }
-    const title = chatTitle({ terminalTitle: agent?.terminal_title_stripped ?? agent?.terminal_title, transcriptTitle,
-      agentName: agent?.name ?? agentName, harnessLabel: this.adapter.label, paneId: agent?.pane_id });
+    // Skip live terminal titles on plain shell panes so preexec/PROMPT_COMMAND strings (which can include
+    // command-line arguments or secrets) are not persisted into durable chat history.
+    const isShellPane = Boolean(this.state.binding.allowShell || this.state.binding.occupant?.shell || (agent && !agent.agent));
+    const title = chatTitle({
+      terminalTitle: isShellPane ? undefined : (agent?.terminal_title_stripped ?? agent?.terminal_title),
+      transcriptTitle,
+      agentName: agent?.name ?? agentName,
+      harnessLabel: this.adapter.label,
+      paneId: agent?.pane_id,
+    });
     return { type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-import-title:${terminalId}`, type: "user_message",
       text: `${title}\n(Title added by the Herdr plugin on import. Nothing was sent to the pane.)` } };
   }
