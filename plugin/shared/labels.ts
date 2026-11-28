@@ -22,7 +22,12 @@ export function chatTitle(source: {
 }): string {
   const oneLine = (text: string | null | undefined) =>
     // eslint-disable-next-line no-control-regex
-    cleanTitle(text?.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]+/g, " ").trim());
+    cleanTitle(
+      text
+        ?.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, "")
+        .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]+/g, " ")
+        .trim(),
+    );
   return oneLine(source.terminalTitle) ?? oneLine(source.transcriptTitle) ?? oneLine(source.agentName)
     ?? (source.paneId ? agentPlace(source.harnessLabel, source.paneId) : `${source.harnessLabel} agent`);
 }
