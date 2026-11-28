@@ -3,7 +3,7 @@ import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import type { AgentInfo } from "./herdr/schema.js";
 import { bindingOf, persistenceOf } from "./binding.js";
-import { agentPlace, cleanTitle } from "../shared/labels.js";
+import { agentPlace, chatTitle } from "../shared/labels.js";
 
 export interface DiscoveryOptions {
   /** Optional hook to stamp the resolved Herdr session name into persistence. */
@@ -70,7 +70,8 @@ export async function discoverSessions(
           }
         }
         // Same naming as the plugin's Herdr screen, so the user can match rows across the two.
-        const title = cleanTitle(agent.terminal_title_stripped ?? agent.terminal_title) ?? cleanTitle(transcriptTitle) ?? agent.name ?? `${adapter.label} agent`;
+        const title = chatTitle({ terminalTitle: agent.terminal_title_stripped ?? agent.terminal_title, transcriptTitle,
+          agentName: agent.name, harnessLabel: adapter.label, paneId: agent.pane_id });
         const place = [`${agentPlace(`${adapter.label} in Herdr`, agent.pane_id)}`, agent.agent_status, history].filter(Boolean).join(" · ");
         const prompt = lastPrompt?.replace(/\s+/g, " ").trim();
         return {

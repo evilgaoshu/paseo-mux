@@ -5,6 +5,7 @@ import { AgentPromptedResultSchema, type AgentSessionRef } from "./herdr/schema.
 import { HerdrError } from "./herdr/client.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { HerdrHarnessSession } from "./session.js";
+import { shellTextProblem } from "./shell.js";
 
 const DEFINITE_HERDR_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
 
@@ -82,6 +83,12 @@ export class PromptController {
       if (state.binding.allowShell && session.shellSettingUnreadable) {
         fail("Shell input is unavailable right now: the Herdr plugin settings could not be read. It was not turned off. Nothing was typed; try again.");
         return;
+      }
+      // Text a shell can never take is the sender's to fix, not a broken conversation. The adapter checks it again at the write.
+      const textProblem = state.binding.occupant?.shell ? shellTextProblem(text) : null;
+      // A chat whose shell input is off falls through and fails like any other refusal there.
+      if (textProblem && await session.shellStillAllowed(generation) && session.current(generation)) {
+        return session.refusePrompt(prompt.clientMessageId, textProblem);
       }
       await session.live.readTranscript();
       if (!session.current(generation) || !state.connected) {
