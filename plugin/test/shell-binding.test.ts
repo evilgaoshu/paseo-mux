@@ -91,6 +91,7 @@ async function world(options: { allowShell?: boolean; setting?: boolean; unreada
 const noticeDescriptions = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.notice" && e.notice.title === "Shell input is turned off" ? [e.notice.description] : []);
 const noticeTitles = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.notice" ? [e.notice.title] : []);
 const promptResults = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.prompt_result" ? [`${e.clientMessageId}:${e.result.type}`] : []);
+const errorRows = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "timeline.item" && e.item.type === "error" ? [e.item.message] : []);
 const turnStates = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.turn" ? [e.state] : []);
 
 describe("shell opt-in: the flag", () => {
@@ -294,10 +295,10 @@ describe("shell opt-in: submission", () => {
   it.each([["a newline", "ls\nrm -rf x"], ["an escape", "ls \u001b[A"], ["a carriage return", "ls\rrm x"], ["a tab", "ls\tfoo"]])("refuses text with %s: one prompt is one line, and nothing is written", async (_name, text) => {
     const { session, writes, events } = await world({ allowShell: true });
     await session.prompt(prompt("p1", text));
-    expect(promptResults(events)).toEqual(["p1:failed"]);
+    expect(promptResults(events)).toEqual(["p1:completed"]);
     expect(writes()).toEqual([]);
     await session.prompt(prompt("p2", "echo ok")); // the refusal does not poison the binding
-    expect(promptResults(events)).toEqual(["p1:failed", "p2:turn"]);
+    expect(promptResults(events)).toEqual(["p1:completed", "p2:turn"]);
   });
 
   it("an error between the typed text and Enter is uncertain, and neither is ever sent again", async () => {
@@ -687,19 +688,47 @@ describe("review fixes P3", () => {
 
   it.each([
     ["1000 bytes", "a".repeat(1000), "turn"],
-    ["1001 bytes", "a".repeat(1001), "failed"],
-    ["334 three-byte characters (1002 bytes)", "\u20ac".repeat(334), "failed"],
+    ["1001 bytes", "a".repeat(1001), "completed"],
+    ["334 three-byte characters (1002 bytes)", "\u20ac".repeat(334), "completed"],
   ])("3: %s", async (_name, text, result) => {
     const { session, events, writes } = await world({ allowShell: true });
     await session.prompt(prompt("p1", text));
     expect(promptResults(events)).toEqual([`p1:${result}`]);
-    if (result === "failed") expect(writes()).toEqual([]);
+    if (result === "completed") expect(writes()).toEqual([]);
   });
 
-  it.each([["DEL", "ls\u007f"], ["a C1 control", "ls\u0085x"], ["a line separator", "ls\u2028x"], ["a paragraph separator", "ls\u2029x"], ["NUL", "ls\u0000"]])("refuses %s", async (_name, text) => {
+  it.each([["DEL", "ls\u007f"], ["a C1 control", "ls\u0085x"], ["a line separator", "ls\u2028x"], ["a paragraph separator", "ls\u2029x"], ["NUL", "ls\u0000"], ["a newline", "echo a\necho b"]])("refuses %s", async (_name, text) => {
     const { session, writes, events } = await world({ allowShell: true });
     await session.prompt(prompt("p1", text));
+    expect(promptResults(events)).toEqual(["p1:completed"]);
+    expect(errorRows(events)).toEqual([expect.stringMatching(/single line.*Nothing was typed\./)]);
+    expect(writes()).toEqual([]);
+  });
+
+  it("a refused text says why before its empty turn completes, starts no turn, and the next prompt is accepted", async () => {
+    const { session, events, writes } = await world({ allowShell: true });
+    await session.prompt(prompt("p1", "a".repeat(1001)));
+    const row = events.findIndex((e) => e.type === "timeline.item" && e.item.type === "error");
+    const result = events.findIndex((e) => e.type === "session.prompt_result");
+    expect(row).toBeGreaterThanOrEqual(0);
+    expect(row).toBeLessThan(result);
+    expect(errorRows(events)).toEqual([expect.stringMatching(/limited to 1000 bytes.*Nothing was typed\./)]);
+    expect(turnStates(events)).toEqual([]);
+    expect(writes()).toEqual([]);
+    await session.prompt(prompt("p2"));
+    expect(promptResults(events)).toEqual(["p1:completed", "p2:turn"]);
+  });
+
+  it.each([
+    ["a frozen conversation", { allowShell: false }],
+    ["the plugin setting off", { allowShell: true, setting: false }],
+    ["an unreadable plugin setting", { allowShell: true, unreadable: true }],
+    ["a revoked conversation", { allowShell: true, revoked: true, env: { PASEO_AGENT_ID: "agent-7" } }],
+  ])("bad text on %s still fails with that reason and types nothing", async (_name, options) => {
+    const { session, events, writes } = await world(options);
+    await session.prompt(prompt("p1", "echo a\necho b"));
     expect(promptResults(events)).toEqual(["p1:failed"]);
+    expect(errorRows(events)).toEqual([]);
     expect(writes()).toEqual([]);
   });
 

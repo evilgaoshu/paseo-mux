@@ -4,6 +4,7 @@ import { adapterAcceptsKind } from "./harness/resolve.js";
 import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./herdr/schema.js";
 import { checkedShellForeground, type ShellForeground } from "./shell.js";
 import type { ShellGate } from "../shared/settings.js";
+import { chatTitle } from "../shared/labels.js";
 import type { HerdrSubscription, SubscriptionDescriptor } from "./herdr/client.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
@@ -114,6 +115,8 @@ export class HerdrHarnessSession {
   readonly live: LiveSession;
   readonly config: ConfigController;
   readonly approvals: ApprovalController;
+  /** This session launched its agent (create path), so its open is not an import. */
+  private launchedHere = false;
   /** Bind path: live timeline rows held back until the replayed history has been sent. */
   private heldRows: Array<Extract<ProviderEvent, { type: "timeline.item" }>> | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -187,6 +190,7 @@ export class HerdrHarnessSession {
     if (!this.deps.launch) throw new Error("Creating agents is not supported");
     const launched = await this.deps.launch(config, this.signal);
     if (this.isAborted) return;
+    this.launchedHere = true;
     this.state.binding = {
       harness: this.adapter.id,
       herdrSession: this.deps.getHerdrSession?.() ?? null,
@@ -237,6 +241,9 @@ export class HerdrHarnessSession {
     this.approvals.begin(config);
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     const paneBound = this.adapter.binding === "pane";
+    // An import replays a binding no occupant was ever validated for (discovery builds it that way), and is not
+    // this session's own launch. Read before validation, which records the occupant.
+    const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant;
     if (paneBound) {
       // A pane reader needs the validated pane, so validate first. Its events (a freeze notice, persistence) must
       // not reach the host before `session.opened`: hold them and replay them right after it.
@@ -266,15 +273,22 @@ export class HerdrHarnessSession {
       if (!this.current(generation)) { this.deferred = null; return; }
       this.state.snapshot = snapshot;
       this.state.turnBaselineEndId = snapshot.lastTurnEndId ?? null;
+      const titleRow = imported && !snapshot.items.some((item) => item.type === "user_message" && item.text.trim())
+        ? await this.importTitleRow(snapshot.title) : null;
+      if (!this.current(generation)) { this.deferred = null; return; }
       const seeded = seedTimeline(snapshot, this.state.binding.submittedMessages);
       this.state.timeline = seeded.state;
       emitOpened();
+      if (titleRow) this.emit(titleRow);
       if (history === "replay-live") live = seeded.rows;
       if (history === "replay") for (const row of seeded.rows) {
         this.emit({ type: "timeline.item", sessionId: this.sessionId, item: row.item, timestamp: row.timestamp });
       }
     } else {
+      const titleRow = imported ? await this.importTitleRow() : null;
+      if (!this.current(generation)) { this.deferred = null; return; }
       emitOpened();
+      if (titleRow) this.emit(titleRow);
       this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
     }
     if (history === "replay") this.approvals.replay();
@@ -300,6 +314,32 @@ export class HerdrHarnessSession {
       this.live.start();
     }
     if (live.length) this.replayLive(live);
+  }
+
+  /**
+   * Paseo titles an imported chat from the first user message in the replayed history and from nothing else a plugin
+   * can set, so a history without one leaves the tab blank. This row supplies it: its first line is the title.
+   */
+  private async importTitleRow(transcriptTitle?: string): Promise<Extract<ProviderEvent, { type: "timeline.item" }>> {
+    const { terminalId, agentName } = this.state.binding;
+    let agent: AgentInfo | undefined;
+    // The name is cosmetic: an unreadable pane list falls back to what the binding already knows.
+    try { agent = (await this.deps.listAgents(this.signal, { includeShells: true })).find((candidate) => candidate.terminal_id === terminalId); }
+    catch { agent = undefined; }
+    const title = chatTitle({ terminalTitle: agent?.terminal_title_stripped ?? agent?.terminal_title, transcriptTitle,
+      agentName: agent?.name ?? agentName, harnessLabel: this.adapter.label, paneId: agent?.pane_id });
+    return { type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-import-title:${terminalId}`, type: "user_message",
+      text: `${title}\n(Title added by the Herdr plugin on import. Nothing was sent to the pane.)` } };
+  }
+
+  /**
+   * Refuse a prompt whose text can never be typed, without failing the conversation: a `failed` result makes Paseo mark
+   * the chat as errored. The turn completes empty, and an `error` row (shown in the app and in `paseo logs`) says why.
+   */
+  refusePrompt(clientMessageId: string, message: string): void {
+    this.flushHistory();
+    this.emit({ type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-refused:${clientMessageId}`, type: "error", message } });
+    this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "completed" } });
   }
 
   /** Re-send history as live rows once the host is listening; rows that arrive meanwhile queue behind it. */
