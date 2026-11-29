@@ -182,6 +182,24 @@ export class PromptController {
         done();
         return;
       }
+      if (!shell && session.adapter.interrupt) {
+        const occupant = state.binding.occupant;
+        if (!occupant) { done(); return; }
+        const result = await session.adapter.interrupt({ pid: occupant.pid, ref: state.binding.sessionRef,
+          instanceId: occupant.instanceId, agentKind: agent.agent ?? null }, session.signal);
+        if (!session.current(generation)) return;
+        if (result.type === "rejected" || result.type === "uncertain") {
+          session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+            id: "interrupt-failed", severity: "error",
+            title: result.type === "rejected" ? "Interrupt could not be delivered" : "Interrupt could not be confirmed",
+            description: result.message,
+          } });
+        }
+        // An uncertain Stop may have landed. "idle" ran nothing, so the turn's own end is not relabelled.
+        if (result.type !== "rejected" && result.type !== "idle") state.tracker.interruptRequested();
+        done();
+        return;
+      }
       const keys = shell ? shell.interruptKeys : session.adapter.interruptKeysFor?.(agent.agent) ?? session.adapter.interruptKeys;
       if (!keys.length) {
         session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {

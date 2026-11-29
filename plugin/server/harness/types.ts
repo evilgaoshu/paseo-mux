@@ -148,6 +148,10 @@ export interface TranscriptReader {
   subscribe(listener: () => void): () => void;
   close(): void;
 }
+/** Result of an adapter's own Stop. "idle" = nothing was running; "requested" = asked, but not yet seen to settle. */
+export type InterruptResult =
+  | { type: "stopped" | "requested" | "idle" }
+  | { type: "rejected" | "uncertain"; message: string };
 export type PromptDelivery =
   | { type: "accepted" }
   | { type: "rejected"; message: string }
@@ -236,6 +240,11 @@ export interface HarnessAdapter {
    * kinds. Absent = `interruptKeys`. An empty list means Stop is refused for that kind (no key is sent).
    */
   interruptKeysFor?(kind: string | null | undefined): readonly string[];
+  /**
+   * Optional: stop the running turn through the harness's own identity-checked channel. Replaces the interrupt keys
+   * for this adapter's agents (a shell binding keeps its keys). One attempt, never retried.
+   */
+  interrupt?(target: InputTarget & { instanceId: string }, signal?: AbortSignal): Promise<InterruptResult>;
   readonly promptWhileWorking: "reject";
   isOccupant(proc: PaneProcessInfo): boolean;
   /** Optional shell opt-in (see {@link ShellSupport}); only a binding with `allowShell` uses it. */
