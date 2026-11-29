@@ -184,7 +184,14 @@ export class PromptController {
       }
       if (!shell && session.adapter.interrupt) {
         const occupant = state.binding.occupant;
-        if (!occupant) { done(); return; }
+        if (!occupant) {
+          session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+            id: "interrupt-unavailable", severity: "warning", title: "Stop is not available for this agent",
+            description: "Paseo has not verified a running agent instance for this chat yet; nothing was sent. Stop it in the terminal.",
+          } });
+          done();
+          return;
+        }
         const result = await session.adapter.interrupt({ pid: occupant.pid, ref: state.binding.sessionRef,
           instanceId: occupant.instanceId, agentKind: agent.agent ?? null }, session.signal);
         if (!session.current(generation)) return;

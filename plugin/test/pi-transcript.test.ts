@@ -217,4 +217,29 @@ describe("Pi transcript reader", () => {
       reader.close();
     }
   });
+
+  it("caches pane live-leaf probes across rapid snapshots within the TTL", async () => {
+    const dir = await sandbox();
+    const path = join(dir, "cached.jsonl");
+    await writeFile(path, await fixture("plain-chat"));
+    const request = vi.fn(async () => ({
+      type: "pane_process_info",
+      process_info: { pane_id: "pane-1", foreground_process_group_id: 1234, foreground_processes: [{ pid: 1234, name: "zsh" }] },
+    }));
+    const controller = new AbortController();
+    const reader = piAdapter.openTranscript({
+      path,
+      nativeSessionKey: path,
+      ref: { kind: "path", value: path },
+      pane: { terminalId: "term-1", herdrSession: null, paneId: () => "pane-1", signal: controller.signal, request },
+    });
+    try {
+      await reader.snapshot();
+      await reader.snapshot();
+      await Promise.all([reader.snapshot(), reader.snapshot()]);
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      reader.close();
+    }
+  });
 });

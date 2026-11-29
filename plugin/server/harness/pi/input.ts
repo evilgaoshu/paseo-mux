@@ -147,8 +147,8 @@ async function verifiedToken(pid: number, instanceId: string, deps: PiInputDeps)
 async function unavailableMessage(detail: string): Promise<string> {
   const installed = await piCompanionInstallStatus().then((status) => status.state === "current", () => false);
   return installed
-    ? `This Pi process has no input companion running, so the session is read-only. Run /reload in Pi, or quit and resume it in the same pane. (${detail})`
-    : `The Pi input companion is unavailable; this session is read-only. To install it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi. (${detail})`;
+    ? `This Pi process has no input companion running, so the session is read-only. Run /reload in Pi (or quit and resume it in the same pane), then reopen it from the Herdr screen. (${detail})`
+    : `The Pi input companion is unavailable; this session is read-only. To install it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Herdr screen. (${detail})`;
 }
 
 function sameSession(ref: AgentSessionRef, reply: Record<string, unknown>): boolean {
@@ -170,7 +170,7 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
   const refused = refusal(reply);
   if (refused) throw new Error(refused.message);
   if (reply.companionSha256 !== COMPANION_SHA256) {
-    throw new Error(`The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi.`);
+    throw new Error(`The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Herdr screen.`);
   }
   if (reply.type !== "inspected" || reply.mode !== "tui" || !sameSession(ref, reply) || typeof reply.idle !== "boolean" ||
       (reply.leafId !== null && typeof reply.leafId !== "string")) {

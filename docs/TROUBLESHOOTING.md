@@ -28,7 +28,7 @@ These fixes apply to `v0.2.0-alpha.1`. Look up the message or symptom below. For
 **Fix.**
 
 1. Make sure the companion is current ([Verify the install](#verify-the-install)).
-2. Run `/reload` in Pi.
+2. Run `/reload` in Pi, then reopen the agent from the Herdr screen (an already-open chat stays read-only after `/reload`).
 3. To restart from Paseo, switch to **Expanded**, wait until the agent is idle, then choose **Restart to enable input**. The agent resumes its saved session in the same pane.
 
 Paseo never restarts an agent unless you confirm it.

@@ -10,5 +10,5 @@
   "requirements": {
     "paseo": ">=0.11.1"
   },
-  "build": [["node", "scripts/install-pi-companion.mjs"]]
+  "build": [["node", "scripts/install-pi-companion.mjs", "--optional"]]
 }

@@ -63,6 +63,8 @@ export interface PiCompanionOptions {
   holdMs?: number;
   /** How long Stop waits for Pi to settle. */
   settleMs?: number;
+  /** How long a model switch waits before answering "uncertain" (submits stay refused until `setModel` settles). */
+  configureMs?: number;
 }
 
 /** Pi's `getSupportedThinkingLevels` (pi-ai 1.7.0 models.js), restated to keep this file free of runtime imports. */
@@ -94,6 +96,8 @@ function userText(message: object): string | null {
 type Reply = (result: Record<string, unknown>) => void;
 interface Admission {
   text: string;
+  /** Only an `agent_settled` after this admission's own `agent_start` may release it. */
+  started: boolean;
   /** Answers the waiting submit once; later calls do nothing. */
   answer(result: Record<string, unknown>): void;
   release(): void;
@@ -107,6 +111,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
     const evidenceMs = options.evidenceMs ?? 6000;
     const holdMs = options.holdMs ?? 60_000;
     const settleMs = options.settleMs ?? 5000;
+    const configureMs = options.configureMs ?? 8000;
     const instance = randomUUID();
     let generation = 0;
     let ctx: PiContext | null = null;
@@ -218,6 +223,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       let hold: NodeJS.Timeout | undefined;
       const current: Admission = {
         text,
+        started: false,
         answer(result) {
           if (answered) return;
           answered = true;
@@ -266,6 +272,10 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       const chosen = target;
       const started = generation;
       configuring = true;
+      const configureTimer = setTimeout(() => {
+        reply({ type: "uncertain", message: "Pi did not finish switching models in time; delivery is uncertain. Check the terminal." });
+      }, configureMs);
+      configureTimer.unref();
       void (async () => {
         try {
           if (wantedModel !== undefined) {
@@ -287,6 +297,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
         } catch {
           reply({ type: "uncertain", message: "Pi failed while changing the configuration; it may be partly applied." });
         } finally {
+          clearTimeout(configureTimer);
           if (generation === started) configuring = false;
         }
       })();
@@ -447,8 +458,8 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       openEndpoint(context);
     });
     pi.on("session_shutdown", () => invalidate());
-    pi.on("agent_start", () => wake());
-    pi.on("agent_settled", () => { admission?.release(); wake(); });
+    pi.on("agent_start", () => { if (admission) admission.started = true; wake(); });
+    pi.on("agent_settled", () => { if (admission?.started) admission.release(); wake(); });
     pi.on("message_start", (event) => {
       const text = userText(event.message);
       if (text === null || !admission) return;

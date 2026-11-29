@@ -287,6 +287,36 @@ describe("Pi input companion: generations", () => {
     await expect(submit).resolves.toMatchObject({ type: "uncertain" });
   });
 
+  it("ignores a prior run's agent_settled before this admission sees agent_start", async () => {
+    const started = await startPi({ evidenceMs: 2000 });
+    const { instanceId } = await started.connect();
+    started.pi.onSend = () => {};
+    const first = submitPiInput(pid, REF, instanceId, "queued after prior settle", undefined, started.deps);
+    await waitFor(() => started.pi.sent.length === 1);
+    // Stale agent_settled from the previous turn must not release the new admission.
+    started.pi.emit("agent_settled", { type: "agent_settled" });
+    await expect(submitPiInput(pid, REF, instanceId, "second", undefined, started.deps))
+      .resolves.toMatchObject({ type: "rejected", message: expect.stringMatching(/not been confirmed/) });
+    expect(started.pi.sent).toHaveLength(1);
+    started.pi.emit("agent_start", { type: "agent_start" });
+    started.pi.emit("message_start", { message: { role: "user", content: [{ type: "text", text: "queued after prior settle" }] } });
+    await expect(first).resolves.toEqual({ type: "accepted" });
+  });
+
+  it("answers configure as uncertain after configureMs while keeping submits refused until setModel settles", async () => {
+    const started = await startPi({ configureMs: 80 });
+    const { instanceId } = await started.connect();
+    let resolveModel!: (ok: boolean) => void;
+    started.pi.setModelImpl = () => new Promise<boolean>((resolve) => { resolveModel = resolve; });
+    const change = configurePi(pid, REF, instanceId, { model: "openai/gpt-x" }, undefined, started.deps);
+    await expect(change).resolves.toMatchObject({ type: "uncertain", message: expect.stringMatching(/did not finish switching/) });
+    // Still fail-closed while setModel is pending.
+    await expect(submitPiInput(pid, REF, instanceId, "too early", undefined, started.deps))
+      .resolves.toMatchObject({ type: "rejected", message: expect.stringMatching(/applying a model change/) });
+    resolveModel(true);
+    await waitFor(async () => (await submitPiInput(pid, REF, instanceId, "after settle", undefined, started.deps)).type === "accepted");
+  });
+
   it("lets a newer instance in the same process take over the endpoint", async () => {
     const first = await startPi();
     const old = (await first.connect()).instanceId;
