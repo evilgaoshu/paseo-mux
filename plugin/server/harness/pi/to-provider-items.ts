@@ -1,0 +1,174 @@
+import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { count, record, string, type PiEntry } from "./transcript.js";
+
+type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
+
+function bounded(value: unknown, limit = 8192): string | undefined {
+  const text = string(value);
+  return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function contentText(content: unknown, limit = 8192): string | undefined {
+  if (!Array.isArray(content)) return bounded(content, limit);
+  let text = "";
+  for (const block of content) {
+    const value = record(block);
+    if (value?.type !== "text" || typeof value.text !== "string" || !value.text) continue;
+    if (text) text += "\n";
+    text += bounded(value.text, Math.max(1, limit - text.length));
+    if (text.length >= limit) break;
+  }
+  return bounded(text, limit) || undefined;
+}
+
+function genericInput(input: unknown): Json {
+  // Keep a short structured preview of arguments. Do not serialize arbitrary
+  // nested extension state, tool signatures, or image/attachment payloads.
+  const args = record(input);
+  if (!args || args.type === "image") return null;
+  const preview: Record<string, Json> = Object.create(null);
+  let inspected = 0;
+  for (const key in args) {
+    if (++inspected > 16) break;
+    if (/signature|deferred|base64|image|data|attachment|opaque/i.test(key)) continue;
+    const value = args[key];
+    if (typeof value === "string") preview[key.slice(0, 80)] = bounded(value, 256) ?? "";
+    if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) preview[key.slice(0, 80)] = value;
+  }
+  return preview;
+}
+
+function toolDetail(name: string, input: unknown, result?: Record<string, unknown>): ProviderToolCallDetail {
+  const args = record(input);
+  const path = bounded(args?.path, 2048);
+  const output = contentText(result?.content);
+  const details = record(result?.details);
+  switch (name) {
+    case "bash": {
+      const command = bounded(args?.command);
+      if (command !== undefined) return { type: "shell", command, output };
+      break;
+    }
+    case "read":
+      if (path) return { type: "read", filePath: path, content: output, offset: count(args?.offset), limit: count(args?.limit) };
+      break;
+    case "edit": {
+      if (!path) break;
+      const edits = args?.edits;
+      const edit = Array.isArray(edits) && edits.length === 1 ? record(edits[0]) : undefined;
+      return { type: "edit", filePath: path, oldString: bounded(edit?.oldText), newString: bounded(edit?.newText), unifiedDiff: bounded(details?.diff) };
+    }
+    case "write":
+      if (path) return { type: "write", filePath: path, content: bounded(args?.content) };
+      break;
+  }
+  return { type: "unknown", input: genericInput(input), output: output ?? null };
+}
+
+function shellExecution(id: string, message: Record<string, unknown>): ToolItem {
+  const { exitCode } = message;
+  const failed = typeof exitCode === "number" && Number.isSafeInteger(exitCode) && exitCode !== 0;
+  const row = {
+    type: "tool_call" as const,
+    id,
+    callId: id,
+    name: "bash",
+    detail: {
+      type: "shell" as const,
+      command: bounded(message.command) ?? "",
+      output: bounded(message.output),
+      exitCode: typeof exitCode === "number" && Number.isSafeInteger(exitCode) ? exitCode : null,
+    },
+  };
+  if (message.cancelled === true) return { ...row, status: "canceled", error: null };
+  return failed ? { ...row, status: "failed", error: `Bash exited with code ${exitCode}.` } :
+    { ...row, status: "completed", error: null };
+}
+
+export function mapPiBranchToProviderItems(branch: readonly PiEntry[], namespace: string) {
+  const items: ProviderTimelineItem[] = [];
+  const timestamps: Record<string, string> = {};
+  // A stack per native ID pairs each result with the nearest still-unresolved call.
+  const pending = new Map<string, { position: number; name: string; input: unknown }[]>();
+  for (const entry of branch) {
+    const id = (kind: string, index = 0) => `${namespace}:${JSON.stringify([entry.id, kind, index])}`;
+    const emit = (item: ProviderTimelineItem) => {
+      timestamps[item.id] = entry.timestamp;
+      items.push(item);
+    };
+    if (entry.type === "compaction") {
+      emit({ type: "compaction", id: id("compaction"), status: "completed", preTokens: count(entry.tokensBefore) });
+      continue;
+    }
+    if (entry.type === "branch_summary") {
+      const summary = bounded(entry.summary, 2000);
+      if (summary) emit({ type: "notification", id: id("branch"), level: "info", message: `Branch summary\n${summary}` });
+      continue;
+    }
+    const message = entry.type === "message" ? record(entry.message) : undefined;
+    if (entry.type === "custom_message" || message?.role === "custom") {
+      const custom = message ?? entry;
+      const text = custom.display === true ? contentText(custom.content, 2000) : undefined;
+      if (text) emit({ type: "notification", id: id("custom"), level: "info", message: text });
+      continue;
+    }
+    if (!message) continue;
+    switch (message.role) {
+      case "user": {
+        const text = contentText(message.content, 32_768) ??
+          (Array.isArray(message.content) && message.content.some((block) => record(block)?.type === "image")
+            ? "[Image attached]" : undefined);
+        if (text) emit({ type: "user_message", id: id("user"), messageId: entry.id, text });
+        break;
+      }
+      case "assistant": {
+        const blocks = Array.isArray(message.content) ? message.content : [];
+        blocks.forEach((block, index) => {
+          const part = record(block);
+          if (part?.type === "text" && typeof part.text === "string" && part.text) {
+            emit({ type: "assistant_message", id: id("assistant", index), text: part.text });
+          }
+          if (part?.type === "thinking" && part.redacted !== true && typeof part.thinking === "string" && part.thinking) {
+            emit({ type: "reasoning", id: id("reasoning", index), text: part.thinking });
+          }
+          if (part?.type !== "toolCall" || typeof part.id !== "string" || !part.id || typeof part.name !== "string" || !part.name) return;
+          const call = { position: items.length, name: part.name, input: part.arguments };
+          const stack = pending.get(part.id) ?? [];
+          stack.push(call);
+          pending.set(part.id, stack);
+          const itemId = id("tool", index);
+          emit({ type: "tool_call", id: itemId, callId: itemId, name: bounded(part.name, 256)!,
+            detail: toolDetail(call.name, call.input), status: "running", error: null });
+        });
+        const error = message.stopReason === "error" ? bounded(message.errorMessage, 2000) : undefined;
+        if (error) emit({ type: "error", id: id("error"), message: error });
+        break;
+      }
+      case "toolResult": {
+        const stack = typeof message.toolCallId === "string" ? pending.get(message.toolCallId) : undefined;
+        const call = stack?.pop();
+        if (stack && !stack.length) pending.delete(message.toolCallId as string);
+        const name = call?.name ?? string(message.toolName) ?? "tool";
+        const itemId = call ? items[call.position]!.id : id("tool-result");
+        const row = {
+          type: "tool_call" as const,
+          id: itemId,
+          callId: itemId,
+          name: bounded(name, 256) ?? "tool",
+          detail: toolDetail(name, call?.input, message),
+        };
+        const item: ToolItem = message.isError === true
+          ? { ...row, status: "failed", error: contentText(message.content, 2000) ?? "Tool failed." }
+          : { ...row, status: "completed", error: null };
+        if (call) items[call.position] = item;
+        else emit(item);
+        break;
+      }
+      case "bashExecution":
+        emit(shellExecution(id("bash"), message));
+        break;
+    }
+  }
+  return { items, timestamps };
+}
