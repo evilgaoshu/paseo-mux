@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { findOmpForks } from "../server/harness/omp/forks.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { findPiForks } from "../server/harness/pi/forks.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FORK_SCAN_INTERVAL_MS } from "../server/forks.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
@@ -12,51 +12,51 @@ import type { AgentInfo } from "../server/herdr/schema.js";
 import type { NativeFork } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
-const pad = " ".repeat(180);
 const header = (id: string, parentSession?: string) => [
-  JSON.stringify({ type: "title", v: 1, title: "t", pad }),
   JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-10-12T00:00:00.000Z", cwd: "/w", ...(parentSession ? { parentSession } : {}) }),
-  JSON.stringify({ type: "model_change", id: "m1", parentId: null }),
 ].join("\n") + "\n";
 
-describe("omp findForks", () => {
+describe("Pi findForks", () => {
   let dir: string;
-  beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "forks-")); });
+  beforeEach(async () => { dir = await realpath(await mkdtemp(join(tmpdir(), "forks-"))); });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
   const own = () => join(dir, "own.jsonl");
   const locator = () => ({ path: own(), nativeSessionKey: own() });
 
   it("finds a sibling naming our session as parent", async () => {
     await writeFile(own(), header("S1"));
-    await writeFile(join(dir, "fork.jsonl"), header("S2", "S1"));
-    expect(await ompAdapter.findForks!(locator())).toEqual([{ path: join(dir, "fork.jsonl"), sessionId: "S2" }]);
+    await writeFile(join(dir, "fork.jsonl"), header("S2", own()));
+    expect(await piAdapter.findForks!(locator())).toEqual([{ path: join(dir, "fork.jsonl"), sessionId: "S2" }]);
   });
 
   it("ignores unrelated parents, our own file, root sessions and garbage", async () => {
-    await writeFile(own(), header("S1", "S0"));
-    await writeFile(join(dir, "other.jsonl"), header("S3", "S9"));
+    await writeFile(own(), header("S1", join(dir, "parent.jsonl")));
+    await writeFile(join(dir, "other.jsonl"), header("S3", join(dir, "unrelated.jsonl")));
     await writeFile(join(dir, "root.jsonl"), header("S4"));
     await writeFile(join(dir, "garbage.jsonl"), "\u0000\u0001 not json\n{\"type\":");
     await writeFile(join(dir, "empty.jsonl"), "");
-    await writeFile(join(dir, "notes.txt"), header("S5", "S1"));
+    await writeFile(join(dir, "notes.txt"), header("S5", own()));
     await mkdir(join(dir, "dir.jsonl"));
-    expect(await findOmpForks(locator())).toEqual([]);
+    expect(await findPiForks(locator())).toEqual([]);
   });
 
   it("returns [] when our own file is missing or has no header", async () => {
-    await writeFile(join(dir, "fork.jsonl"), header("S2", "S1"));
-    expect(await findOmpForks(locator())).toEqual([]);
+    await writeFile(join(dir, "fork.jsonl"), header("S2", own()));
+    expect(await findPiForks(locator())).toEqual([]);
     await writeFile(own(), "garbage\n");
-    expect(await findOmpForks(locator())).toEqual([]);
+    expect(await findPiForks(locator())).toEqual([]);
   });
 
-  it("skips files much older than ours, reads only the head of large files", async () => {
+  it("finds an older direct child and reads only the head of large files", async () => {
     await writeFile(own(), header("S1"));
-    await writeFile(join(dir, "old.jsonl"), header("S2", "S1"));
+    await writeFile(join(dir, "old.jsonl"), header("S2", own()));
     const old = new Date(Date.now() - 24 * 3600_000);
     await utimes(join(dir, "old.jsonl"), old, old);
-    await writeFile(join(dir, "big.jsonl"), header("S3", "S1") + "x".repeat(5_000_000));
-    expect(await findOmpForks(locator())).toEqual([{ path: join(dir, "big.jsonl"), sessionId: "S3" }]);
+    await writeFile(join(dir, "big.jsonl"), header("S3", own()) + "x".repeat(5_000_000));
+    expect(await findPiForks(locator())).toEqual([
+      { path: join(dir, "big.jsonl"), sessionId: "S3" },
+      { path: join(dir, "old.jsonl"), sessionId: "S2" },
+    ]);
   });
 });
 

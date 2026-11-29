@@ -6,7 +6,7 @@ import { EMPTY_SUMMARY, StateStamper, TranscriptSummaryCache, cacheInfo, foldTra
 
 const line = (o: object) => JSON.stringify(o);
 const session = (at: string) => line({ type: "session", version: 3, id: "s", timestamp: at, cwd: "/w" });
-const model = (at: string, m: string) => line({ type: "model_change", timestamp: at, model: m });
+const model = (at: string, provider: string, modelId: string) => line({ type: "model_change", timestamp: at, provider, modelId });
 const msg = (at: string, role: string, extra: object = {}) => line({ type: "message", timestamp: at, message: { role, content: [], ...extra } });
 
 describe("foldTranscriptLines", () => {
@@ -14,7 +14,7 @@ describe("foldTranscriptLines", () => {
     const summary = foldTranscriptLines(EMPTY_SUMMARY, [
       line({ type: "title", updatedAt: "2026-11-12T09:00:00.000Z" }),
       session("2026-11-12T10:00:00.000Z"),
-      model("2026-11-12T10:00:01.000Z", "openai/gpt"),
+      model("2026-11-12T10:00:01.000Z", "openai", "gpt"),
       msg("2026-11-12T10:01:00.000Z", "user"),
       msg("2026-11-12T10:02:00.000Z", "assistant", { provider: "anthropic", model: "claude-x" }),
       msg("2026-11-12T10:03:00.000Z", "toolResult"),
@@ -32,7 +32,7 @@ describe("foldTranscriptLines", () => {
     expect(summary).toEqual(EMPTY_SUMMARY);
   });
   it("title and model_change entries do not count as message times", () => {
-    const summary = foldTranscriptLines(EMPTY_SUMMARY, [session("2026-11-12T10:00:00.000Z"), model("2026-11-12T11:00:00.000Z", "a/b")]);
+    const summary = foldTranscriptLines(EMPTY_SUMMARY, [session("2026-11-12T10:00:00.000Z"), model("2026-11-12T11:00:00.000Z", "a", "b")]);
     expect(summary.lastAssistantAt).toBeNull();
     expect(summary.lastUserAt).toBeNull();
     expect(lastRequestAt(summary)).toBeNull();
@@ -186,7 +186,7 @@ describe("TranscriptSummaryCache", () => {
   it("a large file is summarised from its head and tail", async () => {
     const path = join(dir, "big.jsonl");
     const filler = line({ type: "custom_message", content: "x".repeat(1000) });
-    const body = [session("2026-11-12T10:00:00.000Z"), model("2026-11-12T10:00:01Z", "anthropic/old")];
+    const body = [session("2026-11-12T10:00:00.000Z"), model("2026-11-12T10:00:01Z", "anthropic", "old")];
     for (let i = 0; i < 4500; i++) body.push(filler);
     body.push(msg("2026-11-12T11:30:00.000Z", "assistant", { provider: "anthropic", model: "new" }));
     await writeFile(path, body.join("\n") + "\n");

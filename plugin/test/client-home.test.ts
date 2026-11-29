@@ -5,7 +5,7 @@ import { createPaseoApi } from "@getpaseo/client";
 
 describe("createHerdrChat", () => {
   const pane = { label: "proj", paneId: "w9:p1", terminalId: "t-9", cwd: "/repo", shellInput: true };
-  it("opens a Herdr workspace and binds a chat to its pane; it never asks Paseo to launch the OMP provider", async () => {
+  it("opens a Herdr workspace and binds a chat to its pane; it never asks Paseo to launch the Pi provider", async () => {
     // Exercise the real SDK: mocking workspace.agents.create hid its provider/model validation.
     const createAgent = vi.fn(async () => ({ id: "chat-1" }));
     const openProject = vi.fn(async () => ({ workspace: { id: "folder-workspace", workspaceDirectory: "/repo" } }));
@@ -18,7 +18,7 @@ describe("createHerdrChat", () => {
       expect(createAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         config: expect.objectContaining({ provider: "herdr-generic", providerOptions: { herdrBind: { terminalId: "t-9", paneId: "w9:p1", allowShell: true } } }),
       }));
-      expect(JSON.stringify(createAgent.mock.calls)).not.toContain("herdr-omp");
+      expect(JSON.stringify(createAgent.mock.calls)).not.toContain("herdr-pi");
       expect(ready).toHaveBeenCalledExactlyOnceWith({ terminalId: "t-9" });
     } finally { await paseo.dispose(); }
   });
@@ -106,7 +106,7 @@ describe("bindNewPane", () => {
 });
 
 describe("bindHerdrChat", () => {
-  const agent = { terminalId: "term-1", paneId: "w1:p2", provider: "herdr-omp", cwd: "/repo" };
+  const agent = { terminalId: "term-1", paneId: "w1:p2", provider: "herdr-pi", cwd: "/repo" };
   it("creates a chat bound to the running agent in its folder's workspace, then asks for its history", async () => {
     const createAgent = vi.fn(async () => ({ id: "chat-2" }));
     const openProject = vi.fn(async () => ({ workspace: { id: "folder-workspace", workspaceDirectory: "/repo" } }));
@@ -116,7 +116,7 @@ describe("bindHerdrChat", () => {
       expect(await bindHerdrChat(paseo, ready, agent, "Fix tests")).toBe("chat-2");
       expect(createAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         workspaceId: "folder-workspace",
-        config: expect.objectContaining({ provider: "herdr-omp", model: "native-default", cwd: "/repo", title: "Fix tests",
+        config: expect.objectContaining({ provider: "herdr-pi", model: "native-default", cwd: "/repo", title: "Fix tests",
           providerOptions: { herdrBind: { terminalId: "term-1", paneId: "w1:p2" } } }),
       }));
       expect(ready).toHaveBeenCalledExactlyOnceWith({ terminalId: "term-1" });
@@ -164,7 +164,7 @@ function home() {
     update: (payload: object) => observer.update({ type: "agent_update", payload }),
   };
 }
-const agent = (id: string, extra: object = {}) => ({ id, provider: "herdr-omp", workspaceId: "w1", archivedAt: null, ...extra });
+const agent = (id: string, extra: object = {}) => ({ id, provider: "herdr-pi", workspaceId: "w1", archivedAt: null, ...extra });
 
 describe("Herdr home buttons", () => {
   it("only adds buttons to Herdr chats and opens the global home", async () => {

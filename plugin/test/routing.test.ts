@@ -3,7 +3,8 @@ import { createHerdrProvider } from "../server/provider.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { persistenceOf } from "../server/binding.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
+import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 import { FakeHerdr } from "./fake-herdr.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
@@ -110,30 +111,44 @@ it("status() checks the integration only for adapters that require one", async (
   expect(fake.requestsFor("integration.list")).toHaveLength(1);
 });
 
-it("enableOmp=false hides only herdr-omp from the overview", async () => {
+it("enablePi hides and restores Pi routing without changing Generic routing", async () => {
   fake.reply("workspace.list", { type: "workspace_list", workspaces: [{ workspace_id: "w1", number: 1, label: "proj", focused: true, pane_count: 1, tab_count: 1, active_tab_id: "tab1", agent_status: "idle" }] });
   fake.reply("tab.list", { type: "tab_list", tabs: [{ tab_id: "tab1", workspace_id: "w1", number: 1, label: "one", focused: false, pane_count: 1, agent_status: "idle" }] });
   fake.reply("pane.list", { type: "pane_list", panes: [] });
-  fake.reply("agent.list", { type: "agent_list", agents: [paneAgent("term-omp", "pane-omp", "omp", null), paneAgent("term-fk", "pane-fk", "fakekind", null)] });
-  const fakeKind = makeFakeAdapter(undefined, { id: "fakekind", nativeKinds: ["fakekind"] });
+  fake.reply("agent.list", { type: "agent_list", agents: [
+    paneAgent("term-pi", "pane-pi", "pi", null),
+    paneAgent("term-other", "pane-other", "claude", null),
+  ] });
+  const harnesses = [piAdapter, genericAdapter];
+  let piEnabled = false;
   const handlers = new Map<string, (input: any, ctx: any) => Promise<any>>();
   const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
   registerManagementRpcs({ handle: ((contract: { name: string }, handler: (input: any, ctx: any) => Promise<any>) => { handlers.set(contract.name, handler); }) as never }, {
-    readTarget: async () => ({ target, ompEnabled: false, enabled: (adapterId: string) => adapterId !== "omp" }),
+    readTarget: async () => ({ target, piEnabled, enabled: (adapterId: string) => piEnabled || adapterId !== "pi" }),
     ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
-    harnesses: [ompAdapter, fakeKind],
-    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-input.ts" }),
-    resolver: createResolver([ompAdapter, fakeKind]),
+    harnesses,
+    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
+    resolver: createResolver(harnesses),
     env: { PATH: "/nonexistent" },
     findHerdr: async () => null,
   });
-  const result = await handlers.get(herdrOverviewRpc.name)!({}, { paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } } });
-  expect(result.ompEnabled).toBe(false);
-  const [ompRow, fakeKindRow] = result.workspaces[0].tabs[0].agents;
-  expect(ompRow).toMatchObject({ kind: "omp", harness: null, provider: null, canRestart: false, duplicateChatIds: [] });
-  expect(fakeKindRow).toMatchObject({ kind: "fakekind", harness: "Fake", provider: "herdr-fakekind" });
-  // A hidden adapter's row is not probed for its input endpoint either.
-  expect(fake.requestsFor("pane.process_info")).toHaveLength(0);
+  const overview = () => handlers.get(herdrOverviewRpc.name)!({}, {
+    paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
+  });
+  const disabled = await overview();
+  expect(disabled.piEnabled).toBe(false);
+  const [piRow, genericRow] = disabled.workspaces[0].tabs[0].agents;
+  expect(piRow).toMatchObject({ kind: "pi", harness: null, provider: null, canRestart: false, duplicateChatIds: [] });
+  expect(genericRow).toMatchObject({ kind: "claude", provider: "herdr-generic" });
+  expect(fake.requestsFor("pane.process_info").filter((request) => request.params.pane_id === "pane-pi")).toHaveLength(0);
+
+  piEnabled = true;
+  const enabled = await overview();
+  expect(enabled.piEnabled).toBe(true);
+  expect(enabled.workspaces[0].tabs[0].agents).toMatchObject([
+    { kind: "pi", harness: "Pi", provider: "herdr-pi" },
+    { kind: "claude", provider: "herdr-generic" },
+  ]);
 });
 
 // A fallback chat imported while Herdr listed its pane without a kind: the pane is detected as "fake" before the import opens.

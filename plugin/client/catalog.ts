@@ -6,7 +6,7 @@ interface ObservedAgent { provider: string; runtimeInfo?: { model?: string | nul
 /**
  * Paseo caches each provider's model list and only re-reads it on a refresh. After a plugin reload our list
  * is empty until a live session has reported the install's models, so a model switched in the terminal
- * (Alt+P, /switch) isn't in Paseo's list and its picker can't show it. When a Herdr chat reports an active
+ * may be missing from Paseo's picker. When a Herdr chat reports an active
  * model the list lacks, refresh that provider: at most once per `minIntervalMs`, never concurrently.
  */
 export function createCatalogFollower(paseo: Paseo, options: { now?: () => number; minIntervalMs?: number } = {}) {
@@ -20,7 +20,7 @@ export function createCatalogFollower(paseo: Paseo, options: { now?: () => numbe
   return async function observe(agent: ObservedAgent): Promise<void> {
     const { provider } = agent;
     const model = agent.runtimeInfo?.model;
-    if (!provider.startsWith("herdr-") || !model || known.get(provider)?.has(model) || busy.has(provider)) return;
+    if (provider !== "herdr-pi" || !model || known.get(provider)?.has(model) || busy.has(provider)) return;
     busy.add(provider);
     try {
       let ids = known.get(provider) ?? await list(provider);

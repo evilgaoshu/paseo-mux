@@ -32,7 +32,7 @@ export function chatTitle(source: {
     ?? (source.paneId ? agentPlace(source.harnessLabel, source.paneId) : `${source.harnessLabel} agent`);
 }
 
-/** "OMP · pane w2:p1": the harness and the Herdr pane, which identify an agent unambiguously. */
+/** "Pi · pane w2:p1": the harness and the Herdr pane, which identify an agent unambiguously. */
 export function agentPlace(harnessLabel: string | null | undefined, paneId: string): string {
   return `${harnessLabel ? `${harnessLabel} · ` : ""}pane ${paneId}`;
 }

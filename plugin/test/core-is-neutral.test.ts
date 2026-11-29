@@ -60,7 +60,7 @@ describe("neutral core", () => {
     const binding = bindingOf(agent, adapter, null);
     const persistence = {
       ...persistenceOf(binding),
-      data: { ...(persistenceOf(binding).data as Record<string, unknown>), harness: "omp" },
+      data: { ...(persistenceOf(binding).data as Record<string, unknown>), harness: "pi" },
     };
     expect(() => parseBinding(persistence, adapter)).toThrow("belongs to another harness");
   });
@@ -188,7 +188,7 @@ describe("neutral core", () => {
   it("opens read-only for a definitive but unreadable session ref (fake path ref)", async () => {
     const adapter = makeFakeAdapter();
     // The fake adapter only reads `kind:"id"`; a `kind:"path"` ref is definitive
-    // but unreadable, mirroring OMP `--no-session` (`kind:"id"`).
+    // but unreadable to this adapter.
     const agent = fakeAgent({
       agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "path", value: "/unreadable.jsonl" },
     });

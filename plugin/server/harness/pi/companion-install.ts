@@ -2,24 +2,22 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { COMPANION_INSTALL_NAME, COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { COMPANION_SHA256 } from "./companion-hash.js";
 import { piAgentDir } from "./session-path.js";
 
-// Mirrors scripts/install-pi-companion.mjs; keep the two in sync. Pi-local until the shared companion module switches to Pi.
-export const PI_COMPANION_INSTALL_NAME = "paseo4herdr-pi-input.ts";
+// Mirrors the ownership marker in scripts/install-pi-companion.mjs.
 export const PI_COMPANION_MARKER = "// paseo4herdr Pi input companion.";
-export const PI_COMPANION_INSTALL_STEP =
-  "run `node scripts/install-pi-companion.mjs` from the installed plugin directory (from `plugin/` in a clone)";
 
 export interface PiCompanionStatus { state: "current" | "outdated" | "missing" | "foreign"; path: string; }
 
-/** `$PI_CODING_AGENT_DIR/extensions`, else `~/.pi/agent/extensions`. `PI_CONFIG_DIR` is another harness's setting. */
+/** `$PI_CODING_AGENT_DIR/extensions`, else `~/.pi/agent/extensions`. */
 export function piExtensionDir(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
   return path.join(piAgentDir({ cwd: home, env, home }), "extensions");
 }
 
 export async function piCompanionInstallStatus(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): Promise<PiCompanionStatus> {
-  const target = path.join(piExtensionDir(env, home), PI_COMPANION_INSTALL_NAME);
+  const target = path.join(piExtensionDir(env, home), COMPANION_INSTALL_NAME);
   let content: string;
   try {
     // A link is never ours, whatever it points at.
@@ -38,7 +36,7 @@ export async function piCompanionInstallStatus(env: NodeJS.ProcessEnv = process.
 export async function piCompanionDiagnostic(env?: NodeJS.ProcessEnv, home?: string): Promise<{ ok: boolean; diagnostic?: string }> {
   const status = await piCompanionInstallStatus(env, home);
   if (status.state === "current") return { ok: true };
-  if (status.state === "missing") return { ok: false, diagnostic: `Pi input companion is not installed at ${status.path}; imported agents are read-only. To install it, set up Pi once, ${PI_COMPANION_INSTALL_STEP}, then run /reload in Pi or restart it.` };
-  if (status.state === "outdated") return { ok: false, diagnostic: `Pi input companion is outdated. To update it, ${PI_COMPANION_INSTALL_STEP}, then run /reload in Pi or restart it.` };
+  if (status.state === "missing") return { ok: false, diagnostic: `Pi input companion is not installed at ${status.path}; imported agents are read-only. To install it, set up Pi once, ${COMPANION_INSTALL_STEP}, then run /reload in Pi or restart it.` };
+  if (status.state === "outdated") return { ok: false, diagnostic: `Pi input companion is outdated. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi or restart it.` };
   return { ok: false, diagnostic: `A different file exists at ${status.path}; it was left untouched. To replace it, run \`node scripts/install-pi-companion.mjs --force\` from the installed plugin directory.` };
 }

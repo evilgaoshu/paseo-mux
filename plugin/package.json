@@ -1,7 +1,7 @@
 {
   "name": "paseo4herdr",
-  "version": "0.1.0-alpha.3",
-  "description": "Paseo plugin: chat with OMP and other agents running in Herdr terminal sessions",
+  "version": "0.2.0-alpha.1",
+  "description": "Paseo plugin: chat with Pi and other agents running in Herdr terminal sessions",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -27,7 +27,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "vitest run",
-    "install:omp-companion": "node scripts/install-omp-companion.mjs",
+    "install:pi-companion": "node scripts/install-pi-companion.mjs",
     "sync:companion-hash": "node scripts/sync-companion-hash.mjs"
   },
   "devDependencies": {

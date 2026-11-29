@@ -5,9 +5,9 @@ import type { HerdrRequestFn } from "../server/harness/types.js";
 function agent(over: Record<string, unknown> = {}) {
   return {
     terminal_id: "t1",
-    agent: "omp",
+    agent: "pi",
     agent_status: "idle",
-    agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: "/s/a.jsonl" },
+    agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: "/s/a.jsonl" },
     workspace_id: "w1",
     tab_id: "w1:t1",
     pane_id: "w1:p1",
@@ -33,7 +33,7 @@ describe("listPaneTargets", () => {
       agent({ terminal_id: "t2", agent: null, agent_status: "unknown", agent_session: null, pane_id: "w1:p2" }),
     ]);
     await expect(listPaneTargets(request)).resolves.toMatchObject([
-      { terminal_id: "t1", agent: "omp", agent_status: "idle", pane_id: "w1:p1", agent_session: { kind: "path", value: "/s/a.jsonl" } },
+      { terminal_id: "t1", agent: "pi", agent_status: "idle", pane_id: "w1:p1", agent_session: { kind: "path", value: "/s/a.jsonl" } },
       { terminal_id: "t2", agent: null, agent_status: "unknown", pane_id: "w1:p2", agent_session: null },
     ]);
   });

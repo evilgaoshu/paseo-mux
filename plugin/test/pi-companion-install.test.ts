@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error -- plain .mjs installer without declarations
 import { COMPANION_NAME, main } from "../scripts/install-pi-companion.mjs";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
-import { PI_COMPANION_INSTALL_NAME, PI_COMPANION_MARKER, piCompanionDiagnostic, piCompanionInstallStatus } from "../server/harness/pi/companion-install.js";
+import { COMPANION_INSTALL_NAME } from "../shared/companion.js";
+import { PI_COMPANION_MARKER, piCompanionDiagnostic, piCompanionInstallStatus } from "../server/harness/pi/companion-install.js";
 
 const SOURCE = fileURLToPath(new URL("../harness-extension/pi.ts", import.meta.url));
 const SCRIPT = fileURLToPath(new URL("../scripts/install-pi-companion.mjs", import.meta.url));
@@ -44,7 +45,7 @@ describe("Pi companion hash", () => {
 
   it("agrees on the file name and marker, and imports only Node built-ins at runtime", async () => {
     const source = await read(SOURCE);
-    expect(COMPANION_NAME).toBe(PI_COMPANION_INSTALL_NAME);
+    expect(COMPANION_NAME).toBe(COMPANION_INSTALL_NAME);
     expect(source.startsWith(PI_COMPANION_MARKER)).toBe(true);
     const specifiers = [...source.matchAll(/(?:from|import\()\s*"([^"]+)"/g)].map((match) => match[1]);
     expect(specifiers.length).toBeGreaterThan(0);

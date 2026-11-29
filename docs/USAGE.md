@@ -1,6 +1,6 @@
 # Using paseo4herdr
 
-This guide covers day-to-day use. For installation see the [README](../README.md); when something goes wrong see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+This guide covers day-to-day use of `v0.2.0-alpha.1`. See the [README](../README.md) for setup and [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common problems.
 
 ## The Herdr screen
 
@@ -48,7 +48,7 @@ Actions are buttons in the row; nothing sits behind a per-row menu. **Compact** 
 | **Import it instead** | After "Couldn't open a chat" | Opens the folder's workspace; use Paseo's **Import session** there and pick the agent by the name and pane shown in the toast. |
 | **Copy** | Every row (Expanded only) | Copies the attach command to run in any terminal on the same computer. |
 
-- In **Expanded** view, "No Paseo provider handles this agent kind." means Herdr reports the agent as something other than OMP. Only OMP agents have full support.
+- Pi agents use **Pi (Herdr)**. Other detected agents use **Generic (Herdr)**, which shows screen samples.
 - If creating the chat fails, the row shows "Couldn't open a chat: …".
 
 ## Only Herdr items are listed
@@ -57,11 +57,11 @@ The screen, both pickers and the folder suggestions show Herdr's own workspaces,
 
 ## Importing an agent or starting one
 
-**Import** an agent that is already running in Herdr by tapping it on the Herdr screen, or through Paseo's own **Import session** with the **OMP (Herdr)** provider. Import agents only through **OMP (Herdr)**. Importing the same session through Paseo's built-in OMP provider as well starts a second OMP process on the same session file.
+**Import** a running Herdr agent by tapping it on the Herdr screen, or through Paseo's **Import session** with **Pi (Herdr)** or **Generic (Herdr)**, depending on the agent. Import a Herdr Pi session through **Pi (Herdr)** to attach to its existing process. Paseo's built-in Pi provider starts a second process on the session file.
 
 An imported chat takes its title from the first message in its history. When the history has none (every freshly imported Generic chat), the plugin adds one message row whose first line is the title (terminal title for detected agents, else transcript title, else agent name, else harness and pane; plain shell panes skip live terminal titles so shell command lines are not saved to history) and which says that nothing was sent to the pane.
 
-**Start** a chat from the Herdr screen. The plugin never launches an agent process. It binds a Paseo chat to a Herdr pane:
+**Start** a chat from the Herdr screen by binding it to a pane. To launch Pi directly, choose **Pi (Herdr)** in Paseo's standard agent creation form.
 
 1. **New agent in this pane** (on a row) binds a chat to that existing pane.
 2. **New agent in this workspace** (on a workspace card) first creates a new tab with one shell pane in that Herdr workspace (not focused in Herdr), then binds a chat to it.
@@ -94,44 +94,24 @@ A leading `~` or `~/` is expanded by the daemon, using the daemon user's home di
 
 ## Chatting from Paseo and from the terminal
 
-The agent is one OMP process in one Herdr pane. You can use both ends, one at a time:
+Pi runs once in its Herdr pane. You can use Paseo and the terminal to talk to the same process.
 
-- **Paseo to OMP.** A message is delivered to OMP through the input companion. Paseo refuses to send while OMP is working ("Agent is already working"), while the terminal has an unsent draft in its input box ("OMP has a terminal draft…"), or while a previous turn is unfinished. Clear or send the draft in the terminal first.
-- **Terminal to Paseo.** Anything you type in the terminal is written to OMP's session file; the plugin follows that file and shows new messages and replies in the Paseo chat.
-- **Granularity.** Replies arrive as OMP writes complete messages to its session file, not token by token.
-- **Model and thinking level.** Changes in Paseo's pickers apply to the running OMP session, but only while OMP is idle. A model switched in the terminal shows up in Paseo.
-- **Stop.** **Stop** in Paseo sends Escape to the pane, the same as pressing Esc in OMP. OMP keeps running. If the turn hasn't ended 10 seconds later, a warning notice says so. If Paseo can't tell whether a prompt arrived, **Stop** doesn't send a key and doesn't resend anything.
+- **Paseo to Pi.** The companion accepts plain text while Pi is idle, with no pending messages, unfinished turn, terminal draft or active dialog. Send or clear a draft in the terminal before prompting from Paseo. If delivery is uncertain, check the terminal. The plugin never resends the prompt.
+- **Terminal to Paseo.** The plugin follows Pi's session file and shows new messages and replies as Pi writes them.
+- **Model and thinking level.** Paseo's changes apply to the running Pi session while it is idle. A model switched in the terminal also appears in Paseo.
+- **Stop.** Paseo asks the verified Pi process to abort the current turn through the companion. Pi remains running.
 
-If you open a conversation in OMP's `/new` or `/resume` from the terminal, the Paseo chat freezes read-only ("The native session changed"). Open the new conversation from the Herdr screen.
+If you switch sessions with `/new` or `/resume` in the terminal, the old Paseo chat becomes read-only. Open the current conversation from the Herdr screen.
 
-## Approvals and questions
+## Extension dialogs
 
-When OMP asks to run a tool, or asks you a question, the plugin shows it as a card in the Paseo chat:
-
-- **Tool approvals** show the tool, OMP's reason and the arguments (long arguments are cut at 2,048 characters), with **Allow** and **Deny**.
-- **Questions** show OMP's question and options. You can pick an option, type your own answer, or choose **Chat instead** to dismiss the question and answer in the conversation.
-
-The first answer wins, whether it comes from Paseo or from the terminal. Either way the chat gets a line such as "Approved in Paseo", "Denied in the terminal", "Answered in Paseo: …" or "Timed out in OMP (default option used)". These lines are saved with the chat and survive a plugin reload.
-
-Things you may see:
-
-| Message | Meaning |
-|---|---|
-| Your decision was not sent | The agent refused it before anything was written, and the card comes back. |
-| Your decision may not have reached the agent | Delivery was uncertain. The card returns if the agent still shows the request. Decide again, or decide in the terminal. |
-| The agent changed | The agent was replaced or the session changed; the card is withdrawn. Decide in the terminal. |
-| That answer could not be used | A question was answered with nothing selected. It is shown again. |
-| Paseo shows a generic outcome for a terminal decision | Paseo's own permission record may differ from what was decided; the chat line is accurate. |
-
-If the plugin can't read approvals from the agent, it falls back to a "Needs approval in the terminal" notice while the agent is blocked. Run `herdr agent attach <name>` and decide there.
+Answer Pi extension dialogs in the terminal. When the agent reports that it is blocked, Paseo can show a notice. Use **Open in terminal** or run the attach command shown on the Herdr screen.
 
 ## Read-only agents and Restart to enable input
 
-OMP loads extensions only when it starts. An OMP process that started before the input companion was installed has no input endpoint, so Paseo can show its conversation but can't send to it. The Herdr screen marks the row **read-only** in warning tone in Compact view, and in **Expanded** view shows:
+A running Pi agent may need to load a newly installed or updated input companion. The Herdr screen marks unavailable input as **read-only**. Run `/reload` in Pi or restart it after [verifying the companion](TROUBLESHOOTING.md#verify-the-install).
 
-> Read-only: it started before the input companion was installed.
-
-In **Expanded** view, **Restart to enable input** appears when the agent is idle or done. (While it is working, the row says "Restart is available once it's idle.") The confirmation says exactly what happens: OMP is sent SIGTERM, then started again in the same pane with `--resume` on the same session, and anything typed in its terminal but not sent is lost. The plugin waits up to 5 seconds for OMP to exit and up to 30 seconds for the restarted agent to prove its input works. It never force-kills and never starts twice.
+In **Expanded** view, **Restart to enable input** can restart an idle or finished agent with a saved session. The confirmation describes the restart and the loss of unsent terminal text. The plugin sends SIGTERM, waits up to 5 seconds for the process to exit, starts Pi in the same pane with `--session`, and waits up to 30 seconds to verify input.
 
 The old chat stays read-only. If the agent had a chat, the plugin opens a fresh one on the same conversation after the restart and archives the old one; archived chats can be restored from Paseo's archive.
 
@@ -140,19 +120,19 @@ A chat can also freeze while it is open, with a warning notice naming the reason
 | Notice | Cause |
 |---|---|
 | Input companion unavailable | The agent has no input companion, or its identity didn't match. Restart it, as above. |
-| The bound agent was replaced | Another process took over the pane, or the OMP process was replaced. Input is never sent to a replacement. |
+| The bound agent was replaced | Another process took over the pane, or the Pi process was replaced. Input is never sent to a replacement. |
 | The native session changed / The native conversation branched | The conversation in the pane is no longer the one this chat followed. Open the current one from the Herdr screen. |
-| OMP agent unavailable | The agent is gone from Herdr, or can't be recovered unambiguously. |
-| This OMP agent is already open in another conversation | Another live Paseo chat owns this agent; the other one keeps control. |
+| Pi agent unavailable | The agent is gone from Herdr, or can't be recovered unambiguously. |
+| This Pi agent is already open in another conversation | Another live Paseo chat owns this agent; the other one keeps control. |
 | History unavailable | The agent has no readable session file. |
 
-A separate, non-freezing warning, "Conversation continued in another process", appears when another OMP process continues the same conversation in a separate copy. The copy isn't followed; the chat stays on the original file.
+A separate, non-freezing warning, "Conversation continued in another process", appears when another Pi process continues the same conversation in a separate copy. The copy isn't followed; the chat stays on the original file.
 
-## Herdr and OMP going away
+## Herdr and Pi going away
 
 If the plugin loses its connection to Herdr, the chat shows "Lost connection to Herdr" and input is suspended. Input resumes when the connection is restored. If a turn was running for more than 60 seconds of outage it is marked failed ("the agent may still be running in the terminal").
 
-If an agent disappears from Herdr (for example, the pane is closed or Herdr restarts and the agent isn't recovered), its chat goes read-only with the notice "OMP agent unavailable". Tapping an agent that replaces it on the Herdr screen opens a new chat.
+If an agent disappears from Herdr (for example, the pane is closed or Herdr restarts and the agent isn't recovered), its chat goes read-only with the notice "Pi agent unavailable". Tapping an agent that replaces it on the Herdr screen opens a new chat.
 
 ## Settings
 
@@ -160,9 +140,11 @@ Open **Herdr settings** from the command center, or use **Settings → Plugins �
 
 | Setting | Effect |
 |---|---|
-| **Enable OMP agents** | On by default. Off: no new OMP discovery, import or launch, and **New agent** is hidden. Chats that are already open keep working and can finish or stop. |
+| **Enable Pi agents** | On by default for new installs. Turning it off hides Pi agents from discovery and disables new Pi imports and launches. Existing open chats can finish or stop. |
 | **Herdr session** | A named Herdr session; empty means the default session. |
 | **Herdr socket path** | An explicit socket path. Overrides everything else when set. |
+
+On upgrade from `v0.1.x`, stored `enableOmp: false` keeps Pi disabled unless an explicit `enablePi` value is present. Old `herdr-omp` bindings keep their original identity and cannot reconnect through Pi or Generic.
 
 Press **Save** after editing the two text fields. The **Effective target** section shows the socket, the session, whether auto-start is on and, when it is off, why.
 
@@ -204,7 +186,7 @@ By default a plain shell pane is refused. A conversation can be opted into **she
 ## Known limits
 
 - Replies appear a message at a time, not token by token.
-- Only agents Herdr lists as agents are supported. OMP has full support; any other detected agent opens as a "Generic" chat: history replay can show an initial pane-screen sample, followed by at most one fresh sample per observed turn end and the prompts you send, and approvals, model changes, restart and forks are not available. Plain shell panes are listed, but a chat can type into one only if you opt a conversation into shell input (next section).
+- Pi has native transcript replay. For other agents detected by Herdr, Generic shows an initial screen sample, at most one fresh sample per observed turn end, and your Paseo prompts. Open the terminal for other agent controls. Plain shells require [shell opt-in](#shell-input-opt-in-off-by-default).
 - Only plain-text messages can be sent from Paseo.
 - If an agent disappears from Herdr, its chat goes read-only; a new chat is needed for any agent that replaces it.
 

@@ -40,9 +40,9 @@ describe("Pi profile and session resolution", () => {
   it("resolves CLI, Pi env, project/global settings and the encoded default in order", async () => {
     const { home, cwd } = await sandbox();
     const defaultProfile = join(home, ".pi", "agent");
-    expect(piAgentDir({ cwd, home, env: { PI_CONFIG_DIR: join(home, "old") } })).toBe(defaultProfile);
+    expect(piAgentDir({ cwd, home, env: {} })).toBe(defaultProfile);
     const profile = join(home, "profile");
-    const env = { PI_CODING_AGENT_DIR: "~/profile", PI_CONFIG_DIR: join(home, "old") };
+    const env = { PI_CODING_AGENT_DIR: "~/profile" };
     const context = { cwd, home, env };
     expect(piAgentDir(context)).toBe(profile);
     expect(piAgentDir({ ...context, argv: ["--agent-dir", "relative-profile"] })).toBe(join(cwd, "relative-profile"));
@@ -67,8 +67,8 @@ describe("Pi profile and session resolution", () => {
     const path = await session(join(otherRoot, "mismatched-name.jsonl"), parentId);
     expect(await resolvePiSession(official(path), context)).toEqual({ path, nativeSessionKey: path });
     expect(await resolvePiSession(official(`${otherRoot}/./mismatched-name.jsonl`), context)).toMatchObject({ path });
-    expect(await resolvePiSession({ ...official(path), source: "herdr:omp" }, context)).toBeNull();
-    expect(await resolvePiSession({ ...official(path), agent: "omp" }, context)).toBeNull();
+    expect(await resolvePiSession({ ...official(path), source: "herdr:other" }, context)).toBeNull();
+    expect(await resolvePiSession({ ...official(path), agent: "other" }, context)).toBeNull();
     expect(await resolvePiSession(official(`${otherRoot}/../externally-configured/mismatched-name.jsonl`), context)).toBeNull();
     expect(await resolvePiSession(official("mismatched-name.jsonl"), context)).toBeNull();
     const misleading = join(otherRoot, "invalid.jsonl");
@@ -160,7 +160,7 @@ describe("Pi fork detection", () => {
       agents: [
         { agent: "pi", agent_session: official(child) },
         { agent: "pi", agent_session: official(arbitrary) },
-        { agent: "pi", agent_session: { ...official(spoofed), source: "herdr:omp" } },
+        { agent: "pi", agent_session: { ...official(spoofed), source: "herdr:other" } },
       ],
     }));
     const locator = await piAdapter.resolveTranscript(official(parent), {
@@ -176,7 +176,7 @@ describe("Pi fork detection", () => {
     vi.stubEnv("PI_CODING_AGENT_DIR", "/nonexistent/paseo4herdr-pi");
     expect(piAdapter).toMatchObject({ id: "pi", label: "Pi", nativeKinds: ["pi"], interruptKeys: [] });
     expect(piAdapter.matches({ agent: "pi" })).toBe(true);
-    expect(piAdapter.matches({ agent: "omp" })).toBe(false);
+    expect(piAdapter.matches({ agent: "other" })).toBe(false);
     expect(capabilitiesFor(piAdapter)).toContain("session.configure");
     expect(capabilitiesFor(piAdapter)).not.toContain("permission");
     expect(capabilitiesFor(piAdapter)).not.toContain("timeline.plugin");

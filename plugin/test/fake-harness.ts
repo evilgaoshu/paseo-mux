@@ -25,11 +25,9 @@ import type { NativeTurnEnd } from "../server/harness/types.js";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 
 /**
- * Independent id-based fake harness used by `core-is-neutral.test.ts`. It is
- * deliberately unlike OMP: session refs use `kind:"id"` (never a path), the
- * transcript is in-memory, and item ids come from a fake scheme. Core tests
- * that pass with this adapter prove the neutral layer carries no OMP
- * assumptions or harness name literals.
+ * Independent id-based fake harness used by `core-is-neutral.test.ts`. It uses
+ * ID-based session refs, an in-memory transcript, and its own item IDs to
+ * exercise core session behavior independently of a production adapter.
  */
 export const FAKE_HARNESS_ID = "fake";
 
