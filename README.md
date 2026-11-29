@@ -44,13 +44,13 @@ To use Pi, run `pi` once on the daemon host to initialize its agent directory be
 ## Install
 
 1. Turn on **Enable plugins** under **Settings → Plugins** on your Paseo daemon. Plugins run unsandboxed with your user's access, so only install plugins you trust.
-2. Install from GitHub:
+2. Install from the [Paseo plugin catalog](https://paseo.sh/plugins/frdminc/herdr-harness):
 
    ```bash
-   paseo plugin install git:frdminc/paseo4herdr:plugin
+   paseo plugin install frdminc/herdr-harness
    ```
 
-   You can also paste `git:frdminc/paseo4herdr:plugin` into **Settings → Plugins → Plugin source**.
+   You can also browse **Settings → Plugins** or paste `frdminc/herdr-harness` into **Settings → Plugins → Plugin source**. To track this repository's `main` branch directly instead of the pinned catalog release, use `git:frdminc/paseo4herdr:plugin`.
 
 3. In Pi agents that were already running, run `/reload` or restart them. The Herdr screen's Expanded view also offers **Restart to enable input** for idle agents with a saved session.
 4. Open **Herdr** in Paseo's sidebar and select an agent.
@@ -71,7 +71,7 @@ node scripts/install-pi-companion.mjs --uninstall
 paseo plugin update herdr-harness
 ```
 
-Updates follow this repository's default branch. After an update, use `/reload` or restart your Pi agents so they load the new companion, then reopen any already-open chat from the Herdr screen.
+Catalog installs follow published releases; Git installs follow this repository's default branch. After an update, use `/reload` or restart your Pi agents so they load the new companion, then reopen any already-open chat from the Herdr screen.
 
 If Paseo reports the input companion as missing or outdated, `paseo plugin update herdr-harness` reruns the install step. To run it directly, use `node scripts/install-pi-companion.mjs` from the installed plugin directory; a Git install has no `npm run` script. See [Companion missing, outdated or foreign](docs/TROUBLESHOOTING.md#companion-missing-outdated-or-foreign).
 
