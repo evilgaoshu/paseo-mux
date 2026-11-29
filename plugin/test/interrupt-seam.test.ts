@@ -58,3 +58,37 @@ it.each<[InterruptResult, string | null, boolean]>([
     .toEqual(title ? [title] : []);
   expect(requested).toHaveBeenCalledTimes(marked ? 1 : 0);
 });
+
+it("emits interrupt-unavailable when adapter Stop runs with no committed occupant", async () => {
+  const store = new FakeTranscript();
+  store.set([{ id: "old-user", kind: "user", text: "old" }, { id: "old-end", kind: "assistant", text: "old answer" }]);
+  const adapter = makeFakeAdapter(store, { turnEvidence: "status" });
+  const interrupt = vi.fn(async (): Promise<InterruptResult> => ({ type: "stopped" }));
+  adapter.interrupt = interrupt;
+  const events: ProviderEvent[] = [];
+  const methods: string[] = [];
+  const current = { ...structuredClone(agent), agent_status: "working" as const };
+  const session = new HerdrHarnessSession("s", bindingOf(current, adapter, null), {
+    adapter, listAgents: async () => [structuredClone(current)],
+    request: async (method) => {
+      methods.push(method);
+      return { type: "pane_process_info", process_info: { pane_id: "pane", foreground_process_group_id: 100,
+        tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
+    },
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: (event) => events.push(event),
+  });
+  sessions.push(session);
+  await session.open(config, "skip");
+  await session.live.reconcile();
+  // Simulate an active turn whose occupant is not committed.
+  session.state.binding.occupant = undefined;
+  vi.spyOn(session, "validateAgent").mockResolvedValue(structuredClone(current));
+  await session.interrupt("stop-no-occupant");
+
+  expect(interrupt).not.toHaveBeenCalled();
+  expect(methods).not.toContain("pane.send_keys");
+  expect(events.filter((event) => event.type === "request.completed")).toMatchObject([{ requestId: "stop-no-occupant" }]);
+  expect(events.flatMap((event) => event.type === "session.notice" && event.notice.id === "interrupt-unavailable" ? [event.notice.title] : []))
+    .toEqual(["Stop is not available for this agent"]);
+});

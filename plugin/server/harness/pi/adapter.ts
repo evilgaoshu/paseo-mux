@@ -251,6 +251,8 @@ function resumeArgs(ref: AgentSessionRef): string[] {
   return ["--session", value];
 }
 
+const LIVE_LEAF_TTL_MS = 1500;
+
 /** The live leaf of the pane's Pi, only after process, session and companion identity all check out. */
 async function paneLeaf(pane: PaneObservation, ref: AgentSessionRef): Promise<string | null | undefined> {
   try {
@@ -263,6 +265,25 @@ async function paneLeaf(pane: PaneObservation, ref: AgentSessionRef): Promise<st
   } catch {
     return undefined;
   }
+}
+
+/** Bounds live-leaf handshakes to at most once per TTL and coalesces concurrent snapshot reads. */
+function cachedPaneLeaf(pane: PaneObservation, ref: AgentSessionRef, ttlMs: number = LIVE_LEAF_TTL_MS): () => Promise<string | null | undefined> {
+  let cachedAt = -Infinity;
+  let cachedValue: string | null | undefined;
+  let inflight: Promise<string | null | undefined> | null = null;
+  return () => {
+    if (Date.now() - cachedAt < ttlMs) return Promise.resolve(cachedValue);
+    if (inflight) return inflight;
+    inflight = paneLeaf(pane, ref).then((value) => {
+      cachedValue = value;
+      cachedAt = Date.now();
+      return value;
+    }).finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  };
 }
 
 type PiAdapter = HarnessAdapter & {
@@ -300,7 +321,7 @@ export const piAdapter: PiAdapter = {
   },
   openTranscript(locator: PiTranscriptLocator): PiTranscriptReader {
     const { pane, ref } = locator;
-    return openPiTranscript(locator, pane && ref ? { liveLeaf: () => paneLeaf(pane, ref) } : {});
+    return openPiTranscript(locator, pane && ref ? { liveLeaf: cachedPaneLeaf(pane, ref) } : {});
   },
   detectFork: findPiForks,
   async findForks(locator: PiTranscriptLocator, signal?: AbortSignal) {

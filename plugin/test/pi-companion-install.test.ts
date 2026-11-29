@@ -91,11 +91,12 @@ describe("install-pi-companion", () => {
     expect(await read(herdr)).toBe("// herdr\n");
   });
 
-  it("refuses a foreign file unless forced", async () => {
+  it("refuses a foreign file unless forced, and stays non-fatal under --optional", async () => {
     await put(target(), "// mine\n");
     expect(await status()).toBe("foreign");
     expect((await piCompanionDiagnostic({}, home)).diagnostic).toContain("--force");
     expect(run()).toBe(1);
+    expect(run(["--optional"])).toBe(0);
     expect(run(["--uninstall"])).toBe(1);
     expect(await read(target())).toBe("// mine\n");
     expect(run(["--force"])).toBe(0);
@@ -103,6 +104,9 @@ describe("install-pi-companion", () => {
     await put(target(), "// mine again\n");
     expect(run(["--uninstall", "--force"])).toBe(0);
     expect(await exists(target())).toBe(false);
+    await fs.mkdir(target(), { recursive: true });
+    expect(run()).toBe(1);
+    expect(run(["--optional"])).toBe(0);
   });
 
   it("never writes through a link", async () => {
@@ -121,7 +125,7 @@ describe("install-pi-companion", () => {
     const custom = path.join(home, "profiles", "pi");
     await fs.mkdir(custom, { recursive: true });
     await fs.mkdir(agentDir(), { recursive: true });
-    for (const value of [custom, "~/profiles/pi"]) {
+    for (const value of [custom, "~/profiles/pi", `file://${custom}`]) {
       expect(run(["--print-path"], { PI_CODING_AGENT_DIR: value })).toBe(0);
       expect(output.at(-1)).toBe(path.join(custom, "extensions", COMPANION_NAME));
     }

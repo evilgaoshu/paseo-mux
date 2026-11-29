@@ -109,7 +109,7 @@ Answer Pi extension dialogs in the terminal. When the agent reports that it is b
 
 ## Read-only agents and Restart to enable input
 
-A running Pi agent may need to load a newly installed or updated input companion. The Herdr screen marks unavailable input as **read-only**. Run `/reload` in Pi or restart it after [verifying the companion](TROUBLESHOOTING.md#verify-the-install).
+A running Pi agent may need to load a newly installed or updated input companion. The Herdr screen marks unavailable input as **read-only**. Run `/reload` in Pi or restart it after [verifying the companion](TROUBLESHOOTING.md#verify-the-install), then reopen the agent from the Herdr screen (reloading mints a new companion instance, so an already-open chat becomes read-only).
 
 In **Expanded** view, **Restart to enable input** can restart an idle or finished agent with a saved session. The confirmation describes the restart and the loss of unsent terminal text. The plugin sends SIGTERM, waits up to 5 seconds for the process to exit, starts Pi in the same pane with `--session`, and waits up to 30 seconds to verify input.
 
@@ -120,7 +120,7 @@ A chat can also freeze while it is open, with a warning notice naming the reason
 | Notice | Cause |
 |---|---|
 | Input companion unavailable | The agent has no input companion, or its identity didn't match. Restart it, as above. |
-| The bound agent was replaced | Another process took over the pane, or the Pi process was replaced. Input is never sent to a replacement. |
+| The bound agent was replaced | Another process took over the pane, the Pi process was replaced, or Pi ran `/reload`, `/new`, `/resume`, or `/fork`. Input is never sent to a replacement; reopen the current session from the Herdr screen. |
 | The native session changed / The native conversation branched | The conversation in the pane is no longer the one this chat followed. Open the current one from the Herdr screen. |
 | Pi agent unavailable | The agent is gone from Herdr, or can't be recovered unambiguously. |
 | This Pi agent is already open in another conversation | Another live Paseo chat owns this agent; the other one keeps control. |

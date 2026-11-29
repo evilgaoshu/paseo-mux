@@ -18,9 +18,12 @@ function expandTilde(value, home) {
   return value;
 }
 
-/** `$PI_CODING_AGENT_DIR`, else `<home>/.pi/agent`. */
+/** `$PI_CODING_AGENT_DIR`, else `<home>/.pi/agent`. Mirrors `piAgentDir` in `server/harness/pi/session-path.ts`. */
 export function resolvePiAgentDir(env, home) {
-  return env.PI_CODING_AGENT_DIR ? path.resolve(home, expandTilde(env.PI_CODING_AGENT_DIR, home)) : path.join(home, ".pi", "agent");
+  const configured = env.PI_CODING_AGENT_DIR;
+  if (!configured) return path.join(home, ".pi", "agent");
+  if (configured.startsWith("file://")) return fileURLToPath(configured);
+  return path.resolve(home, expandTilde(configured, home));
 }
 
 /** The real location of `file`, following links in the part that exists. */
@@ -59,12 +62,13 @@ function writeAtomic(target, content) {
 }
 
 export function main(argv, env, home) {
-  const known = new Set(["--force", "--uninstall", "--print-path"]);
+  const known = new Set(["--force", "--uninstall", "--print-path", "--optional"]);
   const unknown = argv.find((arg) => !known.has(arg));
   if (unknown !== undefined) {
-    console.error(`Unknown argument: ${unknown}. Usage: install-pi-companion [--force] [--uninstall] [--print-path]`);
+    console.error(`Unknown argument: ${unknown}. Usage: install-pi-companion [--force] [--uninstall] [--print-path] [--optional]`);
     return 1;
   }
+  const optional = argv.includes("--optional");
   const agentDir = resolvePiAgentDir(env, home);
   const extensionDir = path.join(agentDir, "extensions");
   const target = path.join(extensionDir, COMPANION_NAME);
@@ -77,7 +81,16 @@ export function main(argv, env, home) {
     console.log(`Skipped the Pi input companion: ${agentDir} is inside ~/.omp. Point PI_CODING_AGENT_DIR at a separate Pi profile, then run this again.`);
     return 0;
   }
-  const current = inspectTarget(target);
+  let current;
+  try {
+    current = inspectTarget(target);
+  } catch (error) {
+    if (optional) {
+      console.error(`Skipped the Pi input companion: could not inspect ${target} (${error.code || error.message}). Generic agents work without it.`);
+      return 0;
+    }
+    throw error;
+  }
   const force = argv.includes("--force");
   if (argv.includes("--uninstall")) {
     if (current === null) {
@@ -107,14 +120,26 @@ export function main(argv, env, home) {
     else if (force && !current.directory) label = "replaced";
     else {
       console.error(`Refusing to overwrite ${target}: it is not a paseo4herdr Pi companion.${current.directory ? "" : " Rerun with --force to replace it."}`);
+      if (optional) {
+        console.error("Continuing without the Pi input companion; Generic agents work without it.");
+        return 0;
+      }
       return 1;
     }
   }
   console.log(`Writing the paseo4herdr Pi input companion ${COMPANION_NAME} to ${extensionDir}`);
-  fs.mkdirSync(extensionDir, { recursive: true });
-  writeAtomic(target, source);
+  try {
+    fs.mkdirSync(extensionDir, { recursive: true });
+    writeAtomic(target, source);
+  } catch (error) {
+    if (optional) {
+      console.error(`Skipped the Pi input companion: could not write ${target} (${error.code || error.message}). Generic agents work without it.`);
+      return 0;
+    }
+    throw error;
+  }
   console.log(`${label}: ${target}`);
-  console.log("Run /reload in running Pi agents (or restart them). Do not also pass this file with -e.");
+  console.log("Run /reload in running Pi agents (or restart them), then reopen any already-open chat from the Herdr screen. Do not also pass this file with -e.");
   return 0;
 }
 

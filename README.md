@@ -57,7 +57,7 @@ To use Pi, run `pi` once on the daemon host to initialize its agent directory be
 
 ### What the install writes
 
-Paseo runs `node scripts/install-pi-companion.mjs` on install and update. The script copies the bundled extension to `$PI_CODING_AGENT_DIR/extensions/paseo4herdr-pi-input.ts`, or `~/.pi/agent/extensions/paseo4herdr-pi-input.ts` by default. If the Pi profile is absent, the installer prints a notice and exits successfully. Generic remains available. After setting up Pi, rerun the installer and reload Pi. Install logs are in `$PASEO_HOME/daemon.log`.
+Paseo runs `node scripts/install-pi-companion.mjs --optional` on install and update. The script copies the bundled extension to `$PI_CODING_AGENT_DIR/extensions/paseo4herdr-pi-input.ts`, or `~/.pi/agent/extensions/paseo4herdr-pi-input.ts` by default. If the Pi profile is absent, points inside `~/.omp`, or a different file already occupies that path, the build step prints a notice and exits successfully so Generic remains available. After setting up Pi, rerun the installer, run `/reload` in Pi (or restart it), and reopen any already-open chat from the Herdr screen. Install logs are in `$PASEO_HOME/daemon.log`.
 
 To remove the companion, run this from the installed plugin directory (from a clone, `plugin/`):
 
@@ -71,7 +71,7 @@ node scripts/install-pi-companion.mjs --uninstall
 paseo plugin update herdr-harness
 ```
 
-Updates follow this repository's default branch. After an update, use `/reload` or restart your Pi agents so they load the new companion.
+Updates follow this repository's default branch. After an update, use `/reload` or restart your Pi agents so they load the new companion, then reopen any already-open chat from the Herdr screen.
 
 If Paseo reports the input companion as missing or outdated, `paseo plugin update herdr-harness` reruns the install step. To run it directly, use `node scripts/install-pi-companion.mjs` from the installed plugin directory; a Git install has no `npm run` script. See [Companion missing, outdated or foreign](docs/TROUBLESHOOTING.md#companion-missing-outdated-or-foreign).
 
