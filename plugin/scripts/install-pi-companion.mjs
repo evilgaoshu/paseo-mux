@@ -69,10 +69,21 @@ export function main(argv, env, home) {
     return 1;
   }
   const optional = argv.includes("--optional");
-  const agentDir = resolvePiAgentDir(env, home);
+  const printPath = argv.includes("--print-path");
+  const uninstall = argv.includes("--uninstall");
+  let agentDir;
+  try {
+    agentDir = resolvePiAgentDir(env, home);
+  } catch (error) {
+    if (optional && !printPath && !uninstall) {
+      console.error(`Skipped the Pi input companion: invalid PI_CODING_AGENT_DIR (${error.code || error.message}). Generic agents work without it.`);
+      return 0;
+    }
+    throw error;
+  }
   const extensionDir = path.join(agentDir, "extensions");
   const target = path.join(extensionDir, COMPANION_NAME);
-  if (argv.includes("--print-path")) {
+  if (printPath) {
     console.log(target);
     return 0;
   }

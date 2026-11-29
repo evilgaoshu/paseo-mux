@@ -137,6 +137,9 @@ describe("install-pi-companion", () => {
     expect(run([], { PI_CONFIG_DIR: ".other" })).toBe(0);
     expect(await exists(target())).toBe(true);
     expect(await fs.readdir(path.join(home, ".other", "agent"))).toEqual([]);
+
+    expect(run(["--optional"], { PI_CODING_AGENT_DIR: "file://remote-host/pi" })).toBe(0);
+    expect(() => run([], { PI_CODING_AGENT_DIR: "file://remote-host/pi" })).toThrow();
   });
 
   it("never touches ~/.omp, even when pointed there directly or through a link", async () => {
