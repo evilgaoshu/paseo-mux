@@ -1,0 +1,2 @@
+{"type":"session","version":3,"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","timestamp":"2026-01-01T09:00:00.000Z","cwd":"/workspace/example"}
+{"type":"message","id":"00000001","parentId":null,"timestamp":"2026-01-01T09:00:01.000Z","message":{"role":"user","timestamp":1767258001000,"content":[{"type":"image","mimeType":"image/png","data":"U0FNUExFX0lNQUdFX0JZVEVT"}]}}

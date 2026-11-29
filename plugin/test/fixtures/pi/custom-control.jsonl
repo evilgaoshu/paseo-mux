@@ -1,0 +1,9 @@
+{"type":"session","version":3,"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","timestamp":"2026-01-01T09:00:00.000Z","cwd":"/workspace/example"}
+{"type":"message","id":"00000001","parentId":null,"timestamp":"2026-01-01T09:00:01.000Z","message":{"role":"user","timestamp":1767258001000,"content":[{"type":"text","text":"Summarize the sample."},{"type":"text","text":"Keep it short."}]}}
+{"type":"custom_message","id":"00000002","parentId":"00000001","timestamp":"2026-01-01T09:00:02.000Z","customType":"example.hint","display":true,"content":[{"type":"text","text":"Visible extension note."}],"details":{"hidden":"PRIVATE_DETAILS"}}
+{"type":"custom_message","id":"00000003","parentId":"00000002","timestamp":"2026-01-01T09:00:03.000Z","customType":"example.hidden","display":false,"content":"PRIVATE_HIDDEN_MESSAGE"}
+{"type":"custom","id":"00000004","parentId":"00000003","timestamp":"2026-01-01T09:00:04.000Z","customType":"example.state","data":{"state":"PRIVATE_STATE"}}
+{"type":"context_edit","id":"00000005","parentId":"00000004","timestamp":"2026-01-01T09:00:05.000Z","targetId":"00000001","replacement":{"content":[{"type":"text","text":"PRIVATE_REPLACEMENT"}]}}
+{"type":"label","id":"00000006","parentId":"00000005","timestamp":"2026-01-01T09:00:06.000Z","targetId":"00000001","label":"PRIVATE_LABEL"}
+{"type":"compaction","id":"00000007","parentId":"00000006","timestamp":"2026-01-01T09:00:07.000Z","summary":"PRIVATE_COMPACTION_SUMMARY","firstKeptEntryId":"00000001","tokensBefore":321,"usage":{"input":25,"output":6,"cacheRead":7,"cacheWrite":0,"totalTokens":38,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}
+{"type":"branch_summary","id":"00000008","parentId":"00000007","timestamp":"2026-01-01T09:00:08.000Z","fromId":"00000001","summary":"A branch summary.","usage":{"input":5,"output":1,"cacheRead":2,"cacheWrite":0,"totalTokens":8,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}
