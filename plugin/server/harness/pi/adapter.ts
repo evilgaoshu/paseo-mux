@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname } from "node:path";
-import type { AgentSessionRef } from "../../herdr/schema.js";
+import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../herdr/schema.js";
 import type { HarnessAdapter, PaneObservation, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
+import { piCompanionDiagnostic } from "./companion-install.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
+import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, submitPiInput } from "./input.js";
 import {
   MAX_PI_HEADER_BYTES,
   MAX_PI_TRANSCRIPT_BYTES,
@@ -18,6 +21,8 @@ import { mapPiBranchToProviderItems } from "./to-provider-items.js";
 import { activePiBranch, MAX_PI_ENTRIES, observePiBranch, parsePiTranscript, piTitle, record, type PiUsageEstimate } from "./transcript.js";
 
 export interface PiTranscriptLocator extends TranscriptLocator {
+  /** The bound native ref, for the live-leaf handshake. */
+  ref?: AgentSessionRef;
   expectedSessionId?: string;
   pathContext?: PiPathContext;
 }
@@ -44,9 +49,12 @@ function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): PiTra
   };
 }
 
-/** S2 can supply the identity-verified leaf, including null for an empty live branch. */
+/**
+ * `liveLeaf` supplies the identity-verified in-memory leaf (null = an empty live branch). It is asked after the file
+ * size is sampled; a leaf the file does not hold yet falls back to the last persisted entry.
+ */
 export function openPiTranscript(locator: PiTranscriptLocator, options: {
-  liveLeaf?: () => string | null | undefined;
+  liveLeaf?: () => string | null | undefined | Promise<string | null | undefined>;
 } = {}): PiTranscriptReader {
   const path = normalizePiSessionPath(locator.path);
   const listeners = new Set<() => void>();
@@ -97,7 +105,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     try {
       signal?.throwIfAborted();
       if (closed) throw new Error("Pi transcript reader is closed");
-      const leaf = options.liveLeaf?.();
+      const leaf = await options.liveLeaf?.();
       if (cached?.fileRevision === fileRevision && cached.leaf === leaf) return cached.snapshot;
       // Read at most the size sampled at open. Concurrent appends are read on the next snapshot.
       const bytes = Buffer.alloc(size);
@@ -126,7 +134,8 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       if (!transcript || (locator.expectedSessionId && transcript.header.id !== locator.expectedSessionId)) {
         return emptySnapshot("unknown", updatedAt);
       }
-      const branch = activePiBranch(transcript.entries, leaf);
+      const persisted = typeof leaf === "string" && !transcript.entries.some((entry) => entry.id === leaf) ? undefined : leaf;
+      const branch = activePiBranch(transcript.entries, persisted);
       if (!branch) return emptySnapshot("unknown", updatedAt);
       const { items, timestamps } = mapPiBranchToProviderItems(branch, `pi:${locator.nativeSessionKey}`);
       const chainIds = branch.map((entry) => entry.id);
@@ -206,8 +215,57 @@ async function officialForkRefs(pane: PaneObservation, signal?: AbortSignal): Pr
   }
 }
 
+const NODE_NAMES = new Set(["node", "nodejs"]);
+/** An installed `pi` link, or the package's CLI entry point. */
+const PI_ENTRY = /(?:^|\/)(?:pi|pi-coding-agent\/dist\/(?:bundle\/)?cli\.js)$/;
+const baseName = (value: string) => value.slice(value.lastIndexOf("/") + 1);
+
+/**
+ * Pi 1.7.0 is a Node script that titles itself `pi`: macOS then reports name `node` with argv0 `pi`, Linux name `pi`.
+ * Before the title is set it is `node <pi entry point>`. Only the foreground group leader counts, and the companion
+ * handshake still has to prove the session before anything is sent.
+ */
+export function isPiProcess(info: PaneProcessInfo): boolean {
+  const leader = info.foreground_process_group_id;
+  if (!leader) return false;
+  return info.foreground_processes.some((process) => {
+    if (process.pid !== leader) return false;
+    const argv0 = baseName(process.argv0 || process.argv?.[0] || "");
+    if (argv0 === "pi" || (process.name === "pi" && !argv0)) return true;
+    if (!NODE_NAMES.has(argv0 || process.name)) return false;
+    // The script is the first argument that is not a Node option; RPC mode is never a pane's TUI.
+    const script = process.argv?.slice(1).find((arg) => !arg.startsWith("-"));
+    return script !== undefined && PI_ENTRY.test(script) && !process.argv?.includes("--mode");
+  });
+}
+
+function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
+  if (!ref) throw new Error("Pi requires a native session ref.");
+  return ref;
+}
+
+/** Herdr reports a path first; an id is passed whole. Anything Pi could read as a flag or a short prefix is refused. */
+function resumeArgs(ref: AgentSessionRef): string[] {
+  const value = ref.kind === "path" ? normalizePiSessionPath(ref.value) : /^[A-Za-z0-9][A-Za-z0-9._-]{7,}$/.test(ref.value) ? ref.value : undefined;
+  if (!value) throw new Error("Pi's saved session reference can't be resumed safely; nothing was changed.");
+  return ["--session", value];
+}
+
+/** The live leaf of the pane's Pi, only after process, session and companion identity all check out. */
+async function paneLeaf(pane: PaneObservation, ref: AgentSessionRef): Promise<string | null | undefined> {
+  try {
+    const paneId = pane.paneId();
+    if (!paneId) return undefined;
+    const signal = AbortSignal.any([pane.signal, AbortSignal.timeout(1500)]);
+    const info = PaneProcessInfoResultSchema.parse(await pane.request("pane.process_info", { pane_id: paneId }, { signal })).process_info;
+    if (!info.foreground_process_group_id || !isPiProcess(info)) return undefined;
+    return (await inspectPiInput(info.foreground_process_group_id, ref, signal)).leafId;
+  } catch {
+    return undefined;
+  }
+}
+
 type PiAdapter = HarnessAdapter & {
-  readonly capabilities: readonly string[];
   matches(agent: { agent?: string | null }): boolean;
   resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }): Promise<PiTranscriptLocator | null>;
   openTranscript(locator: PiTranscriptLocator): PiTranscriptReader;
@@ -215,25 +273,34 @@ type PiAdapter = HarnessAdapter & {
   detectFork(locator: PiTranscriptLocator, signal?: AbortSignal, context?: PiForkContext): ReturnType<typeof findPiForks>;
 };
 
-const unavailable = "Pi companion input is unavailable in this observation-only slice.";
-
 export const piAdapter: PiAdapter = {
-  id: "herdr-pi",
+  id: "pi",
   label: "Pi",
   nativeKinds: ["pi"],
   herdrIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
   turnEvidence: "transcript",
-  capabilities: ["session.list", "session.persistence"],
+  launch: {
+    kind: "pi",
+    args: (config: ProviderSessionConfig): string[] => {
+      const args: string[] = [];
+      if (config.model) args.push("--model", config.model);
+      if (config.thinkingOption) args.push("--thinking", config.thinkingOption);
+      return args;
+    },
+  },
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {
     const { pane, ...pathContext } = context;
     const signal = pathContext.signal ?? pane?.signal;
     const located = await resolvePiSession(ref, { ...pathContext, signal });
-    return located ? { ...located, pane, pathContext } : null;
+    return located ? { ...located, pane, pathContext, ...(pane && ref ? { ref: { kind: ref.kind, value: ref.value } } : {}) } : null;
   },
-  openTranscript: openPiTranscript,
+  openTranscript(locator: PiTranscriptLocator): PiTranscriptReader {
+    const { pane, ref } = locator;
+    return openPiTranscript(locator, pane && ref ? { liveLeaf: () => paneLeaf(pane, ref) } : {});
+  },
   detectFork: findPiForks,
   async findForks(locator: PiTranscriptLocator, signal?: AbortSignal) {
     const context = locator.pathContext;
@@ -241,12 +308,19 @@ export const piAdapter: PiAdapter = {
     const officialRefs = context && locator.pane ? await officialForkRefs(locator.pane, effectiveSignal) : undefined;
     return findPiForks(locator, effectiveSignal, context ? { ...context, officialRefs } : undefined);
   },
-  // S2 supplies verified occupant/companion input, config, Stop and restart.
-  // Until then the optional config and restart hooks and all interrupt keys are absent.
-  isOccupant: () => false,
-  inspectInput: async () => { throw new Error(unavailable); },
-  submitPrompt: async () => ({ type: "rejected", message: unavailable }),
-  inputCompanionStatus: async () => ({ ok: false, diagnostic: unavailable }),
+  isOccupant: isPiProcess,
+  inspectInput: async ({ pid, ref }, signal) => {
+    const { instanceId } = await inspectPiInput(pid, requireRef(ref), signal);
+    return { pid, instanceId };
+  },
+  submitPrompt: async ({ pid, ref, instanceId }, text, { signal }) => submitPiInput(pid, requireRef(ref), instanceId, text, signal),
+  interrupt: async ({ pid, ref, instanceId }, signal) => abortPi(pid, requireRef(ref), instanceId, signal),
+  readConfig: ({ pid, ref, instanceId }, signal) => readPiConfig(pid, ref, instanceId, signal),
+  configure: ({ pid, ref, instanceId }, changes, signal) => configurePi(pid, ref, instanceId, changes, signal),
+  resumeArgs,
+  inputReachable: (pid: number) => piInputReachable(pid),
+  inputCompanionStatus: () => piCompanionDiagnostic(),
+  // Stop goes through `interrupt`; no key is ever sent to Pi.
   interruptKeys: [],
   promptWhileWorking: "reject",
   blockedHint: "Pi needs attention in its terminal.",

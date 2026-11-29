@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
 import { findPiForks } from "../server/harness/pi/forks.js";
+import { capabilitiesFor } from "../server/session.js";
 import {
   MAX_PI_TRANSCRIPT_BYTES, piAgentDir, piDefaultSessionDir, piSessionDir, resolvePiSession,
   type PiPathContext,
@@ -171,15 +172,18 @@ describe("Pi fork detection", () => {
       .toEqual([{ path: unreported, sessionId: "unreported" }]);
   });
 
-  it("advertises observation and rejects mutating calls until S2", async () => {
-    expect(piAdapter).toMatchObject({ id: "herdr-pi", label: "Pi", nativeKinds: ["pi"], interruptKeys: [] });
+  it("advertises configuration but no approvals, and refuses input without a companion", async () => {
+    vi.stubEnv("PI_CODING_AGENT_DIR", "/nonexistent/paseo4herdr-pi");
+    expect(piAdapter).toMatchObject({ id: "pi", label: "Pi", nativeKinds: ["pi"], interruptKeys: [] });
     expect(piAdapter.matches({ agent: "pi" })).toBe(true);
     expect(piAdapter.matches({ agent: "omp" })).toBe(false);
-    expect(piAdapter.capabilities).not.toContain("permission");
-    expect(piAdapter.capabilities).not.toContain("timeline.plugin");
-    const target = { pid: 123, ref: { kind: "id" as const, value: parentId }, instanceId: "example", paneId: "pane", terminalId: "terminal" };
+    expect(capabilitiesFor(piAdapter)).toContain("session.configure");
+    expect(capabilitiesFor(piAdapter)).not.toContain("permission");
+    expect(capabilitiesFor(piAdapter)).not.toContain("timeline.plugin");
+    const target = { pid: process.pid, ref: { kind: "id" as const, value: parentId }, instanceId: "example", paneId: "pane", terminalId: "terminal" };
     expect(await piAdapter.submitPrompt(target, "example", { signal: new AbortController().signal, request: vi.fn() }))
       .toMatchObject({ type: "rejected" });
-    await expect(piAdapter.inspectInput(target)).rejects.toThrow("observation-only");
+    await expect(piAdapter.inspectInput(target)).rejects.toThrow(/read-only/);
+    vi.unstubAllEnvs();
   });
 });

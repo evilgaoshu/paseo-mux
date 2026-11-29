@@ -1,0 +1,266 @@
+// One connection and one fresh nonce per operation; a prompt, change or Stop is never resent. Once bytes are written,
+// only an authenticated, well-formed companion reply can establish success or a definite refusal.
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import type { AgentSessionRef } from "../../herdr/schema.js";
+import { processInstanceId } from "../process-identity.js";
+import type { ConfigureResult, HarnessConfig, HarnessModel, InterruptResult, PromptDelivery } from "../types.js";
+import { piCompanionInstallStatus, PI_COMPANION_INSTALL_STEP } from "./companion-install.js";
+import { COMPANION_SHA256 } from "./companion-hash.js";
+import { normalizePiSessionPath } from "./session-path.js";
+
+const PROTOCOL = 1;
+const MAX_REPLY_CHARS = 4 * 1024 * 1024;
+// Each is longer than the companion's own wait for that operation.
+const TIMEOUT_MS = { inspect: 3000, submit: 9000, configure: 10_000, abort: 12_000 } as const;
+type Op = keyof typeof TIMEOUT_MS;
+
+/** Injectable seams so tests never depend on the real temp directories or `ps`. */
+export interface PiInputDeps {
+  socketBases: readonly string[];
+  processIdentity(pid: number): Promise<string>;
+  timeoutMs?: number;
+}
+const defaultDeps = (): PiInputDeps => ({ socketBases: [...new Set(["/tmp", os.tmpdir()])], processIdentity: processInstanceId });
+
+export interface PiLiveState {
+  pid: number;
+  /** Process start identity plus the companion's generation token. */
+  instanceId: string;
+  paneId: string | null;
+  leafId: string | null;
+  idle: boolean;
+}
+
+/** The companion directory and socket must be this user's own, private, and not links. */
+async function secureSocket(base: string, pid: number): Promise<string | null> {
+  const directory = path.join(base, `pi-input-${pid}`);
+  const socket = path.join(directory, "sock");
+  const uid = process.getuid?.();
+  try {
+    const [dirStat, socketStat] = [await fs.lstat(directory), await fs.lstat(socket)];
+    const owned = (stat: { uid: number; mode: number }) => (uid === undefined || stat.uid === uid) && (stat.mode & 0o077) === 0;
+    return dirStat.isDirectory() && owned(dirStat) && socketStat.isSocket() && owned(socketStat) ? socket : null;
+  } catch { return null; }
+}
+
+/** Cheap check, no round trip: some candidate location holds a private endpoint for `pid`. */
+export async function piInputReachable(pid: number, deps: PiInputDeps = defaultDeps()): Promise<boolean> {
+  for (const base of deps.socketBases) if (await secureSocket(base, pid)) return true;
+  return false;
+}
+
+interface RoundTrip { wrote: boolean; line?: string; message?: string; }
+
+function exchange(socketPath: string, payload: string, timeoutMs: number, signal?: AbortSignal): Promise<RoundTrip> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve({ wrote: false, message: "Pi input was aborted before sending." }); return; }
+    let socket: net.Socket;
+    try { socket = net.createConnection({ path: socketPath }); }
+    catch (error) { resolve({ wrote: false, message: `Pi input socket could not connect: ${String(error)}` }); return; }
+    let wrote = false;
+    let settled = false;
+    let buffer = "";
+    const finish = (result: Omit<RoundTrip, "wrote">) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      socket.destroy();
+      resolve({ ...result, wrote });
+    };
+    const abort = () => finish({ message: "Pi input was aborted." });
+    const timer = setTimeout(() => finish({ message: "Pi input companion reply timed out." }), timeoutMs);
+    signal?.addEventListener("abort", abort, { once: true });
+    socket.setEncoding("utf8");
+    socket.on("error", (error) => finish({ message: `Pi input socket failed: ${error.message}` }));
+    socket.on("connect", () => {
+      if (settled) return;
+      // Set before the write: even a failing write may have delivered bytes.
+      wrote = true;
+      socket.write(payload);
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      if (buffer.length > MAX_REPLY_CHARS) { finish({ message: "Pi input companion reply was too large." }); return; }
+      const newline = buffer.indexOf("\n");
+      if (newline >= 0) finish({ line: buffer.slice(0, newline) });
+    });
+    socket.on("close", () => finish({ message: "Pi input companion closed without a complete reply." }));
+  });
+}
+
+type Outcome =
+  | { type: "reply"; reply: Record<string, unknown> }
+  /** `wrote` false = the request certainly did not reach Pi. */
+  | { type: "failed"; wrote: boolean; message: string };
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+async function call(pid: number, op: Op, fields: Record<string, unknown>, signal: AbortSignal | undefined, deps: PiInputDeps): Promise<Outcome> {
+  const nonce = randomUUID();
+  const payload = `${JSON.stringify({ ...fields, v: PROTOCOL, op, nonce, pid })}\n`;
+  let message = "No private Pi input socket was found for this process.";
+  for (const base of deps.socketBases) {
+    const socket = await secureSocket(base, pid);
+    if (!socket) continue;
+    const result = await exchange(socket, payload, deps.timeoutMs ?? TIMEOUT_MS[op], signal);
+    if (result.line !== undefined) {
+      let reply: unknown;
+      try { reply = JSON.parse(result.line); } catch { reply = undefined; }
+      if (!isRecord(reply) || reply.v !== PROTOCOL || reply.nonce !== nonce || reply.pid !== pid ||
+          typeof reply.instanceId !== "string" || !reply.instanceId ||
+          (fields.instanceId !== undefined && reply.instanceId !== fields.instanceId && !(reply.type === "rejected" && reply.code === "identity_mismatch"))) {
+        return { type: "failed", wrote: true, message: "Pi input companion reply was malformed or did not match the request." };
+      }
+      return { type: "reply", reply };
+    }
+    message = result.message ?? message;
+    // Only a socket that never accepted the request (a stale leftover) lets the next location be tried.
+    if (result.wrote || signal?.aborted) return { type: "failed", wrote: result.wrote, message };
+  }
+  return { type: "failed", wrote: false, message };
+}
+
+const refusal = (reply: Record<string, unknown>): { code: string; message: string } | null =>
+  reply.type === "rejected" && typeof reply.code === "string" && typeof reply.message === "string" && reply.message
+    ? { code: reply.code, message: reply.message } : null;
+const uncertainText = (reply: Record<string, unknown>, fallback: string): string =>
+  reply.type === "uncertain" && typeof reply.message === "string" && reply.message ? reply.message : fallback;
+
+const SEPARATOR = "|";
+
+/** Re-check that `pid` is still the process `instanceId` was issued for; returns the companion's token. */
+async function verifiedToken(pid: number, instanceId: string, deps: PiInputDeps): Promise<{ token: string } | { message: string }> {
+  const split = instanceId.lastIndexOf(SEPARATOR);
+  if (!Number.isSafeInteger(pid) || pid <= 0 || split <= 0) return { message: "Pi input requires a verified process instance; reconnect first." };
+  try {
+    if (await deps.processIdentity(pid) !== instanceId.slice(0, split)) return { message: "The Pi process was replaced; reconnect first." };
+  } catch { return { message: "The Pi process identity could not be verified; nothing was sent." }; }
+  return { token: instanceId.slice(split + 1) };
+}
+
+async function unavailableMessage(detail: string): Promise<string> {
+  const installed = await piCompanionInstallStatus().then((status) => status.state === "current", () => false);
+  return installed
+    ? `This Pi process has no input companion running, so the session is read-only. Run /reload in Pi, or quit and resume it in the same pane. (${detail})`
+    : `The Pi input companion is unavailable; this session is read-only. To install it, ${PI_COMPANION_INSTALL_STEP}, then run /reload in Pi. (${detail})`;
+}
+
+function sameSession(ref: AgentSessionRef, reply: Record<string, unknown>): boolean {
+  if (ref.kind === "id") return reply.sessionId === ref.value;
+  const expected = normalizePiSessionPath(ref.value);
+  return expected !== undefined && typeof reply.sessionFile === "string" && normalizePiSessionPath(reply.sessionFile) === expected;
+}
+
+/**
+ * The typed handshake that proves `pid` is a Herdr-managed Pi TUI holding `ref`, running this plugin's companion.
+ * Throws on anything else. The pane id is reported, not compared: Pi keeps the id it started with across pane moves.
+ */
+export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PiLiveState> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Pi input requires a valid foreground process PID.");
+  const started = await deps.processIdentity(pid);
+  const outcome = await call(pid, "inspect", { ref, models: false }, signal, deps);
+  if (outcome.type === "failed") throw new Error(await unavailableMessage(outcome.message));
+  const { reply } = outcome;
+  const refused = refusal(reply);
+  if (refused) throw new Error(refused.message);
+  if (reply.companionSha256 !== COMPANION_SHA256) {
+    throw new Error(`The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${PI_COMPANION_INSTALL_STEP}, then run /reload in Pi.`);
+  }
+  if (reply.type !== "inspected" || reply.mode !== "tui" || !sameSession(ref, reply) || typeof reply.idle !== "boolean" ||
+      (reply.leafId !== null && typeof reply.leafId !== "string")) {
+    throw new Error("Pi input companion did not confirm this interactive session; this session is read-only.");
+  }
+  if (await deps.processIdentity(pid) !== started) throw new Error("The Pi process changed during the handshake.");
+  return {
+    pid, instanceId: `${started}${SEPARATOR}${reply.instanceId as string}`,
+    paneId: typeof reply.paneId === "string" ? reply.paneId : null, leafId: reply.leafId, idle: reply.idle,
+  };
+}
+
+/** A definite pre-write failure is rejected; any ambiguous post-write state is uncertain. */
+export async function submitPiInput(pid: number, ref: AgentSessionRef, instanceId: string, text: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PromptDelivery> {
+  if (!text.trim()) return { type: "rejected", message: "Prompt text must not be empty." };
+  const verified = await verifiedToken(pid, instanceId, deps);
+  if ("message" in verified) return { type: "rejected", message: verified.message };
+  const outcome = await call(pid, "submit", { ref, instanceId: verified.token, text }, signal, deps);
+  if (outcome.type === "failed") return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  if (outcome.reply.type === "accepted") return { type: "accepted" };
+  const refused = refusal(outcome.reply);
+  if (refused) return { type: "rejected", message: refused.message };
+  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply; delivery is uncertain. Do not retry automatically.") };
+}
+
+/** Paseo implies "off" for reasoning models and shows no thinking options for the others. */
+function parseConfig(reply: Record<string, unknown>): HarnessConfig {
+  if ((reply.model !== null && typeof reply.model !== "string") || typeof reply.thinkingLevel !== "string" || !Array.isArray(reply.models)) {
+    throw new Error("Pi input companion returned a malformed configuration.");
+  }
+  const parsed = reply.models.map((item) => {
+    if (!isRecord(item) || typeof item.id !== "string" || !item.id || typeof item.provider !== "string" || !item.provider ||
+        typeof item.name !== "string" || typeof item.reasoning !== "boolean" || !Array.isArray(item.thinkingLevels) ||
+        !item.thinkingLevels.every((level) => typeof level === "string" && level) ||
+        (item.contextWindow !== null && typeof item.contextWindow !== "number")) {
+      throw new Error("Pi input companion returned a malformed model.");
+    }
+    return {
+      id: item.id, provider: item.provider, name: item.name || item.id,
+      thinkingLevels: item.reasoning ? (item.thinkingLevels as string[]).filter((level) => level !== "off") : [],
+      ...(typeof item.contextWindow === "number" ? { contextWindow: item.contextWindow } : {}),
+    };
+  });
+  const names = new Map<string, number>();
+  for (const model of parsed) names.set(model.name, (names.get(model.name) ?? 0) + 1);
+  const models: HarnessModel[] = parsed.map(({ name, ...model }) => ({ ...model, label: names.get(name)! > 1 ? `${name} (${model.provider})` : name }));
+  return { model: reply.model, thinkingLevel: reply.thinkingLevel === "off" ? null : reply.thinkingLevel, models };
+}
+
+/** Read the live model, thinking level and authenticated models; throws on any refusal or malformed reply. */
+export async function readPiConfig(pid: number, ref: AgentSessionRef, instanceId: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<HarnessConfig> {
+  const verified = await verifiedToken(pid, instanceId, deps);
+  if ("message" in verified) throw new Error(verified.message);
+  const outcome = await call(pid, "inspect", { ref, models: true }, signal, deps);
+  if (outcome.type === "failed") throw new Error(outcome.message);
+  const refused = refusal(outcome.reply);
+  if (refused) throw new Error(refused.message);
+  if (outcome.reply.type !== "inspected" || outcome.reply.instanceId !== verified.token || outcome.reply.companionSha256 !== COMPANION_SHA256) {
+    throw new Error("Pi input companion identity changed; reconnect before reading the configuration.");
+  }
+  return parseConfig(outcome.reply);
+}
+
+export async function configurePi(pid: number, ref: AgentSessionRef, instanceId: string, changes: { model?: string; thinkingLevel?: string }, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<ConfigureResult> {
+  if (changes.model === undefined && changes.thinkingLevel === undefined) {
+    return { type: "rejected", code: "bad_request", message: "Specify a model and/or a thinking level to change." };
+  }
+  const verified = await verifiedToken(pid, instanceId, deps);
+  if ("message" in verified) return { type: "rejected", code: "identity_mismatch", message: verified.message };
+  const outcome = await call(pid, "configure", { ref, instanceId: verified.token, ...changes }, signal, deps);
+  if (outcome.type === "failed") {
+    return outcome.wrote ? { type: "uncertain", message: outcome.message } : { type: "rejected", code: "unavailable", message: outcome.message };
+  }
+  if (outcome.reply.type === "configured") {
+    try { return { type: "configured", config: parseConfig(outcome.reply) }; }
+    catch { return { type: "uncertain", message: "Pi configuration reply was malformed; the change may have been applied." }; }
+  }
+  const refused = refusal(outcome.reply);
+  if (refused) return { type: "rejected", ...refused };
+  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply; the change is uncertain.") };
+}
+
+/** Stop through Pi's own `abort()`, bound to the verified process, generation and session. No terminal key is sent. */
+export async function abortPi(pid: number, ref: AgentSessionRef, instanceId: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<InterruptResult> {
+  const verified = await verifiedToken(pid, instanceId, deps);
+  if ("message" in verified) return { type: "rejected", message: verified.message };
+  const outcome = await call(pid, "abort", { ref, instanceId: verified.token }, signal, deps);
+  if (outcome.type === "failed") return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  const { type } = outcome.reply;
+  if (type === "stopped" || type === "requested" || type === "idle") return { type };
+  const refused = refusal(outcome.reply);
+  if (refused) return { type: "rejected", message: refused.message };
+  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi did not confirm the Stop; check the terminal.") };
+}
