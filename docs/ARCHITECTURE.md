@@ -2,17 +2,17 @@
 
 For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md).
 
-The plugin lets Paseo chat with an agent that is already running in a Herdr terminal pane. It never owns the agent: it observes it through Herdr and the agent's own session file, and it controls it through a small companion loaded inside the agent.
+Version `v0.2.0-alpha.1` connects Paseo to Pi and other agents in Herdr panes. Pi supplies the session transcript and loads the input companion. Generic uses Herdr for pane output and prompt delivery. The plugin can ask Herdr to launch Pi, and Herdr owns the terminal and process.
 
 ```
 Paseo daemon
  ├─ client bundle (index.client.tsx): Herdr screen, settings, composer pill, timeline row
- └─ server bundle (index.server.ts): provider "herdr-omp", management RPCs, hooks
+ └─ server bundle (index.server.ts): providers "herdr-pi" and "herdr-generic", management RPCs, hooks
         │  seam 2: Herdr socket (one JSON request per connection; events.subscribe stream)
         ▼
-     Herdr ── pane ── omp process
-        │                 │  seam 3: <tmpdir>/omp-input-<pid>/sock  (JSON line per request)
-        │                 └─ input companion (harness-extension/omp.ts)
+     Herdr ── pane ── Pi process
+        │                 │  seam 3: <tmpdir>/pi-input-<pid>/sock  (JSON line per request)
+        │                 └─ input companion (harness-extension/pi.ts)
         └─ session file (JSONL) ◀── tailed by the server (FileTail)
 ```
 
@@ -22,9 +22,9 @@ Paseo daemon
 |---|---|---|---|
 | 1. Paseo plugin API (`@getpaseo/plugin`) | Paseo ⇄ plugin | Provider protocol events, settings, RPCs, lifecycle hooks, client screens | `index.server.ts`, `index.client.tsx`, `server/provider.ts`, `server/rpc.ts`, `shared/rpc.ts` |
 | 2. Herdr socket | server → Herdr | `ping`, `agent.list`, `agent.start`, `pane.list`, `pane.process_info`, `pane.send_keys`, `workspace.list` / `workspace.create`, `tab.list` / `tab.create`, `integration.list`, `events.subscribe` | `server/herdr/client.ts`, `server/herdr/schema.ts`, `server/herdr/target.ts`, `server/herdr/socket-path.ts` |
-| 3. OMP input companion | server → OMP process | `inspect`, `submit`, `config`, `configure`, `approval.snapshot`, `approval.resolve`, `clearDraft` | `server/harness/omp/input.ts`, `harness-extension/omp.ts` |
+| 3. Pi input companion | server → Pi process | `inspect`, `submit`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
 
-Seam 2 is one fresh connection per request (5 s timeout; 15 s for `agent.prompt`), except `events.subscribe`, which reconnects with backoff and reports lost events. Seam 3 is also one connection per operation. Every request carries a fresh nonce, and every reply must echo the process id, native session reference and a per-process `instanceId`, so a prompt is never delivered to a replacement process. A write whose outcome is unclear is reported as `uncertain` and is never retried.
+The Herdr socket uses a fresh connection per request. The timeout is 5 s for standard requests and 15 s for `agent.prompt`. The event subscription reconnects with backoff and reports gaps. Pi requests also use a fresh connection. The protocol checks a nonce, process identity, session reference and companion generation. A write whose outcome is unclear is reported as `uncertain` and is never retried.
 
 ## Module map
 
@@ -37,7 +37,7 @@ Seam 2 is one fresh connection per request (5 s timeout; 15 s for `agent.prompt`
 | `live-session.ts` | `LiveSession`: the reconcile loop (2 s poll, Herdr event notifications, transcript tail), early-abort detection, deadline timers. |
 | `turns.ts` | `TurnTracker`: pure turn lifecycle state machine. No I/O. |
 | `prompt.ts` | `PromptController`: prompt admission and delivery, Stop. |
-| `approvals.ts` | `ApprovalController`: pending approvals and questions to Paseo permission cards, decisions back, decision timeline rows. |
+| `approvals.ts` | `ApprovalController`: Neutral permission and decision plumbing for adapters that expose those capabilities. The registered Pi and Generic adapters leave dialogs in the terminal. |
 | `config.ts` | `ConfigController`, `ModelCache`: model and thinking level selection. |
 | `forks.ts` | `ForkWatcher`: scans for sibling session files forked from the bound one. |
 | `binding.ts` | `Binding` (what a chat is attached to), persistence encode and parse, `sameRef`. |
@@ -52,9 +52,9 @@ Seam 2 is one fresh connection per request (5 s timeout; 15 s for `agent.prompt`
 | `host.ts` | `PaseoHost`: keeps the Paseo API handle captured from a lifecycle hook, for answering permissions. |
 | `herdr-commands.ts` | Builds `herdr agent attach` and `pane read` commands. |
 | `herdr/` | The Herdr seam: `client.ts` (requests, subscription, `checkHerdrStatus`, `MIN_HERDR_VERSION`), `schema.ts` (zod wire schemas), `target.ts` (settings and environment to a target; `TargetReadiness`, auto-start), `socket-path.ts`, `targets.ts` (`listPaneTargets`). |
-| `harness/` | The adapter contract and routing. `types.ts` (`HarnessAdapter`), `registry.ts` (the registered list: OMP, generic), `resolve.ts` (kind to adapter), `process-identity.ts` (`processInstanceId`: pid plus start time). |
-| `harness/omp/` | The OMP adapter: `adapter.ts`, `input.ts` (companion client), `transcript.ts` and `to-provider-items.ts` (session file to timeline), `forks.ts`, `companion-install.ts`, `companion-hash.ts` (generated), and `vendor/` (a trimmed copy of Paseo's OMP history mapper; see `VENDORED.md`). |
-| `harness/generic/` | The generic adapter for any Herdr-detected kind without a dedicated adapter: `adapter.ts` (`agent.prompt` submit, shell refusal, identity), `screen.ts` (the pane's screen as one mutable row plus an in-memory prompt ledger). |
+| `harness/` | The adapter contract and routing. `types.ts` (`HarnessAdapter`), `registry.ts` (the registered list of Pi and Generic), `resolve.ts` (kind to adapter), `process-identity.ts` (`processInstanceId`: pid plus start time). |
+| `harness/pi/` | The Pi adapter: `adapter.ts`, `input.ts` (companion client), `transcript.ts` and `to-provider-items.ts` (session file to timeline), `session-path.ts` (path and exact ID resolution), `forks.ts`, `companion-install.ts`, and `companion-hash.ts` (generated). |
+| `harness/generic/` | The generic adapter for any Herdr-detected kind without a dedicated adapter: `adapter.ts` (`agent.prompt` submit, shell refusal, identity), `screen.ts` (completed-turn screen samples and an in-memory prompt ledger). |
 
 ### `plugin/client/` and `plugin/index.client.tsx`
 
@@ -75,25 +75,25 @@ Code imported by both server and client: `rpc.ts` (RPC contracts and wire types 
 
 ### `plugin/harness-extension/` and `plugin/scripts/`
 
-`harness-extension/omp.ts` is the input companion, a single OMP extension file that is copied verbatim into OMP's extensions directory. It must stay self-contained.
+`harness-extension/pi.ts` is a single self-contained extension copied into Pi's extensions directory. It runs in the Pi TUI. The plugin server uses the socket protocol and does not load Pi at runtime.
 
-`scripts/install-omp-companion.mjs` installs, updates and removes it; `scripts/sync-companion-hash.mjs` regenerates `server/harness/omp/companion-hash.ts`. `paseo-plugin.json` runs the installer as the plugin's build step.
+`scripts/install-pi-companion.mjs` installs, updates and removes it; `scripts/sync-companion-hash.mjs` regenerates `server/harness/pi/companion-hash.ts`. `paseo-plugin.json` runs the installer as the plugin's build step.
 
 ### Tests: `plugin/test/`
 
-Vitest. `fake-herdr.ts` is an in-process fake of Herdr's JSON API over a real Unix socket (seam 2), `fake-harness.ts` is a fake adapter, and `fixtures/omp/` holds OMP session files. `core-is-neutral.test.ts` drives the neutral session, binding, timeline and discovery code with the fake adapter, so it can't quietly depend on OMP.
+Vitest. `fake-herdr.ts` is an in-process fake of Herdr's JSON API over a real Unix socket (seam 2), `fake-harness.ts` is a fake adapter, and `fixtures/pi/` holds Pi session files. `core-is-neutral.test.ts` drives the neutral session, binding, timeline and discovery code with the fake adapter, independently of Pi. `provider-permission.test.ts` exercises the neutral permission seam with the fake harness.
 
 ## The adapter contract
 
 Everything harness-specific sits behind `HarnessAdapter` (`server/harness/types.ts`): which Herdr agent kinds it claims, how to launch and resume it, how to find and read its transcript, how to submit a prompt, interrupt, read configuration, and read and resolve approvals. Optional members (`launch`, `readConfig`, `snapshotApprovals`, `findForks`, and so on) switch features on and off per adapter. The neutral modules (`session`, `live-session`, `turns`, `prompt`, `approvals`, `config`, `launch`, `restart`) call only this interface.
 
-`resolve.ts` maps a Herdr agent kind to an adapter for new work (`select`) and validates an existing binding (`adapterAcceptsKind`). Two adapters are registered: OMP, and the generic adapter as the single `"any"` fallback, so a dedicated adapter always wins for its kind. The contract has a pane-bound binding mode (`binding: "pane"`), a status-based turn-evidence mode (`turnEvidence: "status"`) and a fallback adapter kind (`nativeKinds: "any"`); `listPaneTargets` is the single place that decides which panes can be bound. An adapter that serves several kinds can give per-kind Stop keys with the optional `interruptKeysFor(kind)`; an empty list refuses Stop. `listPaneTargets` adds `pane.list` plain-shell panes (synthetic entries with `agent: null`, status `unknown`, label "shell (runs as commands)") only when called with `includeShells`, which only a binding with `allowShell` does; the default listing is `agent.list` alone.
+`resolve.ts` maps a Herdr agent kind to an adapter for new work (`select`) and validates an existing binding (`adapterAcceptsKind`). The Pi adapter claims Herdr kind `pi`. Generic is the `"any"` fallback for other detected agents. A disabled Pi adapter still reserves its kind. The contract has a pane-bound binding mode (`binding: "pane"`), a status-based turn-evidence mode (`turnEvidence: "status"`) and a fallback adapter kind (`nativeKinds: "any"`); `listPaneTargets` is the single place that decides which panes can be bound. An adapter that serves several kinds can give per-kind Stop keys with the optional `interruptKeysFor(kind)`; an empty list refuses Stop. `listPaneTargets` adds `pane.list` plain-shell panes (synthetic entries with `agent: null`, status `unknown`, label "shell (runs as commands)") only when called with `includeShells`, which only a binding with `allowShell` does; the default listing is `agent.list` alone.
 
 ### The generic adapter
 
-It drives any pane Herdr detects as an agent, with no companion and no native session:
+Generic binds panes with a Herdr-detected agent outside Pi's dedicated route. It uses Herdr for prompts, status and screen reads.
 
-- **Timeline.** One `assistant_message` row with the fixed id `generic:<terminalId>:screen` holds the pane's visible screen in a fenced block (`pane.read`, source `visible`: a `recent` read taller than the viewport makes Herdr scroll an idle alternate-screen TUI). Prompts sent from Paseo are remembered in memory and shown as `user_message` rows `generic:<terminalId>:user:<n>` ahead of it; nothing is persisted, so a reopened chat shows only the screen. `extendsPrevious` is always true and `chainIds` is empty, so a rewritten screen never reads as a branch; a failed read keeps the last good screen and never throws.
+- **Timeline.** An initial read can show the visible pane in a fenced block. Observed turn ends publish at most one new sample under a distinct row ID. The in-memory prompt ledger records delivered Paseo prompts. A failed read can be retried while idle before another turn begins.
 - **Prompts.** `agent.prompt` through `classifyHerdrPrompt`. A timeout or any error not proven to precede the write is uncertain and is never resent. Admission is the core's: Herdr `idle` or `done` only.
 - **Turns.** Herdr status counters plus idle-settle (`turnEvidence: "status"`).
 - **Identity.** pid plus process start time (`processInstanceId`). A `ps` failure means "cannot validate": the prompt is rejected, the chat is not frozen as replaced.
@@ -121,48 +121,39 @@ A chat is bound to a Herdr terminal, not to a pane id, and the binding is persis
 | `sessionRef` | The native session (`path` or `id`), as Herdr reports it. |
 | `cwd` | Working directory. |
 | `submittedMessages` | Maps transcript user entries to Paseo message ids (capped at 256). |
-| `occupant` | `{ pid, tty, instanceId }` of the validated OMP process, set on first successful validation. |
+| `occupant` | `{ pid, tty, instanceId }` of the validated Pi process, set on first successful validation. |
 | `decisions` | Decided approval rows, capped at 64. |
 
 Three ways to get a bound session: **create** (`session.create`: `launchAgent`, then open), **bind** (`session.open` with the `herdrBind` option from `bindHerdrChat`: attach to a running agent, then re-send its history as live rows once the client calls `herdr.chat.ready`, because Paseo drops rows sent before it subscribes), and **reopen** from persistence after a reload.
 
 `validateAgent` runs before every prompt and on every reconcile. It re-lists agents, checks the terminal, its kind, the native session, and the foreground process via `pane.process_info`, then asks the companion to `inspect`. Any mismatch calls `freeze`, which makes the session read-only, withdraws open approval cards and emits one warning notice. Input is never sent after a freeze. If the terminal id has vanished, the session recovers only when exactly one agent has the same native session ref and the chat already holds retained process evidence (`occupant`); otherwise it freezes. `paneClaims` ensures only one active chat controls a terminal; a read-only chat doesn't block a fresh one.
 
-A persisted chat reopens only against the Herdr session it was created on (`provider.ts`, `session.open` with persistence).
+A persisted chat reopens against its original provider and Herdr session (`provider.ts`, `session.open` with persistence). The upgrade from `v0.1.x` preserves the old `herdr-omp` ID in saved bindings, with no registered provider to reconnect them. The unchanged settings ID accepts stored `enableOmp: false` when there is no explicit `enablePi` value.
 
 ## Turn lifecycle
 
-1. **Admission** (`prompt.ts`): reject unless the session is active and connected, no turn is running, the agent is idle or done, the transcript shows no unfinished turn, and the message is plain text. Revalidate the agent, reserve a turn in the tracker, then submit through the companion. The companion refuses when OMP is working, has queued messages or a terminal draft.
-2. **Delivery result**: `accepted`, `rejected` (definite, before any write; the tracker reports `prompt_failed`) or `uncertain` (a write may have happened; never resent, the tracker keeps the reservation until the transcript or Herdr status decides).
+1. **Admission** (`prompt.ts`): reject unless the session is active and connected, no turn is running, the agent is idle or done, the transcript shows no unfinished turn, and the message is plain text. Revalidate the agent, reserve a turn in the tracker, then submit through the companion. The companion refuses when Pi is working, has queued messages or a terminal draft, or is showing a dialog.
+2. **Delivery result.** Pi acknowledges `accepted` after it records the matching user message. A definite refusal is `rejected`. When delivery cannot be confirmed, the outcome is `uncertain` and the prompt is never resent.
 3. **Observation** (`live-session.ts`): Herdr `events.subscribe` notifications for the pane, plus a 2 s poll and transcript file changes, trigger `reconcile`. Each reconcile validates the agent, feeds the tracker Herdr's `agent_status`, reads the transcript, and emits only the timeline rows whose content hash changed (`timeline.ts`).
-4. **End of turn**: for OMP (`turnEvidence: "transcript"`) a turn ends when Herdr shows idle or done and the transcript's last turn entry is new and known (completed, aborted, error). A turn started in the terminal has no Paseo prompt and is synthesised from Herdr `working` or a new user entry.
-5. **Stop**: `interrupt` sends the adapter's `interruptKeys` (`esc`) with `pane.send_keys`; the tracker warns if the turn hasn't ended after 10 s, and cancels a Stop that landed before OMP recorded the prompt. If delivery was uncertain and Herdr shows the pane idle or done, Stop sends no key and releases the reservation instead.
+4. **End of turn**: for Pi (`turnEvidence: "transcript"`) a turn ends when Herdr shows idle or done and the transcript's last turn entry is new and known (completed, aborted, error). A turn started in the terminal has no Paseo prompt and is synthesised from Herdr `working` or a new user entry.
+5. **Stop.** Pi sends `abort` over the companion socket, bound to the verified instance and native session. The companion calls Pi's `ctx.abort()`. Generic sends its configured key through Herdr, and opted-in plain shells send Ctrl+C while a foreground child is running.
 6. **Connectivity**: a lost Herdr connection suspends input and emits a notice; after 60 s of outage an in-flight turn is failed instead of left open.
 
 ## Companion install, hash and migration
 
-The companion file, `harness-extension/omp.ts`, exists in three forms that must agree:
+The companion file, `harness-extension/pi.ts`, exists in three forms that must agree:
 
 | Form | Where | Used for |
 |---|---|---|
-| Source | `plugin/harness-extension/omp.ts` | What the installer copies. |
-| Installed | `<OMP agent dir>/extensions/paseo4herdr-input.ts` | What OMP loads. First line is the marker `// paseo4herdr OMP input companion.` |
-| Hash | `server/harness/omp/companion-hash.ts` (`COMPANION_SHA256`) | What the server compares the installed file against. |
+| Source | `plugin/harness-extension/pi.ts` | What the installer copies. |
+| Installed | `<Pi agent dir>/extensions/paseo4herdr-pi-input.ts` | What Pi loads. First line is the marker `// paseo4herdr Pi input companion.` |
+| Hash | `server/harness/pi/companion-hash.ts` (`COMPANION_SHA256`) | What the server compares the installed file against. |
 
-The server can't read the source at runtime because Paseo bundles plugin server code as CommonJS, where `import.meta.url` is empty; so the hash is generated at development time. After any change to `harness-extension/omp.ts`, run `cd plugin && npm run sync:companion-hash` and commit the regenerated file.
+The server can't read the source at runtime because Paseo bundles plugin server code as CommonJS, where `import.meta.url` is empty; so the hash is generated at development time. After any change to `harness-extension/pi.ts`, run `cd plugin && npm run sync:companion-hash` and commit the regenerated file.
 
-`companionInstallStatus()` (`server/harness/omp/companion-install.ts`) classifies the installed file:
+The installer and `piCompanionInstallStatus()` resolve the same profile directory, `$PI_CODING_AGENT_DIR` or `~/.pi/agent`. The status check classifies the target as current when the hash matches, outdated when its marker matches but its hash differs, foreign when it contains unrelated content or is a non-regular file, and missing when the target is absent. The running companion reports its own hash during the handshake.
 
-| State | Condition |
-|---|---|
-| `current` | Hash matches and no legacy file we wrote is present. |
-| `outdated` | Marker present but hash differs; or only the legacy file is present; or the current file coexists with a legacy file we wrote. |
-| `foreign` | The file exists without our marker. |
-| `missing` | No file. |
-
-`scripts/install-omp-companion.mjs` mirrors the directory resolution (`PI_CODING_AGENT_DIR`, else `<home>/<PI_CONFIG_DIR or .omp>/agent`, then `extensions`) and the file name and marker constants of `companion-install.ts`; keep the two in sync by hand, since the script is plain Node with no build step. It never overwrites a file without the marker unless `--force`, writes through a temp file and `rename`, and refuses to run if the agent directory doesn't exist.
-
-**Migration from `paseo-herdr`.** The old companion `paseo-herdr-input.ts` has the marker `// paseo-herdr OMP input companion.` On install and update the script removes it if the marker matches, leaves it with a message otherwise, and `--uninstall` removes both. A failure to remove it makes the script exit 1 with instructions, because OMP would load two companions. The server reports a lone or coexisting legacy file as `outdated`. The companion itself reads the old approval-wrapper symbol (`paseo-herdr.approvals`) so that a new instance unwraps a leftover wrapper rather than stacking on it.
+The installer skips a missing Pi profile with exit status zero. It writes the bundled extension atomically and preserves a foreign target unless explicitly forced. It leaves the previous provider's files alone. Use `/reload` or restart Pi after installation.
 
 ## Running the checks
 
@@ -176,10 +167,10 @@ npx vitest run test/<file>.test.ts
 
 `npm run typecheck` runs `tsc --noEmit` and `tsc --noEmit -p tsconfig.client.json`.
 
-To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plugin`, then `npm run install:omp-companion` (directory installs don't run the build step), then `paseo plugin logs herdr-harness` while you exercise it.
+To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plugin`, then `npm run install:pi-companion` (directory installs don't run the build step), then `paseo plugin logs herdr-harness` while you exercise it.
 
 ## Conventions
 
-- Server code never imports from `@getpaseo/client` or `@getpaseo/server`; types come from `@getpaseo/plugin`, because the plugin compiler can't resolve other packages in an install without `node_modules`. The OMP history mapper is vendored for the same reason.
+- Server code never imports from `@getpaseo/client` or `@getpaseo/server`; types come from `@getpaseo/plugin`, because the plugin compiler can't resolve other packages in an install without `node_modules`.
 - Anything a user can read is written for them: error and notice strings name what happened and what to do. The docs ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)) quote those strings; change both together.
 - Uncertain outcomes are reported as uncertain, and never retried.

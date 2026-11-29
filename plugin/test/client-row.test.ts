@@ -8,7 +8,7 @@ import { agentLabel } from "../client/helpers.js";
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const item = (extra: object = {}, id = "t1"): FlatAgent => ({
   agent: overviewAgentSchema.parse({
-    terminalId: id, paneId: "p1", name: null, title: id, kind: "omp", harness: "OMP", provider: "herdr-omp", status: "blocked", cwd: "/a",
+    terminalId: id, paneId: "p1", name: null, title: id, kind: "pi", harness: "Pi", provider: "herdr-pi", status: "blocked", cwd: "/a",
     paseoAgentId: null, attachCommand: "x", attach: null, inputReady: null, canRestart: false, paneNumber: 1, ...extra,
   }),
   workspace: { id: "w1", number: 1, label: "proj", cwd: "/a" },
@@ -224,17 +224,17 @@ describe("compact vs expanded row view", () => {
       stateChangedAt: new Date(NOW - 12 * 60_000).toISOString(),
       cache: cache(255),
     });
-    const wide = rowTexts(ro, "Old OMP", NOW, { compact: false, grouped: true, expanded: false });
+    const wide = rowTexts(ro, "Old Pi", NOW, { compact: false, grouped: true, expanded: false });
     expect(wide.times).toBe("read-only");
     expect(wide.alert).toBe(true);
     expect(wide.speech).toContain("read-only, input unavailable");
-    const narrow = rowTexts(ro, "Old OMP", NOW, { compact: true, grouped: true, expanded: false });
+    const narrow = rowTexts(ro, "Old Pi", NOW, { compact: true, grouped: true, expanded: false });
     expect(narrow.place).toBe("Idle · one");
     expect(narrow.times).toBe("read-only");
     expect(narrow.alert).toBe(true);
     expect(narrow.speech).toContain("read-only, input unavailable");
     // Expanded shows the full Read-only notice separately, so times keeps normal facts and alert reflects cache only.
-    const expanded = rowTexts(ro, "Old OMP", NOW, { compact: false, grouped: true, expanded: true });
+    const expanded = rowTexts(ro, "Old Pi", NOW, { compact: false, grouped: true, expanded: true });
     expect(expanded.times).toContain("active 3m ago");
     expect(expanded.times).not.toContain("read-only");
     expect(expanded.alert).toBe(false);

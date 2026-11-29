@@ -480,7 +480,7 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
           </View>
           {readOnly ? (
             <View style={styles.row}>
-              <Text style={styles.warning}>Read-only: it started before the input companion was installed.</Text>
+              <Text style={styles.warning}>Read-only: live input could not be verified.</Text>
               {agent.canRestart && !idle ? <Text style={styles.muted}>Restart is available once it's idle.</Text> : null}
             </View>
           ) : null}
@@ -1075,7 +1075,7 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
   const tick = useTick(interval);
   // The device clock corrected by the daemon's, read once per render and handed to every row.
   const nowMs = useMemo(() => Date.now() + skew, [skew, tick, data]);
-  const companionNotice = data ? companionBanner(data.companion, data.ompEnabled) : null;
+  const companionNotice = data ? companionBanner(data.companion, data.piEnabled) : null;
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.root}>

@@ -1,10 +1,10 @@
 import { createServer, type Server } from "node:net";
-import { mkdtemp, writeFile, rm, utimes } from "node:fs/promises";
+import { mkdtemp, realpath, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHerdrProvider } from "../server/provider.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import { classifyHerdrPrompt } from "../server/prompt.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -25,23 +25,23 @@ afterEach(async () => {
   directory = undefined;
 });
 
-it("imports an active OMP chain and sends a prompt only to its bound idle pane", async () => {
+it("imports an active Pi chain and sends a prompt only to its bound idle pane", async () => {
   directory = await mkdtemp(join(tmpdir(), "herdr-provider-"));
-  const transcript = join(directory, "session.jsonl");
+  const transcript = join(await realpath(directory), "session.jsonl");
   const socket = join(directory, "herdr.sock");
   await writeFile(transcript, [
-    JSON.stringify({ type: "session", id: "native" }),
-    JSON.stringify({ type: "message", id: "u1", parentId: null, message: { role: "user", content: [{ type: "text", text: "Hello" }] } }),
-    JSON.stringify({ type: "message", id: "a1", parentId: "u1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Hi" }] } }),
+    JSON.stringify({ type: "session", version: 3, id: "native", cwd: "/work", timestamp: "2026-10-11T17:00:00.000Z" }),
+    JSON.stringify({ type: "message", id: "u1", timestamp: "2026-10-11T17:00:01.000Z", parentId: null, message: { role: "user", content: [{ type: "text", text: "Hello" }] } }),
+    JSON.stringify({ type: "message", id: "a1", timestamp: "2026-10-11T17:00:02.000Z", parentId: "u1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Hi" }] } }),
     "",
   ].join("\n"));
   const modifiedAt = new Date("2026-10-11T17:05:00.000Z");
   await utimes(transcript, modifiedAt, modifiedAt);
   const agent = {
-    terminal_id: "term-1", pane_id: "pane-1", agent: "omp", name: "demo", title: "Demo", cwd: "/work",
-    terminal_title: null, terminal_title_stripped: null, display_agent: "omp", agent_status: "idle",
+    terminal_id: "term-1", pane_id: "pane-1", agent: "pi", name: "demo", title: "Demo", cwd: "/work",
+    terminal_title: null, terminal_title_stripped: null, display_agent: "pi", agent_status: "idle",
     screen_detection_skipped: false, state_labels: {}, tokens: {},
-    agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: transcript },
+    agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: transcript },
     workspace_id: "w1", tab_id: "t1", focused: true, launch_pending: false, interactive_ready: true,
     state_change_seq: 0, completion_seq: null, foreground_cwd: "/work", revision: 0,
   };
@@ -62,30 +62,30 @@ it("imports an active OMP chain and sends a prompt only to its bound idle pane",
       }
       const result = request.method === "pane.process_info" ? { type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 1234, tty: "/dev/pts/fake",
-        foreground_processes: [{ pid: 1234, name: "omp", argv: ["omp"] }],
+        foreground_processes: [{ pid: 1234, name: "pi", argv: ["pi"] }],
       } } : request.method === "ping" ? { type: "pong", version: "0.9.3", protocol: 22 } :
         request.method === "agent.list" ? { type: "agent_list", agents: [agent] } :
         request.method === "agent.prompt" ? { type: "agent_prompted", agent } :
-        request.method === "integration.list" ? { type: "integration_list", integrations: [{ target: "omp", label: "OMP", command: "omp", available: true, state: "current" }] } :
+        request.method === "integration.list" ? { type: "integration_list", integrations: [{ target: "pi", label: "Pi", command: "pi", available: true, state: "current" }] } :
         { type: "unknown" };
       stream.end(JSON.stringify({ id: request.id, result }) + "\n");
     });
   });
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
-  const provider = createHerdrProvider({ ...ompAdapter,
+  const provider = createHerdrProvider({ ...piAdapter,
     inputCompanionStatus: async () => ({ ok: true }),
     inspectInput: async ({ pid }) => ({ pid, instanceId: "test-instance" }),
     submitPrompt: async (target, text, ctx) => {
       const result = await ctx.request("agent.prompt", { target: target.paneId, text }, { signal: ctx.signal });
-      return classifyHerdrPrompt(result, undefined, { terminalId: target.terminalId, sessionRef: target.ref, accepts: (kind) => kind === "omp" });
+      return classifyHerdrPrompt(result, undefined, { terminalId: target.terminalId, sessionRef: target.ref, accepts: (kind) => kind === "pi" });
     },
   }, async () => socket);
   expect(await provider.status?.({})).toEqual({ available: true });
-  const missingCompanion = createHerdrProvider({ ...ompAdapter,
+  const missingCompanion = createHerdrProvider({ ...piAdapter,
     inputCompanionStatus: async () => ({ ok: false, diagnostic: "companion missing" }),
   }, async () => socket);
   expect(await missingCompanion.status?.({})).toEqual({ available: true, diagnostic: "companion missing" });
-  const throwingCompanion = createHerdrProvider({ ...ompAdapter,
+  const throwingCompanion = createHerdrProvider({ ...piAdapter,
     inputCompanionStatus: async () => { throw new Error("EACCES"); },
   }, async () => socket);
   expect(await throwingCompanion.status?.({})).toMatchObject({ available: true, diagnostic: expect.stringContaining("EACCES") });
@@ -113,15 +113,15 @@ it("imports an active OMP chain and sends a prompt only to its bound idle pane",
   await vi.waitFor(() => expect(sent.some((request) => request.method === "agent.prompt")).toBe(true));
   expect(sent.find((request) => request.method === "agent.prompt")?.params).toMatchObject({ target: "pane-1", text: "Next" });
   await writeFile(transcript, [
-    JSON.stringify({ type: "session", id: "native" }),
-    JSON.stringify({ type: "message", id: "u1", parentId: null, message: { role: "user", content: [{ type: "text", text: "Hello" }] } }),
-    JSON.stringify({ type: "message", id: "a1", parentId: "u1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Hi" }] } }),
-    JSON.stringify({ type: "message", id: "u2", parentId: "a1", message: { role: "user", content: [{ type: "text", text: "Next" }] } }),
-    JSON.stringify({ type: "message", id: "a2", parentId: "u2", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } }),
+    JSON.stringify({ type: "session", version: 3, id: "native", cwd: "/work", timestamp: "2026-10-11T17:00:00.000Z" }),
+    JSON.stringify({ type: "message", id: "u1", timestamp: "2026-10-11T17:00:01.000Z", parentId: null, message: { role: "user", content: [{ type: "text", text: "Hello" }] } }),
+    JSON.stringify({ type: "message", id: "a1", timestamp: "2026-10-11T17:00:02.000Z", parentId: "u1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Hi" }] } }),
+    JSON.stringify({ type: "message", id: "u2", timestamp: "2026-10-11T17:05:01.000Z", parentId: "a1", message: { role: "user", content: [{ type: "text", text: "Next" }] } }),
+    JSON.stringify({ type: "message", id: "a2", timestamp: "2026-10-11T17:05:02.000Z", parentId: "u2", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } }),
     "",
   ].join("\n"));
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.turn" && event.state === "completed")).toBe(true), { timeout: 2500 });
-  const committed = events.find((event) => event.type === "timeline.item" && event.item.type === "user_message" && event.item.id.includes(":u2:"));
+  const committed = events.find((event) => event.type === "timeline.item" && event.item.type === "user_message" && event.item.messageId === "u2");
   expect(committed).toMatchObject({ item: { text: "Next", clientMessageId: "message-1" } });
   const persisted = events.find((event) => event.type === "session.persistence" &&
     Object.values((event.persistence.data as { submittedMessages: Record<string, string> }).submittedMessages).includes("message-1"));
@@ -131,7 +131,7 @@ it("imports an active OMP chain and sends a prompt only to its bound idle pane",
   await connection.send({ type: "session.open", requestId: "reopen", sessionId: "local", config,
     persistence: persisted.persistence, history: "replay" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "reopen")).toBe(true));
-  const replayed = events.filter((event) => event.type === "timeline.item" && event.item.type === "user_message" && event.item.id.includes(":u2:"));
+  const replayed = events.filter((event) => event.type === "timeline.item" && event.item.type === "user_message" && event.item.messageId === "u2");
   expect(replayed).toHaveLength(2);
   expect(replayed[1]).toMatchObject({ item: { clientMessageId: "message-1" } });
   agent.agent_status = "working";
@@ -314,10 +314,10 @@ it("close during launch aborts the launch and emits no session events afterwards
   expect(events.map((event) => event.type)).toEqual(["session.closed", "request.completed"]);
 });
 
-it("OMP launch args pass model and thinking and never disable extensions (the companion must load)", () => {
-  expect(ompAdapter.launch!.args({ ...config, model: "m-1", thinkingOption: "high" })).toEqual(["--model", "m-1", "--thinking", "high"]);
-  expect(ompAdapter.launch!.args(config)).toEqual([]);
-  expect(ompAdapter.launch!.args({ ...config, model: "m-1" }).join(" ")).not.toContain("--no-extensions");
+it("Pi launch args pass model and thinking and never disable extensions (the companion must load)", () => {
+  expect(piAdapter.launch!.args({ ...config, model: "m-1", thinkingOption: "high" })).toEqual(["--model", "m-1", "--thinking", "high"]);
+  expect(piAdapter.launch!.args(config)).toEqual([]);
+  expect(piAdapter.launch!.args({ ...config, model: "m-1" }).join(" ")).not.toContain("--no-extensions");
 });
 
 // --- P3.5A: configure capability, catalog and dispatch ---------------------------------------

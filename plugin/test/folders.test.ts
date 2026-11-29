@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { expandHome, resolveQuery, splitParent, TYPED_LIMIT } from "../server/folders.js";
 import { herdrFoldersSuggestRpc, herdrWorkspaceCreateRpc, type HerdrTarget } from "../shared/rpc.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
 let fake: FakeHerdr;
@@ -23,10 +23,10 @@ function setup(overrides: Partial<ManagementDeps> = {}) {
   const handlers = new Map<string, Handler>();
   const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: false, autoStartDisabledReason: null };
   registerManagementRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
-    readTarget: async () => ({ target, ompEnabled: true }),
+    readTarget: async () => ({ target, piEnabled: true }),
     ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
-    harnesses: [ompAdapter],
-    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-input.ts" }),
+    harnesses: [piAdapter],
+    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     homedir: () => home,
     ...overrides,
   });
@@ -88,7 +88,7 @@ describe("herdr.folders.suggest", () => {
   it("blank query lists known folders from Herdr only, deduped and capped; Paseo's own workspaces never appear", async () => {
     const pane = (id: string, cwd: string) => ({ pane_id: id, terminal_id: `t-${id}`, workspace_id: "w1", tab_id: "tab", focused: false, cwd, agent_status: "idle", revision: 1 });
     fake.reply("pane.list", { type: "pane_list", panes: [pane("p1", "/work/a"), pane("p2", "/work/b")] });
-    fake.reply("agent.list", { type: "agent_list", agents: [{ terminal_id: "t-p1", name: null, agent: "omp", agent_status: "idle", workspace_id: "w1", tab_id: "tab", pane_id: "p1", focused: false, cwd: "/work/a", revision: 1 }] });
+    fake.reply("agent.list", { type: "agent_list", agents: [{ terminal_id: "t-p1", name: null, agent: "pi", agent_status: "idle", workspace_id: "w1", tab_id: "tab", pane_id: "p1", focused: false, cwd: "/work/a", revision: 1 }] });
     const list = vi.fn(async () => ({ entries: [{ workspaceDirectory: "/work/b" }, { projectRootPath: "/work/c" }, { workspaceDirectory: "/work/d" }] }));
     const r = await setup()("  ", { workspaces: { list } });
     expect(r.resolved).toBeNull();
@@ -121,10 +121,10 @@ describe("herdr.workspace.create with ~", () => {
     fake.handle("workspace.create", (req, s) => s.end(JSON.stringify({ id: req.id, result: { type: "workspace_created", workspace: { workspace_id: "w9" }, tab: { tab_id: "t9" }, root_pane: { pane_id: "p", terminal_id: "tt", workspace_id: "w9", tab_id: "t9" } } }) + "\n"));
     const handlers = new Map<string, Handler>();
     registerManagementRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
-      readTarget: async () => ({ target: { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, ompEnabled: true }),
+      readTarget: async () => ({ target: { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, piEnabled: true }),
       ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
-      harnesses: [ompAdapter], homedir: () => home,
-      companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-input.ts" }),
+      harnesses: [piAdapter], homedir: () => home,
+      companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     });
     const out = await handlers.get(herdrWorkspaceCreateRpc.name)!({ cwd: "~/docs" }, {});
     expect(out).toMatchObject({ label: "docs" });

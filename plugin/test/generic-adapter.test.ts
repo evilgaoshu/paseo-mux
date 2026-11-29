@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
-import { bindingOf } from "../server/binding.js";
+import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { HerdrError } from "../server/herdr/client.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
 import type { HarnessAdapter, HerdrRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
@@ -9,7 +9,7 @@ import { createResolver } from "../server/harness/resolve.js";
 import { harnesses } from "../server/harness/registry.js";
 import { genericAdapter, isShellProcess } from "../server/harness/generic/adapter.js";
 import { openScreenReader, promptRowId, screenRowId } from "../server/harness/generic/screen.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import { processInstanceId } from "../server/harness/process-identity.js";
 
 // Process identity shells out to `ps`; every test drives it through this stub.
@@ -135,9 +135,21 @@ describe("generic adapter", () => {
 
   it("a dedicated adapter wins for its kind; the generic adapter takes the rest", () => {
     const resolver = createResolver(harnesses);
-    expect(resolver.select("omp")).toBe(ompAdapter);
+    expect(resolver.select("pi")).toBe(piAdapter);
     expect(resolver.select("grok")).toBe(genericAdapter);
     expect(resolver.select(null)).toBe(genericAdapter);
+  });
+
+  it("does not reopen a legacy OMP binding through Pi or the generic fallback", () => {
+    const resolver = createResolver(harnesses);
+    const legacy = persistenceOf({
+      ...bindingOf(agentOf(), genericAdapter, null),
+      harness: "omp",
+      sessionRef: { kind: "path", value: "/work/old.jsonl" },
+    });
+    expect(resolver.byId("omp")).toBeUndefined();
+    expect(() => parseBinding(legacy, piAdapter)).toThrow("belongs to another harness");
+    expect(() => parseBinding(legacy, genericAdapter)).toThrow("belongs to another harness");
   });
 
   it("locates a pane-bound transcript only with a live pane", async () => {
@@ -369,7 +381,7 @@ describe("generic adapter in a session", () => {
 
   it("does not drive a pane first seen as a kind another adapter owns", async () => {
     const resolver = createResolver(harnesses);
-    const { session, events, count } = await world({ agent: { agent: "omp" }, routesNewWork: (kind) => resolver.select(kind) === genericAdapter });
+    const { session, events, count } = await world({ agent: { agent: "pi" }, routesNewWork: (kind) => resolver.select(kind) === genericAdapter });
     expect(session.state.outcome).toBe("readonly");
     expect(noticeTitles(events)).toContain("This pane is handled by another provider");
     await session.prompt(prompt("p1"));
@@ -379,7 +391,7 @@ describe("generic adapter in a session", () => {
   it("keeps driving an already-bound pane that Herdr later detects as another kind", async () => {
     const resolver = createResolver(harnesses);
     const { session, agent, events } = await world({ routesNewWork: (kind) => resolver.select(kind) === genericAdapter });
-    agent.agent = "omp";
+    agent.agent = "pi";
     await session.live.reconcile();
     expect(session.state.outcome).toBe("active");
     await session.prompt(prompt("p1"));

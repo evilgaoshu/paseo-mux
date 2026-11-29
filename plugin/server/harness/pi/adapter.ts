@@ -276,6 +276,7 @@ type PiAdapter = HarnessAdapter & {
 export const piAdapter: PiAdapter = {
   id: "pi",
   label: "Pi",
+  icon: "assets/pi-herdr.svg",
   nativeKinds: ["pi"],
   herdrIntegration: "pi",
   matches: (agent) => agent.agent === "pi",

@@ -9,7 +9,7 @@ describe("shell gate epoch", () => {
   });
 
   it("a settings document stored before epochs parses with the gate closed", () => {
-    const stored = herdrSettings.schema.parse({ herdrSocketPath: "", herdrSession: "", enableOmp: true, allowShell: true });
+    const stored = herdrSettings.schema.parse({ herdrSocketPath: "", herdrSession: "", enablePi: true, allowShell: true });
     expect(stored.allowShellEpoch).toBe(0);
     expect(shellGateEpoch(stored)).toBeNull();
   });

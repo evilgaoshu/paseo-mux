@@ -81,7 +81,8 @@ export function foldTranscriptLines(previous: TranscriptSummary, lines: Iterable
     if (entry.type === "session") {
       if (at && !next.sessionStartedAt) next.sessionStartedAt = at;
     } else if (entry.type === "model_change") {
-      const recorded = cleanModel(entry.model);
+      const recorded = typeof entry.provider === "string" && typeof entry.modelId === "string"
+        ? cleanModel(`${entry.provider}/${entry.modelId}`) : null;
       if (recorded) next.model = recorded;
     } else if (entry.type === "message") {
       const message = typeof entry.message === "object" && entry.message !== null ? (entry.message as Record<string, unknown>) : {};

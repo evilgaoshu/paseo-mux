@@ -6,7 +6,7 @@ const MAX_ERROR_CHARS = 300;
 export interface DiagnosticsInput {
   pluginVersion: string;
   target: HerdrTarget;
-  ompEnabled: boolean;
+  piEnabled: boolean;
   herdr: { connected: boolean; version: string | null; autoStarted: boolean; error: string | null };
   companion: CompanionStatus;
   agents: readonly { paneId: string; inputReady: boolean | null }[];
@@ -45,7 +45,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       source: input.target.source,
       autoStart: input.target.autoStart,
     },
-    ompEnabled: input.ompEnabled,
+    piEnabled: input.piEnabled,
     herdr: {
       connected: input.herdr.connected,
       version: input.herdr.version,

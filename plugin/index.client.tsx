@@ -21,7 +21,7 @@ export default function contribute(client: PluginClientContext) {
       id: "open-herdr",
       title: "Open Herdr home",
       icon: "House",
-      keywords: ["herdr", "home", "agents", "omp", "chats", "workspaces", "panes"],
+      keywords: ["herdr", "home", "agents", "pi", "chats", "workspaces", "panes"],
       context: "global",
       onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID }),
     }),

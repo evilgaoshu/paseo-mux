@@ -1,4 +1,4 @@
-import { COMPANION_INSTALL_NAME, COMPANION_INSTALL_STEP, LEGACY_COMPANION_NAME } from "../shared/companion.js";
+import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
 import type { CompanionStatus, Diagnostics, HerdrAgentStatus, HerdrTarget } from "../shared/rpc.js";
 import type { FlatAgent } from "./sort.js";
@@ -382,25 +382,20 @@ export function archiveDuplicatesLabel(count: number): string {
   return `Archive ${count} duplicate ${count === 1 ? "chat" : "chats"}`;
 }
 
-/**
- * Warning for the top of the Herdr screen when the OMP input companion isn't current; null when there is
- * nothing to warn about (current, or OMP turned off). It names the command, never runs it.
- */
-export function companionBanner(companion: CompanionStatus | undefined, ompEnabled: boolean): string | null {
-  if (!companion || !ompEnabled || companion.state === "current") return null;
+/** Warn about the Pi companion while Pi is enabled. */
+export function companionBanner(companion: CompanionStatus | undefined, piEnabled: boolean): string | null {
+  if (!companion || !piEnabled || companion.state === "current") return null;
   const where = companion.path ? ` (${companion.path})` : "";
+  const reload = "then run /reload in Pi or restart it.";
   switch (companion.state) {
     case "missing":
-      return `The OMP input companion isn't installed, so OMP agents open read-only. To install it, ${COMPANION_INSTALL_STEP}, then restart your OMP agents.`;
+      return `The Pi input companion isn't installed, so Pi agents open read-only. To install it, set up Pi, ${COMPANION_INSTALL_STEP}, ${reload}`;
     case "outdated":
-      // Only the pre-rename file is reported by path: it is either alone or next to a current companion (two would be active).
-      return companion.path?.endsWith(LEGACY_COMPANION_NAME)
-        ? `The old OMP input companion ${LEGACY_COMPANION_NAME}${where} is still installed; OMP loads every file in that directory, so it must be replaced by ${COMPANION_INSTALL_NAME}. To fix it, ${COMPANION_INSTALL_STEP}, then restart your OMP agents.`
-        : `The OMP input companion is outdated${where}. To update it, ${COMPANION_INSTALL_STEP}, then restart your OMP agents.`;
+      return `The Pi input companion is outdated${where}. To update it, ${COMPANION_INSTALL_STEP}, ${reload}`;
     case "foreign":
-      return `A file that isn't this plugin's companion is in the way${where}. Inspect it; to replace it, run \`node scripts/install-omp-companion.mjs --force\` from the installed plugin directory, then restart your OMP agents.`;
+      return `A file that isn't this plugin's companion is in the way${where}. Inspect it. To replace it, run \`node scripts/install-pi-companion.mjs --force\` from the installed plugin directory, ${reload}`;
     case "unknown":
-      return "Couldn't check the OMP input companion (for example OMP's extensions directory is unreadable). See Troubleshooting: Companion missing, outdated or foreign.";
+      return "Couldn't check the Pi input companion. See Troubleshooting for help.";
   }
 }
 

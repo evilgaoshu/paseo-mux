@@ -4,7 +4,7 @@ import { comparator, defaultDir, dirLabel, flatAgents, groupAgents, normalizeVie
 
 function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
   return overviewAgentSchema.parse({
-    terminalId: id, paneId: `p-${id}`, name: null, title: id, kind: "omp", harness: "OMP", provider: "herdr-omp", status: "idle",
+    terminalId: id, paneId: `p-${id}`, name: null, title: id, kind: "pi", harness: "Pi", provider: "herdr-pi", status: "idle",
     cwd: "/a", paseoAgentId: null, attachCommand: "x", attach: null, inputReady: null, canRestart: false, ...extra,
   });
 }
@@ -66,7 +66,7 @@ describe("sorting", () => {
     expect(ids(sortAgents(items, "status", "desc"))).toEqual(["a2", "a3", "a1", "b1"]);
   });
   it("ties fall back to Herdr order", () => {
-    const tied = flattenOverview([ws(1, "w", [tab(1, "t", [agent("z", { paneNumber: 2, harness: "OMP" }), agent("y", { paneNumber: 1, harness: "OMP" })])])]);
+    const tied = flattenOverview([ws(1, "w", [tab(1, "t", [agent("z", { paneNumber: 2, harness: "Pi" }), agent("y", { paneNumber: 1, harness: "Pi" })])])]);
     expect(ids(sortAgents(tied, "harness", "asc"))).toEqual(["y", "z"]);
     expect(ids(sortAgents(tied, "harness", "desc"))).toEqual(["y", "z"]);
   });
@@ -116,8 +116,8 @@ describe("grouping", () => {
     expect(status.map((g) => g.workspace.label)).toEqual(["beta", "alpha"]); // blocked b1 leads
   });
   it("ties between cards go to the lower workspace number; empty workspaces come last", () => {
-    const a = ws(3, "c", [tab(1, "t", [agent("c1", { harness: "OMP" })])]);
-    const b = ws(2, "b", [tab(1, "t", [agent("b1", { harness: "OMP" })])]);
+    const a = ws(3, "c", [tab(1, "t", [agent("c1", { harness: "Pi" })])]);
+    const b = ws(2, "b", [tab(1, "t", [agent("b1", { harness: "Pi" })])]);
     const empty = ws(1, "empty", []);
     const groups = groupAgents([a, empty, b], { field: "harness", dir: "asc", grouped: true });
     expect(groups.map((g) => g.workspace.label)).toEqual(["b", "c", "empty"]);

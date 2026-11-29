@@ -48,11 +48,11 @@ export const overviewAgentSchema = z.object({
   name: z.string().nullable(),
   /** Terminal title as reported by Herdr (often the harness prompt plus the conversation title), if any. */
   title: z.string().nullable(),
-  /** Herdr agent kind, e.g. `omp`. */
+  /** Herdr agent kind, e.g. `pi`. */
   kind: z.string().nullable(),
-  /** Harness label when a registered harness owns this kind, e.g. `OMP`; else null. */
+  /** Harness label when a registered harness owns this kind, e.g. `Pi`; else null. */
   harness: z.string().nullable(),
-  /** Paseo provider id when a registered harness owns this kind, e.g. `herdr-omp`; else null. */
+  /** Paseo provider id when a registered harness owns this kind, e.g. `herdr-pi`; else null. */
   provider: z.string().nullable(),
   status: agentStatusSchema,
   cwd: z.string().nullable(),
@@ -142,7 +142,7 @@ export const overviewWorkspaceSchema = z.object({
 export type OverviewWorkspace = z.infer<typeof overviewWorkspaceSchema>;
 
 /**
- * State of the OMP input companion file, from `companionInstallStatus`. `unknown` means the check itself
+ * State of the Pi input companion file, from `piCompanionInstallStatus`. `unknown` means the check itself
  * threw (for example an unreadable extensions directory); `path` is where the check looked, when known.
  */
 export const companionStatusSchema = z.object({
@@ -154,7 +154,7 @@ export type CompanionStatus = z.infer<typeof companionStatusSchema>;
 export const herdrTargetRpc = defineRpc({
   name: "herdr.target",
   input: z.object({}),
-  output: z.object({ target: herdrTargetSchema, ompEnabled: z.boolean() }),
+  output: z.object({ target: herdrTargetSchema, piEnabled: z.boolean() }),
 });
 
 export const herdrOverviewRpc = defineRpc({
@@ -168,10 +168,10 @@ export const herdrOverviewRpc = defineRpc({
   }),
   output: z.object({
     target: herdrTargetSchema,
-    ompEnabled: z.boolean(),
+    piEnabled: z.boolean(),
     connection: connectionSchema,
     /**
-     * OMP input companion install state; the client warns on anything but `current` while OMP is enabled.
+     * Pi input companion install state; the client warns on anything but `current` while Pi is enabled.
      * The server always sends it. The client parses every overview against this schema, so a field the running daemon
      * lacks fails the whole call unless it is optional or defaulted. Only `companion`, `serverNow`, `statePollMs`, each
      * agent's `duplicateChatIds` and each agent's time, pane, model and cache fields are tolerant here (a daemon without
@@ -207,7 +207,7 @@ export const diagnosticsSchema = z.object({
     source: targetSourceSchema,
     autoStart: z.boolean(),
   }),
-  ompEnabled: z.boolean(),
+  piEnabled: z.boolean(),
   herdr: z.object({
     connected: z.boolean(),
     /** Herdr's version from its ping; null when it couldn't be reached. */
@@ -223,7 +223,7 @@ export const diagnosticsSchema = z.object({
     agents: z.number().int(),
     inputReady: z.number().int(),
     readOnly: z.number().int(),
-    /** Agents whose input readiness isn't known (not an OMP agent, or the check failed). */
+    /** Agents whose input readiness isn't known (not a Pi agent, or the check failed). */
     unknown: z.number().int(),
   }),
 });

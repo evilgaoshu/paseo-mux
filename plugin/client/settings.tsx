@@ -122,9 +122,9 @@ function HerdrSettingsForm({ settings, theme }: { settings: Ready; theme: Plugin
     void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
   }, [queryClient]);
 
-  const toggleOmp = useCallback(
-    async (enableOmp: boolean) => {
-      if (await settings.save({ ...settings.values, enableOmp }, settings.revision)) afterSave();
+  const togglePi = useCallback(
+    async (enablePi: boolean) => {
+      if (await settings.save({ ...settings.values, enablePi }, settings.revision)) afterSave();
     },
     [settings, afterSave],
   );
@@ -153,11 +153,11 @@ function HerdrSettingsForm({ settings, theme }: { settings: Ready; theme: Plugin
       <SettingsSection title="Herdr">
         <SettingsCard>
           <SettingsSwitch
-            label="Enable OMP agents"
-            hint="Off: no new OMP discovery, import or launch. Open chats keep working."
-            value={settings.values.enableOmp}
+            label="Enable Pi agents"
+            hint="Off: no new Pi discovery, import or launch. Open chats keep working."
+            value={settings.values.enablePi}
             disabled={settings.saving}
-            onValueChange={toggleOmp}
+            onValueChange={togglePi}
           />
           <SettingsSwitch
             label="Allow shell input"

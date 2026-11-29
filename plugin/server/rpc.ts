@@ -20,15 +20,15 @@ import { type AgentInfo, type PaneProcessInfo, PaneProcessInfoResultSchema, Pane
 import type { ReadyTarget } from "./herdr/target.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harness/resolve.js";
-import { ompSessionsDir } from "./harness/omp/companion-install.js";
+import { piAgentDir } from "./harness/pi/session-path.js";
 import { StateStamper, TranscriptSummaryCache, EMPTY_SUMMARY, cacheInfo, laterIso, pickLastActivity, type TranscriptSummary } from "./activity.js";
 
 export interface ManagementDeps {
   /**
-   * `enabled` gates an adapter's overview presence (defaults to true; `enableOmp` keeps gating
-   * only `omp` until per-adapter settings exist). `ompEnabled` still feeds the client toggle.
+   * `enabled` gates an adapter's overview presence (defaults to true; `enablePi` keeps gating
+   * only `pi` until per-adapter settings exist). `piEnabled` still feeds the client toggle.
    */
-  readTarget(): Promise<{ target: HerdrTarget; ompEnabled: boolean; enabled?(adapterId: string): boolean }>;
+  readTarget(): Promise<{ target: HerdrTarget; piEnabled: boolean; enabled?(adapterId: string): boolean }>;
   ensureReady(target: HerdrTarget): Promise<ReadyTarget>;
   /** Defaults to a fresh `HerdrClient(socketPath).request(...)`. */
   request?(socketPath: string, method: string, params?: object): Promise<unknown>;
@@ -51,7 +51,7 @@ export interface ManagementDeps {
   openSessions?: OpenSessions;
   /** Environment the CLI would resolve its socket with; defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
-  /** Reads the OMP input companion's install state. Required so tests inject a fake and never read the real home. */
+  /** Reads the Pi input companion's install state. Required so tests inject a fake and never read the real home. */
   companionStatus(): Promise<{ state: "current" | "outdated" | "missing" | "foreign"; path: string }>;
   /**
    * How often a server-side loop samples Herdr to stamp status changes (ms). Absent = no loop, so no agent has a
@@ -60,7 +60,7 @@ export interface ManagementDeps {
   statePollMs?: number;
   /**
    * Directories a harness's session files may be read from (the overview reads a session file's times and model). Default:
-   * OMP's `<agent dir>/sessions` for the `omp` adapter and nothing for any other adapter, so a path another pane reports
+   * Pi's `<agent dir>/sessions` for the `pi` adapter and nothing for any other adapter, so a path another pane reports
    * is never read.
    */
   sessionRoots?(adapterId: string): string[];
@@ -283,7 +283,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const now = deps.now ?? Date.now;
   const transcripts = deps.transcripts ?? new TranscriptSummaryCache();
   const stamper = new StateStamper();
-  const sessionRoots = deps.sessionRoots ?? ((adapterId: string) => (adapterId === "omp" ? [ompSessionsDir(deps.env ?? process.env, home())] : []));
+  const sessionRoots = deps.sessionRoots ?? ((adapterId: string) => (adapterId === "pi" ? [join(piAgentDir({ cwd: home(), env: deps.env, home: home() }), "sessions")] : []));
 
   /** One sample of Herdr's agent list for the state-change stamps. Never starts Herdr; a failed sample changes nothing. */
   const sampleStates = async (): Promise<void> => {
@@ -400,8 +400,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     deps.companionStatus().then((status): CompanionStatus => ({ state: status.state, path: status.path }), (): CompanionStatus => ({ state: "unknown" }));
 
   server.handle(herdrTargetRpc, async () => {
-    const { target, ompEnabled } = await deps.readTarget();
-    return { target, ompEnabled };
+    const { target, piEnabled } = await deps.readTarget();
+    return { target, piEnabled };
   });
 
   // Only folders Herdr already uses are offered as known: Paseo's own workspaces are not Herdr's and never leak in here.
@@ -411,7 +411,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   });
 
   server.handle(herdrOverviewRpc, async ({ noAutoStart }, { paseo }) => {
-    const { target, ompEnabled, enabled: enabledFor } = await deps.readTarget();
+    const { target, piEnabled, enabled: enabledFor } = await deps.readTarget();
     if (!noAutoStart) await ensureStatePoll();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const [chatResult, readyResult] = await Promise.allSettled([
@@ -422,7 +422,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const chatError = chatResult.status === "rejected" ? errorMessage(chatResult.reason) : null;
     const companion = await readCompanion();
     const unavailable = (error: unknown) => ({
-      target, ompEnabled, connection: { status: "unavailable" as const, error: errorMessage(error) },
+      target, piEnabled, connection: { status: "unavailable" as const, error: errorMessage(error) },
       companion, workspaces: [], chatError, shellInput: false,
     });
     if (readyResult.status === "rejected") return unavailable(readyResult.reason);
@@ -541,14 +541,14 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
           tabs: overviewTabs,
         };
       });
-      return { target, ompEnabled, connection: { status: "connected" as const, version: ready.version, autoStarted: ready.autoStarted }, companion, shellInput, workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
+      return { target, piEnabled, connection: { status: "connected" as const, version: ready.version, autoStarted: ready.autoStarted }, companion, shellInput, workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
     } catch (error) {
       return unavailable(error);
     }
   });
 
   server.handle(herdrDiagnosticsRpc, async (_input, { paseo }) => {
-    const { target, ompEnabled, enabled: enabledFor } = await deps.readTarget();
+    const { target, piEnabled, enabled: enabledFor } = await deps.readTarget();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const companion = await readCompanion();
     let herdr: DiagnosticsInput["herdr"] = { connected: false, version: null, autoStarted: false, error: null };
@@ -566,7 +566,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     } catch (error) {
       herdr = { ...herdr, error: errorMessage(error) };
     }
-    return buildDiagnostics({ pluginVersion: PLUGIN_VERSION, target, ompEnabled, herdr, companion, agents });
+    return buildDiagnostics({ pluginVersion: PLUGIN_VERSION, target, piEnabled, herdr, companion, agents });
   });
 
   server.handle(herdrDuplicatesArchiveRpc, async ({ terminalId, paneId, ownerId, ids }, { paseo }) => {

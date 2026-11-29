@@ -111,7 +111,7 @@ describe("Pi process identity", () => {
 
   it("refuses other processes, RPC mode and a non-leader", () => {
     for (const shape of [
-      { name: "omp", argv0: "omp" },
+      { name: "other-agent", argv0: "other-agent" },
       { name: "node", argv0: "node", argv: ["node", "/x/server.js", "/opt/bin/pi"] },
       { name: "node", argv0: "node", argv: ["node", "/opt/bin/pi", "--mode", "rpc"] },
       { name: "node", argv0: "pi-rpc" },

@@ -1,10 +1,10 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
-import { ompAdapter } from "./server/harness/omp/adapter.js";
+import { piAdapter } from "./server/harness/pi/adapter.js";
 import { createHerdrProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
-import { companionInstallStatus } from "./server/harness/omp/companion-install.js";
+import { piCompanionInstallStatus } from "./server/harness/pi/companion-install.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
 import { TargetReadiness, defaultTargetReadinessDeps, resolveTarget } from "./server/herdr/target.js";
 import { PaseoHost } from "./server/host.js";
@@ -22,9 +22,9 @@ export default function contribute(server: PluginServerContext) {
   const env = process.env;
   // Adapter routing (F3): one resolver over every registered adapter, shared by providers and RPCs.
   const resolver = createResolver(harnesses);
-  // `enableOmp` keeps gating only the omp adapter; per-adapter toggles wait for a settings wave.
-  const harnessEnabled = (values: { enableOmp: boolean }, adapterId: string): boolean =>
-    adapterId === ompAdapter.id ? values.enableOmp : true;
+  // `enablePi` keeps gating only the Pi adapter; per-adapter toggles wait for a settings wave.
+  const harnessEnabled = (values: { enablePi: boolean }, adapterId: string): boolean =>
+    adapterId === piAdapter.id ? values.enablePi : true;
   const readiness = new TargetReadiness({ ...defaultTargetReadinessDeps(), env: () => env });
   const readSettings = async () => {
     const state = await settings.read();
@@ -37,7 +37,7 @@ export default function contribute(server: PluginServerContext) {
   const shellGate = createShellEpochCache(settings);
   const readTarget = async () => {
     const values = await readSettings();
-    return { target: resolveTarget(values, env), ompEnabled: values.enableOmp, enabled: (adapterId: string) => harnessEnabled(values, adapterId) };
+    return { target: resolveTarget(values, env), piEnabled: values.enablePi, enabled: (adapterId: string) => harnessEnabled(values, adapterId) };
   };
   // Refreshed on every socketPath() call so the sync session hook sees the target that call resolved.
   let herdrSession: string | null = null;
@@ -67,6 +67,6 @@ export default function contribute(server: PluginServerContext) {
       getPaseo: () => host.get(),
     }));
   }
-  const stopRpcs = registerManagementRpcs(server, { statePollMs: STATE_POLL_MS, readTarget, shellEpoch: shellGate.read, ensureReady: (target) => readiness.ensureReady(target), harnesses, boundSessions, openSessions, resolver, companionStatus: () => companionInstallStatus() });
+  const stopRpcs = registerManagementRpcs(server, { statePollMs: STATE_POLL_MS, readTarget, shellEpoch: shellGate.read, ensureReady: (target) => readiness.ensureReady(target), harnesses, boundSessions, openSessions, resolver, companionStatus: () => piCompanionInstallStatus() });
   return () => { shellGate.stop(); stopRpcs(); };
 }

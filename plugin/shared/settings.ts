@@ -3,8 +3,7 @@ import { z } from "zod";
 
 /**
  * Host-scoped plugin settings, shared by the server (registerSettings) and the client (useSettings).
- * The id and the v1 fields predate P3.7; `enableOmp` was added with a default, so stored v1 values
- * still parse and no migration is needed.
+ * Keep the existing settings ID and schema version so old host values still load.
  */
 export const herdrSettings = defineSettings({
   id: "herdr-connection",
@@ -13,8 +12,10 @@ export const herdrSettings = defineSettings({
   schema: z.object({
     herdrSocketPath: z.string().default(""),
     herdrSession: z.string().default(""),
-    /** Off: no new OMP discovery, import or launch. Open chats stay observable and can finish or stop. */
-    enableOmp: z.boolean().default(true),
+    /** Off: no new Pi discovery, import or launch. Open chats stay observable and can finish or stop. */
+    enablePi: z.boolean().optional(),
+    // Read the retired switch only to carry an old opt-out forward.
+    enableOmp: z.boolean().optional(),
     /**
      * Global gate for shell input (default off). Off: every binding is treated as flag-off, persisted ones included, and an
      * open shell conversation freezes. The plugin's own RPCs and bind option never write it; Paseo's generic settings API can,
@@ -30,7 +31,7 @@ export const herdrSettings = defineSettings({
      * or an `allowShell` written without the UI switch) keeps the gate closed.
      */
     allowShellEpoch: z.number().int().nonnegative().default(0),
-  }),
+  }).transform(({ enablePi, enableOmp, ...values }) => ({ ...values, enablePi: enablePi ?? (enableOmp !== false) })),
 });
 
 /** The enable epoch while the shell gate is open (setting on with a nonzero epoch), else null. On with epoch 0 is closed: the UI switch did not write it. */

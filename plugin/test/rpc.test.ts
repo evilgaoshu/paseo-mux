@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decodePluginPersistence, herdrChats, registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 import { herdrAgentRestartRpc, herdrDiagnosticsRpc, herdrDuplicatesArchiveRpc, herdrOverviewRpc, herdrPaneCreateRpc, herdrTargetRpc, herdrWorkspaceCreateRpc, type HerdrTarget } from "../shared/rpc.js";
 import { FakeHerdr } from "./fake-herdr.js";
@@ -23,10 +23,10 @@ function setup(overrides: Partial<ManagementDeps> = {}) {
   const handlers = new Map<string, Handler>();
   const t = target(fake.socketPath);
   registerManagementRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
-    readTarget: async () => ({ target: t, ompEnabled: true }),
+    readTarget: async () => ({ target: t, piEnabled: true }),
     ensureReady: async (x) => ({ target: x, version: "0.9.3", autoStarted: false }),
-    harnesses: [ompAdapter],
-    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-input.ts" }),
+    harnesses: [piAdapter],
+    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     ...overrides,
   });
   return { t, call: (rpc: { name: string }, input: unknown, paseo: unknown = {}) => handlers.get(rpc.name)!(input, { paseo }) };
@@ -42,13 +42,13 @@ function seed() {
     { tab_id: "tab1", workspace_id: "w1", number: 1, label: "one", focused: true, pane_count: 2, agent_status: "working" },
   ] });
   fake.reply("pane.list", { type: "pane_list", panes: [pane("p2", "tab2", "/second"), pane("p1", "tab1", "/first")] });
-  fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", "tab1", "omp", "paseo-abc"), agent("p2", "tab2", "claude", null)] });
+  fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", "tab1", "pi", "paseo-abc"), agent("p2", "tab2", "claude", null)] });
 }
 
 const paseoAgent = (id: string, provider: string, terminalId: string, herdrSession: string | null, extra: object = {}) => ({
   id, provider, archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
-  persistence: { provider, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "omp", herdrSession, terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
+  persistence: { provider, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", herdrSession, terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
   ...extra,
 });
 const list = (entries: unknown[], pages?: unknown[][]) => {
@@ -59,22 +59,22 @@ const list = (entries: unknown[], pages?: unknown[][]) => {
 
 it("herdr.target returns readTarget", async () => {
   const { call, t } = setup();
-  expect(await call(herdrTargetRpc, {})).toEqual({ target: t, ompEnabled: true });
+  expect(await call(herdrTargetRpc, {})).toEqual({ target: t, piEnabled: true });
 });
 
 it("overview builds workspaces/tabs/agents with provider, cwd and paseo binding", async () => {
   seed();
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([
-    paseoAgent("pa1", "herdr-omp", "t-p1", "work"),
-    paseoAgent("pa2", "herdr-omp", "t-p2", "other"),
+    paseoAgent("pa1", "herdr-pi", "t-p1", "work"),
+    paseoAgent("pa2", "herdr-pi", "t-p2", "other"),
   ]));
   expect(result.connection).toEqual({ status: "connected", version: "0.9.3", autoStarted: false });
   const [ws] = result.workspaces;
   expect(ws.cwd).toBe("/first");
   expect(ws.tabs.map((x: any) => x.tabId)).toEqual(["tab1", "tab2"]);
   const [a1] = ws.tabs[0].agents;
-  expect(a1).toMatchObject({ terminalId: "t-p1", name: "paseo-abc", kind: "omp", provider: "herdr-omp", paseoAgentId: "pa1", status: "working" });
+  expect(a1).toMatchObject({ terminalId: "t-p1", name: "paseo-abc", kind: "pi", provider: "herdr-pi", paseoAgentId: "pa1", status: "working" });
   expect(a1.attachCommand).toContain("agent attach");
   expect(a1.attachCommand).toContain("paseo-abc");
   expect(ws.tabs[1].agents[0]).toMatchObject({ kind: "claude", provider: null, paseoAgentId: null });
@@ -97,12 +97,12 @@ it("overview reports unavailable instead of throwing", async () => {
 });
 
 it("herdrChats skips archived, foreign providers, bad persistence; follows pages; reads sessionId fallback", async () => {
-  const p = persistenceOf({ harness: "omp", herdrSession: null, terminalId: "tx", agentName: null, sessionRef: null, cwd: "", submittedMessages: {} });
+  const p = persistenceOf({ harness: "pi", herdrSession: null, terminalId: "tx", agentName: null, sessionRef: null, cwd: "", submittedMessages: {} });
   const chats = await herdrChats(list([], [
-    [paseoAgent("a", "herdr-omp", "t1", "work", { archivedAt: "2026-01-01" }), paseoAgent("b", "claude", "t2", "work"), { id: "c", provider: "herdr-omp", persistence: { provider: "herdr-omp", sessionId: "junk" } }],
-    [{ id: "d", provider: "herdr-omp", archivedAt: null, persistence: { provider: "herdr-omp", sessionId: `plugin:${JSON.stringify(p)}` } }],
-  ]) as never, [ompAdapter]);
-  expect(chats.map((chat) => [chat.agentId, chat.terminalId, chat.harnessId])).toEqual([["d", "tx", "omp"]]);
+    [paseoAgent("a", "herdr-pi", "t1", "work", { archivedAt: "2026-01-01" }), paseoAgent("b", "claude", "t2", "work"), { id: "c", provider: "herdr-pi", persistence: { provider: "herdr-pi", sessionId: "junk" } }],
+    [{ id: "d", provider: "herdr-pi", archivedAt: null, persistence: { provider: "herdr-pi", sessionId: `plugin:${JSON.stringify(p)}` } }],
+  ]) as never, [piAdapter]);
+  expect(chats.map((chat) => [chat.agentId, chat.terminalId, chat.harnessId])).toEqual([["d", "tx", "pi"]]);
 });
 
 it("decodePluginPersistence handles metadata, sessionId and garbage", () => {
@@ -151,7 +151,7 @@ describe("herdr.pane.create", () => {
   it("offers a shell-free `herdr terminal attach` for the new pane, so the client can open it as a Paseo terminal", async () => {
     reply();
     const env = { HOME: "/home/u", XDG_CONFIG_HOME: undefined, PATH: "/bin" };
-    const named = { readTarget: async () => ({ target: target("/home/u/.config/herdr/sessions/work/herdr.sock"), ompEnabled: true }), env, findHerdr: async () => "/usr/bin/herdr" };
+    const named = { readTarget: async () => ({ target: target("/home/u/.config/herdr/sessions/work/herdr.sock"), piEnabled: true }), env, findHerdr: async () => "/usr/bin/herdr" };
     const { call } = setup({ ...named, request: (_socket, method, params) => new HerdrClient(fake.socketPath).request(method, params ?? {}) });
     expect((await call(herdrPaneCreateRpc, { workspaceId: "w1" })).attach).toEqual({ command: "/usr/bin/herdr", args: ["--session", "work", "terminal", "attach", "t-7"] });
   });
@@ -179,7 +179,7 @@ it("overview offers a shell-free attach only when `herdr --session` reaches the 
   const named = "/home/u/.config/herdr/sessions/work/herdr.sock";
   const overview = async (socketPath: string, findHerdr: () => Promise<string | null>) => {
     seed();
-    const { call } = setup({ readTarget: async () => ({ target: target(socketPath), ompEnabled: true }), env, findHerdr,
+    const { call } = setup({ readTarget: async () => ({ target: target(socketPath), piEnabled: true }), env, findHerdr,
       request: (_socket, method, params) => new HerdrClient(fake.socketPath).request(method, params ?? {}) });
     return (await call(herdrOverviewRpc, {}, list([]))).workspaces[0].tabs[0].agents[0];
   };
@@ -191,7 +191,7 @@ it("overview offers a shell-free attach only when `herdr --session` reaches the 
 it("attaches an unnamed agent by pane id, since herdr agent attach can't resolve terminal ids", async () => {
   seed();
   const { call } = setup({ env: { HOME: "/home/u", PATH: "/bin" }, findHerdr: async () => "/usr/bin/herdr",
-    readTarget: async () => ({ target: target("/home/u/.config/herdr/sessions/work/herdr.sock"), ompEnabled: true }),
+    readTarget: async () => ({ target: target("/home/u/.config/herdr/sessions/work/herdr.sock"), piEnabled: true }),
     request: (_socket, method, params) => new HerdrClient(fake.socketPath).request(method, params ?? {}) });
   const unnamed = (await call(herdrOverviewRpc, {}, list([]))).workspaces[0].tabs[1].agents[0];
   expect(unnamed.attachCommand).toBe("herdr --session work agent attach p2");
@@ -200,7 +200,7 @@ it("attaches an unnamed agent by pane id, since herdr agent attach can't resolve
 
 it("reports Herdr unavailable without failing the overview", async () => {
   const { call } = setup({ ensureReady: async () => { throw new Error("Herdr is not running"); } });
-  const result = herdrOverviewRpc.output.parse(await call(herdrOverviewRpc, {}, list([paseoAgent("pa1", "herdr-omp", "t-p1", "work")])));
+  const result = herdrOverviewRpc.output.parse(await call(herdrOverviewRpc, {}, list([paseoAgent("pa1", "herdr-pi", "t-p1", "work")])));
   expect(result).toMatchObject({ connection: { status: "unavailable", error: "Herdr is not running" }, workspaces: [], chatError: null });
 });
 
@@ -208,7 +208,7 @@ it("an overview asked not to auto-start hands ensureReady a connect-only target,
   seed();
   const seen: boolean[] = [];
   const { call } = setup({
-    readTarget: async () => ({ target: { ...target(fake.socketPath), autoStart: true }, ompEnabled: true }),
+    readTarget: async () => ({ target: { ...target(fake.socketPath), autoStart: true }, piEnabled: true }),
     ensureReady: async (x) => { seen.push(x.autoStart); return { target: x, version: "0.9.3", autoStarted: false }; },
   });
   await call(herdrOverviewRpc, {}, list([]));
@@ -222,13 +222,13 @@ it("parses an overview row and a diagnostics report from a daemon that lacks dup
     paseoAgentId: "a", duplicateChatIds: ["x"], attachCommand: "herdr", attach: null, inputReady: null, canRestart: false,
   };
   const overview = herdrOverviewRpc.output.parse({
-    target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, ompEnabled: true,
+    target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, piEnabled: true,
     connection: { status: "connected", version: "0.9.3", autoStarted: false }, chatError: null,
     workspaces: [{ workspaceId: "w", number: 1, label: "w", focused: true, cwd: null, status: "idle", tabs: [{ tabId: "t", number: 1, label: "t", focused: true, status: "idle", agents: [oldRow] }] }],
   });
   expect(overview.workspaces[0]!.tabs[0]!.agents[0]!.duplicateChatIds).toEqual([]);
   const diagnostics = herdrDiagnosticsRpc.output.parse({
-    pluginVersion: "1", target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false }, ompEnabled: true,
+    pluginVersion: "1", target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false }, piEnabled: true,
     herdr: { connected: true, version: "0.9.3", error: null }, companion: { state: "current" }, agents: [], counts: { agents: 0, inputReady: 0, readOnly: 0, unknown: 0 },
   });
   expect(diagnostics.herdr.autoStarted).toBe(false);
@@ -246,9 +246,9 @@ it("reports Herdr unavailable if it disconnects after readiness", async () => {
 it("offers Open chat for the current native conversation when older chats share its terminal", async () => {
   seed();
   const nativeRef = { kind: "path", value: "/sessions/new.jsonl" };
-  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "omp", null), agent_session: { ...nativeRef, source: "herdr:omp", agent: "omp" } }] });
-  const withRef = (id: string, value: string) => paseoAgent(id, "herdr-omp", "t-p1", "work", {
-    persistence: { sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "omp", herdrSession: "work", terminalId: "t-p1", agentName: null, cwd: "/a", sessionRef: { kind: "path", value }, submittedMessages: {} }) } },
+  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { ...nativeRef, source: "herdr:pi", agent: "pi" } }] });
+  const withRef = (id: string, value: string) => paseoAgent(id, "herdr-pi", "t-p1", "work", {
+    persistence: { sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", herdrSession: "work", terminalId: "t-p1", agentName: null, cwd: "/a", sessionRef: { kind: "path", value }, submittedMessages: {} }) } },
   });
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([withRef("current", nativeRef.value), withRef("old", "/sessions/old.jsonl")]));
@@ -256,17 +256,17 @@ it("offers Open chat for the current native conversation when older chats share 
 });
 
 it("counts an arriving reply as recent activity and compares dates across time zones", async () => {
-  const chats = await herdrChats(list([paseoAgent("a", "herdr-omp", "t1", "work", {
+  const chats = await herdrChats(list([paseoAgent("a", "herdr-pi", "t1", "work", {
     lastUserMessageAt: "2026-10-13T09:00:00Z", updatedAt: "2026-10-13T10:00:00Z",
-  })]) as never, [ompAdapter]);
+  })]) as never, [piAdapter]);
   expect(chats[0].lastActivityAt).toBe("2026-10-13T10:00:00Z");
 });
 
 it("flags agents without an input endpoint and offers an in-place restart", async () => {
   seed();
-  fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: 41, foreground_processes: [{ pid: 41, name: "omp" }] } });
-  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "omp", null), agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: "/s.jsonl" } }] });
-  const adapter = { ...ompAdapter, inputReachable: async (pid: number) => pid !== 41 };
+  fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: 41, foreground_processes: [{ pid: 41, name: "pi" }] } });
+  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: "/s.jsonl" } }] });
+  const adapter = { ...piAdapter, inputReachable: async (pid: number) => pid !== 41 };
   const { call } = setup({ harnesses: [adapter] });
   const [row] = (await call(herdrOverviewRpc, {}, list([]))).workspaces[0].tabs[0].agents;
   expect(row).toMatchObject({ inputReady: false, canRestart: true });
@@ -274,7 +274,7 @@ it("flags agents without an input endpoint and offers an in-place restart", asyn
 
 it("restarts through the injected routine and refuses an agent that is gone", async () => {
   seed();
-  const { call } = setup({ restart: async (_deps, adapter) => { expect(adapter.id).toBe("omp"); return { pid: 99 }; } });
+  const { call } = setup({ restart: async (_deps, adapter) => { expect(adapter.id).toBe("pi"); return { pid: 99 }; } });
   expect(await call(herdrAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 99 });
   await expect(call(herdrAgentRestartRpc, { terminalId: "t-gone", paneId: "p9" }, list([]))).rejects.toThrow(/no longer running/);
 });
@@ -291,8 +291,8 @@ it("two live chats on one terminal keep the newest as paseoAgentId and report th
   seed();
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([
-    chatWith("older", "omp", "t-p1", { updatedAt: "2026-10-13T09:00:00Z" }),
-    chatWith("newer", "omp", "t-p1", { updatedAt: "2026-10-13T10:00:00Z" }),
+    chatWith("older", "pi", "t-p1", { updatedAt: "2026-10-13T09:00:00Z" }),
+    chatWith("newer", "pi", "t-p1", { updatedAt: "2026-10-13T10:00:00Z" }),
   ]));
   const [row] = result.workspaces[0].tabs[0].agents;
   expect(row.paseoAgentId).toBe("newer");
@@ -302,9 +302,9 @@ it("two live chats on one terminal keep the newest as paseoAgentId and report th
 
 describe("herdr.duplicates.archive (server compare-and-archive)", () => {
   const chats = () => [
-    chatWith("older", "omp", "t-p1", { updatedAt: "2026-10-13T09:00:00Z" }),
-    chatWith("oldest", "omp", "t-p1", { updatedAt: "2026-10-13T08:00:00Z" }),
-    chatWith("newer", "omp", "t-p1", { updatedAt: "2026-10-13T10:00:00Z" }),
+    chatWith("older", "pi", "t-p1", { updatedAt: "2026-10-13T09:00:00Z" }),
+    chatWith("oldest", "pi", "t-p1", { updatedAt: "2026-10-13T08:00:00Z" }),
+    chatWith("newer", "pi", "t-p1", { updatedAt: "2026-10-13T10:00:00Z" }),
   ];
   function paseoWith(entries: unknown[], failing: string[] = []) {
     const archived: string[] = [];
@@ -332,7 +332,7 @@ describe("herdr.duplicates.archive (server compare-and-archive)", () => {
     seed();
     const { call } = setup();
     // `older` got a reply after the client's fresh check: it is now the newest, so the shown owner `newer` is a duplicate.
-    const entries = [chatWith("older", "omp", "t-p1", { updatedAt: "2026-10-13T11:00:00Z" }), chatWith("oldest", "omp", "t-p1", { updatedAt: "2026-10-13T08:00:00Z" }), chatWith("newer", "omp", "t-p1")];
+    const entries = [chatWith("older", "pi", "t-p1", { updatedAt: "2026-10-13T11:00:00Z" }), chatWith("oldest", "pi", "t-p1", { updatedAt: "2026-10-13T08:00:00Z" }), chatWith("newer", "pi", "t-p1")];
     const paseo = paseoWith(entries);
     expect(await call(herdrDuplicatesArchiveRpc, input(), paseo.api)).toEqual({ skip: "owner-changed", archived: [], failures: [] });
     expect(paseo.archived).toEqual([]);
@@ -341,7 +341,7 @@ describe("herdr.duplicates.archive (server compare-and-archive)", () => {
   it("archives only ids that are still duplicates of this terminal, never the owner or another terminal's chat", async () => {
     seed();
     const { call } = setup();
-    const paseo = paseoWith([...chats(), chatWith("other-terminal", "omp", "t-p2")]);
+    const paseo = paseoWith([...chats(), chatWith("other-terminal", "pi", "t-p2")]);
     expect(await call(herdrDuplicatesArchiveRpc, input({ ids: ["older", "newer", "other-terminal", "gone"] }), paseo.api)).toEqual({ skip: null, archived: ["older"], failures: [] });
     expect(await call(herdrDuplicatesArchiveRpc, input({ ids: ["newer", "gone"] }), paseo.api)).toEqual({ skip: "none-left", archived: [], failures: [] });
     expect(paseo.archived).toEqual(["older"]);
@@ -351,7 +351,7 @@ describe("herdr.duplicates.archive (server compare-and-archive)", () => {
     seed();
     const { call } = setup();
     // `newer` appears on both pages, as when the list order shifts while paging; the older copy has a stale timestamp.
-    const pages = [[...chats().slice(0, 2), chatWith("newer", "omp", "t-p1", { updatedAt: "2026-10-13T07:00:00Z" })], [chats()[2]!]];
+    const pages = [[...chats().slice(0, 2), chatWith("newer", "pi", "t-p1", { updatedAt: "2026-10-13T07:00:00Z" })], [chats()[2]!]];
     const archived: string[] = [];
     const api = { agents: {
       list: async (q: { page?: { cursor?: string } }) => {
@@ -362,7 +362,7 @@ describe("herdr.duplicates.archive (server compare-and-archive)", () => {
     } };
     expect(await call(herdrDuplicatesArchiveRpc, input({ ids: ["newer", "older", "oldest"] }), api)).toEqual({ skip: null, archived: ["older", "oldest"], failures: [] });
     expect(archived).toEqual(["older", "oldest"]);
-    const deduped = await herdrChats({ agents: { ...api.agents, list: api.agents.list } } as never, [ompAdapter]);
+    const deduped = await herdrChats({ agents: { ...api.agents, list: api.agents.list } } as never, [piAdapter]);
     expect(deduped.filter((chat) => chat.agentId === "newer")).toHaveLength(1);
     expect(deduped.find((chat) => chat.agentId === "newer")!.lastActivityAt).toBe("2026-10-13T10:00:00Z");
   });
@@ -392,7 +392,7 @@ describe("herdr.duplicates.archive (server compare-and-archive)", () => {
     seed();
     const seen: boolean[] = [];
     const { call } = setup({
-      readTarget: async () => ({ target: { ...target(fake.socketPath), autoStart: true }, ompEnabled: true }),
+      readTarget: async () => ({ target: { ...target(fake.socketPath), autoStart: true }, piEnabled: true }),
       ensureReady: async (x) => { seen.push(x.autoStart); return { target: x, version: "0.9.3", autoStarted: false }; },
     });
     const paseo = paseoWith(chats());
@@ -438,7 +438,7 @@ it("the restart RPC refuses a disabled adapter before restarting anything", asyn
   seed();
   let restarted = false;
   const { call } = setup({
-    readTarget: async () => ({ target: target(fake.socketPath), ompEnabled: false, enabled: (adapterId: string) => adapterId !== "omp" }),
+    readTarget: async () => ({ target: target(fake.socketPath), piEnabled: false, enabled: (adapterId: string) => adapterId !== "pi" }),
     restart: async () => { restarted = true; return { pid: 1 }; },
   });
   await expect(call(herdrAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).rejects.toThrow(/turned off in the Herdr plugin settings/);
@@ -510,9 +510,9 @@ it("a pane-mode chat that never bound a process stays live and costs no process 
 it("overview reports the companion state, including when the check fails or Herdr is unavailable", async () => {
   seed();
   const states = [
-    { state: "missing", path: "/fake/ext/paseo4herdr-input.ts" },
+    { state: "missing", path: "/fake/ext/paseo4herdr-pi-input.ts" },
     { state: "outdated", path: "/fake/ext/paseo-herdr-input.ts" },
-    { state: "foreign", path: "/fake/ext/paseo4herdr-input.ts" },
+    { state: "foreign", path: "/fake/ext/paseo4herdr-pi-input.ts" },
   ] as const;
   for (const status of states) {
     const { call } = setup({ companionStatus: async () => status });
@@ -528,7 +528,7 @@ it("overview reports the companion state, including when the check fails or Herd
 });
 
 it("overview schema requires a known companion state when one is sent, and accepts a response from a daemon that sends none", () => {
-  const base = { target: target("/s"), ompEnabled: true, connection: { status: "unavailable", error: "x" }, workspaces: [], chatError: null };
+  const base = { target: target("/s"), piEnabled: true, connection: { status: "unavailable", error: "x" }, workspaces: [], chatError: null };
   expect(herdrOverviewRpc.output.safeParse({ ...base, companion: { state: "current" } }).success).toBe(true);
   expect(herdrOverviewRpc.output.safeParse({ ...base, companion: { state: "broken" } }).success).toBe(false);
   expect(herdrOverviewRpc.output.safeParse(base).success).toBe(true);

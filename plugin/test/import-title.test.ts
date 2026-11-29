@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/
 import { discoverSessions } from "../server/discovery.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { ompAdapter } from "../server/harness/omp/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter, HerdrRequestFn } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/herdr/schema.js";
 import { chatTitle } from "../shared/labels.js";
@@ -124,34 +124,37 @@ describe("herdr-generic import title", () => {
   });
 });
 
-describe("herdr-omp import title", () => {
-  async function ompWith(rows: object[]) {
+describe("herdr-pi import title", () => {
+  const timestamp = "2026-11-01T00:00:00.000Z";
+  const title = { type: "session_info", id: "title", parentId: null, timestamp, name: "Fix the tests" };
+
+  async function piWith(entries: object[]) {
     const dir = await mkdtemp(join(tmpdir(), "herdr-title-"));
     dirs.push(dir);
-    const path = join(dir, "session.jsonl");
+    const path = join(await realpath(dir), "session.jsonl");
+    const rows = [{ type: "session", version: 3, id: "pi-session", cwd: "/work", timestamp }, ...entries];
     await writeFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
-    const adapter: HarnessAdapter = { ...ompAdapter,
-      resolveTranscript: async () => ({ path, nativeSessionKey: "k" }),
+    const adapter: HarnessAdapter = { ...piAdapter,
       inspectInput: async ({ pid }) => ({ pid, instanceId: "i" }) };
-    const agent = pane({ agent: "omp", agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: path } });
+    const agent = pane({ agent: "pi", agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: path } });
     return { adapter, agent };
   }
 
   it("titles an empty conversation from the transcript title", async () => {
-    const { adapter, agent } = await ompWith([{ type: "title", title: "Fix the tests" }]);
+    const { adapter, agent } = await piWith([title]);
     const events = await open(adapter, bindingOf(agent, adapter, null), [agent]);
     expect(userRows(events)).toEqual([`Fix the tests\n${NOTE}`]);
   });
 
   it("titles an empty, untitled conversation from its pane", async () => {
-    const { adapter, agent } = await ompWith([]);
-    expect(tabTitle(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toBe("OMP · pane w3N:p1");
+    const { adapter, agent } = await piWith([]);
+    expect(tabTitle(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toBe("Pi · pane w3N:p1");
   });
 
   it("adds no row when the history has a user message: Paseo titles the chat from it", async () => {
-    const { adapter, agent } = await ompWith([
-      { type: "title", title: "Fix the tests" },
-      { type: "message", id: "a", parentId: null, timestamp: "2026-11-01T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "make the tests pass" }] } },
+    const { adapter, agent } = await piWith([
+      title,
+      { type: "message", id: "a", parentId: title.id, timestamp, message: { role: "user", content: [{ type: "text", text: "make the tests pass" }] } },
     ]);
     expect(userRows(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toEqual(["make the tests pass"]);
   });
@@ -159,17 +162,17 @@ describe("herdr-omp import title", () => {
 
 describe("chatTitle", () => {
   it("prefers terminal title, then transcript title, then agent name, then the pane", () => {
-    const base = { harnessLabel: "OMP", paneId: "w2:p1" };
+    const base = { harnessLabel: "Pi", paneId: "w2:p1" };
     expect(chatTitle({ ...base, terminalTitle: "π > Fix tests", transcriptTitle: "t", agentName: "n" })).toBe("Fix tests");
     expect(chatTitle({ ...base, terminalTitle: "  ", transcriptTitle: "t", agentName: "n" })).toBe("t");
     expect(chatTitle({ ...base, agentName: "n" })).toBe("n");
-    expect(chatTitle(base)).toBe("OMP · pane w2:p1");
-    expect(chatTitle({ harnessLabel: "OMP" })).toBe("OMP agent");
+    expect(chatTitle(base)).toBe("Pi · pane w2:p1");
+    expect(chatTitle({ harnessLabel: "Pi" })).toBe("Pi agent");
   });
 
   it("is one clean line and strips bidi and zero-width characters", () => {
-    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\u001b\u0007\n a\r\nb\u2028c " })).toBe("a b c");
-    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\ufeff\u202eFix\u200b \u2066tests\u2069" })).toBe("Fix tests");
-    expect(chatTitle({ harnessLabel: "OMP", terminalTitle: "\u0007\u200b\u202e\n" })).toBe("OMP agent");
+    expect(chatTitle({ harnessLabel: "Pi", terminalTitle: "\u001b\u0007\n a\r\nb\u2028c " })).toBe("a b c");
+    expect(chatTitle({ harnessLabel: "Pi", terminalTitle: "\ufeff\u202eFix\u200b \u2066tests\u2069" })).toBe("Fix tests");
+    expect(chatTitle({ harnessLabel: "Pi", terminalTitle: "\u0007\u200b\u202e\n" })).toBe("Pi agent");
   });
 });

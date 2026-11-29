@@ -7,8 +7,8 @@ import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
- * V2: Stop sent almost immediately after a prompt. OMP aborts its turn right after writing the user entry, so the
- * transcript shows user + aborted assistant. Whatever point the interrupt lands at (submit still in flight, submit done
+ * V2: Stop arrives almost immediately after a prompt. The harness may write the user entry
+ * followed by an aborted assistant entry. Whatever point the interrupt lands at (submit still in flight, submit done
  * but no user entry yet, user entry present but no abort yet), the Paseo turn must end exactly once and the next prompt
  * must be admitted once the agent is idle.
  */

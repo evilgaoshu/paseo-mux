@@ -10,15 +10,15 @@ import { HerdrClient, checkHerdrStatus, type SubscriptionEventEnvelope, type Her
 const AGENT = {
   terminal_id: "term-1",
   name: "demo",
-  agent: "omp",
+  agent: "pi",
   title: "Demo",
   terminal_title: null,
   terminal_title_stripped: null,
-  display_agent: "omp",
+  display_agent: "pi",
   agent_status: "idle",
   state_labels: {},
   tokens: {},
-  agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: "/tmp/s.jsonl" },
+  agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: "/tmp/s.jsonl" },
   workspace_id: "w1",
   tab_id: "t1",
   pane_id: "pane-1",
@@ -473,19 +473,19 @@ describe("checkHerdrStatus", () => {
   it("reports available when version is current and integration is installed", async () => {
     fake = await FakeHerdr.create();
     fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "omp", label: "omp", command: "omp", available: true, state: "current" }] });
+    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "pi", label: "pi", command: "pi", available: true, state: "current" }] });
     const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "omp")).resolves.toEqual({ available: true });
+    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({ available: true });
   });
 
   it("reports outdated integration as available with a diagnostic", async () => {
     fake = await FakeHerdr.create();
     fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "omp", label: "omp", command: "omp", available: true, state: "outdated" }] });
+    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "pi", label: "pi", command: "pi", available: true, state: "outdated" }] });
     const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "omp")).resolves.toEqual({
+    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
       available: true,
-      diagnostic: 'Herdr integration "omp" is outdated; reinstall with herdr integration install omp',
+      diagnostic: 'Herdr integration "pi" is outdated; reinstall with herdr integration install pi',
     });
   });
 
@@ -494,9 +494,9 @@ describe("checkHerdrStatus", () => {
     fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
     fake.reply("integration.list", { type: "integration_list", integrations: [] });
     const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "omp")).resolves.toEqual({
+    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
       available: false,
-      diagnostic: 'Herdr integration "omp" is not installed (herdr integration install omp)',
+      diagnostic: 'Herdr integration "pi" is not installed (herdr integration install pi)',
     });
   });
 
@@ -512,7 +512,7 @@ describe("checkHerdrStatus", () => {
     fake = await FakeHerdr.create();
     fake.reply("ping", { type: "pong", version: "0.9.2", protocol: 21 });
     const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "omp")).resolves.toEqual({
+    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
       available: false,
       diagnostic: "Herdr 0.9.3 or newer required",
     });
@@ -520,7 +520,7 @@ describe("checkHerdrStatus", () => {
 
   it("reports unavailable when the server is not running", async () => {
     const client = new HerdrClient("/nonexistent/herdr.sock");
-    const result = await checkHerdrStatus(client, "omp");
+    const result = await checkHerdrStatus(client, "pi");
     expect(result.available).toBe(false);
     expect(result.diagnostic).toContain("Herdr not running");
   });

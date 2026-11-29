@@ -63,13 +63,13 @@ describe("client helpers", () => {
 });
 
 describe("agentLabel", () => {
-  const base = { title: null, name: null, kind: "omp", terminalId: "term_1" };
+  const base = { title: null, name: null, kind: "pi", terminalId: "term_1" };
   it("prefers the terminal title without its prompt glyph", () => {
     expect(agentLabel({ ...base, title: "π > What can you do" })).toBe("What can you do");
   });
   it("falls back to name, kind, then terminal id", () => {
     expect(agentLabel({ ...base, title: "π > ", name: "paseo-abc123" })).toBe("paseo-abc123");
-    expect(agentLabel(base)).toBe("omp");
+    expect(agentLabel(base)).toBe("pi");
     expect(agentLabel({ ...base, kind: null })).toBe("term_1");
   });
   it("archives only the duplicates, never the row's primary chat", () => {
@@ -133,9 +133,9 @@ describe("agentLabel", () => {
     expect(archiveDuplicatesLabel(1)).toBe("Archive 1 duplicate chat");
     expect(archiveDuplicatesLabel(3)).toBe("Archive 3 duplicate chats");
   });
-  it("shows no companion banner when current or when OMP is off", () => {
-    expect(companionBanner({ state: "current", path: "/e/paseo4herdr-input.ts" }, true)).toBeNull();
-    expect(companionBanner({ state: "missing", path: "/e/paseo4herdr-input.ts" }, false)).toBeNull();
+  it("shows no companion banner when current or when Pi is off", () => {
+    expect(companionBanner({ state: "current", path: "/e/paseo4herdr-pi-input.ts" }, true)).toBeNull();
+    expect(companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, false)).toBeNull();
   });
   it("shows no companion banner when the daemon sent no companion state", () => {
     expect(companionBanner(undefined, true)).toBeNull();
@@ -143,25 +143,18 @@ describe("agentLabel", () => {
   });
   it("words the companion banner per state and names the fix command", () => {
     const fix = "paseo plugin update herdr-harness";
-    const script = "node scripts/install-omp-companion.mjs";
-    const missing = companionBanner({ state: "missing", path: "/e/paseo4herdr-input.ts" }, true)!;
+    const script = "node scripts/install-pi-companion.mjs";
+    const missing = companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
     expect(missing).toContain("isn't installed");
     expect(missing).toContain(fix);
     expect(missing).toContain(script);
-    const outdated = companionBanner({ state: "outdated", path: "/e/paseo4herdr-input.ts" }, true)!;
-    expect(outdated).toContain("is outdated (/e/paseo4herdr-input.ts)");
+    const outdated = companionBanner({ state: "outdated", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
+    expect(outdated).toContain("is outdated (/e/paseo4herdr-pi-input.ts)");
     expect(outdated).toContain(fix);
-    const foreign = companionBanner({ state: "foreign", path: "/e/paseo4herdr-input.ts" }, true)!;
-    expect(foreign).toContain("/e/paseo4herdr-input.ts");
+    const foreign = companionBanner({ state: "foreign", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
+    expect(foreign).toContain("/e/paseo4herdr-pi-input.ts");
     expect(foreign).toContain(`${script} --force`);
     expect(companionBanner({ state: "unknown" }, true)).toContain("Couldn't check");
-  });
-  it("explains the two-companion outdated case that points at the legacy file", () => {
-    const text = companionBanner({ state: "outdated", path: "/e/paseo-herdr-input.ts" }, true)!;
-    expect(text).toContain("old OMP input companion paseo-herdr-input.ts (/e/paseo-herdr-input.ts)");
-    expect(text).toContain("paseo4herdr-input.ts");
-    expect(text).toContain("paseo plugin update herdr-harness");
-    expect(text).not.toContain("is outdated");
   });
 });
 
@@ -203,7 +196,7 @@ import type { FlatAgent } from "../client/sort.js";
 
 const flat = (extra: object = {}, id = "t1", where: Partial<Pick<FlatAgent, "workspace" | "tab" | "tabPanes">> = {}): FlatAgent => ({
   agent: overviewAgentSchema.parse({
-    terminalId: id, paneId: `w1:${id}`, name: null, title: id, kind: "omp", harness: "OMP", provider: "herdr-omp", status: "idle", cwd: "/repo",
+    terminalId: id, paneId: `w1:${id}`, name: null, title: id, kind: "pi", harness: "Pi", provider: "herdr-pi", status: "idle", cwd: "/repo",
     paseoAgentId: null, attachCommand: "herdr agent attach x", attach: { command: "/bin/herdr", args: ["agent", "attach", "x"] }, inputReady: null, canRestart: false, paneNumber: 1, ...extra,
   }),
   workspace: { id: "w1", number: 1, label: "alpha-api", cwd: "/repo" },
@@ -328,8 +321,8 @@ describe("compact/expanded view helpers and setting", () => {
   it("announces read-only input state in agentSpeech only when inputReady is false", () => {
     const hidden = { kind: "hidden" } as const;
     const now = Date.parse("2026-11-28T12:00:00Z");
-    expect(agentSpeech(flat({ inputReady: false }), "Old OMP", hidden, now)).toContain("read-only, input unavailable");
-    expect(agentSpeech(flat({ inputReady: true }), "Live OMP", hidden, now)).not.toContain("read-only");
+    expect(agentSpeech(flat({ inputReady: false }), "Old Pi", hidden, now)).toContain("read-only, input unavailable");
+    expect(agentSpeech(flat({ inputReady: true }), "Live Pi", hidden, now)).not.toContain("read-only");
     expect(agentSpeech(flat({ inputReady: null }), "Shell", hidden, now)).not.toContain("read-only");
   });
 });
