@@ -18,7 +18,7 @@ describe("Pi cutover", () => {
     expect(herdrSettings.schema.parse(values)).toEqual(values);
   });
 
-  it("registers Pi and Generic with the Pi picker icon and no retired provider", () => {
+  it("registers Pi, Claude Code, Codex, Antigravity and Generic with the Pi picker icon and no retired provider", () => {
     const registerProvider = vi.fn();
     const stop = contribute({
       registerProvider,
@@ -27,8 +27,14 @@ describe("Pi cutover", () => {
       on: vi.fn(),
     } as unknown as PluginServerContext);
     try {
-      expect(registerProvider.mock.calls.map(([provider]) => provider.id)).toEqual(["herdr-pi", "herdr-generic"]);
-      expect(registerProvider.mock.calls[0][0]).toMatchObject({ label: "Pi (Herdr)", icon: "assets/pi-herdr.svg" });
+      expect(registerProvider.mock.calls.map(([provider]) => provider.id)).toEqual([
+        "herdr-pi",
+        "herdr-claude",
+        "herdr-codex",
+        "herdr-agy",
+        "herdr-generic",
+      ]);
+      expect(registerProvider.mock.calls[0][0]).toMatchObject({ label: "Pi (Mux)", icon: "assets/pi-herdr.svg" });
       expect(getHarness("omp")).toBeUndefined();
     } finally {
       stop();

@@ -149,6 +149,9 @@ export class TurnTracker {
     if (!this.modePinned) this.mode = mode;
   }
 
+  /** Current turn-evidence mode (`"transcript"`, `"status"`, or `"process"`). */
+  get evidenceMode(): TurnEvidence { return this.mode; }
+
   /**
    * Switch the evidence mode of a tracker with no turn in flight. The session uses it to move a binding between
    * Herdr status evidence and shell process evidence; an open turn keeps the mode it began under.

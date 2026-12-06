@@ -10,7 +10,7 @@ const agentInfo = (over: object = {}) => ({ terminal_id: "t1", name: null, agent
 const proc = (pid: number, name: string, argv0?: string) => ({ type: "pane_process_info", process_info: { pane_id: "w1:p1", foreground_process_group_id: pid, foreground_processes: [{ pid, name, argv0 }] } });
 
 /** Scripted Herdr: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
-function rig(options: { name?: string; status?: string; exits?: boolean; startErrors?: Error[]; restartedRef?: typeof SESSION; ready?: boolean; kind?: string } = {}) {
+function rig(options: { name?: string; status?: string; exits?: boolean; startErrors?: Error[]; restartedRef?: typeof SESSION | null; ready?: boolean; kind?: string } = {}) {
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const signals: number[] = [];
   let phase: "old" | "shell" | "new" = "old";
@@ -23,7 +23,7 @@ function rig(options: { name?: string; status?: string; exits?: boolean; startEr
     request: async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "agent.list") return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
-        ...(phase === "new" ? { agent_session: options.restartedRef ?? SESSION, interactive_ready: options.ready ?? true } : {}),
+        ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
         agent_status: phase === "old" ? options.status ?? "idle" : "idle" })] };
       if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? proc(5, "zsh") : proc(20, "node", "pi");
       if (method === "agent.start") {
@@ -120,4 +120,20 @@ it("refuses an agent that moved panes or has no saved session", async () => {
     ? { type: "agent_list", agents: [agentInfo({ agent_session: null })] } : request(method, params);
   await expect(restartAgent(noSession.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/no saved session/);
   expect(noSession.signals).toEqual([]);
+});
+
+it("allows null restarted agent_session for sessionRefTiming='lazy' adapters while rejecting mismatched non-null refs and non-lazy null refs", async () => {
+  const lazyAdapter = { ...piAdapter, sessionRefTiming: "lazy" as const };
+
+  // Lazy adapter: restarted agent_session stays null (e.g. PreInvocation-only hook) -> succeeds once process & inspectInput verify.
+  const lazyNull = rig({ restartedRef: null });
+  await expect(restartAgent(lazyNull.deps, lazyAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+
+  // Lazy adapter: restarted agent_session is non-null but different -> still rejected.
+  const lazyMismatch = rig({ restartedRef: { ...SESSION, value: "/s/other.jsonl" } });
+  await expect(restartAgent(lazyMismatch.deps, lazyAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
+
+  // Immediate (non-lazy) adapter: restarted agent_session null -> still rejected.
+  const immediateNull = rig({ restartedRef: null });
+  await expect(restartAgent(immediateNull.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
 });

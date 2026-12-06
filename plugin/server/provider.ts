@@ -9,6 +9,7 @@ import {
 import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { HerdrClient, checkHerdrStatus, type SubscriptionDescriptor } from "./herdr/client.js";
+import type { PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./herdr/targets.js";
 import type { AgentInfo } from "./herdr/schema.js";
 import { bindingOf, parseBinding, type Binding } from "./binding.js";
@@ -23,6 +24,8 @@ import { HERDR_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { ShellGate } from "../shared/settings.js";
 
 export interface ProviderHooks {
+  /** Optional factory for the backend client (e.g. composite Herdr + tmux); defaults to `new HerdrClient(await getSocketPath())`. */
+  createClient?: () => Promise<PaneBackendClient>;
   /** Optional hook to stamp the resolved Herdr session name into persistence. */
   getHerdrSession?: () => string | null;
   /**
@@ -46,9 +49,21 @@ export interface ProviderHooks {
   shellEpochNow?: () => ShellGate;
   /** The Paseo API handle captured from a lifecycle hook (null until one has fired). */
   getPaseo?: () => PermissionResponder | null;
+  /**
+   * When true, `session.open` with no persistence, no `herdrBind`, and no `PASEO_AGENT_ID` in `config.env`
+   * is treated as a Paseo 0.19+ `listDraftControls` probe and returns an empty ready session without launching a terminal.
+   */
+  ignoreDraftControlsProbe?: boolean;
   /** Tests: replaces the real timer between approval polls. */
   approvalSleep?: SessionDeps["approvalSleep"];
 }
+
+/** Paseo 0.19+ optional protocol capabilities absent from @getpaseo/plugin@0.11.2 types. */
+const CAN_STOP_RUNTIME_CAPABILITY = "session.can_stop_runtime";
+const SESSION_METRICS_CAPABILITY = "session.metrics";
+const EXTRA_PROTOCOL_CAPABILITIES = [CAN_STOP_RUNTIME_CAPABILITY, SESSION_METRICS_CAPABILITY] as const;
+type CanStopRuntimeInput = { type: typeof CAN_STOP_RUNTIME_CAPABILITY; requestId: string; sessionId: string };
+type CanStopRuntimeEvent = { type: typeof CAN_STOP_RUNTIME_CAPABILITY; requestId: string; sessionId: string; canStop: boolean };
 
 const BindOptionSchema = z.object({ terminalId: z.string().min(1), paneId: z.string().optional(),
   /** Opt this binding into shell input: prompt text may run as commands in a plain shell pane. Default false. */
@@ -59,14 +74,15 @@ export function createHerdrProvider(
   getSocketPath: () => Promise<string>,
   hooks: ProviderHooks = {},
 ): ProviderRegistration {
-  const client = async () => new HerdrClient(await getSocketPath());
+  const client = async (): Promise<PaneBackendClient> =>
+    hooks.createClient ? hooks.createClient() : new HerdrClient(await getSocketPath());
   const resolver = hooks.resolver ?? createResolver([adapter]);
   // The model list is install-wide, so it outlives connections.
   const modelCache = new ModelCache();
   return {
     id: `herdr-${adapter.id}`,
-    label: `${adapter.label} (Herdr)`,
-    description: `Chat with an existing Herdr-managed ${adapter.label} agent`,
+    label: `${adapter.label} (Mux)`,
+    description: `Chat with an existing ${adapter.label} agent in herdr-core, Rex, or tmux`,
     ...(adapter.icon ? { icon: adapter.icon } : {}),
     async status() {
       try {
@@ -86,7 +102,17 @@ export function createHerdrProvider(
     },
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
-      const capabilities = negotiateProviderCapabilities(request.capabilities, capabilitiesFor(adapter));
+      const supportedCapabilities = capabilitiesFor(adapter);
+      const negotiated = negotiateProviderCapabilities(request.capabilities, supportedCapabilities);
+      const capabilities: readonly string[] = [
+        ...negotiated,
+        ...EXTRA_PROTOCOL_CAPABILITIES.filter(
+          (cap) =>
+            request.capabilities.includes(cap) &&
+            supportedCapabilities.includes(cap) &&
+            !(negotiated as readonly string[]).includes(cap),
+        ),
+      ];
       const listeners = new Set<(event: ProviderEvent) => void>();
       const sessions = new Map<string, HerdrHarnessSession>();
       const claims = new Map<HerdrHarnessSession, () => void>();
@@ -97,7 +123,7 @@ export function createHerdrProvider(
       // operations only and never moves an open chat to another Herdr daemon (P3.7A).
       const sessionDeps = async (): Promise<SessionDeps & { socketPath: string }> => {
         const socketPath = await getSocketPath();
-        const herdr = new HerdrClient(socketPath);
+        const herdr = await client();
         const herdrSession = hooks.getHerdrSession?.() ?? null;
         const request: SessionDeps["request"] = (method, params = {}, options) => herdr.request(method, params, options);
         return {
@@ -108,6 +134,7 @@ export function createHerdrProvider(
           subscribe: async (subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }) => herdr.subscribe(subscriptions, options),
           emit,
           modelCache,
+          negotiatedCapabilities: capabilities,
           ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
           ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
           getHerdrSession: () => herdrSession,
@@ -158,6 +185,19 @@ export function createHerdrProvider(
 
       const dispatch = async (input: ProviderInput): Promise<void> => {
         if (closed) return;
+        if ((input as ProviderInput | CanStopRuntimeInput).type === CAN_STOP_RUNTIME_CAPABILITY) {
+          const req = input as unknown as CanStopRuntimeInput;
+          const session = sessions.get(req.sessionId);
+          const canStop = !session || session.isAborted || session.state.outcome !== "active";
+          const reply: CanStopRuntimeEvent = {
+            type: CAN_STOP_RUNTIME_CAPABILITY,
+            requestId: req.requestId,
+            sessionId: req.sessionId,
+            canStop,
+          };
+          emit(reply as unknown as ProviderEvent);
+          return;
+        }
         switch (input.type) {
           case "catalog": {
             if (modelCache.stale) {
@@ -247,18 +287,55 @@ export function createHerdrProvider(
                 }
                 return;
               }
+              // Paseo 0.19+ `listDraftControls()` calls `session.open` with no persistence, no `herdrBind`, and
+              // `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session controls
+              // before closing immediately. Answer with an empty ready probe session instead of launching a real terminal!
+              if (hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
+                emit({
+                  type: "session.opened",
+                  requestId: input.requestId,
+                  sessionId: input.sessionId,
+                  restoration: "core",
+                  capabilities,
+                  cwd: input.config.cwd,
+                });
+                emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+                return;
+              }
               // An adapter without a launch spec is import/bind only; refuse before the companion
               // check or any Herdr I/O, so nothing is started on its behalf.
               if (!adapter.launch) {
                 throw new Error(`${adapter.label} agents can't be started from Paseo; start one in a Herdr terminal and import it instead.`);
               }
-              // A created agent without the input companion would be read-only at once; refuse before launching.
+              // A created agent on legacy Herdr without the input companion would be read-only at once; refuse before launching.
+              // On herdr-core / tmux, adapters fall back to backend prompt delivery so launching without a companion still works.
               let companion: { ok: boolean; diagnostic?: string } | undefined;
               try { companion = await adapter.inputCompanionStatus?.(); }
               catch (error) { companion = { ok: false, diagnostic: `Input companion check failed: ${String(error)}` }; }
               if (closed) return;
               if (companion && !companion.ok) {
-                throw new Error(companion.diagnostic ?? `The ${adapter.label} input companion is not installed`);
+                let backendAllowsNoCompanion = false;
+                if (hooks.createClient) {
+                  try {
+                    const pong = await (await client()).ping();
+                    const caps = pong.capabilities && typeof pong.capabilities === "object"
+                      ? (pong.capabilities as { backend?: unknown; availableBackends?: unknown })
+                      : undefined;
+                    const available = Array.isArray(caps?.availableBackends) ? caps.availableBackends : [];
+                    backendAllowsNoCompanion =
+                      caps?.backend === "herdr-core" ||
+                      caps?.backend === "tmux" ||
+                      caps?.backend === "rex" ||
+                      available.includes("herdr-core") ||
+                      available.includes("tmux") ||
+                      available.includes("rex");
+                  } catch {
+                    backendAllowsNoCompanion = false;
+                  }
+                }
+                if (!backendAllowsNoCompanion) {
+                  throw new Error(companion.diagnostic ?? `The ${adapter.label} input companion is not installed`);
+                }
               }
               const deps = await sessionDeps();
               if (closed) return;

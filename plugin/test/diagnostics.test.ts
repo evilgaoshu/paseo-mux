@@ -17,8 +17,10 @@ beforeEach(async () => { fake = await FakeHerdr.create(); dir = await mkdtemp(jo
 afterEach(async () => { await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
 const TOP_KEYS = ["agents", "companion", "counts", "herdr", "piEnabled", "pluginVersion", "target"];
+const RPC_TOP_KEYS = ["agents", "companion", "companions", "counts", "enabledHarnesses", "herdr", "paseoUsageGuard", "piEnabled", "pluginVersion", "target"];
 
 const baseTarget = (socketPath: string): HerdrTarget => ({ socketPath, herdrSession: "work", source: "settingSession", autoStart: true, autoStartDisabledReason: "not shown" });
+const safeGuard = (configPath: string) => ({ configPath, usageEnabled: false as const, safe: true, warning: null });
 
 type Handler = (input: any, ctx: any) => Promise<any>;
 function setup(overrides: Partial<ManagementDeps> = {}) {
@@ -28,6 +30,7 @@ function setup(overrides: Partial<ManagementDeps> = {}) {
     ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
     harnesses: [piAdapter],
     companionStatus: async () => ({ state: "missing", path: join(dir, "paseo4herdr-pi-input.ts") }),
+    paseoUsageGuard: async () => safeGuard(join(dir, ".paseo", "config.json")),
     env: { PATH: "/nonexistent", ANTHROPIC_API_KEY: "sk-super-secret-env-value" },
     ...overrides,
   });
@@ -45,17 +48,20 @@ it("plugin version constant matches package.json", async () => {
   expect(PLUGIN_VERSION).toBe(pkg.version);
 });
 
-it("herdr.diagnostics returns the bug-report shape with Herdr version, target, companion and per-agent readiness", async () => {
+it("herdr.diagnostics returns the bug-report shape with Herdr version, target, companion, usage guard and per-agent readiness", async () => {
   fake.reply("agent.list", { type: "agent_list", agents: [agentRow("p1", "pi"), agentRow("p2", "claude")] });
   fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: null, foreground_processes: [] } });
   const result = diagnosticsSchema.parse(await setup()());
-  expect(Object.keys(result).sort()).toEqual(TOP_KEYS);
+  expect(Object.keys(result).sort()).toEqual(RPC_TOP_KEYS);
   expect(result).toEqual({
     pluginVersion: PLUGIN_VERSION,
     target: { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: true },
     piEnabled: true,
+    enabledHarnesses: { pi: true },
     herdr: { connected: true, version: "0.9.3", autoStarted: false, error: null },
     companion: { state: "missing", path: join(dir, "paseo4herdr-pi-input.ts") },
+    companions: { pi: { state: "missing", path: join(dir, "paseo4herdr-pi-input.ts") } },
+    paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
     agents: [{ paneId: "p1", inputReady: null }, { paneId: "p2", inputReady: null }],
     counts: { agents: 2, inputReady: 0, readOnly: 0, unknown: 2 },
   });
@@ -186,6 +192,28 @@ it("buildDiagnostics abbreviates the home directory before cutting the error tex
   }));
   expect(out.herdr.error).not.toContain("/Users");
   expect(out.herdr.error).toBe(`${"x".repeat(290)} ~/.config`);
+});
+
+it("buildDiagnostics abbreviates paseoUsageGuard.configPath and companions paths and strips unknown fields", () => {
+  const out = buildDiagnostics(homeInput({
+    companions: { pi: { state: "outdated", path: "/Users/bob/.pi/agent/extensions/paseo4herdr-pi-input.ts" } },
+    paseoUsageGuard: {
+      configPath: "/Users/bob/.paseo/config.json",
+      usageEnabled: "default",
+      safe: false,
+      warning: 'Set "daemon": { "usage": { "enabled": false } }',
+      ...({ secretToken: "oauth-secret" } as object),
+    },
+  }));
+  expect(out.companions).toEqual({ pi: { state: "outdated", path: "~/.pi/agent/extensions/paseo4herdr-pi-input.ts" } });
+  expect(out.paseoUsageGuard).toEqual({
+    configPath: "~/.paseo/config.json",
+    usageEnabled: "default",
+    safe: false,
+    warning: 'Set "daemon": { "usage": { "enabled": false } }',
+  });
+  expect(JSON.stringify(out)).not.toContain("bob");
+  expect(JSON.stringify(out)).not.toContain("oauth-secret");
 });
 
 it("diagnosticsText is pretty-printed JSON that round-trips", () => {

@@ -1,6 +1,6 @@
 import type { ProviderPermissionRequest, ProviderPermissionResponse, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type {
-  ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
+  ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
   PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
 import type { HerdrHarnessSession } from "./session.js";
@@ -109,9 +109,20 @@ export class ApprovalController {
   private get decisions() { return this.session.state.binding.decisions ??= []; }
 
   private target(): ConfigTarget | null {
-    const { occupant, sessionRef } = this.session.state.binding;
-    return occupant && sessionRef ? { pid: occupant.pid, ref: sessionRef, instanceId: occupant.instanceId } : null;
+    const { occupant, sessionRef, terminalId } = this.session.state.binding;
+    if (!occupant) return null;
+    if (sessionRef) return { pid: occupant.pid, ref: sessionRef, instanceId: occupant.instanceId };
+    // Lazy-ref adapters (Claude/Codex/Antigravity) can be blocked on a startup trust dialog before
+    // any native session ID exists; supply a stable placeholder ref so TUI approval cards work immediately.
+    if (this.session.lazySessionRef) {
+      return { pid: occupant.pid, ref: { kind: "id", value: `pending:${terminalId}` }, instanceId: occupant.instanceId };
+    }
+    return null;
   }
+  private approvalContext(): ApprovalContext {
+    return { pane: this.session.observation, status: this.session.state.status };
+  }
+
   private get sessionId(): string { return this.session.sessionId; }
 
   /** Session open: remember Paseo's id for this agent (Paseo injects it into the provider env). */
@@ -199,7 +210,7 @@ export class ApprovalController {
     if (!target || !snapshot) return;
     const generation = this.session.state.generation;
     let result: Awaited<ReturnType<NonNullable<HarnessAdapter["snapshotApprovals"]>>>;
-    try { result = await snapshot.call(this.adapter, target, this.cursor, this.session.signal); }
+    try { result = await snapshot.call(this.adapter, target, this.cursor, this.session.signal, this.approvalContext()); }
     catch (error) {
       // Identity trouble is the reconcile's to judge; anything else is retried by the next poll.
       const code = (error as { code?: unknown } | null)?.code;
@@ -464,7 +475,7 @@ export class ApprovalController {
     let result: ResolveResult;
     if (!target || !resolve) result = { type: "rejected", code: "unavailable", message: "The agent cannot be reached right now." };
     else {
-      try { result = await resolve.call(this.adapter, target, permissionId, decision, this.session.signal); }
+      try { result = await resolve.call(this.adapter, target, permissionId, decision, this.session.signal, this.approvalContext()); }
       catch (error) { result = { type: "uncertain", message: messageOf(error) }; }
     }
     if (this.closed || this.session.isAborted) return;

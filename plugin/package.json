@@ -1,15 +1,15 @@
 {
-  "name": "paseo4herdr",
-  "version": "0.2.0-alpha.1",
-  "description": "Paseo plugin: chat with Pi and other agents running in Herdr terminal sessions",
+  "name": "paseo-mux",
+  "version": "0.3.0",
+  "description": "Paseo plugin: chat with Claude Code, Codex, Antigravity, and Pi running in herdr-core, Rex, and tmux panes",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/frdminc/paseo4herdr.git",
+    "url": "git+https://github.com/evilgaoshu/paseo-mux.git",
     "directory": "plugin"
   },
-  "homepage": "https://github.com/frdminc/paseo4herdr#readme",
-  "bugs": "https://github.com/frdminc/paseo4herdr/issues",
+  "homepage": "https://github.com/evilgaoshu/paseo-mux#readme",
+  "bugs": "https://github.com/evilgaoshu/paseo-mux/issues",
   "private": true,
   "type": "module",
   "files": [

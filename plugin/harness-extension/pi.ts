@@ -38,7 +38,7 @@ export interface PiApi {
   on(event: "message_start", handler: Handler<{ message: object }>): unknown;
   on(event: "ui_prompt_start", handler: Handler<{ type: "ui_prompt_start" }>): unknown;
   on(event: "ui_prompt_end", handler: Handler<{ type: "ui_prompt_end" }>): unknown;
-  sendUserMessage(content: string, options?: { expandPromptTemplates?: boolean }): void;
+  sendUserMessage(content: string, options?: { expandPromptTemplates?: boolean; deliverAs?: "steer" | "followUp" }): void;
   setModel(model: PiModel): Promise<boolean>;
   getThinkingLevel(): PiThinkingLevel;
   setThinkingLevel(level: PiThinkingLevel): void;
@@ -247,6 +247,27 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       catch { current.answer({ type: "uncertain", message: "Pi failed during the prompt handoff; delivery is uncertain. It was not resent." }); }
     }
 
+    function steer(context: PiContext, request: Record<string, unknown>, reply: Reply, refuse: (code: string, message: string) => void): void {
+      const text = request.text;
+      if (typeof text !== "string" || !text.trim()) return refuse("empty_text", "Prompt text must not be empty.");
+      if (admission) return refuse("admission_pending", "An earlier prompt has not been confirmed by Pi yet; check the terminal before steering.");
+      if (configuring) return refuse("not_idle", "Pi is applying a model change; try again when it finishes.");
+      if (dialogDepth > 0) return refuse("dialog_active", "Pi is showing a dialog; answer it in the terminal first.");
+      if (context.isIdle() === true) return refuse("not_working", "Pi is idle; send a normal prompt instead of steering.");
+      const draft = draftOf(context);
+      if (draft === null) return refuse("editor_unknown", "Pi's editor state is unavailable; the terminal draft has not been changed.");
+      if (draft) return refuse("editor_not_empty", "Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed.");
+      const model = context.model;
+      if (!model) return refuse("no_model", "Pi has no model selected.");
+      if (!context.modelRegistry.hasConfiguredAuth(model)) return refuse("model_unavailable", `Pi has no credentials for ${model.provider}.`);
+      try {
+        pi.sendUserMessage(text, { expandPromptTemplates: false, deliverAs: "steer" });
+        reply({ type: "accepted" });
+      } catch {
+        reply({ type: "uncertain", message: "Pi failed during mid-turn steer handoff; delivery is uncertain. It was not resent." });
+      }
+    }
+
     function configure(context: PiContext, request: Record<string, unknown>, reply: Reply, refuse: (code: string, message: string) => void): void {
       const { model: wantedModel, thinkingLevel: wantedLevel } = request;
       if ((wantedModel === undefined && wantedLevel === undefined) ||
@@ -338,7 +359,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       const refuse = (code: string, message: string) => reply({ type: "rejected", code, message });
       const op = request.op;
       if (request.v !== PI_INPUT_PROTOCOL || typeof request.nonce !== "string" || !request.nonce ||
-          (op !== "inspect" && op !== "submit" && op !== "configure" && op !== "abort")) {
+          (op !== "inspect" && op !== "submit" && op !== "steer" && op !== "configure" && op !== "abort")) {
         return refuse("bad_request", "Invalid Pi input companion request.");
       }
       if (request.pid !== process.pid || (op !== "inspect" && request.instanceId !== token)) {
@@ -349,6 +370,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
         if (!refMatches(request.ref, sessionOf(context))) return refuse("ref_mismatch", "The Pi session changed; reconnect before continuing.");
         if (op === "inspect") reply({ type: "inspected", mode: context.mode, ...state(context, request.models !== false) });
         else if (op === "submit") submit(context, request, reply, refuse);
+        else if (op === "steer") steer(context, request, reply, refuse);
         else if (op === "configure") configure(context, request, reply, refuse);
         else void abort(context, reply);
       } catch {

@@ -2,6 +2,9 @@ import { constants } from "node:fs";
 import { lstat, open, readlink, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, resolve, sep } from "node:path";
 import type { AgentStatus } from "./herdr/schema.js";
+import type { TranscriptLineFolder, TranscriptRead, TranscriptSummary } from "./harness/types.js";
+
+export type { TranscriptLineFolder, TranscriptRead, TranscriptSummary };
 
 /**
  * Facts the overview shows per agent beyond what Herdr reports: a cached summary of the session file, the newest-activity
@@ -42,16 +45,6 @@ export function laterIso(a: string | null | undefined, b: string | null | undefi
   if (x === null) return y === null ? null : (b ?? null);
   if (y === null) return a ?? null;
   return y > x ? (b ?? null) : (a ?? null);
-}
-
-export interface TranscriptSummary {
-  /** The session header's timestamp. */
-  sessionStartedAt: string | null;
-  lastAssistantAt: string | null;
-  /** Newest user or tool-result message. */
-  lastUserAt: string | null;
-  /** `provider/id`: the newest of a model_change entry and an assistant message's provider and model. */
-  model: string | null;
 }
 
 export const EMPTY_SUMMARY: TranscriptSummary = { sessionStartedAt: null, lastAssistantAt: null, lastUserAt: null, model: null };
@@ -105,13 +98,9 @@ interface CacheEntry {
   ino: number;
   /** Bytes already folded in: everything up to and including the last newline read. */
   offset: number;
+  /** The line folder used to compute `summary`; a different folder re-reads cleanly. */
+  fold: TranscriptLineFolder;
   summary: TranscriptSummary;
-}
-
-export interface TranscriptRead {
-  summary: TranscriptSummary;
-  /** The session file's modification time, ISO. */
-  mtime: string;
 }
 
 /** Past this size the first read takes the file's head (header and first model) and its tail, not the whole file. */
@@ -233,7 +222,7 @@ export class TranscriptSummaryCache {
   constructor(private readonly maxEntries = 256, private readonly clock: () => number = Date.now) {}
 
   /** `roots`: the directories a session file may live in. A path outside them (or not a regular file) has no facts. */
-  async read(path: string, roots: readonly string[]): Promise<TranscriptRead | null> {
+  async read(path: string, roots: readonly string[], fold: TranscriptLineFolder = foldTranscriptLines): Promise<TranscriptRead | null> {
     // Lexical check first, with no I/O. Everything that touches the filesystem (realpath included) runs inside the
     // limiter and is shared per input path, so a hung mount can pin at most the limiter's slots, never the thread pool.
     const normal = lexicallyInside(path, roots);
@@ -243,7 +232,7 @@ export class TranscriptSummaryCache {
     if (this.inflight.size >= MAX_PENDING_READS) return null;
     const task = this.limiter.run(async () => {
       const real = await confinedSessionPath(normal, roots);
-      return real ? this.readOnce(real, roots) : null;
+      return real ? this.readOnce(real, roots, fold) : null;
     }).finally(() => this.inflight.delete(normal));
     this.inflight.set(normal, task);
     return task;
@@ -254,14 +243,14 @@ export class TranscriptSummaryCache {
    * null). The deadline is armed once per pending read, not once per caller, so a stuck read adds nothing for each poll
    * that asks about it; a path with a read in flight never starts a second one.
    */
-  readWithin(path: string, roots: readonly string[], ms: number): Promise<TranscriptRead | null> {
+  readWithin(path: string, roots: readonly string[], ms: number, fold: TranscriptLineFolder = foldTranscriptLines): Promise<TranscriptRead | null> {
     const normal = lexicallyInside(path, roots);
     if (!normal) return Promise.resolve(null);
     const existing = this.bounded.get(normal);
     if (existing) return existing;
     // Over the pending cap the read is skipped, not answered: keep what was last known.
     if (!this.inflight.has(normal) && this.inflight.size >= MAX_PENDING_READS) return Promise.resolve(this.known.get(normal) ?? null);
-    const task = this.read(normal, roots);
+    const task = this.read(normal, roots, fold);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const raced = new Promise<TranscriptRead | null>((resolve) => {
       timer = setTimeout(() => resolve(this.known.get(normal) ?? null), ms);
@@ -285,7 +274,7 @@ export class TranscriptSummaryCache {
     return raced;
   }
 
-  private async readOnce(path: string, roots: readonly string[]): Promise<TranscriptRead | null> {
+  private async readOnce(path: string, roots: readonly string[], fold: TranscriptLineFolder): Promise<TranscriptRead | null> {
     let handle: FileHandle;
     let checked;
     try {
@@ -307,18 +296,19 @@ export class TranscriptSummaryCache {
       const after = await lstat(path).catch(() => null);
       if (!after || after.dev !== info.dev || after.ino !== info.ino) return null;
       const cached = this.entries.get(path);
-      const fresh = (): TranscriptRead | null => cached ? { summary: cached.summary, mtime: new Date(info.mtimeMs).toISOString() } : null;
-      if (cached && cached.ino === info.ino && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return fresh();
+      const sameFolder = cached !== undefined && cached.fold === fold;
+      const fresh = (): TranscriptRead | null => cached && sameFolder ? { summary: cached.summary, mtime: new Date(info.mtimeMs).toISOString() } : null;
+      if (cached && sameFolder && cached.ino === info.ino && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return fresh();
       const failure = this.failed.get(path);
       if (failure && ((failure.size === info.size && failure.mtimeMs === info.mtimeMs) || this.clock() < failure.until)) return fresh();
       try {
         // Appended to the same file: read only the new bytes. Anything else (a replaced inode, a shrink, or the same size with a
         // new mtime, which is an in-place rewrite) is read afresh; a same-size touch of a file past the full-read limit keeps
         // the summary, since a fresh read there would cost the head and tail windows for what is almost surely a header edit.
-        const sameFile = cached !== undefined && cached.ino === info.ino;
+        const sameFile = cached !== undefined && sameFolder && cached.ino === info.ino;
         const entry = cached && sameFile && info.size === cached.size && info.size > FULL_READ_LIMIT ? { ...cached }
-          : cached && sameFile && info.size > cached.size ? await this.extend(handle, cached, info.size)
-          : await this.initial(handle, info.size);
+          : cached && sameFile && info.size > cached.size ? await this.extend(handle, cached, info.size, fold)
+          : await this.initial(handle, info.size, fold);
         entry.size = info.size;
         entry.ino = info.ino;
         entry.mtimeMs = info.mtimeMs;
@@ -343,14 +333,14 @@ export class TranscriptSummaryCache {
     return readRange(handle, start, end);
   }
 
-  private async extend(handle: FileHandle, cached: CacheEntry, size: number): Promise<CacheEntry> {
+  private async extend(handle: FileHandle, cached: CacheEntry, size: number, fold: TranscriptLineFolder): Promise<CacheEntry> {
     if (size - cached.offset > MAX_READ_BYTES) {
       // Grew by more than one read: keep what the head said and fold only the newest window.
       const tail = await this.tailWindow(handle, size);
-      return { ...cached, offset: tail.offset, summary: foldTranscriptLines(cached.summary, tail.lines) };
+      return { ...cached, offset: tail.offset, fold, summary: fold(cached.summary, tail.lines) };
     }
     const { lines, bytes } = completeLines(await this.window(handle, cached.offset, size));
-    return { ...cached, offset: cached.offset + bytes, summary: foldTranscriptLines(cached.summary, lines) };
+    return { ...cached, offset: cached.offset + bytes, fold, summary: fold(cached.summary, lines) };
   }
 
   /** The newest {@link TAIL_BYTES} of the file, from its first whole line; offset = just past the last whole line (the end when there is none). */
@@ -363,14 +353,14 @@ export class TranscriptSummaryCache {
     return { lines: tail.lines, offset: size - (afterFirst.length - tail.bytes) };
   }
 
-  private async initial(handle: FileHandle, size: number): Promise<CacheEntry> {
+  private async initial(handle: FileHandle, size: number, fold: TranscriptLineFolder): Promise<CacheEntry> {
     if (size <= FULL_READ_LIMIT) {
       const { lines, bytes } = completeLines(await this.window(handle, 0, size));
-      return { size, mtimeMs: 0, ino: 0, offset: bytes, summary: foldTranscriptLines(EMPTY_SUMMARY, lines) };
+      return { size, mtimeMs: 0, ino: 0, offset: bytes, fold, summary: fold(EMPTY_SUMMARY, lines) };
     }
     const head = completeLines(await this.window(handle, 0, HEAD_BYTES));
     const tail = await this.tailWindow(handle, size);
-    return { size, mtimeMs: 0, ino: 0, offset: tail.offset, summary: foldTranscriptLines(foldTranscriptLines(EMPTY_SUMMARY, head.lines), tail.lines) };
+    return { size, mtimeMs: 0, ino: 0, offset: tail.offset, fold, summary: fold(fold(EMPTY_SUMMARY, head.lines), tail.lines) };
   }
 }
 

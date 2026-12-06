@@ -1,0 +1,417 @@
+import { describe, expect, it } from "vitest";
+import { EMPTY_SUMMARY } from "../server/activity.js";
+import { foldCodexTranscriptLines } from "../server/harness/codex/activity.js";
+import { codexContextWindowForModel, parseCodexSnapshot } from "../server/harness/codex/transcript.js";
+
+const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
+
+describe("codex transcript parsing", () => {
+  it("maps response_item messages, reasoning, tool calls/outputs, and skips developer/mirrored event_msg duplicates", () => {
+    const lines = [
+      line({
+        timestamp: "2026-12-06T08:00:00.000Z",
+        ordinal: 0,
+        type: "session_meta",
+        payload: { id: "sess-1", cwd: "/repo", timestamp: "2026-12-06T08:00:00.000Z" },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:00.100Z",
+        ordinal: 1,
+        type: "turn_context",
+        payload: { model: "gpt-5.3-codex", collaboration_mode: { settings: { reasoning_effort: "high" } } },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:00.200Z",
+        ordinal: 2,
+        type: "response_item",
+        payload: { type: "message", id: "dev-1", role: "developer", content: [{ type: "input_text", text: "System rules" }] },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:01.000Z",
+        ordinal: 3,
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-1" },
+      }),
+      // Both event_msg and response_item mirror the same user prompt: must emit only once.
+      line({
+        timestamp: "2026-12-06T08:00:01.050Z",
+        ordinal: 4,
+        type: "event_msg",
+        payload: { type: "user_message", message: "Run tests and fix bug" },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:01.100Z",
+        ordinal: 5,
+        type: "response_item",
+        payload: { type: "message", id: "usr-1", role: "user", content: [{ type: "input_text", text: "Run tests and fix bug" }] },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:01.200Z",
+        ordinal: 6,
+        type: "event_msg",
+        payload: { type: "item_completed", turn_id: "turn-1", item: { id: "usr-1", type: "userMessage", content: [{ type: "text", text: "Run tests and fix bug" }] } },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:02.000Z",
+        ordinal: 7,
+        type: "response_item",
+        payload: { type: "reasoning", id: "rsn-1", summary: [{ type: "summary_text", text: "Checking failing suite" }] },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:02.050Z",
+        ordinal: 8,
+        type: "event_msg",
+        payload: { type: "agent_reasoning", text: "Checking failing suite" },
+      }),
+      // function_call -> shell_command + function_call_output
+      line({
+        timestamp: "2026-12-06T08:00:03.000Z",
+        ordinal: 9,
+        type: "response_item",
+        payload: { type: "function_call", call_id: "call-1", name: "shell_command", arguments: JSON.stringify({ command: "npm test" }) },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:04.000Z",
+        ordinal: 10,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "call-1", output: JSON.stringify({ output: "1 failed", metadata: { exit_code: 1 } }) },
+      }),
+      // custom_tool_call -> apply_patch + custom_tool_call_output
+      line({
+        timestamp: "2026-12-06T08:00:05.000Z",
+        ordinal: 11,
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          call_id: "call-2",
+          name: "apply_patch",
+          input: "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-old\n+new\n*** End Patch",
+        },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:05.500Z",
+        ordinal: 12,
+        type: "response_item",
+        payload: { type: "custom_tool_call_output", call_id: "call-2", output: "Success. Updated the following files:\nM src/app.ts" },
+      }),
+      // read_file & write_file & web_search_call
+      line({
+        timestamp: "2026-12-06T08:00:06.000Z",
+        ordinal: 13,
+        type: "response_item",
+        payload: { type: "function_call", call_id: "call-3", name: "read_file", arguments: JSON.stringify({ path: "src/app.ts", offset: 1, limit: 20 }) },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:06.100Z",
+        ordinal: 14,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "call-3", output: "export const ok = true;" },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:06.200Z",
+        ordinal: 15,
+        type: "response_item",
+        payload: { type: "web_search_call", id: "ws-1", status: "completed", action: { query: "codex rollout" } },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:07.000Z",
+        ordinal: 16,
+        type: "response_item",
+        payload: { type: "message", id: "asst-1", role: "assistant", phase: "final_answer", status: "completed", content: [{ type: "output_text", text: "Fixed the bug." }] },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:07.050Z",
+        ordinal: 17,
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Fixed the bug." },
+      }),
+      line({
+        timestamp: "2026-12-06T08:00:07.100Z",
+        ordinal: 18,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-1", last_agent_message: "Fixed the bug." },
+      }),
+      // Trailing partial line must be ignored cleanly
+      '{"timestamp":"2026-12-06T08:00:08.000Z","type":"event_msg","payload":',
+    ];
+
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:sess-1", expectedSessionId: "sess-1" });
+    expect(snap.turnState).toBe("idle");
+    expect(snap.lastTurnEnd).toBe("completed");
+    expect(snap.lastTurnEndId).toBe("turn-1");
+    expect(snap.model).toBe("gpt-5.3-codex");
+    expect(snap.thinkingLevel).toBe("high");
+
+    expect(snap.items.map((item) => item.type)).toEqual([
+      "user_message",
+      "reasoning",
+      "tool_call",
+      "tool_call",
+      "tool_call",
+      "tool_call",
+      "assistant_message",
+    ]);
+
+    const [user, reasoning, shellCall, patchCall, readCall, webCall, assistant] = snap.items;
+    expect(user).toMatchObject({ type: "user_message", text: "Run tests and fix bug" });
+    expect(reasoning).toMatchObject({ type: "reasoning", text: "Checking failing suite" });
+    expect(shellCall).toMatchObject({
+      type: "tool_call",
+      name: "shell_command",
+      status: "failed",
+      detail: { type: "shell", command: "npm test", output: "1 failed", exitCode: 1 },
+    });
+    expect(patchCall).toMatchObject({
+      type: "tool_call",
+      name: "apply_patch",
+      status: "completed",
+      detail: { type: "edit", filePath: "src/app.ts" },
+    });
+    expect(readCall).toMatchObject({
+      type: "tool_call",
+      name: "read_file",
+      status: "completed",
+      detail: { type: "read", filePath: "src/app.ts", content: "export const ok = true;", offset: 1, limit: 20 },
+    });
+    expect(webCall).toMatchObject({
+      type: "tool_call",
+      name: "web_search",
+      status: "completed",
+    });
+    expect(assistant).toMatchObject({ type: "assistant_message", text: "Fixed the bug." });
+  });
+
+  it("emits legacy event_msg turns when no response_item messages exist, and handles turn_aborted/compacted/error", () => {
+    const lines = [
+      line({ timestamp: "2026-12-06T08:10:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "t1" } }),
+      line({ timestamp: "2026-12-06T08:10:01.000Z", type: "event_msg", payload: { type: "user_message", message: "Start long build" } }),
+      line({ timestamp: "2026-12-06T08:10:02.000Z", type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: '{"cmd":"sleep 60"}' } }),
+      line({ timestamp: "2026-12-06T08:10:03.000Z", type: "event_msg", payload: { type: "turn_aborted", turn_id: "t1", reason: "interrupted" } }),
+      line({ timestamp: "2026-12-06T08:10:04.000Z", type: "compacted", payload: { message: "compacted" } }),
+      line({ timestamp: "2026-12-06T08:10:05.000Z", type: "event_msg", payload: { type: "error", message: "Rate limited" } }),
+    ];
+
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:t1" });
+    expect(snap.turnState).toBe("idle");
+    expect(snap.lastTurnEnd).toBe("error");
+    expect(snap.items.map((item) => item.type)).toEqual(["user_message", "tool_call", "compaction", "error"]);
+    expect(snap.items[1]).toMatchObject({ type: "tool_call", status: "canceled" });
+    expect(snap.items[3]).toMatchObject({ type: "error", message: "Rate limited" });
+  });
+
+  it("reports working state while a turn or tool call is in progress", () => {
+    const lines = [
+      line({ timestamp: "2026-12-06T08:20:00.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "t2" } }),
+      line({ timestamp: "2026-12-06T08:20:01.000Z", type: "response_item", payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "Working?" }] } }),
+      line({ timestamp: "2026-12-06T08:20:02.000Z", type: "response_item", payload: { type: "function_call", call_id: "c2", name: "shell", arguments: '{"command":["ls","-la"]}' } }),
+    ];
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:t2" });
+    expect(snap.turnState).toBe("working");
+    expect(snap.items[1]).toMatchObject({ type: "tool_call", status: "running", detail: { type: "shell", command: "ls -la" } });
+  });
+
+  it("returns unknown snapshot when session_meta id mismatches expectedSessionId", () => {
+    const lines = [
+      line({ timestamp: "2026-12-06T08:00:00.000Z", type: "session_meta", payload: { id: "other-session" } }),
+    ];
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:expected", expectedSessionId: "expected-session" });
+    expect(snap.turnState).toBe("unknown");
+    expect(snap.items).toEqual([]);
+  });
+
+  it("handles write_file, edit_file, local_shell_call, context_compacted, and back-to-back identical prompts across turns", () => {
+    const lines = [
+      line({ timestamp: "2026-12-06T08:30:00.000Z", ordinal: 0, type: "session_meta", payload: { id: "s-multi" } }),
+      line({ timestamp: "2026-12-06T08:30:01.000Z", ordinal: 1, type: "event_msg", payload: { type: "task_started", turn_id: "t1" } }),
+      line({ timestamp: "2026-12-06T08:30:01.100Z", ordinal: 2, type: "response_item", payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
+      line({ timestamp: "2026-12-06T08:30:01.200Z", ordinal: 3, type: "event_msg", payload: { type: "user_message", message: "continue" } }),
+      line({ timestamp: "2026-12-06T08:30:02.000Z", ordinal: 4, type: "response_item", payload: { type: "function_call", call_id: "w1", name: "write_file", arguments: JSON.stringify({ file_path: "a.ts", content: "export const a = 1;" }) } }),
+      line({ timestamp: "2026-12-06T08:30:02.100Z", ordinal: 5, type: "response_item", payload: { type: "function_call_output", call_id: "w1", output: "ok" } }),
+      line({ timestamp: "2026-12-06T08:30:02.200Z", ordinal: 6, type: "response_item", payload: { type: "function_call", call_id: "e1", name: "edit_file", arguments: JSON.stringify({ path: "a.ts", old_string: "1", new_string: "2" }) } }),
+      line({ timestamp: "2026-12-06T08:30:02.300Z", ordinal: 7, type: "response_item", payload: { type: "function_call_output", call_id: "e1", output: "edited" } }),
+      line({ timestamp: "2026-12-06T08:30:02.400Z", ordinal: 8, type: "response_item", payload: { type: "local_shell_call", id: "ls1", status: "completed", action: { command: ["echo", "ok"] } } }),
+      line({ timestamp: "2026-12-06T08:30:02.500Z", ordinal: 9, type: "event_msg", payload: { type: "context_compacted" } }),
+      line({ timestamp: "2026-12-06T08:30:03.000Z", ordinal: 10, type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } }),
+      // Turn 2 with identical prompt "continue"
+      line({ timestamp: "2026-12-06T08:31:00.000Z", ordinal: 11, type: "event_msg", payload: { type: "task_started", turn_id: "t2" } }),
+      line({ timestamp: "2026-12-06T08:31:00.100Z", ordinal: 12, type: "response_item", payload: { type: "message", id: "u2", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
+      line({ timestamp: "2026-12-06T08:31:00.200Z", ordinal: 13, type: "event_msg", payload: { type: "user_message", message: "continue" } }),
+      line({ timestamp: "2026-12-06T08:31:01.000Z", ordinal: 14, type: "response_item", payload: { type: "message", id: "a2", role: "assistant", phase: "final_answer", status: "completed", content: [{ type: "output_text", text: "All done." }] } }),
+      line({ timestamp: "2026-12-06T08:31:01.100Z", ordinal: 15, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 } } } }),
+      line({ timestamp: "2026-12-06T08:31:01.200Z", ordinal: 16, type: "event_msg", payload: { type: "task_complete", turn_id: "t2" } }),
+    ];
+
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:s-multi" });
+    expect(snap.turnState).toBe("idle");
+    expect(snap.lastTurnEndId).toBe("t2");
+    const users = snap.items.filter((i) => i.type === "user_message");
+    expect(users).toHaveLength(2);
+    expect(snap.items.find((i) => i.type === "tool_call" && i.name === "write_file")).toMatchObject({
+      status: "completed",
+      detail: { type: "write", filePath: "a.ts", content: "export const a = 1;" },
+    });
+    expect(snap.items.find((i) => i.type === "tool_call" && i.name === "edit_file")).toMatchObject({
+      status: "completed",
+      detail: { type: "edit", filePath: "a.ts", oldString: "1", newString: "2" },
+    });
+    expect(snap.items.find((i) => i.type === "tool_call" && i.name === "shell")).toMatchObject({
+      status: "completed",
+      detail: { type: "shell", command: "echo ok" },
+    });
+    expect(snap.items.some((i) => i.type === "compaction")).toBe(true);
+  });
+
+  it("folds Codex activity summary lines accurately", () => {
+    const summary = foldCodexTranscriptLines(EMPTY_SUMMARY, [
+      line({ timestamp: "2026-12-06T08:00:00.000Z", type: "session_meta", payload: { id: "s1", timestamp: "2026-12-06T08:00:00.000Z" } }),
+      line({ timestamp: "2026-12-06T08:00:01.000Z", type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: { model: "gpt-5.3-codex" } } }),
+      line({ timestamp: "2026-12-06T08:00:02.000Z", type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "ignore" }] } }),
+      line({ timestamp: "2026-12-06T08:00:03.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] } }),
+      line({ timestamp: "2026-12-06T08:00:04.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "hello" }] } }),
+      line({ timestamp: "2026-12-06T08:00:05.000Z", type: "turn_context", payload: { model: "o3" } }),
+      "not-valid-json",
+    ]);
+    expect(summary).toEqual({
+      sessionStartedAt: "2026-12-06T08:00:00.000Z",
+      lastUserAt: "2026-12-06T08:00:03.000Z",
+      lastAssistantAt: "2026-12-06T08:00:04.000Z",
+      model: "o3",
+    });
+  });
+
+  it("extracts context window usage from event_msg:token_count and token_usage_record", () => {
+    const lines = [
+      line({ timestamp: "2026-12-06T09:00:00.000Z", ordinal: 0, type: "session_meta", payload: { id: "u-1" } }),
+      line({ timestamp: "2026-12-06T09:00:00.100Z", ordinal: 1, type: "turn_context", payload: { model: "gpt-5.3-codex", reasoning_effort: "medium" } }),
+      line({ timestamp: "2026-12-06T09:00:01.000Z", ordinal: 2, type: "event_msg", payload: { type: "task_started", turn_id: "t1", model_context_window: 272_000 } }),
+      line({
+        timestamp: "2026-12-06T09:00:02.000Z",
+        ordinal: 3,
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            model_context_window: 272_000,
+            last_token_usage: { input_tokens: 18_000, cached_input_tokens: 12_000, output_tokens: 800, total_tokens: 30_800 },
+            total_token_usage: { input_tokens: 45_000, cached_input_tokens: 30_000, output_tokens: 2_100, total_tokens: 77_100 },
+          },
+        },
+      }),
+      line({ timestamp: "2026-12-06T09:00:02.100Z", ordinal: 4, type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } }),
+    ];
+
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:u-1" });
+    expect(snap.model).toBe("gpt-5.3-codex");
+    expect(snap.thinkingLevel).toBe("medium");
+    expect(snap.usage).toEqual({
+      inputTokens: 45_000,
+      cachedInputTokens: 30_000,
+      outputTokens: 2_100,
+      contextWindowUsedTokens: 30_800,
+      contextWindowMaxTokens: 272_000,
+    });
+  });
+
+  it("falls back to input+cached tokens, token_usage_record, and model context window table", () => {
+    const tokenRecordLines = [
+      line({ timestamp: "2026-12-06T09:10:00.000Z", ordinal: 0, type: "turn_context", payload: { model: "o3" } }),
+      line({
+        timestamp: "2026-12-06T09:10:01.000Z",
+        ordinal: 1,
+        type: "token_usage_record",
+        payload: {
+          thread_token_usage: { input_tokens: 12_000, cached_input_tokens: 4_000, output_tokens: 900 },
+          turn_token_usage: { input_tokens: 5_000, cached_input_tokens: 3_000 },
+        },
+      }),
+    ];
+    const snap = parseCodexSnapshot(tokenRecordLines, { namespace: "codex:u-2" });
+    expect(snap.usage).toEqual({
+      inputTokens: 12_000,
+      cachedInputTokens: 4_000,
+      outputTokens: 900,
+      contextWindowUsedTokens: 8_000,
+      contextWindowMaxTokens: 200_000,
+    });
+
+    expect(codexContextWindowForModel("gpt-5.3-codex")).toBe(272_000);
+    expect(codexContextWindowForModel("openai/gpt-5")).toBe(400_000);
+    expect(codexContextWindowForModel("o4-mini")).toBe(200_000);
+    expect(codexContextWindowForModel("gpt-4.1")).toBe(1_000_000);
+  });
+
+  it("extracts passive 5-hour and weekly quota windows from event_msg:token_count rate_limits", () => {
+    const lines = [
+      line({ timestamp: "2026-12-06T10:00:00.000Z", ordinal: 0, type: "session_meta", payload: { id: "q-1" } }),
+      // Initial token_count often has info: null alongside live rate_limits — must still be extracted.
+      line({
+        timestamp: "2026-12-06T10:00:01.000Z",
+        ordinal: 1,
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: null,
+          rate_limits: {
+            limit_id: "codex",
+            primary: { used_percent: 12, window_minutes: 300, resets_at: 1796560000 },
+            secondary: { used_percent: 34, window_minutes: 10080, resets_at: 1797100000 },
+          },
+        },
+      }),
+      // Later token_count updates values and handles epoch-ms resets_at + swapped primary/secondary order.
+      line({
+        timestamp: "2026-12-06T10:05:00.000Z",
+        ordinal: 2,
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            model_context_window: 272_000,
+            last_token_usage: { input_tokens: 5_000, output_tokens: 500, total_tokens: 5_500 },
+            total_token_usage: { input_tokens: 5_000, output_tokens: 500, total_tokens: 5_500 },
+          },
+          rate_limits: {
+            primary: { used_percent: 41.5, window_minutes: 10080, resets_at: 1797100000000 },
+            secondary: { used_percent: 28, window_minutes: 300, resets_at: 1796560000 },
+          },
+        },
+      }),
+    ];
+
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:q-1" });
+    expect(snap.quota).toEqual({
+      fiveHour: { usedPercent: 28, resetsAt: 1796560000 * 1000 },
+      weekly: { usedPercent: 41.5, resetsAt: 1797100000000 },
+      updatedAt: "2026-12-06T10:05:00.000Z",
+    });
+  });
+
+  it("omits quota when rate_limits is absent or has invalid buckets, and clamps out-of-range percentages", () => {
+    const emptySnap = parseCodexSnapshot(
+      [line({ timestamp: "2026-12-06T10:00:00.000Z", type: "event_msg", payload: { type: "token_count", info: null } })],
+      { namespace: "codex:q-empty" },
+    );
+    expect(emptySnap.quota).toBeUndefined();
+
+    const clampedSnap = parseCodexSnapshot(
+      [
+        line({
+          timestamp: "2026-12-06T10:10:00.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              primary: { used_percent: 120, window_minutes: 300 },
+              secondary: { used_percent: -5, window_minutes: 720 }, // neither <=360 nor >=1440 -> ignored
+            },
+          },
+        }),
+      ],
+      { namespace: "codex:q-clamp" },
+    );
+    expect(clampedSnap.quota).toEqual({
+      fiveHour: { usedPercent: 100 },
+      updatedAt: "2026-12-06T10:10:00.000Z",
+    });
+  });
+});

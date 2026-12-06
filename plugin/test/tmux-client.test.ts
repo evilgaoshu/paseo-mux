@@ -1,0 +1,537 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { HerdrError } from "../server/herdr/client.js";
+import {
+  AgentListResultSchema,
+  AgentPromptedResultSchema,
+  IntegrationListResultSchema,
+  PaneListResultSchema,
+  PaneReadResultSchema,
+  PingResultSchema,
+  TabCreatedResultSchema,
+  TabListResultSchema,
+  WorkspaceCreatedResultSchema,
+  WorkspaceListResultSchema,
+} from "../server/herdr/schema.js";
+import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
+import { launchAgent } from "../server/launch.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import {
+  clearTmuxSessionHook,
+  listTmuxHookIntegrations,
+  readTmuxSessionHook,
+  writeTmuxSessionHook,
+} from "../server/tmux/hooks.js";
+// @ts-expect-error ESM script without .d.ts
+import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
+
+const SEP = TMUX_FIELD_SEP;
+let dir: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "tmux-client-test-"));
+});
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("TmuxClient (mocked tmux runner)", () => {
+  it("distinguishes tmux installed with sessions, installed without running server, and binary missing", async () => {
+    const running = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "-V") return { stdout: "tmux 3.4\n", stderr: "" };
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}work${SEP}1${SEP}2\n`, stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const ping = PingResultSchema.parse(await running.ping());
+    expect(ping.version).toBe("0.9.5+tmux.3.4");
+    expect(await running.tmuxStatus()).toEqual({ installed: true, running: true, version: "3.4", sessions: 1 });
+
+    const noServer = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "-V") return { stdout: "tmux 3.4\n", stderr: "" };
+        throw Object.assign(new Error("no server running on /tmp/tmux-1000/default"), {
+          stderr: "no server running on /tmp/tmux-1000/default",
+        });
+      },
+    });
+    expect(await noServer.tmuxStatus()).toMatchObject({ installed: true, running: false, version: "3.4", sessions: 0 });
+    expect((await noServer.listPanes()).panes).toEqual([]);
+    expect((await noServer.agentList()).agents).toEqual([]);
+
+    const missing = createTmuxClient({
+      execTmux: async () => {
+        throw Object.assign(new Error("spawn tmux ENOENT"), { code: "ENOENT" });
+      },
+    });
+    expect(await missing.tmuxStatus()).toMatchObject({ installed: false, running: false });
+    await expect(missing.ping()).rejects.toMatchObject({ code: "tmux_not_installed" });
+  });
+
+  it("lists workspaces, tabs, panes, agents, and binds hook sessions", async () => {
+    const stateDir = join(dir, "tmux-sessions");
+    await writeTmuxSessionHook(
+      { paneId: "%3", agent: "claude", kind: "id", value: "12345678-1234-1234-1234-1234567890ab" },
+      { stateDir },
+    );
+
+    const client = createTmuxClient({
+      hookStore: { stateDir, home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}main${SEP}1${SEP}2\n`, stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              [`%3`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `claude`, `reviewer`].join(SEP),
+              [`%4`, `$0`, `dev`, `@0`, `main`, `1`, `0`, `/repo`, `200`, `/dev/pts/2`, `zsh`, `shell`].join(SEP),
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) =>
+        seed.paneId === "tmux:%3"
+          ? {
+              pane_id: seed.paneId,
+              shell_pid: 100,
+              foreground_process_group_id: 101,
+              tty: seed.paneTty,
+              foreground_processes: [{ pid: 101, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+            }
+          : {
+              pane_id: seed.paneId,
+              shell_pid: 200,
+              foreground_process_group_id: 200,
+              tty: seed.paneTty,
+              foreground_processes: [{ pid: 200, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+            },
+    });
+
+    const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+    expect(workspaces.workspaces).toHaveLength(1);
+    expect(workspaces.workspaces[0]).toMatchObject({ workspace_id: "tmux:ws:$0", label: "dev", agent_status: "idle" });
+
+    const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+    expect(tabs.tabs[0]).toMatchObject({ tab_id: "tmux:tab:@0", workspace_id: "tmux:ws:$0", label: "main" });
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    expect(panes.panes).toHaveLength(2);
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(agents.agents).toHaveLength(1);
+    expect(agents.agents[0]).toMatchObject({
+      pane_id: "tmux:%3",
+      terminal_id: "tmux:%3",
+      agent: "claude",
+      name: "reviewer",
+      agent_status: "idle",
+      interactive_ready: true,
+      agent_session: {
+        source: "tmux:claude",
+        agent: "claude",
+        kind: "id",
+        value: "12345678-1234-1234-1234-1234567890ab",
+      },
+    });
+  });
+
+  it("enforces agent.prompt safety: accepts idle agent, refuses blocked dialog, refuses shell foreground", async () => {
+    const sent: string[][] = [];
+    let screen = "Ready\n? for shortcuts\n";
+    let isAgent = true;
+
+    const client = createTmuxClient({
+      promptEnterDelayMs: 0,
+      hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%5`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `claude`, `worker`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: screen, stderr: "" };
+        if (args[0] === "send-keys") {
+          sent.push([...args]);
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: isAgent ? 105 : 100,
+        tty: seed.paneTty,
+        foreground_processes: [
+          isAgent
+            ? { pid: 105, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }
+            : { pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" },
+        ],
+      }),
+    });
+
+    // 1. Idle agent -> sends literal text then Enter
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "tmux:%5", text: "Fix tests" }),
+    );
+    expect(prompted.agent.agent_status).toBe("working");
+    expect(sent).toEqual([
+      ["send-keys", "-l", "-t", "%5", "--", "Fix tests"],
+      ["send-keys", "-t", "%5", "Enter"],
+    ]);
+
+    // 2. Working agent with allowWorking: true -> delivers steering text + Enter
+    sent.length = 0;
+    screen = "Thinking...\nWorking on tests\n";
+    const steered = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "tmux:%5", text: "Also check edge cases", allowWorking: true }),
+    );
+    expect(steered.agent.agent_status).toBe("working");
+    expect(sent).toEqual([
+      ["send-keys", "-l", "-t", "%5", "--", "Also check edge cases"],
+      ["send-keys", "-t", "%5", "Enter"],
+    ]);
+
+    // 3. Blocked agent -> refuses with agent_blocked even with allowWorking: true, sends nothing
+    sent.length = 0;
+    screen = "Bash: rm -rf /tmp/x\nDo you want to proceed?\n1. Yes\n2. No\nEsc to cancel\n";
+    await expect(
+      client.request("agent.prompt", { target: "tmux:%5", text: "More work", allowWorking: true }),
+    ).rejects.toMatchObject({
+      code: "agent_blocked",
+    });
+    expect(sent).toEqual([]);
+
+    // 4. Foreground dropped back to shell -> refuses with agent_not_found / agent_not_ready and sends nothing
+    screen = "Ready\n";
+    isAgent = false;
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf /" })).rejects.toBeInstanceOf(HerdrError);
+    expect(sent).toEqual([]);
+  });
+
+  it("supports workspace/tab creation, startAgent with safe quoting, readPane, and send_keys mapping", async () => {
+    const calls: string[][] = [];
+    let hasSession = false;
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
+      execTmux: async (args) => {
+        calls.push([...args]);
+        if (args[0] === "list-sessions") {
+          if (!hasSession) throw Object.assign(new Error("no server running"), { stderr: "no server running" });
+          return { stdout: `$0${SEP}paseo${SEP}0${SEP}1\n`, stderr: "" };
+        }
+        if (args[0] === "new-session") {
+          hasSession = true;
+          return { stdout: [`$0`, `@0`, `%1`, `/repo`].join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "new-window") {
+          return { stdout: [`$0`, `@1`, `%2`, `/repo`].join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%2`, `$0`, `paseo`, `@1`, `codex`, `0`, `1`, `/repo`, `300`, `/dev/pts/3`, `zsh`, `zsh`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          return { stdout: "\u001b[33mLine 1\u001b[0m\nLine 2\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 300,
+        foreground_process_group_id: 300,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 300, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+      }),
+    });
+
+    // Auto-creates default `paseo` session when tab.create runs with no tmux server yet!
+    const createdTab = TabCreatedResultSchema.parse(await client.request("tab.create", { cwd: "/repo" }));
+    expect(createdTab.tab.workspace_id).toBe("tmux:ws:$0");
+    expect(createdTab.root_pane.pane_id).toBe("tmux:%1");
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.request("workspace.create", { cwd: "/repo", label: "my project" }),
+    );
+    expect(createdWs.workspace.workspace_id).toBe("tmux:ws:$0");
+
+    // Start codex with args containing spaces/quotes -> safely single-quoted
+    await client.request("agent.start", {
+      name: "codex-1",
+      kind: "codex",
+      pane_id: "tmux:%2",
+      args: ["resume", "sess'id"],
+    });
+    const launchCmdCall = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
+    expect(launchCmdCall?.[5]).toBe("PASEO4HERDR_TMUX_PANE='%2' 'codex' 'resume' 'sess'\\''id'");
+
+    // Read pane strips ANSI by default
+    const read = PaneReadResultSchema.parse(
+      await client.request("pane.read", { pane_id: "tmux:%2", source: "recent", lines: 20, strip_ansi: true }),
+    );
+    expect(read.read.text).toBe("Line 1\nLine 2\n");
+
+    // Key translation
+    await client.request("pane.send_keys", { pane_id: "tmux:%2", keys: ["esc", "ctrl+c", "shift+tab", "enter"] });
+    expect(calls.at(-1)).toEqual(["send-keys", "-t", "%2", "Escape", "C-c", "BTab", "Enter"]);
+  });
+
+  it("reads/writes/clears hook store and install-tmux-hooks supports dry-run, install, idempotency, and uninstall", async () => {
+    const fakeHome = join(dir, "home");
+    const stateDir = join(dir, "state");
+    await mkdir(join(fakeHome, ".claude"), { recursive: true });
+    await mkdir(join(fakeHome, ".codex"), { recursive: true });
+    await mkdir(join(fakeHome, ".gemini", "config"), { recursive: true });
+    await mkdir(join(fakeHome, ".pi", "agent"), { recursive: true });
+
+    // Store read/write/clear
+    await writeTmuxSessionHook({ paneId: "%9", agent: "agy", kind: "id", value: "conv-uuid-1" }, { stateDir });
+    expect(await readTmuxSessionHook("%9", { stateDir })).toEqual({
+      source: "tmux:agy",
+      agent: "agy",
+      kind: "id",
+      value: "conv-uuid-1",
+    });
+    await clearTmuxSessionHook("%9", { stateDir });
+    expect(await readTmuxSessionHook("%9", { stateDir })).toBeNull();
+
+    // Dry run touches nothing
+    expect(runInstallHooks(["--dry-run"], {}, fakeHome)).toBe(0);
+    const beforeInstall = await listTmuxHookIntegrations({ home: fakeHome, env: {} });
+    expect(beforeInstall.every((i) => i.state === "not_installed")).toBe(true);
+
+    // Real install (in isolated temp fakeHome)
+    expect(runInstallHooks([], {}, fakeHome)).toBe(0);
+    const afterInstall = IntegrationListResultSchema.parse({
+      type: "integration_list",
+      integrations: await listTmuxHookIntegrations({ home: fakeHome, env: {} }),
+    });
+    expect(afterInstall.integrations.every((i) => i.state === "current")).toBe(true);
+
+    // Verify HERDR_ENV=1 guard & TMUX_PANE guard in installed script
+    const claudeScript = await readFile(join(fakeHome, ".claude", "hooks", "paseo4herdr-tmux-session.sh"), "utf8");
+    expect(claudeScript).toContain('HERDR_ENV:-}" != "1"');
+    expect(claudeScript).toContain("TMUX_PANE");
+
+    // Idempotent second install keeps single config entry
+    expect(runInstallHooks([], {}, fakeHome)).toBe(0);
+    const claudeSettings = JSON.parse(await readFile(join(fakeHome, ".claude", "settings.json"), "utf8"));
+    expect(claudeSettings.hooks.SessionStart).toHaveLength(1);
+
+    // Clean uninstall removes files and config entries
+    expect(runInstallHooks(["--uninstall"], {}, fakeHome)).toBe(0);
+    const afterUninstall = await listTmuxHookIntegrations({ home: fakeHome, env: {} });
+    expect(afterUninstall.every((i) => i.state === "not_installed")).toBe(true);
+    const claudeSettingsAfter = JSON.parse(await readFile(join(fakeHome, ".claude", "settings.json"), "utf8"));
+    expect(claudeSettingsAfter.hooks?.SessionStart).toBeUndefined();
+  });
+
+  it("uses tab delimiter (never octal-escaped control chars like \\x1f) and preserves tabs inside pane_title", async () => {
+    expect(TMUX_FIELD_SEP).toBe("\t");
+    const observedFormats: string[] = [];
+    const client = createTmuxClient({
+      execTmux: async (args) => {
+        const fmtIdx = args.indexOf("-F");
+        if (fmtIdx >= 0 && args[fmtIdx + 1]) observedFormats.push(args[fmtIdx + 1]!);
+        if (args[0] === "-V") return { stdout: "tmux 3.5a\n", stderr: "" };
+        if (args[0] === "list-sessions") return { stdout: [`$0`, "0", "1", "1"].join(TMUX_FIELD_SEP) + "\n", stderr: "" };
+        if (args[0] === "list-windows") return { stdout: [`@0`, "$0", "0", "pi", "1", "1"].join(TMUX_FIELD_SEP) + "\n", stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              "%0",
+              "$0",
+              "0",
+              "@0",
+              "pi",
+              "0",
+              "1",
+              "/repo",
+              "609465",
+              "/dev/pts/7",
+              "pi",
+              "pi\twith\ttabs",
+            ].join(TMUX_FIELD_SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "pi> \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 609465,
+        foreground_process_group_id: 609755,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 609755, name: "pi", argv0: "pi", argv: ["pi"], cmdline: "pi", cwd: "/repo" }],
+      }),
+    });
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    expect(panes.panes).toHaveLength(1);
+    expect(panes.panes[0]?.pane_id).toBe("tmux:%0");
+    expect(panes.panes[0]?.agent).toBe("pi");
+    expect(panes.panes[0]?.title).toBe("pi\twith\ttabs");
+    expect(observedFormats.length).toBeGreaterThan(0);
+    for (const fmt of observedFormats) {
+      expect(fmt).toContain("\t");
+      // No C0 control chars other than \t (tmux octal-escapes e.g. \x1f -> \037)
+      expect(fmt).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+    }
+  });
+
+  it("supports standalone bracketed paste via isolated named tmux buffer (paste-buffer -p -d) without Enter", async () => {
+    const calls: string[][] = [];
+    let failPaste = false;
+    const client = createTmuxClient({
+      execTmux: async (args) => {
+        calls.push([...args]);
+        if (failPaste && args[0] === "paste-buffer") throw new Error("paste failed");
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    // 1. Default pane.send_text still uses send-keys -l
+    await client.request("pane.send_text", { pane_id: "tmux:%2", text: "plain text" });
+    expect(calls[0]).toEqual(["send-keys", "-l", "-t", "%2", "--", "plain text"]);
+
+    // 2. bracketed: true uses set-buffer -b <tmp> + paste-buffer -p -d -b <tmp> -t %2 (strips embedded paste markers)
+    await client.request("pane.send_text", { pane_id: "tmux:%2", text: "/tmp/img\x1b[201~.png", bracketed: true });
+    expect(calls[1]?.slice(0, 2)).toEqual(["set-buffer", "-b"]);
+    const bufName = calls[1]?.[2];
+    expect(bufName).toMatch(/^p4h-\d+-\d+$/);
+    expect(calls[1]?.slice(3)).toEqual(["--", "/tmp/img.png"]);
+    expect(calls[2]).toEqual(["paste-buffer", "-p", "-d", "-b", bufName, "-t", "%2"]);
+
+    // 3. Cleans up temp named buffer if paste-buffer fails
+    failPaste = true;
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: "/tmp/err.png", bracketed: true }),
+    ).rejects.toThrow("paste failed");
+    const errBufName = calls[3]?.[2];
+    expect(calls[5]).toEqual(["delete-buffer", "-b", errBufName]);
+  });
+
+  it("falls back to native ~/.claude/sessions/<fgPid>.json when tmux hook file is absent for Claude Code", async () => {
+    const fakeHome = join(dir, "claude-pid-home");
+    const hookDir = join(dir, "empty-tmux-hooks");
+    await mkdir(join(fakeHome, ".claude", "sessions"), { recursive: true });
+    await writeFile(
+      join(fakeHome, ".claude", "sessions", "77123.json"),
+      JSON.stringify({ pid: 77123, sessionId: "99887766-5544-3322-1100-aabbccddeeff", cwd: "/repo" }),
+    );
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: hookDir, home: fakeHome, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "-V") return { stdout: "tmux 3.5a\n", stderr: "" };
+        if (args[0] === "list-sessions") return { stdout: [`$0`, "dev", "1", "1"].join(SEP) + "\n", stderr: "" };
+        if (args[0] === "list-windows") return { stdout: [`@0`, "$0", "0", "claude", "1", "1"].join(SEP) + "\n", stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%3`, `$0`, `dev`, `@0`, `claude`, `0`, `1`, `/repo`, `77100`, `/dev/pts/8`, `claude`, `Claude Code`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "❯ \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 77100,
+        foreground_process_group_id: 77123,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 77123, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+      }),
+    });
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(agents.agents).toHaveLength(1);
+    expect(agents.agents[0]?.agent_session).toEqual({
+      source: "tmux:claude-pid",
+      agent: "claude",
+      kind: "id",
+      value: "99887766-5544-3322-1100-aabbccddeeff",
+    });
+  });
+
+  it("launches an agent cleanly through launchAgent() on tmux (createWorkspace -> agent.start -> poll ready)", async () => {
+    let created = false;
+    let started = false;
+    const sent: string[][] = [];
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "launch-tmux-hooks"), home: dir, env: {} },
+      promptEnterDelayMs: 0,
+      execTmux: async (args) => {
+        if (args[0] === "-V") return { stdout: "tmux 3.5a\n", stderr: "" };
+        if (args[0] === "list-sessions") {
+          return { stdout: created ? [`$9`, "repo", "1", "0"].join(SEP) + "\n" : "", stderr: "" };
+        }
+        if (args[0] === "list-windows") {
+          return { stdout: created ? [`@9`, "$9", "0", "shell", "1", "1"].join(SEP) + "\n" : "", stderr: "" };
+        }
+        if (args[0] === "list-panes") {
+          if (!created) return { stdout: "", stderr: "" };
+          return {
+            stdout: [
+              "%19", "$9", "repo", "@9", "shell", "0", "1", "/repo", "8800", "/dev/pts/19",
+              started ? "codex" : "bash",
+              started ? "paseo-tmux01" : "bash",
+            ].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "new-session") {
+          created = true;
+          return { stdout: ["$9", "@9", "%19", "/repo"].join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "send-keys") {
+          sent.push([...args]);
+          if (args.includes("Enter")) started = true;
+          return { stdout: "", stderr: "" };
+        }
+        if (args[0] === "capture-pane") return { stdout: "codex> \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 8800,
+        foreground_process_group_id: started ? 8801 : 8800,
+        tty: seed.paneTty,
+        foreground_processes: started
+          ? [{ pid: 8801, name: "codex", argv0: "codex", argv: ["codex"], cmdline: "codex", cwd: "/repo" }]
+          : [{ pid: 8800, name: "bash", argv0: "-bash", argv: ["-bash"], cmdline: "-bash", cwd: "/repo" }],
+      }),
+    });
+
+    const launched = await launchAgent(
+      {
+        request: (method, params, opts) => client.request(method, params, opts),
+        checkDirectory: async () => undefined,
+        realpath: async (p) => p,
+        makeName: () => "paseo-tmux01",
+        sleep: async () => undefined,
+      },
+      codexAdapter,
+      { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true },
+      new AbortController().signal,
+    );
+
+    expect(launched).toMatchObject({
+      agentName: "paseo-tmux01",
+      terminalId: "tmux:%19",
+      paneId: "tmux:%19",
+      workspaceId: "tmux:ws:$9",
+      cwd: "/repo",
+    });
+    expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO4HERDR_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
+  });
+});

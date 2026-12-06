@@ -1,0 +1,492 @@
+import type {
+  HerdrSubscription,
+  ReconnectOptions,
+  RequestOptions,
+  SubscriptionDescriptor,
+} from "../herdr/client.js";
+import {
+  AgentListResultSchema,
+  IntegrationListResultSchema,
+  PaneListResultSchema,
+  PaneProcessInfoResultSchema,
+  PingResultSchema,
+  TabListResultSchema,
+  WorkspaceListResultSchema,
+  type AgentInfo,
+  type IntegrationInfo,
+  type IntegrationListResult,
+  type PaneInfo,
+  type PaneProcessInfo,
+  type PingResult,
+} from "../herdr/schema.js";
+import type { BackendMode } from "../../shared/settings.js";
+import type { BackendsHealth } from "../../shared/rpc.js";
+import { mergeSubscriptions } from "./observer.js";
+
+/**
+ * Common structural client contract implemented by `HerdrCoreClient`, `RexClient`, and `TmuxClient`.
+ */
+export interface PaneBackendClient {
+  request(method: string, params?: Record<string, unknown>, options?: RequestOptions): Promise<unknown>;
+  ping(options?: RequestOptions): Promise<PingResult>;
+  integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
+  subscribe(
+    subscriptions: SubscriptionDescriptor[],
+    options?: { signal?: AbortSignal },
+  ): HerdrSubscription;
+}
+
+export const HC_ID_PREFIX = "hc:";
+export const REX_ID_PREFIX = "rex:";
+export const TMUX_ID_PREFIX = "tmux:";
+
+/** True when a workspace, tab, pane, or terminal identifier belongs to the `herdr-core` (`hc`) backend. */
+export function isHerdrCoreBackendId(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith(HC_ID_PREFIX);
+}
+
+/** True when a workspace, tab, pane, or terminal identifier belongs to the `rex` backend. */
+export function isRexBackendId(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith(REX_ID_PREFIX);
+}
+
+/** True when a workspace, tab, pane, or terminal identifier belongs to the `tmux` backend. */
+export function isTmuxBackendId(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith(TMUX_ID_PREFIX);
+}
+
+/** Normalize 2-segment versions (e.g. `tmux` `"3.4"` -> `"3.4.0"`) so `parseVersion` accepts them cleanly. */
+function normalizeVersion(version: string): string {
+  if (/^\d+\.\d+\.\d+/.test(version)) return version;
+  const twoPart = /^(\d+)\.(\d+)(.*)$/.exec(version.trim());
+  return twoPart ? `${twoPart[1]}.${twoPart[2]}.0${twoPart[3] ?? ""}` : version;
+}
+
+/** Extract any backend-identifying ID from RPC params (`pane_id`, `terminal_id`, `workspace_id`, `tab_id`, `target`). */
+function targetIdsOf(params: Record<string, unknown> | undefined): string[] {
+  if (!params) return [];
+  const ids: string[] = [];
+  for (const key of ["pane_id", "terminal_id", "workspace_id", "tab_id", "target"] as const) {
+    const value = params[key];
+    if (typeof value === "string" && value.length > 0) ids.push(value);
+  }
+  return ids;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const INTEGRATION_RANK: Record<IntegrationInfo["state"], number> = {
+  current: 3,
+  outdated: 2,
+  not_installed: 1,
+};
+
+function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo[] {
+  const byTarget = new Map<string, IntegrationInfo>();
+  for (const list of lists) {
+    for (const item of list) {
+      const existing = byTarget.get(item.target);
+      if (!existing || INTEGRATION_RANK[item.state] > INTEGRATION_RANK[existing.state]) {
+        byTarget.set(item.target, item);
+      }
+    }
+  }
+  return [...byTarget.values()];
+}
+
+const PROC_PROBE_TIMEOUT_MS = 1500;
+
+interface ProcessIdentity {
+  pid: number;
+  tty: string | null;
+}
+
+async function probeProcessIdentity(
+  client: PaneBackendClient,
+  paneId: string,
+  options?: RequestOptions,
+): Promise<ProcessIdentity | null> {
+  try {
+    const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const reply = await client.request("pane.process_info", { pane_id: paneId }, { signal });
+    const info: PaneProcessInfo = PaneProcessInfoResultSchema.parse(reply).process_info;
+    const pid = info.foreground_process_group_id ?? info.shell_pid;
+    if (!pid) return null;
+    const tty = info.tty?.trim() || null;
+    return { pid, tty };
+  } catch {
+    return null;
+  }
+}
+
+function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
+  if (a.pid !== b.pid) return false;
+  if (a.tty !== null && b.tty !== null) return a.tty === b.tty;
+  return true;
+}
+
+/**
+ * Merge panes/agents across backends in priority order (`herdr-core` > `rex` > `tmux`),
+ * deduplicating items whose live process (`pid + tty`, or `pid` when one side omits `tty`)
+ * is already owned by a higher-priority backend.
+ */
+async function mergeDeduplicatedItems<T extends { pane_id: string }>(
+  groups: ReadonlyArray<{ client: PaneBackendClient; items: readonly T[] }>,
+  options?: RequestOptions,
+): Promise<T[]> {
+  const nonEmpty = groups.filter((group) => group.items.length > 0);
+  if (nonEmpty.length === 0) return [];
+  if (nonEmpty.length === 1) return [...nonEmpty[0]!.items];
+
+  const identities = await Promise.all(
+    nonEmpty.map((group) =>
+      Promise.all(group.items.map((item) => probeProcessIdentity(group.client, item.pane_id, options))),
+    ),
+  );
+
+  const accepted: T[] = [];
+  const claimed: ProcessIdentity[] = [];
+  for (let g = 0; g < nonEmpty.length; g++) {
+    const groupItems = nonEmpty[g]!.items;
+    const groupIds = identities[g]!;
+    for (let i = 0; i < groupItems.length; i++) {
+      const id = groupIds[i];
+      if (id && claimed.some((existing) => sameProcessIdentity(existing, id))) continue;
+      accepted.push(groupItems[i]!);
+      if (id) claimed.push(id);
+    }
+  }
+  return accepted;
+}
+
+export interface CompositeBackendOptions {
+  mode: BackendMode;
+  herdrCore?: PaneBackendClient | null;
+  rex?: PaneBackendClient | null;
+  tmux?: PaneBackendClient | null;
+}
+
+export interface CompositeBackendClient extends PaneBackendClient {
+  readonly mode: BackendMode;
+  readonly herdrCoreEnabled: boolean;
+  readonly rexEnabled: boolean;
+  readonly tmuxEnabled: boolean;
+  checkHealth(options?: RequestOptions): Promise<BackendsHealth>;
+}
+
+const LIST_METHODS = new Set([
+  "workspace.list",
+  "tab.list",
+  "pane.list",
+  "agent.list",
+  "integration.list",
+]);
+
+type BackendSlot = "herdr-core" | "rex" | "tmux";
+
+/**
+ * Multi-backend composite client running **herdr-core + Rex + tmux simultaneously** under
+ * `backendMode: "auto"` (or restricted to `"herdr-core"` / `"rex"` / `"tmux"`).
+ *
+ * - List methods fan out to all enabled backends and merge results with graceful partial availability.
+ * - Duplicate live processes (`pid + tty`, or `pid` when one side omits `tty`) deduplicate with priority
+ *   `herdr-core` > `rex` > `tmux`.
+ * - Targeted methods route by ID prefix (`hc:` -> herdr-core, `rex:` -> Rex, `tmux:` -> tmux).
+ * - Unscoped creation (`workspace.create`) tries enabled backends in order `herdr-core` -> `rex` -> `tmux`.
+ */
+export function createCompositeBackend(options: CompositeBackendOptions): CompositeBackendClient {
+  const mode = options.mode;
+  const herdrCore = mode === "auto" || mode === "herdr-core" ? (options.herdrCore ?? null) : null;
+  const rex = mode === "auto" || mode === "rex" ? (options.rex ?? null) : null;
+  const tmux = mode === "auto" || mode === "tmux" ? (options.tmux ?? null) : null;
+  const herdrCoreEnabled = herdrCore !== null;
+  const rexEnabled = rex !== null;
+  const tmuxEnabled = tmux !== null;
+
+  const enabledBackends = (): Array<{ kind: BackendSlot; client: PaneBackendClient }> => {
+    const out: Array<{ kind: BackendSlot; client: PaneBackendClient }> = [];
+    if (herdrCore) out.push({ kind: "herdr-core", client: herdrCore });
+    if (rex) out.push({ kind: "rex", client: rex });
+    if (tmux) out.push({ kind: "tmux", client: tmux });
+    return out;
+  };
+
+  const requireBackend = (which: BackendSlot): PaneBackendClient => {
+    const client = which === "herdr-core" ? herdrCore : which === "rex" ? rex : tmux;
+    if (!client) {
+      throw new Error(`The ${which} backend is disabled under backendMode="${mode}"`);
+    }
+    return client;
+  };
+
+  async function requestList(method: string, params: Record<string, unknown>, reqOptions?: RequestOptions): Promise<unknown> {
+    const enabled = enabledBackends();
+    if (enabled.length === 0) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
+
+    const settled = await Promise.allSettled(
+      enabled.map((entry) => entry.client.request(method, params, reqOptions)),
+    );
+    const successes: Partial<Record<BackendSlot, unknown>> = {};
+    const errors: unknown[] = [];
+    for (let i = 0; i < enabled.length; i++) {
+      const result = settled[i]!;
+      if (result.status === "fulfilled") successes[enabled[i]!.kind] = result.value;
+      else errors.push(result.reason);
+    }
+    if (Object.keys(successes).length === 0) {
+      throw errors[0] ?? new Error(`${method} failed on all enabled backends`);
+    }
+
+    switch (method) {
+      case "workspace.list": {
+        const hcWs = successes["herdr-core"] ? WorkspaceListResultSchema.parse(successes["herdr-core"]).workspaces : [];
+        const rexWs = successes.rex ? WorkspaceListResultSchema.parse(successes.rex).workspaces : [];
+        const tmuxWs = successes.tmux ? WorkspaceListResultSchema.parse(successes.tmux).workspaces : [];
+        let nextNum = hcWs.reduce((max, ws) => Math.max(max, ws.number), 0);
+        const renumberedRex = rexWs.map((ws) => ({ ...ws, number: ++nextNum }));
+        const renumberedTmux = tmuxWs.map((ws) => ({ ...ws, number: ++nextNum }));
+        return { type: "workspace_list", workspaces: [...hcWs, ...renumberedRex, ...renumberedTmux] };
+      }
+      case "tab.list": {
+        const hcTabs = successes["herdr-core"] ? TabListResultSchema.parse(successes["herdr-core"]).tabs : [];
+        const rexTabs = successes.rex ? TabListResultSchema.parse(successes.rex).tabs : [];
+        const tmuxTabs = successes.tmux ? TabListResultSchema.parse(successes.tmux).tabs : [];
+        return { type: "tab_list", tabs: [...hcTabs, ...rexTabs, ...tmuxTabs] };
+      }
+      case "pane.list": {
+        const groups: Array<{ client: PaneBackendClient; items: PaneInfo[] }> = [];
+        if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: PaneListResultSchema.parse(successes["herdr-core"]).panes });
+        if (rex && successes.rex) groups.push({ client: rex, items: PaneListResultSchema.parse(successes.rex).panes });
+        if (tmux && successes.tmux) groups.push({ client: tmux, items: PaneListResultSchema.parse(successes.tmux).panes });
+        return { type: "pane_list", panes: await mergeDeduplicatedItems(groups, reqOptions) };
+      }
+      case "agent.list": {
+        const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
+        if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: AgentListResultSchema.parse(successes["herdr-core"]).agents });
+        if (rex && successes.rex) groups.push({ client: rex, items: AgentListResultSchema.parse(successes.rex).agents });
+        if (tmux && successes.tmux) groups.push({ client: tmux, items: AgentListResultSchema.parse(successes.tmux).agents });
+        return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
+      }
+      case "integration.list": {
+        const lists: IntegrationInfo[][] = [];
+        if (successes["herdr-core"]) lists.push(IntegrationListResultSchema.parse(successes["herdr-core"]).integrations);
+        if (successes.rex) lists.push(IntegrationListResultSchema.parse(successes.rex).integrations);
+        if (successes.tmux) lists.push(IntegrationListResultSchema.parse(successes.tmux).integrations);
+        return { type: "integration_list", integrations: mergeIntegrations(lists) };
+      }
+      default:
+        return successes["herdr-core"] ?? successes.rex ?? successes.tmux;
+    }
+  }
+
+  async function ping(reqOptions?: RequestOptions): Promise<PingResult> {
+    const enabled = enabledBackends();
+    if (enabled.length === 0) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
+    const settled = await Promise.allSettled(enabled.map((entry) => entry.client.ping(reqOptions)));
+    const fulfilled: Array<{ kind: BackendSlot; value: PingResult }> = [];
+    for (let i = 0; i < enabled.length; i++) {
+      const res = settled[i]!;
+      if (res.status === "fulfilled") fulfilled.push({ kind: enabled[i]!.kind, value: res.value });
+    }
+    if (fulfilled.length > 0) {
+      const primary = fulfilled[0]!;
+      const existingCaps =
+        primary.value.capabilities && typeof primary.value.capabilities === "object"
+          ? (primary.value.capabilities as Record<string, unknown>)
+          : {};
+      return PingResultSchema.parse({
+        ...primary.value,
+        version: normalizeVersion(primary.value.version),
+        capabilities: {
+          ...existingCaps,
+          backend: typeof existingCaps.backend === "string" ? existingCaps.backend : primary.kind,
+          availableBackends: fulfilled.map((entry) => entry.kind),
+        },
+      });
+    }
+    const firstRejected = settled.find((res): res is PromiseRejectedResult => res.status === "rejected");
+    throw firstRejected?.reason ?? new Error("All enabled backends failed ping");
+  }
+
+  async function tryInOrder(
+    clients: readonly PaneBackendClient[],
+    method: string,
+    params: Record<string, unknown>,
+    reqOptions?: RequestOptions,
+  ): Promise<unknown> {
+    let firstError: unknown;
+    for (const client of clients) {
+      try {
+        return await client.request(method, params, reqOptions);
+      } catch (error) {
+        if (firstError === undefined) firstError = error;
+      }
+    }
+    throw firstError ?? new Error(`No terminal backends are configured for backendMode="${mode}"`);
+  }
+
+  async function request(method: string, params: Record<string, unknown> = {}, reqOptions?: RequestOptions): Promise<unknown> {
+    if (method === "ping") return ping(reqOptions);
+    if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
+
+    const ids = targetIdsOf(params);
+
+    if (ids.some(isHerdrCoreBackendId)) {
+      return requireBackend("herdr-core").request(method, params, reqOptions);
+    }
+    if (ids.some(isRexBackendId)) {
+      return requireBackend("rex").request(method, params, reqOptions);
+    }
+    if (ids.some(isTmuxBackendId)) {
+      return requireBackend("tmux").request(method, params, reqOptions);
+    }
+
+    const ordered = enabledBackends().map((entry) => entry.client);
+    if (ids.length > 0) {
+      if (method === "agent.get" && ordered.length > 1) {
+        return tryInOrder(ordered, method, params, reqOptions);
+      }
+      if (ordered.length > 0) return ordered[0]!.request(method, params, reqOptions);
+      throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
+    }
+
+    // Unscoped creation (`workspace.create`, etc.): prefer herdr-core -> rex -> tmux in `auto` mode.
+    return tryInOrder(ordered, method, params, reqOptions);
+  }
+
+  function integrationList(reqOptions?: RequestOptions): Promise<IntegrationListResult> {
+    return request("integration.list", {}, reqOptions).then((result) => IntegrationListResultSchema.parse(result));
+  }
+
+  function subscribe(
+    subscriptions: SubscriptionDescriptor[],
+    subOptions?: { signal?: AbortSignal; reconnect?: ReconnectOptions },
+  ): HerdrSubscription {
+    const hcSubs: SubscriptionDescriptor[] = [];
+    const rexSubs: SubscriptionDescriptor[] = [];
+    const tmuxSubs: SubscriptionDescriptor[] = [];
+    for (const sub of subscriptions) {
+      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
+      if (paneId) {
+        if (isHerdrCoreBackendId(paneId)) hcSubs.push(sub);
+        else if (isRexBackendId(paneId)) rexSubs.push(sub);
+        else if (isTmuxBackendId(paneId)) tmuxSubs.push(sub);
+      } else {
+        // Unscoped lifecycle events (pane.updated, pane.moved, pane.agent_detected) go to every enabled backend.
+        hcSubs.push(sub);
+        rexSubs.push(sub);
+        tmuxSubs.push(sub);
+      }
+    }
+    const streams: HerdrSubscription[] = [];
+    const signalOpts = subOptions?.signal ? { signal: subOptions.signal } : undefined;
+    if (herdrCore && hcSubs.length > 0) streams.push(herdrCore.subscribe(hcSubs, signalOpts));
+    if (rex && rexSubs.length > 0) streams.push(rex.subscribe(rexSubs, signalOpts));
+    if (tmux && tmuxSubs.length > 0) streams.push(tmux.subscribe(tmuxSubs, signalOpts));
+    return mergeSubscriptions(streams, subOptions?.signal);
+  }
+
+  async function checkHealth(reqOptions?: RequestOptions): Promise<BackendsHealth> {
+    const probeHerdrCore = async (): Promise<NonNullable<BackendsHealth["herdrCore"]>> => {
+      if (!herdrCore) return { enabled: false, available: false, version: null, terminals: 0, error: null };
+      try {
+        const pong = await herdrCore.ping(reqOptions);
+        const caps = pong.capabilities as Record<string, unknown> | undefined;
+        const version = (typeof caps?.herdrCoreVersion === "string" && caps.herdrCoreVersion.trim())
+          ? caps.herdrCoreVersion.trim()
+          : (typeof caps?.hcVersion === "string" && caps.hcVersion.trim())
+            ? caps.hcVersion.trim()
+            : pong.version;
+        let terminals: number;
+        if (typeof caps?.liveTerminals === "number" && Number.isFinite(caps.liveTerminals)) {
+          terminals = caps.liveTerminals;
+        } else if (typeof caps?.terminals === "number" && Number.isFinite(caps.terminals)) {
+          terminals = caps.terminals;
+        } else {
+          try {
+            const panes = PaneListResultSchema.parse(await herdrCore.request("pane.list", {}, reqOptions));
+            terminals = panes.panes.length;
+          } catch {
+            terminals = 0;
+          }
+        }
+        return { enabled: true, available: true, version, terminals, error: null };
+      } catch (error) {
+        return { enabled: true, available: false, version: null, terminals: 0, error: errorMessage(error) };
+      }
+    };
+
+    const probeRex = async (): Promise<NonNullable<BackendsHealth["rex"]>> => {
+      if (!rex) return { enabled: false, available: false, version: null, sessions: 0, error: null };
+      try {
+        const pong = await rex.ping(reqOptions);
+        const caps = pong.capabilities as Record<string, unknown> | undefined;
+        const version = typeof caps?.rexVersion === "string" && caps.rexVersion.trim()
+          ? caps.rexVersion.trim()
+          : pong.version;
+        let sessions: number;
+        if (typeof caps?.sessions === "number" && Number.isFinite(caps.sessions)) {
+          sessions = caps.sessions;
+        } else {
+          try {
+            const ws = WorkspaceListResultSchema.parse(await rex.request("workspace.list", {}, reqOptions));
+            sessions = ws.workspaces.length;
+          } catch {
+            sessions = 0;
+          }
+        }
+        return { enabled: true, available: true, version, sessions, error: null };
+      } catch (error) {
+        return { enabled: true, available: false, version: null, sessions: 0, error: errorMessage(error) };
+      }
+    };
+
+    const probeTmux = async (): Promise<BackendsHealth["tmux"]> => {
+      if (!tmux) return { enabled: false, available: false, version: null, sessions: 0, error: null };
+      try {
+        const pong = await tmux.ping(reqOptions);
+        const caps = pong.capabilities as Record<string, unknown> | undefined;
+        const version = typeof caps?.tmuxVersion === "string" && caps.tmuxVersion.trim()
+          ? caps.tmuxVersion.trim()
+          : pong.version;
+        let sessions: number;
+        if (typeof caps?.sessions === "number" && Number.isFinite(caps.sessions)) {
+          sessions = caps.sessions;
+        } else {
+          try {
+            const ws = WorkspaceListResultSchema.parse(await tmux.request("workspace.list", {}, reqOptions));
+            sessions = ws.workspaces.length;
+          } catch {
+            sessions = 0;
+          }
+        }
+        return { enabled: true, available: true, version, sessions, error: null };
+      } catch (error) {
+        return { enabled: true, available: false, version: null, sessions: 0, error: errorMessage(error) };
+      }
+    };
+
+    const [herdrCoreHealth, rexHealth, tmuxHealth] = await Promise.all([probeHerdrCore(), probeRex(), probeTmux()]);
+    return {
+      mode,
+      herdrCore: herdrCoreHealth,
+      ...(options.rex !== undefined ? { rex: rexHealth } : {}),
+      tmux: tmuxHealth,
+    };
+  }
+
+  return {
+    mode,
+    herdrCoreEnabled,
+    rexEnabled,
+    tmuxEnabled,
+    request,
+    ping,
+    integrationList,
+    subscribe,
+    checkHealth,
+  };
+}

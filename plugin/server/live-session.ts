@@ -9,6 +9,8 @@ import { ForkWatcher } from "./forks.js";
  */
 const NOTIFY_MIN_INTERVAL_MS = 250;
 
+const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
+
 /** Scheduling only: binding, turn, connectivity and transcript state live in SessionState. */
 export class LiveSession {
   private running = false;
@@ -31,15 +33,20 @@ export class LiveSession {
   private lastNotifyAt = 0;
   /** Status-evidence mode: one reconcile timer armed for the tracker's next deadline. */
   private deadlineTimer: NodeJS.Timeout | undefined;
+  /** Transcript-mode idle-settle safety valve: prevents an active turn from spinning forever if the backend is idle/done without a trailing text turn-end. */
+  private transcriptIdleSince: number | null = null;
+  private transcriptSettleTimer: NodeJS.Timeout | undefined;
+  private activeCompletionBaseline: number | null = null;
   private readonly forks: ForkWatcher;
-  /** The adapter's `turnEvidence`: status mode drives turn ends from Herdr counters, not the transcript. */
-  private readonly statusEvidence: boolean;
 
   constructor(private readonly session: HerdrHarnessSession) {
     this.forks = new ForkWatcher(session);
-    this.statusEvidence = session.adapter.turnEvidence === "status";
     // The session constructs the tracker before it is wired here; pin the adapter's evidence mode onto it.
-    if (this.statusEvidence) session.state.tracker.adoptEvidenceMode("status");
+    if (session.adapter.turnEvidence === "status") session.state.tracker.adoptEvidenceMode("status");
+  }
+  /** True while the tracker is running in status/process evidence mode rather than transcript evidence mode. */
+  private get statusEvidence(): boolean {
+    return this.session.state.tracker.evidenceMode !== "transcript";
   }
   start(): void {
     if (this.running || this.session.isAborted) return;
@@ -63,6 +70,10 @@ export class LiveSession {
     this.notifyTimer = undefined;
     clearTimeout(this.deadlineTimer);
     this.deadlineTimer = undefined;
+    clearTimeout(this.transcriptSettleTimer);
+    this.transcriptSettleTimer = undefined;
+    this.transcriptIdleSince = null;
+    this.activeCompletionBaseline = null;
     clearTimeout(this.earlyAbortTimer);
     this.forks.stop();
   }
@@ -165,14 +176,13 @@ export class LiveSession {
           // Status evidence: the tracker owns turn starts and ends from Herdr's counters alone; the transcript
           // echo bookkeeping (turn baseline, staleWorking, workingSeen) below is transcript-mode machinery.
           state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
-          // A reservation the tracker resolved by itself (settled, failed or canceled) frees the pending slot.
-          if (state.pending && !state.tracker.activeTurn) state.pending = null;
         } else {
           if (!state.tracker.activeTurn && (agent.agent_status === "working" || agent.agent_status === "blocked")) {
             state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
           }
           const working = agent.agent_status === "working";
           const echo = state.staleWorking;
+          const wasActive = state.tracker.isActive;
           if (!state.tracker.activeTurn && echo && working && state.snapshot?.lastTurnEndId === echo.endId) {
             // Late `working` for a turn the transcript already ended: no news, so no phantom turn.
             echo.echoed = true;
@@ -182,10 +192,34 @@ export class LiveSession {
             state.tracker.observeStatus(agent.agent_status);
             if (state.tracker.activeTurn && (working || agent.agent_status === "blocked")) state.workingSeen = true;
           }
+          if (!wasActive && state.tracker.isActive) {
+            this.activeCompletionBaseline = agent.completion_seq ?? null;
+          }
+          if (!state.tracker.isActive || working || agent.agent_status === "blocked") {
+            this.clearTranscriptSettle();
+            if (!state.tracker.isActive) this.activeCompletionBaseline = null;
+          }
         }
         session.approvals.observeStatus(agent.agent_status);
+        await this.attachLazyReader(generation);
+        if (!session.current(generation) || state.outcome !== "active") return;
         await this.doReadTranscript();
         if (!session.current(generation) || state.outcome !== "active") return;
+        // Transcript-mode idle-settle safety valve: if the backend is idle/done after observed work (or completion_seq
+        // advanced) and the transcript ended on a tool/GENERIC entry without a fresh lastTurnEndId, settle cleanly
+        // after `transcriptIdleSettleMs` instead of spinning forever.
+        if (!this.statusEvidence) {
+          this.checkTranscriptIdleSettle(agent.completion_seq ?? null);
+        }
+        // Deferred until after doReadTranscript so a lazy-ref Turn 1 that settles in the same tick as its transcript
+        // arrival can still correlate `state.binding.submittedMessages[user.id] = pending.clientMessageId`.
+        if (this.statusEvidence && state.pending && !state.tracker.activeTurn) state.pending = null;
+        // Once a lazy-ref adapter has attached its transcript reader and no turn is in flight, graduate to its native evidence mode.
+        if (session.lazySessionRef && state.reader && !state.tracker.activeTurn &&
+            state.tracker.evidenceMode !== session.adapter.turnEvidence) {
+          state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
+          state.tracker.setEvidenceMode(session.adapter.turnEvidence);
+        }
         state.connected = true;
         state.tracker.observeConnectivityRestored();
         if (!wasConnected) session.approvals.connectivityRestored();
@@ -198,6 +232,48 @@ export class LiveSession {
     });
     this.queuedReconcile = next;
     return next;
+  }
+
+  private clearTranscriptSettle(): void {
+    this.transcriptIdleSince = null;
+    clearTimeout(this.transcriptSettleTimer);
+    this.transcriptSettleTimer = undefined;
+  }
+
+  private checkTranscriptIdleSettle(completionSeq: number | null): void {
+    const state = this.session.state;
+    if (!state.tracker.isActive || (state.status !== "idle" && state.status !== "done")) {
+      this.clearTranscriptSettle();
+      if (!state.tracker.isActive) this.activeCompletionBaseline = null;
+      return;
+    }
+    const completionAdvanced =
+      completionSeq !== null &&
+      this.activeCompletionBaseline !== null &&
+      completionSeq > this.activeCompletionBaseline;
+    if (!state.workingSeen && !completionAdvanced) {
+      this.clearTranscriptSettle();
+      return;
+    }
+    const now = Date.now();
+    this.transcriptIdleSince ??= now;
+    const settleMs = this.session.deps.transcriptIdleSettleMs ?? DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS;
+    const remaining = settleMs - (now - this.transcriptIdleSince);
+    if (remaining <= 0) {
+      state.tracker.observeNativeTurnEnd("completed");
+      state.workingSeen = false;
+      state.pending = null;
+      state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
+      this.activeCompletionBaseline = null;
+      this.clearTranscriptSettle();
+      return;
+    }
+    if (this.running && !this.transcriptSettleTimer) {
+      this.transcriptSettleTimer = setTimeout(() => {
+        this.transcriptSettleTimer = undefined;
+        void this.reconcile();
+      }, remaining);
+    }
   }
 
   private earlyAbortTimer: NodeJS.Timeout | undefined;
@@ -247,6 +323,29 @@ export class LiveSession {
     }
   }
 
+  /**
+   * Lazy-ref adapters (`sessionRefTiming: "lazy"`): once `validateAgent` adopts the first `agent_session`,
+   * resolve and attach the transcript reader lazily without freezing if the file is not yet on disk.
+   */
+  private async attachLazyReader(generation: number): Promise<void> {
+    const session = this.session;
+    const state = session.state;
+    if (!session.lazySessionRef || state.reader || !state.binding.sessionRef || session.isAborted || state.outcome !== "active") return;
+    let locator;
+    try {
+      locator = await session.adapter.resolveTranscript(state.binding.sessionRef, { cwd: state.binding.cwd });
+    } catch {
+      return;
+    }
+    if (!locator || !session.current(generation) || state.reader || state.outcome !== "active") return;
+    const reader = session.adapter.openTranscript(locator);
+    state.reader = reader;
+    if (this.running) {
+      this.readerUnsubscribe?.();
+      this.readerUnsubscribe = reader.subscribe(() => { this.notify(); });
+    }
+  }
+
   private async doReadTranscript(): Promise<void> {
     const session = this.session;
     const state = session.state;
@@ -263,9 +362,40 @@ export class LiveSession {
     const oldUserIds = new Set(previous?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
     const newUsers = snapshot.items.filter((item) => item.type === "user_message" && !oldUserIds.has(item.id));
     const pending = state.pending;
+    // Correlate any accepted mid-turn steers with newly arrived transcript user rows so Paseo deduplicates them.
+    if (state.pendingSteers.length > 0) {
+      let persistedSteer = false;
+      const remainingSteers: typeof state.pendingSteers = [];
+      for (const steer of state.pendingSteers) {
+        const matched = snapshot.items.find(
+          (item) =>
+            item.type === "user_message" &&
+            !steer.previousUserIds.has(item.id) &&
+            item.text === steer.text &&
+            state.binding.submittedMessages[item.id] === undefined,
+        );
+        if (matched) {
+          state.binding.submittedMessages[matched.id] = steer.clientMessageId;
+          persistedSteer = true;
+        } else if (state.tracker.activeTurn) {
+          remainingSteers.push(steer);
+        }
+      }
+      state.pendingSteers = remainingSteers;
+      if (persistedSteer) session.persist();
+    }
     // Status evidence: rows are still diffed and emitted below, but turn ownership never comes from the
-    // transcript — no user-row matching, no terminal-turn synthesis from new user rows.
-    if (!this.statusEvidence && pending) {
+    // transcript — no terminal-turn synthesis from new user rows. For a lazy-ref transcript adapter still
+    // finishing turn 1 in status mode, still correlate the pending Paseo prompt id to avoid duplicate user rows.
+    if (this.statusEvidence) {
+      if (pending && session.adapter.turnEvidence === "transcript") {
+        const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
+        if (user && state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
+          state.binding.submittedMessages[user.id] = pending.clientMessageId;
+          session.persist();
+        }
+      }
+    } else if (pending) {
       const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
       if (user) {
         if (state.binding.submittedMessages[user.id] !== pending.clientMessageId) {

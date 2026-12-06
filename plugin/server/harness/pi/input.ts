@@ -16,7 +16,7 @@ import { normalizePiSessionPath } from "./session-path.js";
 const PROTOCOL = 1;
 const MAX_REPLY_CHARS = 4 * 1024 * 1024;
 // Each is longer than the companion's own wait for that operation.
-const TIMEOUT_MS = { inspect: 3000, submit: 9000, configure: 10_000, abort: 12_000 } as const;
+const TIMEOUT_MS = { inspect: 3000, submit: 9000, steer: 5000, configure: 10_000, abort: 12_000 } as const;
 type Op = keyof typeof TIMEOUT_MS;
 
 /** Injectable seams so tests never depend on the real temp directories or `ps`. */
@@ -194,6 +194,19 @@ export async function submitPiInput(pid: number, ref: AgentSessionRef, instanceI
   const refused = refusal(outcome.reply);
   if (refused) return { type: "rejected", message: refused.message };
   return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply; delivery is uncertain. Do not retry automatically.") };
+}
+
+/** Mid-turn steering via Pi's `sendUserMessage(..., { deliverAs: "steer" })` while streaming. */
+export async function steerPiInput(pid: number, ref: AgentSessionRef, instanceId: string, text: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PromptDelivery> {
+  if (!text.trim()) return { type: "rejected", message: "Prompt text must not be empty." };
+  const verified = await verifiedToken(pid, instanceId, deps);
+  if ("message" in verified) return { type: "rejected", message: verified.message };
+  const outcome = await call(pid, "steer", { ref, instanceId: verified.token, text }, signal, deps);
+  if (outcome.type === "failed") return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  if (outcome.reply.type === "accepted") return { type: "accepted" };
+  const refused = refusal(outcome.reply);
+  if (refused) return { type: "rejected", message: refused.message };
+  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized steer reply; delivery is uncertain. Do not retry automatically.") };
 }
 
 /** Paseo implies "off" for reasoning models and shows no thinking options for the others. */

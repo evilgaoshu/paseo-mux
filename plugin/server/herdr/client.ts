@@ -152,20 +152,42 @@ export async function checkHerdrStatus(
     return { available: false, diagnostic: "Herdr 0.9.3 or newer required" };
   }
   if (integration === null) return { available: true };
+  const caps = ping.capabilities && typeof ping.capabilities === "object"
+    ? (ping.capabilities as { backend?: unknown; availableBackends?: unknown })
+    : undefined;
+  const availableBackends = Array.isArray(caps?.availableBackends) ? caps.availableBackends : [];
+  const optionalHookBackend =
+    caps?.backend === "herdr-core" || caps?.backend === "rex" || caps?.backend === "tmux"
+      ? caps.backend
+      : availableBackends.find(
+          (entry): entry is "herdr-core" | "rex" | "tmux" =>
+            entry === "herdr-core" || entry === "rex" || entry === "tmux",
+        );
   let list: IntegrationListResult;
   try {
     list = await client.integrationList();
   } catch (error) {
+    if (optionalHookBackend) {
+      return {
+        available: true,
+        diagnostic: `Optional ${optionalHookBackend} session hook check failed: ${String(error)}`,
+      };
+    }
     return { available: false, diagnostic: `Could not read installed integrations: ${String(error)}` };
   }
   const info = list.integrations.find((entry) => entry.target === integration);
-  if (!info) {
-    return { available: false, diagnostic: `Herdr integration "${integration}" is not installed (herdr integration install ${integration})` };
-  }
-  if (info.state === "outdated") {
-    return { available: true, diagnostic: `Herdr integration "${integration}" is outdated; reinstall with herdr integration install ${integration}` };
-  }
-  if (info.state !== "current") {
+  if (!info || info.state !== "current") {
+    if (info?.state === "outdated") {
+      return optionalHookBackend
+        ? { available: true, diagnostic: `Optional ${optionalHookBackend} session hook for "${integration}" is outdated; update with scripts/install-tmux-hooks.mjs` }
+        : { available: true, diagnostic: `Herdr integration "${integration}" is outdated; reinstall with herdr integration install ${integration}` };
+    }
+    if (optionalHookBackend) {
+      return {
+        available: true,
+        diagnostic: `Optional ${optionalHookBackend} session hook for "${integration}" is not installed (run scripts/install-tmux-hooks.mjs for full JSONL transcript binding)`,
+      };
+    }
     return { available: false, diagnostic: `Herdr integration "${integration}" is not installed (herdr integration install ${integration})` };
   }
   return { available: true };

@@ -41,4 +41,8 @@ export class OpenSessions {
   byAgentId(agentId: string): HerdrHarnessSession[] {
     return [...this.sessions].filter((session) => !session.isAborted && session.paseoAgentId === agentId);
   }
+  /** Every open, not yet closed session managed by this plugin. */
+  all(): HerdrHarnessSession[] {
+    return [...this.sessions].filter((session) => !session.isAborted);
+  }
 }

@@ -124,13 +124,27 @@ export class ConfigController {
     this.selection = { model: config.model, thinkingLevel: config.thinkingLevel };
   }
 
+  private isBackendFallback(): boolean {
+    return Boolean(this.session.state.binding.occupant?.instanceId.startsWith("backend:"));
+  }
+
   /** After a successful open validation: read once and announce the selection. Optional UX, so failures are silent. */
   async initialRead(): Promise<void> {
-    if (!supportsConfigure(this.adapter)) return;
-    const config = await this.read(READ_TIMEOUT_MS);
-    if (!config) return;
-    this.adopt(config);
-    this.publish();
+    if (supportsConfigure(this.adapter) && !this.isBackendFallback()) {
+      const config = await this.read(READ_TIMEOUT_MS);
+      if (config) {
+        this.adopt(config);
+        this.publish();
+      }
+      return;
+    }
+    // Read-only model/thinking reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
+    const snapshot = this.session.state.snapshot;
+    if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
+      const level = snapshot.thinkingLevel === "off" ? null : (snapshot.thinkingLevel ?? null);
+      this.selection = { model: snapshot.model ?? null, thinkingLevel: level };
+      if (this.selection.model || this.selection.thinkingLevel) this.publish();
+    }
   }
 
   /** Catalog refresh: updates the shared model list only, never this session's selection. */
@@ -141,17 +155,21 @@ export class ConfigController {
 
   /** Terminal-made changes arrive through the transcript; compare against the previous snapshot, then dedupe against what was emitted. */
   onSnapshot(previous: TranscriptSnapshot | null, snapshot: TranscriptSnapshot): void {
-    if (!this.models()) return;
+    const hasModels = Boolean(this.models());
+    const readOnlyAllowed = this.session.state.outcome === "active" && (!supportsConfigure(this.adapter) || this.isBackendFallback());
+    if (!hasModels && !readOnlyAllowed) return;
     const modelChanged = snapshot.model !== undefined && snapshot.model !== previous?.model;
     // "off" and null both mean off/cleared.
     const level = (value: string | null | undefined) => value === "off" ? null : value;
     const thinkingChanged = snapshot.thinkingLevel !== undefined && level(snapshot.thinkingLevel) !== level(previous?.thinkingLevel);
     if (!modelChanged && !thinkingChanged) return;
     const current = this.selection ?? { model: null, thinkingLevel: null };
-    this.selection = {
+    const next: Selection = {
       model: modelChanged && snapshot.model !== undefined ? snapshot.model : current.model,
-      thinkingLevel: thinkingChanged && snapshot.thinkingLevel !== undefined ? snapshot.thinkingLevel : current.thinkingLevel,
+      thinkingLevel: thinkingChanged && snapshot.thinkingLevel !== undefined ? level(snapshot.thinkingLevel) ?? null : current.thinkingLevel,
     };
+    if (!hasModels && !next.model && !next.thinkingLevel) return;
+    this.selection = next;
     this.publish();
   }
 

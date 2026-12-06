@@ -1,0 +1,255 @@
+import { createHash } from "node:crypto";
+import type { AgentStatus, PaneProcessInfo } from "../herdr/schema.js";
+import { isAgyProcess } from "../harness/agy/adapter.js";
+import { isClaudeProcess } from "../harness/claude/adapter.js";
+import { isCodexProcess } from "../harness/codex/adapter.js";
+import { isPiProcess } from "../harness/pi/adapter.js";
+
+export type TmuxDetectedAgentKind = "claude" | "codex" | "agy" | "pi";
+
+/**
+ * Detect which supported coding agent is currently the foreground occupant of a tmux pane.
+ * Reuses the exact `isOccupant` rules of our 4 dedicated HarnessAdapters so tmux discovery
+ * and adapter validation never disagree.
+ */
+export function detectTmuxAgentKind(proc: PaneProcessInfo): TmuxDetectedAgentKind | null {
+  if (isClaudeProcess(proc)) return "claude";
+  if (isCodexProcess(proc)) return "codex";
+  if (isAgyProcess(proc)) return "agy";
+  if (isPiProcess(proc)) return "pi";
+  return null;
+}
+
+/** Strip ANSI CSI/OSC escape sequences from captured tmux screen text. */
+export function stripAnsi(text: string): string {
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b[@-_]/g, "");
+}
+
+function bottomNonEmptyLines(text: string, count: number): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(-count);
+}
+
+const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]+\s+\S/;
+const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
+
+/**
+ * Lightweight screen-state classifier over `tmux capture-pane -p` output.
+ * Mirrors Herdr's conservative blocked-first priority:
+ * 1. Explicit visible permission/question/trust prompts -> `"blocked"`
+ * 2. Active spinner / cancel footer / live output change -> `"working"`
+ * 3. Idle prompt chrome or quiet settled screen -> `"idle"`
+ */
+export function detectTmuxScreenStatus(
+  kind: TmuxDetectedAgentKind | string,
+  screenText: string,
+  options: { changedSinceLastSample?: boolean } = {},
+): AgentStatus {
+  const clean = stripAnsi(screenText);
+  const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
+  const bottom8 = bottomNonEmptyLines(clean, 8).join("\n").toLowerCase();
+  const bottom12Lines = bottomNonEmptyLines(clean, 12);
+
+  // 1. Blocked (approval / permission / trust / question dialogs)
+  if (kind === "agy") {
+    if (
+      (bottom2.includes("navigate") && (bottom2.includes("tab amend") || bottom2.includes("esc skip"))) ||
+      (bottom8.includes("do you trust the contents of this project?") && bottom8.includes("enter confirm")) ||
+      bottom8.includes("requesting permission for:")
+    ) {
+      return "blocked";
+    }
+  } else if (kind === "claude") {
+    if (
+      bottom8.includes("do you want to proceed?") ||
+      bottom8.includes("do you want to allow") ||
+      bottom8.includes("do you trust the files in this folder?") ||
+      (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
+      (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
+    ) {
+      return "blocked";
+    }
+  } else if (kind === "codex") {
+    if (
+      bottom8.includes("would you like to run the following command?") ||
+      bottom8.includes("approve this command") ||
+      bottom8.includes("allow command") ||
+      (bottom8.includes("yes, proceed") && bottom8.includes("no, and tell codex")) ||
+      (bottom8.includes("press enter to confirm") && bottom8.includes("esc to cancel"))
+    ) {
+      return "blocked";
+    }
+  } else if (kind === "pi") {
+    if (
+      bottom8.includes("do you want to allow") ||
+      (bottom2.includes("[y/n]") && bottom8.includes("confirm"))
+    ) {
+      return "blocked";
+    }
+  }
+
+  // 2. Working (active spinner or cancel/interrupt footer)
+  if (ESC_CANCEL_FOOTER_RE.test(bottom2)) {
+    return "working";
+  }
+  if (bottom12Lines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
+    return "working";
+  }
+  if (options.changedSinceLastSample) {
+    // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
+    const looksIdle = bottom2.includes("? for shortcuts") || /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "");
+    if (!looksIdle) return "working";
+  }
+
+  return "idle";
+}
+
+export interface TrackedPaneState {
+  agent: TmuxDetectedAgentKind | null;
+  status: AgentStatus;
+  screenHash: string | null;
+  stateChangeSeq: number;
+  completionSeq: number | null;
+  revision: number;
+  name: string | null;
+  launchPending: boolean;
+  launchKind: TmuxDetectedAgentKind | null;
+}
+
+/**
+ * Maintains monotonic per-pane counters (`state_change_seq`, `completion_seq`, `revision`)
+ * across tmux polls so `TurnTracker` and `LiveSession` see the exact counter semantics Herdr provides.
+ */
+export class TmuxStateTracker {
+  private readonly states = new Map<string, TrackedPaneState>();
+
+  get(paneId: string): TrackedPaneState | undefined {
+    return this.states.get(paneId);
+  }
+
+  setName(paneId: string, name: string | null): void {
+    const existing = this.states.get(paneId);
+    if (existing) {
+      if (existing.name !== name) {
+        existing.name = name;
+        existing.revision++;
+      }
+      return;
+    }
+    this.states.set(paneId, {
+      agent: null,
+      status: "unknown",
+      screenHash: null,
+      stateChangeSeq: 0,
+      completionSeq: null,
+      revision: 1,
+      name,
+      launchPending: false,
+      launchKind: null,
+    });
+  }
+
+  beginLaunch(paneId: string, name: string, kind: TmuxDetectedAgentKind): TrackedPaneState {
+    const existing = this.states.get(paneId);
+    const next: TrackedPaneState = {
+      agent: existing?.agent ?? null,
+      status: "unknown",
+      screenHash: existing?.screenHash ?? null,
+      stateChangeSeq: (existing?.stateChangeSeq ?? 0) + 1,
+      completionSeq: existing?.completionSeq ?? null,
+      revision: (existing?.revision ?? 0) + 1,
+      name,
+      launchPending: true,
+      launchKind: kind,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
+
+  markPromptSubmitted(paneId: string): void {
+    const existing = this.states.get(paneId);
+    if (!existing) return;
+    if (existing.status !== "working") {
+      existing.status = "working";
+      existing.stateChangeSeq++;
+      existing.revision++;
+    }
+  }
+
+  observe(
+    paneId: string,
+    agent: TmuxDetectedAgentKind | null,
+    screenText: string | null,
+  ): {
+    state: TrackedPaneState;
+    agentChanged: boolean;
+    statusChanged: boolean;
+    previousAgent: TmuxDetectedAgentKind | null;
+    previousStatus: AgentStatus;
+  } {
+    const prev = this.states.get(paneId);
+    const previousAgent = prev?.agent ?? null;
+    const previousStatus: AgentStatus = prev?.status ?? "unknown";
+    const screenHash =
+      screenText !== null ? createHash("sha256").update(screenText).digest("hex").slice(0, 16) : null;
+    const changedSinceLastSample =
+      prev !== undefined && prev.screenHash !== null && screenHash !== null && prev.screenHash !== screenHash;
+
+    const status: AgentStatus =
+      agent === null
+        ? "unknown"
+        : screenText !== null
+          ? detectTmuxScreenStatus(agent, screenText, { changedSinceLastSample })
+          : prev?.status && prev.status !== "unknown"
+            ? prev.status
+            : "idle";
+
+    const agentChanged = previousAgent !== agent;
+    const statusChanged = previousStatus !== status;
+
+    let stateChangeSeq = prev?.stateChangeSeq ?? 0;
+    let completionSeq = prev?.completionSeq ?? null;
+    let revision = prev?.revision ?? 0;
+
+    if (statusChanged) {
+      stateChangeSeq++;
+      if ((previousStatus === "working" || previousStatus === "blocked") && status === "idle") {
+        completionSeq = stateChangeSeq;
+      }
+    }
+    if (agentChanged || statusChanged || changedSinceLastSample || !prev) {
+      revision++;
+    }
+
+    const launchPending =
+      prev?.launchPending === true && (agent === null || (prev.launchKind !== null && agent !== prev.launchKind));
+    const name = agent === null && !launchPending ? null : (prev?.name ?? null);
+
+    const state: TrackedPaneState = {
+      agent,
+      status,
+      screenHash: screenHash ?? prev?.screenHash ?? null,
+      stateChangeSeq,
+      completionSeq,
+      revision,
+      name,
+      launchPending,
+      launchKind: launchPending ? prev?.launchKind ?? null : null,
+    };
+    this.states.set(paneId, state);
+
+    return { state, agentChanged, statusChanged, previousAgent, previousStatus };
+  }
+
+  prune(livePaneIds: ReadonlySet<string>): void {
+    for (const id of [...this.states.keys()]) {
+      if (!livePaneIds.has(id)) this.states.delete(id);
+    }
+  }
+}

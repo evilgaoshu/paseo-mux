@@ -6,65 +6,33 @@ import {
   SettingsAction,
   SettingsCard,
   SettingsInput,
-  SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { herdrDiagnosticsRpc, herdrTargetRpc } from "../shared/rpc.js";
-import { herdrSettings } from "../shared/settings.js";
-import { describeTarget, diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, withShellSwitch } from "./helpers.js";
+import { useQueryClient } from "@tanstack/react-query";
+import { herdrDiagnosticsRpc, type PaseoUsageGuard } from "../shared/rpc.js";
+import { herdrSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
+import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner, withShellSwitch } from "./helpers.js";
 
 type Ready = Extract<SettingsState<typeof herdrSettings.schema>, { status: "ready" }>;
-
-function EffectiveTarget({ theme, version }: { theme: PluginSurfaceProps["theme"]; version: string }) {
-  const fetchTarget = useRpc(herdrTargetRpc);
-  const query = useQuery({ queryKey: [...TARGET_QUERY_KEY, version], queryFn: () => fetchTarget({}) });
-  const muted = useMemo(() => ({ color: theme.colors.foregroundMuted }), [theme]);
-  const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
-  const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
-  return (
-    <SettingsSection title="Effective target">
-      <SettingsCard>
-        <SettingsRow label="Herdr target">
-          {query.data ? (
-            <>
-              {describeTarget(query.data.target).map((line) => (
-                <Text key={line} selectable style={fg}>
-                  {line}
-                </Text>
-              ))}
-              {query.data.target.autoStartDisabledReason ? (
-                <Text style={muted}>
-                  Auto-start disabled: {query.data.target.autoStartDisabledReason}
-                </Text>
-              ) : null}
-            </>
-          ) : query.error ? (
-            <Text accessibilityRole="alert" style={danger}>
-              {errorMessage(query.error)}
-            </Text>
-          ) : (
-            <Text style={muted}>Loading…</Text>
-          )}
-        </SettingsRow>
-      </SettingsCard>
-    </SettingsSection>
-  );
-}
 
 /** Bug-report data in one tap: fetched from the daemon on press, never polled. */
 function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
   const fetchDiagnostics = useRpc(herdrDiagnosticsRpc);
   const [state, setState] = useState<{ status: "idle" | "busy" | "copied" } | { status: "failed"; error: string; text?: string }>({ status: "idle" });
+  const [usageGuard, setUsageGuard] = useState<PaseoUsageGuard | undefined>(undefined);
   const muted = useMemo(() => ({ color: theme.colors.foregroundMuted }), [theme]);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
+  const warning = useMemo(() => ({ color: theme.colors.statusWarning }), [theme]);
   const copy = useCallback(async () => {
     setState({ status: "busy" });
     let text: string;
     try {
-      text = diagnosticsText(await fetchDiagnostics({}));
+      const diagnostics = await fetchDiagnostics({});
+      setUsageGuard(diagnostics.paseoUsageGuard);
+      text = diagnosticsText(diagnostics);
     } catch (error) {
       setState({ status: "failed", error: errorMessage(error) });
       return;
@@ -77,6 +45,7 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
       setState({ status: "failed", error: `Couldn't copy (${errorMessage(error)}). Select the text below and copy it.`, text });
     }
   }, [fetchDiagnostics]);
+  const guardWarning = usageGuardBanner(usageGuard);
   return (
     <SettingsSection title="Diagnostics">
       <SettingsCard>
@@ -87,8 +56,13 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
           onPress={copy}
         />
       </SettingsCard>
+      {guardWarning ? (
+        <Text accessibilityRole="alert" style={warning}>
+          {guardWarning}
+        </Text>
+      ) : null}
       <Text style={muted}>
-        Plugin version, Herdr target and version, input companion state and, per agent, its pane and whether input is ready. No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
+        Plugin version, backend status (herdr-core / Rex / tmux), input companion state, Paseo usage-guard status and, per agent, its pane and whether input is ready. No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
       </Text>
       {state.status === "copied" ? <Text style={fg}>Copied to the clipboard.</Text> : null}
       {state.status === "failed" ? (
@@ -105,26 +79,43 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
   );
 }
 
+const BACKEND_MODE_OPTIONS: readonly { label: string; value: BackendMode }[] = [
+  { label: "Auto (herdr-core + Rex + tmux)", value: "auto" },
+  { label: "herdr-core only", value: "herdr-core" },
+  { label: "Rex only", value: "rex" },
+  { label: "tmux only", value: "tmux" },
+];
+
+const HARNESS_TOGGLES: readonly { key: HarnessSettingKey; label: string; hint: string }[] = [
+  { key: "enablePi", label: "Enable Pi agents", hint: "Off: no new Pi discovery, import or launch. Open chats keep working." },
+  { key: "enableClaude", label: "Enable Claude Code agents", hint: "Off: no new Claude Code discovery, import or launch. Open chats keep working." },
+  { key: "enableCodex", label: "Enable Codex agents", hint: "Off: no new Codex discovery, import or launch. Open chats keep working." },
+  { key: "enableAgy", label: "Enable Antigravity (agy) agents", hint: "Off: no new Antigravity discovery, import or launch. Open chats keep working." },
+];
+
 function HerdrSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSurfaceProps["theme"] }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(() => ({
-    session: settings.values.herdrSession,
-    socket: settings.values.herdrSocketPath,
+    herdrCoreSocket: settings.values.herdrCoreSocketPath,
+    rexBin: settings.values.rexBin,
     revision: settings.revision,
   }));
-  // Bumped after each save so the target query refetches.
-  const [saves, setSaves] = useState(0);
   const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
 
   const afterSave = useCallback(() => {
-    setSaves((n) => n + 1);
     void queryClient.invalidateQueries({ queryKey: TARGET_QUERY_KEY });
     void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
   }, [queryClient]);
 
-  const togglePi = useCallback(
-    async (enablePi: boolean) => {
-      if (await settings.save({ ...settings.values, enablePi }, settings.revision)) afterSave();
+  const toggleHarness = useCallback(
+    async (key: HarnessSettingKey, enabled: boolean) => {
+      if (await settings.save({ ...settings.values, [key]: enabled }, settings.revision)) afterSave();
+    },
+    [settings, afterSave],
+  );
+  const changeBackendMode = useCallback(
+    async (backendMode: BackendMode) => {
+      if (await settings.save({ ...settings.values, backendMode }, settings.revision)) afterSave();
     },
     [settings, afterSave],
   );
@@ -134,53 +125,61 @@ function HerdrSettingsForm({ settings, theme }: { settings: Ready; theme: Plugin
     },
     [settings, afterSave],
   );
-  const changeSession = useCallback(
-    (session: string) => setDraft((d) => ({ ...d, session })),
-    [],
-  );
-  const changeSocket = useCallback((socket: string) => setDraft((d) => ({ ...d, socket })), []);
+  const changeHerdrCoreSocket = useCallback((herdrCoreSocket: string) => setDraft((d) => ({ ...d, herdrCoreSocket })), []);
+  const changeRexBin = useCallback((rexBin: string) => setDraft((d) => ({ ...d, rexBin })), []);
   const save = useCallback(async () => {
     const values = {
       ...settings.values,
-      herdrSession: draft.session.trim(),
-      herdrSocketPath: draft.socket.trim(),
+      herdrCoreSocketPath: draft.herdrCoreSocket.trim(),
+      rexBin: draft.rexBin.trim(),
     };
     if (await settings.save(values, settings.revision)) afterSave();
   }, [settings, draft, afterSave]);
 
   return (
     <>
-      <SettingsSection title="Herdr">
+      <SettingsSection title="Terminal Backends & Agents">
         <SettingsCard>
-          <SettingsSwitch
-            label="Enable Pi agents"
-            hint="Off: no new Pi discovery, import or launch. Open chats keep working."
-            value={settings.values.enablePi}
+          <SettingsSelect
+            label="Backend mode"
+            hint="Auto runs herdr-core, Rex, and tmux simultaneously. Pick a single backend to restrict discovery."
+            value={settings.values.backendMode}
+            options={BACKEND_MODE_OPTIONS}
             disabled={settings.saving}
-            onValueChange={togglePi}
+            onValueChange={changeBackendMode}
           />
+          {HARNESS_TOGGLES.map((toggle) => (
+            <SettingsSwitch
+              key={toggle.key}
+              label={toggle.label}
+              hint={toggle.hint}
+              value={settings.values[toggle.key]}
+              disabled={settings.saving}
+              onValueChange={(enabled) => void toggleHarness(toggle.key, enabled)}
+            />
+          ))}
           <SettingsSwitch
             label="Allow shell input"
-            hint="Off (default): no conversation can type into a plain shell pane, whatever its own setting says; open shell conversations freeze. On: a conversation that opted in (herdrBind allowShell) runs its prompts as shell commands. Turning this off disarms every conversation that opted in, closed ones included; turning it on again does not re-arm them. It guards against an accidental opt-in, not against a hostile Paseo client."
+            hint="Off (default): no conversation can type into a plain shell pane, whatever its own setting says; open shell conversations freeze. On: a conversation that opted in (herdrBind allowShell) runs its prompts as shell commands. Turning this off disarms every conversation that opted in, closed ones included; turning it on again does not re-arm them."
             value={settings.values.allowShell}
             disabled={settings.saving}
             onValueChange={toggleShell}
           />
           <SettingsInput
-            label="Herdr session"
-            hint="Named Herdr session; empty uses the default session."
-            initialValue={draft.session}
-            placeholder="default"
-            disabled={settings.saving}
-            onChangeText={changeSession}
-          />
-          <SettingsInput
-            label="Herdr socket path"
-            hint="Overrides the session when set."
-            initialValue={draft.socket}
+            label="herdr-core socket path"
+            hint="Optional Unix socket for herdr-core (hc). Empty uses HC_SOCKET or the default runtime socket."
+            initialValue={draft.herdrCoreSocket}
             placeholder="auto"
             disabled={settings.saving}
-            onChangeText={changeSocket}
+            onChangeText={changeHerdrCoreSocket}
+          />
+          <SettingsInput
+            label="Rex binary path"
+            hint="Optional path to the rex CLI binary. Empty uses rex on PATH (never auto-starts a Rex server)."
+            initialValue={draft.rexBin}
+            placeholder="auto"
+            disabled={settings.saving}
+            onChangeText={changeRexBin}
           />
           <SettingsAction
             label="Connection"
@@ -195,7 +194,6 @@ function HerdrSettingsForm({ settings, theme }: { settings: Ready; theme: Plugin
           </Text>
         ) : null}
       </SettingsSection>
-      <EffectiveTarget theme={theme} version={String(saves)} />
       <CopyDiagnostics theme={theme} />
     </>
   );
@@ -207,7 +205,7 @@ export function HerdrSettings({ theme }: PluginSurfaceProps) {
   if (settings.status === "loading") return <Text style={fg}>Loading settings…</Text>;
   if (settings.status !== "ready")
     return (
-      <SettingsSection title="Herdr">
+      <SettingsSection title="Mux">
         <Text style={fg}>{settings.error}</Text>
         <SettingsAction label="Try again" actionLabel="Reload" onPress={settings.reload} />
         {settings.status === "invalid" ? (

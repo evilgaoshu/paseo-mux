@@ -1,0 +1,76 @@
+import { cleanIso, cleanModel, laterIso } from "../../activity.js";
+import type { TranscriptSummary } from "../types.js";
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+/**
+ * Pure JSONL line folder for Claude Code transcripts used by `TranscriptSummaryCache` for overview facts.
+ * Extracts session start time, latest user/assistant timestamps, and active model while skipping sidechain
+ * subagent lines and malformed/partial trailing writes.
+ */
+export function foldClaudeTranscriptLines(previous: TranscriptSummary, lines: Iterable<string>): TranscriptSummary {
+  const next: TranscriptSummary = { ...previous };
+  for (const line of lines) {
+    if (!line || !line.trim()) continue;
+    let entry: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      entry = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (entry.isSidechain === true) continue;
+
+    const at = cleanIso(entry.timestamp);
+    if (at && !next.sessionStartedAt) next.sessionStartedAt = at;
+
+    switch (entry.type) {
+      case "user": {
+        if (entry.isMeta === true || entry.isCompactSummary === true) {
+          // Still count tool_result user entries if present on a non-meta line, otherwise skip synthetic wrappers.
+          const message = record(entry.message);
+          const hasToolResult = Array.isArray(message?.content) &&
+            message.content.some((block) => record(block)?.type === "tool_result");
+          if (!hasToolResult) break;
+        }
+        next.lastUserAt = laterIso(next.lastUserAt, at);
+        break;
+      }
+      case "attachment": {
+        const attachment = record(entry.attachment);
+        if (attachment?.type === "queued_command" && attachment.commandMode === "prompt") {
+          next.lastUserAt = laterIso(next.lastUserAt, at);
+        }
+        break;
+      }
+      case "assistant": {
+        next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
+        const message = record(entry.message);
+        const recorded = cleanModel(message?.model);
+        if (recorded) next.model = recorded;
+        break;
+      }
+      case "api-request": {
+        const params = record(entry.params);
+        const recorded = cleanModel(params?.model);
+        if (recorded) next.model = recorded;
+        break;
+      }
+      case "cost-state": {
+        if (!next.model) {
+          const modelUsage = record(entry.modelUsage);
+          const keys = modelUsage ? Object.keys(modelUsage) : [];
+          if (keys.length === 1) {
+            const recorded = cleanModel(keys[0]);
+            if (recorded) next.model = recorded;
+          }
+        }
+        break;
+      }
+    }
+  }
+  return next;
+}

@@ -1,0 +1,293 @@
+import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { count, extractUserPromptText, record, string, type ClaudeEntry, type Row } from "./transcript.js";
+
+type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
+
+function bounded(value: unknown, limit = 8192): string | undefined {
+  const text = string(value);
+  return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function contentText(content: unknown, limit = 8192): string | undefined {
+  if (!Array.isArray(content)) return bounded(content, limit);
+  let text = "";
+  for (const block of content) {
+    const value = record(block);
+    if (value?.type !== "text" || typeof value.text !== "string" || !value.text) continue;
+    if (text) text += "\n";
+    text += bounded(value.text, Math.max(1, limit - text.length));
+    if (text.length >= limit) break;
+  }
+  return bounded(text, limit) || undefined;
+}
+
+function genericInput(input: unknown): Json {
+  const args = record(input);
+  if (!args || args.type === "image") return null;
+  const preview: Record<string, Json> = Object.create(null);
+  let inspected = 0;
+  for (const key in args) {
+    if (++inspected > 16) break;
+    if (/signature|deferred|base64|image|data|attachment|opaque/i.test(key)) continue;
+    const value = args[key];
+    if (typeof value === "string") preview[key.slice(0, 80)] = bounded(value, 256) ?? "";
+    if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+      preview[key.slice(0, 80)] = value;
+    }
+  }
+  return preview;
+}
+
+function bashOutput(toolUseResult: Row | undefined, fallbackOutput: string | undefined): string | undefined {
+  const stdout = bounded(toolUseResult?.stdout);
+  const stderr = bounded(toolUseResult?.stderr);
+  if (stdout && stderr) return bounded(`${stdout}\n${stderr}`);
+  return stdout ?? stderr ?? fallbackOutput;
+}
+
+function extractToolDetail(
+  name: string,
+  input: unknown,
+  resultBlock?: Row,
+  toolUseResult?: Row,
+): ProviderToolCallDetail {
+  const args = record(input);
+  const fallbackOutput = resultBlock ? contentText(resultBlock.content) : undefined;
+  const fileInfo = record(toolUseResult?.file);
+
+  switch (name) {
+    case "Bash": {
+      const command = bounded(args?.command);
+      if (command !== undefined) {
+        const exitCode = typeof toolUseResult?.exitCode === "number" && Number.isSafeInteger(toolUseResult.exitCode)
+          ? toolUseResult.exitCode
+          : undefined;
+        return {
+          type: "shell",
+          command,
+          ...(bounded(args?.cwd, 2048) ? { cwd: bounded(args?.cwd, 2048) } : {}),
+          ...(bashOutput(toolUseResult, fallbackOutput) !== undefined
+            ? { output: bashOutput(toolUseResult, fallbackOutput) }
+            : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+        };
+      }
+      break;
+    }
+    case "Read": {
+      const filePath = bounded(args?.file_path ?? fileInfo?.filePath ?? toolUseResult?.filePath, 2048);
+      if (filePath) {
+        const readContent = bounded(fileInfo?.content) ?? fallbackOutput;
+        return {
+          type: "read",
+          filePath,
+          ...(readContent !== undefined ? { content: readContent } : {}),
+          ...(count(args?.offset) !== undefined ? { offset: count(args?.offset) } : {}),
+          ...(count(args?.limit) !== undefined ? { limit: count(args?.limit) } : {}),
+        };
+      }
+      break;
+    }
+    case "Edit": {
+      const filePath = bounded(args?.file_path ?? toolUseResult?.filePath, 2048);
+      if (filePath) {
+        const oldString = bounded(args?.old_string ?? toolUseResult?.oldString);
+        const newString = bounded(args?.new_string ?? toolUseResult?.newString);
+        return {
+          type: "edit",
+          filePath,
+          ...(oldString !== undefined ? { oldString } : {}),
+          ...(newString !== undefined ? { newString } : {}),
+        };
+      }
+      break;
+    }
+    case "MultiEdit": {
+      const filePath = bounded(args?.file_path ?? toolUseResult?.filePath, 2048);
+      if (filePath) {
+        const edits = Array.isArray(args?.edits) ? args.edits : [];
+        const single = edits.length === 1 ? record(edits[0]) : undefined;
+        const oldString = bounded(single?.old_string ?? toolUseResult?.oldString);
+        const newString = bounded(single?.new_string ?? toolUseResult?.newString);
+        return {
+          type: "edit",
+          filePath,
+          ...(oldString !== undefined ? { oldString } : {}),
+          ...(newString !== undefined ? { newString } : {}),
+        };
+      }
+      break;
+    }
+    case "Write": {
+      const filePath = bounded(args?.file_path ?? toolUseResult?.filePath, 2048);
+      if (filePath) {
+        const content = bounded(args?.content ?? toolUseResult?.content);
+        return {
+          type: "write",
+          filePath,
+          ...(content !== undefined ? { content } : {}),
+        };
+      }
+      break;
+    }
+  }
+
+  return { type: "unknown", input: genericInput(input), output: fallbackOutput ?? null };
+}
+
+function apiErrorMessage(entry: ClaudeEntry): string | undefined {
+  const errObj = record(entry.raw.error);
+  const msg =
+    bounded(errObj?.formatted, 2000) ??
+    bounded(errObj?.message, 2000) ??
+    bounded(record(errObj?.error)?.message, 2000) ??
+    bounded(entry.raw.error, 2000) ??
+    bounded(entry.raw.message, 2000);
+  return msg?.trim() || undefined;
+}
+
+/**
+ * Map a reconstructed active Claude Code branch into stable Paseo `ProviderTimelineItem`s.
+ * - Pairs `tool_use` and `tool_result` blocks in place by `tool_use_id`.
+ * - Handles Claude 2.1.x multi-line assistant messages (one JSONL line per content block).
+ */
+export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], namespace: string) {
+  const items: ProviderTimelineItem[] = [];
+  const timestamps: Record<string, string> = {};
+  const pending = new Map<string, { position: number; name: string; input: unknown }>();
+
+  for (const entry of branch) {
+    const id = (kind: string, index = 0) => `${namespace}:${JSON.stringify([entry.id, kind, index])}`;
+    const emit = (item: ProviderTimelineItem) => {
+      if (entry.timestamp) timestamps[item.id] = entry.timestamp;
+      items.push(item);
+    };
+
+    if (entry.type === "system") {
+      const subtype = string(entry.raw.subtype);
+      if (subtype === "compact_boundary") {
+        const meta = record(entry.raw.compactMetadata) ?? record(entry.raw.compact_metadata);
+        const preTokens = count(meta?.preTokens ?? meta?.pre_tokens);
+        const rawTrigger = string(meta?.trigger);
+        const trigger = rawTrigger === "auto" || rawTrigger === "manual" ? rawTrigger : undefined;
+        emit({
+          type: "compaction",
+          id: id("compaction"),
+          status: "completed",
+          ...(trigger ? { trigger } : {}),
+          ...(preTokens !== undefined ? { preTokens } : {}),
+        });
+      } else if (subtype === "api_error") {
+        const message = apiErrorMessage(entry) ?? "Claude Code API error.";
+        const isTransientRetry =
+          entry.raw.isRetry === true ||
+          (typeof entry.raw.retryAttempt === "number" &&
+            typeof entry.raw.maxRetries === "number" &&
+            entry.raw.retryAttempt < entry.raw.maxRetries);
+        if (isTransientRetry) {
+          emit({ type: "notification", id: id("api-retry"), level: "warning", message });
+        } else {
+          emit({ type: "error", id: id("api-error"), message });
+        }
+      }
+      continue;
+    }
+
+    if (entry.type === "attachment") {
+      const text = extractUserPromptText(entry);
+      if (text) {
+        const attachment = record(entry.raw.attachment);
+        const messageId = string(attachment?.source_uuid) ?? entry.id;
+        emit({ type: "user_message", id: id("queued-user"), messageId, text: bounded(text, 32_768)! });
+      }
+      continue;
+    }
+
+    if (entry.type === "user") {
+      const message = record(entry.raw.message);
+      const content = message?.content;
+      const toolUseResult = record(entry.raw.toolUseResult);
+
+      // Process tool_result blocks first (even on meta/tool-result lines).
+      if (Array.isArray(content)) {
+        content.forEach((block, index) => {
+          const part = record(block);
+          if (part?.type !== "tool_result") return;
+          const toolUseId = string(part.tool_use_id);
+          const call = toolUseId ? pending.get(toolUseId) : undefined;
+          if (toolUseId && call) pending.delete(toolUseId);
+
+          const name = call?.name ?? "tool";
+          const itemId = call ? items[call.position]!.id : id("tool-result", index);
+          const callId = toolUseId ?? itemId;
+          const detail = extractToolDetail(name, call?.input, part, toolUseResult);
+          const base = {
+            type: "tool_call" as const,
+            id: itemId,
+            callId,
+            name: bounded(name, 256) ?? "tool",
+            detail,
+          };
+          let item: ToolItem;
+          if (toolUseResult?.interrupted === true) {
+            item = { ...base, status: "canceled", error: null };
+          } else if (part.is_error === true) {
+            item = { ...base, status: "failed", error: contentText(part.content, 2000) ?? "Tool failed." };
+          } else {
+            item = { ...base, status: "completed", error: null };
+          }
+
+          if (call) items[call.position] = item;
+          else emit(item);
+        });
+      }
+
+      const text = extractUserPromptText(entry);
+      if (text) {
+        emit({ type: "user_message", id: id("user"), messageId: entry.id, text: bounded(text, 32_768)! });
+      }
+      continue;
+    }
+
+    if (entry.type === "assistant") {
+      const message = record(entry.raw.message);
+      const blocks = Array.isArray(message?.content) ? message.content : [];
+      blocks.forEach((block, index) => {
+        const part = record(block);
+        if (!part) return;
+        if (part.type === "thinking" && typeof part.thinking === "string" && part.thinking) {
+          emit({ type: "reasoning", id: id("reasoning", index), text: part.thinking });
+          return;
+        }
+        if (part.type === "text" && typeof part.text === "string" && part.text) {
+          emit({ type: "assistant_message", id: id("assistant", index), text: part.text });
+          return;
+        }
+        if (part.type === "tool_use" && typeof part.id === "string" && part.id && typeof part.name === "string" && part.name) {
+          const itemId = id("tool", index);
+          pending.set(part.id, { position: items.length, name: part.name, input: part.input });
+          emit({
+            type: "tool_call",
+            id: itemId,
+            callId: part.id,
+            name: bounded(part.name, 256)!,
+            detail: extractToolDetail(part.name, part.input),
+            status: "running",
+            error: null,
+          });
+        }
+      });
+
+      if (entry.raw.isApiErrorMessage === true || (typeof entry.raw.error === "string" && entry.raw.error.trim())) {
+        const messageText =
+          apiErrorMessage(entry) ??
+          contentText(message?.content, 2000) ??
+          "Claude Code returned an error.";
+        emit({ type: "error", id: id("error"), message: messageText });
+      }
+    }
+  }
+
+  return { items, timestamps };
+}

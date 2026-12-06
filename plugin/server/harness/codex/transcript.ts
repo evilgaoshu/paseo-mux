@@ -1,0 +1,363 @@
+import { cleanModel } from "../../activity.js";
+import { parseJsonlRecords, type JsonlRecord, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from "../types.js";
+import { mapCodexRecordsToProviderItems, nonEmptyString, record } from "./to-provider-items.js";
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
+function posInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+}
+
+/** Fallback context-window sizes for Codex / OpenAI models when `model_context_window` is absent. */
+export function codexContextWindowForModel(model: string | undefined): number | undefined {
+  if (!model) return undefined;
+  const bare = model.toLowerCase().replace(/^[^/]+\//, "");
+  if (bare.startsWith("gpt-4.1")) return 1_000_000;
+  if (bare.startsWith("gpt-4o")) return 128_000;
+  if (bare.startsWith("gpt-5") && bare.includes("codex")) return 272_000;
+  if (bare.startsWith("gpt-5")) return 400_000;
+  if (/^(?:o1|o3|o4|codex)/.test(bare)) return 200_000;
+  return undefined;
+}
+
+function extractContextUsed(bucket: Record<string, unknown> | undefined): number | undefined {
+  if (!bucket) return undefined;
+  const total = nonNegInt(bucket.total_tokens);
+  if (total !== undefined) return total;
+  const input = nonNegInt(bucket.input_tokens);
+  const cached = nonNegInt(bucket.cached_input_tokens);
+  if (input !== undefined || cached !== undefined) {
+    return (input ?? 0) + (cached ?? 0);
+  }
+  return undefined;
+}
+
+function toEpochMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1_000_000_000_000 ? Math.trunc(value * 1000) : Math.trunc(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) {
+        return n < 1_000_000_000_000 ? Math.trunc(n * 1000) : Math.trunc(n);
+      }
+      return undefined;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+function clampPercent(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.max(0, Math.min(100, value));
+}
+
+function parseCodexRateLimitBucket(bucket: Record<string, unknown> | undefined): {
+  slot: "fiveHour" | "weekly";
+  window: QuotaWindow;
+} | undefined {
+  if (!bucket) return undefined;
+  const usedPercent = clampPercent(bucket.used_percent);
+  const windowMinutes = posInt(bucket.window_minutes);
+  if (usedPercent === undefined || windowMinutes === undefined) return undefined;
+  const slot = windowMinutes <= 360 ? "fiveHour" : windowMinutes >= 1440 ? "weekly" : undefined;
+  if (!slot) return undefined;
+  const resetsAt = toEpochMs(bucket.resets_at);
+  return {
+    slot,
+    window: {
+      usedPercent,
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    },
+  };
+}
+
+/**
+ * Extract the newest passive 5-hour / weekly Codex quota windows from `event_msg` `token_count`
+ * `payload.rate_limits` records (present even when `payload.info` is null).
+ */
+export function readCodexQuota(records: readonly JsonlRecord[]): QuotaSnapshot | undefined {
+  let fiveHour: QuotaWindow | undefined;
+  let weekly: QuotaWindow | undefined;
+  let updatedAt: string | undefined;
+
+  for (const rec of records) {
+    const entry = rec.value;
+    if (entry.type !== "event_msg") continue;
+    const payload = record(entry.payload);
+    if (!payload || payload.type !== "token_count") continue;
+    const rateLimits = record(payload.rate_limits);
+    if (!rateLimits) continue;
+
+    let sawBucket = false;
+    for (const candidate of [record(rateLimits.primary), record(rateLimits.secondary)]) {
+      const parsed = parseCodexRateLimitBucket(candidate);
+      if (!parsed) continue;
+      sawBucket = true;
+      if (parsed.slot === "fiveHour") fiveHour = parsed.window;
+      else weekly = parsed.window;
+    }
+    if (sawBucket) {
+      const ts = nonEmptyString(entry.timestamp);
+      if (ts) updatedAt = ts;
+    }
+  }
+
+  if (!fiveHour && !weekly) return undefined;
+  return {
+    ...(fiveHour ? { fiveHour } : {}),
+    ...(weekly ? { weekly } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function readCodexUsage(records: readonly JsonlRecord[], model: string | undefined): TranscriptUsage | undefined {
+  let inputTokens: number | undefined;
+  let cachedInputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  let contextWindowUsedTokens: number | undefined;
+  let contextWindowMaxTokens: number | undefined;
+
+  for (const rec of records) {
+    const entry = rec.value;
+    const payload = record(entry.payload);
+    if (!payload) continue;
+
+    if (entry.type === "event_msg" && payload.type === "task_started") {
+      const win = posInt(payload.model_context_window);
+      if (win !== undefined) contextWindowMaxTokens = win;
+      continue;
+    }
+
+    if (entry.type === "event_msg" && payload.type === "token_count") {
+      const info = record(payload.info);
+      if (!info) continue;
+      const win = posInt(info.model_context_window);
+      if (win !== undefined) contextWindowMaxTokens = win;
+
+      const last = record(info.last_token_usage);
+      const lastUsed = extractContextUsed(last);
+      if (lastUsed !== undefined) contextWindowUsedTokens = lastUsed;
+
+      const total = record(info.total_token_usage);
+      if (total) {
+        const inp = nonNegInt(total.input_tokens);
+        const cached = nonNegInt(total.cached_input_tokens);
+        const out = nonNegInt(total.output_tokens);
+        if (inp !== undefined) inputTokens = inp;
+        if (cached !== undefined) cachedInputTokens = cached;
+        if (out !== undefined) outputTokens = out;
+      }
+      continue;
+    }
+
+    if (entry.type === "token_usage_record") {
+      const thread = record(payload.thread_token_usage);
+      if (thread) {
+        const inp = nonNegInt(thread.input_tokens);
+        const cached = nonNegInt(thread.cached_input_tokens);
+        const out = nonNegInt(thread.output_tokens);
+        if (inp !== undefined) inputTokens = inp;
+        if (cached !== undefined) cachedInputTokens = cached;
+        if (out !== undefined) outputTokens = out;
+      }
+      const turn = record(payload.turn_token_usage) ?? record(payload.usage);
+      const turnUsed = extractContextUsed(turn);
+      if (turnUsed !== undefined) contextWindowUsedTokens = turnUsed;
+    }
+  }
+
+  if (
+    inputTokens === undefined &&
+    cachedInputTokens === undefined &&
+    outputTokens === undefined &&
+    contextWindowUsedTokens === undefined
+  ) {
+    return undefined;
+  }
+
+  const maxTokens = contextWindowMaxTokens ?? codexContextWindowForModel(model);
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(contextWindowUsedTokens !== undefined ? { contextWindowUsedTokens } : {}),
+    ...(maxTokens !== undefined ? { contextWindowMaxTokens: maxTokens } : {}),
+  };
+}
+
+function stableRecordId(rec: JsonlRecord): string {
+  const entry = rec.value;
+  const ordinal = typeof entry.ordinal === "number" && Number.isSafeInteger(entry.ordinal) ? entry.ordinal : rec.lineIndex;
+  const type = nonEmptyString(entry.type) ?? "unknown";
+  const payload = record(entry.payload);
+  const subtype = nonEmptyString(payload?.type);
+  const nativeId = nonEmptyString(payload?.id) ?? nonEmptyString(payload?.call_id) ?? nonEmptyString(payload?.turn_id);
+  return [ordinal, type, subtype ?? "", nativeId ?? ""].join(":");
+}
+
+function readModelAndEffort(records: readonly JsonlRecord[]): { model?: string; thinkingLevel?: string | null } {
+  let model: string | undefined;
+  let thinkingLevel: string | null | undefined;
+  for (const rec of records) {
+    const entry = rec.value;
+    const payload = record(entry.payload);
+    if (!payload) continue;
+    if (entry.type === "turn_context") {
+      const m = cleanModel(payload.model);
+      if (m) model = m;
+      const collab = record(payload.collaboration_mode);
+      const collabSettings = record(collab?.settings);
+      const cm = cleanModel(collab?.model) ?? cleanModel(collabSettings?.model);
+      if (!m && cm) model = cm;
+      const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
+      if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+    } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
+      const settings = record(payload.thread_settings);
+      if (!settings) continue;
+      const m = cleanModel(settings.model);
+      if (m) model = m;
+      const effort = nonEmptyString(settings.reasoning_effort);
+      if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+    }
+  }
+  return { ...(model ? { model } : {}), ...(thinkingLevel !== undefined ? { thinkingLevel } : {}) };
+}
+
+function observeCodexTurnState(
+  records: readonly JsonlRecord[],
+  hasPendingToolCalls: boolean,
+): { turnState: "idle" | "working" | "unknown"; lastTurnEnd?: NativeTurnEnd; lastTurnEndId?: string } {
+  let turnState: "idle" | "working" | "unknown" = "idle";
+  let lastTurnEnd: NativeTurnEnd | undefined;
+  let lastTurnEndId: string | undefined;
+  let sawTaskLifecycle = false;
+
+  for (const rec of records) {
+    const entry = rec.value;
+    const payload = record(entry.payload);
+    const recId = stableRecordId(rec);
+
+    if (entry.type === "event_msg" && payload) {
+      switch (payload.type) {
+        case "task_started":
+          sawTaskLifecycle = true;
+          turnState = "working";
+          break;
+        case "task_complete":
+          sawTaskLifecycle = true;
+          turnState = "idle";
+          lastTurnEnd = "completed";
+          lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
+          break;
+        case "turn_aborted":
+          sawTaskLifecycle = true;
+          turnState = "idle";
+          lastTurnEnd = "aborted";
+          lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
+          break;
+        case "error":
+          turnState = "idle";
+          lastTurnEnd = "error";
+          lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
+          break;
+        case "user_message":
+          turnState = "working";
+          break;
+        case "agent_message":
+          if (!sawTaskLifecycle) {
+            turnState = "idle";
+            lastTurnEnd = "completed";
+            lastTurnEndId = recId;
+          }
+          break;
+      }
+      continue;
+    }
+
+    if (entry.type === "response_item" && payload) {
+      if (payload.type === "message") {
+        if (payload.role === "user") {
+          turnState = "working";
+        } else if (payload.role === "assistant" && !sawTaskLifecycle) {
+          if (payload.phase === "final_answer" || payload.status === "completed") {
+            turnState = "idle";
+            lastTurnEnd = "completed";
+            lastTurnEndId = nonEmptyString(payload.id) ?? recId;
+          }
+        }
+      } else if (payload.type === "function_call" || payload.type === "custom_tool_call" || payload.type === "function_call_output" || payload.type === "custom_tool_call_output") {
+        turnState = "working";
+      }
+    }
+  }
+
+  if (hasPendingToolCalls && turnState === "idle" && lastTurnEnd !== "aborted" && lastTurnEnd !== "error") {
+    turnState = "working";
+  }
+
+  return { turnState, lastTurnEnd, lastTurnEndId };
+}
+
+/** Parse Codex rollout JSONL lines into a `ParsedJsonlSnapshot` for `openJsonlTranscript`. */
+export function parseCodexSnapshot(
+  lines: readonly string[],
+  options: { namespace: string; updatedAt?: string; expectedSessionId?: string },
+): ParsedJsonlSnapshot {
+  const records = parseJsonlRecords(lines);
+  if (!records.length) {
+    return {
+      items: [],
+      timestamps: {},
+      chainHead: null,
+      chainIds: [],
+      turnState: "idle",
+      ...(options.updatedAt ? { updatedAt: options.updatedAt } : {}),
+    };
+  }
+
+  // If `session_meta` is present and disagrees with an explicitly expected session id, refuse silently as unknown.
+  if (options.expectedSessionId) {
+    const meta = records.find((rec) => rec.value.type === "session_meta");
+    const metaPayload = record(meta?.value.payload);
+    const metaId = nonEmptyString(metaPayload?.id) ?? nonEmptyString(metaPayload?.session_id);
+    if (metaId && metaId !== options.expectedSessionId) {
+      return {
+        items: [],
+        timestamps: {},
+        chainHead: null,
+        chainIds: [],
+        turnState: "unknown",
+        ...(options.updatedAt ? { updatedAt: options.updatedAt } : {}),
+      };
+    }
+  }
+
+  const { items, timestamps, hasPendingToolCalls } = mapCodexRecordsToProviderItems(records, options.namespace);
+  const chainIds = records.map(stableRecordId);
+  const turn = observeCodexTurnState(records, hasPendingToolCalls);
+  const { model, thinkingLevel } = readModelAndEffort(records);
+  const usage = readCodexUsage(records, model);
+  const quota = readCodexQuota(records);
+
+  return {
+    items,
+    timestamps,
+    ...(options.updatedAt ? { updatedAt: options.updatedAt } : {}),
+    chainHead: chainIds.at(-1) ?? null,
+    chainIds,
+    ...turn,
+    ...(model ? { model } : {}),
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    ...(usage ? { usage } : {}),
+    ...(quota ? { quota } : {}),
+  };
+}

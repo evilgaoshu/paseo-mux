@@ -10,6 +10,7 @@ import {
   herdrFoldersSuggestRpc,
   herdrOverviewRpc,
   herdrPaneCreateRpc,
+  herdrQuotaRefreshAgyRpc,
   herdrWorkspaceCreateRpc,
   type OverviewAgent,
 } from "../shared/rpc.js";
@@ -17,9 +18,13 @@ import {
   agentLabel,
   archiveDuplicatesLabel,
   archiveFailureMessage,
+  availableLaunchAgents,
+  backendLabel,
+  backendOf,
   companionBanner,
   DEFAULT_EXPANDED,
   densityToggleA11y,
+  describeBackends,
   describeTarget,
   duplicateArchiveSkippedMessage,
   duplicateChatsToArchive,
@@ -38,12 +43,16 @@ import {
   rowActions,
   SHELL_INPUT_EXPLANATION,
   SHELL_INPUT_SETTINGS_PATH,
+  shortPath,
   statusGlyph,
   statusLabel,
   statusTone,
+  TERMINAL_LAUNCH_ID,
+  usageGuardBanner,
   validateFolder,
   withShellSwitch,
   workspaceText,
+  type LaunchAgentOption,
   type PickerKind,
 } from "./helpers.js";
 import { agentPlace } from "../shared/labels.js";
@@ -65,7 +74,7 @@ import {
 } from "./sort.js";
 import { clockSkewMs, classifyCache, tickIntervalMs } from "./time.js";
 import { detailLines, rowTexts, type DetailLine } from "./row.js";
-import { bindHerdrChat, bindNewPane, createHerdrChat, openHerdrTerminal, type NewAgentResult, type NewPane } from "./actions.js";
+import { bindHerdrChat, bindNewPane, createHerdrChat, launchHerdrAgent, openHerdrTerminal, type NewAgentResult, type NewPane } from "./actions.js";
 import { FolderField } from "./folder-field.js";
 
 type Theme = PluginScreenProps["theme"];
@@ -307,12 +316,14 @@ function RowDetails({ lines, attachCommand, compact, styles }: { lines: DetailLi
   );
 }
 
-/** Opens a Herdr pane as a Paseo terminal and goes there. Shared by the row buttons, the terminal picker and the agent rows' "Open in terminal". */
+/** Opens a Herdr or tmux pane as a Paseo terminal and goes there. Shared by the row buttons, the terminal picker and the agent rows' "Open in terminal". */
 function useOpenTerminal(navigation: Navigation) {
   const paseo = usePaseo();
   return useMutation({
-    mutationFn: ({ agent, label }: { agent: OverviewAgent; label: string }) =>
-      openHerdrTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `Herdr: ${label}` }),
+    mutationFn: ({ agent, label, workspaceId }: { agent: OverviewAgent; label: string; workspaceId?: string }) => {
+      const prefix = backendLabel(backendOf(agent));
+      return openHerdrTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${prefix}: ${label}`, terminalId: agent.terminalId, workspaceId });
+    },
     onSuccess: (workspaceId) => navigation?.openWorkspace({ workspaceId }),
   });
 }
@@ -416,10 +427,14 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
   const primary = primaryRowAction(actions);
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const titleName = plainTitle ? plainTitle.name : label;
-  const openLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Open agent" : agent.plain ? "Open chat" : "Open existing agent";
-  const terminalLabel = terminal.isPending ? "Opening…" : agent.plain ? "Open existing terminal" : "Open in terminal";
-  const newHereLabel = link.isPending ? "Starting…" : "New agent in this pane";
+  const openLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat";
+  const terminalLabel = terminal.isPending ? "Opening…" : "Terminal";
+  const newHereLabel = link.isPending ? "Starting…" : "New agent";
   const restartLabel = readOnly ? "Restart to enable input" : "Restart agent";
+  const showHarnessBadge =
+    Boolean(agent.harness) &&
+    !compact &&
+    (!titleName || titleName.trim().toLowerCase() !== agent.harness!.trim().toLowerCase());
   const mainContent = (
     <Pressable
       accessibilityRole={actions.openAgent ? "button" : "text"}
@@ -431,7 +446,8 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
       <View style={styles.row}>
         <StatusBadge agent={agent} compact={compact && titleName !== null} theme={theme} plainText={plainTitle?.state} />
         {titleName !== null ? <Text style={styles.text} numberOfLines={1}>{titleName}</Text> : null}
-        {agent.harness && !compact ? <Text style={styles.muted}>{agent.harness}</Text> : null}
+        {showHarnessBadge ? <Text style={styles.muted}>{agent.harness}</Text> : null}
+        {backendOf(agent) !== "herdr" ? <Text style={styles.muted}>{`[${backendLabel(backendOf(agent))}]`}</Text> : null}
       </View>
       {/* react-native-web turns middle truncation into end truncation, so the pane number sits outside the shortened text. */}
       <View style={styles.placeLine}>
@@ -448,7 +464,7 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
   );
   const mainButton =
     primary === "openAgent" ? <Button label={openLabel} secondary disabled={busy} onPress={() => open(agent, label)} styles={styles} />
-    : primary === "openTerminal" ? <Button label={terminalLabel} secondary disabled={busy} onPress={() => terminal.mutate({ agent, label })} styles={styles} />
+    : primary === "openTerminal" ? <Button label={terminalLabel} secondary disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })} styles={styles} />
     : primary === "newAgentHere" ? <Button label={newHereLabel} secondary disabled={busy} onPress={() => link.mutate({ agent, label })} styles={styles} />
     : null;
   return (
@@ -471,7 +487,7 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
           <RowDetails lines={details} attachCommand={agent.attachCommand} compact={compact} styles={styles} />
           <View style={styles.row}>
             {actions.openAgent ? <Button label={openLabel} secondary disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
-            {actions.openTerminal ? <Button label={terminalLabel} secondary disabled={busy} onPress={() => terminal.mutate({ agent, label })} styles={styles} /> : null}
+            {actions.openTerminal ? <Button label={terminalLabel} secondary disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })} styles={styles} /> : null}
             {actions.newAgentHere ? <Button label={newHereLabel} secondary disabled={busy} onPress={() => link.mutate({ agent, label })} styles={styles} /> : null}
             {actions.restart && (!readOnly || idle) ? <Button label={restartLabel} secondary={!readOnly} onPress={() => setRestarting(true)} styles={styles} /> : null}
             {duplicates.length > 0 ? (
@@ -510,15 +526,19 @@ function followNewAgent(result: NewAgentResult, navigation: Navigation, onNotice
   else onNotice(result.note);
 }
 
-function NewAgentButton({
-  cwd,
+function NewChatForm({
+  launchAgents,
+  suggestedFolders,
   styles,
+  theme,
   navigation,
   onCreated,
   onNotice,
 }: {
-  cwd: string;
+  launchAgents: readonly LaunchAgentOption[];
+  suggestedFolders: readonly string[];
   styles: Styles;
+  theme: Theme;
   navigation: Navigation;
   onCreated(): void;
   onNotice(note: string): void;
@@ -527,10 +547,22 @@ function NewAgentButton({
   const suggest = useRpc(herdrFoldersSuggestRpc);
   const ready = useRpc(herdrChatReadyRpc);
   const createWorkspace = useRpc(herdrWorkspaceCreateRpc);
+  const [cwd, setCwd] = useState("");
+  const [selected, setSelected] = useState<string>(() => launchAgents[0]?.provider ?? TERMINAL_LAUNCH_ID);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const activeChoice = useMemo(() => {
+    if (selected === TERMINAL_LAUNCH_ID) return null;
+    return launchAgents.find((agent) => agent.provider === selected) ?? launchAgents[0] ?? null;
+  }, [launchAgents, selected]);
+  const isTerminal = selected === TERMINAL_LAUNCH_ID || !activeChoice;
+  const resolveHome = useCallback(async (folder: string) => (await suggest({ query: folder })).resolved, [suggest]);
+
   const mutation = useMutation({
-    // A new Herdr workspace in the folder, then a chat bound to its first pane. No process is launched.
-    mutationFn: () =>
-      createHerdrChat(
+    mutationFn: async () => {
+      if (!isTerminal && activeChoice) {
+        return launchHerdrAgent(paseo, cwd, activeChoice.provider, { resolve: resolveHome });
+      }
+      return createHerdrChat(
         paseo,
         ready,
         cwd,
@@ -539,42 +571,93 @@ function NewAgentButton({
           if (!created.paneId || !created.terminalId) throw new Error("This Paseo daemon runs an older Herdr plugin; update it to start a chat from a folder.");
           return { label: created.label, paneId: created.paneId, terminalId: created.terminalId, cwd: created.cwd, shellInput: created.shellInput ?? false, attach: created.attach ?? null };
         },
-        async (folder) => (await suggest({ query: folder })).resolved,
-      ),
+        resolveHome,
+      );
+    },
     onSuccess: (result) => {
+      setLocalError(null);
       onCreated();
       followNewAgent(result, navigation, onNotice);
     },
   });
   const { isPending, error, mutate } = mutation;
   const start = useCallback(() => {
-    if (!isPending) mutate();
-  }, [isPending, mutate]);
-  return (
-    <View style={styles.row}>
-      <Button label={isPending ? "Starting…" : "New agent"} disabled={isPending || !cwd.trim() || !navigation} onPress={start} styles={styles} />
-      {error ? (
-        <Text accessibilityRole="alert" style={styles.danger}>
-          {errorMessage(error)}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
+    if (isPending || !navigation) return;
+    const invalid = validateFolder(cwd);
+    setLocalError(invalid);
+    if (!invalid) mutate();
+  }, [isPending, navigation, cwd, mutate]);
+  const handleCwdChange = useCallback((next: string) => {
+    setCwd(next);
+    if (localError) setLocalError(null);
+  }, [localError]);
+  const shown = localError ?? (error ? errorMessage(error) : null);
+  const buttonLabel = isPending
+    ? (isTerminal ? "Opening…" : `Starting ${activeChoice!.label}…`)
+    : (isTerminal ? "Open terminal" : `Start ${activeChoice!.label}`);
 
-function NewChatForm({ styles, theme, navigation, onCreated, onNotice }: { styles: Styles; theme: Theme; navigation: Navigation; onCreated(): void; onNotice(note: string): void }) {
-  const [cwd, setCwd] = useState("");
   return (
     <View style={styles.card}>
       <Text style={styles.title}>Start a chat</Text>
+      <View style={styles.row}>
+        {launchAgents.map((agent) => {
+          const on = !isTerminal && activeChoice?.provider === agent.provider;
+          return (
+            <Pressable
+              key={agent.provider}
+              accessibilityRole="button"
+              accessibilityState={{ selected: on }}
+              disabled={isPending}
+              onPress={() => setSelected(agent.provider)}
+              style={on ? styles.chipOn : styles.chip}
+            >
+              <Text style={styles.text}>{agent.label}</Text>
+            </Pressable>
+          );
+        })}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ selected: isTerminal }}
+          disabled={isPending}
+          onPress={() => setSelected(TERMINAL_LAUNCH_ID)}
+          style={isTerminal ? styles.chipOn : styles.chip}
+        >
+          <Text style={styles.text}>Plain terminal</Text>
+        </Pressable>
+      </View>
       <FolderField
         accessibilityLabel="New chat folder path"
         placeholderTextColor={theme.colors.foregroundMuted}
         value={cwd}
-        onChangeText={setCwd}
+        onChangeText={handleCwdChange}
+        editable={!isPending}
+        onSubmitEditing={start}
         styles={styles}
       />
-      <NewAgentButton cwd={cwd} styles={styles} navigation={navigation} onCreated={onCreated} onNotice={onNotice} />
+      {!cwd.trim() && suggestedFolders.length > 0 ? (
+        <View style={styles.row}>
+          {suggestedFolders.slice(0, 4).map((folder) => (
+            <Pressable
+              key={folder}
+              accessibilityRole="button"
+              accessibilityLabel={`Use folder ${folder}`}
+              disabled={isPending}
+              onPress={() => handleCwdChange(folder)}
+              style={styles.chip}
+            >
+              <Text style={styles.muted} numberOfLines={1}>{shortPath(folder)}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+      <View style={styles.row}>
+        <Button label={buttonLabel} disabled={isPending || !navigation} onPress={start} styles={styles} />
+      </View>
+      {shown ? (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {shown}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -588,6 +671,7 @@ function WorkspaceCard({
   nowMs,
   shellInput,
   shell,
+  launchAgents,
   theme,
   styles,
   navigation,
@@ -601,6 +685,7 @@ function WorkspaceCard({
   nowMs: number;
   shellInput: boolean;
   shell: ShellControl;
+  launchAgents: readonly LaunchAgentOption[];
   theme: Theme;
   styles: Styles;
   navigation: Navigation;
@@ -608,9 +693,13 @@ function WorkspaceCard({
   onNotice(note: string): void;
 }) {
   const { workspace, agents } = group;
+  const wsBackend = workspace ? backendOf({ workspaceId: workspace.id }) : null;
   return (
     <View style={styles.card}>
-      <Text style={styles.title} numberOfLines={1}>{workspace ? workspaceText(workspace) : "All terminals"}</Text>
+      <View style={styles.row}>
+        <Text style={styles.title} numberOfLines={1}>{workspace ? workspaceText(workspace) : "All terminals"}</Text>
+        {wsBackend ? <Text style={styles.muted}>{`[${backendLabel(wsBackend)}]`}</Text> : null}
+      </View>
       {workspace?.cwd ? <Text selectable style={styles.muted} numberOfLines={1}>{workspace.cwd}</Text> : null}
       {agents.length === 0 ? <Text style={styles.muted}>No terminals in this workspace.</Text> : null}
       {agents.map((item) => {
@@ -636,43 +725,87 @@ function WorkspaceCard({
         );
       })}
       {workspace && navigation ? (
-        <NewAgentInWorkspaceButton workspace={workspace} styles={styles} navigation={navigation} onCreated={onChanged} onNotice={onNotice} />
+        <NewAgentInWorkspaceButton
+          workspace={workspace}
+          launchAgents={launchAgents}
+          styles={styles}
+          navigation={navigation}
+          onCreated={onChanged}
+          onNotice={onNotice}
+        />
       ) : null}
     </View>
   );
 }
 
 /**
- * "New agent in this workspace": a new Herdr tab with an empty shell (never a launched process). With shell input on, a chat is
- * bound to it; with it off, the new pane opens as a Paseo terminal and the screen goes there.
+ * "New agent in this workspace": offers a picker of enabled AI agents (launched in the workspace folder via Paseo's
+ * native create path) as well as a plain shell tab (`herdr.pane.create`).
  */
-function NewAgentInWorkspaceButton({ workspace, styles, navigation, onCreated, onNotice }: {
-  workspace: NonNullable<AgentGroup["workspace"]>; styles: Styles; navigation: Navigation; onCreated(): void; onNotice(note: string): void;
+function NewAgentInWorkspaceButton({
+  workspace,
+  launchAgents,
+  styles,
+  navigation,
+  onCreated,
+  onNotice,
+}: {
+  workspace: NonNullable<AgentGroup["workspace"]>;
+  launchAgents: readonly LaunchAgentOption[];
+  styles: Styles;
+  navigation: Navigation;
+  onCreated(): void;
+  onNotice(note: string): void;
 }) {
   const paseo = usePaseo();
   const createPane = useRpc(herdrPaneCreateRpc);
   const ready = useRpc(herdrChatReadyRpc);
   const title = workspaceText(workspace);
+  const [open, setOpen] = useState(false);
   const mutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (provider: string | null) => {
+      if (provider && workspace.cwd) {
+        return launchHerdrAgent(paseo, workspace.cwd, provider, { title });
+      }
       const pane: NewPane = await createPane({ workspaceId: workspace.id });
       return bindNewPane(paseo, ready, pane, workspace.cwd, title);
     },
     onSuccess: (result) => {
+      setOpen(false);
       onCreated();
       followNewAgent(result, navigation, onNotice);
     },
-    // The pane exists even when the chat could not be attached, so the list must show it.
+    // The pane may exist even when attaching failed, so refresh the list.
     onError: () => onCreated(),
   });
-  const { isPending, error, mutate } = mutation;
-  const start = useCallback(() => {
-    if (!isPending) mutate();
+  const { isPending, error, mutate, reset } = mutation;
+  const openModal = useCallback(() => {
+    reset();
+    if (!workspace.cwd || launchAgents.length === 0) {
+      if (!isPending) mutate(null);
+      return;
+    }
+    setOpen(true);
+  }, [reset, workspace.cwd, launchAgents.length, isPending, mutate]);
+  const pick = useCallback((provider: string | null) => {
+    if (!isPending) mutate(provider);
   }, [isPending, mutate]);
   return (
     <View style={styles.row}>
-      <Button label={isPending ? "Starting…" : "New agent in this workspace"} secondary disabled={isPending} onPress={start} styles={styles} />
-      {error ? <Text accessibilityRole="alert" style={styles.danger}>{errorMessage(error)}</Text> : null}
+      <Button label={isPending ? "Starting…" : "New agent in this workspace"} secondary disabled={isPending} onPress={openModal} styles={styles} />
+      {!open && error ? <Text accessibilityRole="alert" style={styles.danger}>{errorMessage(error)}</Text> : null}
+      <Modal title={`Start in ${title}`} open={open} onOpenChange={(next) => { if (!isPending) setOpen(next); }}>
+        <Modal.Content>
+          {workspace.cwd ? <Text style={styles.muted} numberOfLines={1}>{workspace.cwd}</Text> : null}
+          <View style={styles.row}>
+            {launchAgents.map((agent) => (
+              <Button key={agent.provider} label={isPending ? "Starting…" : agent.label} disabled={isPending} onPress={() => pick(agent.provider)} styles={styles} />
+            ))}
+            <Button label="Plain terminal" secondary disabled={isPending} onPress={() => pick(null)} styles={styles} />
+          </View>
+          {error ? <Text accessibilityRole="alert" style={styles.danger}>{errorMessage(error)}</Text> : null}
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }
@@ -681,9 +814,14 @@ function NewAgentInWorkspaceButton({ workspace, styles, navigation, onCreated, o
  * The sort choice, kept in the plugin's host-scoped view setting when it can be read and written, else in memory for this
  * session. (The SDK has no per-device store, so every device on this host shares one choice.)
  */
-function useView(): [SortView, (next: SortView) => void] {
+function useView(): {
+  view: SortView;
+  setView: (next: SortView) => void;
+  showShells: boolean;
+  setShowShells: (next: boolean) => void;
+} {
   const settings = useSettings(herdrViewSettings);
-  const [local, setLocal] = useState<SortView | null>(null);
+  const [local, setLocal] = useState<(SortView & { showShells: boolean }) | null>(null);
   const { status, save, reload } = settings;
   const ready = status === "ready" ? settings : null;
   const revision = ready ? ready.revision : null;
@@ -691,29 +829,49 @@ function useView(): [SortView, (next: SortView) => void] {
   const field = ready?.values.field;
   const dir = ready?.values.dir;
   const grouped = ready?.values.grouped;
-  const stored = useMemo(() => (ready ? normalizeView({ field, dir, grouped }) : DEFAULT_VIEW), [ready !== null, field, dir, grouped]);
+  const rawShowShells = ready?.values.showShells;
+  const stored = useMemo(
+    () => ({
+      ...(ready ? normalizeView({ field, dir, grouped }) : DEFAULT_VIEW),
+      showShells: Boolean(rawShowShells),
+    }),
+    [ready !== null, field, dir, grouped, rawShowShells],
+  );
   // The newest choice not yet saved. Saves go one at a time against the revision the last save produced, so two quick
   // choices (or one made while the setting is still loading) are not lost to a stale revision.
-  const wanted = useRef<SortView | null>(null);
+  const wanted = useRef<(SortView & { showShells: boolean }) | null>(null);
   const saving = useRef(false);
   const [saved, setSaved] = useState(0);
   useEffect(() => {
     const next = wanted.current;
     if (!next || revision === null || saving.current) return;
-    if (next.field === stored.field && next.dir === stored.dir && next.grouped === stored.grouped) {
+    if (
+      next.field === stored.field
+      && next.dir === stored.dir
+      && next.grouped === stored.grouped
+      && next.showShells === stored.showShells
+    ) {
       wanted.current = null;
       return;
     }
     saving.current = true;
-    void save({ field: next.field, dir: next.dir, grouped: next.grouped }, revision)
+    void save({ field: next.field, dir: next.dir, grouped: next.grouped, showShells: next.showShells }, revision)
       .then((ok) => { if (!ok) return reload(); })
       .finally(() => { saving.current = false; setSaved((n) => n + 1); });
   }, [revision, stored, save, reload, local, saved]);
-  const update = useCallback((next: SortView) => {
-    wanted.current = next;
-    setLocal(next);
-  }, []);
-  return [local ?? stored, update];
+  const current = local ?? stored;
+  const setView = useCallback((next: SortView) => {
+    const merged = { ...next, showShells: wanted.current?.showShells ?? current.showShells };
+    wanted.current = merged;
+    setLocal(merged);
+  }, [current.showShells]);
+  const setShowShells = useCallback((next: boolean) => {
+    const base = wanted.current ?? current;
+    const merged = { field: base.field, dir: base.dir, grouped: base.grouped, showShells: next };
+    wanted.current = merged;
+    setLocal(merged);
+  }, [current]);
+  return { view: current, setView, showShells: current.showShells, setShowShells };
 }
 
 /**
@@ -825,13 +983,13 @@ function HerdrPicker({ kind, items, open, onOpenChange, navigation, onChanged, t
     const label = agentLabel(item.agent);
     onOpenChange(false);
     if (isAgent) agentOpen.open(item.agent, label);
-    else terminal.mutate({ agent: item.agent, label });
+    else terminal.mutate({ agent: item.agent, label, workspaceId: item.workspace.id });
   }, [isAgent, agentOpen, terminal, onOpenChange]);
   const error = isAgent ? agentOpen.link.error : terminal.error;
   return (
     <Modal title={`Open existing ${noun}`} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
-        <Text style={styles.muted}>{isAgent ? "Herdr agents only." : "Herdr terminals only (panes with no agent)."}</Text>
+        <Text style={styles.muted}>{isAgent ? "Mux agents only." : "Mux terminals only (panes with no agent)."}</Text>
         <TextInput
           accessibilityLabel={`Filter ${noun}s`}
           placeholder="Filter by workspace, tab, pane, title or folder"
@@ -840,7 +998,7 @@ function HerdrPicker({ kind, items, open, onOpenChange, navigation, onChanged, t
           onChangeText={setFilter}
           style={styles.input}
         />
-        {total === 0 ? <Text style={styles.muted}>{isAgent ? "No Herdr agents are running." : "No Herdr terminals without an agent."}</Text> : null}
+        {total === 0 ? <Text style={styles.muted}>{isAgent ? "No agents are running." : "No terminals without an agent."}</Text> : null}
         {total > 0 && shown.length === 0 ? <Text style={styles.muted}>{`No ${noun} matches.`}</Text> : null}
         {shown.map((item) => {
           const { agent } = item;
@@ -915,8 +1073,9 @@ function SortPicker({ view, open, onOpenChange, onChange, styles }: {
   );
 }
 
-function SortBar({ view, onChange, expanded, onToggleExpanded, compact, styles }: {
-  view: SortView; onChange(next: SortView): void; expanded: boolean; onToggleExpanded(): void; compact: boolean; styles: Styles;
+function SortBar({ view, onChange, expanded, onToggleExpanded, showShells, shellCount, onToggleShells, compact, styles }: {
+  view: SortView; onChange(next: SortView): void; expanded: boolean; onToggleExpanded(): void;
+  showShells: boolean; shellCount: number; onToggleShells(): void; compact: boolean; styles: Styles;
 }) {
   const [picking, setPicking] = useState(false);
   const arrow = view.dir === "asc" ? "↑" : "↓";
@@ -944,6 +1103,16 @@ function SortBar({ view, onChange, expanded, onToggleExpanded, compact, styles }
       >
         <Text style={styles.text}>{expanded ? "Expanded" : "Compact"}</Text>
       </Pressable>
+      {shellCount > 0 ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={showShells ? "Showing plain shells. Tap to hide" : `Show ${shellCount} plain shells`}
+          onPress={onToggleShells}
+          style={showShells ? styles.chipOn : styles.chip}
+        >
+          <Text style={styles.text}>{showShells ? `Shells (${shellCount})` : `Show shells (${shellCount})`}</Text>
+        </Pressable>
+      ) : null}
       <SortPicker view={view} open={picking} onOpenChange={setPicking} onChange={onChange} styles={styles} />
     </View>
   );
@@ -1028,6 +1197,35 @@ function useShellControl(onChanged: () => void): ShellControl {
   return useMemo(() => ({ available, pending: state.pending, error: state.error, turnOn }), [available, state, turnOn]);
 }
 
+function RefreshAgyQuotaButton({ styles }: { styles: Styles }) {
+  const refreshQuota = useRpc(herdrQuotaRefreshAgyRpc);
+  const mutation = useMutation({
+    mutationFn: () => refreshQuota({}),
+  });
+  const { isPending, error, data, mutate } = mutation;
+  const summary = data
+    ? [
+        data.fiveHour ? `5h: ${Math.round(data.fiveHour.usedPercent)}% used` : null,
+        data.weekly ? `Weekly: ${Math.round(data.weekly.usedPercent)}% used` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "Quota refreshed"
+    : null;
+  return (
+    <View style={styles.row}>
+      <Button
+        label={isPending ? "Refreshing Antigravity quota…" : "Refresh Antigravity quota"}
+        secondary
+        disabled={isPending}
+        onPress={() => { if (!isPending) mutate(); }}
+        styles={styles}
+      />
+      {summary ? <Text style={styles.muted}>{summary}</Text> : null}
+      {error ? <Text accessibilityRole="alert" style={styles.danger}>{errorMessage(error)}</Text> : null}
+    </View>
+  );
+}
+
 export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenProps) {
   const styles = useStyles(theme, layout.compact);
   const fetchOverview = useRpc(herdrOverviewRpc);
@@ -1037,13 +1235,19 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
     queryFn: () => fetchOverview({}),
     refetchInterval: OVERVIEW_REFETCH_MS,
   });
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  useEffect(() => {
+    if (!query.isFetching && manualRefreshing) setManualRefreshing(false);
+  }, [query.isFetching, manualRefreshing]);
   const refresh = useCallback(() => {
+    setManualRefreshing(true);
     void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
   }, [queryClient]);
   const data = query.data;
-  const [view, setView] = useView();
+  const { view, setView, showShells, setShowShells } = useView();
   const [expanded, setExpanded] = useExpanded();
   const toggleExpanded = useCallback(() => setExpanded(!expanded), [expanded, setExpanded]);
+  const toggleShells = useCallback(() => setShowShells(!showShells), [showShells, setShowShells]);
   const [picking, setPicking] = useState<PickerKind | null>(null);
   const closePicker = useCallback((next: boolean) => { if (!next) setPicking(null); }, []);
   const toast = useToast();
@@ -1062,12 +1266,17 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
   }, [notices]);
   // Only Herdr's own panes feed the pickers, so nothing from Paseo's workspaces or chats can appear in them.
   const paneItems = useMemo(() => (data?.workspaces ? flattenOverview(data.workspaces) : []), [data?.workspaces]);
+  const shellCount = useMemo(() => paneItems.filter((item) => item.agent.plain).length, [paneItems]);
   // Re-sorted only when new data arrives or the choice changes, never on a clock tick, so rows don't jump.
   const workspaces = data?.workspaces;
   const groups = useMemo(() => {
     if (!workspaces) return [];
-    return view.grouped ? groupAgents(workspaces, view) : [{ workspace: null, agents: flatAgents(workspaces, view) }];
-  }, [workspaces, view]);
+    const raw = view.grouped ? groupAgents(workspaces, view) : [{ workspace: null, agents: flatAgents(workspaces, view) }];
+    if (showShells) return raw;
+    return raw
+      .map((group) => ({ ...group, agents: group.agents.filter((item) => !item.agent.plain) }))
+      .filter((group) => group.agents.length > 0 || !view.grouped);
+  }, [workspaces, view, showShells]);
   const skew = useMemo(() => clockSkewMs(data?.serverNow, query.dataUpdatedAt), [data?.serverNow, query.dataUpdatedAt]);
   // The interval comes from the clock as of this render, so it changes as soon as the data or a tick moves a countdown into
   // the fast window.
@@ -1076,14 +1285,31 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
   // The device clock corrected by the daemon's, read once per render and handed to every row.
   const nowMs = useMemo(() => Date.now() + skew, [skew, tick, data]);
   const companionNotice = data ? companionBanner(data.companion, data.piEnabled) : null;
+  const usageGuardNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
+  const launchAgents = useMemo(
+    () => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled),
+    [data?.enabledHarnesses, data?.piEnabled],
+  );
+  const suggestedFolders = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const ws of workspaces ?? []) {
+      const folder = ws.cwd?.trim();
+      if (folder && !seen.has(folder)) {
+        seen.add(folder);
+        out.push(folder);
+      }
+    }
+    return out;
+  }, [workspaces]);
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.root}>
       <View style={styles.row}>
-        <Text style={styles.title}>Herdr</Text>
-        <Button label={query.isFetching ? "Refreshing…" : "Refresh"} secondary minWidth={REFRESH_BUTTON_MIN_WIDTH} onPress={refresh} styles={styles} />
-        {navigation ? <Button label="Open existing agent" secondary onPress={() => setPicking("agent")} styles={styles} /> : null}
-        {navigation ? <Button label="Open existing terminal" secondary onPress={() => setPicking("terminal")} styles={styles} /> : null}
+        <Text style={styles.title}>Mux</Text>
+        <Button label={manualRefreshing ? "Refreshing…" : "Refresh"} secondary minWidth={REFRESH_BUTTON_MIN_WIDTH} onPress={refresh} styles={styles} />
+        {navigation ? <Button label="Pick agent" secondary onPress={() => setPicking("agent")} styles={styles} /> : null}
+        {navigation ? <Button label="Pick terminal" secondary onPress={() => setPicking("terminal")} styles={styles} /> : null}
       </View>
       {navigation ? (
         <HerdrPicker kind="agent" items={paneItems} open={picking === "agent"} onOpenChange={closePicker} navigation={navigation} onChanged={refresh} theme={theme} styles={styles} />
@@ -1093,7 +1319,17 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
       ) : null}
       <ShellNoticeModal note={notice} onClose={closeNotice} onNever={neverNotice} shell={shell} styles={styles} />
       {data && data.connection.status === "connected" ? (
-        <SortBar view={view} onChange={setView} expanded={expanded} onToggleExpanded={toggleExpanded} compact={layout.compact} styles={styles} />
+        <SortBar
+          view={view}
+          onChange={setView}
+          expanded={expanded}
+          onToggleExpanded={toggleExpanded}
+          showShells={showShells}
+          shellCount={shellCount}
+          onToggleShells={toggleShells}
+          compact={layout.compact}
+          styles={styles}
+        />
       ) : null}
       {query.error ? (
         <Text accessibilityRole="alert" style={styles.danger}>
@@ -1104,16 +1340,17 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
       {data ? (
         <>
           {companionNotice ? <Text accessibilityRole="alert" style={styles.warning}>{companionNotice}</Text> : null}
+          {usageGuardNotice ? <Text accessibilityRole="alert" style={styles.warning}>{usageGuardNotice}</Text> : null}
           {data.connection.status !== "connected" ? (
             <Text accessibilityRole="alert" style={styles.danger}>
-              Herdr unavailable: {data.connection.error}
+              Backends unavailable: {data.connection.error}
             </Text>
           ) : null}
           {data.chatError ? (
             <Text style={styles.warning}>Couldn't check which agents already have a Paseo chat: {data.chatError}</Text>
           ) : null}
           {data.connection.status === "connected" && data.workspaces.length === 0 ? (
-            <Text style={styles.muted}>No Herdr workspaces yet. Start a chat in a folder below.</Text>
+            <Text style={styles.muted}>No workspaces yet. Start a chat in a folder below.</Text>
           ) : null}
           {groups.map((group) => (
             <WorkspaceCard
@@ -1125,6 +1362,7 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
               nowMs={nowMs}
               shellInput={data.shellInput}
               shell={shell}
+              launchAgents={launchAgents}
               theme={theme}
               styles={styles}
               navigation={navigation}
@@ -1133,23 +1371,39 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
             />
           ))}
           {data.connection.status === "connected" && navigation ? (
-            <NewChatForm styles={styles} theme={theme} navigation={navigation} onCreated={refresh} onNotice={showNotice} />
+            <NewChatForm
+              launchAgents={launchAgents}
+              suggestedFolders={suggestedFolders}
+              styles={styles}
+              theme={theme}
+              navigation={navigation}
+              onCreated={refresh}
+              onNotice={showNotice}
+            />
           ) : null}
           {data.connection.status === "connected" ? (
             <NewWorkspaceForm styles={styles} theme={theme} onCreated={refresh} />
           ) : null}
           <View style={styles.card}>
-            <Text style={styles.title}>Connection</Text>
-            {describeTarget(data.target).map((line) => (
-              <Text key={line} selectable style={styles.muted}>
-                {line}
-              </Text>
-            ))}
+            <Text style={styles.title}>Backends</Text>
+            {data.backends
+              ? describeBackends(data.backends).map((line) => (
+                  <Text key={line} selectable style={styles.muted}>
+                    {line}
+                  </Text>
+                ))
+              : describeTarget(data.target).map((line) => (
+                  <Text key={line} selectable style={styles.muted}>
+                    {line}
+                  </Text>
+                ))}
             {data.connection.status === "connected" ? (
               <Text style={styles.text}>
-                Connected, Herdr {data.connection.version}
-                {data.connection.autoStarted ? " (auto-started by Paseo)" : ""}
+                Connected · {data.connection.version}
               </Text>
+            ) : null}
+            {data.enabledHarnesses?.agy !== false ? (
+              <RefreshAgyQuotaButton styles={styles} />
             ) : null}
           </View>
         </>

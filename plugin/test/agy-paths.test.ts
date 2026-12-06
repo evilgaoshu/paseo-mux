@@ -1,0 +1,181 @@
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  agyBrainRoot,
+  agyDataDir,
+  agyTranscriptCandidates,
+  extractAgyConversationIdFromPath,
+  normalizeAgyTranscriptPath,
+  readAgyPidSessionId,
+  resolveAgyTranscriptPath,
+  sanitizeAgySessionId,
+} from "../server/harness/agy/paths.js";
+import { agyResumeArgs } from "../server/harness/agy/adapter.js";
+
+let tempDir: string;
+
+beforeEach(async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "agy-paths-test-"));
+});
+
+afterEach(async () => {
+  await rm(tempDir, { recursive: true, force: true });
+});
+
+describe("agy path helpers", () => {
+  it("resolves default and AGY_DATA_DIR roots with tilde expansion", () => {
+    expect(agyDataDir({ home: "/home/alice", env: {} })).toBe("/home/alice/.gemini/antigravity-cli");
+    expect(agyBrainRoot({ home: "/home/alice", env: {} })).toBe("/home/alice/.gemini/antigravity-cli/brain");
+    expect(agyDataDir({ home: "/home/alice", env: { AGY_DATA_DIR: "~/custom-agy" } })).toBe("/home/alice/custom-agy");
+    expect(agyBrainRoot({ home: "/home/alice", env: { AGY_DATA_DIR: "/var/lib/agy" } })).toBe("/var/lib/agy/brain");
+  });
+
+  it("validates conversation IDs against path traversal and CLI flag injection", () => {
+    expect(sanitizeAgySessionId("7bfcb033-b3c5-4803-afea-69af80aba7d3")).toBe("7bfcb033-b3c5-4803-afea-69af80aba7d3");
+    expect(sanitizeAgySessionId("conv_123.abc")).toBe("conv_123.abc");
+    for (const bad of ["", " ", "..", ".", "../secret", "a/b", "a\\b", "-flag", "--conversation", "id\0null", "a..b", " leading"]) {
+      expect(sanitizeAgySessionId(bad)).toBeNull();
+      expect(agyTranscriptCandidates(bad, { home: tempDir, env: {} })).toBeNull();
+    }
+  });
+
+  it("prefers transcript_full.jsonl over transcript.jsonl and falls back cleanly", async () => {
+    const id = "11111111-2222-3333-4444-555555555555";
+    const ctx = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    const compactPath = join(logsDir, "transcript.jsonl");
+
+    // Before creation: requireExists=true returns null (for lazy polling), requireExists=false returns fullPath.
+    expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: true })).toBeNull();
+    expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: false })).toBe(fullPath);
+
+    // Only compact exists -> falls back to transcript.jsonl.
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(compactPath, '{"step_index":0,"type":"USER_INPUT","content":"hi"}\n');
+    expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: true })).toBe(compactPath);
+
+    // Both exist -> always prefers transcript_full.jsonl.
+    await writeFile(fullPath, '{"step_index":0,"type":"USER_INPUT","content":"hi"}\n');
+    expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: true })).toBe(fullPath);
+  });
+
+  it("handles kind: path refs and upgrades transcript.jsonl to sibling transcript_full.jsonl when present", async () => {
+    const id = "22222222-3333-4444-5555-666666666666";
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    const compactPath = join(logsDir, "transcript.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(compactPath, "{}\n");
+
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, {}, { requireExists: true })).toBe(compactPath);
+    await writeFile(fullPath, "{}\n");
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, {}, { requireExists: true })).toBe(fullPath);
+
+    // Rejects relative or non-jsonl paths.
+    expect(normalizeAgyTranscriptPath("relative/transcript.jsonl")).toBeNull();
+    expect(normalizeAgyTranscriptPath("/tmp/not-jsonl.txt")).toBeNull();
+  });
+
+  it("builds safe --conversation resume args and rejects unsafe refs", () => {
+    const id = "33333333-4444-5555-6666-777777777777";
+    expect(agyResumeArgs({ kind: "id", value: id })).toEqual(["--conversation", id]);
+
+    const fullPath = join(tempDir, "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+    expect(extractAgyConversationIdFromPath(fullPath)).toBe(id);
+    expect(agyResumeArgs({ kind: "path", value: fullPath })).toEqual(["--conversation", id]);
+
+    expect(() => agyResumeArgs({ kind: "id", value: "../escape" })).toThrow();
+    expect(() => agyResumeArgs({ kind: "id", value: "--evil" })).toThrow();
+    expect(() => agyResumeArgs({ kind: "path", value: "/tmp/unrelated.jsonl" })).toThrow();
+  });
+
+  it("rejects '..' traversal segments in path refs and rejects symlinked transcript files", async () => {
+    expect(normalizeAgyTranscriptPath("/tmp/brain/id/../secret.jsonl")).toBeNull();
+    expect(normalizeAgyTranscriptPath("/tmp/../etc/transcript.jsonl")).toBeNull();
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: `${tempDir}/a/../b.jsonl` }, {}, { requireExists: false })).toBeNull();
+
+    const id = "88888888-9999-aaaa-bbbb-cccccccccccc";
+    const ctx = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const outsideTarget = join(tempDir, "outside.jsonl");
+    const fullLink = join(logsDir, "transcript_full.jsonl");
+    const compactPath = join(logsDir, "transcript.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(outsideTarget, '{"step_index":0,"type":"USER_INPUT","content":"secret"}\n');
+    await symlink(outsideTarget, fullLink);
+
+    // Symlinked transcript_full.jsonl is rejected; with no regular fallback, returns null.
+    expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: true })).toBeNull();
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: fullLink }, ctx, { requireExists: true })).toBeNull();
+
+    // When a regular transcript.jsonl exists beside a symlinked transcript_full.jsonl, falls back to the regular file.
+    await writeFile(compactPath, '{"step_index":0,"type":"USER_INPUT","content":"ok"}\n');
+    expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: true })).toBe(compactPath);
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, ctx, { requireExists: true })).toBe(compactPath);
+  });
+
+  it("reads active agy conversation ID from /proc/<pid>/fd presence/<uuid>.lock and ignores deleted/foreign/unsafe FDs", async () => {
+    const procRoot = join(tempDir, "proc");
+    const dataDir = join(tempDir, "agy-data");
+    const presenceDir = join(dataDir, "presence");
+    const fdDir = join(procRoot, "893877", "fd");
+    await mkdir(presenceDir, { recursive: true });
+    await mkdir(fdDir, { recursive: true });
+
+    const liveId = "11111111-2222-4333-8444-555555555555";
+    const lockPath = join(presenceDir, `${liveId}.lock`);
+    await writeFile(lockPath, "");
+
+    // Foreign, deleted, non-lock, nested, and unsafe-id targets must all be ignored.
+    await symlink("/dev/pts/3", join(fdDir, "0"));
+    await symlink(join(tempDir, "other-dir", "presence", "11111111-1111-1111-1111-111111111111.lock"), join(fdDir, "10"));
+    await symlink(`${join(presenceDir, "22222222-2222-2222-2222-222222222222.lock")} (deleted)`, join(fdDir, "11"));
+    await symlink(join(presenceDir, "nested", "33333333-3333-3333-3333-333333333333.lock"), join(fdDir, "12"));
+    await symlink(join(presenceDir, "-evil-flag.lock"), join(fdDir, "13"));
+    await symlink(join(presenceDir, "not-a-lock.txt"), join(fdDir, "14"));
+    await symlink(lockPath, join(fdDir, "81"));
+
+    const ctx = { home: tempDir, env: { AGY_DATA_DIR: dataDir }, procRoot };
+    expect(await readAgyPidSessionId(893877, ctx)).toBe(liveId);
+
+    // Invalid PIDs or missing /proc/<pid>/fd return null cleanly.
+    expect(await readAgyPidSessionId(0, ctx)).toBeNull();
+    expect(await readAgyPidSessionId(-5, ctx)).toBeNull();
+    expect(await readAgyPidSessionId(999999, ctx)).toBeNull();
+  });
+
+  it("picks the newest conversation by transcript/lock mtime when multiple live presence locks exist", async () => {
+    const procRoot = join(tempDir, "proc-multi");
+    const dataDir = join(tempDir, "agy-multi");
+    const presenceDir = join(dataDir, "presence");
+    const fdDir = join(procRoot, "424242", "fd");
+    await mkdir(presenceDir, { recursive: true });
+    await mkdir(fdDir, { recursive: true });
+
+    const olderId = "aaaa1111-1111-1111-1111-111111111111";
+    const newerId = "bbbb2222-2222-2222-2222-222222222222";
+    const olderLock = join(presenceDir, `${olderId}.lock`);
+    const newerLock = join(presenceDir, `${newerId}.lock`);
+    await writeFile(olderLock, "");
+    await writeFile(newerLock, "");
+    await symlink(olderLock, join(fdDir, "50"));
+    await symlink(newerLock, join(fdDir, "51"));
+
+    const olderLogs = join(dataDir, "brain", olderId, ".system_generated", "logs");
+    const newerLogs = join(dataDir, "brain", newerId, ".system_generated", "logs");
+    await mkdir(olderLogs, { recursive: true });
+    await mkdir(newerLogs, { recursive: true });
+    const olderTranscript = join(olderLogs, "transcript_full.jsonl");
+    const newerTranscript = join(newerLogs, "transcript_full.jsonl");
+    await writeFile(olderTranscript, "{}\n");
+    await writeFile(newerTranscript, "{}\n");
+    await utimes(olderTranscript, new Date("2026-12-06T01:00:00Z"), new Date("2026-12-06T01:00:00Z"));
+    await utimes(newerTranscript, new Date("2026-12-06T02:00:00Z"), new Date("2026-12-06T02:00:00Z"));
+
+    const ctx = { home: tempDir, env: { AGY_DATA_DIR: dataDir }, procRoot };
+    expect(await readAgyPidSessionId(424242, ctx)).toBe(newerId);
+  });
+});
