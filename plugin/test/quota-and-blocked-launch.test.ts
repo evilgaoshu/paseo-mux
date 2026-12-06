@@ -1,0 +1,839 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { bindingOf, persistenceOf } from "../server/binding.js";
+import { launchAgent } from "../server/launch.js";
+import { OpenSessions } from "../server/bound-sessions.js";
+import { registerManagementRpcs } from "../server/rpc.js";
+import { HerdrHarnessSession } from "../server/session.js";
+import {
+  agyQuotaCachePath,
+  buildAgyUsageEnv,
+  claudeQuotaCachePath,
+  clearQuotaCachesForTests,
+  formatQuotaMetrics,
+  parseAgyUsageOutput,
+  readAgyQuotaCache,
+  readClaudeQuotaCache,
+  readCodexLatestQuota,
+  refreshAgyQuotaManual,
+  resolveAgyBinary,
+} from "../server/quota.js";
+import { cleanupHooksIfPluginRemoved } from "../server/uninstall-cleanup.js";
+import { makeFakeAdapter } from "./fake-harness.js";
+
+const sessionConfig: ProviderSessionConfig = {
+  cwd: "/repo",
+  env: { PASEO_AGENT_ID: "agent-blocked-1" },
+  mcpServers: {},
+  settings: {},
+  persist: true,
+};
+
+let dir: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "p4h-quota-blocked-"));
+  clearQuotaCachesForTests();
+});
+afterEach(async () => {
+  clearQuotaCachesForTests();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("blocked startup launch + immediate TUI approval card", () => {
+  it("launchAgent succeeds when an approval-capable adapter starts blocked (e.g. 'Trust this folder?') and HerdrHarnessSession immediately emits [Allow]/[Deny] even with sessionRef: null", async () => {
+    const pid = process.pid;
+    let agentStatus: "blocked" | "idle" = "blocked";
+    const sentKeys: string[][] = [];
+
+    const liveAgent = () => ({
+      terminal_id: "hc:t10",
+      name: "paseo-trust01",
+      agent: "agy",
+      title: "Antigravity",
+      terminal_title: "Antigravity",
+      terminal_title_stripped: "Antigravity",
+      display_agent: "agy",
+      agent_status: agentStatus,
+      screen_detection_skipped: true,
+      state_labels: {},
+      tokens: {},
+      agent_session: null,
+      workspace_id: "hc:ws:repo",
+      tab_id: "hc:tab:repo:1",
+      pane_id: "hc:t10",
+      focused: true,
+      launch_pending: false,
+      interactive_ready: false,
+      state_change_seq: 0,
+      completion_seq: null,
+      cwd: "/repo",
+      foreground_cwd: "/repo",
+      revision: 1,
+    });
+
+    const request = async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") return { type: "pane_list", panes: [] };
+      if (method === "workspace.create") {
+        return {
+          type: "workspace_created",
+          workspace: { workspace_id: "hc:ws:repo" },
+          tab: { tab_id: "hc:tab:repo:1" },
+          root_pane: {
+            pane_id: "hc:t10",
+            terminal_id: "hc:t10",
+            workspace_id: "hc:ws:repo",
+            tab_id: "hc:tab:repo:1",
+            cwd: "/repo",
+            foreground_cwd: "/repo",
+          },
+        };
+      }
+      if (method === "agent.start") return { type: "agent_started", agent: liveAgent() };
+      if (method === "agent.get") return { type: "agent_info", agent: liveAgent() };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:t10",
+            shell_pid: 100,
+            foreground_process_group_id: pid,
+            tty: "/dev/pts/10",
+            foreground_processes: [{ pid, ppid: 100, pgid: pid, name: "agy", argv: ["agy"] }],
+          },
+        };
+      }
+      if (method === "pane.read") {
+        return {
+          type: "pane_read",
+          read: {
+            pane_id: "hc:t10",
+            text: "Trust this folder?\n/repo\n> 1. Yes, trust this folder\n  2. No, exit",
+          },
+        };
+      }
+      if (method === "pane.send_keys") {
+        sentKeys.push([...((params?.keys as string[]) ?? [])]);
+        agentStatus = "idle";
+        return { type: "ok" };
+      }
+      throw new Error(`unexpected ${method}`);
+    };
+
+    // 1. launchAgent must NOT throw LaunchError when agy starts blocked on a startup trust dialog
+    const launched = await launchAgent(
+      {
+        request,
+        checkDirectory: async () => undefined,
+        realpath: async (p) => p,
+        makeName: () => "paseo-trust01",
+        sleep: async () => undefined,
+      },
+      agyAdapter,
+      sessionConfig,
+      new AbortController().signal,
+    );
+    expect(launched).toMatchObject({
+      agentName: "paseo-trust01",
+      terminalId: "hc:t10",
+      paneId: "hc:t10",
+      sessionRef: null,
+    });
+
+    // 2. Opening the session with sessionRef: null while blocked immediately emits a Paseo permission card
+    const events: ProviderEvent[] = [];
+    const binding = bindingOf(liveAgent(), agyAdapter, null);
+    expect(binding.sessionRef).toBeNull();
+
+    const session = new HerdrHarnessSession("s-trust-1", binding, {
+      adapter: agyAdapter,
+      listAgents: async () => [liveAgent()],
+      request,
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open(sessionConfig, "skip", "open-1");
+      expect(session.state.outcome).toBe("active");
+      const permEvent = events.find((e) => e.type === "session.permission");
+      expect(permEvent).toBeDefined();
+      expect(permEvent?.type === "session.permission" ? permEvent.request.title : "").toContain("Trust this folder?");
+
+      // 2b. Sending a prompt while still blocked gives a clear approval-first refusal (NOT "unfinished or unknown turn")
+      await session.prompt({
+        clientMessageId: "initial-msg-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "hi" }] },
+      });
+      const blockedFail = events.find(
+        (e) => e.type === "session.prompt_result" && e.clientMessageId === "initial-msg-1",
+      );
+      expect(blockedFail).toMatchObject({
+        type: "session.prompt_result",
+        result: {
+          type: "failed",
+          error: { message: expect.stringContaining("Waiting for approval") },
+        },
+      });
+
+      // 3. Clicking Allow sends Enter to hc:t10 even while sessionRef is still null!
+      const reqId = permEvent?.type === "session.permission" ? permEvent.request.id : "";
+      await session.approvals.respond(reqId, { behavior: "allow" });
+      expect(sentKeys).toEqual([["enter"]]);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("herdr.overview and herdr.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
+    const binding = {
+      harness: agyAdapter.id,
+      herdrSession: null,
+      terminalId: "hc:t11",
+      agentName: "paseo-15240e",
+      sessionRef: null,
+      cwd: "/home/alice",
+      submittedMessages: {},
+      occupant: { pid: 893877, tty: "/dev/pts/15", instanceId: "893877@40204772" },
+    };
+    const persisted = persistenceOf(binding);
+    const liveAgent = {
+      terminal_id: "hc:t11",
+      pane_id: "hc:t11",
+      name: "paseo-15240e",
+      agent: "agy",
+      title: "Antigravity",
+      terminal_title: "Antigravity",
+      terminal_title_stripped: "Antigravity",
+      display_agent: "agy",
+      agent_status: "done" as const,
+      screen_detection_skipped: true,
+      state_labels: {},
+      tokens: {},
+      agent_session: { source: "herdr-core:agy-pid", agent: "agy", kind: "id" as const, value: "11111111-2222-4333-8444-555555555555" },
+      workspace_id: "hc:ws:repo",
+      tab_id: "hc:tab:repo:1",
+      focused: false,
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 2,
+      completion_seq: 2,
+      cwd: "/home/alice",
+      foreground_cwd: "/home/alice",
+      revision: 2,
+    };
+
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const reload = vi.fn(async () => ({}));
+    let livePid = 893877;
+    const stop = registerManagementRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+      {
+        readTarget: async () => ({
+          target: { socketPath: "/tmp/unused", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null },
+          piEnabled: true,
+        }),
+        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
+        request: async (_sock, method) => {
+          if (method === "agent.list") return { type: "agent_list", agents: [liveAgent] };
+          if (method === "pane.list") return { type: "pane_list", panes: [] };
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: "hc:t11",
+                shell_pid: 893830,
+                foreground_process_group_id: livePid,
+                tty: "/dev/pts/15",
+                foreground_processes: [{ pid: livePid, name: "agy", argv: ["agy"] }],
+              },
+            };
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+        harnesses: [agyAdapter],
+      },
+    );
+
+    const paseo = {
+      agents: {
+        list: async () => ({
+          entries: [{
+            agent: {
+              id: "44444444-5555-4666-8777-888888888888",
+              provider: "herdr-agy",
+              title: "home",
+              cwd: "/home/alice",
+              updatedAt: "2026-12-06T07:57:00.000Z",
+              lastUserMessageAt: "2026-12-06T07:57:00.000Z",
+              archivedAt: null,
+              persistence: { sessionId: `plugin:${JSON.stringify(persisted)}` },
+            },
+          }],
+          pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+        }),
+        ref: () => ({ reload }),
+      },
+    };
+
+    try {
+      const okRes = await handlers.get("herdr.chat.reconnect")!(
+        { agentId: "44444444-5555-4666-8777-888888888888", force: true },
+        { paseo },
+      );
+      expect(okRes).toEqual({ reconnected: ["44444444-5555-4666-8777-888888888888"], skipped: [] });
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      // If the occupant PID was replaced in the pane, lazy-null-ref chat must NOT match!
+      livePid = 999999;
+      const replacedRes = await handlers.get("herdr.chat.reconnect")!(
+        { agentId: "44444444-5555-4666-8777-888888888888", force: true },
+        { paseo },
+      );
+      expect(replacedRes).toEqual({ reconnected: [], skipped: ["44444444-5555-4666-8777-888888888888"] });
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("quota.ts & session.metrics 5h / weekly formatting", () => {
+  it("formats 5h & weekly quota rows with warning/danger tones and prunes expired windows", () => {
+    const now = Date.UTC(2026, 11, 6, 10, 0, 0);
+    const future5h = now + 2 * 3600_000;
+    const future7d = now + 3 * 86400_000;
+
+    const normal = formatQuotaMetrics(
+      { fiveHour: { usedPercent: 28, resetsAt: future5h }, weekly: { usedPercent: 78, resetsAt: future7d } },
+      now,
+    );
+    expect(normal).toHaveLength(2);
+    expect(normal[0]).toMatchObject({ label: "5h Quota", tone: "default" });
+    expect(normal[0]!.value).toContain("28% used · resets ");
+    expect(normal[1]).toMatchObject({ label: "Weekly Quota", tone: "warning" });
+    expect(normal[1]!.value).toContain("78% used · resets ");
+
+    const critical = formatQuotaMetrics(
+      { fiveHour: { usedPercent: 92, resetsAt: future5h }, weekly: { usedPercent: 50, resetsAt: now - 1000 } },
+      now,
+    );
+    expect(critical).toHaveLength(1);
+    expect(critical[0]).toMatchObject({ label: "5h Quota", tone: "danger" });
+  });
+
+  it("reads Claude quota cache symlink-safely and drops expired windows", async () => {
+    const host = { home: dir, env: { XDG_STATE_HOME: join(dir, "state") } };
+    const cachePath = claudeQuotaCachePath(host);
+    const now = Date.UTC(2026, 11, 6, 10, 0, 0);
+
+    await mkdir(join(dir, "state", "paseo4herdr"), { recursive: true });
+    await writeFile(
+      cachePath,
+      JSON.stringify({
+        fiveHour: { usedPercent: 34, resetsAt: now + 3600_000 },
+        weekly: { usedPercent: 61, resetsAt: now + 86400_000 },
+        updatedAt: new Date(now).toISOString(),
+      }),
+    );
+
+    const read = await readClaudeQuotaCache(host, now);
+    expect(read).toMatchObject({
+      fiveHour: { usedPercent: 34, resetsAt: now + 3600_000 },
+      weekly: { usedPercent: 61, resetsAt: now + 86400_000 },
+    });
+
+    // Symlink must be refused
+    const outside = join(dir, "outside.json");
+    await writeFile(outside, JSON.stringify({ fiveHour: { usedPercent: 99 } }));
+    await rm(cachePath);
+    await symlink(outside, cachePath);
+    expect(await readClaudeQuotaCache(host, now)).toBeNull();
+  });
+
+  it("passively reads Codex latest rollout rate_limits without network calls", async () => {
+    const codexHome = join(dir, ".codex");
+    const dayDir = join(codexHome, "sessions", "2026", "12", "06");
+    await mkdir(dayDir, { recursive: true });
+    const now = Date.UTC(2026, 11, 6, 10, 0, 0);
+    const reset5hSec = Math.floor((now + 3 * 3600_000) / 1000);
+    const reset7dSec = Math.floor((now + 5 * 86400_000) / 1000);
+
+    await writeFile(
+      join(dayDir, "rollout-2026-12-06T09-00-00-abc.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "abc" } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date(now).toISOString(),
+          payload: {
+            type: "token_count",
+            info: null,
+            rate_limits: {
+              primary: { used_percent: 42, window_minutes: 300, resets_at: reset5hSec },
+              secondary: { used_percent: 17, window_minutes: 10080, resets_at: reset7dSec },
+            },
+          },
+        }),
+        "",
+      ].join("\n"),
+    );
+
+    const quota = await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now);
+    expect(quota).toEqual({
+      fiveHour: { usedPercent: 42, resetsAt: reset5hSec * 1000 },
+      weekly: { usedPercent: 17, resetsAt: reset7dSec * 1000 },
+      updatedAt: new Date(now).toISOString(),
+    });
+  });
+
+  it("parses and caches manual Antigravity `/usage` output (never auto-invoked) and cleans up caches + statusLine on uninstall", async () => {
+    const host = { home: dir, env: { XDG_STATE_HOME: join(dir, "state") } };
+    const now = Date.UTC(2026, 11, 6, 10, 0, 0);
+    const reset5h = new Date(now + 2 * 3600_000).toISOString();
+    const reset7d = new Date(now + 4 * 86400_000).toISOString();
+
+    const sampleJson = JSON.stringify({
+      status: "ok",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Claude models",
+              buckets: [
+                { id: "b1", name: "5h", window: "5h", remaining_fraction: 0.72, reset_time: reset5h },
+                { id: "b2", name: "Weekly", window: "weekly", remaining_fraction: 0.59, reset_time: reset7d },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const parsed = parseAgyUsageOutput(sampleJson, now);
+    expect(parsed).toMatchObject({
+      fiveHour: { usedPercent: 28, resetsAt: Date.parse(reset5h) },
+      weekly: { usedPercent: 41, resetsAt: Date.parse(reset7d) },
+    });
+
+    const execAgy = vi.fn(async () => ({ stdout: sampleJson, stderr: "" }));
+    await refreshAgyQuotaManual({ host, execAgy, nowMs: now });
+    expect(execAgy).toHaveBeenCalledTimes(1);
+    const cached = await readAgyQuotaCache(host, now);
+    expect(cached).toMatchObject({ fiveHour: { usedPercent: 28 }, weekly: { usedPercent: 41 } });
+
+    // Uninstall cleanup removes claude-quota.json, agy-quota.json, managed statusLine script, and statusLine key
+    const claudeDir = join(dir, ".claude");
+    const statusLinePath = join(claudeDir, "hooks", "paseo4herdr-claude-statusline.sh");
+    await mkdir(join(claudeDir, "hooks"), { recursive: true });
+    await writeFile(statusLinePath, "#!/bin/sh\n# paseo4herdr claude statusline hook\n");
+    await writeFile(
+      join(claudeDir, "settings.json"),
+      JSON.stringify({ model: "opus", statusLine: { type: "command", command: statusLinePath } }, null, 2),
+    );
+    await writeFile(claudeQuotaCachePath(host), JSON.stringify({ fiveHour: { usedPercent: 10 } }));
+    const paseoHome = join(dir, ".paseo");
+    await mkdir(paseoHome, { recursive: true });
+    await writeFile(join(paseoHome, "config.json"), JSON.stringify({ plugins: {} }));
+
+    const cleaned = cleanupHooksIfPluginRemoved({ home: dir, paseoHome, env: host.env });
+    expect(cleaned.cleaned).toBe(true);
+    expect(cleaned.removedFiles).toContain(statusLinePath);
+    expect(cleaned.removedFiles).toContain(claudeQuotaCachePath(host));
+    expect(cleaned.removedFiles).toContain(agyQuotaCachePath(host));
+    const afterSettings = JSON.parse(await readFile(join(claudeDir, "settings.json"), "utf8"));
+    expect(afterSettings).toEqual({ model: "opus" });
+  });
+
+  it("HerdrHarnessSession appends 5h & Weekly Quota metrics alongside Model/Context in session.metrics", async () => {
+    const now = Date.now();
+    const adapter = {
+      ...makeFakeAdapter(),
+      readQuota: async () => ({
+        fiveHour: { usedPercent: 35, resetsAt: now + 3600_000 },
+        weekly: { usedPercent: 80, resetsAt: now + 86400_000 },
+      }),
+    };
+    const events: ProviderEvent[] = [];
+    const session = new HerdrHarnessSession(
+      "s-metrics-1",
+      {
+        harness: adapter.id,
+        herdrSession: null,
+        terminalId: "hc:t1",
+        agentName: "demo",
+        sessionRef: { kind: "id", value: "ref-1" },
+        cwd: "/repo",
+        submittedMessages: {},
+      },
+      {
+        adapter,
+        listAgents: async () => [],
+        request: async () => ({}),
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: (ev) => events.push(ev),
+        negotiatedCapabilities: ["session.metrics"],
+      },
+    );
+
+    try {
+      session.publishSnapshotTelemetry({
+        items: [],
+        timestamps: {},
+        chainHead: null,
+        chainIds: [],
+        turnState: "idle",
+        model: "anthropic/claude-opus-4-6",
+        usage: { contextWindowUsedTokens: 50_000, contextWindowMaxTokens: 200_000 },
+        extendsPrevious: () => true,
+      });
+      await vi.waitFor(() => {
+        const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
+        const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string; tone?: string }> } | undefined;
+        expect(last?.metrics.some((m) => m.label === "5h Quota")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Weekly Quota" && m.tone === "warning")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Model")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Context")).toBe(true);
+      });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("emits quotaEmptyHint when quota cache is empty and immediately replaces it with 5h/Weekly Quota on refreshQuotaMetrics()", async () => {
+    const now = Date.now();
+    let currentQuota: { fiveHour?: { usedPercent: number; resetsAt?: number }; weekly?: { usedPercent: number; resetsAt?: number } } | null = null;
+    const adapter = {
+      ...makeFakeAdapter(),
+      readQuota: async () => currentQuota,
+      quotaEmptyHint: "Tap Quota pill to refresh",
+    };
+    const events: ProviderEvent[] = [];
+    const session = new HerdrHarnessSession(
+      "s-metrics-hint",
+      {
+        harness: adapter.id,
+        herdrSession: null,
+        terminalId: "hc:t11",
+        agentName: "demo",
+        sessionRef: { kind: "id", value: "ref-2" },
+        cwd: "/repo",
+        submittedMessages: {},
+      },
+      {
+        adapter,
+        listAgents: async () => [],
+        request: async () => ({}),
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: (ev) => events.push(ev),
+        negotiatedCapabilities: ["session.metrics"],
+      },
+    );
+
+    try {
+      const snap = {
+        items: [],
+        timestamps: {},
+        chainHead: null,
+        chainIds: [],
+        turnState: "idle" as const,
+        model: "gemini-4-neon-high",
+        extendsPrevious: () => true,
+      };
+      session.state.snapshot = snap;
+      session.publishSnapshotTelemetry(snap);
+
+      // 1. Before manual refresh -> emits clean hint row
+      await vi.waitFor(() => {
+        const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
+        const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string }> } | undefined;
+        expect(last?.metrics).toContainEqual({ label: "Quota", value: "Tap Quota pill to refresh" });
+      });
+
+      // 2. After manual refresh -> refreshQuotaMetrics() immediately pushes 5h & Weekly Quota rows
+      currentQuota = {
+        fiveHour: { usedPercent: 22, resetsAt: now + 3600_000 },
+        weekly: { usedPercent: 45, resetsAt: now + 86400_000 },
+      };
+      session.refreshQuotaMetrics();
+
+      await vi.waitFor(() => {
+        const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
+        const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string }> } | undefined;
+        expect(last?.metrics.some((m) => m.label === "5h Quota")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Weekly Quota")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Quota")).toBe(false);
+      });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("matches Paseo antigravity-provider exact agy /usage JSON shape (past/epoch reset_time, multi-group, API-key/ERROR status, leading warning line)", () => {
+    const now = Date.parse("2026-12-06T08:25:00Z");
+    // Exact shape captured from agy 1.5.21 in Paseo's antigravity-provider/server/usage.test.ts
+    const realAgyJson = JSON.stringify({
+      conversation_id: "",
+      status: "SUCCESS",
+      response: "",
+      duration_seconds: 0,
+      num_turns: 0,
+      command: {
+        name: "usage",
+        data: {
+          description: "",
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 0.9323641657829285,
+                  reset_time: "2026-12-08T06:03:55Z",
+                },
+                {
+                  id: "gemini-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 0.7691792845726013,
+                  reset_time: "2026-12-01T11:03:55Z",
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "3p-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 1,
+                  reset_time: "1970-01-01T00:00:00Z",
+                },
+                {
+                  id: "3p-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "1970-01-01T00:00:00Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    // Must NOT drop gemini-5h despite past reset_time; must hide past/epoch resetsAt and preserve future resetsAt
+    const parsed = parseAgyUsageOutput(`Warning: telemetry disabled\n${realAgyJson}\n`, now);
+    expect(parsed).toEqual({
+      fiveHour: { usedPercent: 23, label: "Gemini" },
+      weekly: { usedPercent: 7, resetsAt: Date.parse("2026-12-08T06:03:55Z"), label: "Gemini" },
+      updatedAt: new Date(now).toISOString(),
+    });
+    const rows = formatQuotaMetrics(parsed, now);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ label: "5h Quota", value: "23% used · Gemini" });
+    expect(rows[1]?.label).toBe("Weekly Quota");
+    expect(rows[1]?.value).toContain("7% used · resets ");
+
+    // API key sign-in error normalized cleanly
+    expect(() =>
+      parseAgyUsageOutput(
+        JSON.stringify({ status: "ERROR", error: "/usage is not supported when authenticated with GEMINI_API_KEY" }),
+        now,
+      ),
+    ).toThrow("Antigravity reports quota only for Google sign-in");
+
+    // Non-SUCCESS status surfaced cleanly
+    expect(() =>
+      parseAgyUsageOutput(JSON.stringify({ status: "ERROR", error: "Authentication required" }), now),
+    ).toThrow("Authentication required");
+
+    // All disabled buckets throws instead of silently caching empty snapshot
+    expect(() =>
+      parseAgyUsageOutput(
+        JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [{ name: "Gemini Models", buckets: [{ id: "d1", window: "5h", disabled: true, remaining_fraction: 1 }] }],
+            },
+          },
+        }),
+        now,
+      ),
+    ).toThrow("No active usage quota windows reported by Antigravity");
+  });
+
+  it("resolveAgyBinary finds ~/.local/bin/agy fallback and buildAgyUsageEnv strips nested parent-agent ANTIGRAVITY_* env vars", async () => {
+    const localBin = join(dir, ".local", "bin");
+    const agyExe = join(localBin, "agy");
+    await mkdir(localBin, { recursive: true });
+    await writeFile(agyExe, "#!/bin/sh\nexit 0\n");
+    await chmod(agyExe, 0o755);
+
+    const resolved = await resolveAgyBinary({ home: dir, env: { PATH: "/nonexistent" } });
+    expect(resolved).toBe(agyExe);
+
+    const cleanEnv = buildAgyUsageEnv({
+      home: dir,
+      env: {
+        PATH: "/usr/bin",
+        ANTIGRAVITY_AGENT: "1",
+        ANTIGRAVITY_CONVERSATION_ID: "parent-conv",
+        ANTIGRAVITY_CSRF_TOKEN: "secret-csrf",
+        ANTIGRAVITY_LS_ADDRESS: "localhost:36281",
+        ANTIGRAVITY_LS_VERSION: "cli-1.5.25",
+        ANTIGRAVITY_PROJECT_ID: "default-cli-project",
+        ANTIGRAVITY_SOURCE_METADATA: "{}",
+        ANTIGRAVITY_TRAJECTORY_ID: "traj-1",
+        ANTIGRAVITY_HOME: "/custom/agy-home",
+        ANTIGRAVITY_APP_DATA_DIR: "/custom/agy-data",
+      },
+    });
+    expect(cleanEnv.ANTIGRAVITY_AGENT).toBeUndefined();
+    expect(cleanEnv.ANTIGRAVITY_LS_ADDRESS).toBeUndefined();
+    expect(cleanEnv.ANTIGRAVITY_CONVERSATION_ID).toBeUndefined();
+    expect(cleanEnv.ANTIGRAVITY_CSRF_TOKEN).toBeUndefined();
+    expect(cleanEnv.ANTIGRAVITY_HOME).toBe("/custom/agy-home");
+    expect(cleanEnv.ANTIGRAVITY_APP_DATA_DIR).toBe("/custom/agy-data");
+    expect(cleanEnv.PATH).toContain(localBin);
+  });
+
+  it("herdr.quota.refresh-agy surfaces failures in session.metrics, enforces 60s server-side cooldown, and pushes quota immediately on success", async () => {
+    let clockMs = Date.UTC(2026, 11, 6, 10, 0, 0);
+    const openSessions = new OpenSessions();
+    const agyEvents: ProviderEvent[] = [];
+    const passiveEvents: ProviderEvent[] = [];
+
+    const agyTestAdapter = {
+      ...makeFakeAdapter(),
+      readQuota: async () => null,
+      quotaEmptyHint: "Tap Quota pill to refresh",
+    };
+    const passiveAdapter = {
+      ...makeFakeAdapter(),
+      readQuota: async () => ({ fiveHour: { usedPercent: 11, resetsAt: clockMs + 3600_000 } }),
+    };
+
+    const makeSession = (id: string, adapter: typeof agyTestAdapter | typeof passiveAdapter, events: ProviderEvent[]) => {
+      const s = new HerdrHarnessSession(
+        id,
+        {
+          harness: adapter.id,
+          herdrSession: null,
+          terminalId: `hc:${id}`,
+          agentName: id,
+          sessionRef: { kind: "id", value: id },
+          cwd: "/repo",
+          submittedMessages: {},
+        },
+        {
+          adapter,
+          listAgents: async () => [],
+          request: async () => ({}),
+          subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+          emit: (ev) => events.push(ev),
+          negotiatedCapabilities: ["session.metrics"],
+        },
+      );
+      s.state.snapshot = {
+        items: [],
+        timestamps: {},
+        chainHead: null,
+        chainIds: [],
+        turnState: "idle",
+        model: "gemini-4-neon-high",
+        extendsPrevious: () => true,
+      };
+      return s;
+    };
+
+    const agySession = makeSession("s-agy", agyTestAdapter, agyEvents);
+    const passiveSession = makeSession("s-passive", passiveAdapter, passiveEvents);
+    openSessions.add(agySession);
+    openSessions.add(passiveSession);
+
+    const refreshAgyQuota = vi.fn();
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const stop = registerManagementRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+      {
+        readTarget: async () => ({
+          target: { socketPath: "/tmp/unused", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null },
+          piEnabled: true,
+        }),
+        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
+        harnesses: [agyTestAdapter],
+        openSessions,
+        now: () => clockMs,
+        refreshAgyQuota,
+      },
+    );
+
+    try {
+      const invoke = handlers.get("herdr.quota.refresh-agy")!;
+
+      // 1. Failure surfaces concise warning row in session.metrics AND rejects RPC
+      refreshAgyQuota.mockRejectedValueOnce(new Error("Authentication required"));
+      await expect(invoke({}, {})).rejects.toThrow("Authentication required");
+      expect(refreshAgyQuota).toHaveBeenCalledTimes(1);
+      const lastErrMetrics = agyEvents.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
+        metrics: Array<{ label: string; value: string; tone?: string }>;
+      };
+      expect(lastErrMetrics.metrics).toContainEqual({
+        label: "Quota",
+        value: "Refresh failed: Authentication required",
+        tone: "warning",
+      });
+      // Non-manual-quota session must remain untouched
+      expect(passiveEvents).toHaveLength(0);
+
+      // 2. Second tap within 60s is blocked by server-side cooldown (does NOT invoke agy again)
+      clockMs += 15_000;
+      await expect(invoke({}, {})).rejects.toThrow(/wait 45s/i);
+      expect(refreshAgyQuota).toHaveBeenCalledTimes(1);
+
+      // 3. After 60s elapses, next tap succeeds and immediately replaces error row with 5h & Weekly Quota
+      clockMs += 45_000;
+      refreshAgyQuota.mockResolvedValueOnce({
+        fiveHour: { usedPercent: 23, label: "Gemini" },
+        weekly: { usedPercent: 7, resetsAt: clockMs + 86400_000, label: "Gemini" },
+        updatedAt: new Date(clockMs).toISOString(),
+      });
+      const result = await invoke({}, {});
+      expect(result).toMatchObject({ fiveHour: { usedPercent: 23 }, weekly: { usedPercent: 7 } });
+      expect(refreshAgyQuota).toHaveBeenCalledTimes(2);
+      const lastOkMetrics = agyEvents.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
+        metrics: Array<{ label: string; value: string }>;
+      };
+      expect(lastOkMetrics.metrics.some((m) => m.label === "5h Quota" && m.value === "23% used · Gemini")).toBe(true);
+      expect(lastOkMetrics.metrics.some((m) => m.label === "Weekly Quota")).toBe(true);
+      expect(lastOkMetrics.metrics.some((m) => m.label === "Quota")).toBe(false);
+
+      // 4. Cooldown blocks another tap right after success without overwriting the valid quota rows
+      clockMs += 10_000;
+      await expect(invoke({}, {})).rejects.toThrow(/wait 50s/i);
+      expect(refreshAgyQuota).toHaveBeenCalledTimes(2);
+      const afterCooldownMetrics = agyEvents.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
+        metrics: Array<{ label: string; value: string }>;
+      };
+      expect(afterCooldownMetrics.metrics.some((m) => m.label === "5h Quota")).toBe(true);
+      expect(afterCooldownMetrics.metrics.some((m) => m.label === "Quota")).toBe(false);
+    } finally {
+      errSpy.mockRestore();
+      stop();
+      agySession.close();
+      passiveSession.close();
+    }
+  });
+});

@@ -9,19 +9,19 @@ import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./sh
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
-    client.addSidebarHeaderItem({ id: "herdr-agents", title: "Herdr", Component: HerdrSidebarItem }),
-    client.addScreen({ id: OVERVIEW_SCREEN_ID, title: "Herdr", Component: HerdrOverviewScreen }),
+    client.addSidebarHeaderItem({ id: "herdr-agents", title: "Mux", Component: HerdrSidebarItem }),
+    client.addScreen({ id: OVERVIEW_SCREEN_ID, title: "Mux", Component: HerdrOverviewScreen }),
     client.addSettingsScreen({
       id: "herdr",
-      title: "Herdr",
+      title: "Mux",
       icon: "SquareTerminal",
       Component: HerdrSettings,
     }),
     client.addCommandCenterItem({
       id: "open-herdr",
-      title: "Open Herdr home",
+      title: "Open Mux home",
       icon: "House",
-      keywords: ["herdr", "home", "agents", "pi", "chats", "workspaces", "panes"],
+      keywords: ["mux", "herdr", "rex", "tmux", "home", "agents", "claude", "codex", "agy", "pi", "chats", "workspaces", "panes"],
       context: "global",
       onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID }),
     }),
@@ -29,9 +29,9 @@ export default function contribute(client: PluginClientContext) {
     client.addTimelineRenderer({ kind: DECISION_ROW_KIND, version: DECISION_ROW_VERSION, schema: DecisionRowSchema, Component: DecisionRow }),
     client.addCommandCenterItem({
       id: "herdr-settings",
-      title: "Herdr settings",
+      title: "Mux settings",
       icon: "Settings",
-      keywords: ["herdr", "socket", "session"],
+      keywords: ["mux", "herdr", "rex", "tmux", "socket", "session", "backends"],
       context: "global",
       onSelect: ({ openSettings }) => openSettings("herdr"),
     }),

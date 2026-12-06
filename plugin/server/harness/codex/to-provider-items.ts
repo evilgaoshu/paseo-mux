@@ -1,0 +1,513 @@
+import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import type { JsonlRecord } from "../jsonl-tail.js";
+
+type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
+
+export function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+export function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function bounded(value: unknown, limit = 8192): string | undefined {
+  const text = nonEmptyString(value);
+  return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function genericInput(input: unknown): Json {
+  if (typeof input === "string") return bounded(input, 512) ?? null;
+  const args = record(input);
+  if (!args) return null;
+  const preview: Record<string, Json> = Object.create(null);
+  let inspected = 0;
+  for (const key in args) {
+    if (++inspected > 16) break;
+    if (/signature|deferred|base64|image|data|attachment|opaque/i.test(key)) continue;
+    const value = args[key];
+    if (typeof value === "string") preview[key.slice(0, 80)] = bounded(value, 256) ?? "";
+    else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) preview[key.slice(0, 80)] = value;
+    else if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+      preview[key.slice(0, 80)] = bounded(value.join(" "), 256) ?? "";
+    }
+  }
+  return preview;
+}
+
+function parseJsonObject(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return raw;
+  }
+}
+
+function extractPatchFilePath(patch: string): string | undefined {
+  const match = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/m.exec(patch);
+  return match?.[1]?.trim();
+}
+
+function extractCommandString(args: Record<string, unknown> | undefined): string | undefined {
+  if (!args) return undefined;
+  const raw = args.command ?? args.cmd;
+  if (typeof raw === "string") return bounded(raw);
+  if (Array.isArray(raw) && raw.every((part) => typeof part === "string")) {
+    return bounded(raw.join(" "));
+  }
+  return undefined;
+}
+
+function parseOutputText(raw: unknown): { text?: string; exitCode?: number | null; failed: boolean } {
+  if (typeof raw !== "string") {
+    const obj = record(raw);
+    if (!obj) return { failed: false };
+    const text = bounded(obj.output ?? obj.text ?? obj.stdout);
+    const exitCode = typeof obj.exit_code === "number" && Number.isSafeInteger(obj.exit_code) ? obj.exit_code : null;
+    return { text, exitCode, failed: exitCode !== null && exitCode !== 0 };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { failed: false };
+
+  // Codex tool outputs may be JSON `{ output, metadata: { exit_code } }` or plain text with `Exit code: N`.
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = record(JSON.parse(trimmed));
+      if (parsed && ("output" in parsed || "metadata" in parsed || "exit_code" in parsed)) {
+        const meta = record(parsed.metadata);
+        const rawCode = parsed.exit_code ?? meta?.exit_code;
+        const exitCode = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : null;
+        const text = bounded(typeof parsed.output === "string" ? parsed.output : raw);
+        return { text, exitCode, failed: (exitCode !== null && exitCode !== 0) || parsed.success === false };
+      }
+    } catch {
+      // Fall through to plain text parsing.
+    }
+  }
+
+  const exitMatch = /(?:^|\n)(?:Process exited with code|Exit code:?)\s+(-?\d+)/i.exec(raw);
+  const exitCode = exitMatch ? Number(exitMatch[1]) : null;
+  const validExit = exitCode !== null && Number.isSafeInteger(exitCode) ? exitCode : null;
+  return {
+    text: bounded(raw),
+    exitCode: validExit,
+    failed: validExit !== null && validExit !== 0,
+  };
+}
+
+function mapCodexToolDetail(name: string, input: unknown, rawOutput?: unknown): { detail: ProviderToolCallDetail; failed: boolean; errorText?: string } {
+  const parsedOutput = parseOutputText(rawOutput);
+  const output = parsedOutput.text;
+  const args = record(input);
+  const normalized = name.toLowerCase();
+
+  if (normalized === "shell" || normalized === "shell_command" || normalized === "exec_command" || normalized === "container.exec" || normalized === "bash") {
+    const command = extractCommandString(args);
+    if (command !== undefined) {
+      return {
+        detail: {
+          type: "shell",
+          command,
+          output,
+          ...(parsedOutput.exitCode !== undefined ? { exitCode: parsedOutput.exitCode } : {}),
+        },
+        failed: parsedOutput.failed,
+        errorText: parsedOutput.failed ? `Command exited with code ${parsedOutput.exitCode}.` : undefined,
+      };
+    }
+  }
+
+  if (normalized === "apply_patch") {
+    const patch = typeof input === "string" ? input : nonEmptyString(args?.patch) ?? nonEmptyString(args?.input);
+    if (patch) {
+      return {
+        detail: {
+          type: "edit",
+          filePath: extractPatchFilePath(patch) ?? "patch",
+          unifiedDiff: bounded(patch),
+        },
+        failed: parsedOutput.failed,
+        errorText: parsedOutput.failed ? output ?? "Patch failed." : undefined,
+      };
+    }
+  }
+
+  const filePath = bounded(args?.file_path ?? args?.path ?? args?.target_file, 2048);
+  if ((normalized === "read_file" || normalized === "read" || normalized === "view_file" || normalized === "cat") && filePath) {
+    return {
+      detail: {
+        type: "read",
+        filePath,
+        content: output,
+        offset: count(args?.offset ?? args?.start_line),
+        limit: count(args?.limit),
+      },
+      failed: parsedOutput.failed,
+      errorText: parsedOutput.failed ? output ?? "Read failed." : undefined,
+    };
+  }
+
+  if ((normalized === "write_file" || normalized === "write" || normalized === "create_file") && filePath) {
+    return {
+      detail: {
+        type: "write",
+        filePath,
+        content: bounded(args?.content),
+      },
+      failed: parsedOutput.failed,
+      errorText: parsedOutput.failed ? output ?? "Write failed." : undefined,
+    };
+  }
+
+  if ((normalized === "edit_file" || normalized === "edit" || normalized === "replace_file_content") && filePath) {
+    return {
+      detail: {
+        type: "edit",
+        filePath,
+        oldString: bounded(args?.old_string ?? args?.oldText ?? args?.target),
+        newString: bounded(args?.new_string ?? args?.newText ?? args?.replacement),
+        unifiedDiff: bounded(args?.diff),
+      },
+      failed: parsedOutput.failed,
+      errorText: parsedOutput.failed ? output ?? "Edit failed." : undefined,
+    };
+  }
+
+  return {
+    detail: { type: "unknown", input: genericInput(input), output: output ?? null },
+    failed: parsedOutput.failed,
+    errorText: parsedOutput.failed ? output ?? "Tool failed." : undefined,
+  };
+}
+
+function extractMessageText(content: unknown, limit = 32_768): string | undefined {
+  if (typeof content === "string") return bounded(content, limit);
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    const part = record(block);
+    if (!part) continue;
+    const text = nonEmptyString(part.text);
+    if (text && (part.type === "input_text" || part.type === "output_text" || part.type === "text" || part.type === undefined)) {
+      parts.push(text);
+    }
+  }
+  const joined = parts.join("\n").trim();
+  if (joined) return bounded(joined, limit);
+  if (content.some((block) => {
+    const type = record(block)?.type;
+    return type === "input_image" || type === "image";
+  })) {
+    return "[Image attached]";
+  }
+  return undefined;
+}
+
+function extractReasoningText(payload: Record<string, unknown>, limit = 16_384): string | undefined {
+  const parts: string[] = [];
+  if (Array.isArray(payload.summary)) {
+    for (const block of payload.summary) {
+      const text = nonEmptyString(record(block)?.text);
+      if (text) parts.push(text);
+    }
+  }
+  if (!parts.length && Array.isArray(payload.content)) {
+    for (const block of payload.content) {
+      const text = nonEmptyString(record(block)?.text);
+      if (text) parts.push(text);
+    }
+  }
+  if (!parts.length) {
+    const direct = nonEmptyString(payload.text) ?? nonEmptyString(payload.summary_text);
+    if (direct) parts.push(direct);
+  }
+  const joined = parts.join("\n").trim();
+  return joined ? bounded(joined, limit) : undefined;
+}
+
+function turnBoundary(rec: JsonlRecord): boolean {
+  const entry = rec.value;
+  if (entry.type === "turn_context") return true;
+  if (entry.type === "event_msg") {
+    const pt = record(entry.payload)?.type;
+    return pt === "task_started";
+  }
+  return false;
+}
+
+export interface MappedCodexTimeline {
+  items: ProviderTimelineItem[];
+  timestamps: Record<string, string>;
+  hasPendingToolCalls: boolean;
+}
+
+/**
+ * Map Codex rollout JSONL records into `ProviderTimelineItem`s while deduplicating
+ * `event_msg` mirrors (`user_message`, `agent_message`, `agent_reasoning`) that also
+ * appear as authoritative `response_item` records within the same turn.
+ */
+export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], namespace: string): MappedCodexTimeline {
+  // Pass 1: record which (turnIdx, kind, trimmedText) exist in primary `response_item` entries.
+  const responseUserByTurn = new Map<number, Set<string>>();
+  const responseAssistantByTurn = new Map<number, Set<string>>();
+  const responseReasoningByTurn = new Map<number, Set<string>>();
+  const addSeen = (map: Map<number, Set<string>>, turn: number, text: string) => {
+    let set = map.get(turn);
+    if (!set) {
+      set = new Set();
+      map.set(turn, set);
+    }
+    set.add(text.trim());
+  };
+
+  let scanTurn = 0;
+  for (const rec of records) {
+    if (turnBoundary(rec)) scanTurn++;
+    const entry = rec.value;
+    if (entry.type !== "response_item") continue;
+    const payload = record(entry.payload);
+    if (!payload) continue;
+    if (payload.type === "message") {
+      const text = extractMessageText(payload.content);
+      if (!text) continue;
+      if (payload.role === "user") addSeen(responseUserByTurn, scanTurn, text);
+      else if (payload.role === "assistant") addSeen(responseAssistantByTurn, scanTurn, text);
+    } else if (payload.type === "reasoning") {
+      const text = extractReasoningText(payload);
+      if (text) addSeen(responseReasoningByTurn, scanTurn, text);
+    }
+  }
+
+  // Pass 2: emit timeline items and pair tool calls with outputs by `call_id`.
+  const items: ProviderTimelineItem[] = [];
+  const timestamps: Record<string, string> = {};
+  const pendingTools = new Map<string, { position: number; name: string; input: unknown }[]>();
+
+  const hasNearbyResponse = (map: Map<number, Set<string>>, turn: number, text: string): boolean => {
+    const trimmed = text.trim();
+    return Boolean(
+      map.get(turn)?.has(trimmed) ||
+      map.get(turn - 1)?.has(trimmed) ||
+      map.get(turn + 1)?.has(trimmed),
+    );
+  };
+
+  let turnIdx = 0;
+  for (const rec of records) {
+    if (turnBoundary(rec)) turnIdx++;
+    const entry = rec.value;
+    const timestamp = nonEmptyString(entry.timestamp);
+    const ordinal = typeof entry.ordinal === "number" && Number.isSafeInteger(entry.ordinal) ? entry.ordinal : rec.lineIndex;
+    const makeId = (kind: string, suffix?: string | number) =>
+      `${namespace}:${JSON.stringify(suffix !== undefined ? [ordinal, kind, suffix] : [ordinal, kind])}`;
+    const emit = (item: ProviderTimelineItem) => {
+      if (timestamp) timestamps[item.id] = timestamp;
+      items.push(item);
+    };
+
+    if (entry.type === "compacted") {
+      emit({ type: "compaction", id: makeId("compaction"), status: "completed" });
+      continue;
+    }
+
+    const payload = record(entry.payload);
+    if (!payload) continue;
+
+    if (entry.type === "response_item") {
+      switch (payload.type) {
+        case "message": {
+          if (payload.role === "developer" || payload.role === "system") break;
+          const text = extractMessageText(payload.content);
+          if (!text) break;
+          const nativeId = nonEmptyString(payload.id);
+          if (payload.role === "user") {
+            const id = makeId("user", nativeId);
+            emit({ type: "user_message", id, messageId: nativeId ?? id, text });
+          } else if (payload.role === "assistant") {
+            emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
+          }
+          break;
+        }
+        case "reasoning": {
+          const text = extractReasoningText(payload);
+          if (text) emit({ type: "reasoning", id: makeId("reasoning", nonEmptyString(payload.id)), text });
+          break;
+        }
+        case "function_call": {
+          const name = nonEmptyString(payload.name);
+          const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
+          if (!name || !callId) break;
+          const input = parseJsonObject(payload.arguments);
+          const itemId = makeId("tool", callId);
+          const { detail } = mapCodexToolDetail(name, input);
+          const stack = pendingTools.get(callId) ?? [];
+          stack.push({ position: items.length, name, input });
+          pendingTools.set(callId, stack);
+          emit({
+            type: "tool_call",
+            id: itemId,
+            callId: itemId,
+            name: bounded(name, 256) ?? name,
+            detail,
+            status: "running",
+            error: null,
+          });
+          break;
+        }
+        case "custom_tool_call": {
+          const name = nonEmptyString(payload.name);
+          const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
+          if (!name || !callId) break;
+          const input = name.toLowerCase() === "apply_patch" ? payload.input : parseJsonObject(payload.input);
+          const itemId = makeId("tool", callId);
+          const { detail } = mapCodexToolDetail(name, input);
+          const stack = pendingTools.get(callId) ?? [];
+          stack.push({ position: items.length, name, input });
+          pendingTools.set(callId, stack);
+          emit({
+            type: "tool_call",
+            id: itemId,
+            callId: itemId,
+            name: bounded(name, 256) ?? name,
+            detail,
+            status: "running",
+            error: null,
+          });
+          break;
+        }
+        case "function_call_output":
+        case "custom_tool_call_output": {
+          const callId = nonEmptyString(payload.call_id);
+          const stack = callId ? pendingTools.get(callId) : undefined;
+          const call = stack?.pop();
+          if (stack && !stack.length && callId) pendingTools.delete(callId);
+          const name = call?.name ?? "tool";
+          const itemId = call ? items[call.position]!.id : makeId("tool-result", callId);
+          const mapped = mapCodexToolDetail(name, call?.input, payload.output);
+          const row: ToolItem = mapped.failed
+            ? {
+                type: "tool_call",
+                id: itemId,
+                callId: itemId,
+                name: bounded(name, 256) ?? "tool",
+                detail: mapped.detail,
+                status: "failed",
+                error: mapped.errorText ?? "Tool failed.",
+              }
+            : {
+                type: "tool_call",
+                id: itemId,
+                callId: itemId,
+                name: bounded(name, 256) ?? "tool",
+                detail: mapped.detail,
+                status: "completed",
+                error: null,
+              };
+          if (call) items[call.position] = row;
+          else emit(row);
+          break;
+        }
+        case "local_shell_call": {
+          const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id) ?? String(ordinal);
+          const action = record(payload.action);
+          const itemId = makeId("shell", callId);
+          const { detail } = mapCodexToolDetail("shell", action);
+          const statusRaw = nonEmptyString(payload.status);
+          const status = statusRaw === "completed" ? "completed" : statusRaw === "failed" ? "failed" : "running";
+          if (status === "running") {
+            const stack = pendingTools.get(callId) ?? [];
+            stack.push({ position: items.length, name: "shell", input: action });
+            pendingTools.set(callId, stack);
+          }
+          const baseShell = {
+            type: "tool_call" as const,
+            id: itemId,
+            callId: itemId,
+            name: "shell",
+            detail,
+          };
+          if (status === "failed") emit({ ...baseShell, status: "failed", error: "Command failed." });
+          else emit({ ...baseShell, status, error: null });
+          break;
+        }
+        case "web_search_call": {
+          const callId = nonEmptyString(payload.id) ?? nonEmptyString(payload.call_id) ?? String(ordinal);
+          const itemId = makeId("web_search", callId);
+          const statusRaw = nonEmptyString(payload.status);
+          const status = statusRaw === "in_progress" ? "running" : statusRaw === "failed" ? "failed" : "completed";
+          const baseWeb = {
+            type: "tool_call" as const,
+            id: itemId,
+            callId: itemId,
+            name: "web_search",
+            detail: { type: "unknown" as const, input: genericInput(payload.action), output: null },
+          };
+          if (status === "failed") emit({ ...baseWeb, status: "failed", error: "Web search failed." });
+          else emit({ ...baseWeb, status, error: null });
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (entry.type === "event_msg") {
+      switch (payload.type) {
+        case "user_message": {
+          const text = bounded(payload.message ?? payload.text, 32_768);
+          if (!text) break;
+          if (hasNearbyResponse(responseUserByTurn, turnIdx, text)) break;
+          const id = makeId("user-event");
+          emit({ type: "user_message", id, messageId: id, text });
+          break;
+        }
+        case "agent_message": {
+          const text = bounded(payload.message ?? payload.text, 32_768);
+          if (!text) break;
+          if (hasNearbyResponse(responseAssistantByTurn, turnIdx, text)) break;
+          emit({ type: "assistant_message", id: makeId("assistant-event"), text });
+          break;
+        }
+        case "agent_reasoning": {
+          const text = bounded(payload.text ?? payload.message, 16_384);
+          if (!text) break;
+          if (hasNearbyResponse(responseReasoningByTurn, turnIdx, text)) break;
+          emit({ type: "reasoning", id: makeId("reasoning-event"), text });
+          break;
+        }
+        case "turn_aborted": {
+          for (const stack of pendingTools.values()) {
+            for (const call of stack) {
+              const existing = items[call.position];
+              if (existing && existing.type === "tool_call" && existing.status === "running") {
+                items[call.position] = { ...existing, status: "canceled", error: null };
+              }
+            }
+          }
+          pendingTools.clear();
+          break;
+        }
+        case "context_compacted": {
+          emit({ type: "compaction", id: makeId("compaction-event"), status: "completed" });
+          break;
+        }
+        case "error": {
+          const message = bounded(payload.message ?? record(payload.error)?.message, 2000);
+          if (message) emit({ type: "error", id: makeId("error"), message });
+          break;
+        }
+        // `item_completed` mirrors `response_item:message`; `task_started`, `task_complete`,
+        // `turn_aborted`, `token_count`, `thread_settings_applied` affect turn state/metadata only.
+      }
+    }
+  }
+
+  return { items, timestamps, hasPendingToolCalls: pendingTools.size > 0 };
+}

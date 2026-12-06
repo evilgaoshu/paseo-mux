@@ -1,0 +1,890 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createCompositeBackend,
+  isHerdrCoreBackendId,
+  isRexBackendId,
+  isTmuxBackendId,
+  type PaneBackendClient,
+} from "../server/backend/composite.js";
+import { mergeSubscriptions } from "../server/backend/observer.js";
+import { checkHerdrStatus, type HerdrSubscription, type SubscriptionEventEnvelope } from "../server/herdr/client.js";
+import { createHerdrCoreClient, hcAttachArgs } from "../server/herdr-core/client.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
+import { createRexClient } from "../server/rex/client.js";
+import { createTmuxClient, TMUX_FIELD_SEP, tmuxAttachArgs } from "../server/tmux/client.js";
+import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { harnesses } from "../server/harness/registry.js";
+import {
+  diagnosticsSchema,
+  herdrDiagnosticsRpc,
+  herdrOverviewRpc,
+  herdrPaneCreateRpc,
+  herdrTargetRpc,
+  herdrWorkspaceCreateRpc,
+  type HerdrTarget,
+} from "../shared/rpc.js";
+import { herdrSettings } from "../shared/settings.js";
+import { herdrCoreClientAttachSpec, openHerdrTerminal, tmuxClientAttachSpec } from "../client/actions.js";
+import { backendLabel, backendOf, describeBackends } from "../client/helpers.js";
+
+function mockBackend(handlers: {
+  ping?: () => Promise<{ type: "pong"; version: string; protocol: number; capabilities?: Record<string, unknown> }>;
+  request?: (method: string, params?: object) => Promise<unknown>;
+  subscribe?: () => HerdrSubscription;
+}): PaneBackendClient {
+  const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
+  return {
+    request: (method, params = {}) => (method === "ping" && handlers.ping ? handlers.ping() : req(method, params)),
+    ping: handlers.ping ?? (async () => ({ type: "pong", version: "0.9.5", protocol: 1 })),
+    integrationList: async () => (await req("integration.list", {})) as { type: "integration_list"; integrations: [] },
+    subscribe: handlers.subscribe ?? (() => ({ [Symbol.asyncIterator]: async function* () {}, close() {} })),
+  };
+}
+
+function scriptedSubscription(events: SubscriptionEventEnvelope[]): HerdrSubscription & { closed: boolean } {
+  let closed = false;
+  return {
+    get closed() { return closed; },
+    [Symbol.asyncIterator]() {
+      let i = 0;
+      return {
+        async next() {
+          if (closed || i >= events.length) return { value: undefined, done: true };
+          return { value: events[i++]!, done: false };
+        },
+        async return() {
+          closed = true;
+          return { value: undefined, done: true };
+        },
+      };
+    },
+    close() { closed = true; },
+  };
+}
+
+const sampleAgent = (id: string, kind: string, paneId: string, wsId: string, tabId: string, cwd = "/work") => ({
+  terminal_id: id,
+  name: null,
+  agent: kind,
+  agent_status: "idle" as const,
+  workspace_id: wsId,
+  tab_id: tabId,
+  pane_id: paneId,
+  focused: false,
+  cwd,
+  agent_session: null,
+  state_change_seq: 1,
+  completion_seq: 0,
+  revision: 1,
+});
+
+const samplePane = (id: string, paneId: string, wsId: string, tabId: string, cwd = "/work", agent: string | null = null) => ({
+  pane_id: paneId,
+  terminal_id: id,
+  workspace_id: wsId,
+  tab_id: tabId,
+  focused: false,
+  cwd,
+  agent,
+  agent_status: "idle" as const,
+  revision: 1,
+});
+
+describe("mergeSubscriptions", () => {
+  it("multiplexes herdr-core + Rex + tmux streams, staying connected while at least one backend is connected", async () => {
+    const s1 = scriptedSubscription([
+      { event: "observer.connected", data: undefined },
+      { event: "pane.agent_status_changed", data: { pane_id: "hc:t1", agent_status: "working" } },
+      { event: "observer.disconnected", data: undefined },
+    ]);
+    const s2 = scriptedSubscription([
+      { event: "observer.connected", data: undefined },
+      { event: "pane.agent_status_changed", data: { pane_id: "rex:b1", agent_status: "idle" } },
+    ]);
+    const s3 = scriptedSubscription([
+      { event: "observer.connected", data: undefined },
+      { event: "pane.agent_status_changed", data: { pane_id: "tmux:%1", agent_status: "idle" } },
+    ]);
+    const merged = mergeSubscriptions([s1, s2, s3]);
+    const received: SubscriptionEventEnvelope[] = [];
+    for await (const ev of merged) received.push(ev);
+
+    expect(received.filter((e) => e.event === "observer.connected")).toHaveLength(1);
+    expect(received.filter((e) => e.event === "observer.disconnected")).toHaveLength(0);
+    const paneIds = received
+      .filter((e) => e.event === "pane.agent_status_changed")
+      .map((e) => (e.data as { pane_id: string }).pane_id)
+      .sort();
+    expect(paneIds).toEqual(["hc:t1", "rex:b1", "tmux:%1"]);
+  });
+});
+
+describe("CompositeBackendClient", () => {
+  it("merges workspaces, tabs, panes, agents from herdr-core + tmux in auto mode and deduplicates shared pid+tty in favor of herdr-core", async () => {
+    const herdrCore = mockBackend({
+      ping: async () => ({
+        type: "pong",
+        version: "0.9.5+hc.0.1.23",
+        protocol: 1,
+        capabilities: { herdrCoreVersion: "0.1.23", terminals: 1 },
+      }),
+      request: async (method, params) => {
+        const p = params as Record<string, unknown>;
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "hc:ws:default", number: 1, label: "repo", focused: true, agent_status: "idle" }] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [{ tab_id: "hc:tab:default:1", workspace_id: "hc:ws:default", number: 1, label: "1", focused: true, agent_status: "idle" }] };
+        if (method === "pane.list") return { type: "pane_list", panes: [samplePane("hc:t1", "hc:t1", "hc:ws:default", "hc:tab:default:1", "/work", "claude")] };
+        if (method === "agent.list") return { type: "agent_list", agents: [sampleAgent("hc:t1", "claude", "hc:t1", "hc:ws:default", "hc:tab:default:1")] };
+        if (method === "pane.process_info" && p.pane_id === "hc:t1") {
+          return { type: "pane_process_info", process_info: { pane_id: "hc:t1", shell_pid: 100, foreground_process_group_id: 200, tty: "/dev/pts/1", foreground_processes: [{ pid: 200, name: "claude" }] } };
+        }
+        throw new Error(`unexpected hc ${method}`);
+      },
+    });
+    const tmux = mockBackend({
+      ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+      request: async (method, params) => {
+        const p = params as Record<string, unknown>;
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "tmux:ws:$0", number: 1, label: "dev", focused: false, agent_status: "idle" }] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [{ tab_id: "tmux:tab:@0", workspace_id: "tmux:ws:$0", number: 1, label: "win0", focused: false, agent_status: "idle" }] };
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [
+              samplePane("tmux:%1", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0", "/work", "claude"),
+              samplePane("tmux:%2", "tmux:%2", "tmux:ws:$0", "tmux:tab:@0", "/work", "codex"),
+            ],
+          };
+        }
+        if (method === "agent.list") {
+          return {
+            type: "agent_list",
+            agents: [
+              sampleAgent("tmux:%1", "claude", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0"),
+              sampleAgent("tmux:%2", "codex", "tmux:%2", "tmux:ws:$0", "tmux:tab:@0"),
+            ],
+          };
+        }
+        if (method === "pane.process_info") {
+          if (p.pane_id === "tmux:%1") {
+            return { type: "pane_process_info", process_info: { pane_id: "tmux:%1", shell_pid: 100, foreground_process_group_id: 200, tty: "/dev/pts/1", foreground_processes: [{ pid: 200, name: "claude" }] } };
+          }
+          return { type: "pane_process_info", process_info: { pane_id: "tmux:%2", shell_pid: 300, foreground_process_group_id: 301, tty: "/dev/pts/2", foreground_processes: [{ pid: 301, name: "codex" }] } };
+        }
+        throw new Error(`unexpected tmux ${method}`);
+      },
+    });
+
+    const composite = createCompositeBackend({ mode: "auto", herdrCore, tmux });
+    const agents = (await composite.request("agent.list")) as { agents: Array<{ terminal_id: string }> };
+    expect(agents.agents.map((a) => a.terminal_id)).toEqual(["hc:t1", "tmux:%2"]);
+
+    const workspaces = (await composite.request("workspace.list")) as { workspaces: Array<{ workspace_id: string; number: number }> };
+    expect(workspaces.workspaces.map((w) => [w.workspace_id, w.number])).toEqual([["hc:ws:default", 1], ["tmux:ws:$0", 2]]);
+
+    const health = await composite.checkHealth();
+    expect(health).toEqual({
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.1.23", terminals: 1, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    });
+  });
+
+  it("gracefully degrades when herdr-core and Rex are down in auto mode: returns tmux panes and falls back workspace.create to tmux", async () => {
+    const herdrCore = mockBackend({
+      ping: async () => { throw new Error("ENOENT default.sock"); },
+      request: async () => { throw new Error("ENOENT default.sock"); },
+    });
+    const rex = mockBackend({
+      ping: async () => { throw new Error("rex not installed"); },
+      request: async () => { throw new Error("rex not installed"); },
+    });
+    const tmuxCalls: string[] = [];
+    const tmux = mockBackend({
+      ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+      request: async (method, params) => {
+        tmuxCalls.push(method);
+        if (method === "agent.list") return { type: "agent_list", agents: [sampleAgent("tmux:%5", "codex", "tmux:%5", "tmux:ws:$1", "tmux:tab:@1")] };
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+        if (method === "workspace.create") {
+          return {
+            type: "workspace_created",
+            workspace: { workspace_id: "tmux:ws:$2" },
+            tab: { tab_id: "tmux:tab:@2" },
+            root_pane: { pane_id: "tmux:%9", terminal_id: "tmux:%9", workspace_id: "tmux:ws:$2", tab_id: "tmux:tab:@2", cwd: (params as { cwd: string }).cwd },
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+
+    const composite = createCompositeBackend({ mode: "auto", herdrCore, rex, tmux });
+    const pong = await composite.ping();
+    expect(pong.version).toBe("3.4.0");
+
+    const listed = (await composite.request("agent.list")) as { agents: Array<{ terminal_id: string }> };
+    expect(listed.agents.map((a) => a.terminal_id)).toEqual(["tmux:%5"]);
+
+    const created = (await composite.request("workspace.create", { cwd: "/work", label: "proj" })) as { workspace: { workspace_id: string } };
+    expect(created.workspace.workspace_id).toBe("tmux:ws:$2");
+    expect(tmuxCalls).toContain("workspace.create");
+  });
+
+  it("routes targeted requests strictly by ID prefix (hc: -> herdr-core, rex: -> Rex, tmux: -> tmux)", async () => {
+    const hcHit = vi.fn(async () => ({ type: "ok", from: "hc" }));
+    const rexHit = vi.fn(async () => ({ type: "ok", from: "rex" }));
+    const tmuxHit = vi.fn(async () => ({ type: "ok", from: "tmux" }));
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({ request: hcHit }),
+      rex: mockBackend({ request: rexHit }),
+      tmux: mockBackend({ request: tmuxHit }),
+    });
+
+    await composite.request("pane.send_keys", { pane_id: "hc:t1", keys: ["esc"] });
+    await composite.request("pane.send_keys", { pane_id: "rex:b2", keys: ["esc"] });
+    await composite.request("pane.send_keys", { pane_id: "tmux:%3", keys: ["esc"] });
+    expect(hcHit).toHaveBeenCalledTimes(1);
+    expect(rexHit).toHaveBeenCalledTimes(1);
+    expect(tmuxHit).toHaveBeenCalledTimes(1);
+    expect(isHerdrCoreBackendId("hc:t1")).toBe(true);
+    expect(isRexBackendId("rex:b2")).toBe(true);
+    expect(isTmuxBackendId("tmux:%3")).toBe(true);
+    expect(isRexBackendId("hc:t1")).toBe(false);
+    expect(isTmuxBackendId("rex:b2")).toBe(false);
+  });
+
+  it("respects herdr-core, rex, and tmux single-backend mode overrides and coerces persisted legacy 'herdr' setting to 'auto'", async () => {
+    const hcHit = vi.fn(async () => ({ type: "agent_list", agents: [] }));
+    const rexHit = vi.fn(async () => ({ type: "agent_list", agents: [] }));
+    const tmuxHit = vi.fn(async () => ({ type: "agent_list", agents: [] }));
+
+    const hcOnly = createCompositeBackend({
+      mode: "herdr-core",
+      herdrCore: mockBackend({ request: hcHit }),
+      rex: mockBackend({ request: rexHit }),
+      tmux: mockBackend({ request: tmuxHit }),
+    });
+    await hcOnly.request("agent.list");
+    expect(hcHit).toHaveBeenCalledTimes(1);
+    expect(rexHit).toHaveBeenCalledTimes(0);
+    expect(tmuxHit).toHaveBeenCalledTimes(0);
+    await expect(hcOnly.request("pane.read", { pane_id: "tmux:%1" })).rejects.toThrow(/tmux backend is disabled/);
+    await expect(hcOnly.request("pane.read", { pane_id: "rex:b1" })).rejects.toThrow(/rex backend is disabled/i);
+
+    const rexOnly = createCompositeBackend({
+      mode: "rex",
+      herdrCore: mockBackend({ request: hcHit }),
+      rex: mockBackend({ request: rexHit }),
+      tmux: mockBackend({ request: tmuxHit }),
+    });
+    await rexOnly.request("agent.list");
+    expect(rexHit).toHaveBeenCalledTimes(1);
+    expect(hcHit).toHaveBeenCalledTimes(1);
+    await expect(rexOnly.request("pane.read", { pane_id: "hc:t1" })).rejects.toThrow(/herdr-core backend is disabled/);
+
+    const tmuxOnly = createCompositeBackend({
+      mode: "tmux",
+      herdrCore: mockBackend({ request: hcHit }),
+      rex: mockBackend({ request: rexHit }),
+      tmux: mockBackend({ request: tmuxHit }),
+    });
+    await tmuxOnly.request("agent.list");
+    expect(tmuxHit).toHaveBeenCalledTimes(1);
+    expect(hcHit).toHaveBeenCalledTimes(1);
+    expect(rexHit).toHaveBeenCalledTimes(1);
+
+    // Legacy persisted "herdr" value coerces cleanly to "auto"
+    expect(herdrSettings.schema.parse({ backendMode: "herdr" }).backendMode).toBe("auto");
+    expect(herdrSettings.schema.parse({}).backendMode).toBe("auto");
+    expect(herdrSettings.schema.parse({}).rexBin).toBe("");
+  });
+});
+
+describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
+  const stops: (() => void)[] = [];
+  afterEach(() => { for (const stop of stops.splice(0)) stop(); });
+
+  it("herdr.overview and herdr.diagnostics succeed with tmux when herdr-core and Rex are offline in auto mode", async () => {
+    const herdrCoreClient = mockBackend({
+      ping: async () => { throw new Error("herdr-core offline"); },
+      request: async () => { throw new Error("herdr-core offline"); },
+    });
+    const rexClient = mockBackend({
+      ping: async () => { throw new Error("rex not installed"); },
+      request: async () => { throw new Error("rex not installed"); },
+    });
+    const tmuxClient = mockBackend({
+      ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+      request: async (method, params) => {
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "tmux:ws:$0", number: 1, label: "main", focused: true, agent_status: "idle" }] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [{ tab_id: "tmux:tab:@0", workspace_id: "tmux:ws:$0", number: 1, label: "shell", focused: true, agent_status: "idle" }] };
+        if (method === "pane.list") return { type: "pane_list", panes: [samplePane("tmux:%1", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0", "/tmp", "claude")] };
+        if (method === "agent.list") return { type: "agent_list", agents: [sampleAgent("tmux:%1", "claude", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0", "/tmp")] };
+        if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "tmux:%1", shell_pid: 50, foreground_process_group_id: 51, tty: "/dev/pts/5", foreground_processes: [{ pid: 51, name: "claude" }] } };
+        if (method === "tab.create") return { type: "tab_created", tab: { tab_id: "tmux:tab:@1", workspace_id: (params as { workspace_id: string }).workspace_id }, root_pane: { pane_id: "tmux:%2", terminal_id: "tmux:%2", workspace_id: (params as { workspace_id: string }).workspace_id, tab_id: "tmux:tab:@1", cwd: "/tmp" } };
+        if (method === "workspace.create") return { type: "workspace_created", workspace: { workspace_id: "tmux:ws:$1" }, tab: { tab_id: "tmux:tab:@2" }, root_pane: { pane_id: "tmux:%3", terminal_id: "tmux:%3", workspace_id: "tmux:ws:$1", tab_id: "tmux:tab:@2", cwd: (params as { cwd: string }).cwd } };
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
+    const stop = registerManagementRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+      {
+        readTarget: async () => ({ target, piEnabled: true, backendMode: "auto" }),
+        ensureReady: async () => { throw new Error("should not call legacy ensureReady"); },
+        harnesses,
+        herdrCoreClient,
+        rexClient,
+        tmuxClient,
+        findTmux: async () => "/usr/bin/tmux",
+        paseoUsageGuard: async () => ({ configPath: "/home/u/.paseo/config.json", usageEnabled: false, safe: true, warning: null }),
+        companionStatus: async () => ({ state: "current" }),
+      } satisfies ManagementDeps,
+    );
+    stops.push(stop);
+
+    const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
+    const targetRes = herdrTargetRpc.output.parse(await handlers.get("herdr.target")!({}, { paseo: noChats }));
+    expect(targetRes.backendMode).toBe("auto");
+
+    const overview = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, { paseo: noChats }));
+    expect(overview.connection.status).toBe("connected");
+    expect(overview.backends).toMatchObject({
+      mode: "auto",
+      herdrCore: { enabled: true, available: false },
+      rex: { enabled: true, available: false },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1 },
+    });
+    expect(overview.backends?.herdr).toBeUndefined();
+    expect(overview.workspaces[0]).toMatchObject({ backend: "tmux", workspaceId: "tmux:ws:$0" });
+    const row = overview.workspaces[0]!.tabs[0]!.agents[0]!;
+    expect(row).toMatchObject({
+      backend: "tmux",
+      terminalId: "tmux:%1",
+      provider: "herdr-claude",
+      attach: { command: "/usr/bin/tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] },
+    });
+
+    const diag = diagnosticsSchema.parse(await handlers.get("herdr.diagnostics")!({}, { paseo: noChats }));
+    expect(diag.backends).toMatchObject({
+      mode: "auto",
+      herdrCore: { enabled: true, available: false },
+      rex: { enabled: true, available: false },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1 },
+    });
+
+    const paneCreated = herdrPaneCreateRpc.output.parse(await handlers.get("herdr.pane.create")!({ workspaceId: "tmux:ws:$0" }, { paseo: noChats }));
+    expect(paneCreated.terminalId).toBe("tmux:%2");
+    expect(paneCreated.attach).toEqual({ command: "/usr/bin/tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%2"] });
+
+    const wsCreated = herdrWorkspaceCreateRpc.output.parse(await handlers.get("herdr.workspace.create")!({ cwd: "/tmp" }, { paseo: noChats }));
+    expect(wsCreated.terminalId).toBe("tmux:%3");
+    expect(wsCreated.attach?.command).toBe("/usr/bin/tmux");
+
+    // Client helpers & actions
+    expect(backendOf(row)).toBe("tmux");
+    expect(backendOf({ terminalId: "rex:b1" })).toBe("rex");
+    expect(backendOf({ terminalId: "hc:t6" })).toBe("herdr-core");
+    expect(backendLabel("tmux")).toBe("tmux");
+    expect(backendLabel("herdr-core")).toBe("herdr-core");
+    expect(backendLabel("rex")).toBe("Rex");
+    expect(describeBackends(overview.backends)).toContain("Backend mode: Auto (herdr-core + Rex + tmux)");
+    expect(tmuxClientAttachSpec("tmux:%1", "tmux:ws:$0")).toEqual({ command: "tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] });
+    expect(tmuxClientAttachSpec("tmux:bad-pane")).toBeNull();
+    expect(herdrCoreClientAttachSpec("hc:t6")).toEqual({ command: "herdr-core", args: ["attach", "t6"] });
+    expect(herdrCoreClientAttachSpec("hc:machine/t7")).toEqual({ command: "herdr-core", args: ["attach", "machine/t7"] });
+    expect(herdrCoreClientAttachSpec("hc:-bad")).toBeNull();
+    expect(herdrCoreClientAttachSpec("hc:../etc")).toBeNull();
+    expect(herdrCoreClientAttachSpec("hc:t1;rm -rf")).toBeNull();
+
+    const createTerminal = vi.fn(async () => ({}));
+    const paseo = { workspaces: { open: async () => ({ id: "ws-1", terminals: { create: createTerminal } }) } } as never;
+    await openHerdrTerminal(paseo, { cwd: "/tmp", attach: null, name: "tmux: claude", terminalId: "tmux:%1", workspaceId: "tmux:ws:$0" });
+    expect(createTerminal).toHaveBeenCalledWith({
+      name: "tmux: claude",
+      command: "tmux",
+      args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+    });
+
+    // Rex panes are GUI-managed and not attachable in Paseo terminal tabs
+    await expect(
+      openHerdrTerminal(paseo, { cwd: "/tmp", attach: null, name: "rex: claude", terminalId: "rex:b1" }),
+    ).rejects.toThrow(/Rex panes don't support interactive CLI terminal attach/i);
+  });
+
+  it("runs herdr-core + Rex + tmux simultaneously in auto mode with priority dedup (herdr-core > Rex > tmux), prefix routing, and fallback creation", async () => {
+    const calls: string[] = [];
+    const herdrCore = mockBackend({
+      ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1, capabilities: { herdrCoreVersion: "0.1.23", terminals: 1 } }),
+      request: async (method, params) => {
+        calls.push(`hc:${method}`);
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "hc:ws:default", label: "repo", number: 1, focused: true, agent_status: "idle" }] };
+        if (method === "agent.list") return { type: "agent_list", agents: [sampleAgent("hc:t1", "pi", "hc:t1", "hc:ws:default", "hc:tab:default:1")] };
+        if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "hc:t1", tty: "/dev/pts/1", shell_pid: 100, foreground_process_group_id: 101, foreground_processes: [] } };
+        if (method === "agent.prompt") return { type: "agent_prompted", target: (params as Record<string, unknown>).target };
+        if (method === "workspace.create") throw new Error("hc workspace.create unavailable");
+        throw new Error(`unexpected hc ${method}`);
+      },
+    });
+    const rex = mockBackend({
+      ping: async () => ({ type: "pong", version: "0.9.5+rex.0.4.0", protocol: 1, capabilities: { rexVersion: "0.4.0", sessions: 1 } }),
+      request: async (method, params) => {
+        calls.push(`rex:${method}`);
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "rex:ws:s1", label: "Rex", number: 1, focused: false, agent_status: "idle" }] };
+        if (method === "agent.list") {
+          return {
+            type: "agent_list",
+            agents: [
+              // Same PID 101 as hc:t1 -> deduplicated in favor of herdr-core!
+              sampleAgent("rex:b1", "pi", "rex:b1", "rex:ws:s1", "rex:tab:t1"),
+              // Unique Rex Claude agent (PID 202)
+              sampleAgent("rex:b2", "claude", "rex:b2", "rex:ws:s1", "rex:tab:t1"),
+            ],
+          };
+        }
+        if (method === "pane.process_info") {
+          const paneId = (params as Record<string, unknown>).pane_id;
+          return {
+            type: "pane_process_info",
+            process_info: paneId === "rex:b1"
+              ? { pane_id: "rex:b1", tty: "/dev/pts/1", shell_pid: 100, foreground_process_group_id: 101, foreground_processes: [] }
+              : { pane_id: "rex:b2", tty: "/dev/pts/6", shell_pid: 200, foreground_process_group_id: 202, foreground_processes: [] },
+          };
+        }
+        if (method === "agent.prompt") return { type: "agent_prompted", target: (params as Record<string, unknown>).target };
+        if (method === "workspace.create") return { type: "workspace_created", workspace: { workspace_id: "rex:ws:new" } };
+        throw new Error(`unexpected rex ${method}`);
+      },
+    });
+    const tmux = mockBackend({
+      ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+      request: async (method, params) => {
+        calls.push(`tmux:${method}`);
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "tmux:ws:$0", label: "dev", number: 1, focused: false, agent_status: "idle" }] };
+        if (method === "agent.list") {
+          return {
+            type: "agent_list",
+            agents: [
+              // Same PID 202 + tty /dev/pts/6 as rex:b2 -> deduplicated in favor of Rex!
+              sampleAgent("tmux:%1", "claude", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0"),
+              // Unique tmux Codex agent (PID 303)
+              sampleAgent("tmux:%2", "codex", "tmux:%2", "tmux:ws:$0", "tmux:tab:@0"),
+            ],
+          };
+        }
+        if (method === "pane.process_info") {
+          const paneId = (params as Record<string, unknown>).pane_id;
+          return {
+            type: "pane_process_info",
+            process_info: paneId === "tmux:%1"
+              ? { pane_id: "tmux:%1", tty: "/dev/pts/6", shell_pid: 200, foreground_process_group_id: 202, foreground_processes: [] }
+              : { pane_id: "tmux:%2", tty: "/dev/pts/9", shell_pid: 300, foreground_process_group_id: 303, foreground_processes: [] },
+          };
+        }
+        if (method === "agent.prompt") return { type: "agent_prompted", target: (params as Record<string, unknown>).target };
+        throw new Error(`unexpected tmux ${method}`);
+      },
+    });
+
+    const composite = createCompositeBackend({ mode: "auto", herdrCore, rex, tmux });
+    expect(composite.herdrCoreEnabled).toBe(true);
+    expect(composite.rexEnabled).toBe(true);
+    expect(composite.tmuxEnabled).toBe(true);
+
+    // Workspaces renumbered sequentially: herdr-core (1), Rex (2), tmux (3)
+    const ws = (await composite.request("workspace.list")) as { workspaces: Array<{ workspace_id: string; number: number }> };
+    expect(ws.workspaces.map((w) => [w.workspace_id, w.number])).toEqual([
+      ["hc:ws:default", 1],
+      ["rex:ws:s1", 2],
+      ["tmux:ws:$0", 3],
+    ]);
+
+    // Dedup priority: herdr-core (hc:t1) > Rex (rex:b2) > tmux (tmux:%2)
+    const agents = (await composite.request("agent.list")) as { agents: Array<{ pane_id: string }> };
+    expect(agents.agents.map((a) => a.pane_id)).toEqual(["hc:t1", "rex:b2", "tmux:%2"]);
+
+    // Prefix routing
+    calls.length = 0;
+    await composite.request("agent.prompt", { target: "hc:t1", text: "hi hc" });
+    await composite.request("agent.prompt", { target: "rex:b2", text: "hi rex" });
+    await composite.request("agent.prompt", { target: "tmux:%2", text: "hi tmux" });
+    expect(calls).toEqual(["hc:agent.prompt", "rex:agent.prompt", "tmux:agent.prompt"]);
+
+    // Creation fallback: herdr-core fails -> falls back to Rex (before tmux)
+    const created = (await composite.request("workspace.create", { cwd: "/tmp" })) as { workspace: { workspace_id: string } };
+    expect(created.workspace.workspace_id).toBe("rex:ws:new");
+
+    // Health surfaces all 3 modern backends (no legacy herdr field)
+    const health = await composite.checkHealth();
+    expect(health).toEqual({
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.1.23", terminals: 1, error: null },
+      rex: { enabled: true, available: true, version: "0.4.0", sessions: 1, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    });
+
+    // Overview RPC + openHerdrTerminal with herdr-core
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
+    const stop = registerManagementRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+      {
+        readTarget: async () => ({ target, piEnabled: true, backendMode: "herdr-core" }),
+        ensureReady: async () => { throw new Error("should not call legacy ensureReady"); },
+        harnesses,
+        herdrCoreClient: herdrCore,
+        findHerdrCore: async () => "/home/u/.local/bin/herdr-core",
+        paseoUsageGuard: async () => ({ configPath: "/home/u/.paseo/config.json", usageEnabled: false, safe: true, warning: null }),
+        companionStatus: async () => ({ state: "current" }),
+      } satisfies ManagementDeps,
+    );
+    stops.push(stop);
+
+    const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
+    const hcDiag = diagnosticsSchema.parse(await handlers.get("herdr.diagnostics")!({}, { paseo: noChats }));
+    expect(hcDiag.backends?.herdrCore).toEqual({ enabled: true, available: true, version: "0.1.23", terminals: 1, error: null });
+
+    const createTerminal = vi.fn(async () => ({}));
+    const paseo = { workspaces: { open: async () => ({ id: "ws-hc", terminals: { create: createTerminal } }) } } as never;
+    await openHerdrTerminal(paseo, { cwd: "/tmp", attach: null, name: "herdr-core: claude", terminalId: "hc:t6" });
+    expect(createTerminal).toHaveBeenCalledWith({
+      name: "herdr-core: claude",
+      command: "herdr-core",
+      args: ["attach", "t6"],
+    });
+  });
+
+  it("composes real HerdrCoreClient + real RexClient + real TmuxClient end-to-end (100% offline mocked sockets/runners)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tri-composite-"));
+    const hcSocket = join(dir, "default.sock");
+    const hcSent: Array<{ terminal: string; text: string }> = [];
+    const tmuxSent: string[][] = [];
+    const hcServer = createServer((conn) => {
+      let buf = "";
+      conn.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> };
+          let result: unknown = {};
+          if (msg.method === "hello") {
+            result = { generation: 1, version: "0.1.23", features: ["events", "status"] };
+          } else if (msg.method === "server.status") {
+            result = { version: "0.1.23", live: 1 };
+          } else if (msg.method === "terminal.list") {
+            result = {
+              terminals: [
+                {
+                  address: "t6",
+                  name: "claude-hc",
+                  pid: 6000,
+                  cwd: "/work/hc",
+                  state: "live",
+                  turn: 4,
+                  title: "Claude",
+                  labels: { "herdr.space": "s1", "herdr.tab": "tab1" },
+                  foreground: { pid: 6001, name: "claude", argv: ["claude"], cwd: "/work/hc" },
+                  status: { app: "claude-code", state: "done" },
+                },
+              ],
+            };
+          } else if (msg.method === "terminal.get") {
+            result = {
+              terminal: {
+                address: "t6",
+                name: "claude-hc",
+                pid: 6000,
+                cwd: "/work/hc",
+                state: "live",
+                turn: 4,
+                title: "Claude",
+                labels: { "herdr.space": "s1", "herdr.tab": "tab1" },
+                foreground: { pid: 6001, name: "claude", argv: ["claude"], cwd: "/work/hc" },
+                status: { app: "claude-code", state: "done" },
+              },
+            };
+          } else if (msg.method === "doc.get") {
+            result = { doc: { spaces: [{ id: "s1", name: "Main", tabs: [{ id: "tab1", name: "Agents" }] }] } };
+          } else if (msg.method === "terminal.send") {
+            hcSent.push({ terminal: String(msg.params?.terminal), text: String(msg.params?.text) });
+            result = { ok: true };
+          }
+          conn.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>((resolve) => hcServer.listen(hcSocket, resolve));
+
+    try {
+      const SEP = TMUX_FIELD_SEP;
+      const tmuxClient = createTmuxClient({
+        promptEnterDelayMs: 0,
+        execTmux: async (args) => {
+          if (args[0] === "-V") return { stdout: "tmux 3.4\n", stderr: "" };
+          if (args[0] === "list-sessions") return { stdout: [`$0`, "tmux-dev", "1", "1"].join(SEP) + "\n", stderr: "" };
+          if (args[0] === "list-windows") return { stdout: [`@0`, "$0", "0", "win", "1", "1"].join(SEP) + "\n", stderr: "" };
+          if (args[0] === "list-panes") return { stdout: ["%9", "$0", "tmux-dev", "@0", "win", "0", "1", "/work/tmux", "9000", "/dev/pts/9", "codex", "codex-tmux"].join(SEP) + "\n", stderr: "" };
+          if (args[0] === "capture-pane") return { stdout: "codex> \n", stderr: "" };
+          if (args[0] === "send-keys") {
+            tmuxSent.push([...args]);
+            return { stdout: "", stderr: "" };
+          }
+          throw new Error(`unexpected tmux args: ${args.join(" ")}`);
+        },
+        inspectProcess: async () => ({
+          pane_id: "tmux:%9",
+          tty: "/dev/pts/9",
+          shell_pid: 9000,
+          foreground_process_group_id: 9001,
+          foreground_processes: [{ pid: 9001, ppid: 9000, pgid: 9001, name: "codex", command: "codex", argv: ["codex"] }],
+        }),
+      });
+      const rexCalls: Array<{ args: readonly string[]; stdin?: string }> = [];
+      const rexClient = createRexClient({
+        home: dir,
+        hookStateDir: join(dir, "rex-hooks"),
+        env: {},
+        execRex: async (args, opts) => {
+          rexCalls.push({ args: [...args], stdin: opts?.stdin });
+          if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "0.5.2" }), stderr: "" };
+          const rest = args.slice(1);
+          const cmd = rest[0];
+          if (cmd === "server" && rest[1] === "status") {
+            return { stdout: JSON.stringify({ rex_version: "0.5.2", session_count: 1 }), stderr: "" };
+          }
+          if (cmd === "ls") {
+            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "rex-main" }] }), stderr: "" };
+          }
+          if (cmd === "window" && rest[1] === "ls") {
+            return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", session_id: "session:s-1", label: "Agents", index: 0, active: true }] }), stderr: "" };
+          }
+          if (cmd === "block" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                blocks: [
+                  { block_id: "block:b-pi", session_id: "session:s-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", index: 0, focused: true },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          if (cmd === "block" && rest[1] === "call") {
+            const method = rest[rest.indexOf("-b") + 2];
+            if (method === "pwd") return { stdout: JSON.stringify("file://host/work/rex"), stderr: "" };
+            if (method === "title") return { stdout: JSON.stringify("pi"), stderr: "" };
+            if (method === "program_status") return { stdout: JSON.stringify({ state: "idle", app: "pi" }), stderr: "" };
+            if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+            if (method === "process") {
+              return { stdout: JSON.stringify({ shell_pid: 7000, tty: "/dev/pts/7", foreground: { pid: 7001, name: "pi", argv: ["pi"], cwd: "/work/rex" } }), stderr: "" };
+            }
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      const hcClient = createHerdrCoreClient({
+        socketPath: hcSocket,
+        home: dir,
+        stateDir: join(dir, "hc-state"),
+        hookStateDir: join(dir, "hc-hooks"),
+        resolveTty: async () => "/dev/pts/6",
+      });
+
+      const composite = createCompositeBackend({ mode: "auto", herdrCore: hcClient, rex: rexClient, tmux: tmuxClient });
+      const health = await composite.checkHealth();
+      expect(health).toEqual({
+        mode: "auto",
+        herdrCore: { enabled: true, available: true, version: "0.1.23", terminals: 1, error: null },
+        rex: { enabled: true, available: true, version: "0.5.2", sessions: 1, error: null },
+        tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+      });
+
+      const agents = (await composite.request("agent.list")) as { agents: Array<{ pane_id: string; agent: string | null }> };
+      expect(agents.agents.map((a) => `${a.pane_id}:${a.agent}`)).toEqual(["hc:t6:claude", "rex:block:b-pi:pi", "tmux:%9:codex"]);
+
+      await composite.request("agent.prompt", { target: "hc:t6", text: "hello hc" });
+      expect(hcSent).toEqual([{ terminal: "t6", text: "hello hc" }]);
+      expect(hcAttachArgs("hc:t6")).toEqual(["attach", "t6"]);
+
+      await composite.request("agent.prompt", { target: "tmux:%9", text: "hello tmux" });
+      expect(tmuxSent).toContainEqual(["send-keys", "-l", "-t", "%9", "--", "hello tmux"]);
+      expect(tmuxSent).toContainEqual(["send-keys", "-t", "%9", "Enter"]);
+      expect(tmuxAttachArgs("tmux:%9", { workspaceId: "tmux:ws:$0", tabId: "tmux:tab:@0" })).toEqual([
+        "attach-session", "-t", "$0", ";", "select-window", "-t", "@0", ";", "select-pane", "-t", "%9",
+      ]);
+
+      await composite.request("agent.prompt", { target: "rex:block:b-pi", text: "hello rex" });
+      expect(
+        rexCalls.some(
+          (c) =>
+            c.stdin === "hello rex" ||
+            (c.args.includes("block.event") && c.args.some((a) => a.includes("hello rex"))),
+        ),
+      ).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => hcServer.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("checkHerdrStatus keeps dedicated providers available on herdr-core, Rex, and tmux without optional hooks, while keeping legacy strict", async () => {
+    const notInstalled = (target: string) => ({
+      type: "integration_list" as const,
+      integrations: [{ target, label: target, command: target, available: true, state: "not_installed" as const }],
+    });
+
+    const hcStatus = await checkHerdrStatus(
+      {
+        ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1, capabilities: { backend: "herdr-core" } }),
+        integrationList: async () => notInstalled("claude"),
+      },
+      "claude",
+    );
+    expect(hcStatus.available).toBe(true);
+    expect(hcStatus.diagnostic).toContain("Optional herdr-core session hook");
+
+    const rexStatus = await checkHerdrStatus(
+      {
+        ping: async () => ({ type: "pong", version: "0.9.5+rex.0.4.0", protocol: 1, capabilities: { backend: "rex" } }),
+        integrationList: async () => notInstalled("codex"),
+      },
+      "codex",
+    );
+    expect(rexStatus.available).toBe(true);
+    expect(rexStatus.diagnostic).toContain("Optional rex session hook");
+
+    const tmuxStatus = await checkHerdrStatus(
+      {
+        ping: async () => ({ type: "pong", version: "0.9.5+tmux.3.4", protocol: 1, capabilities: { backend: "tmux" } }),
+        integrationList: async () => notInstalled("antigravity-cli"),
+      },
+      "antigravity-cli",
+    );
+    expect(tmuxStatus.available).toBe(true);
+    expect(tmuxStatus.diagnostic).toContain("Optional tmux session hook");
+
+    // CompositeBackend when only herdr-core is up -> propagates backend capability -> available: true
+    const hcOnlyComposite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1 }),
+        request: async (method) => (method === "integration.list" ? notInstalled("pi") : {}),
+      }),
+      rex: mockBackend({ ping: async () => { throw new Error("rex missing"); } }),
+      tmux: mockBackend({ ping: async () => { throw new Error("tmux missing"); } }),
+    });
+    const compositeStatus = await checkHerdrStatus(hcOnlyComposite, "pi");
+    expect(compositeStatus.available).toBe(true);
+    expect(compositeStatus.diagnostic).toContain("Optional herdr-core session hook");
+
+    // Unknown/legacy backend with not_installed integration -> remains strict available: false
+    const legacyStatus = await checkHerdrStatus(
+      {
+        ping: async () => ({ type: "pong", version: "0.9.5", protocol: 1 }),
+        integrationList: async () => notInstalled("claude"),
+      },
+      "claude",
+    );
+    expect(legacyStatus.available).toBe(false);
+    expect(legacyStatus.diagnostic).toContain('Herdr integration "claude" is not installed');
+  });
+
+  it("piAdapter falls back gracefully to backend prompt/esc on hc:, rex:, and tmux: panes without companion", async () => {
+    const pid = process.pid;
+    const ref = { kind: "id" as const, value: "01a236fc-c5d8-7246-b655-79ae266be8ec" };
+    const procInfo = {
+      pane_id: "hc:t7",
+      tty: "/dev/pts/7",
+      shell_pid: pid,
+      foreground_process_group_id: pid,
+      foreground_processes: [{ pid, ppid: 1, pgid: pid, name: "pi", command: "pi", argv: ["pi"] }],
+    };
+
+    // On herdr-core (hc:t7) without any /tmp/pi-input-<pid>/sock:
+    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:t7", terminalId: "hc:t7" })).toBe(true);
+    const hcIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "hc:t7", terminalId: "hc:t7", process: procInfo } });
+    expect(hcIdentity.pid).toBe(pid);
+    expect(hcIdentity.instanceId.startsWith("backend:")).toBe(true);
+
+    const reqCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const fakeReq = async (method: string, params?: Record<string, unknown>) => {
+      reqCalls.push({ method, params });
+      if (method === "agent.prompt") {
+        return {
+          type: "agent_prompted",
+          agent: {
+            ...sampleAgent("hc:t7", "pi", "hc:t7", "hc:ws:default", "hc:tab:default:1"),
+            agent_session: { kind: ref.kind, value: ref.value, source: "hc:pi", agent: "pi" },
+          },
+        };
+      }
+      if (method === "pane.send_keys") return { type: "ok" };
+      throw new Error(`unexpected ${method}`);
+    };
+
+    const delivery = await piAdapter.submitPrompt(
+      { pid, ref, instanceId: hcIdentity.instanceId, paneId: "hc:t7", terminalId: "hc:t7" },
+      "hello pi",
+      { signal: new AbortController().signal, request: fakeReq },
+    );
+    expect(delivery).toEqual({ type: "accepted" });
+    expect(reqCalls[0]).toEqual({ method: "agent.prompt", params: { target: "hc:t7", text: "hello pi" } });
+
+    const interruptRes = await piAdapter.interrupt!(
+      { pid, ref, instanceId: hcIdentity.instanceId },
+      new AbortController().signal,
+    );
+    expect(interruptRes).toEqual({ type: "fallback", keys: ["esc"] });
+
+    await expect(piAdapter.readConfig!({ pid, ref, instanceId: hcIdentity.instanceId })).rejects.toThrow(/companion/i);
+    const cfgRes = await piAdapter.configure!({ pid, ref, instanceId: hcIdentity.instanceId }, { model: "x" });
+    expect(cfgRes).toMatchObject({ type: "rejected", code: "companion_unavailable" });
+
+    // On Rex (rex:b7) and tmux (tmux:%7) without companion: also fall back cleanly
+    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:b7", terminalId: "rex:b7" })).toBe(true);
+    const rexIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "rex:b7", terminalId: "rex:b7", process: { ...procInfo, pane_id: "rex:b7" } } });
+    expect(rexIdentity.instanceId.startsWith("backend:")).toBe(true);
+
+    expect(await piAdapter.inputReachable!(pid, { paneId: "tmux:%7", terminalId: "tmux:%7" })).toBe(true);
+    const tmuxIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "tmux:%7", terminalId: "tmux:%7", process: { ...procInfo, pane_id: "tmux:%7" } } });
+    expect(tmuxIdentity.instanceId.startsWith("backend:")).toBe(true);
+
+    // On unprefixed pane without companion: remains strict (refuses without companion socket)
+    expect(await piAdapter.inputReachable!(pid, { paneId: "pane-1", terminalId: "term-1" })).toBe(false);
+    await expect(
+      piAdapter.inspectInput({ pid, ref, pane: { paneId: "pane-1", terminalId: "term-1", process: { ...procInfo, pane_id: "pane-1" } } }),
+    ).rejects.toThrow(/No private Pi input socket/i);
+  });
+
+  it("passes pane.send_text bracketed:true through to herdr-core, Rex, and tmux", async () => {
+    const seen: Record<string, Record<string, unknown>> = {};
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        request: async (_method, params) => { seen.hc = params as Record<string, unknown>; return { type: "ok" }; },
+      }),
+      rex: mockBackend({
+        request: async (_method, params) => { seen.rex = params as Record<string, unknown>; return { type: "ok" }; },
+      }),
+      tmux: mockBackend({
+        request: async (_method, params) => { seen.tmux = params as Record<string, unknown>; return { type: "ok" }; },
+      }),
+    });
+
+    await composite.request("pane.send_text", { pane_id: "hc:t1", text: "/tmp/a.png", bracketed: true });
+    await composite.request("pane.send_text", { pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true });
+    await composite.request("pane.send_text", { pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true });
+
+    expect(seen.hc).toEqual({ pane_id: "hc:t1", text: "/tmp/a.png", bracketed: true });
+    expect(seen.rex).toEqual({ pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true });
+    expect(seen.tmux).toEqual({ pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true });
+  });
+});

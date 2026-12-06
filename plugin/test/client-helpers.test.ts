@@ -133,8 +133,9 @@ describe("agentLabel", () => {
     expect(archiveDuplicatesLabel(1)).toBe("Archive 1 duplicate chat");
     expect(archiveDuplicatesLabel(3)).toBe("Archive 3 duplicate chats");
   });
-  it("shows no companion banner when current or when Pi is off", () => {
+  it("shows no companion banner when current, missing, or when Pi is off", () => {
     expect(companionBanner({ state: "current", path: "/e/paseo4herdr-pi-input.ts" }, true)).toBeNull();
+    expect(companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, true)).toBeNull();
     expect(companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, false)).toBeNull();
   });
   it("shows no companion banner when the daemon sent no companion state", () => {
@@ -142,12 +143,8 @@ describe("agentLabel", () => {
     expect(companionBanner(undefined, false)).toBeNull();
   });
   it("words the companion banner per state and names the fix command", () => {
-    const fix = "paseo plugin update herdr-harness";
+    const fix = "paseo plugin update paseo-mux";
     const script = "node scripts/install-pi-companion.mjs";
-    const missing = companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
-    expect(missing).toContain("isn't installed");
-    expect(missing).toContain(fix);
-    expect(missing).toContain(script);
     const outdated = companionBanner({ state: "outdated", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
     expect(outdated).toContain("is outdated (/e/paseo4herdr-pi-input.ts)");
     expect(outdated).toContain(fix);
@@ -162,8 +159,10 @@ describe("Herdr names", () => {
   it("workspace, tab and pane use Herdr's own wording, never W/T/P codes", () => {
     expect(workspaceText({ number: 3, label: "misc" })).toBe("misc");
     expect(workspaceText({ number: 3, label: " " })).toBe("workspace 3");
+    expect(workspaceText({ number: 1, label: "spd13862ad3edfd4ee5e397e0da563fec9" })).toBe("workspace 1");
     expect(tabText({ number: 26, label: "codexbar" })).toBe("codexbar");
     expect(tabText({ number: 2, label: "2" })).toBe("tab 2");
+    expect(tabText({ number: 4, label: "tb9a1a48f556e58615e22659e46ffe030c" })).toBe("tab 4");
     expect(paneText({ paneLabel: "logs", paneNumber: 1 }, 1)).toBe("logs");
     expect(paneText({ paneLabel: null, paneNumber: 2 }, 1)).toBe("");
     expect(paneText({ paneLabel: null, paneNumber: 2 }, 3)).toBe("pane 2");

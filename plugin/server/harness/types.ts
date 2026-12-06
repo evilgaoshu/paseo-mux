@@ -1,5 +1,6 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import type { AgentSessionRef, PaneProcessInfo } from "../herdr/schema.js";
+import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../herdr/schema.js";
+import type { HarnessSettingKey } from "../../shared/settings.js";
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
 
@@ -11,8 +12,53 @@ export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
  */
 export type TurnEvidence = "transcript" | "status" | "process";
 
+/** How a harness receives attached image file paths: native TUI bracketed paste (all-in-one or one-by-one) or inline text. */
+export type ImagePasteMode = "bracketed-line" | "bracketed-each" | "text";
+
 /** How a session binds to its agent: a native session ref, or the pane itself. */
 export type BindingMode = "native-ref" | "pane";
+
+/**
+ * When Herdr populates `agent_session` for a `native-ref` adapter:
+ * - `"immediate"` (default): `agent_session` is expected at open; a missing ref freezes the chat.
+ * - `"lazy"`: `agent_session` may initially be `null` (e.g. a hook that fires on the first prompt turn). The session
+ *   stays active using Herdr status evidence until the first non-null `agent_session` arrives on the bound terminal,
+ *   adopts and persists it once, attaches the transcript reader, and freezes on any later session change.
+ */
+export type SessionRefTiming = "immediate" | "lazy";
+
+/** Daemon host paths/env passed to adapter discovery and overview helpers. */
+export interface HarnessHostContext {
+  home: string;
+  env: Readonly<Record<string, string | undefined>>;
+}
+
+/** Install status of an adapter's optional in-process companion extension. */
+export interface CompanionInstallStatus {
+  state: "current" | "outdated" | "missing" | "foreign" | "unknown";
+  path?: string;
+}
+
+/** Overview facts folded from an agent's transcript file. */
+export interface TranscriptSummary {
+  /** The session header's timestamp. */
+  sessionStartedAt: string | null;
+  lastAssistantAt: string | null;
+  /** Newest user or tool-result message. */
+  lastUserAt: string | null;
+  /** `provider/id`: the newest of a model_change entry and an assistant message's provider and model. */
+  model: string | null;
+}
+
+/** Result of reading a transcript file for overview facts. */
+export interface TranscriptRead {
+  summary: TranscriptSummary;
+  /** The session file's modification time, ISO. */
+  mtime: string;
+}
+
+/** Pure line folder used by `TranscriptSummaryCache` to summarize a harness's JSONL format. */
+export type TranscriptLineFolder = (previous: TranscriptSummary, lines: Iterable<string>) => TranscriptSummary;
 
 /** One Herdr request on a pinned connection/daemon (the session deps' `request`). */
 export type HerdrRequestFn = (method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown>;
@@ -38,6 +84,38 @@ export interface TranscriptLocator {
   /** Live pane view for pane-bound sessions; adapters must not persist the locator. */
   pane?: PaneObservation;
 }
+export interface TranscriptUsage {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  totalCostUsd?: number;
+  contextWindowUsedTokens?: number;
+  contextWindowMaxTokens?: number;
+}
+
+export interface QuotaWindow {
+  /** Percentage of the quota window already used (0..100). */
+  usedPercent: number;
+  /** Epoch milliseconds when this quota window resets, when known. */
+  resetsAt?: number;
+  /** Optional short label (e.g. model group name). */
+  label?: string;
+}
+
+export interface QuotaSnapshot {
+  fiveHour?: QuotaWindow;
+  weekly?: QuotaWindow;
+  updatedAt?: string;
+}
+
+export interface HarnessCommand {
+  /** Command name without leading `/`, e.g. `"compact"` or `"plan"`. */
+  name: string;
+  description: string;
+  argumentHint?: string;
+  kind?: "command" | "skill";
+}
+
 export interface TranscriptSnapshot {
   /** A sampled pane screen: live rows are emitted once per observed turn end, never as mutable upserts. */
   screen?: { itemId: string; fresh: boolean };
@@ -55,6 +133,10 @@ export interface TranscriptSnapshot {
   model?: string;
   /** P3.5: last recorded thinking level (`null` = off/cleared); undefined when the chain records none (use the live config). */
   thinkingLevel?: string | null;
+  /** Token usage and active context-window fill derived from the transcript. */
+  usage?: TranscriptUsage;
+  /** Passive subscription quota windows (5h / weekly) when reported natively in the transcript. */
+  quota?: QuotaSnapshot;
   extendsPrevious(previous: TranscriptSnapshot): boolean;
 }
 
@@ -139,6 +221,11 @@ export type ResolveResult =
   | { type: "resolved"; outcome: DecisionRecord }
   | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord }
   | { type: "uncertain"; message: string };
+/** Session observation context passed to approval adapters that interact via the terminal backend. */
+export interface ApprovalContext {
+  pane: PaneObservation;
+  status: AgentStatus;
+}
 /** P3.5B: a sibling native session forked off ours by another process. */
 export interface NativeFork { path: string; sessionId: string; }
 export interface TranscriptReader {
@@ -151,6 +238,7 @@ export interface TranscriptReader {
 /** Result of an adapter's own Stop. "idle" = nothing was running; "requested" = asked, but not yet seen to settle. */
 export type InterruptResult =
   | { type: "stopped" | "requested" | "idle" }
+  | { type: "fallback"; keys: readonly string[] }
   | { type: "rejected" | "uncertain"; message: string };
 export type PromptDelivery =
   | { type: "accepted" }
@@ -201,6 +289,15 @@ export interface InputTarget {
   /** Present for pane-bound sessions; process info as last validated. */
   pane?: { paneId: string; terminalId: string; process: PaneProcessInfo };
 }
+export interface PromptDeliveryContext {
+  /** Correlates an accepted prompt echo with the Paseo optimistic user row. */
+  clientMessageId?: string;
+  /** `"auto"` (default) starts a new turn while idle; `"steer"` sends mid-turn guidance while working. */
+  delivery?: "auto" | "steer";
+  signal: AbortSignal;
+  request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
+}
+
 /** How to start a new agent of this harness; absent = the harness is import/bind only. */
 export interface LaunchSpec {
   /** Herdr `agent.start` kind; distinct from the adapter id, which owns persistence. */
@@ -211,6 +308,8 @@ export interface HarnessAdapter {
   /** Persistence owner and `herdr-<id>` provider prefix (unchanged). */
   readonly id: string;
   readonly label: string;
+  /** Plugin setting key that enables/disables new work for this adapter; absent = always enabled. */
+  readonly settingKey?: HarnessSettingKey;
   /** Plugin-directory-relative path to a self-contained SVG; Paseo shows it beside this harness's chats and import rows. */
   readonly icon?: string;
   /** Herdr `agent` values this adapter claims for new work; "any" = the fallback adapter. */
@@ -221,19 +320,24 @@ export interface HarnessAdapter {
   readonly launch?: LaunchSpec;
   /** How sessions bind to their agent: a native session ref, or the pane itself. */
   readonly binding: BindingMode;
+  /** When `agent_session` arrives for a `native-ref` binding; defaults to `"immediate"`. */
+  readonly sessionRefTiming?: SessionRefTiming;
   /** How a session learns that a native turn ended. */
   readonly turnEvidence: TurnEvidence;
+  /** Directories this adapter's session files may live under (used to confine overview transcript reads). */
+  sessionRoots?(ctx: HarnessHostContext): string[];
+  /** Resolve an `AgentSessionRef` (including `kind: "id"`) to an on-disk transcript path for overview facts. */
+  resolveSessionFile?(ref: AgentSessionRef, ctx: HarnessHostContext & { cwd: string; signal?: AbortSignal }): Promise<string | null> | string | null;
+  /** Pure JSONL line folder for overview activity/model summarization inside `TranscriptSummaryCache`. */
+  foldTranscriptLines?: TranscriptLineFolder;
+  /** Optional custom transcript summarizer for overview facts (bypasses `TranscriptSummaryCache` when provided). */
+  summarizeTranscript?(ref: AgentSessionRef, ctx: HarnessHostContext & { cwd: string; deadlineMs: number; signal?: AbortSignal }): Promise<TranscriptRead | null>;
   resolveTranscript(ref: AgentSessionRef | null, ctx: { cwd: string; pane?: PaneObservation }): Promise<TranscriptLocator | null>;
   nativeSessionKey(ref: AgentSessionRef): string;
   openTranscript(locator: TranscriptLocator): TranscriptReader;
   /** Process-local input endpoint; identity survives pane moves, not process replacement. */
   inspectInput(target: InputTarget, signal?: AbortSignal): Promise<{ pid: number; instanceId: string }>;
-  submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: {
-    /** Correlates an accepted prompt echo with the Paseo optimistic user row. */
-    clientMessageId?: string;
-    signal: AbortSignal;
-    request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
-  }): Promise<PromptDelivery>;
+  submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: PromptDeliveryContext): Promise<PromptDelivery>;
   readonly interruptKeys: readonly string[];
   /**
    * Optional: keys that stop a turn of a pane whose Herdr `agent` kind is `kind`, for an adapter that serves several
@@ -246,20 +350,32 @@ export interface HarnessAdapter {
    */
   interrupt?(target: InputTarget & { instanceId: string }, signal?: AbortSignal): Promise<InterruptResult>;
   readonly promptWhileWorking: "reject";
+  /** True when the harness accepts mid-turn steering (`delivery: "steer"`) while actively working (never while blocked or in a shell). */
+  readonly supportsSteer?: boolean;
+  /** How saved image paths are delivered to this harness's TUI (`"text"` default). */
+  readonly imagePasteMode?: ImagePasteMode;
   isOccupant(proc: PaneProcessInfo): boolean;
   /** Optional shell opt-in (see {@link ShellSupport}); only a binding with `allowShell` uses it. */
   readonly shell?: ShellSupport;
   readonly blockedHint: string;
   /** Optional: input companion install check; a not-ok result keeps import read-only. */
   inputCompanionStatus?(): Promise<{ ok: boolean; diagnostic?: string }>;
+  /** Optional: structured install status of this adapter's companion extension (overview/diagnostics). */
+  companionStatus?(ctx?: HarnessHostContext): Promise<CompanionInstallStatus>;
   /** P3.5A: live model/thinking state and the install-wide model list. */
   readConfig?(target: ConfigTarget, signal?: AbortSignal): Promise<HarnessConfig>;
   /** P3.5A: change model and/or thinking level; only while idle; validates exactly, applies nothing on refusal. */
   configure?(target: ConfigTarget, changes: { model?: string; thinkingLevel?: string }, signal?: AbortSignal): Promise<ConfigureResult>;
+  /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
+  listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
+  /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */
+  readQuota?(ctx: { snapshot: TranscriptSnapshot | null; host?: HarnessHostContext }): Promise<QuotaSnapshot | null> | QuotaSnapshot | null;
+  /** Optional: short hint shown as `{ label: "Quota", value }` in `session.metrics` when `readQuota` returns null. */
+  readonly quotaEmptyHint?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */
   resumeArgs?(ref: AgentSessionRef): string[];
   /** Optional: cheap check (no round trip) that process `pid` has its input endpoint; false means it started without the companion. */
-  inputReachable?(pid: number): Promise<boolean>;
+  inputReachable?(pid: number, pane?: { paneId: string; terminalId: string }): Promise<boolean>;
   /**
    * Optional: a turn Paseo submitted was aborted before the harness recorded it, and the harness may have put the prompt
    * text back into its input box. Clear it only if the box holds exactly `text`; never touch anything else. Called at most
@@ -272,8 +388,8 @@ export interface HarnessAdapter {
    * P3.6: pending approvals/questions plus outcomes after `cursor` (null = from the start). "unsupported" = the
    * companion predates approvals; the session falls back to the terminal-only notice.
    */
-  snapshotApprovals?(target: ConfigTarget, cursor: number | null, signal?: AbortSignal): Promise<ApprovalSnapshot | "unsupported">;
+  snapshotApprovals?(target: ConfigTarget, cursor: number | null, signal?: AbortSignal, ctx?: ApprovalContext): Promise<ApprovalSnapshot | "unsupported">;
   /** P3.6: decide one pending entry. Never retried: refusals are definite only before the write; after it, "uncertain". */
-  resolveApproval?(target: ConfigTarget, id: string, decision: Decision, signal?: AbortSignal): Promise<ResolveResult>;
+  resolveApproval?(target: ConfigTarget, id: string, decision: Decision, signal?: AbortSignal, ctx?: ApprovalContext): Promise<ResolveResult>;
 }
 

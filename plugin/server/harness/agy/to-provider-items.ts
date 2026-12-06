@@ -1,0 +1,284 @@
+import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { asCount, asNonEmptyString, asRecord, type AgyEntry, type AgyToolCall } from "./transcript.js";
+
+type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
+
+const TEXT_LIMIT = 32_768;
+const OUTPUT_LIMIT = 8_192;
+const ERROR_LIMIT = 2_000;
+const PATH_LIMIT = 2_048;
+
+function bounded(value: unknown, limit = OUTPUT_LIMIT): string | undefined {
+  const text = asNonEmptyString(value);
+  return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function genericInput(args: Record<string, unknown>): Json {
+  const preview: Record<string, Json> = Object.create(null);
+  let inspected = 0;
+  for (const key in args) {
+    if (++inspected > 16) break;
+    if (/signature|deferred|base64|image|data|attachment|opaque|token|secret|password/i.test(key)) continue;
+    const value = args[key];
+    if (typeof value === "string") preview[key.slice(0, 80)] = bounded(value, 256) ?? "";
+    else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+      preview[key.slice(0, 80)] = value;
+    }
+  }
+  return preview;
+}
+
+function extractEditFields(args: Record<string, unknown>): { oldString?: string; newString?: string } {
+  const directOld = bounded(args.Target ?? args.TargetContent);
+  const directNew = bounded(args.Replacement ?? args.ReplacementContent);
+  if (directOld !== undefined || directNew !== undefined) {
+    return { oldString: directOld, newString: directNew };
+  }
+  const edits = Array.isArray(args.Edits) ? args.Edits : Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : undefined;
+  if (edits && edits.length === 1) {
+    const single = asRecord(edits[0]);
+    if (single) {
+      return {
+        oldString: bounded(single.Target ?? single.TargetContent),
+        newString: bounded(single.Replacement ?? single.ReplacementContent),
+      };
+    }
+  }
+  return {};
+}
+
+export function mapAgyToolDetail(
+  name: string,
+  args: Record<string, unknown>,
+  output?: string,
+): ProviderToolCallDetail {
+  const boundedOutput = bounded(output, OUTPUT_LIMIT);
+
+  switch (name) {
+    case "run_command": {
+      const command = bounded(args.CommandLine, OUTPUT_LIMIT);
+      if (command !== undefined) {
+        const cwd = bounded(args.Cwd, PATH_LIMIT);
+        return {
+          type: "shell",
+          command,
+          ...(cwd ? { cwd } : {}),
+          ...(boundedOutput !== undefined ? { output: boundedOutput } : {}),
+        };
+      }
+      break;
+    }
+    case "read_file":
+    case "view_file": {
+      const filePath = bounded(args.Path ?? args.AbsolutePath, PATH_LIMIT);
+      if (filePath) {
+        const startLine = asCount(args.StartLine);
+        const endLine = asCount(args.EndLine);
+        const limit =
+          startLine !== undefined && endLine !== undefined && endLine >= startLine
+            ? endLine - startLine + 1
+            : endLine;
+        return {
+          type: "read",
+          filePath,
+          ...(boundedOutput !== undefined ? { content: boundedOutput } : {}),
+          ...(startLine !== undefined ? { offset: startLine } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        };
+      }
+      break;
+    }
+    case "edit_file":
+    case "replace_file_content":
+    case "multi_replace_file_content": {
+      const filePath = bounded(args.Path ?? args.TargetFile, PATH_LIMIT);
+      if (filePath) {
+        const { oldString, newString } = extractEditFields(args);
+        return {
+          type: "edit",
+          filePath,
+          ...(oldString !== undefined ? { oldString } : {}),
+          ...(newString !== undefined ? { newString } : {}),
+        };
+      }
+      break;
+    }
+    case "write_file":
+    case "write_to_file": {
+      const filePath = bounded(args.Path ?? args.TargetFile, PATH_LIMIT);
+      if (filePath) {
+        const content = bounded(args.Content ?? args.CodeContent, OUTPUT_LIMIT);
+        return {
+          type: "write",
+          filePath,
+          ...(content !== undefined ? { content } : {}),
+        };
+      }
+      break;
+    }
+  }
+
+  return {
+    type: "unknown",
+    input: genericInput(args),
+    output: boundedOutput ?? null,
+  };
+}
+
+const USER_REQUEST_TAG = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g;
+const STRIPPED_USER_ENVELOPE = /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/g;
+
+/**
+ * Strip Antigravity's internal `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, and `<USER_SETTINGS_CHANGE>`
+ * XML wrappers from `USER_INPUT.content` so chat timelines show only the user's actual prompt text.
+ */
+export function cleanAgyUserContent(content: string): string {
+  const requests = [...content.matchAll(USER_REQUEST_TAG)];
+  if (requests.length > 0) {
+    return requests
+      .map((match) => (match[1] ?? "").trim())
+      .filter((part) => part.length > 0)
+      .join("\n\n");
+  }
+  return content.replace(STRIPPED_USER_ENVELOPE, "").trim();
+}
+
+interface PendingAgyTool {
+  position: number;
+  itemId: string;
+  call: AgyToolCall;
+}
+
+/**
+ * Convert parsed Antigravity entries into Paseo `ProviderTimelineItem`s.
+ *
+ * Pairing rule (verified against real Antigravity JSONL):
+ * `PLANNER_RESPONSE` emits `N` `tool_calls` with no `tool_call_id`; the subsequent `N` `GENERIC`
+ * entries carry their execution results in strict positional FIFO order (with any intervening
+ * `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
+ */
+export function mapAgyEntriesToProviderItems(
+  entries: readonly AgyEntry[],
+  namespace: string,
+): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
+  const items: ProviderTimelineItem[] = [];
+  const timestamps: Record<string, string> = {};
+  const pendingQueue: PendingAgyTool[] = [];
+
+  for (const entry of entries) {
+    const id = (kind: string, index?: number) =>
+      index === undefined
+        ? `${namespace}:${JSON.stringify([entry.stepIndex, kind])}`
+        : `${namespace}:${JSON.stringify([entry.stepIndex, kind, index])}`;
+
+    const emit = (item: ProviderTimelineItem) => {
+      if (entry.createdAt) timestamps[item.id] = entry.createdAt;
+      items.push(item);
+    };
+
+    switch (entry.type) {
+      case "USER_INPUT": {
+        const cleaned = cleanAgyUserContent(entry.content);
+        const mediaFallback =
+          !cleaned && entry.media?.length
+            ? entry.media.length === 1
+              ? "[Attached image]"
+              : `[Attached ${entry.media.length} images]`
+            : undefined;
+        const text = bounded(cleaned || mediaFallback, TEXT_LIMIT);
+        if (text) {
+          emit({
+            type: "user_message",
+            id: id("user"),
+            messageId: String(entry.stepIndex),
+            text,
+          });
+        }
+        break;
+      }
+      case "PLANNER_RESPONSE": {
+        if (entry.thinking) {
+          const text = bounded(entry.thinking, TEXT_LIMIT);
+          if (text) emit({ type: "reasoning", id: id("thinking"), text });
+        }
+        if (entry.content) {
+          const text = bounded(entry.content, TEXT_LIMIT);
+          if (text) {
+            emit({
+              type: "assistant_message",
+              id: id("text"),
+              messageId: String(entry.stepIndex),
+              text,
+            });
+          }
+        }
+        entry.toolCalls.forEach((call, idx) => {
+          const itemId = id("tool", idx);
+          const position = items.length;
+          pendingQueue.push({ position, itemId, call });
+          emit({
+            type: "tool_call",
+            id: itemId,
+            callId: itemId,
+            name: bounded(call.name, 256) ?? "tool",
+            detail: mapAgyToolDetail(call.name, call.args),
+            status: "running",
+            error: null,
+          });
+        });
+        if (entry.error) {
+          const message = bounded(entry.error, ERROR_LIMIT);
+          if (message) emit({ type: "error", id: id("error"), message });
+        }
+        break;
+      }
+      case "GENERIC": {
+        const pending = pendingQueue.shift();
+        const isFailed = entry.status === "ERROR" || Boolean(entry.error);
+        const isRunning = !isFailed && entry.status === "RUNNING";
+        const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;
+
+        if (pending) {
+          const base = {
+            type: "tool_call" as const,
+            id: pending.itemId,
+            callId: pending.itemId,
+            name: bounded(pending.call.name, 256) ?? "tool",
+            detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content),
+          };
+          const updated: ToolItem = isFailed
+            ? { ...base, status: "failed", error: errorText }
+            : isRunning
+              ? { ...base, status: "running", error: null }
+              : { ...base, status: "completed", error: null };
+          items[pending.position] = updated;
+        } else {
+          // Orphan GENERIC result (e.g. truncated head): preserve defensively without crashing.
+          const itemId = id("tool-result");
+          const base = {
+            type: "tool_call" as const,
+            id: itemId,
+            callId: itemId,
+            name: "tool",
+            detail: { type: "unknown" as const, input: null, output: bounded(entry.content, OUTPUT_LIMIT) ?? null },
+          };
+          const item: ToolItem = isFailed
+            ? { ...base, status: "failed", error: errorText }
+            : isRunning
+              ? { ...base, status: "running", error: null }
+              : { ...base, status: "completed", error: null };
+          emit(item);
+        }
+        break;
+      }
+      case "ERROR_MESSAGE": {
+        const message = bounded(entry.error, ERROR_LIMIT);
+        if (message) emit({ type: "error", id: id("error"), message });
+        break;
+      }
+    }
+  }
+
+  return { items, timestamps };
+}

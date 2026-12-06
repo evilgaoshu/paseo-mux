@@ -5,6 +5,7 @@ import { realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
 import { HerdrError } from "./herdr/client.js";
 import { attachCommand, paneReadCommand } from "./herdr-commands.js";
+import { supportsApprovals } from "./approvals.js";
 import {
   AgentInfoResultSchema,
   AgentStartedResultSchema,
@@ -142,12 +143,24 @@ export async function launchAgent(
   const call = (method: string, params?: Record<string, unknown>) => deps.request(method, params, { signal });
   const resources = (): Resources | undefined => (created ? { ...created, ...(agentName ? { agentName } : {}) } : undefined);
   const herdrSession = deps.herdrSession ?? null;
+  const backendAttach = (paneId: string, name: string): string => {
+    if (paneId.startsWith("hc:")) return `herdr-core attach ${paneId.slice(3)}`;
+    if (paneId.startsWith("tmux:")) return `tmux attach-session ; select-pane -t ${paneId.slice(5)}`;
+    if (paneId.startsWith("rex:")) return `rex --autostart=false block focus ${paneId.slice(4)}`;
+    return attachCommand(herdrSession, name);
+  };
+  const backendRead = (paneId: string): string => {
+    if (paneId.startsWith("hc:")) return `herdr-core read ${paneId.slice(3)}`;
+    if (paneId.startsWith("tmux:")) return `tmux capture-pane -p -t ${paneId.slice(5)}`;
+    if (paneId.startsWith("rex:")) return `rex --autostart=false capture -b ${paneId.slice(4)}`;
+    return paneReadCommand(herdrSession, paneId);
+  };
   const where = (code?: LaunchError["code"]): string => {
     if (!created) return "";
     const base = `Herdr workspace ${created.workspaceId}, tab ${created.tabId}, pane ${created.paneId}`;
     // After an exit (or a dead Herdr) the named agent is gone, so only the pane can still be inspected.
-    if (code === "exited" || code === "unreachable") return `${base}; inspect the pane with: ${paneReadCommand(herdrSession, created.paneId)}`;
-    return agentName ? `${base}; attach with: ${attachCommand(herdrSession, agentName)}` : base;
+    if (code === "exited" || code === "unreachable") return `${base}; inspect the pane with: ${backendRead(created.paneId)}`;
+    return agentName ? `${base}; attach with: ${backendAttach(created.paneId, agentName)}` : base;
   };
   const fail = (code: LaunchError["code"], message: string): LaunchError => {
     const place = where(code);
@@ -335,6 +348,7 @@ export async function launchAgent(
     let agentEverSet = false;
     let ghostSince: number | null = null;
 
+    const allowBlocked = supportsApprovals(adapter);
     const readyOf = (info: AgentInfo): boolean =>
       info.agent === kind && info.interactive_ready && (info.agent_status === "idle" || info.agent_status === "done");
     const resultOf = (info: AgentInfo): LaunchResult => ({
@@ -384,6 +398,7 @@ export async function launchAgent(
           throw fail("not_ready", `Herdr detected agent "${byName.agent}" in the pane instead of "${kind}"`);
         }
         if (byName.agent_status === "blocked") {
+          if (allowBlocked && byName.agent === kind) return resultOf(byName);
           throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
         }
         if (readyOf(byName)) return resultOf(byName);
@@ -438,6 +453,7 @@ export async function launchAgent(
             agentEverSet = true;
             if (readyOf(byPane)) return resultOf(byPane);
             if (byPane.agent_status === "blocked") {
+              if (allowBlocked) return resultOf(byPane);
               throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
             }
           }

@@ -2,27 +2,28 @@
 
 For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md).
 
-Version `v0.2.0-alpha.1` connects Paseo to Pi and other agents in Herdr panes. Pi supplies the session transcript and loads the input companion. Generic uses Herdr for pane output and prompt delivery. The plugin can ask Herdr to launch Pi, and Herdr owns the terminal and process.
+Version `v0.2.0-alpha.1` (branch `feat/multi-agent-adapters`) connects Paseo to Pi, Claude Code, Codex, Antigravity (`agy`), and other agents running in **`herdr-core` (`hc`), Rex, and/or tmux** panes simultaneously (`backendMode: "auto" | "herdr-core" | "rex" | "tmux"`, default `"auto"`). Dedicated adapters read each agent's local JSONL transcript (for timeline, context window usage, read-only model/thinking display, and slash commands); Pi also loads an in-process input companion for live config, steer, and abort, while Tier-2 adapters (`claude`, `codex`, `agy`) and `generic` use the active backend (`agent.prompt`, `pane.send_text`, `pane.send_keys`) for prompt delivery, mid-turn steering (`prompt.steer`), native remote `[Allow]`/`[Deny]` approval cards (`harness/tui-approvals.ts`), and Stop. `herdr-core`, Rex, or tmux owns every terminal and process.
 
 ```
 Paseo daemon
- ├─ client bundle (index.client.tsx): Herdr screen, settings, composer pill, timeline row
- └─ server bundle (index.server.ts): providers "herdr-pi" and "herdr-generic", management RPCs, hooks
-        │  seam 2: Herdr socket (one JSON request per connection; events.subscribe stream)
-        ▼
-     Herdr ── pane ── Pi process
-        │                 │  seam 3: <tmpdir>/pi-input-<pid>/sock  (JSON line per request)
-        │                 └─ input companion (harness-extension/pi.ts)
-        └─ session file (JSONL) ◀── tailed by the server (FileTail)
+ ├─ client bundle (index.client.tsx): Herdr screen ([herdr-core]/[Rex]/[tmux] badges, Show shells toggle), settings (backendMode, hc socket, rex bin), Reconnect + model composer pills, timeline row
+ └─ server bundle (index.server.ts): providers "herdr-pi", "herdr-claude", "herdr-codex", "herdr-agy", "herdr-generic", management RPCs, hooks
+        │  seam 2: CompositeBackendClient (server/backend/composite.ts + observer.ts)
+        ├──▶ HerdrCoreClient (server/herdr-core/client.ts, JSON-RPC 2.0 NDJSON, prefix "hc:")      ──▶ herdr-core PTYs
+        ├──▶ RexClient (server/rex/client.ts + observer.ts, --autostart=false CLI/NDJSON, "rex:")  ──▶ Rex terminal blocks
+        └──▶ TmuxClient (server/tmux/client.ts + observer.ts, IDs prefixed "tmux:")                ──▶ tmux panes
+               │                 │  seam 3 (Pi only): <tmpdir>/pi-input-<pid>/sock  (JSON line per request)
+               │                 └─ input companion (harness-extension/pi.ts)
+               └─ session files (JSONL) ◀── tailed by the server (FileTail / openJsonlTranscript)
 ```
 
 ## The three seams
 
 | Seam | Direction | What crosses it | Code |
 |---|---|---|---|
-| 1. Paseo plugin API (`@getpaseo/plugin`) | Paseo ⇄ plugin | Provider protocol events, settings, RPCs, lifecycle hooks, client screens | `index.server.ts`, `index.client.tsx`, `server/provider.ts`, `server/rpc.ts`, `shared/rpc.ts` |
-| 2. Herdr socket | server → Herdr | `ping`, `agent.list`, `agent.start`, `pane.list`, `pane.process_info`, `pane.send_keys`, `workspace.list` / `workspace.create`, `tab.list` / `tab.create`, `integration.list`, `events.subscribe` | `server/herdr/client.ts`, `server/herdr/schema.ts`, `server/herdr/target.ts`, `server/herdr/socket-path.ts` |
-| 3. Pi input companion | server → Pi process | `inspect`, `submit`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
+| 1. Paseo plugin API (`@getpaseo/plugin`) | Paseo ⇄ plugin | Provider protocol events (`prompt.steer`, `session.usage`, `session.commands`, `permission.requested`, `session.can_stop_runtime`), settings, RPCs, lifecycle hooks, client screens | `index.server.ts`, `index.client.tsx`, `server/provider.ts`, `server/rpc.ts`, `shared/rpc.ts` |
+| 2. Pane backend (`herdr-core` + Rex + tmux composite) | server → `herdr-core` / Rex / tmux | `ping`, `agent.list`, `agent.start`, `agent.prompt` (with `allowWorking` for steer), `pane.list`, `pane.process_info`, `pane.send_text`, `pane.send_keys`, `workspace.list` / `workspace.create`, `tab.list` / `tab.create`, `integration.list`, `events.subscribe` | `server/backend/composite.ts`, `server/backend/observer.ts`, `server/herdr-core/*`, `server/rex/*`, `server/tmux/*` |
+| 3. Pi input companion | server → Pi process | `inspect`, `submit`, `steer`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
 
 The Herdr socket uses a fresh connection per request. The timeout is 5 s for standard requests and 15 s for `agent.prompt`. The event subscription reconnects with backoff and reports gaps. Pi requests also use a fresh connection. The protocol checks a nonce, process identity, session reference and companion generation. A write whose outcome is unclear is reported as `uncertain` and is never retried.
 
@@ -51,10 +52,18 @@ The Herdr socket uses a fresh connection per request. The timeout is 5 s for sta
 | `bound-sessions.ts`, `pane-claims.ts` | Registry of bound chats awaiting `herdr.chat.ready`; one active chat per terminal. |
 | `host.ts` | `PaseoHost`: keeps the Paseo API handle captured from a lifecycle hook, for answering permissions. |
 | `herdr-commands.ts` | Builds `herdr agent attach` and `pane read` commands. |
-| `herdr/` | The Herdr seam: `client.ts` (requests, subscription, `checkHerdrStatus`, `MIN_HERDR_VERSION`), `schema.ts` (zod wire schemas), `target.ts` (settings and environment to a target; `TargetReadiness`, auto-start), `socket-path.ts`, `targets.ts` (`listPaneTargets`). |
-| `harness/` | The adapter contract and routing. `types.ts` (`HarnessAdapter`), `registry.ts` (the registered list of Pi and Generic), `resolve.ts` (kind to adapter), `process-identity.ts` (`processInstanceId`: pid plus start time). |
-| `harness/pi/` | The Pi adapter: `adapter.ts`, `input.ts` (companion client), `transcript.ts` and `to-provider-items.ts` (session file to timeline), `session-path.ts` (path and exact ID resolution), `forks.ts`, `companion-install.ts`, and `companion-hash.ts` (generated). |
-| `harness/generic/` | The generic adapter for any Herdr-detected kind without a dedicated adapter: `adapter.ts` (`agent.prompt` submit, shell refusal, identity), `screen.ts` (completed-turn screen samples and an in-memory prompt ledger). |
+| `backend/` | Multi-backend composite seam: `composite.ts` (`PaneBackendClient`, `createCompositeBackend`, `isHerdrCoreBackendId`, `isRexBackendId`, `isTmuxBackendId`, simultaneous `herdr-core` + Rex + tmux list merging, live PID / `(pid, tty)` deduplication preferring `herdr-core` > `rex` > `tmux`, `hc:`/`rex:`/`tmux:` prefix routing, creation fallback `herdr-core` → `rex` → `tmux`, `checkHealth()`), `observer.ts` (`mergeSubscriptions` multiplexing multiple `HerdrSubscription` streams). |
+| `herdr/` | Shared backend protocol schemas & status helper (`schema.ts` zod wire schemas, `client.ts` `checkHerdrStatus` & `HerdrError`, `targets.ts` `listPaneTargets`). The legacy Herdr daemon client is no longer instantiated in runtime. |
+| `herdr-core/` | The `herdr-core` (`hc`) backend seam implementing `PaneBackendClient`: `client.ts` (`createHerdrCoreClient`, native JSON-RPC 2.0 NDJSON over Unix socket, `hello { generation: 1 }`, `terminal.*`, `doc.get`, human workspace/tab label parsing, `allowWorking` steer support, live `events.subscribe` translation), `ids.ts` (`hc:` namespace helpers & safe `hcAttachArgs`), `session-resolve.ts` (3-layer session ref resolution: hook file → foreground `argv` flags → `terminals.json` `resume.words`). |
+| `rex/` | The Superlogical Rex backend seam implementing `PaneBackendClient`: `client.ts` (`createRexClient`, strict `--autostart=false` + `REX_AUTOSTART=0`, Perl `(R)?ex` rejection, exit-code-4 server-stopped handling, OSC 7501 `program_status`, 4-layer session ref resolution via `$REX_BLOCK` hook / argv / Claude PID / OSC 7577), `observer.ts` (`rex events --all --json` push NDJSON stream), `ids.ts` (`rex:` namespace helpers & safe `rexFocusArgs`), `hooks.ts` (`~/.local/state/paseo4herdr/rex-sessions/`). |
+| `tmux/` | The tmux backend seam implementing `PaneBackendClient`: `client.ts` (`createTmuxClient`, `TmuxClient`, pre-validated `agent.prompt` with `allowWorking` steer support), `observer.ts` (`createTmuxObserver` polling stream), `ids.ts` (`tmux:` namespace helpers and injection-safe `tmuxAttachArgs`/`tmuxAttachCommand`), `process.ts` (`/proc` + `ps` foreground inspection), `detect.ts` (agent occupant & screen status detection + `TmuxStateTracker`), `hooks.ts` (optional lightweight session-ID hook state store). |
+| `harness/` | The adapter contract and routing. `types.ts` (`HarnessAdapter`, `PromptDeliveryContext`, `SessionRefTiming`, `TranscriptLineFolder`), `registry.ts` (Pi, Claude Code, Codex, Antigravity, Generic), `resolve.ts` (kind to adapter), `jsonl-tail.ts` (`openJsonlTranscript`, `parseJsonlRecords`), `process-identity.ts` (`processInstanceId`: pid plus start time), `tui-approvals.ts` (native Paseo remote `[Allow]`/`[Deny]` approval cards for `blocked` Tier-2 TUI panes). |
+| `harness/pi/` | Tier-1 Pi adapter (`herdr-pi`, `nativeKinds: ["pi"]`, `herdrIntegration: "pi"`): `adapter.ts`, `input.ts` (companion client), `transcript.ts`, `to-provider-items.ts`, `session-path.ts`, `forks.ts`, `companion-install.ts`, `companion-hash.ts` (generated). |
+| `harness/claude/` | Tier-2 Claude Code adapter (`herdr-claude`, `nativeKinds: ["claude"]`, `herdrIntegration: "claude"`, `sessionRefTiming: "lazy"`): `adapter.ts`, `paths.ts` (`kind: "id"` resolution under `$CLAUDE_CONFIG_DIR/projects/`), `transcript.ts`, `to-provider-items.ts`, `activity.ts`. |
+| `harness/codex/` | Tier-2 Codex adapter (`herdr-codex`, `nativeKinds: ["codex"]`, `herdrIntegration: "codex"`, `sessionRefTiming: "lazy"`): `adapter.ts`, `paths.ts` (bounded newest-first rollout scan under `$CODEX_HOME/sessions/` + `archived_sessions/`), `transcript.ts`, `to-provider-items.ts`, `activity.ts`. |
+| `harness/agy/` | Tier-2 Antigravity adapter (`herdr-agy`, `nativeKinds: ["agy"]`, `herdrIntegration: "antigravity-cli"`, `sessionRefTiming: "lazy"`): `adapter.ts`, `paths.ts` (`$AGY_DATA_DIR/brain/<id>/.system_generated/logs/transcript_full.jsonl` with `transcript.jsonl` fallback), `transcript.ts`, `to-provider-items.ts` (FIFO `PLANNER_RESPONSE`/`GENERIC` pairing), `activity.ts`. |
+| `harness/generic/` | Tier-3 generic adapter (`herdr-generic`, `nativeKinds: "any"`) for any Herdr-detected kind without a dedicated adapter: `adapter.ts` (`agent.prompt` submit, shell refusal, identity), `screen.ts` (completed-turn screen samples and an in-memory prompt ledger). |
+| `paseo-usage-guard.ts` | Read-only check of `$PASEO_HOME/config.json` verifying `daemon.usage.enabled === false`, surfaced in `herdr.diagnostics` and `herdr.overview` (`paseoUsageGuard`). |
 
 ### `plugin/client/` and `plugin/index.client.tsx`
 
@@ -77,7 +86,7 @@ Code imported by both server and client: `rpc.ts` (RPC contracts and wire types 
 
 `harness-extension/pi.ts` is a single self-contained extension copied into Pi's extensions directory. It runs in the Pi TUI. The plugin server uses the socket protocol and does not load Pi at runtime.
 
-`scripts/install-pi-companion.mjs` installs, updates and removes it; `scripts/sync-companion-hash.mjs` regenerates `server/harness/pi/companion-hash.ts`. `paseo-plugin.json` runs the installer as the plugin's build step.
+`scripts/install-pi-companion.mjs` installs, updates and removes the Pi input companion; `scripts/install-tmux-hooks.mjs` installs, inspects, or removes optional lightweight session-ID hooks for Claude, Codex, Antigravity, and Pi when running in `herdr-core` (`HC_TERMINAL_ID`) or `tmux` (`TMUX_PANE`) (no-ops when `HERDR_ENV=1`); `scripts/sync-companion-hash.mjs` regenerates `server/harness/pi/companion-hash.ts`. `paseo-plugin.json` runs the Pi installer as the plugin's build step.
 
 ### Tests: `plugin/test/`
 
@@ -87,7 +96,7 @@ Vitest. `fake-herdr.ts` is an in-process fake of Herdr's JSON API over a real Un
 
 Everything harness-specific sits behind `HarnessAdapter` (`server/harness/types.ts`): which Herdr agent kinds it claims, how to launch and resume it, how to find and read its transcript, how to submit a prompt, interrupt, read configuration, and read and resolve approvals. Optional members (`launch`, `readConfig`, `snapshotApprovals`, `findForks`, and so on) switch features on and off per adapter. The neutral modules (`session`, `live-session`, `turns`, `prompt`, `approvals`, `config`, `launch`, `restart`) call only this interface.
 
-`resolve.ts` maps a Herdr agent kind to an adapter for new work (`select`) and validates an existing binding (`adapterAcceptsKind`). The Pi adapter claims Herdr kind `pi`. Generic is the `"any"` fallback for other detected agents. A disabled Pi adapter still reserves its kind. The contract has a pane-bound binding mode (`binding: "pane"`), a status-based turn-evidence mode (`turnEvidence: "status"`) and a fallback adapter kind (`nativeKinds: "any"`); `listPaneTargets` is the single place that decides which panes can be bound. An adapter that serves several kinds can give per-kind Stop keys with the optional `interruptKeysFor(kind)`; an empty list refuses Stop. `listPaneTargets` adds `pane.list` plain-shell panes (synthetic entries with `agent: null`, status `unknown`, label "shell (runs as commands)") only when called with `includeShells`, which only a binding with `allowShell` does; the default listing is `agent.list` alone.
+`resolve.ts` maps a Herdr agent kind to an adapter for new work (`select`) and validates an existing binding (`adapterAcceptsKind`). Dedicated adapters claim their Herdr kinds (`pi`, `claude`, `codex`, `agy`); Generic is the `"any"` fallback for other detected agents. A disabled dedicated adapter still reserves its kind in the live runtime (`enablePi`, `enableClaude`, `enableCodex`, `enableAgy` in `shared/settings.ts`). Native-ref adapters whose Herdr hook populates `agent_session` lazily on turn 1 (`sessionRefTiming: "lazy"`, used by `agy`, `codex`, and `claude`) open active in status-evidence mode, allow turn-1 prompts, adopt and persist the first non-null `agent_session` without freezing, attach their transcript reader lazily, and graduate to `"transcript"` mode once idle. Core neutrality (zero imports or hardcoded IDs for specific agents in `index.server.ts`, `server/*.ts`, and `server/harness/{types,resolve,jsonl-tail,process-identity}.ts`) is enforced by `test/core-is-neutral.test.ts`. The contract also has a pane-bound binding mode (`binding: "pane"`), a status-based turn-evidence mode (`turnEvidence: "status"`) and a fallback adapter kind (`nativeKinds: "any"`); `listPaneTargets` is the single place that decides which panes can be bound. An adapter that serves several kinds can give per-kind Stop keys with the optional `interruptKeysFor(kind)`; an empty list refuses Stop. `listPaneTargets` adds `pane.list` plain-shell panes (synthetic entries with `agent: null`, status `unknown`, label "shell (runs as commands)") only when called with `includeShells`, which only a binding with `allowShell` does; the default listing is `agent.list` alone.
 
 ### The generic adapter
 
@@ -167,7 +176,7 @@ npx vitest run test/<file>.test.ts
 
 `npm run typecheck` runs `tsc --noEmit` and `tsc --noEmit -p tsconfig.client.json`.
 
-To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plugin`, then `npm run install:pi-companion` (directory installs don't run the build step), then `paseo plugin logs herdr-harness` while you exercise it.
+To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plugin`, then `npm run install:pi-companion` (directory installs don't run the build step), then `paseo plugin logs paseo-mux` while you exercise it.
 
 ## Conventions
 

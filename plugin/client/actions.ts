@@ -33,14 +33,59 @@ export type NewAgentResult =
   | { agentId: null; workspaceId: string; note: null }
   | { agentId: null; note: string };
 
+const TMUX_PANE_RE = /^%\d+$/;
+const TMUX_SESSION_RE = /^(?:\$\d+|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
+const HC_ADDR_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+
+/** Safe argv to attach to a tmux pane when `terminalId` starts with `tmux:`. Returns null on invalid IDs. */
+export function tmuxClientAttachSpec(terminalId: string, workspaceId?: string): AttachSpec | null {
+  const rawPane = terminalId.startsWith("tmux:") ? terminalId.slice(5) : terminalId;
+  if (!TMUX_PANE_RE.test(rawPane)) return null;
+  const rawWsCandidate = workspaceId?.startsWith("tmux:ws:")
+    ? workspaceId.slice(8)
+    : workspaceId?.startsWith("tmux:")
+      ? workspaceId.slice(5)
+      : null;
+  const rawWs = rawWsCandidate && TMUX_SESSION_RE.test(rawWsCandidate) ? rawWsCandidate : null;
+  const args = rawWs ? ["attach-session", "-t", rawWs] : ["attach-session"];
+  args.push(";", "select-pane", "-t", rawPane);
+  return { command: "tmux", args };
+}
+
+/** Safe argv to attach to a `herdr-core` terminal (`herdr-core attach <addr>`). Returns null on invalid addresses. */
+export function herdrCoreClientAttachSpec(terminalId: string): AttachSpec | null {
+  const raw = terminalId.startsWith("hc:") ? terminalId.slice(3) : terminalId;
+  if (!raw || raw.includes("..") || !HC_ADDR_RE.test(raw)) return null;
+  return { command: "herdr-core", args: ["attach", raw] };
+}
+
 /**
- * Open a Herdr pane as a Paseo terminal in the workspace for `cwd`: a terminal running the herdr attach command with no
- * shell. Returns the Paseo workspace to navigate to.
+ * Open a Herdr, herdr-core, or tmux pane as a Paseo terminal in the workspace for `cwd`: a terminal running the attach
+ * command without a shell. Returns the Paseo workspace to navigate to.
  */
-export async function openHerdrTerminal(paseo: Paseo, target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string }): Promise<string> {
-  if (!target.attach || !target.cwd) throw new Error("This pane can't be opened as a terminal here: the daemon could not find the herdr command, or the pane has no folder");
+export async function openHerdrTerminal(
+  paseo: Paseo,
+  target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string; terminalId?: string; workspaceId?: string },
+): Promise<string> {
+  const isRex = Boolean(target.terminalId?.startsWith("rex:"));
+  if (isRex) {
+    throw new Error("Rex panes don't support interactive CLI terminal attach; open the pane in your Rex app or chat with the agent directly here.");
+  }
+  const isHc = Boolean(target.terminalId?.startsWith("hc:"));
+  const isTmux = Boolean(target.terminalId?.startsWith("tmux:"));
+  const attach =
+    target.attach ??
+    (isHc && target.terminalId
+      ? herdrCoreClientAttachSpec(target.terminalId)
+      : isTmux && target.terminalId
+        ? tmuxClientAttachSpec(target.terminalId, target.workspaceId)
+        : null);
+  if (!attach || !target.cwd) {
+    const cli = isHc ? "herdr-core" : isTmux ? "tmux" : "terminal";
+    throw new Error(`This pane can't be opened as a terminal here: the daemon could not find the ${cli} command, or the pane has no folder`);
+  }
   const workspace = await paseo.workspaces.open(target.cwd);
-  await workspace.terminals.create({ name: target.name, command: target.attach.command, args: target.attach.args });
+  await workspace.terminals.create({ name: target.name, command: attach.command, args: attach.args });
   return workspace.id;
 }
 
@@ -73,9 +118,12 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
   const cwd = pane.cwd ?? fallbackCwd;
   if (!pane.shellInput || !cwd) {
     // No chat can type into the shell, so show the pane itself as a Paseo terminal the user can type in.
-    if (cwd && pane.attach) {
+    const isHc = pane.terminalId.startsWith("hc:");
+    const isTmux = pane.terminalId.startsWith("tmux:");
+    if (cwd && (pane.attach || isHc || isTmux)) {
+      const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Herdr";
       try {
-        return { agentId: null, workspaceId: await openHerdrTerminal(paseo, { cwd, attach: pane.attach, name: `Herdr: ${title}` }), note: null };
+        return { agentId: null, workspaceId: await openHerdrTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
       } catch (error) {
         throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
       }
@@ -91,6 +139,40 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
   } catch (error) {
     throw new Error(`Opened a new terminal in ${title}, but couldn't attach a chat to it: ${errorMessage(error)}`);
   }
+}
+
+/**
+ * Start a dedicated coding agent (`herdr-agy`, `herdr-claude`, `herdr-codex`, `herdr-pi`) in `folder`
+ * through Paseo's native `agents.create` launch path, so the daemon spawns the agent on the active
+ * backend (`herdr-core` / Rex / `tmux`) and binds a live chat to it.
+ */
+export async function launchHerdrAgent(
+  paseo: Paseo,
+  folder: string,
+  provider: string,
+  options: {
+    title?: string;
+    /** Asks the daemon for the absolute form of a `~` path (the client can't know the daemon's home). */
+    resolve?: (folder: string) => Promise<string | null>;
+  } = {},
+): Promise<NewAgentResult> {
+  const invalid = validateFolder(folder);
+  if (invalid) throw new Error(invalid);
+  let cwd = folder.trim();
+  if (needsHomeExpansion(cwd)) {
+    const resolved = options.resolve ? await options.resolve(cwd) : null;
+    if (!resolved) throw new Error("Enter an absolute folder path");
+    cwd = resolved;
+  }
+  const baseName = cwd.split(/[\\/]+/).filter(Boolean).at(-1) ?? cwd;
+  const workspace = await paseo.workspaces.open(cwd);
+  const chat = await workspace.agents.create({
+    title: options.title?.trim() || baseName,
+    config: {
+      provider: `${provider}/${NATIVE_DEFAULT_MODEL}`,
+    },
+  });
+  return { agentId: chat.id, note: null };
 }
 
 /**

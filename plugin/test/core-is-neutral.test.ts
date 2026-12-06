@@ -1,12 +1,20 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../server/herdr/schema.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "../server/binding.js";
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
 import { HerdrHarnessSession } from "../server/session.js";
+import { registerManagementRpcs } from "../server/rpc.js";
+import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
+import { FakeHerdr } from "./fake-herdr.js";
 
 const config: ProviderSessionConfig = {
   cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true,
@@ -213,6 +221,250 @@ describe("neutral core", () => {
       input: { type: "message", content: [{ type: "text", text: "hello" }] },
     });
     expect(events.some((event) => event.type === "session.prompt_result" && event.result.type === "failed")).toBe(true);
+  });
+
+  it("core server files never import or hardcode pi, claude, codex, or agy", async () => {
+    const pluginRoot = fileURLToPath(new URL("..", import.meta.url));
+    const serverDir = join(pluginRoot, "server");
+    const harnessDir = join(serverDir, "harness");
+    const serverFiles = (await readdir(serverDir))
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => join(serverDir, name));
+    const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts"]
+      .map((name) => join(harnessDir, name));
+    const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles];
+
+    const forbiddenPatterns = [
+      /from\s+["'][^"']*harness\/(?:pi|claude|codex|agy)\b/,
+      /\b(?:piAdapter|claudeAdapter|codexAdapter|agyAdapter|piCompanionInstallStatus|piAgentDir)\b/,
+      /\b(?:adapterId|adapter\.id|harness)\s*===?\s*["'](?:pi|claude|codex|agy)["']/,
+    ];
+
+    for (const file of checkedFiles) {
+      const source = await readFile(file, "utf8");
+      for (const pattern of forbiddenPatterns) {
+        expect(source, `${file} must stay harness-neutral (matched ${pattern})`).not.toMatch(pattern);
+      }
+    }
+  });
+
+  it("herdrSettings exposes per-adapter toggles defaulting to true and isHarnessEnabled evaluates settingKey", () => {
+    const defaults = herdrSettings.schema.parse({});
+    expect(defaults).toMatchObject({ enablePi: true, enableClaude: true, enableCodex: true, enableAgy: true });
+    expect(isHarnessEnabled(defaults, "enablePi")).toBe(true);
+    expect(isHarnessEnabled(defaults, "enableClaude")).toBe(true);
+    expect(isHarnessEnabled(defaults, "enableCodex")).toBe(true);
+    expect(isHarnessEnabled(defaults, "enableAgy")).toBe(true);
+    expect(isHarnessEnabled(defaults, undefined)).toBe(true);
+
+    const custom = herdrSettings.schema.parse({ enableClaude: false, enableAgy: false });
+    expect(isHarnessEnabled(custom, "enablePi")).toBe(true);
+    expect(isHarnessEnabled(custom, "enableClaude")).toBe(false);
+    expect(isHarnessEnabled(custom, "enableCodex")).toBe(true);
+    expect(isHarnessEnabled(custom, "enableAgy")).toBe(false);
+  });
+
+  it("supports sessionRefTiming='lazy': opens with null ref, prompts turn 1, adopts first ref without freezing, graduates to transcript mode, and freezes on later ref change", async () => {
+    const store = new FakeTranscript();
+    const adapter = {
+      ...makeFakeAdapter(store),
+      sessionRefTiming: "lazy" as const,
+      submitPrompt: async () => ({ type: "accepted" as const }),
+    };
+    let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const events: ProviderEvent[] = [];
+    const binding = bindingOf(currentAgent, adapter, null);
+    expect(binding.sessionRef).toBeNull();
+
+    const session = new HerdrHarnessSession("lazy-1", binding, {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      // 1. Open with null sessionRef stays active (does not freeze) and starts in status evidence mode.
+      await session.open(config, "replay");
+      expect(session.state.outcome).toBe("active");
+      expect(session.state.reader).toBeNull();
+      expect(session.state.tracker.evidenceMode).toBe("status");
+
+      // 2. Prompt #1 succeeds even though binding.sessionRef is still null.
+      await session.prompt({
+        clientMessageId: "c-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "first prompt" }] },
+      });
+      expect(events.some((e) => e.type === "session.prompt_result" && e.result.type === "turn")).toBe(true);
+
+      // 3. Turn 1 triggers lazy agent_session report + transcript write.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-uuid-1" },
+        agent_status: "working",
+        state_change_seq: 2,
+        completion_seq: 0,
+      });
+      store.set([
+        { id: "u1", kind: "user", text: "first prompt" },
+        { id: "a1", kind: "assistant", text: "first reply" },
+      ]);
+      await session.live.reconcile();
+
+      expect(session.state.outcome).toBe("active");
+      expect(session.state.binding.sessionRef).toEqual({ kind: "id", value: "lazy-uuid-1" });
+      expect(session.state.reader).not.toBeNull();
+      // User message was correlated with clientMessageId c-1 while finishing turn 1.
+      const userRow = events.find((e) => e.type === "timeline.item" && e.item.type === "user_message" && e.item.text === "first prompt");
+      expect(userRow && userRow.type === "timeline.item" && userRow.item.type === "user_message" ? userRow.item.clientMessageId : null).toBe("c-1");
+
+      // 4. Turn 1 finishes -> status completion_seq settles turn 1 and tracker graduates to "transcript" mode.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-uuid-1" },
+        agent_status: "idle",
+        state_change_seq: 3,
+        completion_seq: 1,
+      });
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.tracker.evidenceMode).toBe("transcript");
+
+      // 5. A subsequent session ref change MUST still freeze the chat.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-uuid-2" },
+        agent_status: "idle",
+        state_change_seq: 4,
+        completion_seq: 1,
+      });
+      await session.live.reconcile();
+      expect(session.state.outcome).toBe("readonly");
+      expect(events.some((e) => e.type === "session.notice" && e.notice.title === "The native session changed")).toBe(true);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("correlates Turn-1 clientMessageId even when lazy sessionRef, transcript, and turn completion arrive in the same reconcile tick", async () => {
+    const store = new FakeTranscript();
+    const adapter = {
+      ...makeFakeAdapter(store),
+      sessionRefTiming: "lazy" as const,
+      submitPrompt: async () => ({ type: "accepted" as const }),
+    };
+    let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const events: ProviderEvent[] = [];
+    const binding = bindingOf(currentAgent, adapter, null);
+
+    const session = new HerdrHarnessSession("lazy-fast", binding, {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(config, "replay");
+      await session.prompt({
+        clientMessageId: "c-fast",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "fast prompt" }] },
+      });
+
+      // Turn 1 finishes (idle + completion_seq advance) in the EXACT same reconcile tick that agent_session + transcript appear.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-fast-1" },
+        agent_status: "idle",
+        state_change_seq: 2,
+        completion_seq: 1,
+      });
+      store.set([
+        { id: "u1", kind: "user", text: "fast prompt" },
+        { id: "a1", kind: "assistant", text: "fast reply" },
+      ]);
+      await session.live.reconcile();
+
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.pending).toBeNull();
+      expect(session.state.tracker.evidenceMode).toBe("transcript");
+      const userRow = events.find((e) => e.type === "timeline.item" && e.item.type === "user_message" && e.item.text === "fast prompt");
+      expect(userRow && userRow.type === "timeline.item" && userRow.item.type === "user_message" ? userRow.item.clientMessageId : null).toBe("c-fast");
+    } finally {
+      session.close();
+    }
+  });
+
+  it("rpc overview summarizes kind:'id' transcripts via adapter sessionRoots, resolveSessionFile, foldTranscriptLines, and companionStatus", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "neutral-rpc-"));
+    const fake = await FakeHerdr.create();
+    let stop: (() => void) | undefined;
+    try {
+      const file = join(dir, "id-session-99.jsonl");
+      await writeFile(file, [
+        JSON.stringify({ kind: "meta", at: "2026-11-12T10:00:00.000Z", modelName: "anthropic/custom-model" }),
+        JSON.stringify({ kind: "reply", at: "2026-11-12T10:05:00.000Z" }),
+      ].join("\n") + "\n");
+
+      const customAdapter = {
+        ...makeFakeAdapter(),
+        sessionRoots: () => [dir],
+        resolveSessionFile: (ref: { kind: "path" | "id"; value: string }) =>
+          ref.kind === "id" ? join(dir, `${ref.value}.jsonl`) : ref.value,
+        foldTranscriptLines: (prev: { sessionStartedAt: string | null; lastAssistantAt: string | null; lastUserAt: string | null; model: string | null }, lines: Iterable<string>) => {
+          const next = { ...prev };
+          for (const raw of lines) {
+            if (!raw.trim()) continue;
+            const row = JSON.parse(raw) as { kind?: string; at?: string; modelName?: string };
+            if (row.kind === "meta") {
+              next.sessionStartedAt = row.at ?? next.sessionStartedAt;
+              next.model = row.modelName ?? next.model;
+            } else if (row.kind === "reply") {
+              next.lastAssistantAt = row.at ?? next.lastAssistantAt;
+            }
+          }
+          return next;
+        },
+        companionStatus: async () => ({ state: "current" as const, path: join(dir, "ext.ts") }),
+      };
+
+      fake.reply("workspace.list", { type: "workspace_list", workspaces: [{ workspace_id: "w1", number: 1, label: "proj", focused: true, agent_status: "idle" }] });
+      fake.reply("tab.list", { type: "tab_list", tabs: [{ tab_id: "t1", workspace_id: "w1", number: 1, label: "one", focused: true, agent_status: "idle" }] });
+      fake.reply("pane.list", { type: "pane_list", panes: [{ pane_id: "pane-1", terminal_id: "term-1", workspace_id: "w1", tab_id: "t1", focused: true, cwd: "/work", agent_status: "idle", revision: 1 }] });
+      fake.reply("agent.list", { type: "agent_list", agents: [fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "id-session-99" },
+      })] });
+
+      const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
+      stop = registerManagementRpcs({ handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never }, {
+        readTarget: async () => ({ target, piEnabled: true }),
+        ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
+        harnesses: [customAdapter],
+        paseoUsageGuard: async () => ({ configPath: join(dir, "config.json"), usageEnabled: false, safe: true, warning: null }),
+      });
+
+      const overview = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, {
+        paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
+      }));
+      expect(overview.companions).toEqual({ [FAKE_HARNESS_ID]: { state: "current", path: join(dir, "ext.ts") } });
+      expect(overview.workspaces[0]!.tabs[0]!.agents[0]).toMatchObject({
+        model: "anthropic/custom-model",
+        sessionStartedAt: "2026-11-12T10:00:00.000Z",
+        lastAssistantAt: "2026-11-12T10:05:00.000Z",
+        cache: { provider: "anthropic", anchorAt: "2026-11-12T10:05:00.000Z" },
+      });
+    } finally {
+      stop?.();
+      await fake.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

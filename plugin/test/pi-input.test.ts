@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
-import { abortPi, configurePi, inspectPiInput, piInputReachable, submitPiInput } from "../server/harness/pi/input.js";
+import { abortPi, configurePi, inspectPiInput, piInputReachable, steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
 import { cleanupPi, REF, startPi, tempBase, waitFor } from "./pi-fake.js";
 
 afterEach(cleanupPi);
@@ -326,5 +326,41 @@ describe("Pi input companion: generations", () => {
     // The older instance's late shutdown must not remove its replacement's socket.
     first.pi.emit("session_shutdown", { reason: "reload" });
     expect(await piInputReachable(pid, second.deps)).toBe(true);
+  });
+
+  it("steers mid-turn via sendUserMessage({ deliverAs: 'steer' }) while streaming and refuses idle/dialog/draft", async () => {
+    const started = await startPi();
+    const { instanceId } = await started.connect();
+
+    // Idle session rejects steer (must use normal submit).
+    await expect(steerPiInput(pid, REF, instanceId, "steer idle", undefined, started.deps)).resolves.toMatchObject({
+      type: "rejected",
+      message: expect.stringMatching(/idle/),
+    });
+
+    // Working session with open dialog rejects steer.
+    started.pi.idle = false;
+    started.pi.emit("ui_prompt_start");
+    await expect(steerPiInput(pid, REF, instanceId, "steer dialog", undefined, started.deps)).resolves.toMatchObject({
+      type: "rejected",
+      message: expect.stringMatching(/dialog/),
+    });
+    started.pi.emit("ui_prompt_end");
+
+    // Working session with terminal draft rejects steer.
+    started.pi.draft = "unsent draft";
+    await expect(steerPiInput(pid, REF, instanceId, "steer draft", undefined, started.deps)).resolves.toMatchObject({
+      type: "rejected",
+      message: expect.stringMatching(/terminal draft/),
+    });
+    started.pi.draft = "";
+
+    // Working session with clean editor accepts steer immediately via deliverAs: "steer".
+    await expect(steerPiInput(pid, REF, instanceId, "focus on tests", undefined, started.deps)).resolves.toEqual({
+      type: "accepted",
+    });
+    expect(started.pi.sent).toEqual([
+      { text: "focus on tests", options: { expandPromptTemplates: false, deliverAs: "steer" } },
+    ]);
   });
 });

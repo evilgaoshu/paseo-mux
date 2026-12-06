@@ -1,0 +1,169 @@
+import { describe, expect, it } from "vitest";
+import {
+  detectTmuxAgentKind,
+  detectTmuxScreenStatus,
+  stripAnsi,
+  TmuxStateTracker,
+} from "../server/tmux/detect.js";
+import {
+  isTmuxId,
+  parseTmuxPaneId,
+  parseTmuxTabId,
+  parseTmuxWorkspaceId,
+  TMUX_ID_PREFIX,
+  tmuxAttachArgs,
+  tmuxAttachCommand,
+  toTmuxPaneId,
+  toTmuxTabId,
+  toTmuxWorkspaceId,
+} from "../server/tmux/ids.js";
+import {
+  inspectTmuxPaneProcess,
+  parseLinuxProcStat,
+  parsePsTtyOutput,
+} from "../server/tmux/process.js";
+
+describe("tmux ID namespacing & attach helpers", () => {
+  it("namespaces and parses pane, workspace, and tab IDs safely", () => {
+    expect(TMUX_ID_PREFIX).toBe("tmux:");
+    expect(isTmuxId("tmux:%3")).toBe(true);
+    expect(isTmuxId("w1:p1")).toBe(false);
+
+    expect(toTmuxPaneId("%3")).toBe("tmux:%3");
+    expect(toTmuxPaneId("tmux:%3")).toBe("tmux:%3");
+    expect(parseTmuxPaneId("tmux:%3")).toBe("%3");
+    expect(parseTmuxPaneId("%12")).toBe("%12");
+    expect(parseTmuxPaneId("tmux:%3;rm -rf /")).toBeNull();
+    expect(parseTmuxPaneId("w1:p1")).toBeNull();
+
+    expect(toTmuxWorkspaceId("$0")).toBe("tmux:ws:$0");
+    expect(parseTmuxWorkspaceId("tmux:ws:$0")).toBe("$0");
+    expect(parseTmuxWorkspaceId("tmux:ws:bad;cmd")).toBeNull();
+
+    expect(toTmuxTabId("@4")).toBe("tmux:tab:@4");
+    expect(parseTmuxTabId("tmux:tab:@4")).toBe("@4");
+    expect(parseTmuxTabId("tmux:tab:@x")).toBeNull();
+  });
+
+  it("builds safe argv and display command for tmux attach", () => {
+    expect(tmuxAttachArgs("tmux:%3", { workspaceId: "tmux:ws:$1", tabId: "tmux:tab:@2" })).toEqual([
+      "attach-session",
+      "-t",
+      "$1",
+      ";",
+      "select-window",
+      "-t",
+      "@2",
+      ";",
+      "select-pane",
+      "-t",
+      "%3",
+    ]);
+    expect(tmuxAttachArgs("tmux:%7")).toEqual(["attach-session", "-t", "%7", ";", "select-pane", "-t", "%7"]);
+    expect(tmuxAttachCommand("tmux:%3", { workspaceId: "tmux:ws:$1" })).toBe(
+      "tmux attach-session -t '$1' \\; select-pane -t '%3'",
+    );
+    expect(() => tmuxAttachArgs("tmux:%3;evil")).toThrow("Invalid tmux pane id");
+  });
+});
+
+describe("tmux process inspection & agent detection", () => {
+  it("parses Linux /proc/<pid>/stat (including parens/spaces in comm) and resolves foreground group", async () => {
+    const parsed = parseLinuxProcStat("200 (claude (v2)) S 100 200 100 34817 200 4194304 0 0 0 0");
+    expect(parsed).toEqual({ comm: "claude (v2)", pgrp: 200, tpgid: 200 });
+
+    const files: Record<string, string> = {
+      "/proc/100/stat": "100 (zsh) S 1 100 100 34817 200 4194304 0 0 0 0",
+      "/proc/200/stat": "200 (claude) S 100 200 100 34817 200 4194304 0 0 0 0",
+      "/proc/200/cmdline": "claude\0--model\0sonnet\0",
+      "/proc/300/stat": "300 (other) S 1 300 300 0 -1 4194304 0 0 0 0",
+    };
+    const info = await inspectTmuxPaneProcess(
+      { paneId: "tmux:%1", panePid: 100, paneTty: "/dev/pts/1", paneCurrentCommand: "claude", paneCurrentPath: "/repo" },
+      {
+        platform: "linux",
+        readdir: async () => ["100", "200", "300", "self"],
+        readFile: async (p) => {
+          if (!(p in files)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          return files[p]!;
+        },
+        readlink: async (p) => (p === "/proc/200/cwd" ? "/repo/sub" : "/repo"),
+        now: () => 1000,
+      },
+    );
+
+    expect(info.shell_pid).toBe(100);
+    expect(info.foreground_process_group_id).toBe(200);
+    expect(info.tty).toBe("/dev/pts/1");
+    expect(info.foreground_processes).toEqual([
+      {
+        pid: 200,
+        name: "claude",
+        argv0: "claude",
+        argv: ["claude", "--model", "sonnet"],
+        cmdline: "claude --model sonnet",
+        cwd: "/repo/sub",
+      },
+    ]);
+    expect(detectTmuxAgentKind(info)).toBe("claude");
+  });
+
+  it("parses macOS/BSD ps -t output for foreground processes (+ flag)", async () => {
+    const psOut = [
+      "100 100 Ss zsh -zsh",
+      "250 250 S+ codex codex --model gpt-5",
+      "251 250 S+ helper helper --child",
+    ].join("\n");
+    const parsed = parsePsTtyOutput(psOut);
+    expect(parsed.pgid).toBe(250);
+    expect(parsed.processes.map((p) => p.pid)).toEqual([250, 251]);
+
+    const info = await inspectTmuxPaneProcess(
+      { paneId: "tmux:%2", panePid: 100, paneTty: "/dev/ttys003", paneCurrentCommand: "codex", paneCurrentPath: "/repo" },
+      {
+        platform: "darwin",
+        execFile: async () => ({ stdout: psOut }),
+      },
+    );
+    expect(detectTmuxAgentKind(info)).toBe("codex");
+  });
+
+  it("detects claude, codex, agy, pi and excludes shells and non-TUI subcommands", () => {
+    const makeProc = (name: string, argv: string[]) => ({
+      pane_id: "tmux:%1",
+      shell_pid: 10,
+      foreground_process_group_id: 20,
+      tty: "/dev/pts/1",
+      foreground_processes: [{ pid: 20, name, argv0: argv[0], argv, cmdline: argv.join(" "), cwd: "/repo" }],
+    });
+
+    expect(detectTmuxAgentKind(makeProc("2.1.337", ["/home/u/.local/share/claude/versions/2.1.337"]))).toBe("claude");
+    expect(detectTmuxAgentKind(makeProc("codex", ["codex", "resume", "abc"]))).toBe("codex");
+    expect(detectTmuxAgentKind(makeProc("codex", ["codex", "app-server"]))).toBeNull();
+    expect(detectTmuxAgentKind(makeProc("agy", ["agy"]))).toBe("agy");
+    expect(detectTmuxAgentKind(makeProc("agy", ["agy", "acp"]))).toBeNull();
+    expect(detectTmuxAgentKind(makeProc("pi", ["pi"]))).toBe("pi");
+    expect(detectTmuxAgentKind(makeProc("zsh", ["-zsh"]))).toBeNull();
+  });
+
+  it("classifies blocked, working, and idle screen states and tracks monotonic seq counters", () => {
+    expect(stripAnsi("\u001b[32mHello\u001b[0m")).toBe("Hello");
+    expect(detectTmuxScreenStatus("claude", "Bash: rm -rf dist\nDo you want to proceed?\n1. Yes\n2. No\nEsc to cancel")).toBe("blocked");
+    expect(detectTmuxScreenStatus("codex", "Would you like to run the following command?\nYes, proceed\nNo, and tell Codex")).toBe("blocked");
+    expect(detectTmuxScreenStatus("agy", "Permission\n↑/↓ Navigate · tab Amend · f full diff\nesc to cancel")).toBe("blocked");
+    expect(detectTmuxScreenStatus("claude", "⠋ Thinking...\n─── esc to cancel")).toBe("working");
+    expect(detectTmuxScreenStatus("agy", "All done.\n? for shortcuts")).toBe("idle");
+
+    const tracker = new TmuxStateTracker();
+    const t1 = tracker.observe("tmux:%1", "claude", "⠋ Working...\nesc to cancel");
+    expect(t1.state.status).toBe("working");
+    expect(t1.state.stateChangeSeq).toBe(1);
+    expect(t1.state.completionSeq).toBeNull();
+
+    const t2 = tracker.observe("tmux:%1", "claude", "Done.\n? for shortcuts");
+    expect(t2.statusChanged).toBe(true);
+    expect(t2.state.status).toBe("idle");
+    expect(t2.state.stateChangeSeq).toBe(2);
+    expect(t2.state.completionSeq).toBe(2);
+  });
+});

@@ -1,10 +1,38 @@
 import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
-import type { CompanionStatus, Diagnostics, HerdrAgentStatus, HerdrTarget } from "../shared/rpc.js";
+import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, HerdrAgentStatus, HerdrTarget, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./sort.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
 /** Pure helpers for the Herdr client UI (no React, no React Native). */
+
+export interface LaunchAgentOption {
+  id: string;
+  provider: string;
+  label: string;
+}
+
+export const TERMINAL_LAUNCH_ID = "terminal";
+
+/** Launchable dedicated agents shown in "Start a chat" and "New agent in this workspace". */
+export const LAUNCHABLE_AGENTS: readonly LaunchAgentOption[] = [
+  { id: "agy", provider: "herdr-agy", label: "Antigravity" },
+  { id: "claude", provider: "herdr-claude", label: "Claude Code" },
+  { id: "codex", provider: "herdr-codex", label: "Codex" },
+  { id: "pi", provider: "herdr-pi", label: "Pi" },
+];
+
+/** Filter launchable agents to those enabled in the plugin's host settings. */
+export function availableLaunchAgents(
+  enabledHarnesses?: Readonly<Record<string, boolean>>,
+  piEnabled?: boolean,
+): LaunchAgentOption[] {
+  return LAUNCHABLE_AGENTS.filter((agent) => {
+    if (enabledHarnesses && agent.id in enabledHarnesses) return enabledHarnesses[agent.id] !== false;
+    if (agent.id === "pi" && piEnabled === false) return false;
+    return true;
+  });
+}
 
 /** Paseo provider id of the fallback harness, the only one that can chat with a plain shell pane (and only with shell input allowed). */
 export const HERDR_SHELL_PROVIDER = "herdr-generic";
@@ -42,15 +70,18 @@ export function statusGlyph(status: HerdrAgentStatus): string {
   return STATUS_GLYPHS[status];
 }
 
-/** The workspace as Herdr names it; its number only when it has no name. */
+const RAW_HASH_ID_RE = /^(?:sp|tb|hc:ws:sp|hc:tab:)[0-9a-f]{12,}$/i;
+
+/** The workspace as the backend names it; its number when it has no human name (or only a raw hash id). */
 export function workspaceText(workspace: { number: number; label: string }): string {
-  return workspace.label.trim() || `workspace ${workspace.number}`;
+  const label = workspace.label.trim();
+  return !label || RAW_HASH_ID_RE.test(label) ? `workspace ${workspace.number}` : label;
 }
 
-/** The tab as Herdr names it. Herdr's auto name for a tab is its number, so that case (and no name) reads `tab 1`. */
+/** The tab as the backend names it. Auto numeric names and raw hash ids render as `tab N`. */
 export function tabText(tab: { number: number; label: string }): string {
   const label = tab.label.trim();
-  return label === "" || label === String(tab.number) ? `tab ${tab.number}` : label;
+  return !label || label === String(tab.number) || RAW_HASH_ID_RE.test(label) ? `tab ${tab.number}` : label;
 }
 
 /**
@@ -217,7 +248,7 @@ export const SHELL_INPUT_EXPLANATION =
   "Shell input lets a Paseo chat type your messages into this shell as commands. It is off by default; turning it on applies to this whole host.";
 
 /** The plain-text route to the same switch, for anyone who prefers settings. */
-export const SHELL_INPUT_SETTINGS_PATH = "Settings > Plugins > herdr-harness > Allow shell input";
+export const SHELL_INPUT_SETTINGS_PATH = "Settings > Plugins > paseo-mux > Allow shell input";
 
 /** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
 export interface RowActions {
@@ -382,14 +413,16 @@ export function archiveDuplicatesLabel(count: number): string {
   return `Archive ${count} duplicate ${count === 1 ? "chat" : "chats"}`;
 }
 
-/** Warn about the Pi companion while Pi is enabled. */
+/**
+ * Warn about an outdated or conflicting Pi input companion while Pi is enabled.
+ * A missing companion is NOT a top-level alert: Pi is fully read-write on herdr-core, Rex, and tmux
+ * (the companion is strictly optional for live model/thinking switching).
+ */
 export function companionBanner(companion: CompanionStatus | undefined, piEnabled: boolean): string | null {
-  if (!companion || !piEnabled || companion.state === "current") return null;
+  if (!companion || !piEnabled || companion.state === "current" || companion.state === "missing") return null;
   const where = companion.path ? ` (${companion.path})` : "";
   const reload = "then run /reload in Pi or restart it.";
   switch (companion.state) {
-    case "missing":
-      return `The Pi input companion isn't installed, so Pi agents open read-only. To install it, set up Pi, ${COMPANION_INSTALL_STEP}, ${reload}`;
     case "outdated":
       return `The Pi input companion is outdated${where}. To update it, ${COMPANION_INSTALL_STEP}, ${reload}`;
     case "foreign":
@@ -397,6 +430,61 @@ export function companionBanner(companion: CompanionStatus | undefined, piEnable
     case "unknown":
       return "Couldn't check the Pi input companion. See Troubleshooting for help.";
   }
+}
+
+/** Resolve which backend owns a workspace or agent row (falls back to ID prefix for older daemons). */
+export function backendOf(item: { backend?: BackendKind; terminalId?: string; workspaceId?: string }): BackendKind {
+  if (item.backend) return item.backend;
+  const id = item.terminalId ?? item.workspaceId ?? "";
+  if (id.startsWith("hc:")) return "herdr-core";
+  if (id.startsWith("rex:")) return "rex";
+  if (id.startsWith("tmux:")) return "tmux";
+  return "herdr";
+}
+
+export function backendLabel(backend: BackendKind): string {
+  if (backend === "herdr-core") return "herdr-core";
+  if (backend === "rex") return "Rex";
+  return backend === "tmux" ? "tmux" : "Herdr";
+}
+
+export function describeBackends(backends: BackendsHealth | undefined): string[] {
+  if (!backends) return [];
+  const modeLabel =
+    backends.mode === "auto"
+      ? "Auto (herdr-core + Rex + tmux)"
+      : backends.mode === "herdr-core"
+        ? "herdr-core only"
+        : backends.mode === "rex"
+          ? "Rex only"
+          : "tmux only";
+  const hcLine = backends.herdrCore
+    ? !backends.herdrCore.enabled
+      ? "herdr-core: disabled"
+      : backends.herdrCore.available
+        ? `herdr-core: connected${backends.herdrCore.version ? ` (${backends.herdrCore.version})` : ""} · ${backends.herdrCore.terminals} ${backends.herdrCore.terminals === 1 ? "terminal" : "terminals"}`
+        : `herdr-core: unavailable${backends.herdrCore.error ? ` (${backends.herdrCore.error})` : ""}`
+    : null;
+  const rexLine = backends.rex
+    ? !backends.rex.enabled
+      ? "Rex: disabled"
+      : backends.rex.available
+        ? `Rex: connected${backends.rex.version ? ` (${backends.rex.version})` : ""} · ${backends.rex.sessions} ${backends.rex.sessions === 1 ? "session" : "sessions"}`
+        : `Rex: unavailable${backends.rex.error ? ` (${backends.rex.error})` : ""}`
+    : null;
+  const tmuxLine = !backends.tmux.enabled
+    ? "tmux: disabled"
+    : backends.tmux.available
+      ? `tmux: available${backends.tmux.version ? ` (${backends.tmux.version})` : ""} · ${backends.tmux.sessions} ${backends.tmux.sessions === 1 ? "session" : "sessions"}`
+      : `tmux: unavailable${backends.tmux.error ? ` (${backends.tmux.error})` : ""}`;
+  return [`Backend mode: ${modeLabel}`, ...(hcLine ? [hcLine] : []), ...(rexLine ? [rexLine] : []), tmuxLine];
+}
+
+/** Warn when Paseo daemon usage polling is not explicitly disabled in config.json. */
+export function usageGuardBanner(guard: PaseoUsageGuard | undefined): string | null {
+  if (!guard || guard.safe) return null;
+  const base = guard.warning ?? 'Paseo daemon usage polling is active by default. Set "daemon": { "usage": { "enabled": false } } in your Paseo config.json.';
+  return `${base} (${guard.configPath})`;
 }
 
 /** The text "Copy diagnostics" puts on the clipboard (and shows when the clipboard isn't available). */

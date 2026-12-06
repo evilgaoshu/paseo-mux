@@ -1,4 +1,4 @@
-# Troubleshooting paseo4herdr
+# Troubleshooting paseo-mux
 
 These fixes apply to `v0.2.0-alpha.1`. Look up the message or symptom below. For how things normally work see [USAGE.md](USAGE.md).
 
@@ -39,8 +39,8 @@ The `Pi (Herdr)` provider reports one of these. The provider stays available and
 
 | Status text | Meaning | Fix |
 |---|---|---|
-| "Pi input companion is not installed at …; imported agents are read-only." | `paseo4herdr-pi-input.ts` isn't in Pi's extensions directory. | Run `paseo plugin update herdr-harness`, or the installer directly ([below](#run-the-installer-by-hand)), then restart Pi agents. |
-| "Pi input companion is outdated." | The installed file differs from this plugin's companion. | Run `paseo plugin update herdr-harness`, or rerun the installer. Then reload or restart Pi. |
+| "Pi input companion is not installed at …; imported agents are read-only." | `paseo4herdr-pi-input.ts` isn't in Pi's extensions directory. | Run `paseo plugin update paseo-mux`, or the installer directly ([below](#run-the-installer-by-hand)), then restart Pi agents. |
+| "Pi input companion is outdated." | The installed file differs from this plugin's companion. | Run `paseo plugin update paseo-mux`, or rerun the installer. Then reload or restart Pi. |
 | "A different file exists at …; it was left untouched. To replace it, run `node scripts/install-pi-companion.mjs --force` from the installed plugin directory." | A file named `paseo4herdr-pi-input.ts` exists that this project didn't write (it doesn't start with the marker line). | Inspect it. If it is safe to lose, run the installer with `--force`. |
 | "Input companion check failed: …" | The check itself threw, for example an unreadable directory. | Fix the error shown (permissions on Pi's extensions directory). |
 
@@ -49,10 +49,10 @@ The `Pi (Herdr)` provider reports one of these. The provider stays available and
 Paseo runs the installer (`node scripts/install-pi-companion.mjs`) on `paseo plugin install` and `paseo plugin update`, so for a Git install the usual repair is:
 
 ```bash
-paseo plugin update herdr-harness
+paseo plugin update paseo-mux
 ```
 
-To run it directly, use the installed plugin directory as the working directory; there is no `npm run` script to look for outside a clone. The plugin directory is the DIRECTORY column of `paseo plugin ls` for `herdr-harness`; use that when it is available. For a Git install it is `$PASEO_HOME/plugins/herdr-harness/<id>/checkout/plugin` (`~/.paseo/plugins/herdr-harness/<id>/checkout/plugin` by default); `<id>` is a generated folder name, so `ls -t "${PASEO_HOME:-$HOME/.paseo}/plugins/herdr-harness"` to find it (a reinstall can leave an older `<id>` folder behind: the live one is the newest, first in that listing, and the one `paseo plugin ls` shows), then `cd` into `<id>/checkout/plugin`. An npm install (`npm:` in the SOURCE column) has no `checkout` folder: its directory is `<id>/node_modules/<package name>`, again as `paseo plugin ls` shows it. This is the layout Paseo created when this was written, not a documented contract: if the path isn't there, look for `install-pi-companion.mjs` under `$PASEO_HOME/plugins`. A plugin installed from a directory doesn't run the install step at all, so developers run it from a clone's `plugin/` directory (or `node plugin/scripts/install-pi-companion.mjs` from the repository root):
+To run it directly, use the installed plugin directory as the working directory; there is no `npm run` script to look for outside a clone. The plugin directory is the DIRECTORY column of `paseo plugin ls` for `paseo-mux`; use that when it is available. For a Git install it is `$PASEO_HOME/plugins/paseo-mux/<id>/checkout/plugin` (`~/.paseo/plugins/paseo-mux/<id>/checkout/plugin` by default); `<id>` is a generated folder name, so `ls -t "${PASEO_HOME:-$HOME/.paseo}/plugins/paseo-mux"` to find it (a reinstall can leave an older `<id>` folder behind: the live one is the newest, first in that listing, and the one `paseo plugin ls` shows), then `cd` into `<id>/checkout/plugin`. An npm install (`npm:` in the SOURCE column) has no `checkout` folder: its directory is `<id>/node_modules/<package name>`, again as `paseo plugin ls` shows it. This is the layout Paseo created when this was written, not a documented contract: if the path isn't there, look for `install-pi-companion.mjs` under `$PASEO_HOME/plugins`. A plugin installed from a directory doesn't run the install step at all, so developers run it from a clone's `plugin/` directory (or `node plugin/scripts/install-pi-companion.mjs` from the repository root):
 
 ```bash
 node scripts/install-pi-companion.mjs            # install or update
@@ -197,7 +197,7 @@ Answer Pi extension dialogs in its terminal. **Open in terminal** attaches to th
 
 ## Upgrading from v0.1.x
 
-Version `v0.2.0-alpha.1` removes the `herdr-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Herdr screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → herdr-harness**.
+Version `v0.2.0-alpha.1` removes the `herdr-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Herdr screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → paseo-mux**.
 
 ## Uninstall
 
@@ -217,17 +217,17 @@ Herdr agents keep running; they only lose the Paseo side.
 
 | Where | What |
 |---|---|
-| `paseo plugin logs herdr-harness` | The plugin's server output. |
+| `paseo plugin logs paseo-mux` | The plugin's server output. |
 | `$PASEO_HOME/daemon.log` | The Paseo daemon's log, including the output of the install step on install and update. |
 
 ## What to put in a bug report
 
-Open an issue at <https://github.com/frdminc/paseo4herdr/issues>.
+Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues>.
 
 Start with **Settings → Herdr → Diagnostics → Copy diagnostics** and paste the result. It holds the plugin version, the resolved Herdr target (socket, session, source, auto-start), Herdr's version (and `autoStarted`: whether this plugin started Herdr, possibly because of this very report) or why it couldn't be reached, the input companion state and path, and, for each Herdr agent, its pane id and whether input is ready, with counts. It never holds prompts, titles, working folders, transcript text, environment values or file contents. Your home directory shows as `~` in the socket and companion paths and in the error text. That is all it hides: the Herdr session name, paths outside your home directory (such as `/tmp/...` sockets), `file://` URLs and any other text in an error are shown as they are, and they can contain your user name, so read the report before you post it publicly. If the client has no clipboard access, the same JSON is shown in a selectable block instead. It covers the plugin version, the Herdr version and the Effective target below; the rest still has to come from you. Include:
 
 1. What you did, what you expected and what happened, including the exact message or notice text.
-2. The output of `paseo plugin logs herdr-harness`, and the relevant part of `$PASEO_HOME/daemon.log`.
+2. The output of `paseo plugin logs paseo-mux`, and the relevant part of `$PASEO_HOME/daemon.log`.
 3. Versions: Paseo daemon, Herdr (shown on the Connection card), Pi, and the plugin version (`version` in `plugin/package.json`, or the commit you installed).
 4. The **Effective target** (socket, session, auto-start) from the Herdr settings screen.
 5. The output of the installer's `--print-path` and `ls -l` of Pi's extensions directory (it shows which companion files are present).

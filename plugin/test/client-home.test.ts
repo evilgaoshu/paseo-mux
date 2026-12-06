@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { bindHerdrChat, bindNewPane, createHerdrChat, openHerdrTerminal } from "../client/actions.js";
+import { bindHerdrChat, bindNewPane, createHerdrChat, launchHerdrAgent, openHerdrTerminal } from "../client/actions.js";
+import { availableLaunchAgents } from "../client/helpers.js";
 import { registerHerdrHome } from "../client/home.js";
 import { createPaseoApi } from "@getpaseo/client";
 
@@ -50,7 +51,7 @@ describe("createHerdrChat", () => {
   it("names the settings path in the note when the pane can't be opened as a terminal either", async () => {
     const result = await createHerdrChat({} as never, async () => ({}), "/repo", async () => ({ ...pane, shellInput: false, attach: null }));
     expect(result.agentId).toBeNull();
-    expect(result.note).toContain("Settings > Plugins > herdr-harness > Allow shell input");
+    expect(result.note).toContain("Settings > Plugins > paseo-mux > Allow shell input");
   });
   it("says so when the terminal can't be opened after the pane exists", async () => {
     const open = vi.fn(async () => { throw new Error("Folder unavailable"); });
@@ -102,6 +103,56 @@ describe("bindNewPane", () => {
       expect(openProject).toHaveBeenCalledExactlyOnceWith("/ws", undefined);
       expect((await bindNewPane(paseo, async () => ({}), fresh, null, "api")).agentId).toBeNull();
     } finally { await paseo.dispose(); }
+  });
+});
+
+describe("launchHerdrAgent & availableLaunchAgents", () => {
+  it("filters launchable agents according to enabledHarnesses and piEnabled", () => {
+    expect(availableLaunchAgents(undefined, true).map((a) => a.provider)).toEqual([
+      "herdr-agy",
+      "herdr-claude",
+      "herdr-codex",
+      "herdr-pi",
+    ]);
+    expect(availableLaunchAgents({ agy: true, claude: true, codex: false, pi: false }).map((a) => a.provider)).toEqual([
+      "herdr-agy",
+      "herdr-claude",
+    ]);
+    expect(availableLaunchAgents(undefined, false).map((a) => a.provider)).toEqual([
+      "herdr-agy",
+      "herdr-claude",
+      "herdr-codex",
+    ]);
+  });
+
+  it("launches the selected agent provider in Paseo via workspace.agents.create without herdrBind, expanding ~ and validating folder", async () => {
+    const createAgent = vi.fn(async () => ({ id: "chat-launched-1" }));
+    const openProject = vi.fn(async (cwd: string) => ({ workspace: { id: "ws-launch", workspaceDirectory: cwd } }));
+    const paseo = createPaseoApi({ openProject, createAgent } as never);
+    try {
+      const res = await launchHerdrAgent(paseo, " ~/repo ", "herdr-claude", {
+        resolve: async (q) => (q === "~/repo" ? "/home/alice/repo" : null),
+      });
+      expect(res).toEqual({ agentId: "chat-launched-1", note: null });
+      expect(openProject).toHaveBeenCalledExactlyOnceWith("/home/alice/repo", undefined);
+      expect(createAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        workspaceId: "ws-launch",
+        config: expect.objectContaining({
+          provider: "herdr-claude",
+          model: "native-default",
+          cwd: "/home/alice/repo",
+          title: "repo",
+        }),
+      }));
+      // Must NOT pass herdrBind — this is a real agent launch, not a bind to an existing pane!
+      const callArg = (createAgent.mock.calls as unknown[][])[0]?.[0] as { config?: { providerOptions?: unknown } } | undefined;
+      expect(callArg?.config?.providerOptions).toBeUndefined();
+
+      await expect(launchHerdrAgent(paseo, "   ", "herdr-agy")).rejects.toThrow("Enter a folder path");
+      await expect(launchHerdrAgent(paseo, "~/missing", "herdr-codex", { resolve: async () => null })).rejects.toThrow(/absolute/);
+    } finally {
+      await paseo.dispose();
+    }
   });
 });
 
@@ -217,5 +268,162 @@ describe("Herdr home buttons", () => {
     await vi.waitFor(() => expect(h.addComposerPill).toHaveBeenCalledTimes(2));
     expect(h.buttons.map((b) => b.input.agentId)).toEqual(["a", "older"]);
     h.cleanup();
+  });
+  it("auto-reconnects on snapshot/error and shows a Reconnect composer pill while in error status", async () => {
+    let observer!: { snapshot(input: any): void; update(input: any): void };
+    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
+    const list = vi.fn(async () => ({ subscription: { subscribe } }));
+    const rpc = vi.fn(async () => ({ reconnected: [], skipped: [] }));
+    const buttons: { remove: ReturnType<typeof vi.fn>; input: any }[] = [];
+    const addComposerPill = vi.fn((input: any) => {
+      const remove = vi.fn();
+      buttons.push({ input, remove });
+      return { update: vi.fn(), remove };
+    });
+    const cleanup = registerHerdrHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
+    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+
+    observer.snapshot({
+      entries: [{ agent: agent("a", { status: "idle" }) }],
+      pageInfo: { hasMore: false, nextCursor: null },
+    });
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "herdr.chat.reconnect" }), {});
+    expect(buttons.map((b) => b.input.id)).toEqual(["herdr-home"]);
+
+    // Transition to error -> triggers targeted reconnect + adds Reconnect pill
+    observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "error" }) } });
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "herdr.chat.reconnect" }), { agentId: "a" });
+    const reconnectButton = buttons.find((b) => b.input.id === "herdr-reconnect");
+    expect(reconnectButton).toBeDefined();
+
+    // Clicking Reconnect invokes targeted herdr.chat.reconnect with force: true
+    reconnectButton!.input.button.behavior.onPress();
+    expect(rpc).toHaveBeenCalledTimes(3);
+    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "herdr.chat.reconnect" }), { agentId: "a", force: true });
+
+    // Recovery back to idle removes the Reconnect pill while keeping Herdr home pill
+    observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "idle", lastError: null }) } });
+    expect(reconnectButton!.remove).toHaveBeenCalledOnce();
+
+    // Paseo 0.19+ Provider connection closed sets status="closed" + lastError -> triggers reconnect + pill
+    observer.update({
+      type: "agent_update",
+      payload: { kind: "upsert", agent: agent("a", { status: "closed", lastError: "Provider connection closed" }) },
+    });
+    expect(rpc).toHaveBeenCalledTimes(4);
+    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "herdr.chat.reconnect" }), { agentId: "a" });
+    expect(buttons.filter((b) => b.input.id === "herdr-reconnect")).toHaveLength(2);
+    cleanup();
+  });
+  it("shows a compact read-only model/thinking composer pill when runtimeInfo.model is reported", async () => {
+    const h = home();
+    await vi.waitFor(() => expect(h.subscribe).toHaveBeenCalledOnce());
+    // native-default does not show a redundant badge
+    h.snapshot([agent("a", { runtimeInfo: { model: "native-default", thinkingOptionId: null } })]);
+    expect(h.buttons.map((b) => b.input.id)).toEqual(["herdr-home"]);
+
+    // Concrete model + thinking shows a compact badge
+    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" } }) });
+    const modelPill1 = h.buttons.find((b) => b.input.id === "herdr-model");
+    expect(modelPill1?.input.button.label).toBe("claude-opus-4-6 · high");
+
+    // Model already ending with -high does not duplicate suffix
+    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: "high" } }) });
+    expect(modelPill1!.remove).toHaveBeenCalledOnce();
+    const modelPill2 = h.buttons.filter((b) => b.input.id === "herdr-model").at(-1);
+    expect(modelPill2?.input.button.label).toBe("gemini-4-neon-high");
+
+    // Archiving removes both home and model pills
+    h.update({ kind: "upsert", agent: agent("a", { archivedAt: "today", runtimeInfo: { model: "google/gemini-4-neon-high" } }) });
+    expect(modelPill2!.remove).toHaveBeenCalledOnce();
+    h.cleanup();
+  });
+
+  it("shows a manual-only Quota composer pill on herdr-agy chats, guards against double-tap, and never auto-invokes refresh", async () => {
+    let observer!: { snapshot(input: any): void; update(input: any): void };
+    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
+    const list = vi.fn(async () => ({ subscription: { subscribe } }));
+    let resolveQuota!: (value: unknown) => void;
+    const rpc = vi.fn((def: { name: string }) => {
+      if (def.name === "herdr.quota.refresh-agy") {
+        return new Promise((resolve) => { resolveQuota = resolve; });
+      }
+      return Promise.resolve({ reconnected: [], skipped: [] });
+    });
+    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
+    const addComposerPill = vi.fn((input: any) => {
+      const remove = vi.fn();
+      const update = vi.fn();
+      buttons.push({ input, remove, update });
+      return { update, remove };
+    });
+    const cleanup = registerHerdrHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
+    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+
+    observer.snapshot({
+      entries: [
+        { agent: agent("agy-1", { provider: "herdr-agy", runtimeInfo: { model: "google/gemini-4-neon-high" } }) },
+        { agent: agent("claude-1", { provider: "herdr-claude" }) },
+      ],
+      pageInfo: { hasMore: false, nextCursor: null },
+    });
+
+    // Only herdr-agy gets the Quota pill, registered right after Herdr (BEFORE herdr-model so it stays visible on mobile), and never auto-invoked!
+    expect(buttons.filter((b) => b.input.agentId === "agy-1").map((b) => b.input.id)).toEqual([
+      "herdr-home",
+      "herdr-quota",
+      "herdr-model",
+    ]);
+    const quotaButtons = buttons.filter((b) => b.input.id === "herdr-quota");
+    expect(quotaButtons).toHaveLength(1);
+    expect(quotaButtons[0]!.input).toMatchObject({
+      agentId: "agy-1",
+      button: { label: "Quota", icon: "Gauge", title: "Refresh Antigravity quota" },
+    });
+    expect(rpc.mock.calls.some((call) => call[0]?.name === "herdr.quota.refresh-agy")).toBe(false);
+
+    // Double-tapping while in-flight fires exactly ONE RPC call without mutating button.update mid-press
+    const firstTap = quotaButtons[0]!.input.button.behavior.onPress();
+    const secondTap = quotaButtons[0]!.input.button.behavior.onPress();
+    expect(rpc.mock.calls.filter((call) => call[0]?.name === "herdr.quota.refresh-agy")).toHaveLength(1);
+    expect(quotaButtons[0]!.update).not.toHaveBeenCalled();
+
+    resolveQuota({ fiveHour: { usedPercent: 18 } });
+    await Promise.all([firstTap, secondTap]);
+
+    // Rejected RPC propagates so Paseo displays a native error toast, while still releasing the in-flight guard
+    rpc.mockRejectedValueOnce(new Error("Quota was refreshed recently; wait 45s before refreshing again."));
+    await expect(quotaButtons[0]!.input.button.behavior.onPress()).rejects.toThrow(/wait 45s/i);
+
+    // Archiving removes the Quota pill cleanly
+    observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("agy-1", { provider: "herdr-agy", archivedAt: "today" }) } });
+    expect(quotaButtons[0]!.remove).toHaveBeenCalledOnce();
+    cleanup();
+  });
+
+  it("Quota composer pill throws an explicit error when client.rpc is unavailable instead of returning silently", async () => {
+    let observer!: { snapshot(input: any): void; update(input: any): void };
+    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
+    const list = vi.fn(async () => ({ subscription: { subscribe } }));
+    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
+    const addComposerPill = vi.fn((input: any) => {
+      const remove = vi.fn();
+      const update = vi.fn();
+      buttons.push({ input, remove, update });
+      return { update, remove };
+    });
+    const cleanup = registerHerdrHome({ paseo: { agents: { list } }, addComposerPill, openScreen: vi.fn() } as never);
+    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+
+    observer.snapshot({
+      entries: [{ agent: agent("agy-2", { provider: "herdr-agy" }) }],
+      pageInfo: { hasMore: false, nextCursor: null },
+    });
+
+    const quotaPill = buttons.find((b) => b.input.id === "herdr-quota")!;
+    await expect(quotaPill.input.button.behavior.onPress()).rejects.toThrow(/Quota refresh RPC is unavailable/i);
+    cleanup();
   });
 });

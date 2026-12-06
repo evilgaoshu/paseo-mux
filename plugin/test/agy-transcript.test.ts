@@ -1,0 +1,602 @@
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { EMPTY_SUMMARY, TranscriptSummaryCache } from "../server/activity.js";
+import { foldAgyTranscriptLines, foldAgyUsageLines } from "../server/harness/agy/activity.js";
+import { openAgyTranscript } from "../server/harness/agy/adapter.js";
+import { agyBrainRoot } from "../server/harness/agy/paths.js";
+import { cleanAgyUserContent, mapAgyEntriesToProviderItems } from "../server/harness/agy/to-provider-items.js";
+import {
+  agyContextWindowMaxTokens,
+  extractAgyThinkingLevel,
+  observeAgyEntries,
+  parseAgyEntries,
+} from "../server/harness/agy/transcript.js";
+
+let tempDir: string;
+
+beforeEach(async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "agy-transcript-test-"));
+});
+
+afterEach(async () => {
+  await rm(tempDir, { recursive: true, force: true });
+});
+
+function jsonl(records: Record<string, unknown>[]): string {
+  return records.map((r) => JSON.stringify(r)).join("\n") + "\n";
+}
+
+describe("Antigravity JSONL parser & FIFO pairing", () => {
+  it("maps USER_INPUT, PLANNER_RESPONSE (thinking/text/tools), and strict FIFO GENERIC results skipping SYSTEM_MESSAGE", () => {
+    const lines = [
+      JSON.stringify({
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:00.000Z",
+        content: "<SYSTEM_MESSAGE>internal startup notice</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:01.000Z",
+        content: "Inspect README and run tests",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:02.000Z",
+        model: "gemini-3.1-pro",
+        input_tokens: 1200,
+        output_tokens: 180,
+        cache_read_tokens: 900,
+        thinking: "Let me read the file and run the command in parallel.",
+        content: "Checking README and running tests now.",
+        tool_calls: [
+          { name: "read_file", args: { Path: "/work/README.md", StartLine: 10, EndLine: 25 } },
+          { name: "run_command", args: { CommandLine: "npm test", WaitMsBeforeAsync: 5000 } },
+          { name: "edit_file", args: { Path: "/work/a.ts", Target: "old", Replacement: "new" } },
+          { name: "write_file", args: { Path: "/work/b.ts", Content: "export const x = 1;\n" } },
+          { name: "search_web", args: { query: "paseo", apiToken: "secret-should-hide" } },
+        ],
+      }),
+      // Intervening SYSTEM_MESSAGE mid-batch must NOT break FIFO pairing or leak into items.
+      JSON.stringify({
+        step_index: 3,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:03.000Z",
+        content: "<SYSTEM_MESSAGE>board nudge #42</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:04.000Z",
+        content: "Showing lines 10-25\n# Hello",
+      }),
+      JSON.stringify({
+        step_index: 5,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "ERROR",
+        created_at: "2026-12-06T08:00:05.000Z",
+        error: "Command exited with code 1",
+        content: "FAIL src/app.test.ts",
+      }),
+      JSON.stringify({
+        step_index: 6,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:06.000Z",
+        content: "Edited /work/a.ts",
+      }),
+      JSON.stringify({
+        step_index: 7,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:07.000Z",
+        content: "Created /work/b.ts",
+      }),
+      JSON.stringify({
+        step_index: 8,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:08.000Z",
+        content: "Found 3 results",
+      }),
+      JSON.stringify({
+        step_index: 9,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:09.000Z",
+        model: "gemini-3.1-pro",
+        input_tokens: 1500,
+        output_tokens: 90,
+        cache_read_tokens: 1100,
+        content: "All done — one test failed.",
+      }),
+      // Trailing SYSTEM_MESSAGE must keep turnState idle.
+      JSON.stringify({
+        step_index: 10,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:10.000Z",
+        content: "<SYSTEM_MESSAGE>background notice</SYSTEM_MESSAGE>",
+      }),
+    ];
+
+    const entries = parseAgyEntries(lines);
+    const { items, timestamps } = mapAgyEntriesToProviderItems(entries, "agy:s1");
+    const observed = observeAgyEntries(entries);
+
+    // SYSTEM_MESSAGE never leaks.
+    expect(JSON.stringify(items)).not.toContain("SYSTEM_MESSAGE");
+    expect(JSON.stringify(items)).not.toContain("secret-should-hide");
+
+    expect(items.map((item) => item.type)).toEqual([
+      "user_message",
+      "reasoning",
+      "assistant_message",
+      "tool_call",
+      "tool_call",
+      "tool_call",
+      "tool_call",
+      "tool_call",
+      "assistant_message",
+    ]);
+
+    // Exact FIFO tool pairing & typed details.
+    expect(items[3]).toMatchObject({
+      type: "tool_call",
+      name: "read_file",
+      status: "completed",
+      error: null,
+      detail: { type: "read", filePath: "/work/README.md", offset: 10, limit: 16, content: "Showing lines 10-25\n# Hello" },
+    });
+    expect(items[4]).toMatchObject({
+      type: "tool_call",
+      name: "run_command",
+      status: "failed",
+      error: "Command exited with code 1",
+      detail: { type: "shell", command: "npm test", output: "FAIL src/app.test.ts" },
+    });
+    expect(items[5]).toMatchObject({
+      type: "tool_call",
+      name: "edit_file",
+      status: "completed",
+      detail: { type: "edit", filePath: "/work/a.ts", oldString: "old", newString: "new" },
+    });
+    expect(items[6]).toMatchObject({
+      type: "tool_call",
+      name: "write_file",
+      status: "completed",
+      detail: { type: "write", filePath: "/work/b.ts", content: "export const x = 1;\n" },
+    });
+    expect(items[7]).toMatchObject({
+      type: "tool_call",
+      name: "search_web",
+      status: "completed",
+      detail: { type: "unknown", input: { query: "paseo" }, output: "Found 3 results" },
+    });
+
+    expect(items[8]).toMatchObject({ type: "assistant_message", text: "All done — one test failed." });
+    expect(timestamps[items[0].id]).toBe("2026-12-06T08:00:01.000Z");
+
+    expect(observed.turnState).toBe("idle");
+    expect(observed.lastTurnEnd).toBe("completed");
+    expect(observed.lastTurnEndId).toBe("9");
+    expect(observed.model).toBe("gemini-3.1-pro");
+    expect(observed.usage).toEqual({ input: 2700, output: 270, cacheRead: 2000 });
+  });
+
+  it("handles RUNNING GENERIC tool calls in-progress and keeps FIFO order for sibling tools", () => {
+    const lines = [
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "Run build" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: "npm run build" } },
+          { name: "view_file", args: { AbsolutePath: "/work/pkg.json", StartLine: "1", EndLine: "5" } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        status: "RUNNING",
+        content: "Tool is running as a background task",
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "GENERIC",
+        status: "DONE",
+        content: '{"name":"demo"}',
+      }),
+    ];
+
+    const entries = parseAgyEntries(lines);
+    const { items } = mapAgyEntriesToProviderItems(entries, "agy:s2");
+    const observed = observeAgyEntries(entries);
+
+    expect(items[1]).toMatchObject({
+      type: "tool_call",
+      name: "run_command",
+      status: "running",
+      error: null,
+      detail: { type: "shell", command: "npm run build", output: "Tool is running as a background task" },
+    });
+    // Second tool paired cleanly despite first being RUNNING, and parsed stringified StartLine/EndLine from compact fallback.
+    expect(items[2]).toMatchObject({
+      type: "tool_call",
+      name: "view_file",
+      status: "completed",
+      detail: { type: "read", filePath: "/work/pkg.json", offset: 1, limit: 5, content: '{"name":"demo"}' },
+    });
+    expect(observed.turnState).toBe("working");
+    expect(observed.lastTurnEnd).toBeUndefined();
+  });
+
+  it("maps ERROR_MESSAGE and PLANNER_RESPONSE errors to error items and settles turn with error", () => {
+    const entries = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "hello" }),
+      JSON.stringify({ step_index: 2, type: "ERROR_MESSAGE", source: "SYSTEM", status: "ERROR", error: "Quota exceeded" }),
+    ]);
+    const { items } = mapAgyEntriesToProviderItems(entries, "agy:err");
+    const observed = observeAgyEntries(entries);
+
+    expect(items[1]).toMatchObject({ type: "error", message: "Quota exceeded" });
+    expect(observed.turnState).toBe("idle");
+    expect(observed.lastTurnEnd).toBe("error");
+    expect(observed.lastTurnEndId).toBe("2");
+  });
+
+  it("settles to idle/completed when a terminal wait tool (swarm_wait) completes with GENERIC DONE, while keeping normal tools working", () => {
+    // 1. Direct PLANNER_RESPONSE [swarm_wait] -> GENERIC (DONE) settles cleanly.
+    const singleWait = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "park on board" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-3.1-pro",
+        tool_calls: [{ name: "swarm_wait", args: { since: 100 } }],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", status: "DONE", content: "Waiting for message" }),
+    ]);
+    expect(observeAgyEntries(singleWait)).toMatchObject({
+      turnState: "idle",
+      lastTurnEnd: "completed",
+      lastTurnEndId: "3",
+    });
+
+    // 2. Paired [post_message, swarm_wait]: still working after post_message, idle after swarm_wait completes.
+    const pairedWait = parseAgyEntries([
+      JSON.stringify({ step_index: 10, type: "USER_INPUT", status: "DONE", content: "report and park" }),
+      JSON.stringify({
+        step_index: 11,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "post_message", args: { text: "done" } },
+          { name: "swarm_wait", args: { since: 101 } },
+        ],
+      }),
+      JSON.stringify({ step_index: 12, type: "GENERIC", status: "DONE", content: '{"status":"posted"}' }),
+    ]);
+    expect(observeAgyEntries(pairedWait)).toMatchObject({
+      turnState: "working",
+      lastTurnEnd: undefined,
+    });
+
+    const pairedWaitDone = parseAgyEntries([
+      JSON.stringify({ step_index: 10, type: "USER_INPUT", status: "DONE", content: "report and park" }),
+      JSON.stringify({
+        step_index: 11,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "post_message", args: { text: "done" } },
+          { name: "swarm_wait", args: { since: 101 } },
+        ],
+      }),
+      JSON.stringify({ step_index: 12, type: "GENERIC", status: "DONE", content: '{"status":"posted"}' }),
+      JSON.stringify({ step_index: 13, type: "GENERIC", status: "DONE", content: "Waiting for message" }),
+    ]);
+    expect(observeAgyEntries(pairedWaitDone)).toMatchObject({
+      turnState: "idle",
+      lastTurnEnd: "completed",
+      lastTurnEndId: "13",
+    });
+
+    // 3. Normal non-terminal tool (run_command) -> GENERIC (DONE) stays working while awaiting next PLANNER_RESPONSE.
+    const normalTool = parseAgyEntries([
+      JSON.stringify({ step_index: 20, type: "USER_INPUT", status: "DONE", content: "check status" }),
+      JSON.stringify({
+        step_index: 21,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }],
+      }),
+      JSON.stringify({ step_index: 22, type: "GENERIC", status: "DONE", content: "clean" }),
+    ]);
+    expect(observeAgyEntries(normalTool)).toMatchObject({
+      turnState: "working",
+      lastTurnEnd: undefined,
+    });
+  });
+
+  it("tails lazily created transcript_full.jsonl, tolerates partial trailing lines, and tracks extendsPrevious", async () => {
+    const id = "44444444-5555-6666-7777-888888888888";
+    const host = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+
+    const reader = openAgyTranscript(
+      { path: fullPath, nativeSessionKey: id, agyRef: { kind: "id", value: id }, agyHost: host },
+      { pollMs: 50 },
+    );
+
+    try {
+      // File doesn't exist yet -> idle empty snapshot.
+      const s0 = await reader.snapshot();
+      expect(s0.items).toEqual([]);
+      expect(s0.turnState).toBe("idle");
+
+      // Turn 1 starts: complete USER_INPUT + incomplete trailing PLANNER_RESPONSE line.
+      await mkdir(logsDir, { recursive: true });
+      const userLine = JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-06T08:10:00.000Z", content: "hi" });
+      const replyLine = JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-06T08:10:01.000Z", model: "gemini-3.1-pro", content: "hello back" });
+      await writeFile(fullPath, `${userLine}\n${replyLine.slice(0, -10)}`);
+
+      const s1 = await reader.snapshot();
+      expect(s1.items).toHaveLength(1);
+      expect(s1.items[0]).toMatchObject({ type: "user_message", text: "hi" });
+      expect(s1.turnState).toBe("working");
+      expect(s1.extendsPrevious(s0)).toBe(true);
+
+      // Complete the trailing line.
+      await appendFile(fullPath, `${replyLine.slice(-10)}\n`);
+      const s2 = await reader.snapshot();
+      expect(s2.items).toHaveLength(2);
+      expect(s2.items[1]).toMatchObject({ type: "assistant_message", text: "hello back" });
+      expect(s2.turnState).toBe("idle");
+      expect(s2.lastTurnEnd).toBe("completed");
+      expect(s2.model).toBe("gemini-3.1-pro");
+      expect(s2.extendsPrevious(s1)).toBe(true);
+    } finally {
+      reader.close();
+    }
+  });
+
+  it("folds overview activity timestamps, model, and token counts within TranscriptSummaryCache", async () => {
+    const id = "55555555-6666-7777-8888-999999999999";
+    const host = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+
+    const records = [
+      { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-12-06T08:20:00.000Z", content: "sys" },
+      { step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-12-06T08:20:01.000Z", content: "start" },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T08:20:02.000Z",
+        model: "gemini-3.1-pro",
+        input_tokens: 500,
+        output_tokens: 100,
+        cache_read_tokens: 400,
+        tool_calls: [{ name: "read_file", args: { Path: "/a" } }],
+      },
+      { step_index: 3, type: "GENERIC", status: "DONE", created_at: "2026-12-06T08:20:03.000Z", content: "ok" },
+      {
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T08:20:04.000Z",
+        model: "gemini-3.1-pro",
+        input_tokens: 700,
+        output_tokens: 50,
+        cache_read_tokens: 600,
+        content: "done",
+      },
+    ];
+    const text = jsonl(records);
+    await writeFile(fullPath, text);
+
+    const cache = new TranscriptSummaryCache();
+    const read = await cache.read(fullPath, [agyBrainRoot(host)], foldAgyTranscriptLines);
+    expect(read?.summary).toEqual({
+      sessionStartedAt: "2026-12-06T08:20:00.000Z",
+      lastUserAt: "2026-12-06T08:20:03.000Z",
+      lastAssistantAt: "2026-12-06T08:20:04.000Z",
+      model: "gemini-3.1-pro",
+    });
+
+    // Direct usage folding verifies token sums.
+    const usage = foldAgyUsageLines(undefined, text.split("\n"));
+    expect(usage).toEqual({
+      model: "gemini-3.1-pro",
+      inputTokens: 1200,
+      outputTokens: 150,
+      cacheReadTokens: 1000,
+    });
+
+    // Ignores malformed lines safely.
+    expect(foldAgyTranscriptLines(EMPTY_SUMMARY, ["not json", '{"type":"USER_INPUT","created_at":"2026-12-06T08:21:00.000Z"}'])).toEqual({
+      sessionStartedAt: "2026-12-06T08:21:00.000Z",
+      lastUserAt: "2026-12-06T08:21:00.000Z",
+      lastAssistantAt: null,
+      model: null,
+    });
+  });
+
+  it("strips USER_REQUEST, ADDITIONAL_METADATA (including nested SKILL), and USER_SETTINGS_CHANGE wrappers and handles image-only USER_INPUT media", () => {
+    const wrapped = [
+      "<ADDITIONAL_METADATA>",
+      "Current time: 2026-12-06",
+      "<SKILL name=\"demo\">skill body</SKILL>",
+      "</ADDITIONAL_METADATA>",
+      "<USER_SETTINGS_CHANGE>effort=medium</USER_SETTINGS_CHANGE>",
+      "<USER_REQUEST>\nFix the login bug\n</USER_REQUEST>",
+    ].join("\n");
+    expect(cleanAgyUserContent(wrapped)).toBe("Fix the login bug");
+
+    // Multiple queued <USER_REQUEST> blocks in one USER_INPUT entry join with blank line.
+    const queued = [
+      "<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+      "<USER_REQUEST>First prompt</USER_REQUEST>",
+      "<USER_REQUEST>\nSecond prompt\n</USER_REQUEST>",
+    ].join("\n");
+    expect(cleanAgyUserContent(queued)).toBe("First prompt\n\nSecond prompt");
+
+    // Fallback stripping when no <USER_REQUEST> wrapper is present.
+    const noRequestTag = "<ADDITIONAL_METADATA><SKILL>abc</SKILL></ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>model=x</USER_SETTINGS_CHANGE>\nPlain text prompt\n";
+    expect(cleanAgyUserContent(noRequestTag)).toBe("Plain text prompt");
+
+    // End-to-end USER_INPUT mapping: wrapped text + media, single-image-only, multi-image-only.
+    const entries = parseAgyEntries([
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        status: "DONE",
+        content: wrapped,
+        media: [{ mime_type: "image/png", uri: "/tmp/img1.png" }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA><USER_REQUEST>   </USER_REQUEST>",
+        media: [{ mime_type: "image/png", uri: "/tmp/img2.png" }],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "",
+        media: [
+          { mime_type: "image/png", uri: "/tmp/a.png" },
+          { mime_type: "image/jpeg", uri: "/tmp/b.jpg" },
+        ],
+      }),
+    ]);
+
+    const { items } = mapAgyEntriesToProviderItems(entries, "agy:wrap");
+    expect(items).toEqual([
+      { type: "user_message", id: 'agy:wrap:[1,"user"]', messageId: "1", text: "Fix the login bug" },
+      { type: "user_message", id: 'agy:wrap:[2,"user"]', messageId: "2", text: "[Attached image]" },
+      { type: "user_message", id: 'agy:wrap:[3,"user"]', messageId: "3", text: "[Attached 2 images]" },
+    ]);
+  });
+
+  it("extracts thinkingLevel from model suffixes and computes latest context window usage + cumulative totals", async () => {
+    expect(extractAgyThinkingLevel("gemini-4-neon-high")).toBe("high");
+    expect(extractAgyThinkingLevel("gemini-3.1-pro-medium")).toBe("medium");
+    expect(extractAgyThinkingLevel("claude-opus-4-6-low")).toBe("low");
+    expect(extractAgyThinkingLevel("gemini-3.1-pro")).toBeUndefined();
+
+    expect(agyContextWindowMaxTokens("gemini-4-neon-high")).toBe(1_000_000);
+    expect(agyContextWindowMaxTokens("claude-sonnet-4-6")).toBe(200_000);
+    expect(agyContextWindowMaxTokens("claude-opus-4-6[1m]")).toBe(1_000_000);
+    expect(agyContextWindowMaxTokens("gpt-5")).toBe(200_000);
+    expect(agyContextWindowMaxTokens("o3-mini")).toBe(200_000);
+    expect(agyContextWindowMaxTokens("o4-mini")).toBe(200_000);
+    expect(agyContextWindowMaxTokens("custom-local-model")).toBeUndefined();
+
+    const entries = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "Turn 1" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        input_tokens: 1000,
+        cache_read_tokens: 4000,
+        output_tokens: 200,
+        content: "First answer",
+      }),
+      JSON.stringify({ step_index: 3, type: "USER_INPUT", status: "DONE", content: "Turn 2" }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        input_tokens: 5865,
+        cache_read_tokens: 114633,
+        output_tokens: 510,
+        content: "Second answer",
+      }),
+    ]);
+
+    const observed = observeAgyEntries(entries);
+    expect(observed.model).toBe("gemini-4-neon-high");
+    expect(observed.thinkingLevel).toBe("high");
+    expect(observed.transcriptUsage).toEqual({
+      inputTokens: 6865,
+      cachedInputTokens: 118633,
+      outputTokens: 710,
+      contextWindowUsedTokens: 120498,
+      contextWindowMaxTokens: 1_000_000,
+    });
+
+    // Verify openAgyTranscript surfaces `usage` and `thinkingLevel` on TranscriptSnapshot.
+    const id = "99999999-aaaa-bbbb-cccc-dddddddddddd";
+    const host = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      fullPath,
+      jsonl([
+        { step_index: 1, type: "USER_INPUT", status: "DONE", content: "Hello" },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "claude-sonnet-4-6-medium",
+          input_tokens: 2500,
+          cache_read_tokens: 17500,
+          output_tokens: 300,
+          content: "World",
+        },
+      ]),
+    );
+
+    const reader = openAgyTranscript(
+      { path: fullPath, nativeSessionKey: id, agyRef: { kind: "id", value: id }, agyHost: host },
+      { pollMs: 50 },
+    );
+    try {
+      const snap = await reader.snapshot();
+      expect(snap.model).toBe("claude-sonnet-4-6-medium");
+      expect(snap.thinkingLevel).toBe("medium");
+      expect(snap.usage).toEqual({
+        inputTokens: 2500,
+        cachedInputTokens: 17500,
+        outputTokens: 300,
+        contextWindowUsedTokens: 20000,
+        contextWindowMaxTokens: 200_000,
+      });
+    } finally {
+      reader.close();
+    }
+  });
+});

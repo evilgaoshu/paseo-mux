@@ -1,0 +1,777 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { SubscriptionEventEnvelope } from "../server/herdr/client.js";
+import {
+  AgentInfoResultSchema,
+  AgentListResultSchema,
+  AgentPromptedResultSchema,
+  AgentStartedResultSchema,
+  PaneListResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+  PingResultSchema,
+  TabCreatedResultSchema,
+  TabListResultSchema,
+  WorkspaceCreatedResultSchema,
+  WorkspaceListResultSchema,
+} from "../server/herdr/schema.js";
+import { createHerdrCoreClient, encodeHcFrame, HC_FRAME_KIND } from "../server/herdr-core/client.js";
+import { launchAgent } from "../server/launch.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
+
+interface RpcCall {
+  id: number | string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+interface ReceivedFrame {
+  channel: number;
+  kind: number;
+  payload: Buffer;
+}
+
+class FakeHerdrCore {
+  readonly socketPath: string;
+  readonly calls: RpcCall[] = [];
+  readonly frames: ReceivedFrame[] = [];
+  readonly subSockets: Socket[] = [];
+  private handlers = new Map<string, (params: Record<string, unknown>, socket: Socket) => unknown>();
+
+  private constructor(
+    private readonly dir: string,
+    socketPath: string,
+    private readonly server: Server,
+  ) {
+    this.socketPath = socketPath;
+  }
+
+  static async create(): Promise<FakeHerdrCore> {
+    const dir = await mkdtemp(join(tmpdir(), "fake-hc-"));
+    const socketPath = join(dir, "default.sock");
+    let fake: FakeHerdrCore;
+    const server = createServer((sock) => {
+      let rxBuf: Buffer = Buffer.alloc(0);
+      let isFramed = false;
+      sock.on("error", () => {});
+
+      const dispatchRpc = (req: RpcCall): { id: number | string; result?: unknown; error?: unknown } | null => {
+        fake.calls.push(req);
+        if (req.method === "hello") {
+          const wantFramed = req.params?.framed === true;
+          if (wantFramed) isFramed = true;
+          return {
+            id: req.id,
+            result: {
+              generation: 1,
+              version: "0.1.23",
+              framed: wantFramed,
+              features: ["events", "status", "automatic_input"],
+            },
+          };
+        }
+        if (req.method === "events.subscribe") {
+          fake.subSockets.push(sock);
+          const handler = fake.handlers.get("events.subscribe");
+          const result = handler ? handler(req.params ?? {}, sock) : { seq: 1, terminals: [] };
+          return { id: req.id, result };
+        }
+        if (req.method === "terminal.run" || req.method === "terminal.label") {
+          const labels = req.params?.labels;
+          const invalidLabels =
+            labels !== undefined &&
+            (typeof labels !== "object" ||
+              labels === null ||
+              Array.isArray(labels) ||
+              Object.values(labels as Record<string, unknown>).some((v) => typeof v !== "string"));
+          if (invalidLabels || (req.method === "terminal.label" && labels === undefined)) {
+            return {
+              id: req.id,
+              error: {
+                code: -32602,
+                message: "invalid_params: labels must be a Record<string, string> object",
+                data: { kind: "invalid_params" },
+              },
+            };
+          }
+        }
+        const handler = fake.handlers.get(req.method);
+        if (!handler) {
+          return {
+            id: req.id,
+            error: { code: -32601, message: `unknown method: ${req.method}`, data: { kind: "unknown_method" } },
+          };
+        }
+        try {
+          return { id: req.id, result: handler(req.params ?? {}, sock) };
+        } catch (err) {
+          const e = err as { kind?: string; message?: string };
+          return {
+            id: req.id,
+            error: { code: -32000, message: e.message ?? "error", data: { kind: e.kind ?? "hc_error" } },
+          };
+        }
+      };
+
+      const consumeFrames = () => {
+        while (rxBuf.length >= 9) {
+          const channel = rxBuf.readUInt32LE(0);
+          const kind = rxBuf.readUInt8(4);
+          const len = rxBuf.readUInt32LE(5);
+          if (rxBuf.length < 9 + len) return;
+          const payload = Buffer.from(rxBuf.subarray(9, 9 + len));
+          rxBuf = rxBuf.subarray(9 + len);
+          fake.frames.push({ channel, kind, payload });
+          if (channel === 0 && kind === HC_FRAME_KIND.DATA) {
+            const req = JSON.parse(payload.toString("utf8")) as RpcCall;
+            const reply = dispatchRpc(req);
+            if (reply) {
+              const out = Buffer.from(
+                JSON.stringify({ jsonrpc: "2.0", id: reply.id, ...(reply.error ? { error: reply.error } : { result: reply.result }) }),
+                "utf8",
+              );
+              sock.write(encodeHcFrame(0, HC_FRAME_KIND.DATA, out));
+            }
+          }
+        }
+      };
+
+      sock.on("data", (chunk: Buffer) => {
+        rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+        while (!isFramed) {
+          const nl = rxBuf.indexOf(0x0a);
+          if (nl === -1) return;
+          const line = rxBuf.subarray(0, nl).toString("utf8");
+          rxBuf = rxBuf.subarray(nl + 1);
+          if (!line.trim()) continue;
+          const req = JSON.parse(line) as RpcCall;
+          const reply = dispatchRpc(req);
+          if (reply) {
+            sock.write(
+              JSON.stringify({ jsonrpc: "2.0", id: reply.id, ...(reply.error ? { error: reply.error } : { result: reply.result }) }) + "\n",
+            );
+          }
+        }
+        if (isFramed && rxBuf.length > 0) {
+          consumeFrames();
+        }
+      });
+    });
+    fake = new FakeHerdrCore(dir, socketPath, server);
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    return fake;
+  }
+
+  on(method: string, handler: (params: Record<string, unknown>, socket: Socket) => unknown): this {
+    this.handlers.set(method, handler);
+    return this;
+  }
+
+  pushNotification(method: string, params: Record<string, unknown>): void {
+    const line = JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n";
+    for (const sock of [...this.subSockets]) {
+      if (!sock.destroyed) sock.write(line);
+    }
+  }
+
+  async close(): Promise<void> {
+    for (const sock of this.subSockets) sock.destroy();
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    await rm(this.dir, { recursive: true, force: true });
+  }
+}
+
+let tempDir: string;
+let fake: FakeHerdrCore;
+
+beforeEach(async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "hc-client-test-"));
+  fake = await FakeHerdrCore.create();
+});
+afterEach(async () => {
+  await fake.close();
+  await rm(tempDir, { recursive: true, force: true });
+});
+
+describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
+  it("maps ping, workspaces/tabs from herdr-app doc, panes, agents (agy/claude/pi/codex/shell), process_info, and session refs", async () => {
+    const hookStateDir = join(tempDir, "hc-hooks");
+    const stateDir = join(tempDir, "hc-state");
+    await mkdir(stateDir, { recursive: true });
+    await writeHcSessionHook(
+      { address: "t6", agent: "claude", kind: "id", value: "claude-hook-uuid-1" },
+      { hookStateDir },
+    );
+    await writeFile(
+      join(stateDir, "terminals.json"),
+      JSON.stringify({
+        terminals: {
+          t7: {
+            address: "t7",
+            resume: {
+              words: {
+                "96247": {
+                  time: 100,
+                  record: { argv: ["pi", "--session", "/home/u/.pi/agent/sessions/pi-osc.jsonl"] },
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const terminals = [
+      {
+        address: "t1",
+        pid: 100,
+        cwd: "/repo",
+        state: "live",
+        turn: 12,
+        reported: true,
+        title: "agy",
+        labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+        status: { app: "antigravity", state: "done" },
+        foreground: {
+          pid: 101,
+          name: "agy",
+          argv: ["agy", "--conversation", "22222222-3333-4444-8555-666666666666"],
+          cwd: "/repo",
+        },
+      },
+      {
+        address: "t6",
+        pid: 200,
+        cwd: "/repo",
+        state: "live",
+        turn: 5,
+        reported: true,
+        title: "claude",
+        labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+        status: { app: "claude-code", state: "idle" },
+        foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+      },
+      {
+        address: "t7",
+        pid: 300,
+        cwd: "/repo",
+        state: "live",
+        turn: 3,
+        reported: true,
+        title: "pi",
+        labels: { "herdr.space": "sp1", "herdr.tab": "tb2" },
+        status: { app: "pi", state: "done" },
+        foreground: { pid: 96247, name: "pi", argv: ["pi"], cwd: "/repo" },
+      },
+      {
+        address: "t5",
+        pid: 400,
+        cwd: "/repo",
+        state: "live",
+        turn: 0,
+        reported: false,
+        title: "bash",
+        labels: { "herdr.space": "sp1", "herdr.tab": "tb2" },
+        status: null,
+        foreground: { pid: 400, name: "bash", argv: ["bash"], cwd: "/repo" },
+      },
+    ];
+
+    fake
+      .on("server.status", () => ({ version: "0.1.23", live: 4, pid: 52444 }))
+      .on("doc.get", () => ({
+        value: {
+          spaces: [
+            {
+              id: "sp1",
+              name: "Repo Space",
+              folder: "/repo",
+              tabs: [
+                { id: "tb1", name: "Agents" },
+                { id: "tb2", name: "Other" },
+              ],
+            },
+          ],
+        },
+      }))
+      .on("terminal.list", () => ({ terminals, hidden_finished: 0, machines: [] }))
+      .on("terminal.get", (p) => {
+        const match = terminals.find((t) => t.address === p.terminal);
+        if (!match) throw { kind: "not_found", message: "not found" };
+        return match;
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      hookStateDir,
+      stateDir,
+      home: tempDir,
+      env: {},
+      resolveTty: async (pid) => `/dev/pts/${pid % 10}`,
+    });
+
+    const pong = PingResultSchema.parse(await client.ping());
+    expect(pong.version).toBe("0.9.5+hc.0.1.23");
+
+    const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+    expect(workspaces.workspaces).toHaveLength(1);
+    expect(workspaces.workspaces[0]).toMatchObject({ workspace_id: "hc:ws:sp1", label: "Repo Space", pane_count: 4 });
+
+    const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+    expect(tabs.tabs).toHaveLength(2);
+    expect(tabs.tabs[0]).toMatchObject({ tab_id: "hc:tab:sp1:tb1", label: "Agents" });
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    expect(panes.panes).toHaveLength(4);
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(agents.agents.map((a) => [a.pane_id, a.agent, a.agent_session?.value])).toEqual([
+      ["hc:t1", "agy", "22222222-3333-4444-8555-666666666666"],
+      ["hc:t6", "claude", "claude-hook-uuid-1"],
+      ["hc:t7", "pi", "/home/u/.pi/agent/sessions/pi-osc.jsonl"],
+    ]);
+
+    const proc = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: "hc:t6" }));
+    expect(proc.process_info).toMatchObject({
+      pane_id: "hc:t6",
+      shell_pid: 200,
+      foreground_process_group_id: 201,
+      tty: "/dev/pts/0",
+    });
+
+    // Unreachable socket fails cleanly
+    const broken = createHerdrCoreClient({ socketPath: join(tempDir, "missing.sock") });
+    expect((await broken.hcStatus()).available).toBe(false);
+    await expect(broken.ping()).rejects.toMatchObject({ code: "hc_unavailable" });
+  });
+
+  it("handles agent.prompt (accepts done/idle, refuses blocked), agent.start (--no-daemon for codex), read, and keys", async () => {
+    let t6Status = { app: "claude-code", state: "done" };
+
+    fake
+      .on("terminal.list", () => ({
+        terminals: [
+          {
+            address: "t6",
+            pid: 200,
+            cwd: "/repo",
+            state: "live",
+            turn: 5,
+            reported: true,
+            title: "claude",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+            status: t6Status,
+            foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+          },
+        ],
+        hidden_finished: 0,
+        machines: [],
+      }))
+      .on("terminal.send", (p) => ({ turn: 6, started: true, text: p.text }))
+      .on("terminal.read", () => ({ text: "\u001b[32mHello\u001b[0m\nWorld", complete: true, how: "screen" }))
+      .on("terminal.keys", () => ({ status: "idle", turn: 6 }))
+      .on("terminal.run", (p) => ({
+        address: "t9",
+        pid: 500,
+        cwd: p.cwd ?? "/repo",
+        state: "live",
+        turn: 0,
+        reported: false,
+        title: p.name ?? "codex",
+        labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+        status: null,
+        foreground: { pid: 501, name: "codex", argv: p.argv, cwd: p.cwd ?? "/repo" },
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+
+    // 1. Prompt succeeds on "done" agent (must NOT pass `if: "idle"` which would reject "done")
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "hc:t6", text: "Check diff" }),
+    );
+    expect(prompted.agent.agent_status).toBe("working");
+    const sendCall = fake.calls.find((c) => c.method === "terminal.send");
+    expect(sendCall?.params).toEqual({ terminal: "t6", text: "Check diff", force: false });
+
+    // 2. Blocked agent is refused BEFORE calling terminal.send
+    const beforeBlockedCalls = fake.calls.filter((c) => c.method === "terminal.send").length;
+    t6Status = { app: "claude-code", state: "blocked" };
+    await expect(client.request("agent.prompt", { target: "hc:t6", text: "Nope" })).rejects.toMatchObject({
+      code: "agent_blocked",
+    });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(beforeBlockedCalls);
+
+    // 3. agent.start prepends --no-daemon for codex
+    const started = AgentStartedResultSchema.parse(
+      await client.request("agent.start", { name: "cx", kind: "codex", cwd: "/repo", args: ["-m", "gpt-5"] }),
+    );
+    expect(started.agent.pane_id).toBe("hc:t9");
+    const runCall = fake.calls.find((c) => c.method === "terminal.run");
+    expect(runCall?.params.argv).toEqual(["codex", "--no-daemon", "-m", "gpt-5"]);
+    expect(runCall?.params.labels).toEqual({
+      "herdr.space": "default",
+      "herdr.tab": "main",
+      "paseo.name": "cx",
+    });
+
+    // 3b. workspace.create, tab.create, and agent.rename all send Record<string, string> labels (never string[])
+    fake.on("terminal.label", () => ({ ok: true }));
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.request("workspace.create", { cwd: "/repo", label: "My Project" }),
+    );
+    expect(createdWs.workspace.workspace_id).toBe("hc:ws:my-project");
+    const wsRunCall = fake.calls.filter((c) => c.method === "terminal.run").at(-1);
+    expect(wsRunCall?.params.labels).toEqual({ "herdr.space": "my-project", "herdr.tab": "main" });
+
+    const createdTab = TabCreatedResultSchema.parse(
+      await client.request("tab.create", { workspace_id: "hc:ws:my-project", cwd: "/repo", label: "Build" }),
+    );
+    expect(createdTab.tab.tab_id).toBe("hc:tab:my-project:build");
+    const tabRunCall = fake.calls.filter((c) => c.method === "terminal.run").at(-1);
+    expect(tabRunCall?.params.labels).toEqual({ "herdr.space": "my-project", "herdr.tab": "build" });
+
+    const renamed = AgentInfoResultSchema.parse(
+      await client.request("agent.rename", { target: "hc:t6", name: "reviewer" }),
+    );
+    expect(renamed.agent.name).toBe("reviewer");
+    const labelCall = fake.calls.find((c) => c.method === "terminal.label");
+    expect(labelCall?.params).toEqual({ terminal: "t6", labels: { "paseo.name": "reviewer" } });
+
+    // 4. pane.read strips ANSI & pane.send_keys normalizes key names
+    const read = PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: "hc:t6", lines: 20 }));
+    expect(read.read.text).toBe("Hello\nWorld");
+    await client.request("pane.send_keys", { pane_id: "hc:t6", keys: ["escape", "control+c"] });
+    expect(fake.calls.find((c) => c.method === "terminal.keys")?.params).toEqual({
+      terminal: "t6",
+      keys: ["esc", "ctrl+c"],
+    });
+  });
+
+  it("streams live JSON-RPC 2.0 events.subscribe notifications into HerdrEvent envelopes and tears down cleanly", async () => {
+    fake.on("events.subscribe", (params) => {
+      // Simulate real herdr-core: naming `docs` alone narrows away all terminal events.
+      const hasDocsOnly = Array.isArray(params.docs) && params.docs.length > 0 && !params.terminal;
+      return {
+        seq: 10,
+        terminals: hasDocsOnly
+          ? []
+          : [
+              {
+                address: "t6",
+                pid: 200,
+                cwd: "/repo",
+                state: "live",
+                turn: 5,
+                reported: true,
+                labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+                status: { app: "claude-code", state: "idle" },
+                foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+              },
+            ],
+      };
+    });
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const sub = client.subscribe([
+      { type: "pane.agent_status_changed", pane_id: "hc:t6" },
+      { type: "pane.updated" },
+      { type: "pane.agent_detected" },
+    ]);
+
+    const received: SubscriptionEventEnvelope[] = [];
+    const iter = sub[Symbol.asyncIterator]();
+
+    const first = await iter.next();
+    expect(first.value).toEqual({ event: "observer.connected", data: undefined });
+    const subCall = fake.calls.find((c) => c.method === "events.subscribe");
+    expect(subCall?.params).toEqual({});
+
+    // Heartbeat is silently ignored; status change -> agent_status_changed + pane.updated; missed -> observer.resync
+    fake.pushNotification("heartbeat", {});
+    fake.pushNotification("event", {
+      kind: "status",
+      terminal: "t6",
+      status: { app: "claude-code", state: "working" },
+      turn: 6,
+    });
+    fake.pushNotification("missed", { seq: 20, terminals: [] });
+
+    for (let i = 0; i < 3; i++) {
+      const next = await iter.next();
+      if (next.value) received.push(next.value);
+    }
+    sub.close();
+
+    expect(received[0]).toMatchObject({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "hc:t6", agent_status: "working", agent: "claude" },
+    });
+    expect(received[1]).toMatchObject({
+      event: "pane.updated",
+      data: { type: "pane_updated", pane: { pane_id: "hc:t6", agent_status: "working" } },
+    });
+    expect(received[2]).toEqual({ event: "observer.resync", data: undefined });
+  });
+
+  it("delivers standalone bracketed paste without Enter via framed terminal.attach (AUTOMATIC_INPUT + DATA fallback)", async () => {
+    let supportAutoInput = true;
+    fake
+      .on("terminal.get", () => ({
+        address: "t6",
+        cols: 160,
+        rows: 48,
+        state: "live",
+        labels: {},
+      }))
+      .on("terminal.attach", () => ({
+        channel: 7,
+        automatic_input: supportAutoInput,
+        resize_notifications: false,
+        terminal: { address: "t6", cols: 160, rows: 48, state: "live", labels: {} },
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    // Embedded \x1b[201~ must be stripped before wrapping in bracketed paste.
+    await client.request("pane.send_text", {
+      pane_id: "hc:t6",
+      text: "/tmp/a\x1b[201~.png",
+      bracketed: true,
+    });
+
+    const attachCall = fake.calls.find((c) => c.method === "terminal.attach");
+    expect(attachCall?.params).toEqual({
+      terminal: "t6",
+      cols: 160,
+      rows: 48,
+      history: 0,
+      resumed: true,
+    });
+    const ch7Frames = fake.frames.filter((f) => f.channel === 7);
+    expect(ch7Frames).toHaveLength(2);
+    expect(ch7Frames[0]?.kind).toBe(HC_FRAME_KIND.AUTOMATIC_INPUT);
+    expect(ch7Frames[0]?.payload.toString("utf8")).toBe("\x1b[200~/tmp/a.png\x1b[201~");
+    expect(ch7Frames[1]?.kind).toBe(HC_FRAME_KIND.CLOSE);
+
+    // Fallback to DATA (kind 0) when server reports automatic_input: false
+    supportAutoInput = false;
+    await client.request("pane.send_text", {
+      pane_id: "hc:t6",
+      text: "/tmp/b.png",
+      bracketed: true,
+    });
+    const ch7After = fake.frames.filter((f) => f.channel === 7);
+    expect(ch7After[2]?.kind).toBe(HC_FRAME_KIND.DATA);
+    expect(ch7After[2]?.payload.toString("utf8")).toBe("\x1b[200~/tmp/b.png\x1b[201~");
+    expect(ch7After[3]?.kind).toBe(HC_FRAME_KIND.CLOSE);
+  });
+
+  it("derives clean workspace/tab labels from labels.where & cwd (never raw hashes) and prefers meaningful status.msg over PS1", async () => {
+    const rawSpaceId = "spd13862ad3edfd4ee5e397e0da563fec9";
+    const rawTab1 = "tb9a1a48f556e58615e22659e46ffe030c";
+    const rawTab2 = "tb11223344556677889900aabbccddeeff";
+    const rawSpace2 = "sp99887766554433221100ffeeddccbbaa";
+    const rawTab3 = "tb00112233445566778899aabbccddeeff";
+
+    fake
+      .on("doc.get", () => ({
+        value: {
+          spaces: [
+            { id: rawSpaceId, name: "", tabs: [{ id: rawTab1, name: "" }, { id: rawTab2, name: "" }] },
+            { id: rawSpace2, name: "", tabs: [{ id: rawTab3, name: "" }] },
+          ],
+        },
+      }))
+      .on("terminal.list", () => ({
+        terminals: [
+          {
+            address: "t1",
+            pid: 501,
+            cwd: "/home/alice/repo",
+            title: "alice@devbox: ~/repo",
+            state: "live",
+            turn: 4,
+            labels: {
+              "herdr.space": rawSpaceId,
+              "herdr.tab": rawTab1,
+              where: "repo / Antigravity",
+            },
+            status: { app: "antigravity-cli", state: "idle", msg: "Paseo4herdr Claude Code Integration Plan" },
+            foreground: { pid: 502, name: "agy", argv: ["agy"], cwd: "/home/alice/repo" },
+          },
+          {
+            address: "t2",
+            pid: 503,
+            cwd: "/home/alice/repo",
+            title: "Claude Code",
+            state: "live",
+            turn: 2,
+            labels: {
+              "herdr.space": rawSpaceId,
+              "herdr.tab": rawTab2,
+              where: "repo / 2",
+            },
+            status: { app: "claude-code", state: "done", msg: "done" },
+            foreground: { pid: 504, name: "claude", argv: ["claude"], cwd: "/home/alice/repo" },
+          },
+          {
+            address: "t3",
+            pid: 505,
+            cwd: "/home/alice/scratch-project",
+            title: "alice@devbox: ~/scratch-project",
+            state: "live",
+            turn: 0,
+            labels: { "herdr.space": rawSpace2, "herdr.tab": rawTab3 },
+            status: null,
+            foreground: { pid: 505, name: "bash", argv: ["-bash"], cwd: "/home/alice/scratch-project" },
+          },
+        ],
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+    const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+
+    expect(workspaces.workspaces.find((w) => w.workspace_id === `hc:ws:${rawSpaceId}`)?.label).toBe("repo");
+    // No labels.where -> falls back to folder basename, NEVER raw sp... hash.
+    expect(workspaces.workspaces.find((w) => w.workspace_id === `hc:ws:${rawSpace2}`)?.label).toBe("scratch-project");
+
+    expect(tabs.tabs.find((t) => t.tab_id === `hc:tab:${rawSpaceId}:${rawTab1}`)?.label).toBe("Antigravity");
+    expect(tabs.tabs.find((t) => t.tab_id === `hc:tab:${rawSpaceId}:${rawTab2}`)?.label).toBe("2");
+    // Raw tab hash without labels.where becomes empty string rather than leaking tb... hash.
+    expect(tabs.tabs.find((t) => t.tab_id === `hc:tab:${rawSpace2}:${rawTab3}`)?.label).toBe("");
+
+    // Meaningful status.msg beats shell PS1 title; generic "done" status.msg does not override "Claude Code".
+    expect(agents.agents.find((a) => a.terminal_id === "hc:t1")?.title).toBe("Paseo4herdr Claude Code Integration Plan");
+    expect(agents.agents.find((a) => a.terminal_id === "hc:t2")?.title).toBe("Claude Code");
+  });
+
+  it("supports allowWorking: true on agent.prompt for mid-turn steering while still refusing blocked", async () => {
+    let state: "working" | "blocked" = "working";
+    fake
+      .on("terminal.list", () => ({
+        terminals: [
+          {
+            address: "t1",
+            pid: 601,
+            cwd: "/repo",
+            state: "live",
+            turn: 10,
+            labels: { "herdr.space": "repo", "herdr.tab": "1" },
+            status: { app: "antigravity-cli", state },
+            foreground: { pid: 602, name: "agy", argv: ["agy"], cwd: "/repo" },
+          },
+        ],
+      }))
+      .on("terminal.send", () => ({ turn: 11, started: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+
+    // Without allowWorking: working agent is rejected with agent_not_ready.
+    await expect(client.request("agent.prompt", { target: "hc:t1", text: "steer me" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+    });
+
+    // With allowWorking: true: working agent accepts steer with force: false.
+    const steered = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "hc:t1", text: "steer me", allowWorking: true }),
+    );
+    expect(steered.agent.agent_status).toBe("working");
+    const sendCall = fake.calls.find((c) => c.method === "terminal.send");
+    expect(sendCall?.params).toEqual({ terminal: "t1", text: "steer me", force: false });
+
+    // Even with allowWorking: true, blocked approval dialog is strictly refused with agent_blocked.
+    state = "blocked";
+    await expect(
+      client.request("agent.prompt", { target: "hc:t1", text: "should refuse", allowWorking: true }),
+    ).rejects.toMatchObject({ code: "agent_blocked" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+  });
+
+  it("agent.start with pane_id launches in-place via terminal.send + pendingLaunches so launchAgent succeeds without creating a duplicate terminal", async () => {
+    let pollCount = 0;
+    const labelsByAddr: Record<string, Record<string, string>> = {
+      t10: { "herdr.space": "repo", "herdr.tab": "main" },
+    };
+    const buildTerm = () => {
+      const booted = pollCount >= 2;
+      return {
+        address: "t10",
+        pid: 700,
+        cwd: "/repo",
+        state: "live",
+        turn: booted ? 1 : 0,
+        labels: labelsByAddr.t10,
+        status: booted ? { app: "claude-code", state: "idle" } : null,
+        foreground: booted
+          ? { pid: 701, name: "claude", argv: ["claude"], cwd: "/repo" }
+          : { pid: 700, name: "bash", argv: ["-bash"], cwd: "/repo" },
+      };
+    };
+
+    fake
+      .on("terminal.run", (params) => ({
+        address: "t10",
+        pid: 700,
+        cwd: params.cwd ?? "/repo",
+        state: "live",
+        turn: 0,
+        labels: params.labels ?? { "herdr.space": "repo", "herdr.tab": "main" },
+        status: null,
+        foreground: { pid: 700, name: "bash", argv: ["-bash"], cwd: params.cwd ?? "/repo" },
+      }))
+      .on("terminal.get", () => buildTerm())
+      .on("terminal.list", () => {
+        pollCount += 1;
+        return { terminals: [buildTerm()] };
+      })
+      .on("terminal.label", (params) => {
+        const addr = String(params.terminal);
+        labelsByAddr[addr] = { ...(labelsByAddr[addr] ?? {}), ...(params.labels as Record<string, string>) };
+        return { ok: true };
+      })
+      .on("terminal.send", () => ({ turn: 0, started: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+
+    const launched = await launchAgent(
+      {
+        request: (method, params, opts) => client.request(method, params, opts),
+        checkDirectory: async () => undefined,
+        realpath: async (p) => p,
+        makeName: () => "paseo-test01",
+        sleep: async () => undefined,
+      },
+      claudeAdapter,
+      { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true },
+      new AbortController().signal,
+    );
+
+    expect(launched).toMatchObject({
+      agentName: "paseo-test01",
+      terminalId: "hc:t10",
+      paneId: "hc:t10",
+      cwd: "/repo",
+    });
+    // Exactly ONE terminal.run (for workspace.create) — agent.start launched in-place via terminal.send!
+    expect(fake.calls.filter((c) => c.method === "terminal.run")).toHaveLength(1);
+    expect(fake.calls.find((c) => c.method === "terminal.send")?.params).toEqual({
+      terminal: "t10",
+      text: "claude",
+      force: false,
+    });
+    expect(fake.calls.find((c) => c.method === "terminal.label")?.params).toEqual({
+      terminal: "t10",
+      labels: { "paseo.name": "paseo-test01" },
+    });
+
+    // Busy pane (already running claude) is rejected with agent_pane_busy
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t10", name: "paseo-dup", kind: "codex" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+  });
+});

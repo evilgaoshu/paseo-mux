@@ -1,17 +1,21 @@
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../herdr/schema.js";
-import type { HarnessAdapter, PaneObservation, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
-import { piCompanionDiagnostic } from "./companion-install.js";
+import { classifyHerdrPrompt } from "../../prompt.js";
+import { processInstanceId } from "../process-identity.js";
+import type { HarnessAdapter, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
+import { piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
+import { listPiCommands } from "./commands.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
-import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, submitPiInput } from "./input.js";
+import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, steerPiInput, submitPiInput } from "./input.js";
 import {
   MAX_PI_HEADER_BYTES,
   MAX_PI_TRANSCRIPT_BYTES,
   normalizePiSessionPath,
   openSafePiFile,
+  piAgentDir,
   resolvePiSession,
   safePathState,
   type PiPathContext,
@@ -28,7 +32,7 @@ export interface PiTranscriptLocator extends TranscriptLocator {
 }
 
 export interface PiTranscriptSnapshot extends TranscriptSnapshot {
-  usage?: PiUsageEstimate;
+  piUsage?: PiUsageEstimate;
 }
 
 export interface PiTranscriptReader extends TranscriptReader {
@@ -144,6 +148,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         sessionId: transcript.header.id,
         entryDigests: branch.map((entry) => createHash("sha256").update(lines[entry.lineIndex]).digest("base64")),
       };
+      const observed = observePiBranch(branch);
       const result: PiTranscriptSnapshot = {
         items,
         timestamps,
@@ -151,7 +156,13 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         updatedAt,
         chainHead: chainIds.at(-1) ?? null,
         chainIds,
-        ...observePiBranch(branch),
+        model: observed.model,
+        thinkingLevel: observed.thinkingLevel,
+        turnState: observed.turnState,
+        lastTurnEnd: observed.lastTurnEnd,
+        lastTurnEndId: observed.lastTurnEndId,
+        ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
+        piUsage: observed.usage,
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;
           const earlier = revisions.get(previous);
@@ -239,6 +250,17 @@ export function isPiProcess(info: PaneProcessInfo): boolean {
   });
 }
 
+const BACKEND_INSTANCE_PREFIX = "backend:";
+
+/** `herdr-core` (`hc:`), `tmux` (`tmux:`), and `rex` (`rex:`) panes support safe backend prompt delivery even without the Pi input companion. */
+function isBackendFallbackPane(id: string | undefined): boolean {
+  return Boolean(id && (id.startsWith("hc:") || id.startsWith("tmux:") || id.startsWith("rex:")));
+}
+
+function isBackendInstance(instanceId: string | undefined): boolean {
+  return Boolean(instanceId && instanceId.startsWith(BACKEND_INSTANCE_PREFIX));
+}
+
 function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
   if (!ref) throw new Error("Pi requires a native session ref.");
   return ref;
@@ -297,12 +319,14 @@ type PiAdapter = HarnessAdapter & {
 export const piAdapter: PiAdapter = {
   id: "pi",
   label: "Pi",
+  settingKey: "enablePi",
   icon: "assets/pi-herdr.svg",
   nativeKinds: ["pi"],
   herdrIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
   turnEvidence: "transcript",
+  sessionRoots: ({ home, env }) => [join(piAgentDir({ cwd: home, env, home }), "sessions")],
   launch: {
     kind: "pi",
     args: (config: ProviderSessionConfig): string[] => {
@@ -331,19 +355,71 @@ export const piAdapter: PiAdapter = {
     return findPiForks(locator, effectiveSignal, context ? { ...context, officialRefs } : undefined);
   },
   isOccupant: isPiProcess,
-  inspectInput: async ({ pid, ref }, signal) => {
+  inspectInput: async ({ pid, ref, pane }, signal) => {
+    const paneId = pane?.paneId ?? pane?.terminalId;
+    if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
+      return { pid, instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}` };
+    }
     const { instanceId } = await inspectPiInput(pid, requireRef(ref), signal);
     return { pid, instanceId };
   },
-  submitPrompt: async ({ pid, ref, instanceId }, text, { signal }) => submitPiInput(pid, requireRef(ref), instanceId, text, signal),
-  interrupt: async ({ pid, ref, instanceId }, signal) => abortPi(pid, requireRef(ref), instanceId, signal),
-  readConfig: ({ pid, ref, instanceId }, signal) => readPiConfig(pid, ref, instanceId, signal),
-  configure: ({ pid, ref, instanceId }, changes, signal) => configurePi(pid, ref, instanceId, changes, signal),
+  submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
+    if (isBackendInstance(target.instanceId) || (isBackendFallbackPane(target.paneId) && !(await piInputReachable(target.pid)))) {
+      const expectation = {
+        terminalId: target.terminalId,
+        sessionRef: target.ref,
+        accepts: (kind: string | null | undefined) => kind === "pi",
+      };
+      try {
+        return classifyHerdrPrompt(
+          await request(
+            "agent.prompt",
+            { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
+            { signal },
+          ),
+          undefined,
+          expectation,
+        );
+      } catch (error) {
+        return classifyHerdrPrompt(undefined, error, expectation);
+      }
+    }
+    if (delivery === "steer") {
+      return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal);
+    }
+    return submitPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal);
+  },
+  interrupt: async ({ pid, ref, instanceId }, signal) => {
+    if (isBackendInstance(instanceId)) {
+      return { type: "fallback", keys: ["esc"] };
+    }
+    return abortPi(pid, requireRef(ref), instanceId, signal);
+  },
+  readConfig: ({ pid, ref, instanceId }, signal) => {
+    if (isBackendInstance(instanceId)) {
+      return Promise.reject(new Error("Pi input companion is not active for this process."));
+    }
+    return readPiConfig(pid, ref, instanceId, signal);
+  },
+  configure: async ({ pid, ref, instanceId }, changes, signal) => {
+    if (isBackendInstance(instanceId)) {
+      return {
+        type: "rejected",
+        code: "companion_unavailable",
+        message: "Install the Pi input companion (node scripts/install-pi-companion.mjs) and run /reload in Pi to change model or thinking level from Paseo.",
+      };
+    }
+    return configurePi(pid, ref, instanceId, changes, signal);
+  },
+  listCommands: listPiCommands,
   resumeArgs,
-  inputReachable: (pid: number) => piInputReachable(pid),
+  inputReachable: async (pid: number, pane?: { paneId: string; terminalId: string }) =>
+    (await piInputReachable(pid)) || isBackendFallbackPane(pane?.paneId ?? pane?.terminalId),
   inputCompanionStatus: () => piCompanionDiagnostic(),
+  companionStatus: (ctx) => piCompanionInstallStatus(ctx?.env, ctx?.home),
   // Stop goes through `interrupt`; no key is ever sent to Pi.
   interruptKeys: [],
   promptWhileWorking: "reject",
+  supportsSteer: true,
   blockedHint: "Pi needs attention in its terminal.",
 };

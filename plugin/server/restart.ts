@@ -88,8 +88,11 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   for (const deadline = now() + READY_TIMEOUT_MS; ;) {
     await sleep(POLL_MS);
     const restarted: AgentInfo | undefined = (await agents()).find((candidate) => candidate.pane_id === target.paneId);
+    const sessionMatches = restarted?.agent_session != null
+      ? restarted.agent_session.kind === ref.kind && restarted.agent_session.value === ref.value
+      : adapter.sessionRefTiming === "lazy";
     if (restarted?.terminal_id === target.terminalId && restarted.agent === kind &&
-        restarted.agent_session?.kind === ref.kind && restarted.agent_session.value === ref.value &&
+        sessionMatches &&
         (restarted.agent_status === "idle" || restarted.agent_status === "done")) {
       const after = await foreground();
       const nextPid = after.foreground_process_group_id;

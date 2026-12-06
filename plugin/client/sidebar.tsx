@@ -8,7 +8,7 @@ export function HerdrSidebarItem({ currentScreen, openScreen }: PluginSidebarIte
   return (
     <SidebarRow
       icon="SquareTerminal"
-      label="Herdr"
+      label="Mux"
       active={currentScreen?.screenId === OVERVIEW_SCREEN_ID}
       onPress={open}
     />

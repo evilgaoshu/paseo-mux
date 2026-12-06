@@ -1,0 +1,160 @@
+import type { AgentSessionRef, PaneProcessInfo } from "../../herdr/schema.js";
+import { classifyHerdrPrompt } from "../../prompt.js";
+import { openJsonlTranscript } from "../jsonl-tail.js";
+import { processInstanceId } from "../process-identity.js";
+import { createTuiApprovalSupport } from "../tui-approvals.js";
+import { readAgyQuotaCache } from "../../quota.js";
+import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
+import { foldAgyTranscriptLines } from "./activity.js";
+import { listAgyCommands } from "./commands.js";
+import {
+  agyBrainRoot,
+  agyTranscriptCandidates,
+  extractAgyConversationIdFromPath,
+  normalizeAgyTranscriptPath,
+  resolveAgyTranscriptPath,
+  sanitizeAgySessionId,
+  type AgyPathContext,
+} from "./paths.js";
+import { mapAgyEntriesToProviderItems } from "./to-provider-items.js";
+import { observeAgyEntries, parseAgyEntries } from "./transcript.js";
+
+export interface AgyTranscriptLocator extends TranscriptLocator {
+  readonly agyRef?: AgentSessionRef;
+  readonly agyHost?: AgyPathContext;
+}
+
+const AGY_BINARY_NAMES = new Set(["agy", "antigravity", "antigravity-cli"]);
+const programName = (value: string | null | undefined): string => (value ?? "").replace(/^.*\//, "").replace(/^-/, "");
+
+/**
+ * Identify a live Antigravity CLI TUI process as the pane's foreground group leader.
+ * Rejects `agy acp` / non-interactive subcommands and rejects shells/multiplexers.
+ */
+export function isAgyProcess(proc: PaneProcessInfo): boolean {
+  const leaderId = proc.foreground_process_group_id;
+  if (!leaderId) return false;
+  const leader = proc.foreground_processes.find((candidate) => candidate.pid === leaderId);
+  if (!leader) return false;
+  const names = [programName(leader.name), programName(leader.argv0), programName(leader.argv?.[0])];
+  if (!names.some((name) => AGY_BINARY_NAMES.has(name))) return false;
+  // Exclude headless ACP mode from being treated as an interactive Herdr TUI pane.
+  const firstSubcommand = leader.argv?.slice(1).find((arg) => !arg.startsWith("-"));
+  if (firstSubcommand === "acp") return false;
+  return true;
+}
+
+/** Build `agy` resume arguments from a native session ref; refuses unsafe/malformed IDs. */
+export function agyResumeArgs(ref: AgentSessionRef): string[] {
+  const id =
+    ref.kind === "id"
+      ? sanitizeAgySessionId(ref.value)
+      : extractAgyConversationIdFromPath(ref.value);
+  if (!id) {
+    throw new Error("Antigravity's saved session reference can't be resumed safely; nothing was changed.");
+  }
+  return ["--conversation", id];
+}
+
+/** Open a live JSONL transcript reader for an Antigravity conversation (supports lazy creation & full/compact fallback). */
+export function openAgyTranscript(
+  locator: AgyTranscriptLocator,
+  options: { pollMs?: number } = {},
+): TranscriptReader {
+  const namespace = `agy:${locator.nativeSessionKey}`;
+  const ref: AgentSessionRef = locator.agyRef ?? { kind: "path", value: locator.path };
+  const host = locator.agyHost;
+
+  return openJsonlTranscript({
+    resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
+    pollMs: options.pollMs,
+    parseSnapshot(lines, { updatedAt }) {
+      const entries = parseAgyEntries(lines);
+      const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
+      const observed = observeAgyEntries(entries);
+      const chainIds = entries.map((entry) => `${entry.stepIndex}:${entry.type}`);
+      return {
+        items,
+        timestamps,
+        updatedAt,
+        chainHead: chainIds.at(-1) ?? null,
+        chainIds,
+        turnState: observed.turnState,
+        lastTurnEnd: observed.lastTurnEnd,
+        lastTurnEndId: observed.lastTurnEndId,
+        ...(observed.model ? { model: observed.model } : {}),
+        ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
+        ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
+      };
+    },
+  });
+}
+
+export const agyAdapter: HarnessAdapter = {
+  id: "agy",
+  label: "Antigravity",
+  settingKey: "enableAgy",
+  nativeKinds: ["agy"],
+  herdrIntegration: "antigravity-cli",
+  binding: "native-ref",
+  sessionRefTiming: "lazy",
+  turnEvidence: "transcript",
+  launch: {
+    kind: "agy",
+    args: () => [],
+  },
+  resumeArgs: agyResumeArgs,
+  sessionRoots: (ctx) => [agyBrainRoot(ctx)],
+  resolveSessionFile: (ref, ctx) =>
+    resolveAgyTranscriptPath(ref, { home: ctx.home, env: ctx.env }, { requireExists: true, signal: ctx.signal }),
+  foldTranscriptLines: foldAgyTranscriptLines,
+  nativeSessionKey: (ref: AgentSessionRef) => {
+    if (ref.kind === "path") return normalizeAgyTranscriptPath(ref.value) ?? ref.value;
+    return sanitizeAgySessionId(ref.value) ?? ref.value;
+  },
+  async resolveTranscript(ref: AgentSessionRef | null): Promise<AgyTranscriptLocator | null> {
+    if (!ref) return null;
+    if (ref.kind === "path") {
+      const normalized = normalizeAgyTranscriptPath(ref.value);
+      if (!normalized) return null;
+      const resolved = (await resolveAgyTranscriptPath(ref, undefined, { requireExists: false })) ?? normalized;
+      return { path: resolved, nativeSessionKey: normalized, agyRef: { kind: "path", value: normalized } };
+    }
+    const candidates = agyTranscriptCandidates(ref.value);
+    if (!candidates) return null;
+    const resolved = (await resolveAgyTranscriptPath(ref, undefined, { requireExists: false })) ?? candidates.full;
+    return { path: resolved, nativeSessionKey: candidates.id, agyRef: { kind: "id", value: candidates.id } };
+  },
+  openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
+  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
+    const expectation = {
+      terminalId: target.terminalId,
+      sessionRef: target.ref,
+      accepts: (kind: string | null | undefined) => kind === "agy",
+    };
+    try {
+      return classifyHerdrPrompt(
+        await request(
+          "agent.prompt",
+          { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
+          { signal },
+        ),
+        undefined,
+        expectation,
+      );
+    } catch (error) {
+      return classifyHerdrPrompt(undefined, error, expectation);
+    }
+  },
+  interruptKeys: ["esc"],
+  promptWhileWorking: "reject",
+  supportsSteer: true,
+  imagePasteMode: "bracketed-line",
+  listCommands: listAgyCommands,
+  readQuota: ({ host }) => readAgyQuotaCache(host),
+  quotaEmptyHint: "Tap Quota pill to refresh",
+  ...createTuiApprovalSupport({ label: "Antigravity" }),
+  isOccupant: isAgyProcess,
+  blockedHint: "Antigravity needs attention in its terminal — run: herdr agent attach <target>",
+};

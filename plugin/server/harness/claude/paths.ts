@@ -1,0 +1,167 @@
+import { lstat, opendir, readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { extname, isAbsolute, join, normalize, resolve } from "node:path";
+import type { AgentSessionRef } from "../../herdr/schema.js";
+
+const MAX_PROJECT_SCAN = 2048;
+const MAX_PID_SESSION_BYTES = 64 * 1024;
+
+export interface ClaudePathContext {
+  cwd?: string;
+  home?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  signal?: AbortSignal;
+}
+
+function expandConfigDir(value: string, cwd: string, home: string): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) return resolve(home, value.slice(2));
+  return resolve(cwd, value);
+}
+
+/** Resolve Claude Code's config directory (`CLAUDE_CONFIG_DIR` or `~/.claude`). */
+export function claudeConfigDir(ctx: ClaudePathContext = {}): string {
+  const home = ctx.home ?? homedir();
+  const env = ctx.env ?? process.env;
+  const configured = env.CLAUDE_CONFIG_DIR?.trim();
+  return configured ? expandConfigDir(configured, ctx.cwd || home, home) : join(home, ".claude");
+}
+
+/** Root directory holding per-project Claude Code JSONL transcripts (`<configDir>/projects`). */
+export function claudeProjectsDir(ctx: ClaudePathContext = {}): string {
+  return join(claudeConfigDir(ctx), "projects");
+}
+
+/**
+ * Claude Code encodes a project working directory into a single folder name under `projects/`
+ * by replacing every non-alphanumeric character with `-` (e.g. `/home/u/my.repo` -> `-home-u-my-repo`).
+ */
+export function encodeClaudeCwd(cwd: string): string {
+  const normalized = cwd ? resolve(cwd) : "";
+  return normalized.replace(/[^A-Za-z0-9]/g, "-");
+}
+
+/**
+ * Validate a Claude Code session ID before using it in filenames or CLI flags.
+ * Rejects leading dashes (flags), path separators, traversal segments, and control characters.
+ */
+export function isValidClaudeSessionId(value: string): boolean {
+  return (
+    typeof value === "string" &&
+    value.length >= 4 &&
+    value.length <= 256 &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) &&
+    !value.includes("..")
+  );
+}
+
+/** Normalize an explicit `.jsonl` transcript path, rejecting relative paths, NUL bytes, and `..` segments. */
+export function normalizeClaudeSessionPath(value: string): string | undefined {
+  if (!value || value.length > 4096 || !isAbsolute(value) || value.includes("\0")) return undefined;
+  if (value.split(/[\\/]/).includes("..") || extname(value) !== ".jsonl") return undefined;
+  return normalize(value);
+}
+
+/** Deterministic primary transcript path for a Claude Code session ID and working directory. */
+export function primaryClaudeSessionPath(
+  sessionId: string,
+  cwd: string,
+  ctx: ClaudePathContext = {},
+): string | null {
+  if (!isValidClaudeSessionId(sessionId) || !cwd) return null;
+  return join(claudeProjectsDir(ctx), encodeClaudeCwd(cwd), `${sessionId}.jsonl`);
+}
+
+async function isRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read a live Claude Code process's native PID session record (`${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json`).
+ * Rejects symlinks, oversized files, PID mismatches, and invalid session IDs.
+ */
+export async function readClaudePidSessionId(
+  pid: number,
+  ctx: ClaudePathContext = {},
+): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const filePath = join(claudeConfigDir(ctx), "sessions", `${pid}.json`);
+  try {
+    const stat = await lstat(filePath);
+    if (!stat.isFile() || stat.size > MAX_PID_SESSION_BYTES) return null;
+    const parsed = JSON.parse(await readFile(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (record.pid !== pid || typeof record.sessionId !== "string") return null;
+    return isValidClaudeSessionId(record.sessionId) ? record.sessionId : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve an `AgentSessionRef` (`kind: "path"` or `kind: "id"`) to an existing Claude Code JSONL file on disk.
+ * For `kind: "id"`:
+ *  1. Checks `<projectsDir>/<encodeClaudeCwd(cwd)>/<id>.jsonl`
+ *  2. Checks `<projectsDir>/<encodeClaudeCwd(realpath(cwd))>/<id>.jsonl` when `cwd` is a symlink
+ *  3. Falls back to scanning `<projectsDir>/<project>/<id>.jsonl` (handles worktrees / cwd drift)
+ */
+export async function resolveClaudeSessionFile(
+  ref: AgentSessionRef,
+  ctx: ClaudePathContext & { cwd: string },
+): Promise<string | null> {
+  ctx.signal?.throwIfAborted();
+  if (ref.kind === "path") {
+    const normalized = normalizeClaudeSessionPath(ref.value);
+    if (!normalized) return null;
+    return (await isRegularFile(normalized)) ? normalized : null;
+  }
+  if (!isValidClaudeSessionId(ref.value)) return null;
+
+  const projectsDir = claudeProjectsDir(ctx);
+  const fileName = `${ref.value}.jsonl`;
+  const checkedDirs = new Set<string>();
+
+  if (ctx.cwd) {
+    const primaryDirName = encodeClaudeCwd(ctx.cwd);
+    checkedDirs.add(primaryDirName);
+    const primary = join(projectsDir, primaryDirName, fileName);
+    if (await isRegularFile(primary)) return primary;
+
+    const realCwd = await realpath(ctx.cwd).catch(() => null);
+    ctx.signal?.throwIfAborted();
+    if (realCwd) {
+      const realDirName = encodeClaudeCwd(realCwd);
+      if (!checkedDirs.has(realDirName)) {
+        checkedDirs.add(realDirName);
+        const realCandidate = join(projectsDir, realDirName, fileName);
+        if (await isRegularFile(realCandidate)) return realCandidate;
+      }
+    }
+  }
+
+  let dir;
+  try {
+    dir = await opendir(projectsDir);
+  } catch {
+    return null;
+  }
+
+  let scanned = 0;
+  try {
+    for await (const entry of dir) {
+      if (ctx.signal?.aborted) return null;
+      if (++scanned > MAX_PROJECT_SCAN) break;
+      if (!entry.isDirectory() || checkedDirs.has(entry.name)) continue;
+      const candidate = join(projectsDir, entry.name, fileName);
+      if (await isRegularFile(candidate)) return candidate;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}

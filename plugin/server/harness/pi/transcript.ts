@@ -1,4 +1,5 @@
 import { isAbsolute, win32 } from "node:path";
+import type { TranscriptUsage } from "../types.js";
 
 type Row = Record<string, unknown>;
 
@@ -123,6 +124,25 @@ export interface PiUsageEstimate {
   lastCacheWriteAt?: string;
 }
 
+/** Fallback context-window lookup by model id when the Pi companion's live model list is unavailable. */
+export function piModelContextWindow(model: string | undefined): number | undefined {
+  if (!model) return undefined;
+  const slash = model.lastIndexOf("/");
+  const id = (slash >= 0 ? model.slice(slash + 1) : model).toLowerCase();
+  if (!id) return undefined;
+  if (id.includes("[1m]") || /(?:^|[-_])1m(?:$|[-_])/.test(id)) return 1_000_000;
+  if (id.startsWith("gemini-")) return 1_000_000;
+  if (id.startsWith("claude-")) return 200_000;
+  if (id.startsWith("gpt-5")) return 400_000;
+  if (/^(?:gpt-4|o1|o3|o4)/.test(id)) return 200_000;
+  if (/^(?:deepseek|qwen|kimi)/.test(id)) return 128_000;
+  return undefined;
+}
+
+function nonNegativeFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 type End = "completed" | "aborted" | "error";
 export function observePiBranch(branch: readonly PiEntry[]) {
   let selectedModel: string | undefined;
@@ -132,6 +152,9 @@ export function observePiBranch(branch: readonly PiEntry[]) {
   let lastTurnEnd: End | undefined;
   let lastTurnEndId: string | undefined;
   const usage: PiUsageEstimate = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  let totalCostUsd = 0;
+  let hasCost = false;
+  let latestAssistantContextTokens: number | undefined;
   for (const entry of branch) {
     const message = entry.type === "message" ? record(entry.message) : undefined;
     if (entry.type === "model_change" && string(entry.provider) && string(entry.modelId)) {
@@ -166,13 +189,45 @@ export function observePiBranch(branch: readonly PiEntry[]) {
     const raw = record(message?.role === "assistant" || message?.role === "toolResult" ? message.usage :
       ["usage", "compaction", "branch_summary"].includes(entry.type) ? entry.usage : undefined);
     if (!raw) continue;
-    usage.input += count(raw.input) ?? 0;
-    usage.output += count(raw.output) ?? 0;
-    usage.cacheRead += count(raw.cacheRead) ?? 0;
+    const inp = count(raw.input) ?? 0;
+    const out = count(raw.output) ?? 0;
+    const cacheRead = count(raw.cacheRead) ?? 0;
     // cacheWrite1h is a subset of cacheWrite.
     const cacheWrite = count(raw.cacheWrite) ?? 0;
+    usage.input += inp;
+    usage.output += out;
+    usage.cacheRead += cacheRead;
     usage.cacheWrite += cacheWrite;
     if (cacheWrite > 0) usage.lastCacheWriteAt = entry.timestamp;
+    const costTotal = nonNegativeFinite(record(raw.cost)?.total);
+    if (costTotal !== undefined) {
+      totalCostUsd += costTotal;
+      hasCost = true;
+    }
+    if (message?.role === "assistant") {
+      const ctx = inp + cacheRead + cacheWrite;
+      const totalTokens = count(raw.totalTokens);
+      if (ctx > 0) latestAssistantContextTokens = ctx;
+      else if (totalTokens !== undefined && totalTokens > 0) latestAssistantContextTokens = totalTokens;
+    }
   }
-  return { model: selectedModel ?? assistantModel, thinkingLevel, usage, turnState, lastTurnEnd, lastTurnEndId };
+  const model = selectedModel ?? assistantModel;
+  const contextWindowMaxTokens = piModelContextWindow(model);
+  const hasUsage =
+    usage.input > 0 ||
+    usage.output > 0 ||
+    usage.cacheRead > 0 ||
+    usage.cacheWrite > 0 ||
+    latestAssistantContextTokens !== undefined;
+  const transcriptUsage: TranscriptUsage | undefined = hasUsage
+    ? {
+        inputTokens: usage.input + usage.cacheWrite,
+        ...(usage.cacheRead > 0 ? { cachedInputTokens: usage.cacheRead } : {}),
+        outputTokens: usage.output,
+        ...(hasCost ? { totalCostUsd: Math.round(totalCostUsd * 1e6) / 1e6 } : {}),
+        ...(latestAssistantContextTokens !== undefined ? { contextWindowUsedTokens: latestAssistantContextTokens } : {}),
+        ...(contextWindowMaxTokens !== undefined ? { contextWindowMaxTokens } : {}),
+      }
+    : undefined;
+  return { model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
 }

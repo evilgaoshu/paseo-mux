@@ -59,7 +59,7 @@ const list = (entries: unknown[], pages?: unknown[][]) => {
 
 it("herdr.target returns readTarget", async () => {
   const { call, t } = setup();
-  expect(await call(herdrTargetRpc, {})).toEqual({ target: t, piEnabled: true });
+  expect(await call(herdrTargetRpc, {})).toEqual({ target: t, piEnabled: true, enabledHarnesses: { pi: true } });
 });
 
 it("overview builds workspaces/tabs/agents with provider, cwd and paseo binding", async () => {

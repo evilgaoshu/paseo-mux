@@ -14,6 +14,45 @@ import { z } from "zod";
 export const agentStatusSchema = z.enum(["idle", "working", "blocked", "done", "unknown"]);
 export type HerdrAgentStatus = z.infer<typeof agentStatusSchema>;
 
+export const backendKindSchema = z.enum(["herdr", "herdr-core", "tmux", "rex"]);
+export type BackendKind = z.infer<typeof backendKindSchema>;
+
+export const backendModeSchema = z.enum(["auto", "herdr-core", "tmux", "rex"]);
+export type BackendModeWire = z.infer<typeof backendModeSchema>;
+
+export const backendsHealthSchema = z.object({
+  mode: z.enum(["auto", "herdr", "herdr-core", "tmux", "rex"]).transform((m): BackendModeWire => (m === "herdr" ? "auto" : m)),
+  herdr: z.object({
+    enabled: z.boolean(),
+    available: z.boolean(),
+    version: z.string().nullable().default(null),
+    autoStarted: z.boolean().default(false),
+    error: z.string().nullable().default(null),
+  }).optional(),
+  herdrCore: z.object({
+    enabled: z.boolean(),
+    available: z.boolean(),
+    version: z.string().nullable().default(null),
+    terminals: z.number().int().nonnegative().default(0),
+    error: z.string().nullable().default(null),
+  }).optional(),
+  tmux: z.object({
+    enabled: z.boolean(),
+    available: z.boolean(),
+    version: z.string().nullable().default(null),
+    sessions: z.number().int().nonnegative().default(0),
+    error: z.string().nullable().default(null),
+  }),
+  rex: z.object({
+    enabled: z.boolean(),
+    available: z.boolean(),
+    version: z.string().nullable().default(null),
+    sessions: z.number().int().nonnegative().default(0),
+    error: z.string().nullable().default(null),
+  }).optional(),
+});
+export type BackendsHealth = z.infer<typeof backendsHealthSchema>;
+
 /** Where the effective Herdr socket came from, highest priority first. */
 export const targetSourceSchema = z.enum(["settingPath", "envPath", "settingSession", "envSession", "default"]);
 export type TargetSource = z.infer<typeof targetSourceSchema>;
@@ -42,6 +81,8 @@ export const connectionSchema = z.discriminatedUnion("status", [
 export type HerdrConnection = z.infer<typeof connectionSchema>;
 
 export const overviewAgentSchema = z.object({
+  /** Which backend owns this pane (`herdr` or `tmux`); optional for older daemons. */
+  backend: backendKindSchema.optional(),
   terminalId: z.string(),
   paneId: z.string(),
   /** Herdr agent name (`paseo-xxxxxx` for agents launched from Paseo), if any. */
@@ -130,6 +171,8 @@ export const overviewTabSchema = z.object({
 export type OverviewTab = z.infer<typeof overviewTabSchema>;
 
 export const overviewWorkspaceSchema = z.object({
+  /** Which backend owns this workspace (`herdr` or `tmux`); optional for older daemons. */
+  backend: backendKindSchema.optional(),
   workspaceId: z.string(),
   number: z.number().int(),
   label: z.string(),
@@ -142,7 +185,7 @@ export const overviewWorkspaceSchema = z.object({
 export type OverviewWorkspace = z.infer<typeof overviewWorkspaceSchema>;
 
 /**
- * State of the Pi input companion file, from `piCompanionInstallStatus`. `unknown` means the check itself
+ * State of an adapter's input companion file. `unknown` means the check itself
  * threw (for example an unreadable extensions directory); `path` is where the check looked, when known.
  */
 export const companionStatusSchema = z.object({
@@ -151,10 +194,27 @@ export const companionStatusSchema = z.object({
 });
 export type CompanionStatus = z.infer<typeof companionStatusSchema>;
 
+/**
+ * Paseo ToS safety check: Paseo's daemon enables usage polling by default (`daemon.usage.enabled !== false`),
+ * which reads local agent OAuth credentials. Safe only when explicitly set to `false` in `$PASEO_HOME/config.json`.
+ */
+export const paseoUsageGuardSchema = z.object({
+  configPath: z.string(),
+  usageEnabled: z.union([z.boolean(), z.literal("default")]),
+  safe: z.boolean(),
+  warning: z.string().nullable().default(null),
+});
+export type PaseoUsageGuard = z.infer<typeof paseoUsageGuardSchema>;
+
 export const herdrTargetRpc = defineRpc({
   name: "herdr.target",
   input: z.object({}),
-  output: z.object({ target: herdrTargetSchema, piEnabled: z.boolean() }),
+  output: z.object({
+    target: herdrTargetSchema,
+    piEnabled: z.boolean(),
+    enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
+    backendMode: backendModeSchema.optional(),
+  }),
 });
 
 export const herdrOverviewRpc = defineRpc({
@@ -179,6 +239,14 @@ export const herdrOverviewRpc = defineRpc({
      * diagnostics; any other newer required field still breaks a client against an older daemon.
      */
     companion: companionStatusSchema.optional(),
+    /** Per-adapter companion install states, keyed by adapter id (for adapters that use a companion). */
+    companions: z.record(z.string(), companionStatusSchema).optional(),
+    /** Per-adapter enable flags keyed by adapter id. */
+    enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
+    /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
+    paseoUsageGuard: paseoUsageGuardSchema.optional(),
+    /** Per-backend health (Herdr + tmux) under the configured `backendMode`. */
+    backends: backendsHealthSchema.optional(),
     /** ISO, the daemon's clock when it built this answer; the client corrects its own clock skew with it. */
     serverNow: z.string().optional(),
     /** How often the plugin samples Herdr for state changes; state times are only accurate to about this. */
@@ -208,6 +276,8 @@ export const diagnosticsSchema = z.object({
     autoStart: z.boolean(),
   }),
   piEnabled: z.boolean(),
+  /** Per-adapter enable flags keyed by adapter id. */
+  enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
   herdr: z.object({
     connected: z.boolean(),
     /** Herdr's version from its ping; null when it couldn't be reached. */
@@ -218,6 +288,12 @@ export const diagnosticsSchema = z.object({
     error: z.string().nullable(),
   }),
   companion: companionStatusSchema,
+  /** Per-adapter companion install states, keyed by adapter id. */
+  companions: z.record(z.string(), companionStatusSchema).optional(),
+  /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
+  paseoUsageGuard: paseoUsageGuardSchema.optional(),
+  /** Per-backend health (Herdr + tmux). */
+  backends: backendsHealthSchema.optional(),
   agents: z.array(z.object({ paneId: z.string(), inputReady: z.boolean().nullable() })),
   counts: z.object({
     agents: z.number().int(),
@@ -250,6 +326,24 @@ export const herdrChatReadyRpc = defineRpc({
   name: "herdr.chat.ready",
   input: z.object({ terminalId: z.string() }),
   output: z.object({ flushed: z.number().int() }),
+});
+
+/**
+ * Reconnect stale non-archived `herdr-*` Paseo chats whose backing terminal/agent is still live,
+ * using `paseo.agents.ref(id).reload()` so Paseo reopens `session.open("replay")`, reconciles
+ * missed transcript rows, and resumes live tailing with zero user prompt.
+ */
+export const herdrChatReconnectRpc = defineRpc({
+  name: "herdr.chat.reconnect",
+  input: z.object({
+    agentId: z.string().min(1).optional(),
+    /** Explicit user click: bypasses per-agent cooldown while still enforcing archived/live/active/single-flight guards. */
+    force: z.boolean().optional(),
+  }),
+  output: z.object({
+    reconnected: z.array(z.string()),
+    skipped: z.array(z.string()),
+  }),
 });
 
 /**
@@ -329,7 +423,9 @@ export const herdrPaneCreateRpc = defineRpc({
     workspaceId: z.string(),
     tabId: z.string(),
     paneId: z.string(),
-    terminalId: z.string(),
+    /** Which backend owns this pane (`herdr` or `tmux`); optional for older daemons. */
+  backend: backendKindSchema.optional(),
+  terminalId: z.string(),
     /** The new pane's folder as Herdr reports it; null when it doesn't. */
     cwd: z.string().nullable(),
     shellInput: z.boolean(),
@@ -354,5 +450,26 @@ export const herdrFoldersSuggestRpc = defineRpc({
     /** Absolute, normalised form of the query (`~` expanded); null when it isn't an absolute path. */
     resolved: z.string().nullable(),
     folders: z.array(folderSuggestionSchema),
+  }),
+});
+
+export const quotaWindowSchema = z.object({
+  usedPercent: z.number().min(0).max(100),
+  resetsAt: z.number().int().positive().optional(),
+  label: z.string().max(120).optional(),
+});
+export type QuotaWindowWire = z.infer<typeof quotaWindowSchema>;
+
+/**
+ * Manual-only Antigravity quota refresh: executes `agy -p "/usage" --output-format json` strictly on explicit user tap
+ * (never called on timers or startup) and caches the result locally for `session.metrics`.
+ */
+export const herdrQuotaRefreshAgyRpc = defineRpc({
+  name: "herdr.quota.refresh-agy",
+  input: z.object({}),
+  output: z.object({
+    fiveHour: quotaWindowSchema.optional(),
+    weekly: quotaWindowSchema.optional(),
+    updatedAt: z.string().optional(),
   }),
 });

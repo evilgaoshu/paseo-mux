@@ -182,7 +182,7 @@ it("maps a Paseo Allow and a Paseo Deny to the harness and records the decision"
   expect(rig.approvals.resolveCalls).toEqual([{ id: "t1", decision: { type: "allow" } }, { id: "t2", decision: { type: "deny" } }]);
   expect(resolvedIds(rig.events)).toEqual(["t1", "t2"]);
   expect(rows(rig.events).map((row) => [row.id, row.data.outcome, row.data.source])).toEqual([["t1", "approved", "paseo"], ["t2", "denied", "paseo"]]);
-  expect(rows(rig.events)[0]).toMatchObject({ pluginId: "herdr-harness", kind: "herdr-decision", version: 1 });
+  expect(rows(rig.events)[0]).toMatchObject({ pluginId: "paseo-mux", kind: "herdr-decision", version: 1 });
   expect(describeDecision(rows(rig.events)[0].data)).toBe("Approved in Paseo");
   const persisted = rig.events.filter((event) => event.type === "session.persistence").at(-1);
   expect(persisted && persisted.type === "session.persistence" ? (persisted.persistence.data as { decisions: unknown[] }).decisions : []).toHaveLength(2);
@@ -456,7 +456,7 @@ it("treats pending as authoritative: a card the harness stops listing is withdra
 it("replays persisted decision rows on open and never shows a decided card again", async () => {
   const stored = { id: "t1", data: { kind: "tool" as const, outcome: "approved" as const, source: "terminal" as const, title: "Allow tool: bash", at: AT } };
   const rig = await setup({ history: "replay", binding: (binding) => { binding.decisions = [stored]; } });
-  expect(rows(rig.events)).toEqual([{ id: "t1", kind: "herdr-decision", version: 1, pluginId: "herdr-harness", data: stored.data }]);
+  expect(rows(rig.events)).toEqual([{ id: "t1", kind: "herdr-decision", version: 1, pluginId: "paseo-mux", data: stored.data }]);
   const replayed = rig.events.findIndex((event) => event.type === "timeline.item" && event.item.type === "plugin");
   expect(replayed).toBeGreaterThan(rig.events.findIndex((event) => event.type === "session.opened"));
   expect(replayed).toBeLessThan(rig.events.findIndex((event) => event.type === "session.ready"));

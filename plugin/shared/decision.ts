@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 /** Timeline row that records how an approval or question was decided (P3.6). Shared by the server (emits) and the client (renders). */
-export const DECISION_PLUGIN_ID = "herdr-harness";
+export const DECISION_PLUGIN_ID = "paseo-mux";
 export const DECISION_ROW_KIND = "herdr-decision";
 export const DECISION_ROW_VERSION = 1;
 

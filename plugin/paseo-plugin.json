@@ -1,12 +1,7 @@
 {
-  "id": "herdr-harness",
-  "name": "Herdr",
-  "description": "Chat with Pi and other agents running in Herdr terminal sessions from Paseo",
-  "media": [
-    "assets/herdr-screen-desktop.png",
-    "assets/herdr-screen-desktop-expanded.png",
-    "assets/herdr-screen-phone.png"
-  ],
+  "id": "paseo-mux",
+  "name": "Mux",
+  "description": "Chat with Claude Code, Codex, Antigravity, and Pi running in herdr-core, Rex, and tmux panes from Paseo",
   "requirements": {
     "paseo": ">=0.11.1"
   },

@@ -1,0 +1,238 @@
+import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import type { AgentSessionRef, PaneProcessInfo } from "../../herdr/schema.js";
+import { classifyHerdrPrompt } from "../../prompt.js";
+import { openJsonlTranscript, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { processInstanceId } from "../process-identity.js";
+import { createTuiApprovalSupport } from "../tui-approvals.js";
+import { readClaudeQuotaCache } from "../../quota.js";
+import type {
+  HarnessAdapter,
+  HarnessHostContext,
+  PromptDelivery,
+  TranscriptLocator,
+  TranscriptReader,
+  TranscriptSnapshot,
+} from "../types.js";
+import { foldClaudeTranscriptLines } from "./activity.js";
+import { listClaudeCommands, type ClaudeCommand } from "./commands.js";
+import {
+  claudeProjectsDir,
+  isValidClaudeSessionId,
+  normalizeClaudeSessionPath,
+  primaryClaudeSessionPath,
+  resolveClaudeSessionFile,
+  type ClaudePathContext,
+} from "./paths.js";
+import { mapClaudeBranchToProviderItems } from "./to-provider-items.js";
+import { observeClaudeBranch, parseClaudeTranscript, type ClaudeUsageSummary } from "./transcript.js";
+
+export interface ClaudeTranscriptLocator extends TranscriptLocator {
+  readonly ref?: AgentSessionRef;
+  readonly cwd?: string;
+  readonly pathContext?: ClaudePathContext;
+  /** True when `path` was already confirmed on disk during `resolveTranscript`. */
+  readonly resolved?: boolean;
+}
+
+export interface ClaudeTranscriptSnapshot extends TranscriptSnapshot {
+  readonly usage?: ClaudeUsageSummary;
+}
+
+const NODE_NAMES = new Set(["node", "nodejs", "bun"]);
+const CLAUDE_SCRIPT_PATTERN = /(?:^|[/\\])(?:claude|claude-code|@anthropic-ai[/\\]claude-code)(?:[/\\].*\.m?js)?$/;
+const CLAUDE_VERSION_BIN = /(?:^|[/\\])claude[/\\]versions[/\\][^/\\]+$/;
+const VERSION_ONLY_COMM = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$/;
+
+const baseName = (value: string | null | undefined): string => {
+  if (!value) return "";
+  const cleaned = value.replace(/^-/, "");
+  const slash = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  return slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+};
+
+/**
+ * Identify a live Claude Code foreground process leader in a Herdr pane.
+ * Supports:
+ * - Native binary (`claude` / `claude-code`), including Linux where `/proc/<pid>/comm` is the
+ *   versioned binary name (e.g. `2.1.337`) under `~/.local/share/claude/versions/<ver>` with `argv0 === "claude"`.
+ * - Node/Bun installs launching `@anthropic-ai/claude-code` or `claude` CLI scripts.
+ */
+export function isClaudeProcess(info: PaneProcessInfo): boolean {
+  const leader = info.foreground_process_group_id;
+  if (!leader) return false;
+  return info.foreground_processes.some((proc) => {
+    if (proc.pid !== leader) return false;
+    const rawArgv0 = proc.argv0 || proc.argv?.[0] || "";
+    const argv0 = baseName(rawArgv0);
+    const name = baseName(proc.name);
+    if (argv0 === "claude" || argv0 === "claude-code" || name === "claude" || name === "claude-code") {
+      return true;
+    }
+    if (CLAUDE_VERSION_BIN.test(rawArgv0)) return true;
+    // Linux comm can be the versioned binary target when argv0 is absent or versioned.
+    if (VERSION_ONLY_COMM.test(name) && proc.argv?.some((arg) => CLAUDE_VERSION_BIN.test(arg))) {
+      return true;
+    }
+    if (!NODE_NAMES.has(argv0 || name)) return false;
+    const script = proc.argv?.slice(1).find((arg) => !arg.startsWith("-"));
+    return script !== undefined && CLAUDE_SCRIPT_PATTERN.test(script);
+  });
+}
+
+function resumeArgs(ref: AgentSessionRef): string[] {
+  if (ref.kind !== "id" || !isValidClaudeSessionId(ref.value)) {
+    throw new Error("Claude Code's saved session reference can't be resumed safely; nothing was changed.");
+  }
+  return ["--resume", ref.value];
+}
+
+export function parseClaudeSnapshot(
+  lines: readonly string[],
+  namespace: string,
+  updatedAt?: string,
+): ParsedJsonlSnapshot & { usage?: ClaudeUsageSummary } {
+  const parsed = parseClaudeTranscript(lines);
+  const { items, timestamps } = mapClaudeBranchToProviderItems(parsed.branch, namespace);
+  const observation = observeClaudeBranch(parsed.branch, {
+    fallbackModel: parsed.fallbackModel,
+    totalCostUsd: parsed.totalCostUsd,
+  });
+  const chainIds = parsed.branch.map((entry) => entry.id);
+
+  return {
+    items,
+    timestamps,
+    ...(parsed.title ? { title: parsed.title } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+    chainHead: chainIds.at(-1) ?? null,
+    chainIds,
+    turnState: observation.turnState,
+    ...(observation.lastTurnEnd ? { lastTurnEnd: observation.lastTurnEnd } : {}),
+    ...(observation.lastTurnEndId ? { lastTurnEndId: observation.lastTurnEndId } : {}),
+    ...(observation.model ? { model: observation.model } : {}),
+    ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
+    ...(observation.usage ? { usage: observation.usage } : {}),
+  };
+}
+
+export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: { pollMs?: number } = {}): TranscriptReader {
+  const namespace = `claude:${locator.nativeSessionKey}`;
+  const parseSnapshot = (lines: readonly string[], ctx: { updatedAt?: string }) =>
+    parseClaudeSnapshot(lines, namespace, ctx.updatedAt);
+
+  if (locator.ref?.kind === "id" && !locator.resolved) {
+    const ref = locator.ref;
+    const cwd = locator.cwd ?? "";
+    const pathContext = locator.pathContext;
+    return openJsonlTranscript({
+      resolvePath: (signal) => resolveClaudeSessionFile(ref, { ...pathContext, cwd, signal }),
+      parseSnapshot,
+      pollMs: options.pollMs,
+    });
+  }
+
+  return openJsonlTranscript({
+    path: locator.path,
+    parseSnapshot,
+    pollMs: options.pollMs,
+  });
+}
+
+type ClaudeAdapter = HarnessAdapter & {
+  resolveTranscript(
+    ref: AgentSessionRef | null,
+    ctx: ClaudePathContext & { cwd: string },
+  ): Promise<ClaudeTranscriptLocator | null>;
+  openTranscript(locator: ClaudeTranscriptLocator): TranscriptReader;
+  listCommands(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly ClaudeCommand[]>;
+};
+
+export const claudeAdapter: ClaudeAdapter = {
+  id: "claude",
+  label: "Claude Code",
+  settingKey: "enableClaude",
+  nativeKinds: ["claude"],
+  herdrIntegration: "claude",
+  binding: "native-ref",
+  sessionRefTiming: "lazy",
+  turnEvidence: "transcript",
+  launch: {
+    kind: "claude",
+    args: (_config: ProviderSessionConfig): string[] => [],
+  },
+  resumeArgs,
+  sessionRoots: (ctx) => [claudeProjectsDir(ctx)],
+  resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),
+  foldTranscriptLines: foldClaudeTranscriptLines,
+  nativeSessionKey: (ref: AgentSessionRef) =>
+    ref.kind === "path" ? normalizeClaudeSessionPath(ref.value) ?? ref.value : ref.value,
+  async resolveTranscript(ref, ctx) {
+    if (!ref) return null;
+    if (ref.kind === "path") {
+      const normalized = normalizeClaudeSessionPath(ref.value);
+      if (!normalized) return null;
+      return {
+        path: normalized,
+        nativeSessionKey: normalized,
+        ref,
+        cwd: ctx.cwd,
+        pathContext: ctx,
+        resolved: true,
+      };
+    }
+    if (!isValidClaudeSessionId(ref.value)) return null;
+    const found = await resolveClaudeSessionFile(ref, ctx);
+    if (found) {
+      return {
+        path: found,
+        nativeSessionKey: ref.value,
+        ref,
+        cwd: ctx.cwd,
+        pathContext: ctx,
+        resolved: true,
+      };
+    }
+    // Transcript may not exist on disk yet before turn 1; return a lazy locator so
+    // `openJsonlTranscript` discovers it via `resolvePath` as soon as Claude writes it.
+    const primary = primaryClaudeSessionPath(ref.value, ctx.cwd, ctx) ?? `${ref.value}.jsonl`;
+    return {
+      path: primary,
+      nativeSessionKey: ref.value,
+      ref,
+      cwd: ctx.cwd,
+      pathContext: ctx,
+      resolved: false,
+    };
+  },
+  openTranscript: (locator) => openClaudeTranscript(locator),
+  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
+    const expectation = {
+      terminalId: target.terminalId,
+      sessionRef: target.ref,
+      accepts: (kind: string | null | undefined) => kind === "claude",
+    };
+    try {
+      return classifyHerdrPrompt(
+        await request(
+          "agent.prompt",
+          { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
+          { signal },
+        ),
+        undefined,
+        expectation,
+      );
+    } catch (error) {
+      return classifyHerdrPrompt(undefined, error, expectation);
+    }
+  },
+  interruptKeys: ["esc"],
+  promptWhileWorking: "reject",
+  supportsSteer: true,
+  imagePasteMode: "bracketed-each",
+  listCommands: ({ cwd, host }) => listClaudeCommands({ cwd, home: host?.home, env: host?.env }),
+  readQuota: ({ host }) => readClaudeQuotaCache(host),
+  ...createTuiApprovalSupport({ label: "Claude Code" }),
+  isOccupant: isClaudeProcess,
+  blockedHint: "Claude Code needs approval in the terminal — run: herdr agent attach <target>",
+};
