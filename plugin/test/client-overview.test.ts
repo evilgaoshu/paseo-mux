@@ -14,6 +14,7 @@ vi.mock("react", async () => {
     useState: <T,>(init: T | (() => T)) => [typeof init === "function" ? (init as () => T)() : init, () => {}] as const,
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
+    useEffect: () => {},
   };
 });
 
