@@ -187,7 +187,7 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
     await mkdir(join(fakeHome, ".claude"), { recursive: true });
     expect(runInstallHooks([], {}, fakeHome)).toBe(0);
 
-    const scriptPath = join(fakeHome, ".claude", "hooks", "paseo4herdr-tmux-session.sh");
+    const scriptPath = join(fakeHome, ".claude", "hooks", "paseo-mux-tmux-session.sh");
     const scriptText = buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: [] });
     expect(scriptText).toContain("HC_TERMINAL_ID");
 
@@ -201,7 +201,7 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
         HOME: fakeHome,
         HERDR_ENV: "1",
         HC_TERMINAL_ID: "t6",
-        PASEO4HERDR_HC_STATE_DIR: hcState,
+        PASEO_MUX_HC_STATE_DIR: hcState,
       },
       payload,
     );
@@ -216,8 +216,8 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
         HOME: fakeHome,
         HC_TERMINAL_ID: "t6",
         TMUX_PANE: "%42",
-        PASEO4HERDR_HC_STATE_DIR: hcState,
-        PASEO4HERDR_TMUX_STATE_DIR: tmuxState,
+        PASEO_MUX_HC_STATE_DIR: hcState,
+        PASEO_MUX_TMUX_STATE_DIR: tmuxState,
       },
       payload,
     );

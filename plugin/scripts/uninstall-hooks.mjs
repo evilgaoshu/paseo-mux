@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Unified uninstaller for all paseo4herdr user-profile hooks and extensions:
+// Unified uninstaller for all paseo-mux user-profile hooks and extensions:
 // 1. Lightweight herdr-core / tmux session hooks (Claude Code, Codex, Antigravity CLI, Pi) + state dirs.
-// 2. Pi input companion extension (`paseo4herdr-pi-input.ts`).
-// Only removes entries and files managed by paseo4herdr; foreign files are never touched without --force.
+// 2. Pi input companion extension (`paseo-mux-pi-input.ts`).
+// Only removes entries and files managed by paseo-mux; foreign files are never touched without --force.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { main as runTmuxHooks } from "./install-tmux-hooks.mjs";
 import { COMPANION_NAME, main as runPiCompanion, resolvePiAgentDir } from "./install-pi-companion.mjs";
 
-const PI_COMPANION_MARKER = "// paseo4herdr Pi input companion.";
+const PI_COMPANION_MARKER = "// paseo-mux Pi input companion.";
 
 function isOurPiCompanion(filePath) {
   try {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AgentStatus, PaneProcessInfo } from "../herdr/schema.js";
+import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { isAgyProcess } from "../harness/agy/adapter.js";
 import { isClaudeProcess } from "../harness/claude/adapter.js";
 import { isCodexProcess } from "../harness/codex/adapter.js";
@@ -37,12 +37,26 @@ function bottomNonEmptyLines(text: string, count: number): string[] {
 }
 
 const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]+\s+\S/;
+const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤]\s*)?\d+[.)]\s+\S/;
+const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤]\s*\d+[.)]\s+\S/;
+
+/**
+ * Wording-independent fallback: a selection cursor on one of at least two numbered options is an
+ * interactive menu (approval, trust, model picker…). Typing a prompt into any of them is wrong, so an
+ * agent whose dialog copy changed is still treated as blocked rather than idle.
+ */
+export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean {
+  return (
+    bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) &&
+    bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line)).length >= 2
+  );
+}
 const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
 
 /**
  * Lightweight screen-state classifier over `tmux capture-pane -p` output.
- * Mirrors Herdr's conservative blocked-first priority:
- * 1. Explicit visible permission/question/trust prompts -> `"blocked"`
+ * Mirrors the backend's conservative blocked-first priority:
+ * 1. Explicit visible permission/question/trust prompts, or any cursor-driven numbered menu -> `"blocked"`
  * 2. Active spinner / cancel footer / live output change -> `"working"`
  * 3. Idle prompt chrome or quiet settled screen -> `"idle"`
  */
@@ -94,6 +108,10 @@ export function detectTmuxScreenStatus(
     }
   }
 
+  if (looksLikeSelectionMenu(bottom12Lines)) {
+    return "blocked";
+  }
+
   // 2. Working (active spinner or cancel/interrupt footer)
   if (ESC_CANCEL_FOOTER_RE.test(bottom2)) {
     return "working";
@@ -124,7 +142,7 @@ export interface TrackedPaneState {
 
 /**
  * Maintains monotonic per-pane counters (`state_change_seq`, `completion_seq`, `revision`)
- * across tmux polls so `TurnTracker` and `LiveSession` see the exact counter semantics Herdr provides.
+ * across tmux polls so `TurnTracker` and `LiveSession` see the exact counter semantics the backend provides.
  */
 export class TmuxStateTracker {
   private readonly states = new Map<string, TrackedPaneState>();

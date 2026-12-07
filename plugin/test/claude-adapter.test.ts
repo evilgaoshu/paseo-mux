@@ -5,10 +5,11 @@ import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/serv
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { claudeAdapter, isClaudeProcess } from "../server/harness/claude/adapter.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
-import { HerdrClient, HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
-import { HerdrHarnessSession } from "../server/session.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { SocketBackendClient } from "./support/socket-backend-client.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const BASE_CONFIG: ProviderSessionConfig = {
   cwd: "/work",
@@ -87,7 +88,7 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     expect(claudeAdapter.label).toBe("Claude Code");
     expect(claudeAdapter.settingKey).toBe("enableClaude");
     expect(claudeAdapter.nativeKinds).toEqual(["claude"]);
-    expect(claudeAdapter.herdrIntegration).toBe("claude");
+    expect(claudeAdapter.muxIntegration).toBe("claude");
     expect(claudeAdapter.binding).toBe("native-ref");
     expect(claudeAdapter.sessionRefTiming).toBe("lazy");
     expect(claudeAdapter.turnEvidence).toBe("transcript");
@@ -191,11 +192,11 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     });
     expect(lazyAccepted).toEqual({ type: "accepted" });
 
-    // 3. Definite pre-write Herdr rejection
+    // 3. Definite pre-write the backend rejection
     const rejected = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
       request: async () => {
-        throw new HerdrError("agent_blocked", "Claude is waiting for approval");
+        throw new BackendError("agent_blocked", "Claude is waiting for approval");
       },
     });
     expect(rejected).toEqual({ type: "rejected", message: "Claude is waiting for approval" });
@@ -216,9 +217,9 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     expect(uncertainMismatch.type).toBe("uncertain");
   });
 
-  it("runs end-to-end with FakeHerdr: lazy sessionRef adoption, prompt submission, transcript streaming, and Esc interrupt", async () => {
-    const fake = await FakeHerdr.create();
-    const client = new HerdrClient(fake.socketPath);
+  it("runs end-to-end with FakeBackend: lazy sessionRef adoption, prompt submission, transcript streaming, and Esc interrupt", async () => {
+    const fake = await FakeBackend.create();
+    const client = new SocketBackendClient(fake.socketPath);
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
     const claudeCfg = join(dir, "claude-cfg");
     const cwd = join(dir, "project");
@@ -260,11 +261,10 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     fake.reply("pane.send_keys", { type: "ok" });
 
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "paseo-sess-1",
       {
         harness: "claude",
-        herdrSession: null,
         terminalId: currentAgent.terminal_id,
         agentName: currentAgent.name ?? null,
         sessionRef: null,

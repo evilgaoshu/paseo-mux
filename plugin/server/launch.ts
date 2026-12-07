@@ -1,10 +1,11 @@
+import type { BackendMethod, BackendParams, BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
-import { HerdrError } from "./herdr/client.js";
-import { attachCommand, paneReadCommand } from "./herdr-commands.js";
+import { BackendError } from "./backend/types.js";
+import { attachHint, readHint } from "./backend/attach.js";
 import { supportsApprovals } from "./approvals.js";
 import {
   AgentInfoResultSchema,
@@ -16,17 +17,17 @@ import {
   WorkspaceCreatedResultSchema,
   type AgentInfo,
   type AgentSessionRef,
-} from "./herdr/schema.js";
+} from "./backend/protocol.js";
 
 /**
- * Create path (P3): launch a harness agent in Herdr and wait until it is ready.
+ * Create path (P3): launch a harness agent in the backend and wait until it is ready.
  * Contract frozen from spike 5 (IMPLEMENTATION.md R25-R30). Harness-neutral:
  * only `adapter.launch` (the agent.start kind and args) is used.
  */
 
 export interface LaunchDeps {
-  /** One-shot Herdr request (client.request). Errors are HerdrError with `.code`. */
-  request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
+  /** One-shot backend request (client.request). Errors are BackendError with `.code`. */
+  request: BackendRequestFn;
   /** Injected for tests; default Date.now / setTimeout. */
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -36,8 +37,6 @@ export interface LaunchDeps {
   checkDirectory?: (path: string) => Promise<void>;
   /** Injected for tests; default fs.promises.realpath. Used only when reported and requested paths differ as strings. */
   realpath?: (path: string) => Promise<string>;
-  /** Herdr session name (null/absent = default session); only used to build recovery commands in error messages. */
-  herdrSession?: string | null;
 }
 
 /** Everything known about a launched agent; enough to persist a Binding. */
@@ -50,7 +49,7 @@ export interface LaunchResult {
   /** `true` when this launch created the workspace (not just a tab). */
   createdWorkspace: boolean;
   cwd: string;
-  /** Native session ref as reported by Herdr; typically reported before ready (R27). */
+  /** Native session ref as reported by the backend; typically reported before ready (R27). */
   sessionRef: AgentSessionRef | null;
 }
 
@@ -108,7 +107,7 @@ function describe(error: unknown): string {
 }
 
 function isNotFound(error: unknown): boolean {
-  return error instanceof HerdrError && error.code === "agent_not_found";
+  return error instanceof BackendError && error.code === "agent_not_found";
 }
 
 export async function launchAgent(
@@ -140,27 +139,17 @@ export async function launchAgent(
   /** True once an agent.start request has been sent that might have taken effect. */
   let startAttempted = false;
 
-  const call = (method: string, params?: Record<string, unknown>) => deps.request(method, params, { signal });
+  const call: <M extends BackendMethod>(method: M, params?: BackendParams[M]) => Promise<unknown> = (method, params) =>
+    deps.request(method, params, { signal });
   const resources = (): Resources | undefined => (created ? { ...created, ...(agentName ? { agentName } : {}) } : undefined);
-  const herdrSession = deps.herdrSession ?? null;
-  const backendAttach = (paneId: string, name: string): string => {
-    if (paneId.startsWith("hc:")) return `herdr-core attach ${paneId.slice(3)}`;
-    if (paneId.startsWith("tmux:")) return `tmux attach-session ; select-pane -t ${paneId.slice(5)}`;
-    if (paneId.startsWith("rex:")) return `rex --autostart=false block focus ${paneId.slice(4)}`;
-    return attachCommand(herdrSession, name);
-  };
-  const backendRead = (paneId: string): string => {
-    if (paneId.startsWith("hc:")) return `herdr-core read ${paneId.slice(3)}`;
-    if (paneId.startsWith("tmux:")) return `tmux capture-pane -p -t ${paneId.slice(5)}`;
-    if (paneId.startsWith("rex:")) return `rex --autostart=false capture -b ${paneId.slice(4)}`;
-    return paneReadCommand(herdrSession, paneId);
-  };
   const where = (code?: LaunchError["code"]): string => {
     if (!created) return "";
-    const base = `Herdr workspace ${created.workspaceId}, tab ${created.tabId}, pane ${created.paneId}`;
-    // After an exit (or a dead Herdr) the named agent is gone, so only the pane can still be inspected.
-    if (code === "exited" || code === "unreachable") return `${base}; inspect the pane with: ${backendRead(created.paneId)}`;
-    return agentName ? `${base}; attach with: ${backendAttach(created.paneId, agentName)}` : base;
+    const base = `workspace ${created.workspaceId}, tab ${created.tabId}, pane ${created.paneId}`;
+    // After an exit (or a dead the backend) the named agent is gone, so only the pane can still be inspected.
+    const read = readHint(created.paneId);
+    const attach = attachHint(created.paneId);
+    if (code === "exited" || code === "unreachable") return read ? `${base}; inspect the pane with: ${read}` : base;
+    return agentName && attach ? `${base}; attach with: ${attach}` : base;
   };
   const fail = (code: LaunchError["code"], message: string): LaunchError => {
     const place = where(code);
@@ -175,9 +164,9 @@ export async function launchAgent(
     }
   };
 
-  /** Start of the current run of consecutive transport failures (no reply at all from Herdr); null while replies arrive. */
+  /** Start of the current run of consecutive transport failures (no reply at all from the backend); null while replies arrive. */
   let transportDownSince: number | null = null;
-  /** Records a reply of any kind (including error replies): Herdr is reachable. */
+  /** Records a reply of any kind (including error replies): the backend is reachable. */
   const noteReply = (): void => {
     transportDownSince = null;
   };
@@ -188,7 +177,7 @@ export async function launchAgent(
     if (at - transportDownSince >= UNREACHABLE_MS) {
       throw fail(
         "unreachable",
-        `Herdr became unreachable during launch (no reply for ${Math.round((at - transportDownSince) / 1000)}s: ${describe(error)}); the agent was probably stopped with it. Check Herdr and the pane`,
+        `The terminal backend became unreachable during launch (no reply for ${Math.round((at - transportDownSince) / 1000)}s: ${describe(error)}); the agent was probably stopped with it. Check the terminal backend and the pane`,
       );
     }
   };
@@ -223,7 +212,7 @@ export async function launchAgent(
   };
 
   try {
-    // 1. Validate the directory; Herdr would silently substitute $HOME.
+    // 1. Validate the directory; the backend would silently substitute $HOME.
     if (!isAbsolute(cwd)) throw new LaunchError(`Working directory must be an absolute path: ${cwd}`, "invalid_cwd");
     try {
       await checkDirectory(cwd);
@@ -269,18 +258,18 @@ export async function launchAgent(
     } catch (error) {
       if (error instanceof LaunchError) throw error;
       if (signal.aborted) throw abortedError();
-      throw new LaunchError(`Herdr could not create a pane for ${cwd}: ${describe(error)}`, "start_rejected");
+      throw new LaunchError(`The terminal backend could not create a pane for ${cwd}: ${describe(error)}`, "start_rejected");
     }
     const paneCreatedAt = now();
 
-    // 3. Herdr falls back to $HOME for bad cwds; verify, and undo if it did.
+    // 3. The backend falls back to $HOME for bad cwds; verify, and undo if it did.
     const actual = rootPane.cwd ?? rootPane.foreground_cwd;
     if (actual == null || !(await sameDirectory(actual))) {
       const made = created;
       await cleanup();
       created = undefined;
       throw new LaunchError(
-        `Herdr started the pane in ${actual ?? "an unknown directory"} instead of ${cwd}; closed the new ${createdWorkspace ? "workspace" : "tab"} ${createdWorkspace ? made.workspaceId : made.tabId}`,
+        `The terminal backend started the pane in ${actual ?? "an unknown directory"} instead of ${cwd}; closed the new ${createdWorkspace ? "workspace" : "tab"} ${createdWorkspace ? made.workspaceId : made.tabId}`,
         "cwd_mismatch",
       );
     }
@@ -316,8 +305,8 @@ export async function launchAgent(
         break;
       } catch (error) {
         if (signal.aborted) throw abortedError();
-        if (!(error instanceof HerdrError)) {
-          noteTransportFailure(error); // starts the unreachable clock; polling decides whether Herdr comes back
+        if (!(error instanceof BackendError)) {
+          noteTransportFailure(error); // starts the unreachable clock; polling decides whether the backend comes back
           break; // Unknown whether the start happened: reconcile by polling.
         }
         if (error.code === "agent_pane_busy") {
@@ -331,20 +320,20 @@ export async function launchAgent(
             }
             continue;
           }
-          throw fail("start_rejected", `Herdr kept reporting the new pane as busy: ${error.message}`);
+          throw fail("start_rejected", `The terminal backend kept reporting the new pane as busy: ${error.message}`);
         }
         if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
           name = makeName();
           namesUsed += 1;
           continue;
         }
-        throw fail("start_rejected", `Herdr rejected agent.start (${error.code}): ${error.message}`);
+        throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
       }
     }
 
     // 5. Poll until ready or a failure predicate fires.
     const deadline = startedAt + START_TIMEOUT_MS + DEADLINE_SLACK_MS;
-    let registered = startOk; // the name is known to exist in Herdr
+    let registered = startOk; // the name is known to exist in the backend
     let agentEverSet = false;
     let ghostSince: number | null = null;
 
@@ -368,7 +357,7 @@ export async function launchAgent(
         reply = await call("agent.get", { target: key });
       } catch (error) {
         if (signal.aborted) throw abortedError();
-        if (!(error instanceof HerdrError)) noteTransportFailure(error);
+        if (!(error instanceof BackendError)) noteTransportFailure(error);
         else noteReply();
         if (isNotFound(error)) return null;
         throw error;
@@ -391,11 +380,11 @@ export async function launchAgent(
       if (byName) {
         registered = true;
         if (byName.terminal_id !== target.terminalId || (byName.name != null && byName.name !== name)) {
-          throw fail("not_ready", `Herdr agent ${name} no longer matches the launched terminal`);
+          throw fail("not_ready", `Agent ${name} no longer matches the launched terminal`);
         }
         if (byName.agent) agentEverSet = true;
         if (byName.agent && byName.agent !== kind) {
-          throw fail("not_ready", `Herdr detected agent "${byName.agent}" in the pane instead of "${kind}"`);
+          throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
         }
         if (byName.agent_status === "blocked") {
           if (allowBlocked && byName.agent === kind) return resultOf(byName);
@@ -404,7 +393,7 @@ export async function launchAgent(
         if (readyOf(byName)) return resultOf(byName);
 
         if (byName.launch_pending && !byName.agent && !agentEverSet) {
-          // GHOST: the process exited before Herdr ever detected it.
+          // GHOST: the process exited before the backend ever detected it.
           let idle = false;
           try {
             const info = PaneProcessInfoResultSchema.parse(await call("pane.process_info", { pane_id: target.paneId })).process_info;
@@ -439,7 +428,7 @@ export async function launchAgent(
             throw fail("not_ready", `The pane now hosts a different agent than the one launched`);
           }
           if (byPane.agent && byPane.agent !== kind) {
-            throw fail("not_ready", `Herdr detected agent "${byPane.agent}" in the pane instead of "${kind}"`);
+            throw fail("not_ready", `The terminal backend detected agent "${byPane.agent}" in the pane instead of "${kind}"`);
           }
           if (byPane.agent === kind) {
             // TIMEOUT ORPHAN (or unnamed after a lost start reply): re-attach our name.
@@ -447,7 +436,7 @@ export async function launchAgent(
               await call("agent.rename", { target: target.paneId, name });
             } catch (error) {
               if (signal.aborted) throw abortedError();
-              throw fail("timeout", `${kind} is running but Herdr would not re-attach the name ${name}: ${describe(error)}`);
+              throw fail("timeout", `${kind} is running but the terminal backend would not re-attach the name ${name}: ${describe(error)}`);
             }
             registered = true;
             agentEverSet = true;

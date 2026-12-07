@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { listPaneTargets } from "../server/herdr/targets.js";
-import type { HerdrRequestFn } from "../server/harness/types.js";
+import { listPaneTargets } from "../server/backend/targets.js";
+import type { BackendRequestFn } from "../server/harness/types.js";
 
 function agent(over: Record<string, unknown> = {}) {
   return {
@@ -19,7 +19,7 @@ function agent(over: Record<string, unknown> = {}) {
 
 function rig(agents: unknown[] = [agent()]) {
   const calls: Array<{ method: string; params?: Record<string, unknown>; options?: { signal?: AbortSignal } }> = [];
-  const request: HerdrRequestFn = async (method, params = {}, options) => {
+  const request: BackendRequestFn = async (method: string, params: Record<string, unknown> = {}, options?: { signal?: AbortSignal }) => {
     calls.push({ method, params, options });
     return { type: "agent_list", agents };
   };
@@ -46,7 +46,7 @@ describe("listPaneTargets", () => {
   });
 
   it("rejects a reply that is not an agent_list", async () => {
-    const request: HerdrRequestFn = async () => ({ type: "pong" });
+    const request: BackendRequestFn = async () => ({ type: "pong" });
     await expect(listPaneTargets(request)).rejects.toThrow();
   });
 });

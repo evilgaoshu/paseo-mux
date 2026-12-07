@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { AgentSessionRef } from "../../herdr/schema.js";
+import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId } from "../process-identity.js";
 import type { ConfigureResult, HarnessConfig, HarnessModel, InterruptResult, PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
@@ -147,8 +147,8 @@ async function verifiedToken(pid: number, instanceId: string, deps: PiInputDeps)
 async function unavailableMessage(detail: string): Promise<string> {
   const installed = await piCompanionInstallStatus().then((status) => status.state === "current", () => false);
   return installed
-    ? `This Pi process has no input companion running, so the session is read-only. Run /reload in Pi (or quit and resume it in the same pane), then reopen it from the Herdr screen. (${detail})`
-    : `The Pi input companion is unavailable; this session is read-only. To install it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Herdr screen. (${detail})`;
+    ? `This Pi process has no input companion running, so the session is read-only. Run /reload in Pi (or quit and resume it in the same pane), then reopen it from the Mux screen. (${detail})`
+    : `The Pi input companion is unavailable; this session is read-only. To install it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen. (${detail})`;
 }
 
 function sameSession(ref: AgentSessionRef, reply: Record<string, unknown>): boolean {
@@ -158,7 +158,7 @@ function sameSession(ref: AgentSessionRef, reply: Record<string, unknown>): bool
 }
 
 /**
- * The typed handshake that proves `pid` is a Herdr-managed Pi TUI holding `ref`, running this plugin's companion.
+ * The typed handshake that proves `pid` is a backend-managed Pi TUI holding `ref`, running this plugin's companion.
  * Throws on anything else. The pane id is reported, not compared: Pi keeps the id it started with across pane moves.
  */
 export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PiLiveState> {
@@ -170,7 +170,7 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
   const refused = refusal(reply);
   if (refused) throw new Error(refused.message);
   if (reply.companionSha256 !== COMPANION_SHA256) {
-    throw new Error(`The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Herdr screen.`);
+    throw new Error(`The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`);
   }
   if (reply.type !== "inspected" || reply.mode !== "tui" || !sameSession(ref, reply) || typeof reply.idle !== "boolean" ||
       (reply.leafId !== null && typeof reply.leafId !== "string")) {

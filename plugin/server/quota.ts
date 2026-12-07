@@ -1,3 +1,4 @@
+import { STATE_DIR_NAME } from "../shared/persisted-names.js";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, constants, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -34,20 +35,20 @@ function resolveDir(configured: string | undefined, fallback: string, home: stri
   return trimmed ? resolve(home, expandTilde(trimmed, home)) : fallback;
 }
 
-/** Base state directory (`~/.local/state/paseo4herdr`, honoring `XDG_STATE_HOME`). */
-export function paseo4herdrStateBase(host?: HarnessHostContext): string {
+/** Base state directory (`~/.local/state/paseo-mux`, honoring `XDG_STATE_HOME`). */
+export function pluginStateBase(host?: HarnessHostContext): string {
   const home = host?.home ?? homedir();
   const env = host?.env ?? process.env;
   const xdgState = resolveDir(env.XDG_STATE_HOME, join(home, ".local", "state"), home);
-  return join(xdgState, "paseo4herdr");
+  return join(xdgState, STATE_DIR_NAME);
 }
 
 export function claudeQuotaCachePath(host?: HarnessHostContext): string {
-  return join(paseo4herdrStateBase(host), "claude-quota.json");
+  return join(pluginStateBase(host), "claude-quota.json");
 }
 
 export function agyQuotaCachePath(host?: HarnessHostContext): string {
-  return join(paseo4herdrStateBase(host), "agy-quota.json");
+  return join(pluginStateBase(host), "agy-quota.json");
 }
 
 function clampPercent(value: unknown): number | null {
@@ -133,7 +134,7 @@ async function writeSafeJsonFile(filePath: string, data: unknown): Promise<void>
 }
 
 /**
- * Passively read Claude Code's local `statusLine`-populated quota cache (`~/.local/state/paseo4herdr/claude-quota.json`).
+ * Passively read Claude Code's local `statusLine`-populated quota cache (`~/.local/state/paseo-mux/claude-quota.json`).
  * Zero network calls, zero OAuth reads; rejects symlinks and drops expired windows.
  */
 export async function readClaudeQuotaCache(
@@ -162,8 +163,8 @@ export async function readClaudeQuotaCache(
 }
 
 /**
- * Passively read Antigravity's locally cached quota (`~/.local/state/paseo4herdr/agy-quota.json`),
- * populated ONLY when the user explicitly clicks manual refresh (`herdr.quota.refreshAgy`).
+ * Passively read Antigravity's locally cached quota (`~/.local/state/paseo-mux/agy-quota.json`),
+ * populated ONLY when the user explicitly clicks manual refresh (`mux.quota.refreshAgy`).
  */
 export async function readAgyQuotaCache(
   host?: HarnessHostContext,

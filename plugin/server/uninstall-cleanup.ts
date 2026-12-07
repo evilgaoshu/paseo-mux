@@ -1,16 +1,10 @@
+import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, LEGACY_HOOKS_ENTRY, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_PLUGIN_ID = "paseo-mux";
-const TMUX_HOOK_MARKER = "paseo4herdr tmux session hook";
-const CLAUDE_STATUSLINE_MARKER = "paseo4herdr claude statusline hook";
-const PI_COMPANION_MARKER = "// paseo4herdr Pi input companion.";
-const HOOK_SCRIPT_NAME = "paseo4herdr-tmux-session.sh";
-const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo4herdr-claude-statusline.sh";
-const PI_HOOK_EXT_NAME = "paseo4herdr-tmux-session.ts";
-const PI_COMPANION_NAME = "paseo4herdr-pi-input.ts";
 
 export interface UninstallCheckOptions {
   /** Override `$PASEO_HOME` (default `env.PASEO_HOME || path.join(home, ".paseo")`). */
@@ -181,9 +175,9 @@ function removeAgyHookConfig(configPath: string): boolean {
   } catch {
     return false;
   }
-  if (!isPlainObject(raw) || !Object.hasOwn(raw, "paseo4herdr-tmux")) return false;
+  if (!isPlainObject(raw) || !Object.hasOwn(raw, LEGACY_HOOKS_ENTRY)) return false;
   const next: Record<string, unknown> = { ...raw };
-  delete next["paseo4herdr-tmux"];
+  delete next[LEGACY_HOOKS_ENTRY];
   if (Object.keys(next).length === 0) {
     fs.rmSync(configPath, { force: true });
   } else {
@@ -237,7 +231,7 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
     const piHook = path.join(piDir, "extensions", PI_HOOK_EXT_NAME);
     const piCompanion = path.join(piDir, "extensions", PI_COMPANION_NAME);
 
-    // 1. Remove paseo4herdr entries from hook JSON configs (preserving existing user settings & file modes).
+    // 1. Remove paseo-mux entries from hook JSON configs (preserving existing user settings & file modes).
     const configCleanups: Array<() => string | null> = [
       () => {
         const cfg = path.join(claudeDir, "settings.json");
@@ -284,9 +278,9 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
       }
     }
 
-    // 3. Remove real (non-symlink) paseo4herdr state files & directories.
+    // 3. Remove real (non-symlink) paseo-mux state files & directories.
     const xdgState = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
-    const stateBase = path.join(xdgState, "paseo4herdr");
+    const stateBase = path.join(xdgState, STATE_DIR_NAME);
     for (const cacheName of ["claude-quota.json", "agy-quota.json"] as const) {
       const cachePath = path.join(stateBase, cacheName);
       try {
@@ -306,7 +300,7 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
       path.join(stateBase, "hooks"),
       path.join(stateBase, "attachments"),
     ]);
-    for (const key of ["PASEO4HERDR_HC_STATE_DIR", "PASEO4HERDR_TMUX_STATE_DIR", "PASEO4HERDR_REX_STATE_DIR"] as const) {
+    for (const key of ["PASEO_MUX_HC_STATE_DIR", "PASEO_MUX_TMUX_STATE_DIR", "PASEO_MUX_REX_STATE_DIR"] as const) {
       const configured = env[key];
       if (typeof configured === "string" && configured.trim()) {
         stateDirs.add(path.resolve(home, expandTilde(configured.trim(), home)));

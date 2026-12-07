@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { InterruptResult } from "../server/harness/types.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /** An adapter with its own identity-bound Stop is used instead of terminal keys. */
@@ -12,7 +12,7 @@ const agent: AgentInfo = { terminal_id: "terminal", pane_id: "pane", agent: "fak
   agent_session: { source: "herdr:fake", agent: "fake", kind: "id", value: "fake-session-1" },
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 };
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 it.each<[InterruptResult, string | null, boolean]>([
@@ -30,7 +30,7 @@ it.each<[InterruptResult, string | null, boolean]>([
   const events: ProviderEvent[] = [];
   const methods: string[] = [];
   const current = structuredClone(agent);
-  const session = new HerdrHarnessSession("s", bindingOf(current, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
     adapter, listAgents: async () => [structuredClone(current)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -68,7 +68,7 @@ it("emits interrupt-unavailable when adapter Stop runs with no committed occupan
   const events: ProviderEvent[] = [];
   const methods: string[] = [];
   const current = { ...structuredClone(agent), agent_status: "working" as const };
-  const session = new HerdrHarnessSession("s", bindingOf(current, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
     adapter, listAgents: async () => [structuredClone(current)],
     request: async (method) => {
       methods.push(method);

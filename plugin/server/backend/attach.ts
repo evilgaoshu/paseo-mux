@@ -1,0 +1,40 @@
+import { hcAttachCommand, parseHcPaneId } from "../herdr-core/ids.js";
+import { parseRexPaneId, rexFocusCommand } from "../rex/ids.js";
+import { parseTmuxPaneId, posixQuote, tmuxAttachCommand } from "../tmux/ids.js";
+
+/**
+ * Copy-paste commands for notices and error messages, built from the backends' validated argv builders so a pasted
+ * hint is always one shell-safe command. Null when no current backend owns the id (or it is malformed).
+ */
+
+/** Reach a pane from the user's own terminal (Rex has no TTY attach: this focuses the block in the Rex GUI). */
+export function attachHint(terminalId: string): string | null {
+  try {
+    if (terminalId.startsWith("hc:")) return hcAttachCommand(terminalId);
+    if (terminalId.startsWith("tmux:")) return tmuxAttachCommand(terminalId);
+    if (terminalId.startsWith("rex:")) return rexFocusCommand(terminalId);
+  } catch {
+    // Malformed id: no command is better than a wrong one.
+  }
+  return null;
+}
+
+/** Print a pane's current screen, for a pane whose agent has exited. */
+export function readHint(paneId: string): string | null {
+  const hc = paneId.startsWith("hc:") ? parseHcPaneId(paneId) : null;
+  if (hc) return `herdr-core read ${posixQuote(hc)}`;
+  const tmux = paneId.startsWith("tmux:") ? parseTmuxPaneId(paneId) : null;
+  if (tmux) return `tmux capture-pane -p -t ${posixQuote(tmux)}`;
+  const rex = paneId.startsWith("rex:") ? parseRexPaneId(paneId) : null;
+  if (rex) return `rex --autostart=false capture -b ${posixQuote(rex)}`;
+  return null;
+}
+
+/** Placeholder in an adapter's `blockedHint` (`… — run: <attach command>`), replaced with the pane's `attachHint`, or dropped with its lead-in. */
+export const ATTACH_PLACEHOLDER = "<attach command>";
+
+export function fillAttachPlaceholder(hint: string, terminalId: string): string {
+  if (!hint.includes(ATTACH_PLACEHOLDER)) return hint;
+  const command = attachHint(terminalId);
+  return command ? hint.replace(ATTACH_PLACEHOLDER, command) : hint.replace(` — run: ${ATTACH_PLACEHOLDER}`, "");
+}

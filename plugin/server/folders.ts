@@ -51,7 +51,7 @@ async function listDirectories(parent: string, segment: string): Promise<string[
 }
 
 /**
- * Suggestions for the folder fields. `known` are folders Herdr or Paseo already use (most relevant first).
+ * Suggestions for the folder fields. `known` are folders the backend or Paseo already use (most relevant first).
  * Does at most one readdir; never throws for missing or unreadable directories.
  */
 export async function suggestFolders(query: string, home: string, known: readonly FolderSuggestion[]): Promise<{ resolved: string | null; folders: FolderSuggestion[] }> {

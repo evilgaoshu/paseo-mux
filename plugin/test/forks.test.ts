@@ -6,9 +6,9 @@ import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server
 import { findPiForks } from "../server/harness/pi/forks.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FORK_SCAN_INTERVAL_MS } from "../server/forks.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { NativeFork } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -61,7 +61,7 @@ describe("Pi findForks", () => {
 });
 
 describe("ForkWatcher", () => {
-  const sessions: HerdrHarnessSession[] = [];
+  const sessions: MuxHarnessSession[] = [];
   afterEach(() => { for (const session of sessions.splice(0)) session.close(); vi.useRealTimers(); });
 
   function makeAgent(value = "fake-session-1"): AgentInfo {
@@ -79,7 +79,7 @@ describe("ForkWatcher", () => {
     store.set([{ id: "u", kind: "user", text: "q" }, { id: "a", kind: "assistant", text: "r" }]);
     const adapter = { ...makeFakeAdapter(store), findForks: async () => { state.calls++; return state.forks; } };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("local", bindingOf(state.agent, adapter, null), {
+    const session = new MuxHarnessSession("local", bindingOf(state.agent, adapter), {
       adapter, listAgents: async () => [state.agent],
       request: async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane", foreground_process_group_id: 100, tty: "/dev/pts/fake",
@@ -144,11 +144,11 @@ describe("ForkWatcher", () => {
   it("fork seen in scan 1 that becomes the pane's own ref by scan 2 → no notice", async () => {
     const { state, notices, tick } = await setup();
     await vi.advanceTimersByTimeAsync(0);
-    // Scan 1: Herdr still reports the pane's old ref, so the new fork looks foreign.
+    // Scan 1: the backend still reports the pane's old ref, so the new fork looks foreign.
     state.forks = [{ path: "/s/fork.jsonl", sessionId: "B" }];
     await tick();
     expect(notices()).toHaveLength(0);
-    // Scan 2: Herdr's ref has caught up to the fork the pane itself created.
+    // Scan 2: The backend's ref has caught up to the fork the pane itself created.
     state.agent = makeAgent("B");
     await tick();
     await tick();
@@ -187,7 +187,7 @@ describe("ForkWatcher", () => {
     expect(notices()).toHaveLength(0);
   });
 
-  it("skips a fork whose path or id is the ref Herdr reports for the pane", async () => {
+  it("skips a fork whose path or id is the ref the backend reports for the pane", async () => {
     const { state, session, notices, tick } = await setup();
     await vi.advanceTimersByTimeAsync(0);
     // Same binding ref as the pane reports, and the fork is that very session.

@@ -1,5 +1,5 @@
 /**
- * One way to name an agent everywhere it appears (Herdr overview, Paseo's Import session sheet), so a
+ * One way to name an agent everywhere it appears (the backend overview, Paseo's Import session sheet), so a
  * row in one can be matched to the other.
  */
 
@@ -10,7 +10,7 @@ export function cleanTitle(title: string | null | undefined): string | undefined
 }
 
 /**
- * The name of one agent's chat: its terminal title, else its transcript title, else its Herdr name, else where it is.
+ * The name of one agent's chat: its terminal title, else its transcript title, else its backend name, else where it is.
  * Never blank, and always one line.
  */
 export function chatTitle(source: {
@@ -32,7 +32,7 @@ export function chatTitle(source: {
     ?? (source.paneId ? agentPlace(source.harnessLabel, source.paneId) : `${source.harnessLabel} agent`);
 }
 
-/** "Pi · pane w2:p1": the harness and the Herdr pane, which identify an agent unambiguously. */
+/** "Pi · pane w2:p1": the harness and the backend pane, which identify an agent unambiguously. */
 export function agentPlace(harnessLabel: string | null | undefined, paneId: string): string {
   return `${harnessLabel ? `${harnessLabel} · ` : ""}pane ${paneId}`;
 }

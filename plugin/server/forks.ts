@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import type { NativeFork, TranscriptLocator } from "./harness/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 
 export const FORK_SCAN_INTERVAL_MS = 30_000;
 
@@ -22,7 +22,7 @@ export class ForkWatcher {
   /** Fork paths seen in exactly one scan so far; notified only if still foreign on the next scan. */
   private readonly pending = new Set<string>();
 
-  constructor(private readonly session: HerdrHarnessSession) {}
+  constructor(private readonly session: MuxHarnessSession) {}
 
   start(): void {
     if (this.running || !this.session.adapter.findForks) return;
@@ -59,7 +59,7 @@ export class ForkWatcher {
       for (const path of this.pending) if (!present.has(path)) this.pending.delete(path);
       const fresh = found.filter((fork) => !this.seen.has(fork.path));
       if (fresh.length === 0) return;
-      // Herdr's reported ref can lag a pane-run /fork by a few seconds, so a fork is only
+      // The backend's reported ref can lag a pane-run /fork by a few seconds, so a fork is only
       // reported once it survives two consecutive scans while still not the pane's own ref.
       const own = await this.paneNativeRef();
       if (!own || !usable()) { this.pending.clear(); return; }
@@ -83,7 +83,7 @@ export class ForkWatcher {
   }
 
   /**
-   * Values Herdr reports for our pane's native session, or null when the pane's
+   * Values the backend reports for our pane's native session, or null when the pane's
    * state is unknown or has already diverged from the binding (the freeze path
    * owns that case, so no warning is due).
    */

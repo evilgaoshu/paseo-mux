@@ -1,7 +1,8 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
-import { HerdrError } from "./herdr/client.js";
-import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultSchema, type AgentInfo } from "./herdr/schema.js";
+import { BackendError } from "./backend/types.js";
+import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultSchema, type AgentInfo } from "./backend/protocol.js";
 
 /**
  * In-place restart of an idle harness agent so it loads extensions installed after it started (R35):
@@ -11,7 +12,7 @@ import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultS
  */
 
 export interface RestartDeps {
-  request(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  request: BackendRequestFn;
   /** Default: `process.kill`. */
   signal?(pid: number, signal: NodeJS.Signals): void;
   now?: () => number;
@@ -41,7 +42,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   const foreground = async () => PaneProcessInfoResultSchema.parse(await deps.request("pane.process_info", { pane_id: target.paneId })).process_info;
 
   const agent = (await agents()).find((candidate) => candidate.terminal_id === target.terminalId);
-  if (!agent) throw new RestartError("The agent is no longer running in Herdr.");
+  if (!agent) throw new RestartError("The agent is no longer running in its terminal.");
   if (agent.agent !== kind) throw new RestartError(`This pane no longer runs ${adapter.label}.`);
   if (agent.pane_id !== target.paneId) throw new RestartError("The agent moved to another pane; refresh and try again.");
   if (agent.agent_status !== "idle" && agent.agent_status !== "done") {
@@ -62,8 +63,8 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     if (now() >= deadline) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
   }
 
-  // The pane is back at its shell; Herdr may still report the old agent for a moment (agent_pane_busy).
-  // Manually started agents can be unnamed, but Herdr's agent.start requires a name.
+  // The pane is back at its shell; the backend may still report the old agent for a moment (agent_pane_busy).
+  // Manually started agents can be unnamed, but the backend's agent.start requires a name.
   const params = { kind, pane_id: target.paneId, timeout_ms: READY_TIMEOUT_MS, args,
     name: agent.name ?? `paseo-${randomBytes(6).toString("hex")}` };
   let startError: unknown;
@@ -74,11 +75,11 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     } catch (error) {
       // A timed-out reply does not prove the start failed. Observe the process
       // below; never send agent.start again after an uncertain outcome.
-      if (!(error instanceof HerdrError) || error.code === "timeout" || error.code === "agent_not_ready") {
+      if (!(error instanceof BackendError) || error.code === "timeout" || error.code === "agent_not_ready") {
         startError = error;
         break;
       }
-      if (!(error instanceof HerdrError && error.code === "agent_pane_busy") || now() >= deadline) {
+      if (!(error instanceof BackendError && error.code === "agent_pane_busy") || now() >= deadline) {
         throw new RestartError(`${adapter.label} stopped, but starting it again failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`);
       }
       await sleep(POLL_MS);
@@ -97,7 +98,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
       const after = await foreground();
       const nextPid = after.foreground_process_group_id;
       if (after.pane_id === target.paneId && nextPid && nextPid !== pid && adapter.isOccupant(after)) {
-        // Resumed agents can remain launch_pending in Herdr even with a working
+        // Resumed agents can remain launch_pending in the backend even with a working
         // TUI. The process-local companion proves that input is actually enabled.
         const identity = await adapter.inspectInput({ pid: nextPid, ref: { kind: ref.kind, value: ref.value } }).catch(() => null);
         if (identity?.pid === nextPid) return { pid: nextPid };

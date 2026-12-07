@@ -1,3 +1,4 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,12 +7,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   ProviderEventSchema, ProviderInputSchema, type ProviderConnection, type ProviderEvent, type ProviderPermissionResponse,
 } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, capabilitiesFor } from "../server/session.js";
-import { createHerdrProvider } from "../server/provider.js";
+import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
 import type { PermissionResponder } from "../server/host.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
 import { DecisionRowSchema, describeDecision } from "../shared/decision.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -30,11 +30,11 @@ const tool = (id = "t1", extra: Partial<PendingApproval> = {}): PendingApproval 
 const question = (id = "q1", extra: Partial<PendingQuestion> = {}): PendingQuestion => ({ id, kind: "question", toolName: "ask", createdAt: AT,
   questions: [{ id: "a", question: "Which colour?", header: "Colour", multi: true, options: [{ label: "Red, dark" }, { label: "Blue", description: "cool" }, { label: "Green" }] }], ...extra });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface Rig {
-  session: HerdrHarnessSession; agent: AgentInfo; approvals: FakeApprovals; events: ProviderEvent[]; log: string[];
+  session: MuxHarnessSession; agent: AgentInfo; approvals: FakeApprovals; events: ProviderEvent[]; log: string[];
   responded: Array<{ requestId: string; response: ProviderPermissionResponse }>; sleeps: number[];
   paseo: { fail: boolean; present: boolean };
   release(count?: number): Promise<void>;
@@ -52,9 +52,9 @@ async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_s
   const sleeps: number[] = [];
   const waiting: Array<() => void> = [];
   const paseoState = { fail: false, present: true };
-  const binding = bindingOf(agent, adapter, null);
+  const binding = bindingOf(agent, adapter);
   options.binding?.(binding);
-  const session: HerdrHarnessSession = new HerdrHarnessSession("local", binding, {
+  const session: MuxHarnessSession = new MuxHarnessSession("local", binding, {
     adapter, listAgents: async () => [agent],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
@@ -98,7 +98,7 @@ const resolvedIds = (events: ProviderEvent[]) => events.flatMap((event) => event
 const notices = (events: ProviderEvent[]) => events.flatMap((event) => event.type === "session.notice" ? [event.notice] : []);
 const rows = (events: ProviderEvent[]) => events.flatMap((event) => event.type === "timeline.item" && event.item.type === "plugin"
   ? [{ id: event.item.id, kind: event.item.kind, version: event.item.version, pluginId: event.item.pluginId, data: DecisionRowSchema.parse(event.item.data) }] : []);
-/** Herdr reports `blocked`; the live loop observes it and polls. */
+/** The backend reports `blocked`; the live loop observes it and polls. */
 async function block(rig: Rig): Promise<void> {
   rig.agent.agent_status = "blocked";
   await rig.session.live.reconcile();
@@ -130,7 +130,7 @@ it("polls on open and emits a native tool card on entering blocked, on the 250/5
     description: expect.stringContaining("writes a file"),
     input: { command: "touch x" },
     actions: [{ id: "allow", label: "Allow", behavior: "allow", variant: "primary" }, { id: "deny", label: "Deny", behavior: "deny", variant: "danger" }],
-    metadata: { herdr: { kind: "tool", approvalMode: "always-ask" } },
+    metadata: { mux: { kind: "tool", approvalMode: "always-ask" } },
   });
   expect(permissions(rig.events)[0].description).toContain("touch x");
   await rig.release(3);
@@ -182,7 +182,7 @@ it("maps a Paseo Allow and a Paseo Deny to the harness and records the decision"
   expect(rig.approvals.resolveCalls).toEqual([{ id: "t1", decision: { type: "allow" } }, { id: "t2", decision: { type: "deny" } }]);
   expect(resolvedIds(rig.events)).toEqual(["t1", "t2"]);
   expect(rows(rig.events).map((row) => [row.id, row.data.outcome, row.data.source])).toEqual([["t1", "approved", "paseo"], ["t2", "denied", "paseo"]]);
-  expect(rows(rig.events)[0]).toMatchObject({ pluginId: "paseo-mux", kind: "herdr-decision", version: 1 });
+  expect(rows(rig.events)[0]).toMatchObject({ pluginId: "paseo-mux", kind: "mux-decision", version: 1 });
   expect(describeDecision(rows(rig.events)[0].data)).toBe("Approved in Paseo");
   const persisted = rig.events.filter((event) => event.type === "session.persistence").at(-1);
   expect(persisted && persisted.type === "session.persistence" ? (persisted.persistence.data as { decisions: unknown[] }).decisions : []).toHaveLength(2);
@@ -217,7 +217,7 @@ it("builds a question card with unique headers and maps answers back: commas ins
     { question: "Which size?", header: "Which size?", options: [{ label: "S" }, { label: "M" }], multiSelect: false, allowOther: true, allowEmpty: false, dismissLabel: "Chat instead" },
     { question: "Which size?", header: "Which size? (2)", options: [{ label: "S" }], multiSelect: false, allowOther: true, allowEmpty: false, dismissLabel: "Chat instead" },
   ] });
-  expect(card.metadata).toEqual({ herdr: { kind: "question", questionIds: ["a", "b", "c"], headers: ["Colour", "Which size?", "Which size? (2)"] } });
+  expect(card.metadata).toEqual({ mux: { kind: "question", questionIds: ["a", "b", "c"], headers: ["Colour", "Which size?", "Which size? (2)"] } });
   await rig.session.approvals.respond("q1", { behavior: "allow", updatedInput: { ...card.input, answers: {
     Colour: "Red, dark, Blue, mauve", "Which size?": "M", "Which size? (2)": "something else" } } });
   expect(rig.approvals.resolveCalls).toEqual([{ id: "q1", decision: { type: "answer", answers: [
@@ -281,9 +281,9 @@ it("records a terminal decision, then answers Paseo with the true response, then
   expect(byId.t1).toEqual({ behavior: "allow", selectedActionId: "allow" });
   expect(byId.t2).toEqual({ behavior: "deny", selectedActionId: "deny", message: "Denied in the terminal" });
   expect(byId.t3).toEqual({ behavior: "deny", message: "Cancelled in the terminal", interrupt: true });
-  expect(byId.q1).toMatchObject({ behavior: "allow", updatedInput: { answers: { Colour: "Red, dark, Blue, mauve" }, herdr: { outcome: "answered", source: "terminal" } } });
-  expect(byId.q2).toMatchObject({ behavior: "allow", updatedInput: { answers: { Pick: "One" }, herdr: { outcome: "timed_out", source: "system" } } });
-  expect(byId.q3).toMatchObject({ behavior: "allow", updatedInput: { answers: {}, herdr: { outcome: "chat", source: "terminal" } } });
+  expect(byId.q1).toMatchObject({ behavior: "allow", updatedInput: { answers: { Colour: "Red, dark, Blue, mauve" }, mux: { outcome: "answered", source: "terminal" } } });
+  expect(byId.q2).toMatchObject({ behavior: "allow", updatedInput: { answers: { Pick: "One" }, mux: { outcome: "timed_out", source: "system" } } });
+  expect(byId.q3).toMatchObject({ behavior: "allow", updatedInput: { answers: {}, mux: { outcome: "chat", source: "terminal" } } });
   expect(byId.q4).toEqual({ behavior: "deny", message: "Cancelled in the terminal", interrupt: true });
   // The harness was never asked to decide anything: Paseo's forward only acknowledged.
   expect(rig.approvals.resolveCalls).toEqual([]);
@@ -358,6 +358,22 @@ it("withdraws a card whose request the agent no longer knows and asks the live l
   expect(resolvedIds(rig.events)).toEqual(["t1"]);
   expect(notices(rig.events).some((notice) => notice.id === "approval-agent-changed")).toBe(true);
   expect(permissions(rig.events)).toHaveLength(1);
+});
+
+it("withdraws a card whose terminal dialog changed under it and shows the replacement request as a new card", async () => {
+  const rig = await setup();
+  rig.approvals.add(tool("t1"));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+  rig.approvals.resolveOverride = { type: "rejected", code: "dialog_changed", message: "different request" };
+  await rig.session.approvals.respond("t1", { behavior: "allow" });
+  expect(rows(rig.events).map((row) => row.data.outcome)).toEqual(["withdrawn"]);
+  expect(resolvedIds(rig.events)).toEqual(["t1"]);
+  expect(notices(rig.events).some((notice) => notice.id === "approval-dialog-changed")).toBe(true);
+  rig.approvals.resolveOverride = null;
+  rig.approvals.add(tool("t2"));
+  rig.session.approvals.connectivityRestored();
+  await vi.waitFor(() => expect(permissions(rig.events).map((request) => request.id)).toContain("t2"));
 });
 
 it("asks the live loop to re-check the agent when a snapshot is refused with an identity code", async () => {
@@ -456,7 +472,7 @@ it("treats pending as authoritative: a card the harness stops listing is withdra
 it("replays persisted decision rows on open and never shows a decided card again", async () => {
   const stored = { id: "t1", data: { kind: "tool" as const, outcome: "approved" as const, source: "terminal" as const, title: "Allow tool: bash", at: AT } };
   const rig = await setup({ history: "replay", binding: (binding) => { binding.decisions = [stored]; } });
-  expect(rows(rig.events)).toEqual([{ id: "t1", kind: "herdr-decision", version: 1, pluginId: "paseo-mux", data: stored.data }]);
+  expect(rows(rig.events)).toEqual([{ id: "t1", kind: "mux-decision", version: 1, pluginId: "paseo-mux", data: stored.data }]);
   const replayed = rig.events.findIndex((event) => event.type === "timeline.item" && event.item.type === "plugin");
   expect(replayed).toBeGreaterThan(rig.events.findIndex((event) => event.type === "session.opened"));
   expect(replayed).toBeLessThan(rig.events.findIndex((event) => event.type === "session.ready"));
@@ -470,7 +486,7 @@ it("replays persisted decision rows on open and never shows a decided card again
 
 it("persists decision rows as an optional binding field, capped at 64, with the version unchanged", () => {
   const adapter = makeFakeAdapter();
-  const binding = bindingOf(makeAgent(), adapter, null);
+  const binding = bindingOf(makeAgent(), adapter);
   expect(persistenceOf(binding).data).not.toHaveProperty("decisions");
   expect(parseBinding(persistenceOf(binding), adapter).decisions).toBeUndefined();
   binding.decisions = Array.from({ length: 70 }, (_, i) => ({ id: `d${i}`, data: { kind: "tool" as const, outcome: "denied" as const, source: "paseo" as const, title: "t", at: AT } }));
@@ -489,7 +505,7 @@ it("uses the session's Paseo agent id and the provider routes session.permission
   let server: Server | undefined;
   let connection: ProviderConnection | undefined;
   try {
-    directory = await mkdtemp(join(tmpdir(), "herdr-perm-"));
+    directory = await mkdtemp(join(tmpdir(), "mux-perm-"));
     const socket = join(directory, "herdr.sock");
     const agent = { ...makeAgent("blocked") };
     server = createServer((stream) => {
@@ -513,14 +529,14 @@ it("uses the session's Paseo agent id and the provider routes session.permission
     approvals.add(tool("t1"));
     const store = new FakeTranscript();
     store.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
-    const provider = createHerdrProvider(makeFakeAdapter(store, { approvals }), async () => socket, {
-      getHerdrSession: () => "work", approvalSleep: (_ms, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+    const provider = createSocketProvider(makeFakeAdapter(store, { approvals }), async () => socket, {
+      approvalSleep: (_ms, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
     });
     connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message", "permission", "timeline.plugin"] });
     expect(connection.capabilities).toEqual(expect.arrayContaining(["permission", "timeline.plugin"]));
     const events: ProviderEvent[] = [];
     connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
-    const persistence = persistenceOf(bindingOf(agent, makeFakeAdapter(), "work"));
+    const persistence = persistenceOf(bindingOf(agent, makeFakeAdapter()));
     await connection.send({ type: "session.open", requestId: "r1", sessionId: "s1", config, persistence, history: "skip" });
     await vi.waitFor(() => expect(permissions(events)).toHaveLength(1));
     await connection.send({ type: "session.permission", sessionId: "s1", permissionId: "t1", response: { behavior: "deny" } });

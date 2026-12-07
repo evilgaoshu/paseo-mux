@@ -1,20 +1,20 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "../server/binding.js";
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
-import { HerdrHarnessSession } from "../server/session.js";
-import { registerManagementRpcs } from "../server/rpc.js";
-import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
-import { herdrSettings, isHarnessEnabled } from "../shared/settings.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { muxOverviewRpc } from "../shared/rpc.js";
+import { muxSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const config: ProviderSessionConfig = {
   cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true,
@@ -53,7 +53,7 @@ describe("neutral core", () => {
   it("binds, persists, and re-parses with the fake adapter", () => {
     const adapter = makeFakeAdapter();
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     expect(binding.harness).toBe(FAKE_HARNESS_ID);
     expect(binding.sessionRef).toEqual({ kind: "id", value: "fake-session-1" });
     const persistence = persistenceOf(binding);
@@ -65,7 +65,7 @@ describe("neutral core", () => {
   it("rejects persistence belonging to another harness", () => {
     const adapter = makeFakeAdapter();
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const persistence = {
       ...persistenceOf(binding),
       data: { ...(persistenceOf(binding).data as Record<string, unknown>), harness: "pi" },
@@ -124,7 +124,7 @@ describe("neutral core", () => {
     const agent = fakeAgent({ agent_session: null });
     const summaries = await discoverSessions(adapter, [agent], { type: "sessions", requestId: "list", cwd: "/work" }, { resolver: createResolver([adapter]) });
     expect(summaries).toHaveLength(1);
-    expect(summaries[0].description).toBe("Fake in Herdr · pane pane-1 · idle · history unavailable");
+    expect(summaries[0].description).toBe("Fake · pane pane-1 · idle · history unavailable");
   });
 
   it("discovers id-backed fake sessions with a readable transcript", async () => {
@@ -138,7 +138,7 @@ describe("neutral core", () => {
     const summaries = await discoverSessions(adapter, [agent], { type: "sessions", requestId: "list" }, { resolver: createResolver([adapter]) });
     expect(summaries).toHaveLength(1);
     // Harness and pane identify the agent; the last prompt helps tell conversations apart.
-    expect(summaries[0].description).toBe("Fake in Herdr · pane pane-1 · idle — “hello”");
+    expect(summaries[0].description).toBe("Fake · pane pane-1 · idle — “hello”");
   });
 
   it("session open replays items and closes without a turn event", async () => {
@@ -150,8 +150,8 @@ describe("neutral core", () => {
     const adapter = makeFakeAdapter(store);
     const agent = fakeAgent();
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("local", binding, {
+    const binding = bindingOf(agent, adapter);
+    const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -177,8 +177,8 @@ describe("neutral core", () => {
     const adapter = makeFakeAdapter();
     const agent = fakeAgent();
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("local", binding, {
+    const binding = bindingOf(agent, adapter);
+    const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -201,8 +201,8 @@ describe("neutral core", () => {
       agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "path", value: "/unreadable.jsonl" },
     });
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("local", binding, {
+    const binding = bindingOf(agent, adapter);
+    const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -248,8 +248,8 @@ describe("neutral core", () => {
     }
   });
 
-  it("herdrSettings exposes per-adapter toggles defaulting to true and isHarnessEnabled evaluates settingKey", () => {
-    const defaults = herdrSettings.schema.parse({});
+  it("muxSettings exposes per-adapter toggles defaulting to true and isHarnessEnabled evaluates settingKey", () => {
+    const defaults = muxSettings.schema.parse({});
     expect(defaults).toMatchObject({ enablePi: true, enableClaude: true, enableCodex: true, enableAgy: true });
     expect(isHarnessEnabled(defaults, "enablePi")).toBe(true);
     expect(isHarnessEnabled(defaults, "enableClaude")).toBe(true);
@@ -257,7 +257,7 @@ describe("neutral core", () => {
     expect(isHarnessEnabled(defaults, "enableAgy")).toBe(true);
     expect(isHarnessEnabled(defaults, undefined)).toBe(true);
 
-    const custom = herdrSettings.schema.parse({ enableClaude: false, enableAgy: false });
+    const custom = muxSettings.schema.parse({ enableClaude: false, enableAgy: false });
     expect(isHarnessEnabled(custom, "enablePi")).toBe(true);
     expect(isHarnessEnabled(custom, "enableClaude")).toBe(false);
     expect(isHarnessEnabled(custom, "enableCodex")).toBe(true);
@@ -273,10 +273,10 @@ describe("neutral core", () => {
     };
     let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(currentAgent, adapter, null);
+    const binding = bindingOf(currentAgent, adapter);
     expect(binding.sessionRef).toBeNull();
 
-    const session = new HerdrHarnessSession("lazy-1", binding, {
+    const session = new MuxHarnessSession("lazy-1", binding, {
       adapter,
       listAgents: async () => [currentAgent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -357,9 +357,9 @@ describe("neutral core", () => {
     };
     let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(currentAgent, adapter, null);
+    const binding = bindingOf(currentAgent, adapter);
 
-    const session = new HerdrHarnessSession("lazy-fast", binding, {
+    const session = new MuxHarnessSession("lazy-fast", binding, {
       adapter,
       listAgents: async () => [currentAgent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -403,7 +403,7 @@ describe("neutral core", () => {
 
   it("rpc overview summarizes kind:'id' transcripts via adapter sessionRoots, resolveSessionFile, foldTranscriptLines, and companionStatus", async () => {
     const dir = await mkdtemp(join(tmpdir(), "neutral-rpc-"));
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     let stop: (() => void) | undefined;
     try {
       const file = join(dir, "id-session-99.jsonl");
@@ -442,15 +442,14 @@ describe("neutral core", () => {
       })] });
 
       const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-      const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-      stop = registerManagementRpcs({ handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never }, {
-        readTarget: async () => ({ target, piEnabled: true }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
+      stop = registerSocketRpcs({ handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never }, {
+        socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.3" }),
         harnesses: [customAdapter],
         paseoUsageGuard: async () => ({ configPath: join(dir, "config.json"), usageEnabled: false, safe: true, warning: null }),
       });
 
-      const overview = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, {
+      const overview = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, {
         paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
       }));
       expect(overview.companions).toEqual({ [FAKE_HARNESS_ID]: { state: "current", path: join(dir, "ext.ts") } });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { herdrSettings, shellGateEpoch } from "../shared/settings.js";
+import { muxSettings, shellGateEpoch } from "../shared/settings.js";
 
 describe("shell gate epoch", () => {
   it("is open only while the setting is on with a nonzero epoch", () => {
@@ -9,7 +9,7 @@ describe("shell gate epoch", () => {
   });
 
   it("a settings document stored before epochs parses with the gate closed", () => {
-    const stored = herdrSettings.schema.parse({ herdrSocketPath: "", herdrSession: "", enablePi: true, allowShell: true });
+    const stored = muxSettings.schema.parse({ muxSocketPath: "", enablePi: true, allowShell: true });
     expect(stored.allowShellEpoch).toBe(0);
     expect(shellGateEpoch(stored)).toBeNull();
   });

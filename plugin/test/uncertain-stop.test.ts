@@ -1,14 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import type { TurnEvidence } from "../server/harness/types.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
- * Stop while `agent.prompt` came back uncertain: Paseo does not know whether the agent took the prompt. Herdr's status
+ * Stop while `agent.prompt` came back uncertain: Paseo does not know whether the agent took the prompt. The backend's status
  * decides. Working: send the interrupt keys (the work may be ours). Idle/done: send nothing (a bare ctrl+c can exit
  * some harnesses), cancel the reservation, never resubmit.
  */
@@ -18,7 +18,7 @@ const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", 
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); vi.useRealTimers(); });
 
 const turns = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.turn" ? [{ state: e.state, error: e.error?.message }] : []);
@@ -32,8 +32,8 @@ async function setup(mode: TurnEvidence) {
   const adapter = makeFakeAdapter(store, { turnEvidence: mode });
   const events: ProviderEvent[] = [];
   const sent: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  let stall: HerdrError | null = null;
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  let stall: BackendError | null = null;
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -49,7 +49,7 @@ async function setup(mode: TurnEvidence) {
   await session.open(config, "skip");
   await session.live.reconcile();
   /** The next `agent.prompt` stalls: the delivery is uncertain. */
-  const stallNext = (message = "stall") => { stall = new HerdrError("agent_prompt_stalled", message); };
+  const stallNext = (message = "stall") => { stall = new BackendError("agent_prompt_stalled", message); };
   const keys = () => sent.filter((request) => request.method === "pane.send_keys");
   const advance = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
   return { session, agent, events, sent, keys, stallNext, advance };
@@ -115,7 +115,7 @@ it("transcript mode: Stop on an uncertain delivery while working interrupts; wit
   expect(session.state.tracker.activeTurn).toBeNull();
 });
 
-it("Stop on an uncertain delivery while Herdr status is unknown sends nothing and keeps the reservation", async () => {
+it("Stop on an uncertain delivery while the backend status is unknown sends nothing and keeps the reservation", async () => {
   const { session, agent, events, keys, stallNext } = await setup("status");
   stallNext();
   await session.prompt(prompt("p1"));
@@ -142,9 +142,9 @@ it("a Stop that cancels an uncertain delivery drops a stale working flag", async
 
 it("the uncertain-delivery notice carries the adapter's message", async () => {
   const { session, events, stallNext } = await setup("transcript");
-  stallNext("Herdr timed out waiting for the agent to take the prompt");
+  stallNext("The backend timed out waiting for the agent to take the prompt");
   await session.prompt(prompt("p1"));
   const notice = events.flatMap((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain" ? [e.notice] : []);
   expect(notice).toHaveLength(1);
-  expect(notice[0]!.description).toBe("Herdr timed out waiting for the agent to take the prompt. The prompt may still reach the agent; it was not resubmitted. Check the attached terminal.");
+  expect(notice[0]!.description).toBe("The backend timed out waiting for the agent to take the prompt. The prompt may still reach the agent; it was not resubmitted. Check the attached terminal.");
 });

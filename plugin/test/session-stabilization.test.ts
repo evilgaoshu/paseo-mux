@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession, type SessionDeps } from "../server/session.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
-import { HerdrError, type SubscriptionEventEnvelope } from "../server/herdr/client.js";
-import { classifyHerdrPrompt, type PromptExpectation } from "../server/prompt.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import { BackendError, type SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { classifyPromptDelivery, type PromptExpectation } from "../server/prompt.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
@@ -15,7 +15,7 @@ function makeAgent(): AgentInfo {
     state_labels: {}, tokens: {}, launch_pending: false, interactive_ready: true,
     state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 };
 }
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); vi.useRealTimers(); });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id,
   delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
@@ -30,7 +30,7 @@ async function setup(overrides: Partial<SessionDeps> = {}) {
   const delivered: Array<{ method: string; params?: Record<string, unknown> }> = [];
   let pid = 100;
   let promptError: unknown = null;
-  const session = new HerdrHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [agent],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
@@ -266,7 +266,7 @@ it("recovers a rejected transcript read without poisoning later reads", async ()
 it("settles an uncertain prompt once native idle holds past the window, then admits the next prompt", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const { session, setPromptError, delivered, events } = await setup();
-  setPromptError(new HerdrError("agent_prompt_stalled", "stall"));
+  setPromptError(new BackendError("agent_prompt_stalled", "stall"));
   await session.prompt(prompt("first"));
   setPromptError(null);
   expect(session.state.tracker.isUncertain).toBe(true);
@@ -295,7 +295,7 @@ it("settles an uncertain prompt once native idle holds past the window, then adm
 
 it("settles an uncertain prompt on a foreign terminal entry and starts an autonomous turn", async () => {
   const { session, store, setPromptError, events } = await setup();
-  setPromptError(new HerdrError("agent_prompt_stalled", "stall"));
+  setPromptError(new BackendError("agent_prompt_stalled", "stall"));
   await session.prompt(prompt("paseo"));
   setPromptError(null);
   store.append({ id: "terminal-user", kind: "user", text: "from terminal" });
@@ -309,18 +309,18 @@ it("settles an uncertain prompt on a foreign terminal entry and starts an autono
   expect(events.filter((event) => event.type === "session.prompt_result")).toMatchObject([{ clientMessageId: "paseo", result: { type: "turn" } }]);
 });
 
-it("classifies definite Herdr rejection separately from potentially delivered errors and mismatched replies", () => {
+it("classifies definite the backend rejection separately from potentially delivered errors and mismatched replies", () => {
   const expectation: PromptExpectation = { terminalId: "terminal", sessionRef: { kind: "id", value: "fake-session-1" }, accepts: (kind) => kind === "fake" };
-  expect(classifyHerdrPrompt(undefined, new HerdrError("agent_blocked", "blocked"), expectation)).toEqual({ type: "rejected", message: "blocked" });
-  expect(classifyHerdrPrompt(undefined, new HerdrError("agent_prompt_stalled", "stall"), expectation)).toEqual({ type: "uncertain", message: "stall" });
-  expect(classifyHerdrPrompt(undefined, new HerdrError("agent_prompt_failed", "write may be partial"), expectation)).toEqual({ type: "uncertain", message: "write may be partial" });
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: { ...makeAgent(), terminal_id: "other" } }, undefined, expectation).type).toBe("uncertain");
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: makeAgent() }, undefined, expectation)).toEqual({ type: "accepted" });
-  // The adapter decides which Herdr kinds are its own; a reply naming another kind is not confirmation.
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: { ...makeAgent(), agent: "other" } }, undefined, expectation).type).toBe("uncertain");
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: { ...makeAgent(), agent: null } }, undefined, { ...expectation, accepts: () => true })).toEqual({ type: "accepted" });
+  expect(classifyPromptDelivery(undefined, new BackendError("agent_blocked", "blocked"), expectation)).toEqual({ type: "rejected", message: "blocked" });
+  expect(classifyPromptDelivery(undefined, new BackendError("agent_prompt_stalled", "stall"), expectation)).toEqual({ type: "uncertain", message: "stall" });
+  expect(classifyPromptDelivery(undefined, new BackendError("agent_prompt_failed", "write may be partial"), expectation)).toEqual({ type: "uncertain", message: "write may be partial" });
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), terminal_id: "other" } }, undefined, expectation).type).toBe("uncertain");
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: makeAgent() }, undefined, expectation)).toEqual({ type: "accepted" });
+  // The adapter decides which the backend kinds are its own; a reply naming another kind is not confirmation.
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), agent: "other" } }, undefined, expectation).type).toBe("uncertain");
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), agent: null } }, undefined, { ...expectation, accepts: () => true })).toEqual({ type: "accepted" });
   // A native-ref binding requires the same ref; a pane binding (null ref) takes whatever ref the agent reports.
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: { ...makeAgent(), agent_session: null } }, undefined, expectation).type).toBe("uncertain");
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: makeAgent() }, undefined, { ...expectation, sessionRef: null })).toEqual({ type: "accepted" });
-  expect(classifyHerdrPrompt({ type: "agent_prompted", agent: { ...makeAgent(), agent_session: null } }, undefined, { ...expectation, sessionRef: null })).toEqual({ type: "accepted" });
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), agent_session: null } }, undefined, expectation).type).toBe("uncertain");
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: makeAgent() }, undefined, { ...expectation, sessionRef: null })).toEqual({ type: "accepted" });
+  expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), agent_session: null } }, undefined, { ...expectation, sessionRef: null })).toEqual({ type: "accepted" });
 });

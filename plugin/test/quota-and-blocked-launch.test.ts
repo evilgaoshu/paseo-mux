@@ -1,3 +1,4 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,8 +8,7 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { launchAgent } from "../server/launch.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { registerManagementRpcs } from "../server/rpc.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import {
   agyQuotaCachePath,
   buildAgyUsageEnv,
@@ -44,7 +44,7 @@ afterEach(async () => {
 });
 
 describe("blocked startup launch + immediate TUI approval card", () => {
-  it("launchAgent succeeds when an approval-capable adapter starts blocked (e.g. 'Trust this folder?') and HerdrHarnessSession immediately emits [Allow]/[Deny] even with sessionRef: null", async () => {
+  it("launchAgent succeeds when an approval-capable adapter starts blocked (e.g. 'Trust this folder?') and MuxHarnessSession immediately emits [Allow]/[Deny] even with sessionRef: null", async () => {
     const pid = process.pid;
     let agentStatus: "blocked" | "idle" = "blocked";
     const sentKeys: string[][] = [];
@@ -145,10 +145,10 @@ describe("blocked startup launch + immediate TUI approval card", () => {
 
     // 2. Opening the session with sessionRef: null while blocked immediately emits a Paseo permission card
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(liveAgent(), agyAdapter, null);
+    const binding = bindingOf(liveAgent(), agyAdapter);
     expect(binding.sessionRef).toBeNull();
 
-    const session = new HerdrHarnessSession("s-trust-1", binding, {
+    const session = new MuxHarnessSession("s-trust-1", binding, {
       adapter: agyAdapter,
       listAgents: async () => [liveAgent()],
       request,
@@ -189,10 +189,9 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     }
   });
 
-  it("herdr.overview and herdr.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
+  it("mux.overview and mux.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
     const binding = {
       harness: agyAdapter.id,
-      herdrSession: null,
       terminalId: "hc:t11",
       agentName: "paseo-15240e",
       sessionRef: null,
@@ -230,15 +229,15 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const reload = vi.fn(async () => ({}));
     let livePid = 893877;
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
-        readTarget: async () => ({
-          target: { socketPath: "/tmp/unused", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null },
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({
           piEnabled: true,
         }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
-        request: async (_sock, method) => {
+        connect: async () => ({ version: "0.9.5" }),
+        request: async (method) => {
           if (method === "agent.list") return { type: "agent_list", agents: [liveAgent] };
           if (method === "pane.list") return { type: "pane_list", panes: [] };
           if (method === "pane.process_info") {
@@ -265,7 +264,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
           entries: [{
             agent: {
               id: "44444444-5555-4666-8777-888888888888",
-              provider: "herdr-agy",
+              provider: "mux-agy",
               title: "home",
               cwd: "/home/alice",
               updatedAt: "2026-12-06T07:57:00.000Z",
@@ -281,7 +280,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     };
 
     try {
-      const okRes = await handlers.get("herdr.chat.reconnect")!(
+      const okRes = await handlers.get("mux.chat.reconnect")!(
         { agentId: "44444444-5555-4666-8777-888888888888", force: true },
         { paseo },
       );
@@ -290,7 +289,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
 
       // If the occupant PID was replaced in the pane, lazy-null-ref chat must NOT match!
       livePid = 999999;
-      const replacedRes = await handlers.get("herdr.chat.reconnect")!(
+      const replacedRes = await handlers.get("mux.chat.reconnect")!(
         { agentId: "44444444-5555-4666-8777-888888888888", force: true },
         { paseo },
       );
@@ -330,7 +329,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const cachePath = claudeQuotaCachePath(host);
     const now = Date.UTC(2026, 11, 6, 10, 0, 0);
 
-    await mkdir(join(dir, "state", "paseo4herdr"), { recursive: true });
+    await mkdir(join(dir, "state", "paseo-mux"), { recursive: true });
     await writeFile(
       cachePath,
       JSON.stringify({
@@ -428,9 +427,9 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
 
     // Uninstall cleanup removes claude-quota.json, agy-quota.json, managed statusLine script, and statusLine key
     const claudeDir = join(dir, ".claude");
-    const statusLinePath = join(claudeDir, "hooks", "paseo4herdr-claude-statusline.sh");
+    const statusLinePath = join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh");
     await mkdir(join(claudeDir, "hooks"), { recursive: true });
-    await writeFile(statusLinePath, "#!/bin/sh\n# paseo4herdr claude statusline hook\n");
+    await writeFile(statusLinePath, "#!/bin/sh\n# paseo-mux claude statusline hook\n");
     await writeFile(
       join(claudeDir, "settings.json"),
       JSON.stringify({ model: "opus", statusLine: { type: "command", command: statusLinePath } }, null, 2),
@@ -449,7 +448,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     expect(afterSettings).toEqual({ model: "opus" });
   });
 
-  it("HerdrHarnessSession appends 5h & Weekly Quota metrics alongside Model/Context in session.metrics", async () => {
+  it("MuxHarnessSession appends 5h & Weekly Quota metrics alongside Model/Context in session.metrics", async () => {
     const now = Date.now();
     const adapter = {
       ...makeFakeAdapter(),
@@ -459,11 +458,10 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       }),
     };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "s-metrics-1",
       {
         harness: adapter.id,
-        herdrSession: null,
         terminalId: "hc:t1",
         agentName: "demo",
         sessionRef: { kind: "id", value: "ref-1" },
@@ -513,11 +511,10 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       quotaEmptyHint: "Tap Quota pill to refresh",
     };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "s-metrics-hint",
       {
         harness: adapter.id,
-        herdrSession: null,
         terminalId: "hc:t11",
         agentName: "demo",
         sessionRef: { kind: "id", value: "ref-2" },
@@ -708,7 +705,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     expect(cleanEnv.PATH).toContain(localBin);
   });
 
-  it("herdr.quota.refresh-agy surfaces failures in session.metrics, enforces 60s server-side cooldown, and pushes quota immediately on success", async () => {
+  it("mux.quota.refresh-agy surfaces failures in session.metrics, enforces 60s server-side cooldown, and pushes quota immediately on success", async () => {
     let clockMs = Date.UTC(2026, 11, 6, 10, 0, 0);
     const openSessions = new OpenSessions();
     const agyEvents: ProviderEvent[] = [];
@@ -725,11 +722,10 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     };
 
     const makeSession = (id: string, adapter: typeof agyTestAdapter | typeof passiveAdapter, events: ProviderEvent[]) => {
-      const s = new HerdrHarnessSession(
+      const s = new MuxHarnessSession(
         id,
         {
           harness: adapter.id,
-          herdrSession: null,
           terminalId: `hc:${id}`,
           agentName: id,
           sessionRef: { kind: "id", value: id },
@@ -765,14 +761,14 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const refreshAgyQuota = vi.fn();
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
-        readTarget: async () => ({
-          target: { socketPath: "/tmp/unused", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null },
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({
           piEnabled: true,
         }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
+        connect: async () => ({ version: "0.9.5" }),
         harnesses: [agyTestAdapter],
         openSessions,
         now: () => clockMs,
@@ -781,7 +777,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     );
 
     try {
-      const invoke = handlers.get("herdr.quota.refresh-agy")!;
+      const invoke = handlers.get("mux.quota.refresh-agy")!;
 
       // 1. Failure surfaces concise warning row in session.metrics AND rejects RPC
       refreshAgyQuota.mockRejectedValueOnce(new Error("Authentication required"));

@@ -153,6 +153,12 @@ describe("tmux process inspection & agent detection", () => {
     expect(detectTmuxScreenStatus("agy", "Permission\n↑/↓ Navigate · tab Amend · f full diff\nesc to cancel")).toBe("blocked");
     expect(detectTmuxScreenStatus("claude", "⠋ Thinking...\n─── esc to cancel")).toBe("working");
     expect(detectTmuxScreenStatus("agy", "All done.\n? for shortcuts")).toBe("idle");
+    // Reworded dialogs still block: a cursor on one of several numbered options is a menu, whatever it says
+    expect(detectTmuxScreenStatus("claude", "Run this tool?\n  npm publish\n❯ 1. Sure\n  2. Nope")).toBe("blocked");
+    expect(detectTmuxScreenStatus("codex", "Execute?\n› 1. Go ahead (y)\n  2. Stop (esc)")).toBe("blocked");
+    // …but a numbered list in the answer, or the empty input prompt, does not
+    expect(detectTmuxScreenStatus("claude", "Plan:\n1. Fix tests\n2. Run lint\n❯ ")).toBe("idle");
+    expect(detectTmuxScreenStatus("claude", "Done.\n> 1. is my favourite number")).toBe("idle");
 
     const tracker = new TmuxStateTracker();
     const t1 = tracker.observe("tmux:%1", "claude", "⠋ Working...\nesc to cancel");

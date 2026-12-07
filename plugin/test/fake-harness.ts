@@ -19,8 +19,8 @@ import type {
   TranscriptSnapshot,
   TurnEvidence,
 } from "../server/harness/types.js";
-import type { AgentSessionRef } from "../server/herdr/schema.js";
-import { classifyHerdrPrompt } from "../server/prompt.js";
+import type { AgentSessionRef } from "../server/backend/protocol.js";
+import { classifyPromptDelivery } from "../server/prompt.js";
 import type { NativeTurnEnd } from "../server/harness/types.js";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 
@@ -38,7 +38,7 @@ export interface FakeTranscriptEntry {
   end?: NativeTurnEnd;
 }
 
-/** A mutable in-memory transcript shared with a FakeHerdr `agent.list` reply. */
+/** A mutable in-memory transcript shared with a FakeBackend `agent.list` reply. */
 export class FakeTranscript {
   private entries: FakeTranscriptEntry[] = [];
   readonly listeners = new Set<() => void>();
@@ -128,7 +128,7 @@ export interface FakeAdapterOptions {
   config?: FakeConfig;
   approvals?: FakeApprovals;
   id?: string;
-  /** Herdr `agent` kinds the fake claims for new work (default: its own id); "any" makes it the fallback adapter. */
+  /** The backend `agent` kinds the fake claims for new work (default: its own id); "any" makes it the fallback adapter. */
   nativeKinds?: readonly string[] | "any";
   /** Default "native-ref"; "pane" builds a pane-bound fake. */
   binding?: BindingMode;
@@ -136,13 +136,13 @@ export interface FakeAdapterOptions {
   turnEvidence?: TurnEvidence;
   /** Default `{ kind: id, args: () => [] }`; `null` = an import/bind-only fake. */
   launch?: LaunchSpec | null;
-  /** Default "fake"; `null` = no Herdr integration required. */
-  herdrIntegration?: string | null;
+  /** Default "fake"; `null` = no backend integration required. */
+  muxIntegration?: string | null;
   /**
    * Pane-mode transcript seam: when set, `resolveTranscript` needs `ctx.pane` and returns a pane-backed
    * locator; every `snapshot()` re-reads the pane through this function (non-empty lines become
    * alternating user/assistant items, first line a user message). `subscribe` is a no-op — the test
-   * drives freshness through Herdr events or repeated snapshots.
+   * drives freshness through the backend events or repeated snapshots.
    */
   paneReader?: (observation: PaneObservation) => string;
 }
@@ -235,7 +235,7 @@ export function makeFakeAdapter(transcript?: FakeTranscript, options: FakeAdapte
     id,
     label: "Fake",
     nativeKinds: options.nativeKinds ?? [id],
-    herdrIntegration: options.herdrIntegration === undefined ? "fake" : options.herdrIntegration,
+    muxIntegration: options.muxIntegration === undefined ? "fake" : options.muxIntegration,
     binding: options.binding ?? "native-ref",
     turnEvidence: options.turnEvidence ?? "transcript",
     ...(launch ? { launch } : {}),
@@ -287,8 +287,8 @@ export function makeFakeAdapter(transcript?: FakeTranscript, options: FakeAdapte
         accepts: (kind: string | null | undefined) => kinds === "any" || (kind != null && kinds.includes(kind)) };
       try {
         const result = await ctx.request("agent.prompt", { target: target.paneId, text }, { signal: ctx.signal });
-        return classifyHerdrPrompt(result, undefined, binding);
-      } catch (error) { return classifyHerdrPrompt(undefined, error, binding); }
+        return classifyPromptDelivery(result, undefined, binding);
+      } catch (error) { return classifyPromptDelivery(undefined, error, binding); }
     },
     interruptKeys: ["ctrl+c"],
     promptWhileWorking: "reject",

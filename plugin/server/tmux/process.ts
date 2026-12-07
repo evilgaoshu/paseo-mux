@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { PaneProcessInfo, PaneProcessInfoProcess } from "../herdr/schema.js";
+import type { PaneProcessInfo, PaneProcessInfoProcess } from "../backend/protocol.js";
 
 const execFileAsync = promisify(execFile);
 const PS_TIMEOUT_MS = 2000;
 const PROC_SCAN_DEADLINE_MS = 2000;
+/** One `/proc` table serves every pane inspected within this window (a tmux poll inspects all panes at once). */
+const PROC_TABLE_TTL_MS = 500;
+const PROC_SCAN_CONCURRENCY = 64;
 const PS_PATH = "/bin/ps";
 
 export interface TmuxPaneSeed {
@@ -68,7 +71,82 @@ function parseCmdline(raw: string): { argv: string[]; argv0: string | null; cmdl
   return { argv: parts, argv0: parts[0] ?? null, cmdline: parts.join(" ") };
 }
 
-async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promise<PaneProcessInfo | null> {
+interface ProcTable {
+  /** Process ids grouped by process group id. */
+  byPgrp: Map<number, Array<{ pid: number; comm: string }>>;
+  /** False when the scan hit its deadline; a missing group then proves nothing. */
+  complete: boolean;
+  at: number;
+}
+
+/** Read every `/proc/<pid>/stat` once, with bounded parallelism, into a pgrp index. */
+async function scanProcTable(deps: ProcessInspectDeps): Promise<ProcTable | null> {
+  let entries: string[];
+  try {
+    entries = await deps.readdir("/proc");
+  } catch {
+    return null;
+  }
+  const pids = entries.filter((name) => /^\d+$/.test(name));
+  const byPgrp: ProcTable["byPgrp"] = new Map();
+  const deadline = deps.now() + PROC_SCAN_DEADLINE_MS;
+  let complete = true;
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < pids.length) {
+      if (deps.now() > deadline) {
+        complete = false;
+        return;
+      }
+      const name = pids[next++]!;
+      let statRaw: string;
+      try {
+        statRaw = await deps.readFile(`/proc/${name}/stat`, "utf8");
+      } catch {
+        continue; // exited between readdir and read
+      }
+      const parsed = parseLinuxProcStat(statRaw);
+      if (!parsed) continue;
+      const group = byPgrp.get(parsed.pgrp);
+      const entry = { pid: Number(name), comm: parsed.comm };
+      if (group) group.push(entry);
+      else byPgrp.set(parsed.pgrp, [entry]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PROC_SCAN_CONCURRENCY, pids.length) }, worker));
+  return { byPgrp, complete, at: deps.now() };
+}
+
+/** Shares one in-flight / recent `/proc` scan between all callers. */
+class ProcTableCache {
+  private table: ProcTable | null = null;
+  private inflight: Promise<ProcTable | null> | null = null;
+
+  constructor(private readonly deps: ProcessInspectDeps) {}
+
+  /** A table at most `PROC_TABLE_TTL_MS` old, or a fresh scan when `fresh` (joining one already in flight). */
+  get(options: { fresh?: boolean } = {}): Promise<ProcTable | null> {
+    if (!options.fresh && this.table && this.deps.now() - this.table.at <= PROC_TABLE_TTL_MS) {
+      return Promise.resolve(this.table);
+    }
+    if (!this.inflight) {
+      this.inflight = scanProcTable(this.deps).then(
+        (table) => {
+          this.table = table;
+          this.inflight = null;
+          return table;
+        },
+        () => {
+          this.inflight = null;
+          return null;
+        },
+      );
+    }
+    return this.inflight;
+  }
+}
+
+async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps, cache: ProcTableCache): Promise<PaneProcessInfo | null> {
   if (!Number.isSafeInteger(seed.panePid) || seed.panePid <= 0) return null;
   let shellStatRaw: string;
   try {
@@ -79,46 +157,33 @@ async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
   const shellStat = parseLinuxProcStat(shellStatRaw);
   if (!shellStat) return null;
 
+  // The foreground group id is always read live; only its member list may come from the shared table.
   const fgPgid = shellStat.tpgid > 0 ? shellStat.tpgid : shellStat.pgrp;
   if (fgPgid <= 0) return null;
 
-  let entries: string[];
-  try {
-    entries = await deps.readdir("/proc");
-  } catch {
-    return null;
+  let table = await cache.get();
+  if (table && !table.byPgrp.has(fgPgid)) {
+    // The group may have started after the cached scan: rescan once before concluding anything.
+    table = await cache.get({ fresh: true });
   }
+  if (!table) return null;
+  const members = table.byPgrp.get(fgPgid);
+  // An incomplete scan can miss members (or the whole group): let the caller fall back to `ps`.
+  if (!table.complete || !members) return null;
 
-  const deadline = deps.now() + PROC_SCAN_DEADLINE_MS;
-  const fgProcesses: PaneProcessInfoProcess[] = [];
-
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue;
-    if (deps.now() > deadline) break;
-    const pid = Number(name);
-    let statRaw: string;
-    try {
-      statRaw = await deps.readFile(`/proc/${pid}/stat`, "utf8");
-    } catch {
-      continue;
-    }
-    const parsed = parseLinuxProcStat(statRaw);
-    if (!parsed || parsed.pgrp !== fgPgid) continue;
-
-    const [cmdlineRaw, cwd] = await Promise.all([
-      deps.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => ""),
-      deps.readlink(`/proc/${pid}/cwd`).catch(() => null),
-    ]);
-    const { argv, argv0, cmdline } = parseCmdline(cmdlineRaw);
-    fgProcesses.push({
-      pid,
-      name: parsed.comm,
-      argv0,
-      argv: argv.length > 0 ? argv : null,
-      cmdline,
-      cwd,
-    });
-  }
+  const fgProcesses = (
+    await Promise.all(
+      members.map(async ({ pid, comm }): Promise<PaneProcessInfoProcess | null> => {
+        const [cmdlineRaw, cwd] = await Promise.all([
+          deps.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => null),
+          deps.readlink(`/proc/${pid}/cwd`).catch(() => null),
+        ]);
+        if (cmdlineRaw === null) return null; // exited since the scan
+        const { argv, argv0, cmdline } = parseCmdline(cmdlineRaw);
+        return { pid, name: comm, argv0, argv: argv.length > 0 ? argv : null, cmdline, cwd };
+      }),
+    )
+  ).filter((proc): proc is PaneProcessInfoProcess => proc !== null);
 
   // Ensure the group leader appears first when present.
   fgProcesses.sort((a, b) => (a.pid === fgPgid ? -1 : b.pid === fgPgid ? 1 : a.pid - b.pid));
@@ -190,22 +255,36 @@ async function inspectViaPs(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
 }
 
 /**
- * Inspect the live foreground process group inside a tmux pane.
- * Uses `/proc` on Linux (zero subprocesses) and `/bin/ps -t <tty>` on macOS/BSD.
- * Falls back cleanly to tmux's reported `pane_pid` + `pane_current_command` if process inspection is unavailable.
+ * Create an inspector for the live foreground process group inside tmux panes.
+ * On Linux all panes share one `/proc` scan per {@link PROC_TABLE_TTL_MS} (zero subprocesses);
+ * when that scan is incomplete, and on macOS/BSD, it uses `/bin/ps -t <tty>`.
+ * Falls back to tmux's reported `pane_pid` + `pane_current_command` if process inspection is unavailable.
  */
-export async function inspectTmuxPaneProcess(
+export function createTmuxProcessInspector(
+  overrides: Partial<ProcessInspectDeps> = {},
+): (seed: TmuxPaneSeed) => Promise<PaneProcessInfo> {
+  const deps: ProcessInspectDeps = { ...defaultDeps, ...overrides };
+  const cache = new ProcTableCache(deps);
+  return async (seed) => {
+    const detected =
+      deps.platform === "linux"
+        ? (await inspectLinux(seed, deps, cache)) ?? (await inspectViaPs(seed, deps))
+        : await inspectViaPs(seed, deps);
+    if (detected && detected.foreground_processes.length > 0) return detected;
+    return fallbackProcessInfo(seed);
+  };
+}
+
+/** One-shot inspection (no table sharing); prefer {@link createTmuxProcessInspector} for polling. */
+export function inspectTmuxPaneProcess(
   seed: TmuxPaneSeed,
   overrides: Partial<ProcessInspectDeps> = {},
 ): Promise<PaneProcessInfo> {
-  const deps: ProcessInspectDeps = { ...defaultDeps, ...overrides };
-  const detected =
-    deps.platform === "linux"
-      ? (await inspectLinux(seed, deps)) ?? (await inspectViaPs(seed, deps))
-      : await inspectViaPs(seed, deps);
-  if (detected && detected.foreground_processes.length > 0) return detected;
+  return createTmuxProcessInspector(overrides)(seed);
+}
 
-  // Conservative fallback when OS process inspection is restricted: report pane_pid + pane_current_command.
+/** Conservative fallback when OS process inspection is restricted: report pane_pid + pane_current_command. */
+function fallbackProcessInfo(seed: TmuxPaneSeed): PaneProcessInfo {
   const fallbackPid = Number.isSafeInteger(seed.panePid) && seed.panePid > 0 ? seed.panePid : null;
   const cmd = seed.paneCurrentCommand.trim();
   return {

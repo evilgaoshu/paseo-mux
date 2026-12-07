@@ -91,7 +91,7 @@ describe("StateStamper", () => {
     stamper.observe("k", "working", 4, t0);
     expect(stamper.observe("k", "working", 5, t0 + 5000)).toMatchObject({ exact: true, seq: 5 });
   });
-  it("a drop in the sequence (Herdr restarted) is a change too", () => {
+  it("a drop in the sequence (the backend restarted) is a change too", () => {
     const stamper = new StateStamper();
     stamper.observe("k", "idle", 40, t0);
     expect(stamper.observe("k", "idle", 2, t0 + 5000)).toMatchObject({ at: "2026-11-12T12:00:05.000Z", exact: true, seq: 2 });

@@ -1,10 +1,10 @@
 import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
-import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, HerdrAgentStatus, HerdrTarget, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./sort.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
-/** Pure helpers for the Herdr client UI (no React, no React Native). */
+/** Pure helpers for the Mux client UI (no React, no React Native). */
 
 export interface LaunchAgentOption {
   id: string;
@@ -16,10 +16,10 @@ export const TERMINAL_LAUNCH_ID = "terminal";
 
 /** Launchable dedicated agents shown in "Start a chat" and "New agent in this workspace". */
 export const LAUNCHABLE_AGENTS: readonly LaunchAgentOption[] = [
-  { id: "agy", provider: "herdr-agy", label: "Antigravity" },
-  { id: "claude", provider: "herdr-claude", label: "Claude Code" },
-  { id: "codex", provider: "herdr-codex", label: "Codex" },
-  { id: "pi", provider: "herdr-pi", label: "Pi" },
+  { id: "agy", provider: "mux-agy", label: "Antigravity" },
+  { id: "claude", provider: "mux-claude", label: "Claude Code" },
+  { id: "codex", provider: "mux-codex", label: "Codex" },
+  { id: "pi", provider: "mux-pi", label: "Pi" },
 ];
 
 /** Filter launchable agents to those enabled in the plugin's host settings. */
@@ -35,14 +35,14 @@ export function availableLaunchAgents(
 }
 
 /** Paseo provider id of the fallback harness, the only one that can chat with a plain shell pane (and only with shell input allowed). */
-export const HERDR_SHELL_PROVIDER = "herdr-generic";
-export const OVERVIEW_SCREEN_ID = "herdr-overview";
+export const MUX_SHELL_PROVIDER = "mux-generic";
+export const OVERVIEW_SCREEN_ID = "mux-overview";
 
-export const OVERVIEW_QUERY_KEY = ["herdr", "overview"] as const;
-export const TARGET_QUERY_KEY = ["herdr", "target"] as const;
+export const OVERVIEW_QUERY_KEY = ["mux", "overview"] as const;
+export const TARGET_QUERY_KEY = ["mux", "target"] as const;
 export const OVERVIEW_REFETCH_MS = 4000;
 
-const STATUS_LABELS: Record<HerdrAgentStatus, string> = {
+const STATUS_LABELS: Record<PaneAgentStatus, string> = {
   idle: "Idle",
   working: "Working",
   blocked: "Blocked",
@@ -59,14 +59,14 @@ export function withShellSwitch<T extends { allowShell: boolean; allowShellEpoch
   return { ...values, allowShell, allowShellEpoch: Math.max(now, values.allowShellEpoch + 1) };
 }
 
-export function statusLabel(status: HerdrAgentStatus): string {
+export function statusLabel(status: PaneAgentStatus): string {
   return STATUS_LABELS[status];
 }
 
 /** Status is never colour alone: each has a glyph and a word. */
-const STATUS_GLYPHS: Record<HerdrAgentStatus, string> = { working: "▶", blocked: "!", done: "✓", idle: "○", unknown: "?" };
+const STATUS_GLYPHS: Record<PaneAgentStatus, string> = { working: "▶", blocked: "!", done: "✓", idle: "○", unknown: "?" };
 
-export function statusGlyph(status: HerdrAgentStatus): string {
+export function statusGlyph(status: PaneAgentStatus): string {
   return STATUS_GLYPHS[status];
 }
 
@@ -85,7 +85,7 @@ export function tabText(tab: { number: number; label: string }): string {
 }
 
 /**
- * The pane's own name when the Herdr user set one. Without one, a pane is told apart by its number (`pane 2`) only when its
+ * The pane's own name when the backend user set one. Without one, a pane is told apart by its number (`pane 2`) only when its
  * tab holds more than one pane, because only then are two rows otherwise indistinguishable.
  */
 export function paneText(agent: { paneLabel: string | null; paneNumber: number | null }, tabPanes: number): string {
@@ -102,7 +102,7 @@ export function placeText(
   return [grouped ? "" : workspaceText(item.workspace), tabText(item.tab), paneText(item.agent, item.tabPanes)].filter(Boolean).join(" › ");
 }
 
-/** What a pane with no agent is doing, in Herdr's terms: `Shell`, or the program in the foreground. */
+/** What a pane with no agent is doing, in the backend's terms: `Shell`, or the program in the foreground. */
 export function plainState(agent: { isShell: boolean; program: string | null }): string {
   return agent.isShell ? "Shell" : agent.program ?? "Terminal";
 }
@@ -156,7 +156,7 @@ function spokenAgo(iso: string | null, nowMs: number): string {
 
 export type StatusTone = "success" | "warning" | "danger" | "muted" | "accent";
 
-export function statusTone(status: HerdrAgentStatus): StatusTone {
+export function statusTone(status: PaneAgentStatus): StatusTone {
   switch (status) {
     case "working":
       return "accent";
@@ -168,13 +168,6 @@ export function statusTone(status: HerdrAgentStatus): StatusTone {
     case "unknown":
       return "muted";
   }
-}
-
-export function describeTarget(target: HerdrTarget): string[] {
-  const lines = [`Socket: ${target.socketPath}`];
-  lines.push(target.herdrSession ? `Session: ${target.herdrSession}` : "Session: default");
-  lines.push(target.autoStart ? "Auto-start: on" : "Auto-start: off");
-  return lines;
 }
 
 export function errorMessage(error: unknown): string {
@@ -199,17 +192,17 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
   return cleanTitle(agent.title) ?? agent.name ?? agent.kind ?? agent.program ?? agent.terminalId;
 }
 
-/** The Herdr screen's two pickers: panes with a detected agent, and panes with none. */
+/** The backend screen's two pickers: panes with a detected agent, and panes with none. */
 export type PickerKind = "agent" | "terminal";
 
 /** Most rows a picker lists at once; the filter narrows further. */
 export const PICKER_LIMIT = 50;
 
 /**
- * Panes for the "Open existing agent" / "Open existing terminal" pickers. The source is Herdr's own overview, so nothing that
- * isn't a Herdr pane can appear: an agent picker lists panes with a detected agent (`plain` false), a terminal picker lists
+ * Panes for the "Open existing agent" / "Open existing terminal" pickers. The source is the backend's own overview, so nothing that
+ * isn't a backend pane can appear: an agent picker lists panes with a detected agent (`plain` false), a terminal picker lists
  * panes with none. `query` is a case-insensitive match against workspace, tab, pane, title, harness, program and folder names.
- * Order is Herdr's: workspace, tab, pane.
+ * Order is the backend's: workspace, tab, pane.
  */
 export function pickerItems(items: readonly FlatAgent[], kind: PickerKind, query: string): FlatAgent[] {
   const needle = query.trim().toLowerCase();
@@ -234,7 +227,7 @@ function pickerHaystack(item: FlatAgent): string[] {
   ];
 }
 
-/** Text under a picker option's name: where the pane is, in Herdr's own names. */
+/** Text under a picker option's name: where the pane is, in the backend's own names. */
 export function pickerPlace(item: FlatAgent): string {
   return placeText(item, false);
 }
@@ -278,7 +271,7 @@ export function rowActions(
   };
 }
 
-/** Compact view is the default for the Herdr overview screen. */
+/** Compact view is the default for the backend overview screen. */
 export const DEFAULT_EXPANDED = false;
 
 /** Normalizes a stored or partial density setting, falling back to compact (`false`). */
@@ -329,9 +322,9 @@ export function needsHomeExpansion(folder: string): boolean {
   return trimmed === "~" || trimmed.startsWith("~/");
 }
 
-export const FOLDER_SOURCE_LABELS = { herdr: "Herdr", paseo: "Paseo", filesystem: "" } as const;
+export const FOLDER_SOURCE_LABELS = { backend: "Terminal", paseo: "Paseo", filesystem: "" } as const;
 export const FOLDER_SUGGEST_DEBOUNCE_MS = 150;
-export const folderSuggestKey = (query: string) => ["herdr", "folders", query] as const;
+export const folderSuggestKey = (query: string) => ["mux", "folders", query] as const;
 
 /**
  * Chats to archive for a row's "Archive duplicate chats" action: the server's duplicate list
@@ -353,10 +346,10 @@ interface DuplicateRow {
 
 export type DuplicateArchivePlan =
   | { skip: null; archive: string[] }
-  | { skip: "herdr-unavailable" | "chats-unavailable"; archive: []; detail: string }
+  | { skip: "mux-unavailable" | "chats-unavailable"; archive: []; detail: string }
   | { skip: "agent-gone" | "owner-changed" | "none-left"; archive: [] };
 
-/** The part of a fresh `herdr.overview` answer the archive re-check reads. */
+/** The part of a fresh `mux.overview` answer the archive re-check reads. */
 interface FreshOverview {
   connection: { status: "connected" } | { status: "unavailable"; error: string };
   chatError: string | null;
@@ -367,11 +360,11 @@ interface FreshOverview {
  * Re-check an "Archive duplicate chats" tap against a fresh overview before archiving anything. Only ids
  * the user was shown AND the fresh row still lists as duplicates are archived, and only when the same
  * terminal and pane still has the same owner chat: if the owner changed (another chat became the newest)
- * the shown list may now contain the chat in use, so nothing is archived. A degraded overview (Herdr
+ * the shown list may now contain the chat in use, so nothing is archived. A degraded overview (the backend
  * unreachable, or Paseo's chat list unavailable so every row looks chat-less) archives nothing and says why.
  */
 export function freshDuplicatesToArchive(shown: DuplicateRow, overview: FreshOverview): DuplicateArchivePlan {
-  if (overview.connection.status === "unavailable") return { skip: "herdr-unavailable", archive: [], detail: overview.connection.error };
+  if (overview.connection.status === "unavailable") return { skip: "mux-unavailable", archive: [], detail: overview.connection.error };
   if (overview.chatError !== null) return { skip: "chats-unavailable", archive: [], detail: overview.chatError };
   const fresh = overview.workspaces
     .flatMap((workspace) => workspace.tabs.flatMap((tab) => tab.agents))
@@ -386,8 +379,8 @@ export function freshDuplicatesToArchive(shown: DuplicateRow, overview: FreshOve
 /** Toast text when the re-check archived nothing. */
 export function duplicateArchiveSkippedMessage(plan: Exclude<DuplicateArchivePlan, { skip: null }>): string {
   switch (plan.skip) {
-    case "herdr-unavailable":
-      return `Nothing archived: Herdr couldn't be reached to check the chats (${plan.detail}).`;
+    case "mux-unavailable":
+      return `Nothing archived: the backend couldn't be reached to check the chats (${plan.detail}).`;
     case "chats-unavailable":
       return `Nothing archived: Paseo's chat list is unavailable, so the chats can't be checked (${plan.detail}).`;
     case "agent-gone":
@@ -433,19 +426,20 @@ export function companionBanner(companion: CompanionStatus | undefined, piEnable
 }
 
 /** Resolve which backend owns a workspace or agent row (falls back to ID prefix for older daemons). */
-export function backendOf(item: { backend?: BackendKind; terminalId?: string; workspaceId?: string }): BackendKind {
+export function backendOf(item: { backend?: BackendKind; terminalId?: string; workspaceId?: string }): BackendKind | null {
   if (item.backend) return item.backend;
   const id = item.terminalId ?? item.workspaceId ?? "";
   if (id.startsWith("hc:")) return "herdr-core";
   if (id.startsWith("rex:")) return "rex";
   if (id.startsWith("tmux:")) return "tmux";
-  return "herdr";
+  return null;
 }
 
-export function backendLabel(backend: BackendKind): string {
+export function backendLabel(backend: BackendKind | null): string {
+  if (backend === null) return "Terminal";
   if (backend === "herdr-core") return "herdr-core";
   if (backend === "rex") return "Rex";
-  return backend === "tmux" ? "tmux" : "Herdr";
+  return "tmux";
 }
 
 export function describeBackends(backends: BackendsHealth | undefined): string[] {

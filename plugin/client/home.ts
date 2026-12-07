@@ -1,5 +1,5 @@
 import type { PluginClientContext, PluginButtonRegistration } from "@getpaseo/plugin/client";
-import { herdrChatReconnectRpc, herdrQuotaRefreshAgyRpc } from "../shared/rpc.js";
+import { muxChatReconnectRpc, muxQuotaRefreshAgyRpc } from "../shared/rpc.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
@@ -17,8 +17,8 @@ function formatRuntimeModelBadge(runtimeInfo: { model?: string | null; thinkingO
   return `${shortModel} · ${thinking}`;
 }
 
-/** Keep a way home in every Herdr chat, including chats restored after reconnect. */
-export function registerHerdrHome(client: PluginClientContext): () => void {
+/** Keep a way home in every backend chat, including chats restored after reconnect. */
+export function registerMuxHome(client: PluginClientContext): () => void {
   const lifetime = new AbortController();
   let generation = 0;
   let touched = new Set<string>();
@@ -59,7 +59,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
     }
     quotaRefreshing = true;
     try {
-      await client.rpc(herdrQuotaRefreshAgyRpc, {});
+      await client.rpc(muxQuotaRefreshAgyRpc, {});
     } finally {
       quotaRefreshing = false;
     }
@@ -67,7 +67,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
   const triggerReconnect = (agentId?: string, force = false) => {
     if (lifetime.signal.aborted) return;
     if (typeof client.rpc === "function") {
-      void client.rpc(herdrChatReconnectRpc, agentId ? { agentId, ...(force ? { force: true } : {}) } : (force ? { force: true } : {})).catch(() => undefined);
+      void client.rpc(muxChatReconnectRpc, agentId ? { agentId, ...(force ? { force: true } : {}) } : (force ? { force: true } : {})).catch(() => undefined);
       return;
     }
     if (agentId && typeof client.paseo.agents?.ref === "function") {
@@ -89,7 +89,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
   }) => {
     if (lifetime.signal.aborted) return;
     if (!agent.archivedAt) void followCatalog(agent);
-    if (!agent.provider.startsWith("herdr-") || !agent.workspaceId || agent.archivedAt) {
+    if (!agent.provider.startsWith("mux-") || !agent.workspaceId || agent.archivedAt) {
       remove(agent.id);
       return;
     }
@@ -98,7 +98,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
       pills.set(agent.id, {
         workspaceId: agent.workspaceId,
         button: client.addComposerPill({
-          id: "herdr-home",
+          id: "mux-home",
           workspaceId: agent.workspaceId,
           agentId: agent.id,
           button: {
@@ -110,13 +110,13 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
         }),
       });
     }
-    if (agent.provider === "herdr-agy") {
+    if (agent.provider === "mux-agy") {
       if (quotaPills.get(agent.id)?.workspaceId !== agent.workspaceId) {
         removeQuota(agent.id);
         quotaPills.set(agent.id, {
           workspaceId: agent.workspaceId,
           button: client.addComposerPill({
-            id: "herdr-quota",
+            id: "mux-quota",
             workspaceId: agent.workspaceId,
             agentId: agent.id,
             button: {
@@ -140,7 +140,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
           workspaceId: agent.workspaceId,
           label: modelLabel,
           button: client.addComposerPill({
-            id: "herdr-model",
+            id: "mux-model",
             workspaceId: agent.workspaceId,
             agentId: agent.id,
             button: {
@@ -161,7 +161,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
         reconnectPills.set(agent.id, {
           workspaceId: agent.workspaceId,
           button: client.addComposerPill({
-            id: "herdr-reconnect",
+            id: "mux-reconnect",
             workspaceId: agent.workspaceId,
             agentId: agent.id,
             button: {
@@ -184,12 +184,12 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
         const snapshotGeneration = ++generation;
         touched = new Set();
         clear();
-        let hasLiveHerdrChat = false;
+        let hasLiveMuxChat = false;
         for (const { agent } of entries) {
           register(agent);
-          if (agent.provider.startsWith("herdr-") && !agent.archivedAt) hasLiveHerdrChat = true;
+          if (agent.provider.startsWith("mux-") && !agent.archivedAt) hasLiveMuxChat = true;
         }
-        if (hasLiveHerdrChat) triggerReconnect();
+        if (hasLiveMuxChat) triggerReconnect();
         // The observed first page supplies live updates; fetch the remainder for older chats.
         void (async () => {
           let next = pageInfo;
@@ -203,7 +203,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
             next = result.pageInfo;
           }
         })().catch(() => {
-          if (!lifetime.signal.aborted) console.warn("[Herdr] Could not load older chat home buttons");
+          if (!lifetime.signal.aborted) console.warn("[mux] Could not load older chat home buttons");
         });
       },
       update: (message) => {
@@ -212,7 +212,7 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
         if (message.payload.kind === "upsert") {
           register(message.payload.agent);
           const updated = message.payload.agent;
-          if (!updated.archivedAt && updated.provider.startsWith("herdr-") && needsReconnect(updated)) {
+          if (!updated.archivedAt && updated.provider.startsWith("mux-") && needsReconnect(updated)) {
             triggerReconnect(updated.id);
           }
         } else {
@@ -220,11 +220,11 @@ export function registerHerdrHome(client: PluginClientContext): () => void {
         }
       },
       error: () => {
-        if (!lifetime.signal.aborted) console.warn("[Herdr] Could not update chat home buttons");
+        if (!lifetime.signal.aborted) console.warn("[mux] Could not update chat home buttons");
       },
     });
   }).catch(() => {
-    if (!lifetime.signal.aborted) console.warn("[Herdr] Could not observe chats for home buttons");
+    if (!lifetime.signal.aborted) console.warn("[mux] Could not observe chats for home buttons");
   });
   return () => {
     lifetime.abort();

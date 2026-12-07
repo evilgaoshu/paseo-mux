@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import type { PromptDelivery } from "./harness/types.js";
-import { AgentPromptedResultSchema, type AgentSessionRef } from "./herdr/schema.js";
-import { HerdrError } from "./herdr/client.js";
+import { AgentPromptedResultSchema, type AgentSessionRef } from "./backend/protocol.js";
+import { BackendError } from "./backend/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import { formatPromptWithAttachments, savePromptImages, type ImageAttachmentInput } from "./attachments.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 import { shellTextProblem } from "./shell.js";
 
-const DEFINITE_HERDR_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
+const DEFINITE_PROMPT_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
 
@@ -29,14 +29,14 @@ export interface PromptExpectation {
   terminalId: string;
   /** The bound native session the reply must name; null (pane-bound sessions) accepts whatever ref the agent reports. */
   sessionRef: AgentSessionRef | null;
-  /** Whether the reply's Herdr `agent` kind belongs to the bound adapter. */
+  /** Whether the backend's `agent` kind in the reply belongs to the bound adapter. */
   accepts(kind: string | null | undefined): boolean;
 }
 
 /** Only server errors proven to occur before input submission are definite rejection. */
-export function classifyHerdrPrompt(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
+export function classifyPromptDelivery(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
   if (error !== undefined) {
-    return error instanceof HerdrError && DEFINITE_HERDR_REJECTIONS.has(error.code)
+    return error instanceof BackendError && DEFINITE_PROMPT_REJECTIONS.has(error.code)
       ? { type: "rejected", message: error.message }
       : { type: "uncertain", message: error instanceof Error ? error.message : String(error) };
   }
@@ -52,7 +52,7 @@ export class PromptController {
   /** The submission being admitted/delivered; a Stop that arrives meanwhile waits for it (see `interrupt`). */
   private inFlight: Promise<void> | null = null;
 
-  constructor(private readonly session: HerdrHarnessSession) {}
+  constructor(private readonly session: MuxHarnessSession) {}
 
   async prompt(prompt: ProviderPrompt): Promise<void> {
     const run = this.admit(prompt);
@@ -70,12 +70,12 @@ export class PromptController {
     if (state.outcome !== "active") {
       const shell = state.binding.occupant?.shell || state.binding.allowShell;
       return fail(shell
-        ? "This shell conversation is read-only. Check the pane in the terminal, then open a new shell chat from the Herdr screen with shell input enabled."
+        ? "This shell conversation is read-only. Check the pane in the terminal, then open a new shell chat from the Mux screen with shell input enabled."
         : session.adapter.binding === "pane"
-          ? "This pane conversation is read-only. Open the current agent from the Herdr screen to continue in a new chat."
+          ? "This pane conversation is read-only. Open the current agent from the Mux screen to continue in a new chat."
           : "This conversation is read-only; import the current native session separately to continue");
     }
-    if (!state.connected) return fail("Input is suspended until Herdr and the bound native session are reconciled");
+    if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled");
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
       return fail("Only auto and steer delivery prompts are supported");
     }
@@ -142,7 +142,7 @@ export class PromptController {
         return;
       }
       if (state.binding.allowShell && session.shellSettingUnreadable) {
-        fail("Shell input is unavailable right now: the Herdr plugin settings could not be read. It was not turned off. Nothing was typed; try again.");
+        fail("Shell input is unavailable right now: the Mux plugin settings could not be read. It was not turned off. Nothing was typed; try again.");
         return;
       }
       // Text a shell can never take is the sender's to fix, not a broken conversation. The adapter checks it again at the write.
@@ -172,7 +172,7 @@ export class PromptController {
         if (agent.agent_status === "blocked") {
           return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.");
         }
-        // Status evidence: the pane's screen is not a native turn state, so only Herdr's own idle/done gates input.
+        // Status evidence: the pane's screen is not a native turn state, so only the backend's own idle/done gates input.
         const nativeBusy = session.adapter.turnEvidence === "transcript" && snapshot !== null && snapshot.turnState !== "idle";
         if (state.tracker.activeTurn || (agent.agent_status !== "idle" && agent.agent_status !== "done") || nativeBusy) {
           return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal");
@@ -312,7 +312,7 @@ export class PromptController {
       if (!session.current(generation)) return;
       if (outcome.type === "rejected") {
         // A definite rejection starts no terminal turn here: the tracker cannot see the stale-`working` echo guard, so
-        // the reconcile below lets Herdr's real status decide whether the pane is busy with someone else's work.
+        // the reconcile below lets the backend's real status decide whether the pane is busy with someone else's work.
         state.tracker.rejectPending(outcome.message, { startTerminalTurn: false });
         state.workingSeen = false;
         state.pending = null;
@@ -350,7 +350,7 @@ export class PromptController {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected || !stoppable()) { done(); return; }
       if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
-        // Paseo never learned whether the prompt arrived, and Herdr shows the pane idle: send no key (a bare ctrl+c
+        // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
         // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
         if (agent.agent_status === "idle" || agent.agent_status === "done") {
           if (state.tracker.cancelUncertain("Stopped. Paseo could not confirm delivery; nothing was resent.")) {

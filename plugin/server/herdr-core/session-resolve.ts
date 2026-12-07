@@ -1,8 +1,9 @@
+import { STATE_DIR_NAME } from "../../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
-import type { AgentSessionInfo, AgentSessionRef } from "../herdr/schema.js";
+import type { AgentSessionInfo, AgentSessionRef } from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
 import { parseHcPaneId, sanitizeHcAddrFilename } from "./ids.js";
@@ -34,16 +35,16 @@ function expandTilde(value: string, home: string): string {
   return value;
 }
 
-/** Directory holding per-terminal `herdr-core` session hook JSON files (`~/.local/state/paseo4herdr/hc-sessions`). */
+/** Directory holding per-terminal `herdr-core` session hook JSON files (`~/.local/state/paseo-mux/hc-sessions`). */
 export function hcHookStateDir(opts: HcSessionResolveOptions = {}): string {
   if (opts.hookStateDir) return opts.hookStateDir;
   const home = opts.home ?? homedir();
   const env = opts.env ?? process.env;
-  const override = env.PASEO4HERDR_HC_STATE_DIR?.trim();
+  const override = env.PASEO_MUX_HC_STATE_DIR?.trim();
   if (override) return resolve(home, expandTilde(override, home));
   const xdgState = env.XDG_STATE_HOME?.trim();
   const stateRoot = xdgState ? resolve(home, expandTilde(xdgState, home)) : join(home, ".local", "state");
-  return join(stateRoot, "paseo4herdr", "hc-sessions");
+  return join(stateRoot, STATE_DIR_NAME, "hc-sessions");
 }
 
 /** Path of the JSON hook record for one `herdr-core` terminal address (`t6` -> `.../addr-t6.json`). */
@@ -141,7 +142,7 @@ export function extractSessionRefFromArgv(
 }
 
 /**
- * Layer 1: Read a lightweight `herdr-core` session hook file (`~/.local/state/paseo4herdr/hc-sessions/addr-<addr>.json`).
+ * Layer 1: Read a lightweight `herdr-core` session hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`).
  * Rejects symlinks (`lstat().isFile()`), oversized/malformed files, or mismatched address/agent.
  */
 export async function readHcSessionHook(
@@ -313,7 +314,7 @@ export async function readHcPersistedResumeRef(
 
 /**
  * Resolve `AgentSessionInfo | null` for a `herdr-core` terminal via ordered layers:
- *  1. Hook file (`~/.local/state/paseo4herdr/hc-sessions/addr-<addr>.json`)
+ *  1. Hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`)
  *  2. CLI resume flags in `terminal.foreground.argv`
  *  3. Native PID session records (Claude `~/.claude/sessions/<pid>.json`, Antigravity `/proc/<pid>/fd/*` `presence/<id>.lock`)
  *  4. Read-only `herdr-core` persisted `terminals.json` OSC 7577 `resume.words`

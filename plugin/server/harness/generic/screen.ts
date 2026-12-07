@@ -1,6 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import { PaneReadResultSchema } from "../../herdr/schema.js";
-import type { HerdrRequestFn, PaneObservation, TranscriptReader, TranscriptSnapshot } from "../types.js";
+import { PaneReadResultSchema } from "../../backend/protocol.js";
+import type { BackendRequestFn, PaneObservation, TranscriptReader, TranscriptSnapshot } from "../types.js";
 
 /**
  * A pane screen is a sample, not an append-only transcript. Initial replay may show one sample; the live loop
@@ -9,7 +9,7 @@ import type { HerdrRequestFn, PaneObservation, TranscriptReader, TranscriptSnaps
  */
 
 /**
- * `visible`, not `recent`: for an idle agent running on the alternate screen, Herdr satisfies a `recent` read taller
+ * `visible`, not `recent`: for an idle agent running on the alternate screen, the backend satisfies a `recent` read taller
  * than the viewport by scrolling the live TUI with wheel reports (herdr src/server/headless.rs, `alt_screen_read_spec`).
  * This reader runs on every reconcile, so that would nudge the user's terminal every couple of seconds.
  */
@@ -29,13 +29,13 @@ class PromptLedger {
 }
 
 /**
- * Keyed by the session's pinned Herdr request function (`PaneObservation.request` and the `submitPrompt` context's
- * `request` are the same function for one session), then by terminal: a session on another Herdr socket never sees
+ * Keyed by the session's pinned backend request function (`PaneObservation.request` and the `submitPrompt` context's
+ * `request` are the same function for one session), then by terminal: a session on another the backend socket never sees
  * these prompts, and the ledger dies with its session. It is deliberately not persisted (a reopened chat shows only the screen).
  */
-const ledgers = new WeakMap<HerdrRequestFn, Map<string, PromptLedger>>();
+const ledgers = new WeakMap<BackendRequestFn, Map<string, PromptLedger>>();
 
-function ledgerFor(request: HerdrRequestFn, terminalId: string): PromptLedger {
+function ledgerFor(request: BackendRequestFn, terminalId: string): PromptLedger {
   let byTerminal = ledgers.get(request);
   if (!byTerminal) { byTerminal = new Map(); ledgers.set(request, byTerminal); }
   let ledger = byTerminal.get(terminalId);
@@ -44,7 +44,7 @@ function ledgerFor(request: HerdrRequestFn, terminalId: string): PromptLedger {
 }
 
 /** Remember a prompt Paseo delivered to `terminalId`; shown as a `user_message` row before the screen row. */
-export function recordSubmittedPrompt(request: HerdrRequestFn, terminalId: string, text: string, now: Date = new Date(), clientMessageId?: string): void {
+export function recordSubmittedPrompt(request: BackendRequestFn, terminalId: string, text: string, now: Date = new Date(), clientMessageId?: string): void {
   ledgerFor(request, terminalId).record(text, now.toISOString(), clientMessageId);
 }
 

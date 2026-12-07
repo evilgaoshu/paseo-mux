@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { herdrDensitySettings, shellGateEpoch } from "../shared/settings.js";
-import { withShellSwitch, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, describeTarget, NOTICE_TOAST_MS, DEFAULT_TOAST_MS, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, plainPaneBindable, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { muxDensitySettings, shellGateEpoch } from "../shared/settings.js";
+import { withShellSwitch, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, NOTICE_TOAST_MS, DEFAULT_TOAST_MS, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, plainPaneBindable, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("withShellSwitch", () => {
-  const base = { herdrSession: "s", allowShell: false, allowShellEpoch: 0 };
+  const base = { allowShell: false, allowShellEpoch: 0 };
   it("turning the switch on stores a new epoch, and a second enable never reuses one", () => {
     const first = withShellSwitch(base, true, 1000);
-    expect(first).toEqual({ herdrSession: "s", allowShell: true, allowShellEpoch: 1000 });
+    expect(first).toEqual({ allowShell: true, allowShellEpoch: 1000 });
     const off = withShellSwitch(first, false, 2000);
     expect(off.allowShell).toBe(false);
     expect(withShellSwitch(off, true, 3000).allowShellEpoch).toBe(3000);
@@ -39,12 +39,6 @@ describe("client helpers", () => {
   it("validates folder", () => {
     expect(validateFolder("  ")).toBe("Enter a folder path");
     expect(validateFolder("/tmp")).toBeNull();
-  });
-  it("describes target", () => {
-    const lines = describeTarget({
-      socketPath: "/s", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: "x",
-    });
-    expect(lines).toEqual(["Socket: /s", "Session: default", "Auto-start: off"]);
   });
   it("accepts ~ folders and detects when the daemon must expand them", () => {
     expect(validateFolder("~/code")).toBeNull();
@@ -109,12 +103,12 @@ describe("agentLabel", () => {
     });
     it("names the real cause when the fresh overview is degraded, before it looks at any row", () => {
       const rows = [{ tabs: [{ agents: [row({ paseoAgentId: null, duplicateChatIds: [] })] }] }];
-      const herdrDown = freshDuplicatesToArchive(row(), fresh([], { connection: { status: "unavailable", error: "Herdr is not running" } }));
-      expect(herdrDown).toEqual({ skip: "herdr-unavailable", archive: [], detail: "Herdr is not running" });
+      const muxDown = freshDuplicatesToArchive(row(), fresh([], { connection: { status: "unavailable", error: "The backend is not running" } }));
+      expect(muxDown).toEqual({ skip: "mux-unavailable", archive: [], detail: "The backend is not running" });
       const noChats = freshDuplicatesToArchive(row(), fresh(rows, { chatError: "agents.list failed" }));
       expect(noChats).toEqual({ skip: "chats-unavailable", archive: [], detail: "agents.list failed" });
-      if (herdrDown.skip === null || noChats.skip === null) throw new Error("expected a skip");
-      expect(duplicateArchiveSkippedMessage(herdrDown)).toBe("Nothing archived: Herdr couldn't be reached to check the chats (Herdr is not running).");
+      if (muxDown.skip === null || noChats.skip === null) throw new Error("expected a skip");
+      expect(duplicateArchiveSkippedMessage(muxDown)).toBe("Nothing archived: the backend couldn't be reached to check the chats (The backend is not running).");
       expect(duplicateArchiveSkippedMessage(noChats)).toBe("Nothing archived: Paseo's chat list is unavailable, so the chats can't be checked (agents.list failed).");
     });
     it("words each reason to skip", () => {
@@ -134,9 +128,9 @@ describe("agentLabel", () => {
     expect(archiveDuplicatesLabel(3)).toBe("Archive 3 duplicate chats");
   });
   it("shows no companion banner when current, missing, or when Pi is off", () => {
-    expect(companionBanner({ state: "current", path: "/e/paseo4herdr-pi-input.ts" }, true)).toBeNull();
-    expect(companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, true)).toBeNull();
-    expect(companionBanner({ state: "missing", path: "/e/paseo4herdr-pi-input.ts" }, false)).toBeNull();
+    expect(companionBanner({ state: "current", path: "/e/paseo-mux-pi-input.ts" }, true)).toBeNull();
+    expect(companionBanner({ state: "missing", path: "/e/paseo-mux-pi-input.ts" }, true)).toBeNull();
+    expect(companionBanner({ state: "missing", path: "/e/paseo-mux-pi-input.ts" }, false)).toBeNull();
   });
   it("shows no companion banner when the daemon sent no companion state", () => {
     expect(companionBanner(undefined, true)).toBeNull();
@@ -145,18 +139,18 @@ describe("agentLabel", () => {
   it("words the companion banner per state and names the fix command", () => {
     const fix = "paseo plugin update paseo-mux";
     const script = "node scripts/install-pi-companion.mjs";
-    const outdated = companionBanner({ state: "outdated", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
-    expect(outdated).toContain("is outdated (/e/paseo4herdr-pi-input.ts)");
+    const outdated = companionBanner({ state: "outdated", path: "/e/paseo-mux-pi-input.ts" }, true)!;
+    expect(outdated).toContain("is outdated (/e/paseo-mux-pi-input.ts)");
     expect(outdated).toContain(fix);
-    const foreign = companionBanner({ state: "foreign", path: "/e/paseo4herdr-pi-input.ts" }, true)!;
-    expect(foreign).toContain("/e/paseo4herdr-pi-input.ts");
+    const foreign = companionBanner({ state: "foreign", path: "/e/paseo-mux-pi-input.ts" }, true)!;
+    expect(foreign).toContain("/e/paseo-mux-pi-input.ts");
     expect(foreign).toContain(`${script} --force`);
     expect(companionBanner({ state: "unknown" }, true)).toContain("Couldn't check");
   });
 });
 
-describe("Herdr names", () => {
-  it("workspace, tab and pane use Herdr's own wording, never W/T/P codes", () => {
+describe("The backend names", () => {
+  it("workspace, tab and pane use the backend's own wording, never W/T/P codes", () => {
     expect(workspaceText({ number: 3, label: "misc" })).toBe("misc");
     expect(workspaceText({ number: 3, label: " " })).toBe("workspace 3");
     expect(workspaceText({ number: 1, label: "spd13862ad3edfd4ee5e397e0da563fec9" })).toBe("workspace 1");
@@ -195,7 +189,7 @@ import type { FlatAgent } from "../client/sort.js";
 
 const flat = (extra: object = {}, id = "t1", where: Partial<Pick<FlatAgent, "workspace" | "tab" | "tabPanes">> = {}): FlatAgent => ({
   agent: overviewAgentSchema.parse({
-    terminalId: id, paneId: `w1:${id}`, name: null, title: id, kind: "pi", harness: "Pi", provider: "herdr-pi", status: "idle", cwd: "/repo",
+    terminalId: id, paneId: `w1:${id}`, name: null, title: id, kind: "pi", harness: "Pi", provider: "mux-pi", status: "idle", cwd: "/repo",
     paseoAgentId: null, attachCommand: "herdr agent attach x", attach: { command: "/bin/herdr", args: ["agent", "attach", "x"] }, inputReady: null, canRestart: false, paneNumber: 1, ...extra,
   }),
   workspace: { id: "w1", number: 1, label: "alpha-api", cwd: "/repo" },
@@ -204,7 +198,7 @@ const flat = (extra: object = {}, id = "t1", where: Partial<Pick<FlatAgent, "wor
   ...where,
 });
 const plainPane = (extra: object = {}, id = "sh1", where: Partial<Pick<FlatAgent, "workspace" | "tab" | "tabPanes">> = {}) =>
-  flat({ kind: null, harness: null, provider: "herdr-generic", status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra }, id, where);
+  flat({ kind: null, harness: null, provider: "mux-generic", status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra }, id, where);
 
 describe("pickerItems", () => {
   const items = [
@@ -226,12 +220,12 @@ describe("pickerItems", () => {
     expect(pickerItems(items, "terminal", "/repo")).toHaveLength(2);
     expect(pickerItems(items, "terminal", "nothing like it")).toEqual([]);
   });
-  it("never lists anything that is not in the Herdr overview it is given, and cuts the list to the limit", () => {
+  it("never lists anything that is not in the backend overview it is given, and cuts the list to the limit", () => {
     expect(pickerItems([], "agent", "")).toEqual([]);
     const many = Array.from({ length: PICKER_LIMIT + 5 }, (_, i) => flat({}, `m${i}`));
     expect(pickerItems(many, "agent", "")).toHaveLength(PICKER_LIMIT);
   });
-  it("names the place with Herdr's own workspace, tab and pane names", () => {
+  it("names the place with the backend's own workspace, tab and pane names", () => {
     expect(pickerPlace(items[3]!)).toBe("alpha-api › tests › dev shell");
     expect(pickerPlace(items[0]!)).toBe("alpha-api › tests");
   });
@@ -289,14 +283,14 @@ describe("compact/expanded view helpers and setting", () => {
     expect(normalizeExpanded({ expanded: false })).toBe(false);
   });
 
-  it("defines host-scoped herdr-overview-density setting defaulting to compact", () => {
-    expect(herdrDensitySettings.id).toBe("herdr-overview-density");
-    expect(herdrDensitySettings.id).toMatch(/^[a-z][a-z0-9-]*$/);
-    expect(herdrDensitySettings.scope).toBe("host");
-    expect(herdrDensitySettings.version).toBe(1);
-    expect(herdrDensitySettings.schema.parse({})).toEqual({ expanded: false });
-    expect(herdrDensitySettings.schema.parse({ expanded: true })).toEqual({ expanded: true });
-    expect(() => herdrDensitySettings.schema.parse({ expanded: "true" })).toThrow();
+  it("defines host-scoped mux-overview-density setting defaulting to compact", () => {
+    expect(muxDensitySettings.id).toBe("mux-overview-density");
+    expect(muxDensitySettings.id).toMatch(/^[a-z][a-z0-9-]*$/);
+    expect(muxDensitySettings.scope).toBe("host");
+    expect(muxDensitySettings.version).toBe(1);
+    expect(muxDensitySettings.schema.parse({})).toEqual({ expanded: false });
+    expect(muxDensitySettings.schema.parse({ expanded: true })).toEqual({ expanded: true });
+    expect(() => muxDensitySettings.schema.parse({ expanded: "true" })).toThrow();
   });
 
   it("exposes Compact/Expanded toggle state via aria-expanded (web + native) with a stable label and no accessibilityState", () => {

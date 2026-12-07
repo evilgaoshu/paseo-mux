@@ -1,18 +1,18 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createHerdrProvider } from "../server/provider.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 
 vi.mock("../server/harness/process-identity.js", () => ({ processInstanceId: vi.fn(async (pid: number) => `${pid}@Sat Oct 31 00:33:57 2026`), processGroupMembers: vi.fn(async (pgid: number) => [pgid]) }));
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const bound = (extra: Record<string, unknown> = {}): ProviderSessionConfig =>
-  ({ ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "t-shell", paneId: "pane-shell", ...extra } } });
+  ({ ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "t-shell", paneId: "pane-shell", ...extra } } });
 
 let server: Server | undefined;
 let directory: string | undefined;
@@ -29,7 +29,7 @@ const paneRow = { pane_id: "pane-shell", terminal_id: "t-shell", workspace_id: "
 const agentRow = { terminal_id: "t-shell", pane_id: "pane-shell", agent: "grok", name: null, agent_status: "idle", workspace_id: "w", tab_id: "t", focused: true, revision: 1, cwd: "/work" };
 
 async function rig(listedAgents: unknown[] = [], shellAllowed: boolean | Error = true) {
-  directory = await mkdtemp(join(tmpdir(), "herdr-shell-bind-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-shell-bind-"));
   const socket = join(directory, "herdr.sock");
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
   server = createServer((stream) => {
@@ -55,7 +55,7 @@ async function rig(listedAgents: unknown[] = [], shellAllowed: boolean | Error =
     });
   });
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
-  const provider = createHerdrProvider(genericAdapter, async () => socket, { getHerdrSession: () => null, bindHistoryDelayMs: 60_000, shellEpoch: async () => { if (shellAllowed instanceof Error) throw shellAllowed; return shellAllowed ? 7 : null; } });
+  const provider = createSocketProvider(genericAdapter, async () => socket, { bindHistoryDelayMs: 60_000, shellEpoch: async () => { if (shellAllowed instanceof Error) throw shellAllowed; return shellAllowed ? 7 : null; } });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
   connections.push(connection);
   const events: ProviderEvent[] = [];
@@ -93,7 +93,7 @@ it("without allowShell the shell pane is not even listed: the bind fails and pan
   expect(sent.some((request) => request.method === "pane.list")).toBe(false);
 });
 
-it("allowShell on a pane where Herdr detects an agent is refused", async () => {
+it("allowShell on a pane where The terminal backend detects an agent is refused", async () => {
   const { open, failure } = await rig([agentRow]);
   await open("open", bound({ allowShell: true }));
   expect(await failure("open")).toMatch(/shell input applies only to plain shell panes/);
@@ -111,6 +111,6 @@ it("allowShell at bind says the setting could not be read, not that it is off, w
 it("allowShell is refused at bind while the plugin setting is off, and the shell pane is not even listed", async () => {
   const { sent, open, failure } = await rig([], false);
   await open("open", bound({ allowShell: true }));
-  expect(await failure("open")).toMatch(/turned off in the Herdr plugin settings/);
+  expect(await failure("open")).toMatch(/turned off in the Mux plugin settings/);
   expect(sent.some((request) => request.method === "pane.list" || request.method.startsWith("pane.send"))).toBe(false);
 });

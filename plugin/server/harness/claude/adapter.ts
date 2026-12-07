@@ -1,6 +1,6 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import type { AgentSessionRef, PaneProcessInfo } from "../../herdr/schema.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -51,7 +51,7 @@ const baseName = (value: string | null | undefined): string => {
 };
 
 /**
- * Identify a live Claude Code foreground process leader in a Herdr pane.
+ * Identify a live Claude Code foreground process leader in a backend pane.
  * Supports:
  * - Native binary (`claude` / `claude-code`), including Linux where `/proc/<pid>/comm` is the
  *   versioned binary name (e.g. `2.1.337`) under `~/.local/share/claude/versions/<ver>` with `argv0 === "claude"`.
@@ -152,7 +152,7 @@ export const claudeAdapter: ClaudeAdapter = {
   label: "Claude Code",
   settingKey: "enableClaude",
   nativeKinds: ["claude"],
-  herdrIntegration: "claude",
+  muxIntegration: "claude",
   binding: "native-ref",
   sessionRefTiming: "lazy",
   turnEvidence: "transcript",
@@ -213,7 +213,7 @@ export const claudeAdapter: ClaudeAdapter = {
       accepts: (kind: string | null | undefined) => kind === "claude",
     };
     try {
-      return classifyHerdrPrompt(
+      return classifyPromptDelivery(
         await request(
           "agent.prompt",
           { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -223,7 +223,7 @@ export const claudeAdapter: ClaudeAdapter = {
         expectation,
       );
     } catch (error) {
-      return classifyHerdrPrompt(undefined, error, expectation);
+      return classifyPromptDelivery(undefined, error, expectation);
     }
   },
   interruptKeys: ["esc"],
@@ -234,5 +234,5 @@ export const claudeAdapter: ClaudeAdapter = {
   readQuota: ({ host }) => readClaudeQuotaCache(host),
   ...createTuiApprovalSupport({ label: "Claude Code" }),
   isOccupant: isClaudeProcess,
-  blockedHint: "Claude Code needs approval in the terminal — run: herdr agent attach <target>",
+  blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
 };

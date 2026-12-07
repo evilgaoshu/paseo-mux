@@ -1,6 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { errorMessage, HERDR_SHELL_PROVIDER, needsHomeExpansion, SHELL_INPUT_SETTINGS_PATH, validateFolder } from "./helpers.js";
-import { HERDR_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { errorMessage, MUX_SHELL_PROVIDER, needsHomeExpansion, SHELL_INPUT_SETTINGS_PATH, validateFolder } from "./helpers.js";
+import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { OverviewAgent } from "../shared/rpc.js";
 
 /** A command a Paseo terminal runs without a shell. */
@@ -12,19 +12,19 @@ type Ready = (input: { terminalId: string }) => Promise<unknown>;
 /** A pane the screen can bind a chat to. `plain` is a pane with no detected agent (a shell): it binds as shell input. */
 export type BindTarget = Pick<OverviewAgent, "terminalId" | "paneId" | "provider" | "cwd"> & { plain?: boolean };
 
-/** A new pane Herdr just opened (a plain shell), as `herdr.pane.create` and `herdr.workspace.create` report it. */
+/** A new pane the backend just opened (a plain shell), as `mux.pane.create` and `mux.workspace.create` report it. */
 export interface NewPane {
   terminalId: string;
   paneId: string;
   cwd: string | null;
   /** The plugin setting that lets a chat type into a plain shell is on. */
   shellInput: boolean;
-  /** `herdr terminal attach <terminal id>` for the pane; absent or null when the daemon can't offer it. */
+  /** The backend's attach argv for the pane (`herdr-core attach`, `tmux attach-session`); absent or null when the daemon can't offer it. */
   attach?: AttachSpec | null;
 }
 
 /**
- * What "New agent" did with the pane Herdr opened: `agentId` is a chat bound to it to open; `workspaceId` is the Paseo
+ * What "New agent" did with the pane the backend opened: `agentId` is a chat bound to it to open; `workspaceId` is the Paseo
  * workspace now holding a terminal attached to it (no chat is possible while shell input is off); a bare `note` means neither
  * could be done and the user needs to be told.
  */
@@ -60,10 +60,10 @@ export function herdrCoreClientAttachSpec(terminalId: string): AttachSpec | null
 }
 
 /**
- * Open a Herdr, herdr-core, or tmux pane as a Paseo terminal in the workspace for `cwd`: a terminal running the attach
+ * Open a herdr-core, Rex or tmux pane as a Paseo terminal in the workspace for `cwd`: a terminal running the attach
  * command without a shell. Returns the Paseo workspace to navigate to.
  */
-export async function openHerdrTerminal(
+export async function openMuxTerminal(
   paseo: Paseo,
   target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string; terminalId?: string; workspaceId?: string },
 ): Promise<string> {
@@ -95,14 +95,14 @@ export async function openHerdrTerminal(
  * failed `ready` call is harmless: the server re-sends after a fallback delay. A pane with no agent binds as shell input,
  * which the server refuses unless the plugin setting allows it.
  */
-export async function bindHerdrChat(paseo: Paseo, ready: Ready, agent: BindTarget, title: string): Promise<string> {
+export async function bindMuxChat(paseo: Paseo, ready: Ready, agent: BindTarget, title: string): Promise<string> {
   if (!agent.provider || !agent.cwd) throw new Error("This agent can't be opened in Paseo");
   const workspace = await paseo.workspaces.open(agent.cwd);
   const chat = await workspace.agents.create({
     title,
     config: {
       provider: `${agent.provider}/${NATIVE_DEFAULT_MODEL}`,
-      options: { [HERDR_BIND_OPTION]: { terminalId: agent.terminalId, paneId: agent.paneId, ...(agent.plain ? { allowShell: true } : {}) } },
+      options: { [MUX_BIND_OPTION]: { terminalId: agent.terminalId, paneId: agent.paneId, ...(agent.plain ? { allowShell: true } : {}) } },
     },
   });
   await ready({ terminalId: agent.terminalId }).catch(() => undefined);
@@ -110,7 +110,7 @@ export async function bindHerdrChat(paseo: Paseo, ready: Ready, agent: BindTarge
 }
 
 /**
- * "New agent" for a pane Herdr just opened: bind a chat to it. Never starts a process: the pane stays an empty shell. Without
+ * "New agent" for a pane the backend just opened: bind a chat to it. Never starts a process: the pane stays an empty shell. Without
  * the shell setting a chat can't type into it, so the pane opens as a Paseo terminal instead (the user types in it there); only
  * when that is impossible does `note` say what to do.
  */
@@ -121,9 +121,9 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
     const isHc = pane.terminalId.startsWith("hc:");
     const isTmux = pane.terminalId.startsWith("tmux:");
     if (cwd && (pane.attach || isHc || isTmux)) {
-      const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Herdr";
+      const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Terminal";
       try {
-        return { agentId: null, workspaceId: await openHerdrTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
+        return { agentId: null, workspaceId: await openMuxTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
       } catch (error) {
         throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
       }
@@ -134,7 +134,7 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
     };
   }
   try {
-    const agentId = await bindHerdrChat(paseo, ready, { terminalId: pane.terminalId, paneId: pane.paneId, provider: HERDR_SHELL_PROVIDER, cwd, plain: true }, title);
+    const agentId = await bindMuxChat(paseo, ready, { terminalId: pane.terminalId, paneId: pane.paneId, provider: MUX_SHELL_PROVIDER, cwd, plain: true }, title);
     return { agentId, note: null };
   } catch (error) {
     throw new Error(`Opened a new terminal in ${title}, but couldn't attach a chat to it: ${errorMessage(error)}`);
@@ -142,11 +142,11 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
 }
 
 /**
- * Start a dedicated coding agent (`herdr-agy`, `herdr-claude`, `herdr-codex`, `herdr-pi`) in `folder`
+ * Start a dedicated coding agent (`mux-agy`, `mux-claude`, `mux-codex`, `mux-pi`) in `folder`
  * through Paseo's native `agents.create` launch path, so the daemon spawns the agent on the active
  * backend (`herdr-core` / Rex / `tmux`) and binds a live chat to it.
  */
-export async function launchHerdrAgent(
+export async function launchMuxAgent(
   paseo: Paseo,
   folder: string,
   provider: string,
@@ -176,10 +176,10 @@ export async function launchHerdrAgent(
 }
 
 /**
- * "New agent" for a folder: open a new Herdr workspace there (`createWorkspace`) and bind a chat to its first pane.
+ * "New agent" for a folder: open a new backend workspace there (`createWorkspace`) and bind a chat to its first pane.
  * Same limits as {@link bindNewPane}.
  */
-export async function createHerdrChat(
+export async function createMuxChat(
   paseo: Paseo,
   ready: Ready,
   folder: string,

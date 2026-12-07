@@ -4,7 +4,7 @@ import { comparator, defaultDir, dirLabel, flatAgents, groupAgents, normalizeVie
 
 function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
   return overviewAgentSchema.parse({
-    terminalId: id, paneId: `p-${id}`, name: null, title: id, kind: "pi", harness: "Pi", provider: "herdr-pi", status: "idle",
+    terminalId: id, paneId: `p-${id}`, name: null, title: id, kind: "pi", harness: "Pi", provider: "mux-pi", status: "idle",
     cwd: "/a", paseoAgentId: null, attachCommand: "x", attach: null, inputReady: null, canRestart: false, ...extra,
   });
 }
@@ -44,18 +44,18 @@ describe("view", () => {
     expect(dirLabel("status", "asc")).toBe("Most urgent first");
     expect(dirLabel("cacheCold", "asc")).toBe("Soonest cold first");
   });
-  it("normalizes stored values: unknown field falls back to Herdr order, missing direction to the default, grouped defaults on", () => {
-    expect(normalizeView(undefined)).toEqual({ field: "herdr", dir: "asc", grouped: true });
-    expect(normalizeView({ field: "nope", dir: "desc", grouped: false })).toEqual({ field: "herdr", dir: "desc", grouped: false });
+  it("normalizes stored values: unknown field falls back to backend order, missing direction to the default, grouped defaults on", () => {
+    expect(normalizeView(undefined)).toEqual({ field: "order", dir: "asc", grouped: true });
+    expect(normalizeView({ field: "nope", dir: "desc", grouped: false })).toEqual({ field: "order", dir: "desc", grouped: false });
     expect(normalizeView({ field: "lastActivity", dir: null })).toEqual({ field: "lastActivity", dir: "desc", grouped: true });
   });
 });
 
 describe("sorting", () => {
   const items = flattenOverview(sample);
-  it("Herdr order is workspace, tab, pane", () => {
-    expect(ids(sortAgents(items, "herdr", "asc"))).toEqual(["a1", "a2", "a3", "b1"]);
-    expect(ids(sortAgents(items, "herdr", "desc"))).toEqual(["b1", "a3", "a2", "a1"]);
+  it("backend order is workspace, tab, pane", () => {
+    expect(ids(sortAgents(items, "order", "asc"))).toEqual(["a1", "a2", "a3", "b1"]);
+    expect(ids(sortAgents(items, "order", "desc"))).toEqual(["b1", "a3", "a2", "a1"]);
   });
   it("last activity newest first; unknown times last in both directions", () => {
     expect(ids(sortAgents(items, "lastActivity", "desc"))).toEqual(["a3", "b1", "a1", "a2"]);
@@ -65,7 +65,7 @@ describe("sorting", () => {
     expect(ids(sortAgents(items, "status", "asc"))).toEqual(["b1", "a1", "a3", "a2"]);
     expect(ids(sortAgents(items, "status", "desc"))).toEqual(["a2", "a3", "a1", "b1"]);
   });
-  it("ties fall back to Herdr order", () => {
+  it("ties fall back to backend order", () => {
     const tied = flattenOverview([ws(1, "w", [tab(1, "t", [agent("z", { paneNumber: 2, harness: "Pi" }), agent("y", { paneNumber: 1, harness: "Pi" })])])]);
     expect(ids(sortAgents(tied, "harness", "asc"))).toEqual(["y", "z"]);
     expect(ids(sortAgents(tied, "harness", "desc"))).toEqual(["y", "z"]);
@@ -97,7 +97,7 @@ describe("sorting", () => {
   });
   it("does not mutate its input and sorts every field without throwing", () => {
     const copy = [...items];
-    for (const field of ["herdr", "lastActivity", "stateChanged", "cacheCold", "sessionStarted", "status", "title", "harness", "model", "workspace", "tab", "pane", "folder", "hasChat", "inputReady", "duplicates"] as SortField[]) {
+    for (const field of ["order", "lastActivity", "stateChanged", "cacheCold", "sessionStarted", "status", "title", "harness", "model", "workspace", "tab", "pane", "folder", "hasChat", "inputReady", "duplicates"] as SortField[]) {
       sortAgents(items, field, defaultDir(field));
     }
     expect(items).toEqual(copy);
@@ -123,7 +123,7 @@ describe("grouping", () => {
     expect(groups.map((g) => g.workspace.label)).toEqual(["b", "c", "empty"]);
   });
   it("flat mode is one list of every agent", () => {
-    expect(ids(flatAgents(sample, { field: "herdr", dir: "asc", grouped: false }))).toEqual(["a1", "a2", "a3", "b1"]);
+    expect(ids(flatAgents(sample, { field: "order", dir: "asc", grouped: false }))).toEqual(["a1", "a2", "a3", "b1"]);
   });
 });
 

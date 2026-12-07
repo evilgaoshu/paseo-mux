@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 // Optional installer for lightweight tmux session-reporting hooks (Claude Code, Codex, Antigravity CLI, Pi).
 // Every installed hook exits immediately (no-op) when HERDR_ENV=1 or TMUX_PANE is unset, so it never
-// interferes with Herdr sessions or plain non-tmux terminals.
+// interferes with the backend sessions or plain non-tmux terminals.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-export const TMUX_HOOK_MARKER = "paseo4herdr tmux session hook";
-export const HOOK_SCRIPT_NAME = "paseo4herdr-tmux-session.sh";
-export const CLAUDE_STATUSLINE_MARKER = "paseo4herdr claude statusline hook";
-export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo4herdr-claude-statusline.sh";
-export const PI_HOOK_EXT_NAME = "paseo4herdr-tmux-session.ts";
+export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
+export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
+export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
+export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
+export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 
 function expandTilde(value, home) {
   if (value === "~") return home;
@@ -71,7 +71,7 @@ export function buildShellHookScript({ agent, idFields, pathFields = [], emitEmp
   const pathList = JSON.stringify(pathFields);
   return `#!/bin/sh
 # ${TMUX_HOOK_MARKER} (${agent})
-# Managed by paseo4herdr. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
+# Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
 set -eu
 
 noop() {
@@ -79,7 +79,7 @@ noop() {
 }
 
 [ "\${HERDR_ENV:-}" != "1" ] || noop
-PANE_ID="\${TMUX_PANE:-\${PASEO4HERDR_TMUX_PANE:-}}"
+PANE_ID="\${TMUX_PANE:-\${PASEO_MUX_TMUX_PANE:-}}"
 HC_ID="\${HC_TERMINAL_ID:-}"
 REX_ID="\${REX_BLOCK:-}"
 [ -n "$PANE_ID" ] || [ -n "$HC_ID" ] || [ -n "$REX_ID" ] || noop
@@ -153,8 +153,8 @@ def write_record(state_dir, filename, record):
             pass
 
 if valid_tmux:
-    state_override = os.environ.get("PASEO4HERDR_TMUX_STATE_DIR", "").strip()
-    tmux_dir = os.path.expanduser(state_override) if state_override else os.path.join(os.path.expanduser(xdg), "paseo4herdr", "tmux-sessions")
+    state_override = os.environ.get("PASEO_MUX_TMUX_STATE_DIR", "").strip()
+    tmux_dir = os.path.expanduser(state_override) if state_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "tmux-sessions")
     write_record(tmux_dir, f"pane-{pane_id[1:]}.json", {
         "paneId": pane_id,
         "agent": agent,
@@ -165,8 +165,8 @@ if valid_tmux:
     })
 
 if valid_hc:
-    hc_override = os.environ.get("PASEO4HERDR_HC_STATE_DIR", "").strip()
-    hc_dir = os.path.expanduser(hc_override) if hc_override else os.path.join(os.path.expanduser(xdg), "paseo4herdr", "hc-sessions")
+    hc_override = os.environ.get("PASEO_MUX_HC_STATE_DIR", "").strip()
+    hc_dir = os.path.expanduser(hc_override) if hc_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "hc-sessions")
     safe_addr = hc_id.replace("/", "__")
     write_record(hc_dir, f"addr-{safe_addr}.json", {
         "address": hc_id,
@@ -178,8 +178,8 @@ if valid_hc:
     })
 
 if valid_rex:
-    rex_override = os.environ.get("PASEO4HERDR_REX_STATE_DIR", "").strip()
-    rex_dir = os.path.expanduser(rex_override) if rex_override else os.path.join(os.path.expanduser(xdg), "paseo4herdr", "rex-sessions")
+    rex_override = os.environ.get("PASEO_MUX_REX_STATE_DIR", "").strip()
+    rex_dir = os.path.expanduser(rex_override) if rex_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "rex-sessions")
     safe_block = rex_id[len("block:"):]
     write_record(rex_dir, f"block-{safe_block}.json", {
         "blockId": rex_id,
@@ -198,7 +198,7 @@ noop
 /** Build the Pi TypeScript extension hook guarded by `HERDR_ENV !== "1"` and `TMUX_PANE`. */
 export function buildPiTmuxExtension() {
   return `// ${TMUX_HOOK_MARKER} (pi)
-// Managed by paseo4herdr. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
+// Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
 // @ts-nocheck
 import fs from "node:fs";
 import os from "node:os";
@@ -208,7 +208,7 @@ function resolveStateDir(envKey, subDir) {
   const override = process.env[envKey]?.trim();
   if (override) return override.startsWith("~/") ? path.join(os.homedir(), override.slice(2)) : override;
   const xdg = process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state");
-  return path.join(xdg, "paseo4herdr", subDir);
+  return path.join(xdg, "paseo-mux", subDir);
 }
 
 function writeAtomicJson(dir, filename, payload) {
@@ -221,7 +221,7 @@ function writeAtomicJson(dir, filename, payload) {
 
 function reportPiSession(ctx) {
   if (process.env.HERDR_ENV === "1") return;
-  const paneId = process.env.TMUX_PANE || process.env.PASEO4HERDR_TMUX_PANE || "";
+  const paneId = process.env.TMUX_PANE || process.env.PASEO_MUX_TMUX_PANE || "";
   const hcId = process.env.HC_TERMINAL_ID || "";
   const rexId = process.env.REX_BLOCK || "";
   const validTmux = /^%\\d+$/.test(paneId);
@@ -236,17 +236,17 @@ function reportPiSession(ctx) {
   const updatedAt = new Date().toISOString();
   try {
     if (validTmux) {
-      writeAtomicJson(resolveStateDir("PASEO4HERDR_TMUX_STATE_DIR", "tmux-sessions"), \`pane-\${paneId.slice(1)}.json\`, {
+      writeAtomicJson(resolveStateDir("PASEO_MUX_TMUX_STATE_DIR", "tmux-sessions"), \`pane-\${paneId.slice(1)}.json\`, {
         paneId, agent: "pi", kind, value, pid: process.pid, updatedAt,
       });
     }
     if (validHc) {
-      writeAtomicJson(resolveStateDir("PASEO4HERDR_HC_STATE_DIR", "hc-sessions"), \`addr-\${hcId.replace(/\\//g, "__")}.json\`, {
+      writeAtomicJson(resolveStateDir("PASEO_MUX_HC_STATE_DIR", "hc-sessions"), \`addr-\${hcId.replace(/\\//g, "__")}.json\`, {
         address: hcId, agent: "pi", kind, value, pid: process.pid, updatedAt,
       });
     }
     if (validRex) {
-      writeAtomicJson(resolveStateDir("PASEO4HERDR_REX_STATE_DIR", "rex-sessions"), \`block-\${rexId.slice("block:".length)}.json\`, {
+      writeAtomicJson(resolveStateDir("PASEO_MUX_REX_STATE_DIR", "rex-sessions"), \`block-\${rexId.slice("block:".length)}.json\`, {
         blockId: rexId, agent: "pi", kind, value, pid: process.pid, updatedAt,
       });
     }
@@ -267,12 +267,12 @@ export default function register(pi) {
  * Build the optional Claude Code `statusLine` helper script that passively extracts
  * `rate_limits.{five_hour,seven_day}` from Claude Code's native stdin payload (zero network
  * calls, zero OAuth reads) and atomically caches it at `0600` under
- * `${XDG_STATE_HOME:-~/.local/state}/paseo4herdr/claude-quota.json`.
+ * `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/claude-quota.json`.
  */
 export function buildClaudeStatusLineScript() {
   return `#!/bin/sh
 # ${CLAUDE_STATUSLINE_MARKER}
-# Managed by paseo4herdr. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
+# Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
 set -eu
 
 command -v python3 >/dev/null 2>&1 || exit 0
@@ -342,7 +342,7 @@ if weekly is not None:
     record["weekly"] = weekly
 
 xdg = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
-state_dir = os.path.join(os.path.expanduser(xdg), "paseo4herdr")
+state_dir = os.path.join(os.path.expanduser(xdg), "paseo-mux")
 if os.path.islink(state_dir):
     raise SystemExit(0)
 os.makedirs(state_dir, mode=0o700, exist_ok=True)
@@ -480,7 +480,7 @@ function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, dryRun, r
 
 function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   const cfg = readJsonSafe(configPath);
-  const existing = cfg["paseo4herdr-tmux"];
+  const existing = cfg["paseo-mux-tmux"];
   const desired = {
     event: "PreInvocation",
     command: hookCommand,
@@ -488,7 +488,7 @@ function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   if (existing && typeof existing === "object" && existing.command === desired.command && existing.event === desired.event) {
     return "unchanged";
   }
-  const next = { ...cfg, "paseo4herdr-tmux": desired };
+  const next = { ...cfg, "paseo-mux-tmux": desired };
   if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
   return "updated";
 }
@@ -496,9 +496,9 @@ function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
 function removeAgyHookConfig(configPath, dryRun) {
   if (!fs.existsSync(configPath)) return "absent";
   const cfg = readJsonSafe(configPath);
-  if (!Object.hasOwn(cfg, "paseo4herdr-tmux")) return "unchanged";
+  if (!Object.hasOwn(cfg, "paseo-mux-tmux")) return "unchanged";
   const next = { ...cfg };
-  delete next["paseo4herdr-tmux"];
+  delete next["paseo-mux-tmux"];
   if (!dryRun) {
     if (Object.keys(next).length === 0) {
       fs.rmSync(configPath, { force: true });
@@ -511,14 +511,14 @@ function removeAgyHookConfig(configPath, dryRun) {
 
 function cleanupStateDirs(env, home, dryRun) {
   const xdg = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
-  const baseDir = path.join(xdg, "paseo4herdr");
+  const baseDir = path.join(xdg, "paseo-mux");
   const candidates = new Set([
     path.join(baseDir, "hc-sessions"),
     path.join(baseDir, "tmux-sessions"),
     path.join(baseDir, "rex-sessions"),
     path.join(baseDir, "hooks"),
   ]);
-  for (const key of ["PASEO4HERDR_HC_STATE_DIR", "PASEO4HERDR_TMUX_STATE_DIR", "PASEO4HERDR_REX_STATE_DIR"]) {
+  for (const key of ["PASEO_MUX_HC_STATE_DIR", "PASEO_MUX_TMUX_STATE_DIR", "PASEO_MUX_REX_STATE_DIR"]) {
     const configured = env[key];
     if (typeof configured === "string" && configured.trim()) {
       candidates.add(path.resolve(home, expandTilde(configured.trim(), home)));

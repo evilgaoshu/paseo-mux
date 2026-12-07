@@ -1,11 +1,12 @@
+import { HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import { access, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { AgentSessionInfo, IntegrationInfo } from "../herdr/schema.js";
+import type { AgentSessionInfo, IntegrationInfo } from "../backend/protocol.js";
 import { parseTmuxPaneId, sanitizePaneFilename } from "./ids.js";
 
-export const TMUX_HOOK_MARKER = "paseo4herdr tmux session hook";
+export { TMUX_HOOK_MARKER };
 
 export interface TmuxHookStoreOptions {
   home?: string;
@@ -35,11 +36,11 @@ export function tmuxSessionStateDir(opts: TmuxHookStoreOptions = {}): string {
   if (opts.stateDir) return opts.stateDir;
   const home = opts.home ?? homedir();
   const env = opts.env ?? process.env;
-  const override = env.PASEO4HERDR_TMUX_STATE_DIR?.trim();
+  const override = env.PASEO_MUX_TMUX_STATE_DIR?.trim();
   if (override) return resolve(home, expandTilde(override, home));
   const xdgState = env.XDG_STATE_HOME?.trim();
   const stateRoot = xdgState ? resolve(home, expandTilde(xdgState, home)) : join(home, ".local", "state");
-  return join(stateRoot, "paseo4herdr", "tmux-sessions");
+  return join(stateRoot, STATE_DIR_NAME, "tmux-sessions");
 }
 
 /** Path of the JSON file recording the active native session for a tmux pane (`%3` -> `.../pane-3.json`). */
@@ -163,28 +164,28 @@ export async function listTmuxHookIntegrations(opts: TmuxHookStoreOptions = {}):
       label: "Claude Code (tmux hook)",
       command: "claude",
       dir: claudeDir,
-      hookFile: join(claudeDir, "hooks", "paseo4herdr-tmux-session.sh"),
+      hookFile: join(claudeDir, "hooks", HOOK_SCRIPT_NAME),
     },
     {
       target: "codex",
       label: "Codex (tmux hook)",
       command: "codex",
       dir: codexDir,
-      hookFile: join(codexDir, "hooks", "paseo4herdr-tmux-session.sh"),
+      hookFile: join(codexDir, "hooks", HOOK_SCRIPT_NAME),
     },
     {
       target: "antigravity-cli",
       label: "Antigravity CLI (tmux hook)",
       command: "agy",
       dir: agyDir,
-      hookFile: join(agyDir, "hooks", "paseo4herdr-tmux-session.sh"),
+      hookFile: join(agyDir, "hooks", HOOK_SCRIPT_NAME),
     },
     {
       target: "pi",
       label: "Pi (tmux hook)",
       command: "pi",
       dir: piDir,
-      hookFile: join(piDir, "extensions", "paseo4herdr-tmux-session.ts"),
+      hookFile: join(piDir, "extensions", PI_HOOK_EXT_NAME),
     },
   ];
 

@@ -1,16 +1,16 @@
-import type { HerdrSubscription, SubscriptionEventEnvelope } from "../herdr/client.js";
+import type { BackendSubscription, SubscriptionEventEnvelope } from "./types.js";
 
 /**
- * Multiplex several `HerdrSubscription` event streams (e.g. Herdr + tmux) into one unified stream.
+ * Multiplex several `BackendSubscription` event streams (e.g. The backend + tmux) into one unified stream.
  * - Emits `observer.connected` when connectivity transitions from disconnected to connected on at least one backend.
  * - Emits `observer.disconnected` only when every active backend is disconnected (partial availability stays connected).
  * - Forwards all non-synthetic pane/lifecycle events directly without dropping.
  * - Closing the merged subscription (or aborting `signal`) closes every underlying source cleanly.
  */
 export function mergeSubscriptions(
-  sources: readonly HerdrSubscription[],
+  sources: readonly BackendSubscription[],
   signal?: AbortSignal,
-): HerdrSubscription {
+): BackendSubscription {
   if (sources.length === 1) return sources[0]!;
 
   let closed = false;

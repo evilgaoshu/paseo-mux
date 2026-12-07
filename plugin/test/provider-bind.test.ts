@@ -1,17 +1,17 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createHerdrProvider } from "../server/provider.js";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const bound = (terminalId = "term-live", extra: Record<string, unknown> = {}): ProviderSessionConfig =>
-  ({ ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId, paneId: "pane-live", ...extra } } });
+  ({ ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId, paneId: "pane-live", ...extra } } });
 let server: Server | undefined;
 let directory: string | undefined;
 const connections: ProviderConnection[] = [];
@@ -30,7 +30,7 @@ const liveAgent = (overrides: Record<string, unknown> = {}) => ({ terminal_id: "
   state_change_seq: 0, completion_seq: null, revision: 0, ...overrides });
 
 async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled?: () => Promise<boolean>; delay?: number; boundSessions?: BoundSessions } = {}) {
-  directory = await mkdtemp(join(tmpdir(), "herdr-bind-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-bind-"));
   const socket = join(directory, "herdr.sock");
   const agents = options.agents ?? [liveAgent()];
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -59,8 +59,8 @@ async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled
   const transcript = new FakeTranscript();
   transcript.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
   const launches: unknown[] = [];
-  const provider = createHerdrProvider(makeFakeAdapter(transcript), async () => socket, {
-    getHerdrSession: () => "work", isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
+  const provider = createSocketProvider(makeFakeAdapter(transcript), async () => socket, {
+    isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
     launch: async (launchConfig) => { launches.push(launchConfig); throw new Error("must not launch"); },
   });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
@@ -91,7 +91,7 @@ it("binds an existing agent without launching and carries the same persistence d
   expect(launches).toEqual([]);
   expect(sent.some((request) => request.method === "agent.start" || request.method === "workspace.create")).toBe(false);
   expect(events.filter((event) => event.type === "session.notice")).toMatchObject([{ notice: { id: "attach", severity: "info",
-    description: expect.stringContaining("herdr --session work agent attach demo") } }]);
+    description: expect.not.stringContaining("herdr agent attach") } }]);
 });
 
 it("re-sends earlier messages as live rows after ready, not before, and keeps later rows behind them", async () => {
@@ -119,11 +119,11 @@ it("drops the pending history re-send when the chat is closed first", async () =
 it("refuses an agent that is gone, one of another kind, and a malformed option, never launching", async () => {
   const { events, launches, open, failure } = await rig({ agents: [liveAgent(), liveAgent({ terminal_id: "term-other", agent: "other" })] });
   await open("a", "gone", bound("term-missing"));
-  expect(await failure("gone")).toBe("The Herdr agent in terminal term-missing is no longer running");
+  expect(await failure("gone")).toBe("The agent in terminal term-missing is no longer running");
   await open("b", "kind", bound("term-other"));
-  expect(await failure("kind")).toBe("The Herdr agent in terminal term-other is not a Fake agent");
-  await open("c", "bad", { ...config, providerOptions: { [HERDR_BIND_OPTION]: { paneId: "p" } } });
-  expect(await failure("bad")).toBe("Invalid herdrBind option: expected { terminalId, paneId? }");
+  expect(await failure("kind")).toBe("The agent in terminal term-other is not a Fake agent");
+  await open("c", "bad", { ...config, providerOptions: { [MUX_BIND_OPTION]: { paneId: "p" } } });
+  expect(await failure("bad")).toBe("Invalid muxBind option: expected { terminalId, paneId? }");
   expect(launches).toEqual([]);
   expect(events.some((event) => event.type === "session.opened")).toBe(false);
 });
@@ -152,7 +152,7 @@ it("a double tap opens exactly one session", async () => {
 it("respects the harness toggle exactly as launch does", async () => {
   const { events, launches, open, failure } = await rig({ isEnabled: async () => false });
   await open("a", "off");
-  expect(await failure("off")).toBe("Fake is turned off in the Herdr plugin settings");
+  expect(await failure("off")).toBe("Fake is turned off in the Mux plugin settings");
   expect(launches).toEqual([]);
   expect(events.some((event) => event.type === "session.opened")).toBe(false);
 });
@@ -176,11 +176,11 @@ it("sends the history as soon as the client says Paseo is listening, without wai
   await open("s1", "o1");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
   expect(texts(events)).toEqual([]);
-  expect(boundSessions.flushHistory("work", "term-live")).toBe(1);
+  expect(boundSessions.flushHistory("term-live")).toBe(1);
   expect(texts(events)).toEqual(["Hello", "Hi"]);
-  boundSessions.flushHistory("work", "term-live");
+  boundSessions.flushHistory("term-live");
   expect(texts(events)).toEqual(["Hello", "Hi"]);
-  expect(boundSessions.flushHistory(null, "term-live")).toBe(0);
+  expect(boundSessions.flushHistory("term-other")).toBe(0);
 });
 
 it("lets a fresh chat bind an agent whose existing chat is read-only", async () => {

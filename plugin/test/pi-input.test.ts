@@ -47,7 +47,7 @@ async function fakeEndpoint(respond: (request: Record<string, unknown>) => Recor
 }
 
 describe("Pi input companion: activation and handshake", () => {
-  it("stays inert outside a Herdr-managed TUI", async () => {
+  it("stays inert outside a backend-managed TUI", async () => {
     for (const options of [{ env: {} }, { env: { HERDR_ENV: "1" } }, { env: { HERDR_PANE_ID: "p" } }]) {
       const started = await startPi(options);
       await expect(fs.stat(started.directory)).rejects.toThrow();

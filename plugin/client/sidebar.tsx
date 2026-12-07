@@ -3,7 +3,7 @@ import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { OVERVIEW_SCREEN_ID } from "./helpers";
 
-export function HerdrSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+export function MuxSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const open = useCallback(() => openScreen({ screenId: OVERVIEW_SCREEN_ID }), [openScreen]);
   return (
     <SidebarRow

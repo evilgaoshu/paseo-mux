@@ -1,13 +1,11 @@
 import type { ProviderInput, ProviderSessionSummary } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
-import type { AgentInfo } from "./herdr/schema.js";
+import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, persistenceOf } from "./binding.js";
 import { agentPlace, chatTitle } from "../shared/labels.js";
 
 export interface DiscoveryOptions {
-  /** Optional hook to stamp the resolved Herdr session name into persistence. */
-  getHerdrSession?: () => string | null;
   /** Adapter routing for new work: a pane is listed only when `resolver.select(agent)` picks this adapter. */
   resolver: AdapterResolver;
   /**
@@ -30,7 +28,6 @@ export async function discoverSessions(
   input: Extract<ProviderInput, { type: "sessions" }>,
   options: DiscoveryOptions,
 ): Promise<ProviderSessionSummary[]> {
-  const herdrSession = options.getHerdrSession?.() ?? null;
   const filtered = agents.filter(
     (agent) =>
       options.resolver.select(agent.agent) === adapter &&
@@ -42,7 +39,7 @@ export async function discoverSessions(
 
   return Promise.all(
     limited.map(async (agent) => {
-      const binding = bindingOf(agent, adapter, herdrSession);
+      const binding = bindingOf(agent, adapter);
       // A pane-mode adapter reads the pane itself, so it gets a discovery-scoped observation
       // whose signal dies with this snapshot; adapters must not persist the locator.
       const paneScope = paneMode ? new AbortController() : null;
@@ -69,11 +66,11 @@ export async function discoverSessions(
             reader.close();
           }
         }
-        // Same naming as the plugin's Herdr screen, so the user can match rows across the two.
+        // Same naming as the plugin's Mux screen, so the user can match rows across the two.
         // Skip live terminal titles on plain shell panes so preexec commands are not exposed as chat titles.
         const title = chatTitle({ terminalTitle: agent.agent ? (agent.terminal_title_stripped ?? agent.terminal_title) : undefined, transcriptTitle,
           agentName: agent.name, harnessLabel: adapter.label, paneId: agent.pane_id });
-        const place = [`${agentPlace(`${adapter.label} in Herdr`, agent.pane_id)}`, agent.agent_status, history].filter(Boolean).join(" · ");
+        const place = [`${agentPlace(`${adapter.label}`, agent.pane_id)}`, agent.agent_status, history].filter(Boolean).join(" · ");
         const prompt = lastPrompt?.replace(/\s+/g, " ").trim();
         return {
           persistence: persistenceOf(binding),
