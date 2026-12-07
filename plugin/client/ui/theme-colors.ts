@@ -65,6 +65,37 @@ export function formatHex([r, g, b]: Rgb): string {
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
+interface ParsedColor {
+  readonly rgb: Rgb;
+  /** Opacity in `[0..1]`; `1` for opaque colors. */
+  readonly alpha: number;
+}
+
+const RGB_FUNCTION =
+  /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*(?:[,/]\s*([\d.]+)(%?)\s*)?\)$/i;
+
+/** Parses hex (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) or `rgb()`/`rgba()` colors, keeping alpha; null otherwise. */
+export function parseColor(color: string): ParsedColor | null {
+  const trimmed = color.trim();
+  const rgb = parseHex(trimmed);
+  if (rgb) {
+    const hex = trimmed.slice(1);
+    const alphaHex = hex.length === 4 ? hex[3]! + hex[3]! : hex.length === 8 ? hex.slice(6, 8) : "ff";
+    return { rgb, alpha: Number.parseInt(alphaHex, 16) / 255 };
+  }
+  const match = trimmed.match(RGB_FUNCTION);
+  if (!match) return null;
+  const channels = [match[1], match[2], match[3]].map((value) => clamp01(Number(value) / 255));
+  const alphaRaw = match[4] === undefined ? 1 : Number(match[4]) / (match[5] ? 100 : 1);
+  return { rgb: [channels[0]!, channels[1]!, channels[2]!], alpha: clamp01(alphaRaw) };
+}
+
+function formatColor({ rgb, alpha }: ParsedColor): string {
+  if (alpha >= 1) return formatHex(rgb);
+  const [r, g, b] = rgb.map((channel) => Math.round(clamp01(channel) * 255));
+  return `rgba(${r}, ${g}, ${b}, ${Number(clamp01(alpha).toFixed(3))})`;
+}
+
 function linearize(channel: number): number {
   return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
 }
@@ -73,48 +104,45 @@ export function relativeLuminance([r, g, b]: Rgb): number {
   return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
 }
 
-/** WCAG 2.1 contrast ratio between two hex colors, or null if either is not a hex string. */
+/** WCAG 2.1 contrast ratio between two hex or rgb() colors (alpha ignored), or null if either is unparseable. */
 export function contrastRatio(a: string, b: string): number | null {
-  const rgbA = parseHex(a);
-  const rgbB = parseHex(b);
-  if (!rgbA || !rgbB) return null;
-  const lumA = relativeLuminance(rgbA);
-  const lumB = relativeLuminance(rgbB);
+  const colorA = parseColor(a);
+  const colorB = parseColor(b);
+  if (!colorA || !colorB) return null;
+  const lumA = relativeLuminance(colorA.rgb);
+  const lumB = relativeLuminance(colorB.rgb);
   const hi = Math.max(lumA, lumB);
   const lo = Math.min(lumA, lumB);
   return (hi + 0.05) / (lo + 0.05);
 }
 
-/** Infers dark vs light theme from `surface0` luminance; defaults to dark if non-hex. */
+/** Infers dark vs light theme from `surface0` luminance (hex or rgb()); defaults to dark if unparseable. */
 export function isDarkTheme(surface0: string): boolean {
-  const rgb = parseHex(surface0);
-  return rgb ? relativeLuminance(rgb) < 0.5 : true;
+  const parsed = parseColor(surface0);
+  return parsed ? relativeLuminance(parsed.rgb) < 0.5 : true;
 }
 
-/** Linearly mixes two hex colors by `amount` (`0` = `from`, `1` = `to`). Falls back to `from` on non-hex input. */
+/**
+ * Linearly mixes the RGB of two hex/rgb() colors by `amount` (`0` = `from`, `1` = `to`), keeping `from`'s alpha so a
+ * translucent color stays translucent. Opaque results are hex; translucent ones are `rgba()`. Falls back to `from`
+ * on unparseable input.
+ */
 export function mixHex(from: string, to: string, amount: number): string {
-  const a = parseHex(from);
-  const b = parseHex(to);
+  const a = parseColor(from);
+  const b = parseColor(to);
   if (!a || !b) return from;
   const t = clamp01(amount);
-  return formatHex([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+  const [ar, ag, ab] = a.rgb;
+  const [br, bg, bb] = b.rgb;
+  return formatColor({ rgb: [ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t], alpha: a.alpha });
 }
 
 /** Applies alpha to a hex or rgb()/rgba() color; falls back to the input string if unparseable. */
 export function withAlpha(color: string, alpha: number): string {
-  const a = Number(clamp01(alpha).toFixed(3));
-  const rgb = parseHex(color);
-  if (rgb) {
-    const r = Math.round(rgb[0] * 255);
-    const g = Math.round(rgb[1] * 255);
-    const b = Math.round(rgb[2] * 255);
-    return `rgba(${r}, ${g}, ${b}, ${a})`;
-  }
-  const match = color.trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*[\d.]+)?\s*\)$/i);
-  if (match) {
-    return `rgba(${match[1]}, ${match[2]}, ${match[3]}, ${a})`;
-  }
-  return color;
+  const parsed = parseColor(color);
+  if (!parsed) return color;
+  const [r, g, b] = parsed.rgb.map((channel) => Math.round(channel * 255));
+  return `rgba(${r}, ${g}, ${b}, ${Number(clamp01(alpha).toFixed(3))})`;
 }
 
 /** Opaque hex result of compositing `foreground` at `alpha` over `background`. */
@@ -133,11 +161,10 @@ export function deriveReadableTone(
   tintAlpha: number,
   minContrast = 4.5,
 ): string {
-  const parsed = parseHex(color);
-  if (!parsed || !parseHex(surface) || !parseHex(towardFg)) return color;
-  const trimmed = color.trim();
-  const hasAlphaHex = trimmed.length === 5 || trimmed.length === 9;
-  const opaque = hasAlphaHex ? formatHex(parsed) : color;
+  const parsed = parseColor(color);
+  if (!parsed || !parseColor(surface) || !parseColor(towardFg)) return color;
+  // Text is drawn opaque, so judge (and return) the color without its alpha.
+  const opaque = parsed.alpha < 1 ? formatHex(parsed.rgb) : color;
   const passes = (candidate: string): boolean => {
     const onSurface = contrastRatio(candidate, surface) ?? 0;
     const onTint = contrastRatio(candidate, compositeOver(candidate, tintAlpha, surface)) ?? 0;
@@ -174,6 +201,10 @@ export function derivePalette(colors: ThemeColors): DerivedPalette {
     ? mixHex(surface3, colors.foreground, 0.06)
     : mixHex(colors.border, colors.foreground, 0.05);
 
+  // A tone we can't parse (hsl(), oklch(), a named color) can't be made translucent: tinting it would paint text and
+  // fill the same color. Fall back to the neutral elevated fill so the tone stays readable on top of it.
+  const tint = (tone: string, alpha: number): string => (parseColor(tone) ? withAlpha(tone, alpha) : surface3);
+
   const readableAccent = deriveReadableTone(colors.accent, colors.surface1, colors.foreground, accentTintAlpha);
   const statusSuccess = deriveReadableTone(colors.statusSuccess, colors.surface1, colors.foreground, tintAlpha);
   const statusWarning = deriveReadableTone(colors.statusWarning, colors.surface1, colors.foreground, tintAlpha);
@@ -188,10 +219,10 @@ export function derivePalette(colors: ThemeColors): DerivedPalette {
     statusSuccess,
     statusWarning,
     statusDanger,
-    accentTint: withAlpha(readableAccent, accentTintAlpha),
-    successTint: withAlpha(statusSuccess, tintAlpha),
-    warningTint: withAlpha(statusWarning, tintAlpha),
-    dangerTint: withAlpha(statusDanger, tintAlpha),
+    accentTint: tint(readableAccent, accentTintAlpha),
+    successTint: tint(statusSuccess, tintAlpha),
+    warningTint: tint(statusWarning, tintAlpha),
+    dangerTint: tint(statusDanger, tintAlpha),
     dangerForeground: pickSolidForeground(colors.statusDanger, colors.surface0, colors.accentForeground),
   };
 }

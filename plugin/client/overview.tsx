@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
 import {
   availableHosts,
@@ -22,7 +22,7 @@ import {
   type PaneFilter,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { useOverview, useTick } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview, useTick } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
@@ -82,6 +82,12 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
+  const companionOnRows = useMemo(
+    () => sections.some((section) => section.items.some(({ agent }) => offersPiInputEnable(agent, companion))),
+    [sections, companion],
+  );
+  const companionBanner = showCompanionBanner(data?.companion, companion, companionOnRows) ? companion : null;
+  const installCompanion = useInstallCompanion();
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setSearch(""); }, []);
@@ -98,6 +104,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
           accessibilityRole="button"
           accessibilityLabel={`Backends: ${status.text}`}
           onPress={() => setSheet({ kind: "backends" })}
+          hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
           style={({ pressed }) => [styles.backendsLink, pressed && styles.pressed]}
         >
           <Badge label={status.text} tone={status.tone} dot styles={styles} />
@@ -109,6 +116,20 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
         <Banner tone="danger" title="No terminal backend is reachable" styles={styles} theme={theme}
           action={<Button label="Backends" onPress={() => setSheet({ kind: "backends" })} styles={styles} />}>
           {data.connection.error}
+        </Banner>
+      ) : null}
+      {companionBanner ? (
+        <Banner tone="warning" title={companionBanner.title} styles={styles} theme={theme}
+          action={companionBanner.action && companionBanner.actionLabel ? (
+            <Button
+              kind={companionBanner.action === "replace" ? "destructive" : "primary"}
+              label={installCompanion.isPending ? "Installing…" : companionBanner.actionLabel}
+              disabled={installCompanion.isPending}
+              onPress={() => installCompanion.mutate(companionBanner.action!)}
+              styles={styles}
+            />
+          ) : undefined}>
+          {companionBanner.text}
         </Banner>
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}

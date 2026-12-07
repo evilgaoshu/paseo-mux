@@ -29,6 +29,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 }));
 
 vi.mock("../client/ui/hooks.js", () => ({
+  useInstallCompanion: () => ({ isPending: false, mutate: () => {} }),
   useOverview: () => mockOverviewState,
   useTick: () => 0,
 }));
@@ -140,35 +141,47 @@ beforeEach(() => {
 });
 
 describe("MuxOverviewScreen banners", () => {
-  it("never renders a top Pi companion banner for any companion state, while keeping companion props for PaneSheet and rows", async () => {
-    const states: CompanionStatus[] = [
-      { state: "missing", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
-      { state: "outdated", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
-      { state: "foreign", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
-      { state: "unknown" },
+  it("keeps the read-only (missing) companion notice off the overview, leaving it to rows and pane sheets", async () => {
+    for (const inputReady of [true, false, null]) {
+      const tree = await renderOverview({
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        companion: { state: "missing", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:t1", { inputReady })]),
+      });
+
+      expect(collectElements(tree, (el) => el.type === Banner)).toEqual([]);
+      const sheets = collectElements(tree, (el) => el.type === PaneSheet);
+      expect(sheets).toHaveLength(1);
+      expect(sheets[0]!.props?.companion).toBeTruthy();
+      const sections = collectElements(tree, (el) => el.type === WorkspaceSection);
+      expect(sections[0]!.props?.canEnablePiInput).toBe(true);
+    }
+  });
+
+  it("shows outdated, foreign and unknown companion notices on the overview unless a row offers Enable input", async () => {
+    const path = "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts";
+    const cases: Array<{ companion: CompanionStatus; title: string; agents: OverviewAgent[]; banner: boolean }> = [
+      { companion: { state: "outdated", path }, title: "The Pi input companion is outdated", agents: [piAgent("hc:t1", { inputReady: true })], banner: true },
+      { companion: { state: "outdated", path }, title: "The Pi input companion is outdated", agents: [], banner: true },
+      { companion: { state: "outdated", path }, title: "The Pi input companion is outdated", agents: [piAgent("hc:t1", { inputReady: false })], banner: false },
+      { companion: { state: "foreign", path }, title: "Another file is in the companion's place", agents: [piAgent("hc:t1", { inputReady: null })], banner: true },
+      { companion: { state: "foreign", path }, title: "Another file is in the companion's place", agents: [piAgent("hc:t1", { inputReady: false })], banner: false },
+      // No action, so no row offers Enable input: the overview banner is the only place it shows.
+      { companion: { state: "unknown" }, title: "Couldn't check the Pi input companion", agents: [piAgent("hc:t1", { inputReady: false })], banner: true },
     ];
 
-    for (const companion of states) {
-      for (const inputReady of [true, false]) {
-        const tree = await renderOverview({
-          connection: { status: "connected", version: "0.1.0", autoStarted: false },
-          piEnabled: true,
-          companion,
-          chatError: null,
-          workspaces: workspaceWith([piAgent("hc:t1", { inputReady })]),
-        });
-
-        const banners = collectElements(tree, (el) => el.type === Banner);
-        expect(banners).toEqual([]);
-
-        const sheets = collectElements(tree, (el) => el.type === PaneSheet);
-        expect(sheets).toHaveLength(1);
-        expect(sheets[0]!.props?.companion).toBeTruthy();
-
-        const sections = collectElements(tree, (el) => el.type === WorkspaceSection);
-        expect(sections).toHaveLength(1);
-        expect(sections[0]!.props?.canEnablePiInput).toBe(companion.state !== "unknown");
-      }
+    for (const { companion, title, agents, banner } of cases) {
+      const tree = await renderOverview({
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        companion,
+        chatError: null,
+        workspaces: workspaceWith(agents),
+      });
+      const titles = collectElements(tree, (el) => el.type === Banner).map((b) => b.props?.title);
+      expect(titles.includes(title), `${companion.state} with ${agents.length} agent(s)`).toBe(banner);
     }
   });
 
