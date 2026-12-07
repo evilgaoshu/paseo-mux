@@ -83,19 +83,30 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect(parsedQuota.weekly).toEqual({ usedPercent: 41.5, resetsAt: 1797100000 * 1000 });
     expect(typeof parsedQuota.updatedAt).toBe("string");
 
-    // Populate runtime state dirs under ~/.local/state/paseo-mux/*
-    for (const sub of ["hc-sessions", "tmux-sessions", "rex-sessions", "hooks"]) {
+    // Populate runtime state dirs under ~/.local/state/paseo-mux/* with known file patterns
+    const knownStateFixtures: Array<[string, string]> = [
+      ["hc-sessions", "addr-t1.json"],
+      ["tmux-sessions", "pane-1.json"],
+      ["rex-sessions", "block-b1.json"],
+      ["hooks", "pane-2.json"],
+      ["attachments", "12345678-1234-4234-8234-1234567890ab.png"],
+    ];
+    for (const [sub, fileName] of knownStateFixtures) {
       await mkdir(join(stateBase, sub), { recursive: true });
-      await writeFile(join(stateBase, sub, "sample.json"), '{"ok":true}\n');
+      await writeFile(join(stateBase, sub, fileName), '{"ok":true}\n');
     }
+    const agyQuotaPath = join(stateBase, "agy-quota.json");
+    await writeFile(agyQuotaPath, '{"updatedAt":"2026-01-01T00:00:00Z"}\n');
 
     // Dry-run uninstall touches NOTHING
     expect(runUninstallHooks(["--dry-run"], {}, fakeHome)).toBe(0);
     expect(existsSync(join(claudeDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(true);
     expect(existsSync(claudeStatusLinePath)).toBe(true);
     expect(existsSync(claudeQuotaPath)).toBe(true);
+    expect(existsSync(agyQuotaPath)).toBe(true);
     expect(existsSync(join(piDir, "extensions", "paseo-mux-pi-input.ts"))).toBe(true);
-    expect(existsSync(join(stateBase, "hc-sessions", "sample.json"))).toBe(true);
+    expect(existsSync(join(stateBase, "hc-sessions", "addr-t1.json"))).toBe(true);
+    expect(existsSync(join(stateBase, "attachments", "12345678-1234-4234-8234-1234567890ab.png"))).toBe(true);
 
     // Real unified uninstall
     expect(runUninstallHooks([], {}, fakeHome)).toBe(0);
@@ -108,9 +119,10 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect(existsSync(join(codexDir, "hooks.json"))).toBe(false);
     expect(existsSync(join(agyDir, "hooks.json"))).toBe(false);
 
-    // All generated scripts, extensions, empty subdirs, quota cache, and state dirs removed
+    // All generated scripts, extensions, empty subdirs, quota caches, attachments, and state dirs removed
     expect(existsSync(claudeStatusLinePath)).toBe(false);
     expect(existsSync(claudeQuotaPath)).toBe(false);
+    expect(existsSync(agyQuotaPath)).toBe(false);
     expect(existsSync(join(claudeDir, "hooks"))).toBe(false);
     expect(existsSync(join(codexDir, "hooks"))).toBe(false);
     expect(existsSync(join(agyDir, "hooks"))).toBe(false);
@@ -218,5 +230,60 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect((await stat(settingsPath)).mode & 0o777).toBe(0o600);
     expect((await lstat(join(stateBase, "claude-quota.json"))).isSymbolicLink()).toBe(true);
     expect(await readFile(outsideFile, "utf8")).toBe('{"precious":true}\n');
+  });
+
+  it("CLI uninstall preserves unrelated files in STATE_DIR, refuses $HOME//tmp, and never overwrites symlinked configs", async () => {
+    const fakeHome = join(dir, "home-guardrails");
+    const claudeDir = join(fakeHome, ".claude");
+    const codexDir = join(fakeHome, ".codex");
+    await mkdir(claudeDir, { recursive: true });
+    await mkdir(codexDir, { recursive: true });
+
+    // Symlinked Claude settings.json (Nix/Stow managed)
+    const managedTarget = join(dir, "nix-settings.json");
+    const managedContent = JSON.stringify({
+      theme: "dark",
+      hooks: {
+        SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: join(claudeDir, "hooks", "paseo-mux-tmux-session.sh") }] }],
+      },
+    }, null, 2) + "\n";
+    await writeFile(managedTarget, managedContent);
+    const claudeSettings = join(claudeDir, "settings.json");
+    await symlink(managedTarget, claudeSettings);
+
+    // Install must NOT clobber symlinked settings.json
+    expect(runInstallTmuxHooks(["--optional"], {}, fakeHome)).toBe(0);
+    expect((await lstat(claudeSettings)).isSymbolicLink()).toBe(true);
+    expect(await readFile(managedTarget, "utf8")).toBe(managedContent);
+
+    // Custom STATE_DIR containing both a known file and an unrelated file + nested subdir
+    const customState = join(dir, "custom-state");
+    await mkdir(join(customState, "nested"), { recursive: true });
+    await writeFile(join(customState, "pane-7.json"), "{}\n");
+    await writeFile(join(customState, "keep.txt"), "precious\n");
+    await writeFile(join(customState, "nested", "data.txt"), "nested-precious\n");
+
+    // Known-named file placed in $HOME must survive even if STATE_DIR=$HOME
+    await writeFile(join(fakeHome, "addr-t1.json"), "{}\n");
+
+    const env = {
+      PASEO_MUX_TMUX_STATE_DIR: customState,
+      PASEO_MUX_HC_STATE_DIR: fakeHome,
+      PASEO_MUX_REX_STATE_DIR: "/tmp",
+    };
+
+    expect(runUninstallHooks(["--optional"], env, fakeHome)).toBe(0);
+
+    // Known file in customState deleted; unrelated files & dir preserved
+    expect(existsSync(join(customState, "pane-7.json"))).toBe(false);
+    expect(await readFile(join(customState, "keep.txt"), "utf8")).toBe("precious\n");
+    expect(await readFile(join(customState, "nested", "data.txt"), "utf8")).toBe("nested-precious\n");
+
+    // $HOME refused completely
+    expect(existsSync(join(fakeHome, "addr-t1.json"))).toBe(true);
+
+    // Symlinked settings.json untouched by uninstall as well
+    expect((await lstat(claudeSettings)).isSymbolicLink()).toBe(true);
+    expect(await readFile(managedTarget, "utf8")).toBe(managedContent);
   });
 });

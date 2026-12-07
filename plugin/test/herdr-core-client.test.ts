@@ -779,6 +779,57 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       client.request("agent.start", { pane_id: "hc:t10", name: "paseo-dup", kind: "codex" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
   });
+
+  it("agent.start with pane_id rejects non-shell foreground, spoofed argv0, and null foreground before labeling or sending", async () => {
+    let fg: { pid: number; name: string; argv: string[]; cwd: string } | null = {
+      pid: 801,
+      name: "vim",
+      argv: ["vim", "README.md"],
+      cwd: "/repo",
+    };
+
+    fake
+      .on("terminal.get", () => ({
+        address: "t20",
+        pid: 800,
+        cwd: "/repo",
+        state: "live",
+        turn: 0,
+        labels: { "herdr.space": "repo", "herdr.tab": "main" },
+        status: null,
+        foreground: fg,
+      }))
+      .on("terminal.label", () => ({ ok: true }))
+      .on("terminal.send", () => ({ turn: 0, started: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+
+    // 1. Non-shell foreground (`vim`) -> rejected with agent_pane_busy, zero terminal.label / terminal.send calls
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t20", name: "paseo-1", kind: "claude" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+
+    // 2. Spoofed argv0 (`exec -a zsh python3`) -> kernel name is `python3`, rejected
+    fg = { pid: 802, name: "python3", argv: ["zsh", "-i"], cwd: "/repo" };
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t20", name: "paseo-2", kind: "claude" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+
+    // 3. Missing foreground (`null`) -> fail-closed, rejected
+    fg = null;
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t20", name: "paseo-3", kind: "claude" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+
+    // 4. Idle shell (`zsh`) -> allowed
+    fg = { pid: 800, name: "/bin/zsh", argv: ["-zsh"], cwd: "/repo" };
+    const started = await client.request("agent.start", { pane_id: "hc:t20", name: "paseo-4", kind: "claude" });
+    expect(started).toMatchObject({ type: "agent_started", agent: { pane_id: "hc:t20", name: "paseo-4" } });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+  });
 });
 
 describe("resolveHerdrCoreSocketPath", () => {

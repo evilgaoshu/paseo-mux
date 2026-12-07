@@ -1232,4 +1232,71 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     const after = await client.listPanes();
     expect(after.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-1", "rex:block:b-2"]);
   });
+
+  it("rejects in-place agent.start(pane_id) when foreground is not a recognized shell (non-shell, spoofed argv0, or missing process info)", async () => {
+    let processPayload: unknown = { child: { pid: 5000 }, foreground: { pid: 5001, name: "vim", argv0: "vim", cwd: "/repo" } };
+    const sentCalls: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "fg-check-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "send" || rest[0] === "send-key") sentCalls.push([...rest]);
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+        if (rest[0] === "window") {
+          return {
+            stdout: JSON.stringify({
+              windows: [{
+                window_id: "window:w-1",
+                label: "W",
+                focused_block_id: "block:b-1",
+                layers: [{ blocks: [{ block_id: "block:b-1", label: "sh", creator_name: "com.superlogical.terminal" }] }],
+              }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "process") return { stdout: JSON.stringify(processPayload), stderr: "" };
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("vim"), stderr: "" };
+          if (method === "program_status") return { stdout: "null", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    // 1. Non-shell foreground (`vim`) -> rejected, nothing typed
+    await expect(
+      client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "c1" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(sentCalls).toEqual([]);
+
+    // 2. Spoofed argv0 (`exec -a zsh vim`) -> kernel name is still `vim`, rejected
+    processPayload = { child: { pid: 5000 }, foreground: { pid: 5002, name: "vim", argv0: "zsh", cwd: "/repo" } };
+    await expect(
+      client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "c2" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(sentCalls).toEqual([]);
+
+    // 3. Missing/unreadable foreground process info -> fail-closed, rejected
+    processPayload = {};
+    await expect(
+      client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "c3" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(sentCalls).toEqual([]);
+
+    // 4. Idle login shell (`-zsh`) -> allowed and sends command + enter
+    processPayload = { child: { pid: 5000 }, foreground: { pid: 5000, name: "-zsh", argv0: "-zsh", cwd: "/repo" } };
+    const started = AgentStartedResultSchema.parse(
+      await client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "c4" }),
+    );
+    expect(started.agent.pane_id).toBe("rex:block:b-1");
+    expect(sentCalls.some((c) => c[0] === "send")).toBe(true);
+    expect(sentCalls.some((c) => c[0] === "send-key" && c.includes("enter"))).toBe(true);
+  });
 });

@@ -27,6 +27,7 @@ import type {
   WorkspaceListResult,
 } from "../backend/protocol.js";
 import { stripAnsi } from "../tmux/detect.js";
+import { isShellForeground } from "../shell.js";
 import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
   hcAttachArgs,
@@ -1019,8 +1020,8 @@ export class HerdrCoreClient implements PaneBackend {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
-      if (detectHcAgentKind(term, proc) !== null) {
-        throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is already running an agent`);
+      if (detectHcAgentKind(term, proc) !== null || !isShellForeground(proc)) {
+        throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
       }
 
       const agentName = params.name?.trim() || `${params.kind}-${addr}`;

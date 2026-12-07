@@ -1,9 +1,20 @@
-import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, LEGACY_HOOKS_ENTRY, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
-import { randomBytes } from "node:crypto";
+import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
+import {
+  cleanupStateDirs,
+  isManagedFile,
+  isPlainObject,
+  isSafeStateDir,
+  removeAgyHookConfig,
+  removeClaudeLikeHookConfig,
+  removeClaudeStatusLineConfig,
+  resolveDir,
+  tryRmdirIfEmpty,
+} from "../shared/uninstall-cleanup-core.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export { isSafeStateDir };
 export const DEFAULT_PLUGIN_ID = "paseo-mux";
 
 export interface UninstallCheckOptions {
@@ -22,21 +33,6 @@ export interface CleanupResult {
   removedFiles: string[];
   updatedConfigs: string[];
   removedStateDirs: string[];
-}
-
-function expandTilde(value: string, home: string): string {
-  if (value === "~") return home;
-  if (value.startsWith("~/")) return path.join(home, value.slice(2));
-  return value;
-}
-
-function resolveDir(configured: string | undefined, fallback: string, home: string): string {
-  const trimmed = typeof configured === "string" ? configured.trim() : "";
-  return trimmed ? path.resolve(home, expandTilde(trimmed, home)) : fallback;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -79,133 +75,6 @@ export function isPluginRemovedFromPaseoConfig(options: UninstallCheckOptions = 
   return true;
 }
 
-function existingFileMode(target: string, fallback: number): number {
-  try {
-    const stat = fs.lstatSync(target);
-    if (stat.isFile()) return stat.mode & 0o777;
-  } catch {
-    // Ignore missing file.
-  }
-  return fallback;
-}
-
-function writeAtomic(target: string, content: string, mode: number): void {
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, content, { flag: "wx", mode });
-    fs.renameSync(tmp, target);
-  } catch (error) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw error;
-  }
-}
-
-function tryRmdirIfEmpty(dirPath: string): void {
-  try { fs.rmdirSync(dirPath); } catch { /* ignore ENOENT / ENOTEMPTY / EACCES */ }
-}
-
-function isManagedFile(filePath: string, marker: string, prefixOnly = false): boolean {
-  try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile()) return false;
-    const text = fs.readFileSync(filePath, "utf8");
-    return prefixOnly ? text.startsWith(marker) : text.includes(marker);
-  } catch {
-    return false;
-  }
-}
-
-function removeClaudeLikeHookConfig(
-  configPath: string,
-  hookCommand: string,
-  eventKey: string,
-  removeIfEmpty: boolean,
-): boolean {
-  let raw: unknown;
-  try {
-    const stat = fs.lstatSync(configPath);
-    if (!stat.isFile()) return false;
-    raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!isPlainObject(raw) || !isPlainObject(raw.hooks) || !Array.isArray(raw.hooks[eventKey])) return false;
-
-  const before = raw.hooks[eventKey] as unknown[];
-  let changed = false;
-  const after: unknown[] = [];
-  for (const entry of before) {
-    if (isPlainObject(entry) && Array.isArray(entry.hooks)) {
-      const filteredHooks = entry.hooks.filter(
-        (hook) => !(isPlainObject(hook) && hook.command === hookCommand),
-      );
-      if (filteredHooks.length !== entry.hooks.length) {
-        changed = true;
-        if (filteredHooks.length > 0) after.push({ ...entry, hooks: filteredHooks });
-        continue;
-      }
-    }
-    after.push(entry);
-  }
-  if (!changed) return false;
-
-  const nextHooks: Record<string, unknown> = { ...raw.hooks };
-  if (after.length > 0) nextHooks[eventKey] = after;
-  else delete nextHooks[eventKey];
-
-  const next: Record<string, unknown> = { ...raw };
-  if (Object.keys(nextHooks).length > 0) next.hooks = nextHooks;
-  else delete next.hooks;
-
-  if (removeIfEmpty && Object.keys(next).length === 0) {
-    fs.rmSync(configPath, { force: true });
-  } else {
-    writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o644));
-  }
-  return true;
-}
-
-function removeAgyHookConfig(configPath: string): boolean {
-  let raw: unknown;
-  try {
-    const stat = fs.lstatSync(configPath);
-    if (!stat.isFile()) return false;
-    raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!isPlainObject(raw) || !Object.hasOwn(raw, LEGACY_HOOKS_ENTRY)) return false;
-  const next: Record<string, unknown> = { ...raw };
-  delete next[LEGACY_HOOKS_ENTRY];
-  if (Object.keys(next).length === 0) {
-    fs.rmSync(configPath, { force: true });
-  } else {
-    writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o644));
-  }
-  return true;
-}
-
-function removeClaudeStatusLineConfig(configPath: string, statusLineCommand: string): boolean {
-  let raw: unknown;
-  try {
-    const stat = fs.lstatSync(configPath);
-    if (!stat.isFile()) return false;
-    raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!isPlainObject(raw) || !isPlainObject(raw.statusLine)) return false;
-  const cmd = raw.statusLine.command;
-  if (typeof cmd !== "string" || (cmd !== statusLineCommand && !cmd.includes(CLAUDE_STATUSLINE_SCRIPT_NAME))) {
-    return false;
-  }
-  const next: Record<string, unknown> = { ...raw };
-  delete next.statusLine;
-  writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o600));
-  return true;
-}
-
 /**
  * Fast, synchronous, fail-closed in-process cleanup of paseo-mux managed hooks, Pi companion,
  * and state directories when Paseo removes the plugin (`paseo plugin remove paseo-mux`).
@@ -231,21 +100,21 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
     const piHook = path.join(piDir, "extensions", PI_HOOK_EXT_NAME);
     const piCompanion = path.join(piDir, "extensions", PI_COMPANION_NAME);
 
-    // 1. Remove paseo-mux entries from hook JSON configs (preserving existing user settings & file modes).
+    // 1. Remove paseo-mux entries from hook JSON configs (preserving existing user settings, file modes & symlinks).
     const configCleanups: Array<() => string | null> = [
       () => {
         const cfg = path.join(claudeDir, "settings.json");
-        const hookRemoved = removeClaudeLikeHookConfig(cfg, claudeHook, "SessionStart", false);
-        const statusRemoved = removeClaudeStatusLineConfig(cfg, claudeStatusLineScript);
+        const hookRemoved = removeClaudeLikeHookConfig(cfg, claudeHook, "SessionStart", { removeIfEmpty: false }) === "removed";
+        const statusRemoved = removeClaudeStatusLineConfig(cfg, claudeStatusLineScript) === "removed";
         return hookRemoved || statusRemoved ? cfg : null;
       },
       () => {
         const cfg = path.join(codexDir, "hooks.json");
-        return removeClaudeLikeHookConfig(cfg, codexHook, "SessionStart", true) ? cfg : null;
+        return removeClaudeLikeHookConfig(cfg, codexHook, "SessionStart", { removeIfEmpty: true }) === "removed" ? cfg : null;
       },
       () => {
         const cfg = path.join(agyDir, "hooks.json");
-        return removeAgyHookConfig(cfg) ? cfg : null;
+        return removeAgyHookConfig(cfg) === "removed" ? cfg : null;
       },
     ];
     for (const run of configCleanups) {
@@ -278,45 +147,10 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
       }
     }
 
-    // 3. Remove real (non-symlink) paseo-mux state files & directories.
-    const xdgState = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
-    const stateBase = path.join(xdgState, STATE_DIR_NAME);
-    for (const cacheName of ["claude-quota.json", "agy-quota.json"] as const) {
-      const cachePath = path.join(stateBase, cacheName);
-      try {
-        const stat = fs.lstatSync(cachePath);
-        if (stat.isFile()) {
-          fs.rmSync(cachePath, { force: true });
-          result.removedFiles.push(cachePath);
-        }
-      } catch {
-        // Ignore missing / inaccessible cache files.
-      }
-    }
-    const stateDirs = new Set<string>([
-      path.join(stateBase, "hc-sessions"),
-      path.join(stateBase, "tmux-sessions"),
-      path.join(stateBase, "rex-sessions"),
-      path.join(stateBase, "hooks"),
-      path.join(stateBase, "attachments"),
-    ]);
-    for (const key of ["PASEO_MUX_HC_STATE_DIR", "PASEO_MUX_TMUX_STATE_DIR", "PASEO_MUX_REX_STATE_DIR"] as const) {
-      const configured = env[key];
-      if (typeof configured === "string" && configured.trim()) {
-        stateDirs.add(path.resolve(home, expandTilde(configured.trim(), home)));
-      }
-    }
-    for (const dirPath of stateDirs) {
-      try {
-        const stat = fs.lstatSync(dirPath);
-        if (!stat.isDirectory()) continue;
-        fs.rmSync(dirPath, { recursive: true, force: true });
-        result.removedStateDirs.push(dirPath);
-      } catch {
-        // Ignore missing / inaccessible dirs.
-      }
-    }
-    tryRmdirIfEmpty(stateBase);
+    // 3. Remove only known paseo-mux state files from validated real directories, then rmdir if empty.
+    const stateCleanup = cleanupStateDirs({ env, home });
+    result.removedFiles.push(...stateCleanup.removedFiles);
+    result.removedStateDirs.push(...stateCleanup.removedStateDirs);
 
     result.cleaned = true;
     return result;

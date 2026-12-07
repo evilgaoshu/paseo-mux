@@ -7,6 +7,7 @@ import { main as runTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
 import {
   cleanupHooksIfPluginRemoved,
   isPluginRemovedFromPaseoConfig,
+  isSafeStateDir,
 } from "../server/uninstall-cleanup.js";
 
 const dirs: string[] = [];
@@ -183,5 +184,178 @@ describe("uninstall-cleanup", () => {
     expect(fs.existsSync(path.join(sb.stateBase, "hc-sessions"))).toBe(false);
     expect(fs.existsSync(path.join(sb.stateBase, "tmux-sessions"))).toBe(false);
     expect(fs.existsSync(sb.externalTarget)).toBe(true);
+  });
+
+  it("deletes ONLY known pattern files in STATE_DIR overrides and preserves unrelated files, subdirs, and symlink entries", () => {
+    const sb = makeSandbox();
+    fs.writeFileSync(
+      path.join(sb.paseoHome, "config.json"),
+      JSON.stringify({ version: 1, plugins: {} }),
+    );
+
+    const customTmuxDir = path.join(sb.root, "custom-tmux-state");
+    const customHcDir = path.join(sb.root, "custom-hc-state");
+    const customRexDir = path.join(sb.root, "custom-rex-state");
+    for (const d of [customTmuxDir, customHcDir, customRexDir]) fs.mkdirSync(d, { recursive: true });
+
+    // Known files that MUST be removed
+    const knownPane = path.join(customTmuxDir, "pane-42.json");
+    const knownAddr = path.join(customHcDir, "addr-t9.json");
+    const knownBlock = path.join(customRexDir, "block-b123.json");
+    fs.writeFileSync(knownPane, "{}\n");
+    fs.writeFileSync(knownAddr, "{}\n");
+    fs.writeFileSync(knownBlock, "{}\n");
+
+    // Unrelated files, nested subdirs, and symlink with a known filename that MUST be preserved
+    const unrelatedFile = path.join(customTmuxDir, "important-notes.txt");
+    const unrelatedJson = path.join(customTmuxDir, "sample.json");
+    const nestedDir = path.join(customTmuxDir, "precious-subdir");
+    const nestedFile = path.join(nestedDir, "keep.txt");
+    const externalPrecious = path.join(sb.root, "outside-precious.json");
+    const symlinkKnownName = path.join(customTmuxDir, "pane-99.json");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(unrelatedFile, "do not delete\n");
+    fs.writeFileSync(unrelatedJson, '{"keep":true}\n');
+    fs.writeFileSync(nestedFile, "nested data\n");
+    fs.writeFileSync(externalPrecious, '{"precious":true}\n');
+    fs.symlinkSync(externalPrecious, symlinkKnownName);
+
+    // Attachments dir: known UUID image removed, unknown user file preserved
+    const attachmentsDir = path.join(sb.stateBase, "attachments");
+    fs.mkdirSync(attachmentsDir, { recursive: true });
+    const knownAttach = path.join(attachmentsDir, "12345678-1234-4234-8234-1234567890ab.png");
+    const unknownAttach = path.join(attachmentsDir, "family-photo.png");
+    fs.writeFileSync(knownAttach, "png");
+    fs.writeFileSync(unknownAttach, "precious-photo");
+
+    // Known quota caches removed, unknown file in stateBase preserved
+    const agyQuota = path.join(sb.stateBase, "agy-quota.json");
+    const unknownStateBase = path.join(sb.stateBase, "user-note.txt");
+    fs.writeFileSync(agyQuota, "{}\n");
+    fs.writeFileSync(unknownStateBase, "keep me\n");
+
+    const env = {
+      ...sb.env,
+      PASEO_MUX_TMUX_STATE_DIR: customTmuxDir,
+      PASEO_MUX_HC_STATE_DIR: customHcDir,
+      PASEO_MUX_REX_STATE_DIR: customRexDir,
+    };
+
+    const res = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env, home: sb.home });
+    expect(res.cleaned).toBe(true);
+
+    // Known files removed
+    expect(fs.existsSync(knownPane)).toBe(false);
+    expect(fs.existsSync(knownAddr)).toBe(false);
+    expect(fs.existsSync(knownBlock)).toBe(false);
+    expect(fs.existsSync(knownAttach)).toBe(false);
+    expect(fs.existsSync(agyQuota)).toBe(false);
+
+    // Empty state dirs removed via rmdir
+    expect(fs.existsSync(customHcDir)).toBe(false);
+    expect(fs.existsSync(customRexDir)).toBe(false);
+
+    // Non-empty dirs & all unrelated files/subdirs/symlinks preserved intact
+    expect(fs.existsSync(customTmuxDir)).toBe(true);
+    expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("do not delete\n");
+    expect(fs.readFileSync(unrelatedJson, "utf8")).toBe('{"keep":true}\n');
+    expect(fs.readFileSync(nestedFile, "utf8")).toBe("nested data\n");
+    expect(fs.lstatSync(symlinkKnownName).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(externalPrecious, "utf8")).toBe('{"precious":true}\n');
+    expect(fs.readFileSync(unknownAttach, "utf8")).toBe("precious-photo");
+    expect(fs.readFileSync(unknownStateBase, "utf8")).toBe("keep me\n");
+  });
+
+  it("refuses dangerous or shallow STATE_DIR paths ($HOME, /, /tmp, XDG_STATE_HOME, shallow dirs, symlinked dirs)", () => {
+    const sb = makeSandbox();
+    fs.writeFileSync(
+      path.join(sb.paseoHome, "config.json"),
+      JSON.stringify({ version: 1, plugins: {} }),
+    );
+
+    // Even a file matching a known pattern inside $HOME must NEVER be deleted when STATE_DIR=$HOME
+    const homeKnownNamed = path.join(sb.home, "pane-1.json");
+    const homeUserFile = path.join(sb.home, "important.txt");
+    fs.writeFileSync(homeKnownNamed, "{}\n");
+    fs.writeFileSync(homeUserFile, "keep\n");
+
+    const env = {
+      ...sb.env,
+      PASEO_MUX_TMUX_STATE_DIR: sb.home,
+      PASEO_MUX_HC_STATE_DIR: "/tmp",
+      PASEO_MUX_REX_STATE_DIR: "/",
+    };
+
+    const res = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env, home: sb.home });
+    expect(res.cleaned).toBe(true);
+    expect(fs.existsSync(sb.home)).toBe(true);
+    expect(fs.existsSync(homeKnownNamed)).toBe(true);
+    expect(fs.existsSync(homeUserFile)).toBe(true);
+
+    // Direct guardrail unit assertions
+    const checkOpts = { home: sb.home, env: sb.env };
+    expect(isSafeStateDir("/", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir(sb.home, checkOpts).safe).toBe(false);
+    expect(isSafeStateDir("~", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir("/tmp", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir("/var/tmp", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir(sb.root, checkOpts).safe).toBe(false); // ancestor of sb.home
+    expect(isSafeStateDir(path.join(sb.home, ".local", "state"), checkOpts).safe).toBe(false);
+    expect(isSafeStateDir(path.join(sb.home, ".local"), checkOpts).safe).toBe(false);
+    expect(isSafeStateDir(path.join(sb.home, ".config"), checkOpts).safe).toBe(false);
+    expect(isSafeStateDir("/usr/local", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir("/etc", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir("/home/other", checkOpts).safe).toBe(false);
+    expect(isSafeStateDir(path.join(sb.stateBase, "hooks"), checkOpts).safe).toBe(false); // symlink
+    // Symlinked parent whose realpath resolves to $HOME must also be rejected
+    const parentAlias = path.join(sb.root, "parent-alias");
+    fs.symlinkSync(sb.root, parentAlias);
+    expect(isSafeStateDir(path.join(parentAlias, "home"), checkOpts).safe).toBe(false);
+    expect(isSafeStateDir(path.join(sb.stateBase, "tmux-sessions"), checkOpts).safe).toBe(true);
+  });
+
+  it("removes stale hook entries after $HOME move while skipping symlinked config files", () => {
+    const sb = makeSandbox();
+    fs.writeFileSync(
+      path.join(sb.paseoHome, "config.json"),
+      JSON.stringify({ version: 1, plugins: {} }),
+    );
+
+    // Simulate moved $HOME in Claude settings.json (old absolute path ending in paseo-mux-tmux-session.sh)
+    const movedClaudeConfig = {
+      theme: "dark",
+      hooks: {
+        SessionStart: [
+          { matcher: "startup", hooks: [{ type: "command", command: "/old/home/.claude/hooks/paseo-mux-tmux-session.sh" }] },
+          { matcher: "startup", hooks: [{ type: "command", command: "/usr/local/bin/user-hook.sh" }] },
+        ],
+      },
+    };
+    fs.writeFileSync(sb.claudeSettings, `${JSON.stringify(movedClaudeConfig, null, 2)}\n`, { mode: 0o600 });
+
+    // Replace codex hooks.json with a symlink (e.g. Nix/Stow managed config)
+    const nixStoreHooks = path.join(sb.root, "nix-codex-hooks.json");
+    const originalCodexText = fs.readFileSync(sb.codexHooksJson, "utf8");
+    fs.writeFileSync(nixStoreHooks, originalCodexText);
+    fs.rmSync(sb.codexHooksJson);
+    fs.symlinkSync(nixStoreHooks, sb.codexHooksJson);
+
+    const res = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
+    expect(res.cleaned).toBe(true);
+
+    // Stale moved hook removed while user hook preserved
+    const afterClaude = JSON.parse(fs.readFileSync(sb.claudeSettings, "utf8"));
+    expect(afterClaude).toEqual({
+      theme: "dark",
+      hooks: {
+        SessionStart: [
+          { matcher: "startup", hooks: [{ type: "command", command: "/usr/local/bin/user-hook.sh" }] },
+        ],
+      },
+    });
+
+    // Symlinked codex hooks.json untouched
+    expect(fs.lstatSync(sb.codexHooksJson).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(nixStoreHooks, "utf8")).toBe(originalCodexText);
   });
 });
