@@ -3,20 +3,24 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
 import {
+  availableBackends,
   availableHosts,
+  backendCounts,
   backendSummary,
   blockedAgents,
   filterCounts,
   flattenOverview,
   hostCounts,
   LOCAL_HOST,
+  matchesBackend,
   matchesHost,
   PANE_FILTERS,
   paneSections,
   workspaceMachines,
+  type BackendFilter,
   type FlatAgent,
   type HostFilter,
   type PaneFilter,
@@ -48,6 +52,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
 
   const [filter, setFilter] = useState<PaneFilter>("all");
   const [hostFilter, setHostFilter] = useState<HostFilter>("all");
+  const [backendFilter, setBackendFilter] = useState<BackendFilter>("all");
   const [search, setSearch] = useState("");
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -60,10 +65,17 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const hosts = useMemo(() => availableHosts(workspaces), [workspaces]);
   const activeHost: HostFilter = hostFilter === "all" || hosts.includes(hostFilter) ? hostFilter : "all";
   const multiHost = hosts.length > 1;
-  const hostScopedItems = useMemo(() => items.filter((item) => matchesHost(item.agent, activeHost)), [items, activeHost]);
-  const counts = useMemo(() => filterCounts(hostScopedItems), [hostScopedItems]);
-  const perHostCounts = useMemo(() => hostCounts(workspaces, hosts, filter), [workspaces, hosts, filter]);
-  const sections = useMemo(() => paneSections(workspaces, filter, search, activeHost), [workspaces, filter, search, activeHost]);
+  const backends = useMemo(() => availableBackends(workspaces, data?.backends), [workspaces, data?.backends]);
+  const activeBackend: BackendFilter = backendFilter === "all" || backends.includes(backendFilter) ? backendFilter : "all";
+  const multiBackend = backends.length > 1;
+  const scopedItems = useMemo(
+    () => items.filter((item) => matchesHost(item.agent, activeHost) && matchesBackend(item.agent, activeBackend, item.workspace)),
+    [items, activeHost, activeBackend],
+  );
+  const counts = useMemo(() => filterCounts(scopedItems), [scopedItems]);
+  const perHostCounts = useMemo(() => hostCounts(workspaces, hosts, filter, activeBackend), [workspaces, hosts, filter, activeBackend]);
+  const perBackendCounts = useMemo(() => backendCounts(workspaces, backends, filter, activeHost), [workspaces, backends, filter, activeHost]);
+  const sections = useMemo(() => paneSections(workspaces, filter, search, activeHost, activeBackend), [workspaces, filter, search, activeHost, activeBackend]);
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({ id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd, remoteMachines: workspaceMachines(workspace) })),
@@ -93,7 +105,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const installCompanion = useInstallCompanion();
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
-  const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setSearch(""); }, []);
+  const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
@@ -134,7 +146,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
       {data?.chatError ? <Banner tone="warning" styles={styles} theme={theme}>{`Couldn't check which agents already have a Paseo chat: ${data.chatError}`}</Banner> : null}
       {blocked.length > 0 && filter !== "blocked" ? (
         <Banner tone="warning" title={blocked.length === 1 ? "1 agent needs you" : `${blocked.length} agents need you`} styles={styles} theme={theme}
-          action={<Button label="Show" onPress={() => { setFilter("blocked"); setHostFilter("all"); }} styles={styles} />}>
+          action={<Button label="Show" onPress={() => { setFilter("blocked"); setHostFilter("all"); setBackendFilter("all"); }} styles={styles} />}>
           {blocked.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (blocked.length > 3 ? ", …" : "")}
         </Banner>
       ) : null}
@@ -189,6 +201,33 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
                   />
                 );
               })}
+            </View>
+          ) : null}
+          {multiBackend ? (
+            <View style={styles.filterRow} accessibilityRole="tablist">
+              <Text style={styles.filterLabel}>Backend</Text>
+              <Chip
+                key="all"
+                label="All"
+                count={perBackendCounts.all ?? 0}
+                selected={activeBackend === "all"}
+                shape="rect"
+                onPress={() => setBackendFilter("all")}
+                styles={styles}
+                theme={theme}
+              />
+              {backends.map((backend) => (
+                <Chip
+                  key={backend}
+                  label={backendLabel(backend)}
+                  count={perBackendCounts[backend] ?? 0}
+                  selected={activeBackend === backend}
+                  shape="rect"
+                  onPress={() => setBackendFilter(backend)}
+                  styles={styles}
+                  theme={theme}
+                />
+              ))}
             </View>
           ) : null}
         </View>

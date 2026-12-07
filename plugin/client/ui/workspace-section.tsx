@@ -28,7 +28,7 @@ export function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput =
   const copyText = useCopyText();
   const { workspace, items, hiddenTerminals, remoteMachines, hosts } = section;
   const name = workspaceText(workspace);
-  const backend = backendOf({ workspaceId: workspace.id });
+  const backend = backendOf({ backend: workspace.backend, workspaceId: workspace.id });
   // A workspace with a local pane is badged local, naming its remote machines too: "local, homelab".
   const isRemote = !hosts.includes(LOCAL_HOST);
   const machines = remoteMachines.join(", ");
