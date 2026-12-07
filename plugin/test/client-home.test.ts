@@ -269,7 +269,7 @@ describe("The backend home buttons", () => {
     let observer!: { snapshot(input: any): void; update(input: any): void };
     const subscribe = vi.fn((value: typeof observer) => { observer = value; });
     const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    const rpc = vi.fn(async () => ({ reconnected: [], skipped: [] }));
+    const rpc = vi.fn(async (_def?: { name?: string }, _input?: unknown) => ({ reconnected: [], skipped: [] }));
     const buttons: { remove: ReturnType<typeof vi.fn>; input: any }[] = [];
     const addComposerPill = vi.fn((input: any) => {
       const remove = vi.fn();
@@ -337,17 +337,11 @@ describe("The backend home buttons", () => {
     h.cleanup();
   });
 
-  it("shows a manual-only Quota composer pill on mux-agy chats, guards against double-tap, and never auto-invokes refresh", async () => {
+  it("does not register a standalone Quota composer pill on mux-agy chats and never auto-invokes quota refresh", async () => {
     let observer!: { snapshot(input: any): void; update(input: any): void };
     const subscribe = vi.fn((value: typeof observer) => { observer = value; });
     const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    let resolveQuota!: (value: unknown) => void;
-    const rpc = vi.fn((def: { name: string }) => {
-      if (def.name === "mux.quota.refresh-agy") {
-        return new Promise((resolve) => { resolveQuota = resolve; });
-      }
-      return Promise.resolve({ reconnected: [], skipped: [] });
-    });
+    const rpc = vi.fn(async (_def?: { name?: string }, _input?: unknown) => ({ reconnected: [], skipped: [] }));
     const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
     const addComposerPill = vi.fn((input: any) => {
       const remove = vi.fn();
@@ -366,60 +360,13 @@ describe("The backend home buttons", () => {
       pageInfo: { hasMore: false, nextCursor: null },
     });
 
-    // Only mux-agy gets the Quota pill, registered right after the backend (BEFORE mux-model so it stays visible on mobile), and never auto-invoked!
+    // Quota lives inside Paseo's Context Window metrics, not as a standalone composer pill.
     expect(buttons.filter((b) => b.input.agentId === "agy-1").map((b) => b.input.id)).toEqual([
       "mux-home",
-      "mux-quota",
       "mux-model",
     ]);
-    const quotaButtons = buttons.filter((b) => b.input.id === "mux-quota");
-    expect(quotaButtons).toHaveLength(1);
-    expect(quotaButtons[0]!.input).toMatchObject({
-      agentId: "agy-1",
-      button: { label: "Quota", icon: "Gauge", title: "Refresh Antigravity quota" },
-    });
-    expect(rpc.mock.calls.some((call) => call[0]?.name === "mux.quota.refresh-agy")).toBe(false);
-
-    // Double-tapping while in-flight fires exactly ONE RPC call without mutating button.update mid-press
-    const firstTap = quotaButtons[0]!.input.button.behavior.onPress();
-    const secondTap = quotaButtons[0]!.input.button.behavior.onPress();
-    expect(rpc.mock.calls.filter((call) => call[0]?.name === "mux.quota.refresh-agy")).toHaveLength(1);
-    expect(quotaButtons[0]!.update).not.toHaveBeenCalled();
-
-    resolveQuota({ fiveHour: { usedPercent: 18 } });
-    await Promise.all([firstTap, secondTap]);
-
-    // Rejected RPC propagates so Paseo displays a native error toast, while still releasing the in-flight guard
-    rpc.mockRejectedValueOnce(new Error("Quota was refreshed recently; wait 45s before refreshing again."));
-    await expect(quotaButtons[0]!.input.button.behavior.onPress()).rejects.toThrow(/wait 45s/i);
-
-    // Archiving removes the Quota pill cleanly
-    observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("agy-1", { provider: "mux-agy", archivedAt: "today" }) } });
-    expect(quotaButtons[0]!.remove).toHaveBeenCalledOnce();
-    cleanup();
-  });
-
-  it("Quota composer pill throws an explicit error when client.rpc is unavailable instead of returning silently", async () => {
-    let observer!: { snapshot(input: any): void; update(input: any): void };
-    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
-    const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
-    const addComposerPill = vi.fn((input: any) => {
-      const remove = vi.fn();
-      const update = vi.fn();
-      buttons.push({ input, remove, update });
-      return { update, remove };
-    });
-    const cleanup = registerMuxHome({ paseo: { agents: { list } }, addComposerPill, openScreen: vi.fn() } as never);
-    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
-
-    observer.snapshot({
-      entries: [{ agent: agent("agy-2", { provider: "mux-agy" }) }],
-      pageInfo: { hasMore: false, nextCursor: null },
-    });
-
-    const quotaPill = buttons.find((b) => b.input.id === "mux-quota")!;
-    await expect(quotaPill.input.button.behavior.onPress()).rejects.toThrow(/Quota refresh RPC is unavailable/i);
+    expect(buttons.some((b) => b.input.id === "mux-quota")).toBe(false);
+    expect(rpc.mock.calls.some((call) => (call[0] as { name?: string } | undefined)?.name === "mux.quota.refresh-agy")).toBe(false);
     cleanup();
   });
 });

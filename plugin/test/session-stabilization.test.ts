@@ -220,6 +220,7 @@ it("does not mark recovery ready before delayed validation and transcript reconc
   let wake: (() => void) | undefined;
   let closed = false;
   const { session, events, delivered } = await setup({
+    connectivityNoticeDelayMs: 0,
     listAgents: async () => { if (block) await gate; return [native]; },
     subscribe: async () => ({
       [Symbol.asyncIterator]: async function* () {

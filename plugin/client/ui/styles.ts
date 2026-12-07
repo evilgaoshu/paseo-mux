@@ -107,9 +107,9 @@ export function useStyles(theme: Theme, compact: boolean) {
         fontSize: 14,
       },
 
-      // Filter chips (unified full-pill geometry across Status, Host, and sheet pickers)
+      // Filter chips (unified full-pill geometry across Status, Host, Backend, and sheet pickers)
       filterRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "wrap" as const },
-      filterLabel: { color: c.foregroundMuted, fontSize: 12, width: 44, flexShrink: 0 },
+      filterLabel: { color: c.foregroundMuted, fontSize: 12, width: 56, flexShrink: 0 },
       chip: { ...pill, backgroundColor: c.surface1, borderColor: p.borderControl },
       chipOn: { ...pill, backgroundColor: p.accentTint, borderColor: "transparent" },
       chipText: { color: c.foregroundMuted, fontSize: 13, fontWeight: "400" as const },

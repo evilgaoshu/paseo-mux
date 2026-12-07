@@ -1,5 +1,5 @@
 import type { PluginClientContext, PluginButtonRegistration } from "@getpaseo/plugin/client";
-import { muxChatReconnectRpc, muxQuotaRefreshAgyRpc } from "../shared/rpc.js";
+import { muxChatReconnectRpc } from "../shared/rpc.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
@@ -25,8 +25,6 @@ export function registerMuxHome(client: PluginClientContext): () => void {
   const pills = new Map<string, { workspaceId: string; button: PluginButtonRegistration }>();
   const reconnectPills = new Map<string, { workspaceId: string; button: PluginButtonRegistration }>();
   const modelPills = new Map<string, { workspaceId: string; label: string; button: PluginButtonRegistration }>();
-  const quotaPills = new Map<string, { workspaceId: string; button: PluginButtonRegistration }>();
-  let quotaRefreshing = false;
   const removeReconnect = (agentId: string) => {
     reconnectPills.get(agentId)?.button.remove();
     reconnectPills.delete(agentId);
@@ -35,34 +33,16 @@ export function registerMuxHome(client: PluginClientContext): () => void {
     modelPills.get(agentId)?.button.remove();
     modelPills.delete(agentId);
   };
-  const removeQuota = (agentId: string) => {
-    quotaPills.get(agentId)?.button.remove();
-    quotaPills.delete(agentId);
-  };
   const remove = (agentId: string) => {
     pills.get(agentId)?.button.remove();
     pills.delete(agentId);
     removeReconnect(agentId);
     removeModel(agentId);
-    removeQuota(agentId);
   };
   const clear = () => {
     for (const agentId of pills.keys()) remove(agentId);
     for (const agentId of reconnectPills.keys()) removeReconnect(agentId);
     for (const agentId of modelPills.keys()) removeModel(agentId);
-    for (const agentId of quotaPills.keys()) removeQuota(agentId);
-  };
-  const triggerQuotaRefresh = async (): Promise<void> => {
-    if (lifetime.signal.aborted || quotaRefreshing) return;
-    if (typeof client.rpc !== "function") {
-      throw new Error("Quota refresh RPC is unavailable on this client.");
-    }
-    quotaRefreshing = true;
-    try {
-      await client.rpc(muxQuotaRefreshAgyRpc, {});
-    } finally {
-      quotaRefreshing = false;
-    }
   };
   const triggerReconnect = (agentId?: string, force = false) => {
     if (lifetime.signal.aborted) return;
@@ -109,27 +89,6 @@ export function registerMuxHome(client: PluginClientContext): () => void {
           },
         }),
       });
-    }
-    if (agent.provider === "mux-agy") {
-      if (quotaPills.get(agent.id)?.workspaceId !== agent.workspaceId) {
-        removeQuota(agent.id);
-        quotaPills.set(agent.id, {
-          workspaceId: agent.workspaceId,
-          button: client.addComposerPill({
-            id: "mux-quota",
-            workspaceId: agent.workspaceId,
-            agentId: agent.id,
-            button: {
-              title: "Refresh Antigravity quota",
-              icon: "Gauge",
-              label: "Quota",
-              behavior: { kind: "action", onPress: triggerQuotaRefresh },
-            },
-          }),
-        });
-      }
-    } else {
-      removeQuota(agent.id);
     }
     const modelLabel = formatRuntimeModelBadge(agent.runtimeInfo);
     if (modelLabel) {

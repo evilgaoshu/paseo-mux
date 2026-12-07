@@ -35,6 +35,15 @@ export default function contribute(client: PluginClientContext) {
       context: "global",
       onSelect: ({ openSettings }) => openSettings("mux"),
     }),
+    client.addCommandCenterItem({
+      id: "mux-refresh-agy-quota",
+      title: "Refresh Antigravity quota",
+      icon: "Gauge",
+      keywords: ["mux", "quota", "usage", "antigravity", "agy", "limit", "refresh"],
+      context: "global",
+      // Opens the Backends sheet, which runs the refresh and shows its result or error (the command center has no toast).
+      onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID, params: { sheet: "backends", refreshQuota: String(Date.now()) } }),
+    }),
   ];
   return () => {
     for (const cleanup of cleanups) cleanup();

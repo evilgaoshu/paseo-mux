@@ -1354,12 +1354,13 @@ export class HerdrCoreClient implements PaneBackend {
                 if (matchesSubscription(ev, subscriptions)) yield ev;
               }
             }
-          } catch {
+          } catch (error) {
             destroySocket();
             if (closed) return;
             if (!disconnected) {
               disconnected = true;
-              yield { event: "observer.disconnected", data: undefined };
+              const reason = error instanceof Error ? error.message : String(error);
+              yield { event: "observer.disconnected", data: reason ? { reason } : undefined };
             }
             attempt++;
             const delay = Math.min(self.reconnectBaseDelayMs * 2 ** (attempt - 1), self.reconnectMaxDelayMs);
