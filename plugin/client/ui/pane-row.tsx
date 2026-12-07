@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/react-native";
+import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { agentLabel, errorMessage, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";

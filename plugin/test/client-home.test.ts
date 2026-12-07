@@ -3,6 +3,12 @@ import { bindMuxChat, createMuxTerminal, launchMuxAgent, openMuxTerminal, openNe
 import { availableLaunchAgents } from "../client/helpers.js";
 import { registerMuxHome } from "../client/home.js";
 import { createPaseoApi } from "@getpaseo/client";
+import type { PluginPaseoApi } from "@getpaseo/plugin/client";
+
+/** The real Paseo API over a fake daemon client, typed as the API a plugin gets from the host. */
+function fakePaseo(daemon: Record<string, unknown>): PluginPaseoApi & { dispose(): Promise<void> } {
+  return createPaseoApi({ getLastServerInfoMessage: () => null, ...daemon } as never) as never;
+}
 
 describe("createMuxTerminal", () => {
   const pane = { label: "proj", paneId: "w9:p1", terminalId: "t-9", cwd: "/repo" };
@@ -129,7 +135,7 @@ describe("launchMuxAgent & availableLaunchAgents", () => {
   it("launches the selected agent provider in Paseo via workspace.agents.create without muxBind, expanding ~ and validating folder", async () => {
     const createAgent = vi.fn(async () => ({ id: "chat-launched-1" }));
     const openProject = vi.fn(async (cwd: string) => ({ workspace: { id: "ws-launch", workspaceDirectory: cwd } }));
-    const paseo = createPaseoApi({ openProject, createAgent } as never);
+    const paseo = fakePaseo({ openProject, createAgent });
     try {
       const res = await launchMuxAgent(paseo, " ~/repo ", "mux-claude", {
         resolve: async (q) => (q === "~/repo" ? "/home/alice/repo" : null),
@@ -163,7 +169,7 @@ describe("bindMuxChat", () => {
     const createAgent = vi.fn(async () => ({ id: "chat-2" }));
     const openProject = vi.fn(async () => ({ workspace: { id: "folder-workspace", workspaceDirectory: "/repo" } }));
     const ready = vi.fn(async () => ({ flushed: 1 }));
-    const paseo = createPaseoApi({ openProject, createAgent } as never);
+    const paseo = fakePaseo({ openProject, createAgent });
     try {
       expect(await bindMuxChat(paseo, ready, agent, "Fix tests")).toBe("chat-2");
       expect(createAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -177,10 +183,10 @@ describe("bindMuxChat", () => {
   });
 
   it("still opens the chat when the history request fails, and refuses an agent without a provider", async () => {
-    const paseo = createPaseoApi({
+    const paseo = fakePaseo({
       openProject: async () => ({ workspace: { id: "w", workspaceDirectory: "/repo" } }),
       createAgent: async () => ({ id: "chat-3" }),
-    } as never);
+    });
     try {
       expect(await bindMuxChat(paseo, async () => { throw new Error("offline"); }, agent, "x")).toBe("chat-3");
       await expect(bindMuxChat(paseo, async () => ({}), { ...agent, provider: null }, "x")).rejects.toThrow(/can't be opened/);
