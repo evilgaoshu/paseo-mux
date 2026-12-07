@@ -1,7 +1,7 @@
 import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
 import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { isAgyProcess } from "../harness/agy/adapter.js";
 import { isClaudeProcess } from "../harness/claude/adapter.js";
@@ -40,7 +40,7 @@ import {
   toHcTabId,
   toHcWorkspaceId,
 } from "./ids.js";
-import { resolveHcSessionRef, type HcSessionResolveOptions } from "./session-resolve.js";
+import { hcCoreStateDir, resolveHcSessionRef, type HcSessionResolveOptions } from "./session-resolve.js";
 
 export {
   hcAttachArgs,
@@ -222,18 +222,37 @@ interface JsonRpcResponse {
   params?: Record<string, unknown>;
 }
 
-/** Resolve the `herdr-core` Unix socket path: `opts.socketPath` > `HC_SOCKET` > `${XDG_RUNTIME_DIR || tmpdir()}/herdr-core/${session}.sock`. */
+function expandHomePrefix(value: string, home: string): string {
+  return value.startsWith("~/") ? join(home, value.slice(2)) : value;
+}
+
+/**
+ * Resolve the `herdr-core` Unix socket path matching `hc`'s own precedence:
+ * `opts.socketPath` > `HC_SOCKET` > `${XDG_RUNTIME_DIR}/herdr-core/${session}.sock` >
+ * `${XDG_STATE_HOME || ~/.local/state}/herdr-core/${session}/${session}.sock`
+ * (the state-dir layout used on macOS and whenever `XDG_RUNTIME_DIR` is unset).
+ */
 export function resolveHerdrCoreSocketPath(opts: {
   socketPath?: string;
   session?: string;
+  stateDir?: string;
+  home?: string;
   env?: Readonly<Record<string, string | undefined>>;
 } = {}): string {
-  if (opts.socketPath?.trim()) return opts.socketPath.trim();
+  const home = opts.home ?? homedir();
+  if (opts.socketPath?.trim()) return expandHomePrefix(opts.socketPath.trim(), home);
   const env = opts.env ?? process.env;
-  if (env.HC_SOCKET?.trim()) return env.HC_SOCKET.trim();
-  const runtimeDir = env.XDG_RUNTIME_DIR?.trim() || tmpdir();
+  if (env.HC_SOCKET?.trim()) return expandHomePrefix(env.HC_SOCKET.trim(), home);
   const session = opts.session?.trim() || env.HC_SESSION?.trim() || "default";
-  return join(runtimeDir, "herdr-core", `${session}.sock`);
+  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
+  if (runtimeDir) return join(expandHomePrefix(runtimeDir, home), "herdr-core", `${session}.sock`);
+  const stateDir = hcCoreStateDir({
+    hcStateDir: opts.stateDir,
+    home,
+    env,
+    session,
+  });
+  return join(stateDir, `${session}.sock`);
 }
 
 async function defaultResolveTty(pid: number): Promise<string | null> {
@@ -428,6 +447,8 @@ export class HerdrCoreClient implements PaneBackend {
     this.socketPath = resolveHerdrCoreSocketPath({
       socketPath: options.socketPath,
       session: options.session,
+      stateDir: options.stateDir,
+      home,
       env,
     });
     this.bin = options.bin ?? "herdr-core";

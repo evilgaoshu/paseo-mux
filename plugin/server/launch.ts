@@ -77,6 +77,12 @@ const POLL_MS = 150;
 const BUSY_RETRY_MS = 150;
 const BUSY_WINDOW_MS = 2_000;
 const GHOST_MS = 1_500;
+/**
+ * Grace period after pane creation before an idle shell is treated as a ghost exit.
+ * Newly created panes start an interactive shell whose rc files (e.g. zsh + oh-my-zsh / p10k)
+ * can take several seconds to finish before reading the queued launch command.
+ */
+const SHELL_INIT_GRACE_MS = 8_000;
 const UNREACHABLE_MS = 5_000;
 const MAX_NAMES = 3;
 const PANE_TAIL_LINES = 5;
@@ -404,7 +410,7 @@ export async function launchAgent(
           if (!idle) ghostSince = null;
           else {
             ghostSince ??= tick;
-            if (now() - ghostSince >= GHOST_MS) {
+            if (now() - ghostSince >= GHOST_MS && now() - paneCreatedAt >= SHELL_INIT_GRACE_MS) {
               throw await exitedError(`${kind} exited right after starting`);
             }
           }
