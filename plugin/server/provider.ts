@@ -23,7 +23,6 @@ import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PermissionResponder } from "./host.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import type { ShellGate } from "../shared/settings.js";
 
 export interface ProviderHooks {
   /** Factory for the backend client (the composite herdr-core + Rex + tmux backend in production). */
@@ -41,12 +40,8 @@ export interface ProviderHooks {
   bindHistoryDelayMs?: number;
   /** Shared with the management RPCs so `mux.chat.ready` can flush a bound chat's history. */
   boundSessions?: BoundSessions;
-  /** Shared with the management RPCs so `mux.chat.allow-shell` can reach an open conversation. */
+  /** Shared with the management RPCs so they can reach an open conversation by its Paseo agent id. */
   openSessions?: OpenSessions;
-  /** The plugin's `allowShell` gate (default off): the enable epoch the settings UI stored when it last moved the switch on, or null while closed. Absent = closed. Rejects when the setting cannot be read. */
-  shellEpoch?: () => Promise<number | null>;
-  /** Synchronous, subscription-fed view of {@link shellEpoch}; null = read and closed, `"unknown"` = not read yet or unreadable. */
-  shellEpochNow?: () => ShellGate;
   /** The Paseo API handle captured from a lifecycle hook (null until one has fired). */
   getPaseo?: () => PermissionResponder | null;
   /**
@@ -65,9 +60,7 @@ const EXTRA_PROTOCOL_CAPABILITIES = [CAN_STOP_RUNTIME_CAPABILITY, SESSION_METRIC
 type CanStopRuntimeInput = { type: typeof CAN_STOP_RUNTIME_CAPABILITY; requestId: string; sessionId: string };
 type CanStopRuntimeEvent = { type: typeof CAN_STOP_RUNTIME_CAPABILITY; requestId: string; sessionId: string; canStop: boolean };
 
-const BindOptionSchema = z.object({ terminalId: z.string().min(1), paneId: z.string().optional(),
-  /** Opt this binding into shell input: prompt text may run as commands in a plain shell pane. Default false. */
-  allowShell: z.boolean().optional() });
+const BindOptionSchema = z.object({ terminalId: z.string().min(1), paneId: z.string().optional() });
 
 export function createMuxProvider(
   adapter: HarnessAdapter,
@@ -130,7 +123,7 @@ export function createMuxProvider(
         return {
           socketPath,
           adapter,
-          listAgents: async (signal?: AbortSignal, options?: { includeShells?: boolean }) => listPaneTargets(request, { signal, ...(options?.includeShells ? { includeShells: true } : {}) }),
+          listAgents: async (signal?: AbortSignal) => listPaneTargets(request, { signal }),
           request,
           subscribe: async (subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }) => backend.subscribe(subscriptions, options),
           emit,
@@ -138,9 +131,6 @@ export function createMuxProvider(
           negotiatedCapabilities: capabilities,
           ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
           ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
-          ...(hooks.shellEpoch ? { shellEpoch: hooks.shellEpoch } : {}),
-          ...(hooks.shellEpochNow ? { shellEpochNow: hooks.shellEpochNow } : {}),
-          shellRevoked: (agentId) => hooks.openSessions?.isRevoked(agentId) ?? false,
           routesNewWork: (kind) => resolver.select(kind) === adapter,
           ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
           // An adapter without a launch spec is import/bind only; `session.open` refuses to create.
@@ -252,22 +242,12 @@ export function createMuxProvider(
                 if (!parsed.success) throw new Error("Invalid muxBind option: expected { terminalId, paneId? }");
                 const deps = await sessionDeps();
                 if (closed) return;
-                const allowShell = parsed.data.allowShell === true;
-                if (allowShell && !adapter.shell) throw new Error(`${adapter.label} conversations cannot take shell input`);
-                let allowShellEpoch: number | null = null;
-                if (allowShell) {
-                  try { allowShellEpoch = (await hooks.shellEpoch?.()) ?? null; } catch (error) {
-                    throw new Error(`The Mux plugin settings could not be read, so shell input was not turned on (${error instanceof Error ? error.message : String(error)}); try again`);
-                  }
-                  if (allowShellEpoch === null) throw new Error("Shell input is turned off in the Mux plugin settings; turn on \"Allow shell input\" there first");
-                }
-                const agent = (await (allowShell ? deps.listAgents(controller.signal, { includeShells: true }) : deps.listAgents(controller.signal))).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
+                const agent = (await deps.listAgents(controller.signal)).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
                 if (closed) return;
                 if (!agent) throw new Error(`The agent in terminal ${parsed.data.terminalId} is no longer running`);
-                if (allowShell && agent.agent) throw new Error(`The terminal backend detects ${agent.agent} in terminal ${parsed.data.terminalId}; shell input applies only to plain shell panes`);
                 // New binding: route by kind, so a specific adapter wins over this one even if it is the fallback.
                 if (resolver.select(agent.agent) !== adapter) throw new Error(`The agent in terminal ${parsed.data.terminalId} is not a ${adapter.label} agent`);
-                const binding = bindingOf(agent, adapter, { allowShell, ...(allowShellEpoch !== null ? { allowShellEpoch } : {}) });
+                const binding = bindingOf(agent, adapter);
                 if (sessions.has(input.sessionId)) throw new Error("Session already open");
                 const session = register(input.sessionId, binding, deps);
                 if (!session) return;

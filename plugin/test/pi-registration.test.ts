@@ -12,8 +12,10 @@ describe("Pi cutover", () => {
     [{ enableOmp: false, enablePi: true }, true],
     [{ enableOmp: true, enablePi: false }, false],
   ])("resolves stored settings %j to enablePi=%s", (stored, enabled) => {
+    // A setting stored by 0.3 still parses; its retired shell-input keys are dropped.
     const values = muxSettings.schema.parse({ ...stored, allowShell: true, allowShellEpoch: 123 });
-    expect(values).toMatchObject({ enablePi: enabled, allowShell: true, allowShellEpoch: 123 });
+    expect(values).toMatchObject({ enablePi: enabled });
+    expect(values).not.toHaveProperty("allowShell");
     expect(values).not.toHaveProperty("enableOmp");
     expect(muxSettings.schema.parse(values)).toEqual(values);
   });

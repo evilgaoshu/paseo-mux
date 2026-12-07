@@ -4,13 +4,8 @@ import type { HarnessSettingKey } from "../../shared/settings.js";
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
 
-/**
- * How a session learns that a native turn ended: by reading the transcript, from the backend's agent status alone, or
- * (a shell binding only) from the pane's foreground process: working while a child holds the foreground, ended
- * when the foreground returns to the shell. "process" is never an adapter's own `turnEvidence`; a session switches to it
- * for a binding whose occupant is an opted-in shell.
- */
-export type TurnEvidence = "transcript" | "status" | "process";
+/** How a session learns that a native turn ended: by reading the transcript, or from the backend's agent status alone. */
+export type TurnEvidence = "transcript" | "status";
 
 /** How a harness receives attached image file paths: native TUI bracketed paste (all-in-one or one-by-one) or inline text. */
 export type ImagePasteMode = "bracketed-line" | "bracketed-each" | "text";
@@ -246,40 +241,6 @@ export type PromptDelivery =
   | { type: "uncertain"; message: string };
 /** "unknown" = the harness could not tell (transport failure, identity mismatch, unrecognized reply). */
 export type RestoredPromptOutcome = "cleared" | "kept" | "unknown" | "unsupported";
-/**
- * Optional shell opt-in: a binding with `allowShell` set may be bound to a plain shell pane, and prompt text then runs
- * as commands. Absent = shells are refused (`isOccupant` false for a shell leader).
- */
-export interface ShellSupport {
-  /**
-   * Whether this foreground process is a command shell that executes whatever is typed at it. Judged by the kernel process
-   * name only: argv0 is whatever the program was started as (`exec -a zsh vim`). A multiplexer or `login` is not a shell.
-   */
-  isShell(process: { name: string }): boolean;
-  /**
-   * Every pid in process group `pgid`, from a source that sees what the backend's foreground list can hide (macOS omits root and
-   * setuid processes). Rejects when it cannot tell; the caller then treats the shell as not idle.
-   */
-  groupMembers(pgid: number): Promise<number[]>;
-  /** Keys that stop a command running in the foreground; never sent while the shell itself is idle. */
-  readonly interruptKeys: readonly string[];
-  /** Shown when the binding opens with the flag on and with every accepted prompt. */
-  readonly notice: string;
-  /**
-   * Type one line and press Enter. A `rejected` result wrote nothing; an error or timeout after any write is `uncertain`
-   * and the prompt is never resent.
-   */
-  submit(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: {
-    /** Correlates an accepted prompt echo with the Paseo optimistic user row. */
-    clientMessageId?: string;
-    signal: AbortSignal;
-    request: BackendRequestFn;
-    /** Async check: shell input is still allowed (kill switch, a fresh read of the plugin setting and its enable epoch, session generation). */
-    stillAllowed(): Promise<boolean>;
-    /** Synchronous: same session and generation, flag still on, not revoked. No I/O, so nothing can change between it and the next write. */
-    allowedNow(): boolean;
-  }): Promise<PromptDelivery>;
-}
 export interface InputTarget {
   pid: number;
   /** Null only when the adapter's binding mode is "pane". */
@@ -355,8 +316,6 @@ export interface HarnessAdapter {
   /** How saved image paths are delivered to this harness's TUI (`"text"` default). */
   readonly imagePasteMode?: ImagePasteMode;
   isOccupant(proc: PaneProcessInfo): boolean;
-  /** Optional shell opt-in (see {@link ShellSupport}); only a binding with `allowShell` uses it. */
-  readonly shell?: ShellSupport;
   readonly blockedHint: string;
   /** Optional: input companion install check; a not-ok result keeps import read-only. */
   inputCompanionStatus?(): Promise<{ ok: boolean; diagnostic?: string }>;

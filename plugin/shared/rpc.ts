@@ -223,8 +223,6 @@ export const muxOverviewRpc = defineRpc({
     serverNow: z.string().optional(),
     /** How often the plugin samples the backend for state changes; state times are only accurate to about this. */
     statePollMs: z.number().int().optional(),
-    /** Shell input is allowed in the plugin settings now; a new agent in a plain shell pane can only chat then. */
-    shellInput: z.boolean().default(false),
     /** Empty when the connection is unavailable. */
     workspaces: z.array(overviewWorkspaceSchema),
     /** Linking the backend agents to Paseo chats failed; agents still show, but "Open chat" may be missing. */
@@ -310,31 +308,6 @@ export const muxChatReconnectRpc = defineRpc({
 });
 
 /**
- * Turn shell input on or off for an open conversation (`agentId` = its Paseo agent id). On makes prompt text run as shell
- * commands in a plain shell pane; off is the kill switch (a conversation bound to a shell freezes). The flag is part of
- * the chat's persistence, so it survives a reload; turning it on records the plugin setting's current enable epoch, and the
- * opt-in lasts only while the setting holds that epoch. `applied` is false when the conversation is read-only: the flag is then
- * kept for when it is reopened. Errors when the plugin setting is off, when no open conversation in this plugin has `agentId`
- * (for off: nothing was stopped now; a closed conversation loses the flag when it is next opened), or when it is bound to an agent.
- */
-export const muxChatAllowShellRpc = defineRpc({
-  name: "mux.chat.allow-shell",
-  input: z.object({ agentId: z.string().min(1), enabled: z.boolean() }),
-  output: z.object({ enabled: z.boolean(), applied: z.boolean() }),
-});
-
-/**
- * After a shell prompt whose delivery Paseo could not confirm (typing or Enter failed or timed out), shell input stays blocked
- * for that conversation: text may sit on the command line, or the command may have run. The user checks the terminal and
- * calls this (or reopens the conversation) to continue. `acknowledged` is false when nothing was blocked.
- */
-export const muxChatShellAcknowledgeRpc = defineRpc({
-  name: "mux.chat.shell-acknowledge",
-  input: z.object({ agentId: z.string().min(1) }),
-  output: z.object({ acknowledged: z.boolean() }),
-});
-
-/**
  * Archive the duplicate chats the user was shown for one terminal, after the server re-reads the owner chat
  * (compare-and-archive): nothing is archived unless `ownerId` is still the terminal's owner, and only ids that are
  * still its live duplicates are. Never starts the backend. Archived chats stay restorable from Paseo's archive.
@@ -368,16 +341,14 @@ export const muxWorkspaceCreateRpc = defineRpc({
     /** The new workspace's first pane (a plain shell); absent from a daemon that predates it. */
     paneId: z.string().optional(),
     terminalId: z.string().optional(),
-    shellInput: z.boolean().optional(),
     /** The backend's attach argv for the first pane, to open it as a Paseo terminal; null when the backend has none or its CLI isn't on PATH. */
     attach: attachSpecSchema.nullable().optional(),
   }),
 });
 
 /**
- * "New agent in this workspace": open a new backend tab (one empty shell pane) in an existing workspace. It never starts a
- * program in the pane. The client then binds a chat to the pane when `shellInput` is true; the plugin setting that lets a
- * chat type into a plain shell is off by default, and then the pane just appears in the list.
+ * Open a new backend tab (one empty shell pane) in an existing workspace. It never starts a program in the pane; the client
+ * opens the pane as a Paseo terminal.
  */
 export const muxPaneCreateRpc = defineRpc({
   name: "mux.pane.create",
@@ -391,7 +362,6 @@ export const muxPaneCreateRpc = defineRpc({
   terminalId: z.string(),
     /** The new pane's folder as the backend reports it; null when it doesn't. */
     cwd: z.string().nullable(),
-    shellInput: z.boolean(),
     /** The backend's attach argv for the new pane, so the client can open it as a Paseo terminal; null when unavailable. */
     attach: attachSpecSchema.nullable().optional(),
   }),
