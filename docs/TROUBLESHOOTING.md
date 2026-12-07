@@ -1,214 +1,118 @@
 # Troubleshooting paseo-mux
 
-These fixes apply to `v0.3.0`. Look up the message or symptom below. For how things normally work see [USAGE.md](USAGE.md).
-
-## Quick index
-
-| Symptom | Go to |
-|---|---|
-| "read-only" (Compact) or "Read-only: it started before the input companion was installed." (Expanded) | [Agent is read-only](#agent-is-read-only) |
-| Provider status mentions the "Pi input companion" | [Companion missing, outdated or foreign](#companion-missing-outdated-or-foreign) |
-| "Skipped the Pi input companion: no Pi profile at …" | [Pi profile missing](#pi-profile-missing) |
-| "No terminal backend is reachable: …", "Lost connection to the terminal backend" | [No terminal backend is reachable](#no-terminal-backend-is-reachable) |
-| `Optional … session hook for "…" is not installed` or outdated | [Session hook missing or outdated](#session-hook-missing-or-outdated) |
-| A chat went read-only with a warning notice | [A chat froze](#a-chat-froze) |
-| "Agent is already working", "Pi has a terminal draft …" | [Messages from Paseo are refused](#messages-from-paseo-are-refused) |
-| Restart errors | [Restart to enable input fails](#restart-to-enable-input-fails) |
-| New agent fails | [New agent fails](#new-agent-fails) |
-| "Couldn't open a chat: …" | [Couldn't open a chat](#couldnt-open-a-chat) |
-| Pi is waiting for a response in its terminal | [Extension dialogs](#extension-dialogs) |
-| Open in terminal is missing | [Open in terminal is missing](#open-in-terminal-is-missing) |
-
-## Agent is read-only
-
-**Cause.** A running Pi process needs to load the current companion before Paseo can send input. Paseo can still read its recorded conversation. The Mux screen marks the row "read-only" in Compact view (or "Read-only: it started before the input companion was installed." in Expanded view), and a chat that tries to validate it freezes with **Input companion unavailable**.
-
-**Fix.**
-
-1. Make sure the companion is current ([Verify the install](#verify-the-install)).
-2. Run `/reload` in Pi, then reopen the agent from the Mux screen (an already-open chat stays read-only after `/reload`).
-3. To restart from Paseo, switch to **Expanded**, wait until the agent is idle, then choose **Restart to enable input**. The agent resumes its saved session in the same pane.
-
-Paseo never restarts an agent unless you confirm it.
-
-## Companion missing, outdated or foreign
-
-The `Pi (Mux)` provider reports one of these. The provider stays available and imported agents are read-only until it is fixed. The Mux screen shows the same state as a warning at the top (it names the command to run, and appears whenever the companion isn't current and Pi is enabled in settings); the screen never installs anything itself.
-
-| Status text | Meaning | Fix |
-|---|---|---|
-| "Pi input companion is not installed at …; imported agents are read-only." | `paseo-mux-pi-input.ts` isn't in Pi's extensions directory. | Run `paseo plugin update paseo-mux`, or the installer directly ([below](#run-the-installer-by-hand)), then restart Pi agents. |
-| "Pi input companion is outdated." | The installed file differs from this plugin's companion. | Run `paseo plugin update paseo-mux`, or rerun the installer. Then reload or restart Pi. |
-| "A different file exists at …; it was left untouched. To replace it, run `node scripts/install-pi-companion.mjs --force` from the installed plugin directory." | A file named `paseo-mux-pi-input.ts` exists that this project didn't write (it doesn't start with the marker line). | Inspect it. If it is safe to lose, run the installer with `--force`. |
-| "Input companion check failed: …" | The check itself threw, for example an unreadable directory. | Fix the error shown (permissions on Pi's extensions directory). |
-
-### Run the installer by hand
-
-Paseo runs the installer (`node scripts/install-pi-companion.mjs`) on `paseo plugin install` and `paseo plugin update`, so for a Git install the usual repair is:
-
-```bash
-paseo plugin update paseo-mux
-```
-
-To run it directly, use the installed plugin directory as the working directory; there is no `npm run` script to look for outside a clone. The plugin directory is the DIRECTORY column of `paseo plugin ls` for `paseo-mux`; use that when it is available. For a Git install it is `$PASEO_HOME/plugins/paseo-mux/<id>/checkout/plugin` (`~/.paseo/plugins/paseo-mux/<id>/checkout/plugin` by default); `<id>` is a generated folder name, so `ls -t "${PASEO_HOME:-$HOME/.paseo}/plugins/paseo-mux"` to find it (a reinstall can leave an older `<id>` folder behind: the live one is the newest, first in that listing, and the one `paseo plugin ls` shows), then `cd` into `<id>/checkout/plugin`. An npm install (`npm:` in the SOURCE column) has no `checkout` folder: its directory is `<id>/node_modules/<package name>`, again as `paseo plugin ls` shows it. This is the layout Paseo created when this was written, not a documented contract: if the path isn't there, look for `install-pi-companion.mjs` under `$PASEO_HOME/plugins`. A plugin installed from a directory doesn't run the install step at all, so developers run it from a clone's `plugin/` directory (or `node plugin/scripts/install-pi-companion.mjs` from the repository root):
-
-```bash
-node scripts/install-pi-companion.mjs            # install or update
-node scripts/install-pi-companion.mjs --force    # replace a file it didn't write
-node scripts/install-pi-companion.mjs --uninstall
-node scripts/install-pi-companion.mjs --print-path
-```
-
-(In a clone, `npm run install:pi-companion` in `plugin/` is the same as the first line.) The installer prints where it writes, and prints one of `installed`, `updated`, `replaced` or `already current`. Output of a Paseo-run install is in `$PASEO_HOME/daemon.log`.
-
-## Pi profile missing
-
-> Skipped the Pi input companion: no Pi profile at …
-
-The installer exits successfully when the Pi profile is absent. Generic works without the companion.
-
-To enable Pi input, set up Pi 1.7.0 on the daemon host, run `herdr integration install pi`, then rerun the installer and reload or restart Pi. With a custom profile, set `PI_CODING_AGENT_DIR` for the installer and the daemon to match the directory Pi uses. The default is `~/.pi/agent`.
+Find the message or symptom below. Normal behaviour is described in [USAGE.md](USAGE.md).
 
 ## No terminal backend is reachable
 
-The Mux screen shows **No terminal backend is reachable: …**, or a provider status says so. The text lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`.
+The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough.
 
-| Backend | Check |
+| Backend | Check, as the daemon's user |
 |---|---|
-| herdr-core | `hc` is running and its socket exists: the **herdr-core socket path** setting, else `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`. |
-| Rex | `rex --autostart=false status` succeeds for the daemon's user. The plugin never starts Rex; start it yourself. Set **Rex binary path** if `rex` is not on the daemon's `PATH`. |
-| tmux | `tmux` is on the daemon's `PATH` and a server is running for the daemon's user (`tmux ls`). |
+| herdr-core | `hc` is running and its socket exists (setting, else `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`) |
+| Rex | `rex --autostart=false status` succeeds. Mux never starts Rex. |
+| tmux | `tmux ls` works and `tmux` is on the daemon's `PATH` |
 
-At least one enabled backend must answer; with **Backend mode** `Auto`, the others may be down. The daemon reads its own environment, not your shell's. The **Connection** card on the Mux screen and **Settings → Plugins → paseo-mux → Connection** show which backends answered.
+The daemon uses its own environment, not your shell's. "Lost connection to the terminal backend" in a chat is not a freeze: input resumes when the backend answers.
 
-If an open chat loses its backend it shows "Lost connection to the terminal backend" and suspends input until the backend answers again.
+## A chat went read-only
 
-## Session hook missing or outdated
-
-> Optional tmux session hook for "claude" is not installed (run scripts/install-tmux-hooks.mjs for full JSONL transcript binding)
-
-**Cause.** The optional session hooks tell the plugin which transcript belongs to which pane. Without them the provider still works and binds transcripts by scanning processes, which can be ambiguous when several agents share a folder.
-
-**Fix.** Run `node plugin/scripts/install-tmux-hooks.mjs --optional`, then restart the agent. An **outdated** hook is updated by the same command.
-
-## A chat froze
-
-A warning notice appears in the chat and input is disabled. The conversation stays readable. See the table in [USAGE.md](USAGE.md#read-only-agents-and-restart-to-enable-input) for each notice. The common causes and fixes:
-
-| Notice | Fix |
-|---|---|
-| Input companion unavailable | Verify the companion, then restart the agent. |
-| The bound agent was replaced | Something else is now running in the pane. Open the agent you want from the Mux screen. |
-| The native session changed / The native conversation branched | You ran `/new`, `/resume` or similar in the terminal. Open the current conversation from the Mux screen. Don't import it through Paseo's built-in Pi provider; that starts a second Pi process on the same file. |
-| Pi agent unavailable | The pane is gone (the backend restarted or the pane was closed). Start a new agent. the backend's scrollback may still show what a closed pane last printed, if the pane still exists. |
-| This Pi agent is already open in another conversation | Close or archive the other Paseo chat on the agent, then reopen. |
-| This pane is handled by another provider | The terminal backend now detects a different agent kind in the pane. |
-| History unavailable | The agent has no session file the plugin can read. |
-
-"Lost connection to the terminal backend" is not a freeze: input is suspended and resumes by itself when the backend answers again.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: open the agent again from the Mux screen. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Messages from Paseo are refused
 
-| Message | Cause | Fix |
-|---|---|---|
-| Agent is already working | A turn is in progress. | Wait, or press **Stop**. |
-| The active conversation has an unfinished or unknown turn; finish it in the terminal | The backend or Pi shows the agent as busy. | Finish or abort in the terminal. |
-| Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed. | The terminal input box has text. The plugin never overwrites or deletes a draft. | Send or clear it in the terminal. |
-| Pi is showing a dialog; answer it in the terminal first. | A Pi extension is waiting for input. | [Open the terminal](#extension-dialogs) and answer there. |
-| Pi has queued messages … / Pi is working … | Pi has queued messages or is mid-turn. | Wait. |
-| Input is suspended until the terminal backend and the bound native session are reconciled | Connection was lost, or the agent changed. | Wait a few seconds; refresh the Mux screen. |
-| This conversation is read-only; import the current native session separately to continue | The chat is frozen. | See [A chat froze](#a-chat-froze). |
-| Only plain-text messages are supported | The message had an attachment or other non-text part. | Send text only. |
-| Prompt delivery is uncertain (notice) | Paseo couldn't confirm the message arrived. It is never sent twice. | Check the terminal; press **Stop** if a turn started that you don't want. |
-| Interrupt could not be delivered (notice) | The interrupt could not reach the bound process. | Press Esc in the terminal. |
-| Interrupt has not ended the turn (notice) | The agent still appears to be working 10 seconds after Stop. | Press Esc in the terminal. |
+| Message | Fix |
+|---|---|
+| Agent is already working | Wait, steer, or press **Stop** |
+| The active conversation has an unfinished or unknown turn; finish it in the terminal | The backend still shows the agent busy; finish or abort in the terminal |
+| Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
+| Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
+| Pi has a terminal draft … / Pi is showing a dialog … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
+| Interrupt could not be delivered / has not ended the turn | Press `Esc` in the terminal |
+
+## Allow or Deny was refused
+
+`dialog_changed`: the terminal dialog no longer matches the card (it redrew or moved on). `unsafe_selection`: the highlighted option is not a one-time yes (for example "always allow"). Mux won't press it; answer in the terminal.
+
+## Session hook missing or outdated
+
+> Optional tmux session hook for "claude" is not installed …
+
+Hooks are optional; without them Mux matches transcripts by process and folder. Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent.
+
+## Agent is read-only
+
+Shown as **read-only** on the Mux screen. For Pi, the running process hasn't loaded the current input companion.
+
+1. Make sure the companion is current ([below](#pi-input-companion)).
+2. Run `/reload` in Pi, then reopen the agent from the Mux screen. An already-open chat stays read-only.
+3. Or, in Expanded view on an idle agent, choose **Restart to enable input**.
+
+## Pi input companion
+
+The **Pi (Mux)** provider status and a warning on the Mux screen report the companion state:
+
+| Status | Fix |
+|---|---|
+| not installed | `paseo plugin update paseo-mux`, then reload or restart Pi |
+| outdated | Same |
+| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, rerun the installer with `--force`. |
+| Skipped …: no Pi profile at … | Pi isn't set up for the daemon's user. Set `PI_CODING_AGENT_DIR` for both the installer and the daemon if Pi uses a non-default profile (default `~/.pi/agent`). |
+
+To run the installer by hand, from the installed plugin directory (the DIRECTORY column of `paseo plugin ls`, or `plugin/` in a clone):
+
+```bash
+node scripts/install-pi-companion.mjs              # install or update
+node scripts/install-pi-companion.mjs --force      # replace a file it didn't write
+node scripts/install-pi-companion.mjs --print-path
+node scripts/install-pi-companion.mjs --uninstall
+```
+
+Installing from a directory (`paseo plugin install /path`) skips this step; run it yourself.
 
 ## Restart to enable input fails
 
-| Message | Cause |
+| Message | Fix |
 |---|---|
-| Only an idle or finished agent can be restarted; this one is working. | Wait until it is idle. |
-| Pi reports no saved session for this agent, so a restart couldn't resume it. | Pi has no session to resume. Quit and start Pi by hand. |
-| The pane's foreground process isn't Pi; nothing was changed. | The pane is no longer running Pi. |
-| Pi didn't exit within 5 s; nothing was started. Check the pane in a terminal. | Pi ignored SIGTERM. Quit it in the terminal. |
-| Pi stopped, but starting it again failed: … Run `pi --session …` in the pane. | The restart started halfway. Run the command shown in the pane. |
-| Pi was started again but input couldn't be verified after 30 s; check the pane in a terminal. | Pi restarted but the companion didn't answer. Verify the companion is current and that the daemon can reach its socket ([Verify the install](#verify-the-install)). |
-| The agent is no longer running in its terminal. / The agent moved to another pane; refresh and try again. | Refresh the Mux screen. |
-| Can't restart this agent: Paseo's chat list is unavailable (…) | The plugin couldn't list Paseo's chats. Try again. |
-| Pi is turned off in the Mux plugin settings | Turn **Enable Pi agents** on. |
+| Only an idle or finished agent can be restarted | Wait until it is idle |
+| … reports no saved session … | Nothing to resume; restart the agent by hand |
+| The pane's foreground process isn't … | The pane runs something else now; refresh |
+| … didn't exit within 5 s; nothing was started | Quit it in the terminal |
+| … stopped, but starting it again failed: … | Run the command shown in the pane |
+| … input couldn't be verified after 30 s | Pi: check the companion is current |
 
-## New agent fails
+## Starting a new agent fails
 
-The Mux screen's **New agent** buttons never launch a process: they bind a chat to a pane, creating a shell pane first for **New agent in this workspace**. If the new pane appears but no chat opens, the shell setting is off; turn it on in the plugin settings. The rows below apply to starting an agent from Paseo's own agent form.
+| Message | Fix |
+|---|---|
+| Working directory must be an absolute path / does not exist | Use an existing absolute folder (`~` expands on the daemon host) |
+| The terminal backend started the pane in … instead of … | Check the folder's permissions; Mux closed what it created |
+| … exited right after starting. Last pane output: … | Run the agent in that folder yourself to see why |
+| … is turned off in the Mux plugin settings | Turn the agent back on in settings |
+| Pi input companion is not installed / outdated | See [Pi input companion](#pi-input-companion) |
 
-| Message | Cause | Fix |
-|---|---|---|
-| Pi input companion is not installed … / is outdated … | Starting an agent is refused while the companion isn't current, since it would be read-only. | [Run the installer](#run-the-installer-by-hand). |
-| Working directory must be an absolute path / does not exist or is not a directory | Bad folder. | Enter an existing absolute folder; `~` is expanded on the daemon. |
-| The terminal backend started the pane in … instead of …; closed the new tab | The backend fell back to another directory. The plugin closed what it created. | Check the folder's permissions. |
-| The terminal backend rejected agent.start (…) / the terminal backend kept reporting the new pane as busy | The backend refused to start Pi. | Check the backend's output; check that `pi` is on the `PATH` the backend uses. |
-| pi exited right after starting / exited before it became ready. Last pane output: … | Pi crashed on start. | Read the pane output in the message; try `pi` in that folder yourself. |
-| The terminal backend became unreachable during launch … | The backend stopped answering. | Check the terminal backend and the pane. |
-| Pi is turned off in the Mux plugin settings | Settings. | Turn **Enable Pi agents** on. |
+A failed launch names what it created and the backend command to inspect it.
 
-A failed launch tells you what it created and gives the backend's own command to attach to or read the pane (`herdr-core attach`/`read`, `tmux attach-session`/`capture-pane`, `rex block focus`/`capture`).
-
-## Couldn't open a chat
-
-"Couldn't open a chat: …" appears on an agent row when attaching a chat to the running agent failed, for example "The agent in terminal … is no longer running" or "This Pi agent is already open in another conversation". Use **Import it instead**, which opens the folder's workspace; there choose Paseo's **Import session** and pick the agent by the name and pane shown.
-
-## Extension dialogs
-
-Answer Pi extension dialogs in its terminal. **Open in terminal** attaches to the same pane, or copy the attach command from its row in Expanded view.
+**Couldn't open a chat: …** on a row means attaching to the running agent failed. Use **Import it instead**, then Paseo's **Import session** in that workspace.
 
 ## Open in terminal is missing
 
-**Open in terminal** runs the backend's own attach command for the pane: `herdr-core attach <terminal>` for herdr-core, `tmux attach-session -t <session> ; select-pane -t <pane>` for tmux, `rex --autostart=false block focus <block>` for Rex. The daemon must find that CLI on its `PATH`. When it can't, the button is hidden.
-
-## Verify the install
-
-1. **Where it belongs.** From the plugin directory, `node scripts/install-pi-companion.mjs --print-path` prints the path. It ends in `extensions/paseo-mux-pi-input.ts` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`.
-2. **That it is current.** Running the installer prints `already current` when the file matches. From a clone, compare the installed file's SHA-256 with that of `plugin/harness-extension/pi.ts`.
-3. **That a running agent loaded it.** After `/reload` or a restart, check input readiness on the Mux screen. The companion socket is named `pi-input-<pid>/sock`. The daemon probes `/tmp` first and then its own temporary directory.
-4. **That a backend is ready.** The **Connection** card lists the backends that answered. Check **Pi (Mux)** provider status for a session hook or companion diagnostic.
-
-## Upgrading from v0.1.x
-
-Version `v0.2.0-alpha.1` removes the `mux-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Mux screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → paseo-mux**.
+The button runs the backend's own attach command (`herdr-core attach`, `tmux attach-session … ; select-pane`). It is hidden when the daemon can't find that CLI on its `PATH`. Rex blocks can't be attached from a terminal; use the Rex app.
 
 ## Uninstall
 
-1. Remove the plugin using Paseo's plugin management.
-2. Remove the companion from a clone of this repository:
+```bash
+node plugin/scripts/uninstall-hooks.mjs   # hooks, caches and the Pi companion
+paseo plugin remove paseo-mux
+```
 
-   ```bash
-   node plugin/scripts/install-pi-companion.mjs --uninstall
-   ```
+Then `/reload` or restart Pi. Agents keep running; they only lose the Paseo side.
 
-   The command removes the installed Pi companion when it has this project's marker.
-3. Run `/reload` or restart Pi to unload the companion.
+## Bug reports
 
-Agents keep running; they only lose the Paseo side.
+Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues> with:
 
-## Logs
-
-| Where | What |
-|---|---|
-| `paseo plugin logs paseo-mux` | The plugin's server output. |
-| `$PASEO_HOME/daemon.log` | The Paseo daemon's log, including the output of the install step on install and update. |
-
-## What to put in a bug report
-
-Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues>.
-
-Start with **Settings → Plugins → paseo-mux → Diagnostics → Copy diagnostics** and paste the result. It holds the plugin version, each backend's availability and version (or why it couldn't be reached), the input companion state and path, and, for each agent, its pane id and whether input is ready, with counts. It never holds prompts, titles, working folders, transcript text, environment values or file contents. Your home directory shows as `~` in the socket and companion paths and in the error text. That is all it hides: paths outside your home directory (such as `/tmp/...` sockets), `file://` URLs and any other text in an error are shown as they are, and they can contain your user name, so read the report before you post it publicly. If the client has no clipboard access, the same JSON is shown in a selectable block instead. It covers the plugin and backend versions below; the rest still has to come from you. Include:
-
-1. What you did, what you expected and what happened, including the exact message or notice text.
-2. The output of `paseo plugin logs paseo-mux`, and the relevant part of `$PASEO_HOME/daemon.log`.
-3. Versions: Paseo daemon, the backends (shown on the Connection card), Pi, and the plugin version (`version` in `plugin/package.json`, or the commit you installed).
-4. The **Backend mode** setting.
-5. The output of the installer's `--print-path` and `ls -l` of Pi's extensions directory (it shows which companion files are present).
-6. The provider status text for `Pi (Mux)`.
-7. The Mux screen row for the agent in Expanded view, if it concerns one, including any "read-only" / "Read-only" marker.
-
-Remove anything private (paths, prompts) from logs before posting.
+1. **Settings → Plugins → paseo-mux → Diagnostics → Copy diagnostics**. It holds versions, backend and companion state and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
+2. What you did, what you expected, and the exact message.
+3. `paseo plugin logs paseo-mux` and the relevant part of `$PASEO_HOME/daemon.log`.
+4. Paseo, backend and agent versions, and your **Backend mode**.
