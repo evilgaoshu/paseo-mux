@@ -393,6 +393,13 @@ export const quotaWindowSchema = z.object({
 });
 export type QuotaWindowWire = z.infer<typeof quotaWindowSchema>;
 
+export const quotaGroupSchema = z.object({
+  label: z.string().min(1).max(120),
+  fiveHour: quotaWindowSchema.optional(),
+  weekly: quotaWindowSchema.optional(),
+});
+export type QuotaGroupWire = z.infer<typeof quotaGroupSchema>;
+
 /**
  * The input companion (today only Pi's): read its status, or install it. Installing writes one file (this plugin's
  * bundled companion) into the agent's extensions directory and runs only on an explicit user action; nothing installs
@@ -414,6 +421,7 @@ export const muxQuotaRefreshAgyRpc = defineRpc({
   output: z.object({
     fiveHour: quotaWindowSchema.optional(),
     weekly: quotaWindowSchema.optional(),
+    groups: z.array(quotaGroupSchema).optional(),
     updatedAt: z.string().optional(),
   }),
 });

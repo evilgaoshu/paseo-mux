@@ -153,7 +153,7 @@ export const agyAdapter: HarnessAdapter = {
   imagePasteMode: "bracketed-line",
   listCommands: listAgyCommands,
   readQuota: ({ host }) => readAgyQuotaCache(host),
-  quotaEmptyHint: "Tap Quota pill to refresh",
+  quotaEmptyHint: "Refresh in Mux → Backends",
   ...createTuiApprovalSupport({ label: "Antigravity" }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",

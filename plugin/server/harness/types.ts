@@ -97,9 +97,18 @@ export interface QuotaWindow {
   label?: string;
 }
 
+export interface QuotaGroup {
+  /** Short cleaned group label, e.g. `"Gemini"` or `"Claude & GPT"`. */
+  label: string;
+  fiveHour?: QuotaWindow;
+  weekly?: QuotaWindow;
+}
+
 export interface QuotaSnapshot {
   fiveHour?: QuotaWindow;
   weekly?: QuotaWindow;
+  /** Per-model-group quota windows when the harness reports multiple groups (e.g. Antigravity). */
+  groups?: QuotaGroup[];
   updatedAt?: string;
 }
 
