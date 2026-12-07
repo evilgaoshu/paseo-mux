@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { FileTail } from "../file-tail.js";
+import { FileTail, type FileTailSnapshot } from "../file-tail.js";
 import type { TranscriptReader, TranscriptSnapshot } from "./types.js";
 
 /** Maximum lines read from a single JSONL transcript before treating it as unknown. */
@@ -72,6 +72,8 @@ function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): Trans
   };
 }
 
+const EMPTY_IDLE_SNAPSHOT = emptySnapshot("idle");
+
 function digestChain(chainIds: readonly string[]): string {
   const hash = createHash("sha256");
   for (const id of chainIds) {
@@ -99,8 +101,9 @@ export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): Transc
   let tail: FileTail | null = resolvedPath ? new FileTail(resolvedPath, { pollMs }) : null;
   let tailUnsubscribe: (() => void) | null = null;
   let discoverTimer: NodeJS.Timeout | undefined;
+  let discovering = false;
   const listeners = new Set<() => void>();
-  let cached: { path: string; count: number; lastLine: string | undefined; updatedAt: string | undefined; snapshot: TranscriptSnapshot } | undefined;
+  let cached: { path: string; read: FileTailSnapshot; snapshot: TranscriptSnapshot } | undefined;
 
   const notify = () => {
     if (!closed) for (const listener of listeners) listener();
@@ -139,21 +142,19 @@ export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): Transc
     signal?.throwIfAborted();
     if (closed) throw new Error("JSONL transcript reader is closed");
     const activeTail = await ensureTail(signal);
-    if (!activeTail || !resolvedPath) return emptySnapshot("idle");
+    if (!activeTail || !resolvedPath) return EMPTY_IDLE_SNAPSHOT;
     const read = await activeTail.snapshot();
     signal?.throwIfAborted();
     if (closed) throw new Error("JSONL transcript reader is closed");
     if (!read.exists) {
       cached = undefined;
-      return emptySnapshot("idle");
+      return EMPTY_IDLE_SNAPSHOT;
     }
     if (read.lines.length > maxLines) {
       cached = undefined;
       return emptySnapshot("unknown", read.updatedAt);
     }
-    const lastLine = read.lines.at(-1);
-    if (cached && cached.path === resolvedPath && cached.count === read.lines.length &&
-        cached.lastLine === lastLine && cached.updatedAt === read.updatedAt) {
+    if (cached && cached.path === resolvedPath && cached.read === read) {
       return cached.snapshot;
     }
     const parsed = options.parseSnapshot(read.lines, { updatedAt: read.updatedAt, path: resolvedPath });
@@ -174,7 +175,7 @@ export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): Transc
       }),
     };
     revisions.set(result, rev);
-    cached = { path: resolvedPath, count: read.lines.length, lastLine, updatedAt: read.updatedAt, snapshot: result };
+    cached = { path: resolvedPath, read, snapshot: result };
     return result;
   }
 
@@ -187,7 +188,16 @@ export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): Transc
         if (!tailUnsubscribe) tailUnsubscribe = tail.subscribe(notify);
       } else if (!discoverTimer) {
         discoverTimer = setInterval(() => {
-          notify();
+          if (closed || !listeners.size || tail || discovering) return;
+          discovering = true;
+          void ensureTail()
+            .then((found) => {
+              if (found && !closed && listeners.size) notify();
+            })
+            .catch(() => {})
+            .finally(() => {
+              discovering = false;
+            });
         }, pollMs);
         discoverTimer.unref();
       }
