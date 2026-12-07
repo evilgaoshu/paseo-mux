@@ -1,6 +1,6 @@
 {
   "name": "paseo-mux",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Paseo plugin: chat with Claude Code, Codex, Antigravity, and Pi running in herdr-core, Rex, and tmux panes",
   "license": "MIT",
   "repository": {
