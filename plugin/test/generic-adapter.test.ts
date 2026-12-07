@@ -7,7 +7,8 @@ import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, BackendRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { harnesses } from "../server/harness/registry.js";
-import { genericAdapter, isShellProcess } from "../server/harness/generic/adapter.js";
+import { genericAdapter } from "../server/harness/generic/adapter.js";
+import { isShellProcess } from "../server/shell.js";
 import { openScreenReader, promptRowId, screenRowId } from "../server/harness/generic/screen.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { processInstanceId } from "../server/harness/process-identity.js";
@@ -150,6 +151,17 @@ describe("generic adapter", () => {
     expect(resolver.byId("omp")).toBeUndefined();
     expect(() => parseBinding(legacy, piAdapter)).toThrow("belongs to another harness");
     expect(() => parseBinding(legacy, genericAdapter)).toThrow("belongs to another harness");
+  });
+
+  it("reopens a 0.3 shell-input binding with its shell flags stripped, so the shell occupant is refused (read-only)", () => {
+    const stored = persistenceOf({ ...bindingOf(agentOf(), genericAdapter), occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1" } });
+    const legacy = { ...stored, data: { ...(stored.data as Record<string, unknown>), allowShell: true, allowShellEpoch: 7, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true } } };
+    const parsed = parseBinding(legacy as never, genericAdapter);
+    expect(parsed).not.toHaveProperty("allowShell");
+    expect(parsed).not.toHaveProperty("allowShellEpoch");
+    expect(parsed.occupant).toEqual({ pid: 100, tty: "/dev/pts/1", instanceId: "100@1" });
+    // The pane's foreground is that shell: the generic adapter never takes it as its occupant, so validation freezes the chat.
+    expect(genericAdapter.isOccupant(procOf("zsh"))).toBe(false);
   });
 
   it("locates a pane-bound transcript only with a live pane", async () => {

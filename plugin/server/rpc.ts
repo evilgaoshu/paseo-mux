@@ -6,7 +6,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
 type PaseoApi = PluginHandlerContext["paseo"];
-import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatAllowShellRpc, muxChatShellAcknowledgeRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
@@ -14,6 +14,7 @@ import { restartAgent } from "./restart.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
+import { isShellProcess } from "./shell.js";
 import { listPaneTargets } from "./backend/targets.js";
 import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext, QuotaSnapshot } from "./harness/types.js";
@@ -61,9 +62,7 @@ export interface ManagementDeps {
   restart?: typeof restartAgent;
   /** Bound chats awaiting `mux.chat.ready`. */
   boundSessions?: BoundSessions;
-  /** The plugin's `allowShell` gate: its enable epoch while the setting is on, else null. Shell input can only be turned on while it is open. Absent = closed. */
-  shellEpoch?: () => Promise<number | null>;
-  /** Open conversations by Paseo agent id (`mux.chat.allow-shell`). */
+  /** Open conversations by Paseo agent id. */
   openSessions?: OpenSessions;
   /** Environment the CLI would resolve its socket with; defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
@@ -578,7 +577,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     req: BackendRequestFn,
     plain: readonly AgentInfo[],
   ): Promise<Map<string, { name: string; isShell: boolean }>> => {
-    const isShell = deps.harnesses.find((adapter) => adapter.shell)?.shell?.isShell;
     const entries = await Promise.all(plain.map(async (agent): Promise<[string, { name: string; isShell: boolean }] | null> => {
       const info = await withDeadline(
         req("pane.process_info", { pane_id: agent.pane_id }).then((reply) => PaneProcessInfoResultSchema.parse(reply).process_info, () => null),
@@ -587,14 +585,9 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       if (!info) return null;
       const leader = info.foreground_processes.find((candidate) => candidate.pid === info.foreground_process_group_id) ?? info.foreground_processes[0];
       const name = leader?.name?.replace(/^-/, "").trim();
-      return name ? [agent.terminal_id, { name: name.slice(0, 80), isShell: Boolean(isShell?.({ name: leader!.name })) }] : null;
+      return name ? [agent.terminal_id, { name: name.slice(0, 80), isShell: isShellProcess({ name: leader!.name }) }] : null;
     }));
     return new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null));
-  };
-
-  /** Whether a chat may type into a plain shell right now; an unreadable setting counts as closed. */
-  const shellGateOpen = async (): Promise<boolean> => {
-    try { return ((await deps.shellEpoch?.()) ?? null) !== null; } catch { return false; }
   };
 
   /** Collect companion install status from every adapter that exposes one (failing checks become `unknown`). */
@@ -649,7 +642,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const enabledHarnesses = enabledMap(enabled);
     const unavailable = (error: unknown, backends?: BackendsHealth) => ({
       piEnabled, enabledHarnesses, connection: { status: "unavailable" as const, error: errorMessage(error) },
-      companion, companions, paseoUsageGuard, ...(backends ? { backends } : {}), workspaces: [], chatError, shellInput: false,
+      companion, companions, paseoUsageGuard, ...(backends ? { backends } : {}), workspaces: [], chatError,
     });
     if (backendResult.status === "rejected") {
       const err = backendResult.reason as Error & { backends?: BackendsHealth };
@@ -666,11 +659,10 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         active.req("tab.list", {}).then((r) => TabListResultSchema.parse(r).tabs),
         active.req("pane.list", {}).then((r) => PaneListResultSchema.parse(r).panes),
         // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
-        listPaneTargets(active.req, { includeShells: true }),
+        listPaneTargets(active.req, { includePlain: true }),
       ]);
       const isPlain = (agent: AgentInfo) => !agent.agent;
       const programs = await readPrograms(active.req, agents.filter(isPlain));
-      const shellInput = await shellGateOpen();
       const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
       const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
       if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
@@ -740,9 +732,9 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
                 name: agent.name ?? null,
                 title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
                 kind: agent.agent ?? null,
-                // A plain pane has no harness; its provider is the shell-capable one, used only to chat with it as a shell.
+                // A plain pane has no harness and no chat; it can only be opened as a terminal.
                 harness: plain ? null : adapter?.label ?? null,
-                provider: adapter && (!plain || adapter.shell) ? `mux-${adapter.id}` : null,
+                provider: adapter && !plain ? `mux-${adapter.id}` : null,
                 status: plain ? "unknown" : agent.agent_status,
                 cwd: agent.cwd ?? agent.foreground_cwd ?? null,
                 paseoAgentId: bound?.owner.agentId ?? null,
@@ -790,7 +782,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
           tabs: overviewTabs,
         };
       });
-      return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), shellInput, workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
+      return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
     } catch (error) {
       return unavailable(error, active.backends);
     }
@@ -940,7 +932,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       return { reconnected: [], skipped: agentId ? [agentId] : [] };
     }
     const [agents, chats] = await Promise.all([
-      listPaneTargets(active.req, { includeShells: true }),
+      listPaneTargets(active.req, { includePlain: true }),
       muxChats(paseo, deps.harnesses),
     ]);
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
@@ -965,36 +957,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return reconnectCandidates(paseo, candidateIds, nonLiveSkipped, { force });
   });
 
-  server.handle(muxChatAllowShellRpc, async ({ agentId, enabled }) => {
-    const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
-    let epoch: number | null = null;
-    if (enabled) {
-      try { epoch = (await deps.shellEpoch?.()) ?? null; } catch (error) {
-        throw new Error(`The Mux plugin settings could not be read, so shell input was not turned on (${error instanceof Error ? error.message : String(error)}); try again.`);
-      }
-      if (epoch === null) throw new Error("Shell input is turned off in the Mux plugin settings; turn on \"Allow shell input\" there first.");
-    }
-    if (sessions.length === 0) {
-      if (enabled) throw new Error("This conversation is not open in the Mux plugin; open it in Paseo first.");
-      // Paseo owns the stored flag and the plugin cannot rewrite it, so remember the revocation; the next open of this agent id clears it.
-      deps.openSessions?.revokeShell(agentId);
-      // Never `applied: false` here: that reads as "nothing to stop". A conversation that is open but has no `PASEO_AGENT_ID` in its env cannot be reached by id, and keeps typing.
-      throw new Error(`No open conversation in the Mux plugin has Paseo agent id ${agentId}, so nothing was stopped now. If it is closed, it loses shell input when it is next opened; if it is open and still typing, turn off "Allow shell input" in the Mux plugin settings.`);
-    }
-    if (enabled) deps.openSessions?.clearRevoked(agentId);
-    let applied = false;
-    for (const session of sessions) applied = session.setAllowShell(enabled, epoch ?? undefined).applied || applied;
-    return { enabled, applied };
-  });
-
-  server.handle(muxChatShellAcknowledgeRpc, async ({ agentId }) => {
-    const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
-    if (sessions.length === 0) throw new Error("This conversation is not open in the Mux plugin; open it in Paseo first.");
-    let acknowledged = false;
-    for (const session of sessions) acknowledged = session.acknowledgeShell() || acknowledged;
-    return { acknowledged };
-  });
-
   server.handle(muxWorkspaceCreateRpc, async ({ cwd, label }) => {
     const real = await check(expandHome(cwd.trim(), home()));
     const { backendMode } = await deps.readSettings();
@@ -1003,7 +965,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const created = WorkspaceCreatedResultSchema.parse(await active.req("workspace.create", { cwd: real, label: name, focus: false }));
     return {
       workspaceId: created.workspace.workspace_id, label: name, cwd: real,
-      paneId: created.root_pane.pane_id, terminalId: created.root_pane.terminal_id, shellInput: await shellGateOpen(),
+      paneId: created.root_pane.pane_id, terminalId: created.root_pane.terminal_id,
       attach: await terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id }),
     };
   });
@@ -1019,7 +981,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       paneId: created.root_pane.pane_id,
       terminalId: created.root_pane.terminal_id,
       cwd: created.root_pane.cwd ?? created.root_pane.foreground_cwd ?? null,
-      shellInput: await shellGateOpen(),
       attach: await terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id }),
     };
   });

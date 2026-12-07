@@ -9,8 +9,7 @@ import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./ser
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
 import { createTmuxClient, tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost } from "./server/host.js";
-import { muxDensitySettings, muxNoticeSettings, muxSettings, muxViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
-import { createShellEpochCache } from "./server/shell-epoch-cache.js";
+import { muxDensitySettings, muxSettings, muxViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 
 /** How often the plugin samples backends to stamp agent state changes. */
@@ -22,7 +21,6 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(muxSettings);
   server.registerSettings(muxViewSettings);
   server.registerSettings(muxDensitySettings);
-  server.registerSettings(muxNoticeSettings);
   const env = process.env;
   // Adapter routing (F3): one resolver over every registered adapter, shared by providers and RPCs.
   const resolver = createResolver(harnesses);
@@ -33,8 +31,6 @@ export default function contribute(server: PluginServerContext) {
     if (state.status === "invalid") throw new Error(state.error);
     return state.values;
   };
-  // The enable epoch of the shell gate: the settings UI stores a new one on every move of "Allow shell input".
-  const shellGate = createShellEpochCache(settings);
   const tmuxClient = createTmuxClient();
   let cachedHcKey: string | null = null;
   let cachedHcClient: HerdrCoreClient | null = null;
@@ -96,8 +92,6 @@ export default function contribute(server: PluginServerContext) {
       createClient,
       ignoreDraftControlsProbe: true,
       isEnabled: async () => harnessEnabled(await readSettings(), adapter.id),
-      shellEpoch: shellGate.read,
-      shellEpochNow: shellGate.now,
       resolver,
       boundSessions,
       openSessions,
@@ -107,7 +101,6 @@ export default function contribute(server: PluginServerContext) {
   const stopRpcs = registerManagementRpcs(server, {
     statePollMs: STATE_POLL_MS,
     readSettings: readBackendSettings,
-    shellEpoch: shellGate.read,
     herdrCoreClient: async () => herdrCoreFor((await readSettings()).herdrCoreSocketPath),
     hcAttachArgs,
     rexClient: async () => rexFor((await readSettings()).rexBin),
@@ -120,7 +113,6 @@ export default function contribute(server: PluginServerContext) {
     resolver,
   });
   return () => {
-    shellGate.stop();
     stopRpcs();
     if (!env.VITEST) cleanupHooksIfPluginRemoved({ env });
   };

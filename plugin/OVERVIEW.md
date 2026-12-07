@@ -14,7 +14,7 @@ The optional preparation step copies the bundled Pi input companion into Pi's pr
 - **Pi (Mux)** reads Pi's local session transcript and uses the Pi input companion for prompts, model/thinking controls, and Stop (falling back to the active backend when needed).
 - **Generic (Mux)** shows sampled visible output for other detected agents.
 - The **Mux** screen shows live agents across all active backends with `[herdr-core]`, `[Rex]`, and `[tmux]` badges. Compact view shows one main action per row; Expanded view adds session details and secondary actions.
-- **Allow shell input** is off by default and requires opt-in per chat.
+- Panes with no detected agent are listed and open as Paseo terminals; Mux never types into a plain shell.
 
 ## Data and limits
 
