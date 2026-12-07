@@ -17,6 +17,7 @@ import {
 } from "./protocol.js";
 import type { BackendMode } from "../../shared/settings.js";
 import type { BackendsHealth } from "../../shared/rpc.js";
+import { herdrCoreMachine } from "../../shared/remote.js";
 import { mergeSubscriptions } from "./observer.js";
 
 /**
@@ -95,6 +96,7 @@ function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo
 const PROC_PROBE_TIMEOUT_MS = 1500;
 
 interface ProcessIdentity {
+  host: string | null;
   pid: number;
   tty: string | null;
 }
@@ -112,13 +114,14 @@ async function probeProcessIdentity(
     const pid = info.foreground_process_group_id ?? info.shell_pid;
     if (!pid) return null;
     const tty = info.tty?.trim() || null;
-    return { pid, tty };
+    return { host: herdrCoreMachine(paneId), pid, tty };
   } catch {
     return null;
   }
 }
 
 function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
+  if (a.host !== b.host) return false;
   if (a.pid !== b.pid) return false;
   if (a.tty !== null && b.tty !== null) return a.tty === b.tty;
   return true;

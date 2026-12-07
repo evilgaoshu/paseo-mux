@@ -1,5 +1,5 @@
 import { hcAttachCommand, parseHcPaneId } from "../herdr-core/ids.js";
-import { parseRexPaneId, rexFocusCommand } from "../rex/ids.js";
+import { parseRexPaneTarget, rexFocusCommand } from "../rex/ids.js";
 import { parseTmuxPaneId, posixQuote, tmuxAttachCommand } from "../tmux/ids.js";
 
 /**
@@ -25,8 +25,11 @@ export function readHint(paneId: string): string | null {
   if (hc) return `herdr-core read ${posixQuote(hc)}`;
   const tmux = paneId.startsWith("tmux:") ? parseTmuxPaneId(paneId) : null;
   if (tmux) return `tmux capture-pane -p -t ${posixQuote(tmux)}`;
-  const rex = paneId.startsWith("rex:") ? parseRexPaneId(paneId) : null;
-  if (rex) return `rex --autostart=false capture -b ${posixQuote(rex)}`;
+  const rex = paneId.startsWith("rex:") ? parseRexPaneTarget(paneId) : null;
+  if (rex) {
+    const serverFlag = rex.host ? ` -S ${posixQuote(rex.host)}` : "";
+    return `rex --autostart=false${serverFlag} capture -b ${posixQuote(rex.id)}`;
+  }
   return null;
 }
 

@@ -882,4 +882,75 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(seen.rex).toEqual({ pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true });
     expect(seen.tmux).toEqual({ pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true });
   });
+
+  it("never deduplicates panes on different hosts even when PID matches and tty is null", async () => {
+    const localHcPane = {
+      pane_id: "hc:t1",
+      terminal_id: "hc:t1",
+      workspace_id: "hc:ws:default",
+      tab_id: "hc:tab:default:main",
+      focused: true,
+      number: 1,
+      cwd: "/Users/yue",
+      foreground_cwd: "/Users/yue",
+      restore_error: null,
+      label: "local",
+      agent: "pi",
+      title: "local",
+      terminal_title: "local",
+      terminal_title_stripped: "local",
+      display_agent: "pi",
+      agent_status: "idle",
+      state_labels: {},
+      tokens: {},
+      agent_session: null,
+      scroll: null,
+      revision: 1,
+    };
+    const remoteRexPane = {
+      ...localHcPane,
+      pane_id: "rex:yue@100.112.26.64/block:b-1",
+      terminal_id: "rex:yue@100.112.26.64/block:b-1",
+      workspace_id: "rex:yue@100.112.26.64/session:s-1",
+      tab_id: "rex:yue@100.112.26.64/window:w-1",
+      label: "remote",
+    };
+
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        request: async (method) => {
+          if (method === "pane.list") return { type: "pane_list", panes: [localHcPane] };
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: { pane_id: "hc:t1", shell_pid: 4200, foreground_process_group_id: 4200, tty: null, foreground_processes: [] },
+            };
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+      }),
+      rex: mockBackend({
+        request: async (method) => {
+          if (method === "pane.list") return { type: "pane_list", panes: [remoteRexPane] };
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: "rex:yue@100.112.26.64/block:b-1",
+                shell_pid: 4200,
+                foreground_process_group_id: 4200,
+                tty: null,
+                foreground_processes: [],
+              },
+            };
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+      }),
+    });
+
+    const result = (await composite.request("pane.list", {})) as { panes: Array<{ pane_id: string }> };
+    expect(result.panes.map((p) => p.pane_id)).toEqual(["hc:t1", "rex:yue@100.112.26.64/block:b-1"]);
+  });
 });
