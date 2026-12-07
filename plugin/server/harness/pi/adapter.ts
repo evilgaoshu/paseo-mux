@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
@@ -65,6 +66,8 @@ function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): PiTra
   };
 }
 
+const EMPTY_IDLE_SNAPSHOT = emptySnapshot("idle");
+
 /**
  * `liveLeaf` supplies the identity-verified in-memory leaf (null = an empty live branch). It is asked after the file
  * size is sampled; a leaf the file does not hold yet falls back to the last persisted entry.
@@ -77,10 +80,38 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
   let closed = false;
   let watcher: FSWatcher | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let observedStatKey: string | null = null;
+  let polling = false;
   let cached: { fileRevision: string; leaf: string | null | undefined; snapshot: PiTranscriptSnapshot; racy: boolean } | undefined;
 
   function notify() {
     for (const listener of listeners) listener();
+  }
+
+  async function pollStatAndNotify(): Promise<void> {
+    if (closed || !listeners.size || polling || !path) return;
+    polling = true;
+    try {
+      const st = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        return undefined;
+      });
+      if (closed || !listeners.size || st === undefined) return;
+      const key = st && st.isFile()
+        ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
+        : "missing";
+      if (observedStatKey === null) {
+        observedStatKey = key;
+        if (key !== "missing") notify();
+        return;
+      }
+      if (key !== observedStatKey) {
+        observedStatKey = key;
+        notify();
+      }
+    } finally {
+      polling = false;
+    }
   }
 
   function ensureWatcher() {
@@ -113,11 +144,13 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     const opened = await openSafePiFile(path, MAX_PI_TRANSCRIPT_BYTES).catch(() => undefined);
     if (!opened) {
       cached = undefined;
+      observedStatKey = "missing";
       const state = await safePathState(path, "file");
       signal?.throwIfAborted();
-      return emptySnapshot(state === "missing" ? "idle" : "unknown");
+      return state === "missing" ? EMPTY_IDLE_SNAPSHOT : emptySnapshot("unknown");
     }
     const { file, size, identity, updatedAt, revision: fileRevision } = opened;
+    observedStatKey = fileRevision;
     try {
       signal?.throwIfAborted();
       if (closed) throw new Error("Pi transcript reader is closed");
@@ -160,11 +193,26 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         sessionId: transcript.header.id,
         entryDigests: branch.map((entry) => createHash("sha256").update(lines[entry.lineIndex]).digest("base64")),
       };
+      const title = piTitle(transcript.entries);
+      const earlier = cached && cached.fileRevision === fileRevision && cached.leaf === leaf
+        ? revisions.get(cached.snapshot)
+        : undefined;
+      if (
+        earlier &&
+        earlier.identity === revision.identity &&
+        earlier.sessionId === revision.sessionId &&
+        cached!.snapshot.title === title &&
+        earlier.entryDigests.length === revision.entryDigests.length &&
+        earlier.entryDigests.every((digest, index) => revision.entryDigests[index] === digest)
+      ) {
+        cached = { fileRevision, leaf, snapshot: cached!.snapshot, racy: isRacy(updatedAt) };
+        return cached.snapshot;
+      }
       const observed = observePiBranch(branch);
       const result: PiTranscriptSnapshot = {
         items,
         timestamps,
-        title: piTitle(transcript.entries),
+        title,
         updatedAt,
         chainHead: chainIds.at(-1) ?? null,
         chainIds,
@@ -198,8 +246,13 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       if (!timer) {
         ensureWatcher();
         timer = setInterval(() => {
+          const hadWatcher = Boolean(watcher);
           ensureWatcher();
-          notify();
+          if (!hadWatcher && watcher) {
+            notify();
+            return;
+          }
+          void pollStatAndNotify();
         }, 2000);
         timer.unref();
       }
@@ -211,6 +264,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     close() {
       closed = true;
       cached = undefined;
+      observedStatKey = null;
       listeners.clear();
       stopWatching();
     },
