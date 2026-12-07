@@ -7,6 +7,7 @@ import { basename, isAbsolute, normalize, sep } from "node:path";
 import { BackendError } from "./backend/types.js";
 import { attachHint, readHint } from "./backend/attach.js";
 import { supportsApprovals } from "./approvals.js";
+import { herdrCoreMachine } from "../shared/remote.js";
 import {
   AgentInfoResultSchema,
   AgentStartedResultSchema,
@@ -227,7 +228,8 @@ export async function launchAgent(
     }
     if (signal.aborted) throw abortedError();
 
-    // 2. Pick a place: a new tab in a workspace already rooted at cwd, else a new workspace.
+    // 2. Pick a place: a new tab in a workspace already rooted at cwd, else a new workspace. A remote herdr-core pane's
+    //    folder is on another machine, even when its path matches, so it never hosts a local agent.
     const wanted = normalizePath(cwd);
     // Same directory under another spelling (symlink): realpath both sides, but only when the strings differ.
     let wantedReal: Promise<string | null> | undefined;
@@ -242,6 +244,7 @@ export async function launchAgent(
       const panes = PaneListResultSchema.parse(await call("pane.list")).panes;
       let host: (typeof panes)[number] | undefined;
       for (const pane of panes) {
+        if (herdrCoreMachine(pane.terminal_id) !== null) continue;
         if (pane.cwd != null && (await sameDirectory(pane.cwd))) {
           host = pane;
           break;
