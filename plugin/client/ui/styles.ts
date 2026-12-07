@@ -96,8 +96,11 @@ export function useStyles(theme: Theme, compact: boolean) {
       primaryText: { color: c.accentForeground, fontSize: 14, fontWeight: "600" as const },
       secondary: { ...button, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1 },
       secondaryText: { color: c.foreground, fontSize: 14 },
-      rowButton: { paddingHorizontal: SPACE.sm, paddingVertical: 5, minHeight: compact ? 32 : 28, borderRadius: RADIUS.sm, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1 },
+      // Small buttons inside a pane row; `rowButtonOn` marks the one a tap on the row also does.
+      rowButton: { paddingHorizontal: SPACE.sm, minHeight: 28, borderRadius: RADIUS.sm, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1 },
+      rowButtonOn: { paddingHorizontal: SPACE.sm, minHeight: 28, borderRadius: RADIUS.sm, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: c.surface2, borderColor: c.accent, borderWidth: 1 },
       rowButtonText: { color: c.foreground, fontSize: 12 },
+      rowButtonTextOn: { color: c.accent, fontSize: 12, fontWeight: "600" as const },
       destructive: { ...button, backgroundColor: c.statusDanger },
       disabled: { opacity: 0.5 },
       iconButton: { width: HIT, height: HIT, alignItems: "center" as const, justifyContent: "center" as const, borderRadius: RADIUS.sm },
@@ -124,7 +127,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       glyph: { width: 18, textAlign: "center" as const, fontSize: 14, fontWeight: "700" as const },
       meta: { color: c.foregroundMuted, fontSize: 12, flexShrink: 0 },
       badge: { color: c.foregroundMuted, fontSize: 11, borderColor: c.border, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4 },
-      remoteBadge: { color: c.statusWarning, fontSize: 11, fontWeight: "600" as const, borderColor: c.statusWarning, borderWidth: 1, borderRadius: 4, paddingHorizontal: 5 },
+      // Remote is a fact, not a problem: accent, like the sheet's banner, rather than a warning colour.
+      remoteBadge: { color: c.accent, fontSize: 11, borderColor: c.accent, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4, flexShrink: 0 },
       rowNote: { paddingHorizontal: SPACE.md, paddingBottom: SPACE.sm, gap: SPACE.xs },
       footnote: { paddingHorizontal: SPACE.md, paddingVertical: SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
       empty: { padding: SPACE.lg, alignItems: "center" as const, gap: SPACE.sm },

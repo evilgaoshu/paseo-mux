@@ -28,6 +28,26 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
   );
 }
 
+/** A small in-row button; `hitSlop` stretches its 28pt box to a comfortable touch target. */
+export function RowButton({ label, accessibilityLabel, on, disabled, onPress, styles }: {
+  label: string; accessibilityLabel: string; on?: boolean; disabled?: boolean; onPress(): void; styles: Styles;
+}) {
+  const box = on ? styles.rowButtonOn : styles.rowButton;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled: Boolean(disabled) }}
+      disabled={disabled}
+      onPress={onPress}
+      hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
+      style={disabled ? [box, styles.disabled] : box}
+    >
+      <Text style={on ? styles.rowButtonTextOn : styles.rowButtonText} numberOfLines={1}>{label}</Text>
+    </Pressable>
+  );
+}
+
 /** A square, glyph-only button with a spoken label. Glyphs instead of icons: they render the same on every client. */
 export function IconButton({ glyph, label, onPress, styles, disabled }: {
   glyph: string; label: string; onPress(): void; styles: Styles; disabled?: boolean;
