@@ -231,6 +231,109 @@ describe("session connectivity notice lifecycle", () => {
       { id: "connectivity", title: "Disconnected from herdr-core", dismissed: true },
     ]);
   });
+
+  it("proactively fails an in-flight turn after 60s of continuous disconnect via LiveSession's timer without reconnecting", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent();
+    let hangList = false;
+    const listGate = Promise.withResolvers<void>();
+    const { session, events, push } = await openSession({
+      agent,
+      overrides: {
+        listAgents: async () => {
+          if (hangList) await listGate.promise;
+          return [agent];
+        },
+      },
+    });
+    const turnEvents = () => events.filter((e) => e.type === "session.turn");
+
+    // Start an in-flight turn, then permanently lose connectivity with listAgents hung so only LiveSession's timer can fire.
+    agent.agent_status = "working";
+    await session.live.reconcile();
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+
+    hangList = true;
+    push({ event: "observer.disconnected", data: { reason: "herdr-core subscription socket closed" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.state.connected).toBe(false);
+
+    // At 5s: connectivity notice fires, turn remains active.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(connectivityNotices(events)).toHaveLength(1);
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+
+    // At 59s: still not failed.
+    await vi.advanceTimersByTimeAsync(54_000);
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+
+    // At 60s (and past 61s): LiveSession's connectivity timer fires and proactively fails the turn without reconnecting.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(turnEvents()).toMatchObject([
+      { state: "started" },
+      { state: "failed", error: { message: expect.stringContaining("could not reconcile the in-flight turn") } },
+    ]);
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(session.state.connected).toBe(false);
+
+    // If the backend eventually recovers later, the connectivity notice is dismissed without emitting a duplicate turn failure.
+    hangList = false;
+    agent.agent_status = "idle";
+    listGate.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(session.state.connected).toBe(true);
+    expect(turnEvents()).toHaveLength(2);
+    expect(connectivityNotices(events)).toMatchObject([
+      { id: "connectivity", title: "Disconnected from herdr-core" },
+      { id: "connectivity", title: "Disconnected from herdr-core", dismissed: true },
+    ]);
+  });
+
+  it("proactively fails an in-flight turn after 60s when backend polls keep throwing and does not double-fail on later reconnect", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent();
+    let failBackend = false;
+    const { session, events } = await openSession({
+      agent,
+      overrides: {
+        listAgents: async () => {
+          if (failBackend) throw new Error("connect ECONNREFUSED /tmp/default.sock");
+          return [agent];
+        },
+      },
+    });
+    const turnEvents = () => events.filter((e) => e.type === "session.turn");
+
+    agent.agent_status = "working";
+    await session.live.reconcile();
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+
+    failBackend = true;
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(connectivityNotices(events)).toHaveLength(1);
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(turnEvents().map((e) => e.state)).toEqual(["started", "failed"]);
+    expect(session.state.tracker.activeTurn).toBeNull();
+
+    // Backend stays down longer, then recovers: still only one failure and one dismissal.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(turnEvents()).toHaveLength(2);
+
+    failBackend = false;
+    agent.agent_status = "idle";
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(true);
+    expect(turnEvents()).toHaveLength(2);
+    expect(connectivityNotices(events)).toMatchObject([
+      { id: "connectivity", title: "Disconnected from herdr-core" },
+      { id: "connectivity", title: "Disconnected from herdr-core", dismissed: true },
+    ]);
+  });
 });
 
 describe("composite backend session scoping", () => {

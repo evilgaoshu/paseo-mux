@@ -463,6 +463,76 @@ describe("TurnTracker", () => {
     expect(effects).toEqual(before);
   });
 
+  it("proactively fails an active turn via tickConnectivity after reconnectGiveUpMs without waiting for reconnect", () => {
+    const { tracker, effects, advance } = makeTracker({
+      thresholds: { connectivityNoticeDelayMs: 5_000, reconnectGiveUpMs: 60_000, interruptPendingMs: 10_000 },
+    });
+    tracker.reservePending({ turnId: "t1", clientMessageId: "m1" });
+    tracker.acceptPending();
+    tracker.interruptRequested();
+    tracker.observeConnectivityLost("socket closed");
+
+    // Before notice delay: next deadline is the notice grace boundary (5s).
+    expect(tracker.nextConnectivityNoticeDeadline).toBe(5_000);
+    advance(5_000);
+    tracker.tickConnectivity();
+    expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity" && !e.dismissed)).toHaveLength(1);
+    expect(turnEvents(effects)).toEqual([{ type: "turn", turnId: "t1", state: "started" }]);
+
+    // After notice is emitted, next deadline advances to the reconnect give-up boundary (60s).
+    expect(tracker.nextConnectivityNoticeDeadline).toBe(60_000);
+    advance(54_999);
+    tracker.tickConnectivity();
+    expect(tracker.isActive).toBe(true);
+    expect(turnEvents(effects)).toEqual([{ type: "turn", turnId: "t1", state: "started" }]);
+
+    // Crossing the 60s boundary proactively fails the turn, clears the armed interrupt, and clears the deadline.
+    advance(1_001); // 61s total
+    tracker.tickConnectivity();
+    expect(turnEvents(effects)).toEqual([
+      { type: "turn", turnId: "t1", state: "started" },
+      {
+        type: "turn", turnId: "t1", state: "failed",
+        error: "The observer lost the terminal backend and could not reconcile the in-flight turn; the agent may still be running in the terminal",
+      },
+    ]);
+    expect(tracker.activeTurn).toBeNull();
+    expect(tracker.nextConnectivityNoticeDeadline).toBeNull();
+    expect(tracker.nextDeadline).toBeNull();
+
+    // Repeated ticks and eventual reconnect dismiss the connectivity notice without failing the turn a second time.
+    advance(10_000);
+    tracker.tickConnectivity();
+    tracker.observeConnectivityRestored();
+    expect(turnEvents(effects)).toHaveLength(2);
+    expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity").map((e) => e.type === "notice" && e.dismissed === true))
+      .toEqual([false, true]);
+  });
+
+  it("clears nextConnectivityNoticeDeadline after notice when no turn is active, and keeps notice delay separate from give-up", () => {
+    const idle = makeTracker({ thresholds: { connectivityNoticeDelayMs: 5_000, reconnectGiveUpMs: 60_000 } });
+    idle.tracker.observeConnectivityLost();
+    expect(idle.tracker.nextConnectivityNoticeDeadline).toBe(5_000);
+    idle.advance(5_000);
+    idle.tracker.tickConnectivity();
+    expect(idle.tracker.nextConnectivityNoticeDeadline).toBeNull();
+
+    // Even if connectivityNoticeDelayMs > reconnectGiveUpMs, give-up fires on time without prematurely emitting the notice.
+    const delayedNotice = makeTracker({ thresholds: { connectivityNoticeDelayMs: 90_000, reconnectGiveUpMs: 60_000 } });
+    delayedNotice.tracker.observeStatus("working");
+    delayedNotice.tracker.observeConnectivityLost();
+    expect(delayedNotice.tracker.nextConnectivityNoticeDeadline).toBe(60_000);
+    delayedNotice.advance(60_000);
+    delayedNotice.tracker.tickConnectivity();
+    expect(turnEvents(delayedNotice.effects).at(-1)?.state).toBe("failed");
+    expect(delayedNotice.effects.filter((e) => e.type === "notice" && e.id === "connectivity")).toEqual([]);
+    expect(delayedNotice.tracker.nextConnectivityNoticeDeadline).toBe(90_000);
+    delayedNotice.advance(30_000);
+    delayedNotice.tracker.tickConnectivity();
+    expect(delayedNotice.effects.filter((e) => e.type === "notice" && e.id === "connectivity" && !e.dismissed)).toHaveLength(1);
+    expect(delayedNotice.tracker.nextConnectivityNoticeDeadline).toBeNull();
+  });
+
   it("fails an active turn with a binding-loss message on binding loss", () => {
     const { tracker, effects } = makeTracker();
     tracker.observeStatus("working");

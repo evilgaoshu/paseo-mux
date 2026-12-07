@@ -153,14 +153,14 @@ it("keeps the independent harness interrupt key and waits for native abort", asy
 
 /** `listAgents` that parks every call until the test resolves it, so overlapping validations finish in a chosen order. */
 function gatedList(agent: AgentInfo) {
-  const gates: Array<() => void> = [];
+  const gates: Array<(override?: AgentInfo[]) => void> = [];
   let gated = false;
   const listAgents = async () => {
     if (!gated) return [agent];
-    const parked = Promise.withResolvers<void>();
+    const parked = Promise.withResolvers<AgentInfo[] | undefined>();
     gates.push(parked.resolve);
-    await parked.promise;
-    return [agent];
+    const override = await parked.promise;
+    return override ?? [agent];
   };
   return { listAgents, gates, gate: () => { gated = true; }, ungate: () => { gated = false; } };
 }
@@ -179,6 +179,27 @@ it("an overlapping reconcile that commits first does not fail the prompt of the 
   list.ungate();
   list.gates[0]!();
   await sending;
+  expect(delivered.map((request) => request.method)).toEqual(["agent.prompt"]);
+  expect(events.filter((event) => event.type === "session.prompt_result")).toMatchObject([{ result: { type: "turn" } }]);
+});
+
+it("an older validation returning an empty list after a newer reconcile commits does not freeze the session", async () => {
+  const agent = makeAgent();
+  const list = gatedList(agent);
+  const { session, delivered, events } = await setup({ listAgents: list.listAgents });
+  list.gate();
+  const sending = session.prompt(prompt("one"));
+  await vi.waitFor(() => expect(list.gates).toHaveLength(1));
+  const polling = session.live.reconcile();
+  await vi.waitFor(() => expect(list.gates).toHaveLength(2));
+  // Newer validation commits first; older validation returns a stale empty list afterwards.
+  list.gates[1]!();
+  await polling;
+  list.ungate();
+  list.gates[0]!([]);
+  await sending;
+  expect(session.state.outcome).toBe("active");
+  expect(events.filter((event) => event.type === "session.notice" && event.notice.id === "history-or-agent-unavailable")).toEqual([]);
   expect(delivered.map((request) => request.method)).toEqual(["agent.prompt"]);
   expect(events.filter((event) => event.type === "session.prompt_result")).toMatchObject([{ result: { type: "turn" } }]);
 });
