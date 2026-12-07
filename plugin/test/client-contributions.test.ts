@@ -14,7 +14,7 @@ const PASEO_ID = /^[a-z][a-z0-9-]*$/;
 describe("client contributions", () => {
   it("uses only ids and timeline renderer kinds that Paseo's loader accepts, and wires the quota refresh command", async () => {
     const ids: string[] = [];
-    const commands: Array<{ id?: string; onSelect?: (ctx: { rpc: (def: { name: string }, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
+    const commands: Array<{ id?: string; onSelect?: (ctx: { openScreen: (input: { screenId: string; params?: Record<string, string> }) => void }) => Promise<void> | void }> = [];
     const client = new Proxy({}, {
       get: (_target, method: string) => (contribution: { id?: string; kind?: string; onSelect?: (ctx: never) => Promise<void> | void }) => {
         ids.push(method === "addTimelineRenderer" ? contribution.kind ?? "" : contribution.id ?? "");
