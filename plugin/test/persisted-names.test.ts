@@ -22,7 +22,7 @@ describe("persisted on-disk names", () => {
     const installer = await read("../scripts/install-tmux-hooks.mjs");
     expect(installer).toContain(`"${names.STATE_DIR_NAME}", "tmux-sessions"`);
     expect(installer).toContain(`path.join(xdg, "${names.STATE_DIR_NAME}")`);
-    expect(installer).toContain(`cfg["${names.LEGACY_HOOKS_KEY}"]`);
+    expect(installer).toContain(`cfg["${names.LEGACY_HOOKS_ENTRY}"]`);
     for (const script of ["../scripts/install-pi-companion.mjs", "../scripts/uninstall-hooks.mjs"]) {
       expect(await read(script)).toContain(JSON.stringify(names.PI_COMPANION_MARKER));
     }

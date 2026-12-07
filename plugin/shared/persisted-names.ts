@@ -19,4 +19,4 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 export const PI_COMPANION_NAME = "paseo-mux-pi-input.ts";
 export const PI_COMPANION_MARKER = "// paseo-mux Pi input companion.";
 /** Key of our entry in a hooks JSON object written by older installers. */
-export const LEGACY_HOOKS_KEY = "paseo-mux-tmux";
+export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";

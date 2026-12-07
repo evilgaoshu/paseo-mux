@@ -1,4 +1,4 @@
-import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, LEGACY_HOOKS_KEY, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
+import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, LEGACY_HOOKS_ENTRY, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -175,9 +175,9 @@ function removeAgyHookConfig(configPath: string): boolean {
   } catch {
     return false;
   }
-  if (!isPlainObject(raw) || !Object.hasOwn(raw, LEGACY_HOOKS_KEY)) return false;
+  if (!isPlainObject(raw) || !Object.hasOwn(raw, LEGACY_HOOKS_ENTRY)) return false;
   const next: Record<string, unknown> = { ...raw };
-  delete next[LEGACY_HOOKS_KEY];
+  delete next[LEGACY_HOOKS_ENTRY];
   if (Object.keys(next).length === 0) {
     fs.rmSync(configPath, { force: true });
   } else {
