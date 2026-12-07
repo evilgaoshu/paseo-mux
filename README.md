@@ -1,6 +1,6 @@
 # paseo-mux
 
-A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting, from desktop or phone, with Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi) and other agents that keep running in **herdr-core**, **[Rex](https://superlogical.ai/rex)** or **tmux** panes. Forked from [frdminc/paseo-mux](https://github.com/frdminc/paseo-mux).
+A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting, from desktop or phone, with Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi) and other agents that keep running in **herdr-core**, **[Rex](https://superlogical.ai/rex)** or **tmux** panes.
 
 | Provider | Timeline | Input & Stop | Extras |
 |---|---|---|---|
@@ -9,6 +9,24 @@ A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting, from desktop 
 | **Generic (Mux)** | Screen samples | Pane input | — |
 
 All backends run at once by default (`Backend mode: Auto`); a process seen by two of them is listed once. The plugin never starts or stops a backend, and makes no background calls to vendor APIs.
+
+## Mux or Paseo's built-in agents?
+
+Paseo can run Claude Code, Codex, Antigravity, Pi and others itself: the daemon starts the agent as its own subprocess and the chat is the only way in. Mux is for the other way of working: the agent runs as its normal terminal app in a pane you own, and Paseo attaches to it.
+
+| | Paseo built-in agent | Through Mux |
+|---|---|---|
+| Who starts the agent | The Paseo daemon, when you start a chat | You, in a herdr-core, Rex or tmux pane (or **+ New** on the Mux screen) |
+| Use it from a terminal too | No, it lives only in Paseo | Yes: the terminal and Paseo drive the same process, so you can switch at any time |
+| Agents started elsewhere | Not visible | Listed and attachable, from SSH, scripts or an old tmux session, with the earlier conversation loaded |
+| Timeline | Streamed from the agent | Read from the agent's own transcript, tool calls included (Generic agents: screen samples) |
+| Sending and Stop | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: through its companion) |
+| Approvals | Paseo's permission prompts | The terminal's own dialog as an `[Allow]`/`[Deny]` card; Allow confirms one time only |
+| Model, mode, thinking | Picked in Paseo, saved in agent profiles | Set in the terminal (Pi: live model and thinking controls) |
+| Overview | Paseo's workspaces | The **Mux** screen: every pane across backends, who needs you, search and filters |
+| Caveats | | Typing in the terminal while Paseo sends can interleave; images, files and text only |
+
+Use the built-in agents when the work starts and stays in Paseo. Use Mux when you live in a terminal multiplexer and want to watch, answer and steer those same agents from your desktop or phone.
 
 ## Install
 
@@ -33,4 +51,8 @@ Update with `paseo plugin update paseo-mux`. To remove every hook, cache and com
 cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
 ```
 
-After changing `harness-extension/pi.ts`, run `npm run sync:companion-source`. MIT licensed.
+After changing `harness-extension/pi.ts`, run `npm run sync:companion-source`.
+
+## Credits
+
+Started as a fork of [frdminc/paseo4herdr](https://github.com/frdminc/paseo4herdr), itself a fork of [sdananjay/paseo-herdr](https://github.com/sdananjay/paseo-herdr), which first brought OMP agents running in Herdr into Paseo chats. MIT licensed; the original copyright notice is kept in [LICENSE](LICENSE).
