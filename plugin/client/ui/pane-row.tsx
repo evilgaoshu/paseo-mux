@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
+import { agentLabel, errorMessage, herdrCoreMachine, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
@@ -36,7 +36,9 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
   const label = agentLabel(agent);
   const { link, open } = useOpenAgent(navigation, onChanged);
   const terminal = useOpenTerminal(navigation);
-  const primary = primaryRowAction(rowActions(agent, { canNavigate: Boolean(navigation) }));
+  const linkError = link.error ? `Couldn't open a chat: ${errorMessage(link.error)}` : null;
+  const actions = rowActions(agent, { canNavigate: Boolean(navigation) });
+  const primary = primaryRowAction(actions);
   // When attaching fails, Paseo's own Import session lists the agent under the same name.
   const importInstead = useMutation({
     mutationFn: async () => {
@@ -54,6 +56,36 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     if (primary === "openAgent") open(agent, label);
     else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
   };
+  const remoteMachine = herdrCoreMachine(agent.terminalId);
+  const showOpenChat = !agent.plain;
+  const openChatLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat";
+  const openTerminalLabel = terminal.isPending ? "Opening…" : "Open terminal";
+  const actionButtons = (
+    <>
+      {showOpenChat ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={remoteMachine ? `Open chat unavailable on ${remoteMachine}` : openChatLabel}
+          accessibilityState={{ disabled: busy || !actions.openAgent }}
+          disabled={busy || !actions.openAgent}
+          onPress={() => open(agent, label)}
+          style={busy || !actions.openAgent ? [styles.rowButton, styles.disabled] : styles.rowButton}
+        >
+          <Text style={styles.rowButtonText} numberOfLines={1}>{openChatLabel}</Text>
+        </Pressable>
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={openTerminalLabel}
+        accessibilityState={{ disabled: busy || !actions.openTerminal }}
+        disabled={busy || !actions.openTerminal}
+        onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })}
+        style={busy || !actions.openTerminal ? [styles.rowButton, styles.disabled] : styles.rowButton}
+      >
+        <Text style={styles.rowButtonText} numberOfLines={1}>{openTerminalLabel}</Text>
+      </Pressable>
+    </>
+  );
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
@@ -81,17 +113,20 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
             <View style={styles.row}>
               <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
               {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
+              {remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{`remote: ${remoteMachine}`}</Text> : null}
             </View>
             {line2 ? <Text style={styles.muted} numberOfLines={1}>{line2}</Text> : null}
             {compact && (pending || times) ? <Text style={pending ? styles.small : timeStyle} numberOfLines={1}>{pending ?? times}</Text> : null}
           </View>
           {!compact && (pending || times) ? <Text style={pending ? styles.meta : timeStyle} numberOfLines={1}>{pending ?? times}</Text> : null}
         </Pressable>
+        {!compact ? <View style={styles.row}>{actionButtons}</View> : null}
         <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>
-      {link.error || terminal.error || importInstead.error ? (
+      {compact ? <View style={[styles.wrap, { paddingHorizontal: 12, paddingBottom: 10 }]}>{actionButtons}</View> : null}
+      {linkError || terminal.error || importInstead.error ? (
         <View style={styles.rowNote}>
-          {link.error ? <ErrorText error={`Couldn't open a chat: ${errorMessage(link.error)}`} styles={styles} /> : null}
+          {linkError ? <ErrorText error={linkError} styles={styles} /> : null}
           {link.error && agent.cwd && navigation ? (
             <View style={styles.wrap}>
               <Button label="Import it instead" disabled={busy} onPress={() => importInstead.mutate()} styles={styles} />
