@@ -30,7 +30,7 @@ import {
   type HerdrTarget,
 } from "../shared/rpc.js";
 import { herdrSettings } from "../shared/settings.js";
-import { herdrCoreClientAttachSpec, openHerdrTerminal, tmuxClientAttachSpec } from "../client/actions.js";
+import { herdrCoreClientAttachSpec, openMuxTerminal, tmuxClientAttachSpec } from "../client/actions.js";
 import { backendLabel, backendOf, describeBackends } from "../client/helpers.js";
 
 function mockBackend(handlers: {
@@ -407,7 +407,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const createTerminal = vi.fn(async () => ({}));
     const paseo = { workspaces: { open: async () => ({ id: "ws-1", terminals: { create: createTerminal } }) } } as never;
-    await openHerdrTerminal(paseo, { cwd: "/tmp", attach: null, name: "tmux: claude", terminalId: "tmux:%1", workspaceId: "tmux:ws:$0" });
+    await openMuxTerminal(paseo, { cwd: "/tmp", attach: null, name: "tmux: claude", terminalId: "tmux:%1", workspaceId: "tmux:ws:$0" });
     expect(createTerminal).toHaveBeenCalledWith({
       name: "tmux: claude",
       command: "tmux",
@@ -416,7 +416,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     // Rex panes are GUI-managed and not attachable in Paseo terminal tabs
     await expect(
-      openHerdrTerminal(paseo, { cwd: "/tmp", attach: null, name: "rex: claude", terminalId: "rex:b1" }),
+      openMuxTerminal(paseo, { cwd: "/tmp", attach: null, name: "rex: claude", terminalId: "rex:b1" }),
     ).rejects.toThrow(/Rex panes don't support interactive CLI terminal attach/i);
   });
 
@@ -531,7 +531,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
     });
 
-    // Overview RPC + openHerdrTerminal with herdr-core
+    // Overview RPC + openMuxTerminal with herdr-core
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
     const stop = registerSocketRpcs(
@@ -554,7 +554,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const createTerminal = vi.fn(async () => ({}));
     const paseo = { workspaces: { open: async () => ({ id: "ws-hc", terminals: { create: createTerminal } }) } } as never;
-    await openHerdrTerminal(paseo, { cwd: "/tmp", attach: null, name: "herdr-core: claude", terminalId: "hc:t6" });
+    await openMuxTerminal(paseo, { cwd: "/tmp", attach: null, name: "herdr-core: claude", terminalId: "hc:t6" });
     expect(createTerminal).toHaveBeenCalledWith({
       name: "herdr-core: claude",
       command: "herdr-core",

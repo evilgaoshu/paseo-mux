@@ -85,7 +85,7 @@ it("herdrBind of a specifically-claimed pane through the fallback provider is re
     config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "term-fake" } } } });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "bind")).toBe(true));
   expect(events.find((event) => event.type === "request.failed" && event.requestId === "bind")).toMatchObject({
-    error: { message: "The Herdr agent in terminal term-fake is not a Fake agent" },
+    error: { message: "The agent in terminal term-fake is not a Fake agent" },
   });
 });
 

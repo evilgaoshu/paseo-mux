@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { HerdrHarnessSession, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession, type SessionDeps } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { HerdrClient } from "./support/herdr-socket-client.js";
 import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
@@ -16,7 +16,7 @@ function makeAgent(): AgentInfo {
     state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 };
 }
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 const subscriptions = new Set<BackendSubscription>();
 let fake: FakeHerdr | undefined;
 afterEach(async () => {
@@ -43,7 +43,7 @@ async function setup() {
   const queue: SubscriptionEventEnvelope[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
-  const session = new HerdrHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter, null), {
     adapter,
     listAgents: async () => { calls.push(pushed); if (block) await gate; return [agent]; },
     request: async (method) => {

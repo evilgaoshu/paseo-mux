@@ -190,7 +190,7 @@ function sanitizeSessionLabel(label: string | undefined): string {
   return cleaned || DEFAULT_SESSION_NAME;
 }
 
-function mapHerdrKeyToTmux(key: string): string {
+function mapKeyToTmux(key: string): string {
   const trimmed = key.trim();
   const lower = trimmed.toLowerCase();
   switch (lower) {
@@ -653,7 +653,7 @@ export class TmuxClient implements PaneBackend {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     if (!keys.length) return { type: "ok" };
-    const mapped = keys.map(mapHerdrKeyToTmux);
+    const mapped = keys.map(mapKeyToTmux);
     await this.execTmux(["send-keys", "-t", rawPane, ...mapped], { signal: options.signal });
     return { type: "ok" };
   }

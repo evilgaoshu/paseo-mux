@@ -8,7 +8,7 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { launchAgent } from "../server/launch.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import {
   agyQuotaCachePath,
   buildAgyUsageEnv,
@@ -44,7 +44,7 @@ afterEach(async () => {
 });
 
 describe("blocked startup launch + immediate TUI approval card", () => {
-  it("launchAgent succeeds when an approval-capable adapter starts blocked (e.g. 'Trust this folder?') and HerdrHarnessSession immediately emits [Allow]/[Deny] even with sessionRef: null", async () => {
+  it("launchAgent succeeds when an approval-capable adapter starts blocked (e.g. 'Trust this folder?') and MuxHarnessSession immediately emits [Allow]/[Deny] even with sessionRef: null", async () => {
     const pid = process.pid;
     let agentStatus: "blocked" | "idle" = "blocked";
     const sentKeys: string[][] = [];
@@ -148,7 +148,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     const binding = bindingOf(liveAgent(), agyAdapter, null);
     expect(binding.sessionRef).toBeNull();
 
-    const session = new HerdrHarnessSession("s-trust-1", binding, {
+    const session = new MuxHarnessSession("s-trust-1", binding, {
       adapter: agyAdapter,
       listAgents: async () => [liveAgent()],
       request,
@@ -449,7 +449,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     expect(afterSettings).toEqual({ model: "opus" });
   });
 
-  it("HerdrHarnessSession appends 5h & Weekly Quota metrics alongside Model/Context in session.metrics", async () => {
+  it("MuxHarnessSession appends 5h & Weekly Quota metrics alongside Model/Context in session.metrics", async () => {
     const now = Date.now();
     const adapter = {
       ...makeFakeAdapter(),
@@ -459,7 +459,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       }),
     };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "s-metrics-1",
       {
         harness: adapter.id,
@@ -513,7 +513,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       quotaEmptyHint: "Tap Quota pill to refresh",
     };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "s-metrics-hint",
       {
         harness: adapter.id,
@@ -725,7 +725,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     };
 
     const makeSession = (id: string, adapter: typeof agyTestAdapter | typeof passiveAdapter, events: ProviderEvent[]) => {
-      const s = new HerdrHarnessSession(
+      const s = new MuxHarnessSession(
         id,
         {
           harness: adapter.id,

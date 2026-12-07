@@ -93,7 +93,7 @@ const HARNESS_TOGGLES: readonly { key: HarnessSettingKey; label: string; hint: s
   { key: "enableAgy", label: "Enable Antigravity (agy) agents", hint: "Off: no new Antigravity discovery, import or launch. Open chats keep working." },
 ];
 
-function HerdrSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSurfaceProps["theme"] }) {
+function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSurfaceProps["theme"] }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(() => ({
     herdrCoreSocket: settings.values.herdrCoreSocketPath,
@@ -213,5 +213,5 @@ export function HerdrSettings({ theme }: PluginSurfaceProps) {
         ) : null}
       </SettingsSection>
     );
-  return <HerdrSettingsForm settings={settings} theme={theme} />;
+  return <MuxSettingsForm settings={settings} theme={theme} />;
 }

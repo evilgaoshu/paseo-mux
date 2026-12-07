@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { classifyHerdrPrompt } from "../server/prompt.js";
+import { classifyPromptDelivery } from "../server/prompt.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -77,7 +77,7 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
     inspectInput: async ({ pid }) => ({ pid, instanceId: "test-instance" }),
     submitPrompt: async (target, text, ctx) => {
       const result = await ctx.request("agent.prompt", { target: target.paneId, text }, { signal: ctx.signal });
-      return classifyHerdrPrompt(result, undefined, { terminalId: target.terminalId, sessionRef: target.ref, accepts: (kind) => kind === "pi" });
+      return classifyPromptDelivery(result, undefined, { terminalId: target.terminalId, sessionRef: target.ref, accepts: (kind) => kind === "pi" });
     },
   }, async () => socket);
   expect(await provider.status?.({})).toEqual({ available: true });
@@ -237,7 +237,7 @@ it("refuses to launch while the harness toggle is off, lists nothing, and still 
   await connection.send({ ...openNew, requestId: "off", sessionId: "other" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed")).toBe(true));
   expect(events.find((event) => event.type === "request.failed")).toMatchObject({
-    requestId: "off", error: { message: expect.stringMatching(/is turned off in the Herdr plugin settings/) } });
+    requestId: "off", error: { message: expect.stringMatching(/is turned off in the Mux plugin settings/) } });
   expect(launches).toHaveLength(1);
   const listCalls = sent.filter((request) => request.method === "agent.list").length;
   await connection.send({ type: "sessions", requestId: "list", cwd: "/work" });
@@ -276,7 +276,7 @@ it("refuses to reopen a conversation from another Herdr session instead of redir
   await connection.send({ type: "session.open", requestId: "reopen", sessionId: "again", config, persistence: opened.persistence, history: "replay" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "reopen")).toBe(true));
   expect(events.find((event) => event.type === "request.failed" && event.requestId === "reopen")).toMatchObject({
-    error: { message: expect.stringContaining('belongs to Herdr session "work", but the Herdr plugin now targets the default Herdr session') } });
+    error: { message: expect.stringContaining('belongs to Herdr session "work", but the Mux plugin now targets the default Herdr session') } });
 });
 
 it("fails the request on LaunchError and does not leave the session registered", async () => {

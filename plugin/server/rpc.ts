@@ -906,7 +906,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const active = await resolveActiveBackend(target, backendMode, { allowAutoStart: true });
     const agents = await listPaneTargets(active.req);
     const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
-    if (!agent) throw new Error("The agent is no longer running in Herdr.");
+    if (!agent) throw new Error("The agent is no longer running in its terminal.");
     // Same routing as the overview row: the owner chat's adapter if one exists, else new-work routing.
     // Without the chat list the owner is unknown and `select` could pick a different adapter than the
     // overview offered, so a failed listing refuses the restart instead of guessing.
@@ -916,9 +916,9 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, active.req));
     const adapter = ownerAdapter(reconciled, agent, target, resolver);
-    if (!adapter) throw new Error("The agent is no longer running in Herdr.");
+    if (!adapter) throw new Error("The agent is no longer running in its terminal.");
     // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
-    if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Herdr plugin settings`);
+    if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
     // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
     return (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
   });
@@ -1014,16 +1014,16 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     let epoch: number | null = null;
     if (enabled) {
       try { epoch = (await deps.shellEpoch?.()) ?? null; } catch (error) {
-        throw new Error(`The Herdr plugin settings could not be read, so shell input was not turned on (${error instanceof Error ? error.message : String(error)}); try again.`);
+        throw new Error(`The Mux plugin settings could not be read, so shell input was not turned on (${error instanceof Error ? error.message : String(error)}); try again.`);
       }
-      if (epoch === null) throw new Error("Shell input is turned off in the Herdr plugin settings; turn on \"Allow shell input\" there first.");
+      if (epoch === null) throw new Error("Shell input is turned off in the Mux plugin settings; turn on \"Allow shell input\" there first.");
     }
     if (sessions.length === 0) {
-      if (enabled) throw new Error("This conversation is not open in the Herdr plugin; open it in Paseo first.");
+      if (enabled) throw new Error("This conversation is not open in the Mux plugin; open it in Paseo first.");
       // Paseo owns the stored flag and the plugin cannot rewrite it, so remember the revocation; the next open of this agent id clears it.
       deps.openSessions?.revokeShell(agentId);
       // Never `applied: false` here: that reads as "nothing to stop". A conversation that is open but has no `PASEO_AGENT_ID` in its env cannot be reached by id, and keeps typing.
-      throw new Error(`No open conversation in the Herdr plugin has Paseo agent id ${agentId}, so nothing was stopped now. If it is closed, it loses shell input when it is next opened; if it is open and still typing, turn off "Allow shell input" in the Herdr plugin settings.`);
+      throw new Error(`No open conversation in the Mux plugin has Paseo agent id ${agentId}, so nothing was stopped now. If it is closed, it loses shell input when it is next opened; if it is open and still typing, turn off "Allow shell input" in the Mux plugin settings.`);
     }
     if (enabled) deps.openSessions?.clearRevoked(agentId);
     let applied = false;
@@ -1033,7 +1033,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
 
   server.handle(herdrChatShellAcknowledgeRpc, async ({ agentId }) => {
     const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
-    if (sessions.length === 0) throw new Error("This conversation is not open in the Herdr plugin; open it in Paseo first.");
+    if (sessions.length === 0) throw new Error("This conversation is not open in the Mux plugin; open it in Paseo first.");
     let acknowledged = false;
     for (const session of sessions) acknowledged = session.acknowledgeShell() || acknowledged;
     return { acknowledged };

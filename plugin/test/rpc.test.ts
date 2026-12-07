@@ -442,7 +442,7 @@ it("the restart RPC refuses a disabled adapter before restarting anything", asyn
     readTarget: async () => ({ target: target(fake.socketPath), piEnabled: false, enabled: (adapterId: string) => adapterId !== "pi" }),
     restart: async () => { restarted = true; return { pid: 1 }; },
   });
-  await expect(call(herdrAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).rejects.toThrow(/turned off in the Herdr plugin settings/);
+  await expect(call(herdrAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).rejects.toThrow(/turned off in the Mux plugin settings/);
   expect(restarted).toBe(false);
 });
 

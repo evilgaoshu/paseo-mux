@@ -7,7 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   ProviderEventSchema, ProviderInputSchema, type ProviderConnection, type ProviderEvent, type ProviderPermissionResponse,
 } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, capabilitiesFor } from "../server/session.js";
+import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
 import type { PermissionResponder } from "../server/host.js";
@@ -30,11 +30,11 @@ const tool = (id = "t1", extra: Partial<PendingApproval> = {}): PendingApproval 
 const question = (id = "q1", extra: Partial<PendingQuestion> = {}): PendingQuestion => ({ id, kind: "question", toolName: "ask", createdAt: AT,
   questions: [{ id: "a", question: "Which colour?", header: "Colour", multi: true, options: [{ label: "Red, dark" }, { label: "Blue", description: "cool" }, { label: "Green" }] }], ...extra });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface Rig {
-  session: HerdrHarnessSession; agent: AgentInfo; approvals: FakeApprovals; events: ProviderEvent[]; log: string[];
+  session: MuxHarnessSession; agent: AgentInfo; approvals: FakeApprovals; events: ProviderEvent[]; log: string[];
   responded: Array<{ requestId: string; response: ProviderPermissionResponse }>; sleeps: number[];
   paseo: { fail: boolean; present: boolean };
   release(count?: number): Promise<void>;
@@ -54,7 +54,7 @@ async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_s
   const paseoState = { fail: false, present: true };
   const binding = bindingOf(agent, adapter, null);
   options.binding?.(binding);
-  const session: HerdrHarnessSession = new HerdrHarnessSession("local", binding, {
+  const session: MuxHarnessSession = new MuxHarnessSession("local", binding, {
     adapter, listAgents: async () => [agent],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {

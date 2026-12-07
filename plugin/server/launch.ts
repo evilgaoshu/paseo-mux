@@ -159,7 +159,7 @@ export async function launchAgent(
   };
   const where = (code?: LaunchError["code"]): string => {
     if (!created) return "";
-    const base = `Herdr workspace ${created.workspaceId}, tab ${created.tabId}, pane ${created.paneId}`;
+    const base = `workspace ${created.workspaceId}, tab ${created.tabId}, pane ${created.paneId}`;
     // After an exit (or a dead Herdr) the named agent is gone, so only the pane can still be inspected.
     if (code === "exited" || code === "unreachable") return `${base}; inspect the pane with: ${backendRead(created.paneId)}`;
     return agentName ? `${base}; attach with: ${backendAttach(created.paneId, agentName)}` : base;
@@ -190,7 +190,7 @@ export async function launchAgent(
     if (at - transportDownSince >= UNREACHABLE_MS) {
       throw fail(
         "unreachable",
-        `Herdr became unreachable during launch (no reply for ${Math.round((at - transportDownSince) / 1000)}s: ${describe(error)}); the agent was probably stopped with it. Check Herdr and the pane`,
+        `The terminal backend became unreachable during launch (no reply for ${Math.round((at - transportDownSince) / 1000)}s: ${describe(error)}); the agent was probably stopped with it. Check the terminal backend and the pane`,
       );
     }
   };
@@ -271,7 +271,7 @@ export async function launchAgent(
     } catch (error) {
       if (error instanceof LaunchError) throw error;
       if (signal.aborted) throw abortedError();
-      throw new LaunchError(`Herdr could not create a pane for ${cwd}: ${describe(error)}`, "start_rejected");
+      throw new LaunchError(`The terminal backend could not create a pane for ${cwd}: ${describe(error)}`, "start_rejected");
     }
     const paneCreatedAt = now();
 
@@ -282,7 +282,7 @@ export async function launchAgent(
       await cleanup();
       created = undefined;
       throw new LaunchError(
-        `Herdr started the pane in ${actual ?? "an unknown directory"} instead of ${cwd}; closed the new ${createdWorkspace ? "workspace" : "tab"} ${createdWorkspace ? made.workspaceId : made.tabId}`,
+        `The terminal backend started the pane in ${actual ?? "an unknown directory"} instead of ${cwd}; closed the new ${createdWorkspace ? "workspace" : "tab"} ${createdWorkspace ? made.workspaceId : made.tabId}`,
         "cwd_mismatch",
       );
     }
@@ -333,14 +333,14 @@ export async function launchAgent(
             }
             continue;
           }
-          throw fail("start_rejected", `Herdr kept reporting the new pane as busy: ${error.message}`);
+          throw fail("start_rejected", `The terminal backend kept reporting the new pane as busy: ${error.message}`);
         }
         if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
           name = makeName();
           namesUsed += 1;
           continue;
         }
-        throw fail("start_rejected", `Herdr rejected agent.start (${error.code}): ${error.message}`);
+        throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
       }
     }
 
@@ -393,11 +393,11 @@ export async function launchAgent(
       if (byName) {
         registered = true;
         if (byName.terminal_id !== target.terminalId || (byName.name != null && byName.name !== name)) {
-          throw fail("not_ready", `Herdr agent ${name} no longer matches the launched terminal`);
+          throw fail("not_ready", `Agent ${name} no longer matches the launched terminal`);
         }
         if (byName.agent) agentEverSet = true;
         if (byName.agent && byName.agent !== kind) {
-          throw fail("not_ready", `Herdr detected agent "${byName.agent}" in the pane instead of "${kind}"`);
+          throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
         }
         if (byName.agent_status === "blocked") {
           if (allowBlocked && byName.agent === kind) return resultOf(byName);
@@ -441,7 +441,7 @@ export async function launchAgent(
             throw fail("not_ready", `The pane now hosts a different agent than the one launched`);
           }
           if (byPane.agent && byPane.agent !== kind) {
-            throw fail("not_ready", `Herdr detected agent "${byPane.agent}" in the pane instead of "${kind}"`);
+            throw fail("not_ready", `The terminal backend detected agent "${byPane.agent}" in the pane instead of "${kind}"`);
           }
           if (byPane.agent === kind) {
             // TIMEOUT ORPHAN (or unnamed after a lost start reply): re-attach our name.
@@ -449,7 +449,7 @@ export async function launchAgent(
               await call("agent.rename", { target: target.paneId, name });
             } catch (error) {
               if (signal.aborted) throw abortedError();
-              throw fail("timeout", `${kind} is running but Herdr would not re-attach the name ${name}: ${describe(error)}`);
+              throw fail("timeout", `${kind} is running but the terminal backend would not re-attach the name ${name}: ${describe(error)}`);
             }
             registered = true;
             agentEverSet = true;

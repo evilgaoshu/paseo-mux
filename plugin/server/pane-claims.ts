@@ -1,10 +1,10 @@
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 
 /** Live chats share pane ownership across providers and connections. */
 class PaneClaims {
-  private readonly sessions = new Map<string, HerdrHarnessSession>();
+  private readonly sessions = new Map<string, MuxHarnessSession>();
 
-  claim(socketPath: string, herdrSession: string | null, terminalId: string, session: HerdrHarnessSession): (() => void) | null {
+  claim(socketPath: string, herdrSession: string | null, terminalId: string, session: MuxHarnessSession): (() => void) | null {
     const key = JSON.stringify([socketPath, herdrSession, terminalId]);
     const owner = this.sessions.get(key);
     // Read-only history doesn't prevent a fresh chat from binding the running agent.
@@ -13,7 +13,7 @@ class PaneClaims {
     return () => { if (this.sessions.get(key) === session) this.sessions.delete(key); };
   }
 
-  move(socketPath: string, herdrSession: string | null, oldTerminalId: string, terminalId: string, session: HerdrHarnessSession): (() => void) | null {
+  move(socketPath: string, herdrSession: string | null, oldTerminalId: string, terminalId: string, session: MuxHarnessSession): (() => void) | null {
     const release = this.claim(socketPath, herdrSession, terminalId, session);
     if (!release) return null;
     const oldKey = JSON.stringify([socketPath, herdrSession, oldTerminalId]);

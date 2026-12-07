@@ -3,7 +3,7 @@ import type {
   ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
   PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 import { MAX_DECISIONS } from "./binding.js";
 import { DECISION_PLUGIN_ID, DECISION_ROW_KIND, DECISION_ROW_VERSION, type DecisionRowData } from "../shared/decision.js";
 
@@ -101,7 +101,7 @@ export class ApprovalController {
   private queue: Promise<void> = Promise.resolve();
   private readonly notices = new Set<string>();
 
-  constructor(private readonly session: HerdrHarnessSession) {
+  constructor(private readonly session: MuxHarnessSession) {
     this.enabled = supportsApprovals(session.adapter) ? "unknown" : "off";
   }
 

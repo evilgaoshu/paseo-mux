@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderPersistence, type ProviderPrompt, type ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
-import { createHerdrProvider } from "../server/provider.js";
+import { createMuxProvider } from "../server/provider.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
 import type { SubscriptionDescriptor, SubscriptionEventEnvelope, BackendSubscription } from "../server/backend/types.js";
@@ -17,8 +17,8 @@ import { FakeTranscript, makeFakeAdapter, type FakeTranscriptEntry } from "./fak
 /**
  * P4 release regression: the P2.5 move / reconnect / reload / changed-session contracts, proven for all three ways
  * a session starts: import (persistence), create (launch) and bind (attach to a running agent).
- * Session-level tests (4A, 4B, /new) drive one HerdrHarnessSession over a scripted world; provider-level tests (4C)
- * go through createHerdrProvider and a real fake Herdr socket, the way Paseo reopens a chat after a reload.
+ * Session-level tests (4A, 4B, /new) drive one MuxHarnessSession over a scripted world; provider-level tests (4C)
+ * go through createMuxProvider and a real fake Herdr socket, the way Paseo reopens a chat after a reload.
  */
 type Entry = "import" | "create" | "bind";
 const ALL: Entry[] = ["import", "create", "bind"];
@@ -115,7 +115,7 @@ class World {
     };
   }
   /** One full Paseo turn: prompt, then the harness commits the user and assistant rows. */
-  async turn(session: HerdrHarnessSession, id: string, text = "hello"): Promise<void> {
+  async turn(session: MuxHarnessSession, id: string, text = "hello"): Promise<void> {
     await session.prompt(prompt(id, text));
     this.store.append({ id: `u-${id}`, kind: "user", text });
     this.store.append({ id: `a-${id}`, kind: "assistant", text: `answer to ${text}` });
@@ -123,14 +123,14 @@ class World {
   }
 }
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 async function start(entry: Entry) {
   const world = new World(entry);
   const events: ProviderEvent[] = [];
   const deps = world.deps((event) => events.push(event));
-  const session = new HerdrHarnessSession("s", entry === "create" ? pendingBinding(world.adapter, null, "/work") : bindingOf(world.agent, world.adapter, null), deps);
+  const session = new MuxHarnessSession("s", entry === "create" ? pendingBinding(world.adapter, null, "/work") : bindingOf(world.agent, world.adapter, null), deps);
   sessions.push(session);
   if (entry === "create") await session.create(config, "skip", "req");
   else if (entry === "bind") { await session.bind(config, "req"); session.flushHistory(); }
@@ -139,8 +139,8 @@ async function start(entry: Entry) {
   return { world, events, session };
 }
 /** Wait for the observer to notice a lost event stream or an unreachable Herdr. */
-const disconnected = (session: HerdrHarnessSession) => vi.waitFor(() => expect(session.state.connected).toBe(false));
-const connected = (session: HerdrHarnessSession) => vi.waitFor(() => expect(session.state.connected).toBe(true));
+const disconnected = (session: MuxHarnessSession) => vi.waitFor(() => expect(session.state.connected).toBe(false));
+const connected = (session: MuxHarnessSession) => vi.waitFor(() => expect(session.state.connected).toBe(true));
 
 describe.each(ALL)("4A pane moves: %s", (entry) => {
   it("rebinds a pane.moved to another workspace by terminal and process identity, re-subscribes, re-persists and prompts the new pane", async () => {

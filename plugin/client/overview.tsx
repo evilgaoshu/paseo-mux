@@ -74,7 +74,7 @@ import {
 } from "./sort.js";
 import { clockSkewMs, classifyCache, tickIntervalMs } from "./time.js";
 import { detailLines, rowTexts, type DetailLine } from "./row.js";
-import { bindHerdrChat, bindNewPane, createHerdrChat, launchHerdrAgent, openHerdrTerminal, type NewAgentResult, type NewPane } from "./actions.js";
+import { bindHerdrChat, bindNewPane, createHerdrChat, launchMuxAgent, openMuxTerminal, type NewAgentResult, type NewPane } from "./actions.js";
 import { FolderField } from "./folder-field.js";
 
 type Theme = PluginScreenProps["theme"];
@@ -322,7 +322,7 @@ function useOpenTerminal(navigation: Navigation) {
   return useMutation({
     mutationFn: ({ agent, label, workspaceId }: { agent: OverviewAgent; label: string; workspaceId?: string }) => {
       const prefix = backendLabel(backendOf(agent));
-      return openHerdrTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${prefix}: ${label}`, terminalId: agent.terminalId, workspaceId });
+      return openMuxTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${prefix}: ${label}`, terminalId: agent.terminalId, workspaceId });
     },
     onSuccess: (workspaceId) => navigation?.openWorkspace({ workspaceId }),
   });
@@ -560,7 +560,7 @@ function NewChatForm({
   const mutation = useMutation({
     mutationFn: async () => {
       if (!isTerminal && activeChoice) {
-        return launchHerdrAgent(paseo, cwd, activeChoice.provider, { resolve: resolveHome });
+        return launchMuxAgent(paseo, cwd, activeChoice.provider, { resolve: resolveHome });
       }
       return createHerdrChat(
         paseo,
@@ -765,7 +765,7 @@ function NewAgentInWorkspaceButton({
   const mutation = useMutation({
     mutationFn: async (provider: string | null) => {
       if (provider && workspace.cwd) {
-        return launchHerdrAgent(paseo, workspace.cwd, provider, { title });
+        return launchMuxAgent(paseo, workspace.cwd, provider, { title });
       }
       const pane: NewPane = await createPane({ workspaceId: workspace.id });
       return bindNewPane(paseo, ready, pane, workspace.cwd, title);
@@ -968,7 +968,7 @@ function useTick(intervalMs: number): number {
  * chats or workspaces: the agent picker only panes with a detected agent, the terminal picker only panes with none. Both filter
  * on the workspace, tab and pane names as well as the title, program and folder.
  */
-function HerdrPicker({ kind, items, open, onOpenChange, navigation, onChanged, theme, styles }: {
+function MuxPicker({ kind, items, open, onOpenChange, navigation, onChanged, theme, styles }: {
   kind: PickerKind; items: FlatAgent[]; open: boolean; onOpenChange(open: boolean): void; navigation: NonNullable<Navigation>;
   onChanged(): void; theme: Theme; styles: Styles;
 }) {
@@ -1226,7 +1226,7 @@ function RefreshAgyQuotaButton({ styles }: { styles: Styles }) {
   );
 }
 
-export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenProps) {
+export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenProps) {
   const styles = useStyles(theme, layout.compact);
   const fetchOverview = useRpc(herdrOverviewRpc);
   const queryClient = useQueryClient();
@@ -1312,10 +1312,10 @@ export function HerdrOverviewScreen({ theme, layout, navigation }: PluginScreenP
         {navigation ? <Button label="Pick terminal" secondary onPress={() => setPicking("terminal")} styles={styles} /> : null}
       </View>
       {navigation ? (
-        <HerdrPicker kind="agent" items={paneItems} open={picking === "agent"} onOpenChange={closePicker} navigation={navigation} onChanged={refresh} theme={theme} styles={styles} />
+        <MuxPicker kind="agent" items={paneItems} open={picking === "agent"} onOpenChange={closePicker} navigation={navigation} onChanged={refresh} theme={theme} styles={styles} />
       ) : null}
       {navigation ? (
-        <HerdrPicker kind="terminal" items={paneItems} open={picking === "terminal"} onOpenChange={closePicker} navigation={navigation} onChanged={refresh} theme={theme} styles={styles} />
+        <MuxPicker kind="terminal" items={paneItems} open={picking === "terminal"} onOpenChange={closePicker} navigation={navigation} onChanged={refresh} theme={theme} styles={styles} />
       ) : null}
       <ShellNoticeModal note={notice} onClose={closeNotice} onNever={neverNotice} shell={shell} styles={styles} />
       {data && data.connection.status === "connected" ? (

@@ -1,7 +1,7 @@
 import type { HarnessAdapter, PromptDelivery, ShellSupport, TranscriptLocator, TranscriptReader } from "../types.js";
 import { PaneProcessInfoResultSchema, type PaneProcessInfo } from "../../backend/protocol.js";
 import { BackendError } from "../../backend/types.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { checkedShellForeground, shellTextProblem } from "../../shell.js";
 import { processGroupMembers, processInstanceId } from "../process-identity.js";
 import { openScreenReader, recordSubmittedPrompt } from "./screen.js";
@@ -124,16 +124,16 @@ export const genericAdapter: HarnessAdapter = {
     const expectation = { terminalId: target.terminalId, sessionRef: null, accepts: (kind: string | null | undefined) => (kind ?? null) === (target.agentKind ?? null) };
     let delivery: PromptDelivery;
     try {
-      delivery = classifyHerdrPrompt(await request("agent.prompt", { target: target.paneId, text }, { signal }), undefined, expectation);
+      delivery = classifyPromptDelivery(await request("agent.prompt", { target: target.paneId, text }, { signal }), undefined, expectation);
     } catch (error) {
       // A timeout or any error not proven to precede the write is `uncertain` and is never resent.
-      delivery = classifyHerdrPrompt(undefined, error, expectation);
+      delivery = classifyPromptDelivery(undefined, error, expectation);
     }
     if (delivery.type === "accepted") recordSubmittedPrompt(request, target.terminalId, text, new Date(), clientMessageId);
     return delivery;
   },
   interruptKeys: ["esc"],
-  // Esc interrupts the agents Herdr detects; with no detected kind nothing says what Esc would do, so no key is sent.
+  // Esc interrupts the agents The terminal backend detects; with no detected kind nothing says what Esc would do, so no key is sent.
   interruptKeysFor: (kind) => kind ? ["esc"] : [],
   promptWhileWorking: "reject",
   isOccupant: (proc: PaneProcessInfo): boolean => {

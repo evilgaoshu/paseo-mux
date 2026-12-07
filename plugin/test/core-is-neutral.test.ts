@@ -9,7 +9,7 @@ import { createResolver } from "../server/harness/resolve.js";
 import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "../server/binding.js";
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
 import { herdrSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -124,7 +124,7 @@ describe("neutral core", () => {
     const agent = fakeAgent({ agent_session: null });
     const summaries = await discoverSessions(adapter, [agent], { type: "sessions", requestId: "list", cwd: "/work" }, { resolver: createResolver([adapter]) });
     expect(summaries).toHaveLength(1);
-    expect(summaries[0].description).toBe("Fake in Herdr · pane pane-1 · idle · history unavailable");
+    expect(summaries[0].description).toBe("Fake · pane pane-1 · idle · history unavailable");
   });
 
   it("discovers id-backed fake sessions with a readable transcript", async () => {
@@ -138,7 +138,7 @@ describe("neutral core", () => {
     const summaries = await discoverSessions(adapter, [agent], { type: "sessions", requestId: "list" }, { resolver: createResolver([adapter]) });
     expect(summaries).toHaveLength(1);
     // Harness and pane identify the agent; the last prompt helps tell conversations apart.
-    expect(summaries[0].description).toBe("Fake in Herdr · pane pane-1 · idle — “hello”");
+    expect(summaries[0].description).toBe("Fake · pane pane-1 · idle — “hello”");
   });
 
   it("session open replays items and closes without a turn event", async () => {
@@ -151,7 +151,7 @@ describe("neutral core", () => {
     const agent = fakeAgent();
     const events: ProviderEvent[] = [];
     const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("local", binding, {
+    const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -178,7 +178,7 @@ describe("neutral core", () => {
     const agent = fakeAgent();
     const events: ProviderEvent[] = [];
     const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("local", binding, {
+    const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -202,7 +202,7 @@ describe("neutral core", () => {
     });
     const events: ProviderEvent[] = [];
     const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("local", binding, {
+    const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -276,7 +276,7 @@ describe("neutral core", () => {
     const binding = bindingOf(currentAgent, adapter, null);
     expect(binding.sessionRef).toBeNull();
 
-    const session = new HerdrHarnessSession("lazy-1", binding, {
+    const session = new MuxHarnessSession("lazy-1", binding, {
       adapter,
       listAgents: async () => [currentAgent],
       request: async () => ({ type: "pane_process_info", process_info: {
@@ -359,7 +359,7 @@ describe("neutral core", () => {
     const events: ProviderEvent[] = [];
     const binding = bindingOf(currentAgent, adapter, null);
 
-    const session = new HerdrHarnessSession("lazy-fast", binding, {
+    const session = new MuxHarnessSession("lazy-fast", binding, {
       adapter,
       listAgents: async () => [currentAgent],
       request: async () => ({ type: "pane_process_info", process_info: {

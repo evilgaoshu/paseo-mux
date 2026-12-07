@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { createTuiApprovalSupport, isOneTimeAllowOption, parseDialog } from "../server/harness/tui-approvals.js";
-import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
+import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -325,7 +325,7 @@ describe("createTuiApprovalSupport", () => {
     };
     const agent = makeAgent({ terminal_id: "hc:t6", pane_id: "hc:t6", agent_status: "blocked" });
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s-hc", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s-hc", bindingOf(agent, adapter, null), {
       adapter,
       listAgents: async () => [agent],
       request: async (method) => {

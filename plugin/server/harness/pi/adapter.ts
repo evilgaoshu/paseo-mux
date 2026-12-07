@@ -3,7 +3,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { processInstanceId } from "../process-identity.js";
 import type { HarnessAdapter, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
@@ -371,7 +371,7 @@ export const piAdapter: PiAdapter = {
         accepts: (kind: string | null | undefined) => kind === "pi",
       };
       try {
-        return classifyHerdrPrompt(
+        return classifyPromptDelivery(
           await request(
             "agent.prompt",
             { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -381,7 +381,7 @@ export const piAdapter: PiAdapter = {
           expectation,
         );
       } catch (error) {
-        return classifyHerdrPrompt(undefined, error, expectation);
+        return classifyPromptDelivery(undefined, error, expectation);
       }
     }
     if (delivery === "steer") {

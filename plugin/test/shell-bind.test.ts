@@ -93,7 +93,7 @@ it("without allowShell the shell pane is not even listed: the bind fails and pan
   expect(sent.some((request) => request.method === "pane.list")).toBe(false);
 });
 
-it("allowShell on a pane where Herdr detects an agent is refused", async () => {
+it("allowShell on a pane where The terminal backend detects an agent is refused", async () => {
   const { open, failure } = await rig([agentRow]);
   await open("open", bound({ allowShell: true }));
   expect(await failure("open")).toMatch(/shell input applies only to plain shell panes/);
@@ -111,6 +111,6 @@ it("allowShell at bind says the setting could not be read, not that it is off, w
 it("allowShell is refused at bind while the plugin setting is off, and the shell pane is not even listed", async () => {
   const { sent, open, failure } = await rig([], false);
   await open("open", bound({ allowShell: true }));
-  expect(await failure("open")).toMatch(/turned off in the Herdr plugin settings/);
+  expect(await failure("open")).toMatch(/turned off in the Mux plugin settings/);
   expect(sent.some((request) => request.method === "pane.list" || request.method.startsWith("pane.send"))).toBe(false);
 });

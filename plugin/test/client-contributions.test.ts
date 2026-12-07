@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 // The screens pull in react-native, which can't load under Node; only the contribution ids matter here.
-vi.mock("../client/overview", () => ({ HerdrOverviewScreen: () => null }));
+vi.mock("../client/overview", () => ({ MuxOverviewScreen: () => null }));
 vi.mock("../client/settings", () => ({ HerdrSettings: () => null }));
-vi.mock("../client/sidebar", () => ({ HerdrSidebarItem: () => null }));
+vi.mock("../client/sidebar", () => ({ MuxSidebarItem: () => null }));
 vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
-vi.mock("../client/home", () => ({ registerHerdrHome: () => () => {} }));
+vi.mock("../client/home", () => ({ registerMuxHome: () => () => {} }));
 
 // Paseo's client loader (packages/app/src/plugins/evaluate.ts) rejects any id or renderer kind outside this pattern,
 // and a rejection fails the whole plugin ("Invalid timeline renderer kind: herdr.decision").

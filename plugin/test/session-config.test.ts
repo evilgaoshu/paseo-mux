@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, capabilitiesFor } from "../server/session.js";
+import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -13,7 +13,7 @@ function makeAgent(): AgentInfo {
     state_labels: {}, tokens: {}, launch_pending: false, interactive_ready: true,
     state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 };
 }
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 const prompt = (id: string): ProviderPrompt => ({ clientMessageId: id, delivery: "auto",
   input: { type: "message", content: [{ type: "text", text: "hello" }] } });
@@ -30,7 +30,7 @@ async function setup(options: { withConfig?: boolean; open?: boolean; agent?: Pa
   const adapter = makeFakeAdapter(store, { config: live });
   const events: ProviderEvent[] = [];
   const delivered: string[] = [];
-  const session = new HerdrHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter, null), {
     adapter, listAgents: async () => [agent],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {

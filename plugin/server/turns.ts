@@ -108,7 +108,7 @@ export interface PendingSubmission {
 /** Truthful wording for a reservation that no evidence ever confirmed: delivery failed, nothing was resent. */
 const UNCERTAIN_FAILURE = "Paseo could not confirm the prompt reached the agent; it was not resent. Check the terminal.";
 /** Status evidence: the pane reported `unknown` for the whole unknown window after the turn began; the turn's fate is not knowable. */
-const UNKNOWN_TURN_FAILURE = "Herdr has reported this agent's status as unknown for too long, so Paseo cannot tell whether the turn finished. Check the terminal.";
+const UNKNOWN_TURN_FAILURE = "The terminal backend has reported this agent's status as unknown for too long, so Paseo cannot tell whether the turn finished. Check the terminal.";
 
 export class TurnTracker {
   private phase: Phase = { kind: "idle" };
@@ -314,7 +314,7 @@ export class TurnTracker {
       if (this.unknownSince === null) this.unknownSince = now;
       if (now - this.unknownSince > this.thresholds.unknownBindingLossMs) {
         this.unknownSince = null;
-        this.bindingLost("The Herdr agent status has been unknown for too long; input is disabled");
+        this.bindingLost("The agent status has been unknown for too long; input is disabled");
       }
       return;
     }
@@ -480,7 +480,7 @@ export class TurnTracker {
         id: "no-activity",
         severity: "info",
         title: "Turn ended with no activity observed",
-        description: `Herdr stayed idle with no state change for ${Math.round(this.thresholds.noActivitySettleMs / 1000)} seconds, so the turn was marked complete. A slow-starting agent may have been missed; check the terminal if this looks wrong.`,
+        description: `The agent stayed idle with no state change for ${Math.round(this.thresholds.noActivitySettleMs / 1000)} seconds, so the turn was marked complete. A slow-starting agent may have been missed; check the terminal if this looks wrong.`,
       });
     }
   }
@@ -526,7 +526,7 @@ export class TurnTracker {
       type: "notice",
       id: "connectivity",
       severity: "warning",
-      title: "Lost connection to Herdr",
+      title: "Lost connection to the terminal backend",
       description: "Input is suspended until the connection is restored.",
     });
   }
@@ -536,7 +536,7 @@ export class TurnTracker {
     if (this.disconnectedSince === null) return;
     const elapsed = this.now() - this.disconnectedSince;
     this.disconnectedSince = null;
-    this.emit({ type: "notice", id: "connectivity", severity: "warning", title: "Lost connection to Herdr", dismissed: true });
+    this.emit({ type: "notice", id: "connectivity", severity: "warning", title: "Lost connection to the terminal backend", dismissed: true });
     if (this.phase.kind === "active" || this.phase.kind === "ending") {
       if (elapsed > this.thresholds.reconnectGiveUpMs) {
         const { turnId } = this.phase;
@@ -544,7 +544,7 @@ export class TurnTracker {
         this.clearInterrupt();
         this.emit({
           type: "turn", turnId, state: "failed",
-          error: "The observer lost Herdr and could not reconcile the in-flight turn; the agent may still be running in the terminal",
+          error: "The observer lost the terminal backend and could not reconcile the in-flight turn; the agent may still be running in the terminal",
         });
       }
       // Otherwise keep the turn open and let a status/transcript re-read settle it.

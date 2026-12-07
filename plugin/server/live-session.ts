@@ -1,6 +1,6 @@
 import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import { diffTimeline, hashItem } from "./timeline.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 
 /**
@@ -39,7 +39,7 @@ export class LiveSession {
   private activeCompletionBaseline: number | null = null;
   private readonly forks: ForkWatcher;
 
-  constructor(private readonly session: HerdrHarnessSession) {
+  constructor(private readonly session: MuxHarnessSession) {
     this.forks = new ForkWatcher(session);
     // The session constructs the tracker before it is wired here; pin the adapter's evidence mode onto it.
     if (session.adapter.turnEvidence === "status") session.state.tracker.adoptEvidenceMode("status");
@@ -356,7 +356,7 @@ export class LiveSession {
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
     const previous = state.snapshot;
     if (previous && !snapshot.extendsPrevious(previous)) {
-      session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Herdr provider to import the current conversation separately; do not use the native provider on the same file.");
+      session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.");
       return;
     }
     const oldUserIds = new Set(previous?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);

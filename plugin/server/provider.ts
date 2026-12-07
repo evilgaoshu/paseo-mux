@@ -17,7 +17,7 @@ import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, parseBinding, type Binding } from "./binding.js";
 import { discoverSessions } from "./discovery.js";
 import { launchAgent } from "./launch.js";
-import { HerdrHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } from "./session.js";
+import { MuxHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } from "./session.js";
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { paneClaims } from "./pane-claims.js";
@@ -71,7 +71,7 @@ const BindOptionSchema = z.object({ terminalId: z.string().min(1), paneId: z.str
   /** Opt this binding into shell input: prompt text may run as commands in a plain shell pane. Default false. */
   allowShell: z.boolean().optional() });
 
-export function createHerdrProvider(
+export function createMuxProvider(
   adapter: HarnessAdapter,
   getSocketPath: () => Promise<string>,
   hooks: ProviderHooks = {},
@@ -92,7 +92,7 @@ export function createHerdrProvider(
       try {
         const herdr = await client();
         const result = await checkBackendStatus(herdr, adapter.herdrIntegration);
-        if (!result.available) return { available: false, diagnostic: result.diagnostic ?? "Herdr unavailable" };
+        if (!result.available) return { available: false, diagnostic: result.diagnostic ?? "No terminal backend is reachable" };
         // Import still works read-only without the companion, so the provider stays available.
         let companion: { ok: boolean; diagnostic?: string } | undefined;
         try { companion = await adapter.inputCompanionStatus?.(); }
@@ -118,8 +118,8 @@ export function createHerdrProvider(
         ),
       ];
       const listeners = new Set<(event: ProviderEvent) => void>();
-      const sessions = new Map<string, HerdrHarnessSession>();
-      const claims = new Map<HerdrHarnessSession, () => void>();
+      const sessions = new Map<string, MuxHarnessSession>();
+      const claims = new Map<MuxHarnessSession, () => void>();
       const controller = new AbortController();
       let closed = false;
       const emit = (event: ProviderEvent) => { if (!closed) for (const listener of listeners) listener(event); };
@@ -154,13 +154,13 @@ export function createHerdrProvider(
         };
       };
 
-      const claim = (session: HerdrHarnessSession, socketPath: string, terminalId = session.state.binding.terminalId) => {
+      const claim = (session: MuxHarnessSession, socketPath: string, terminalId = session.state.binding.terminalId) => {
         const release = paneClaims.claim(socketPath, session.state.binding.herdrSession, terminalId, session);
         if (!release) throw new Error(`This ${adapter.label} agent is already open in another conversation`);
         claims.set(session, release);
       };
-      const register = (sessionId: string, binding: Binding, deps: SessionDeps & { socketPath: string }, claimOnRegister = true): HerdrHarnessSession | null => {
-        const session = new HerdrHarnessSession(sessionId, binding, deps);
+      const register = (sessionId: string, binding: Binding, deps: SessionDeps & { socketPath: string }, claimOnRegister = true): MuxHarnessSession | null => {
+        const session = new MuxHarnessSession(sessionId, binding, deps);
         deps.claimPane = (terminalId) => {
           const binding = session.state.binding;
           const release = paneClaims.move(deps.socketPath, binding.herdrSession, binding.terminalId, terminalId, session);
@@ -250,7 +250,7 @@ export function createHerdrProvider(
               if (hooks.isEnabled) {
                 const enabled = await hooks.isEnabled();
                 if (closed) return;
-                if (!enabled) throw new Error(`${adapter.label} is turned off in the Herdr plugin settings`);
+                if (!enabled) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
               }
               const bindOption = input.config.providerOptions?.[HERDR_BIND_OPTION];
               if (bindOption !== undefined) {
@@ -263,16 +263,16 @@ export function createHerdrProvider(
                 let allowShellEpoch: number | null = null;
                 if (allowShell) {
                   try { allowShellEpoch = (await hooks.shellEpoch?.()) ?? null; } catch (error) {
-                    throw new Error(`The Herdr plugin settings could not be read, so shell input was not turned on (${error instanceof Error ? error.message : String(error)}); try again`);
+                    throw new Error(`The Mux plugin settings could not be read, so shell input was not turned on (${error instanceof Error ? error.message : String(error)}); try again`);
                   }
-                  if (allowShellEpoch === null) throw new Error("Shell input is turned off in the Herdr plugin settings; turn on \"Allow shell input\" there first");
+                  if (allowShellEpoch === null) throw new Error("Shell input is turned off in the Mux plugin settings; turn on \"Allow shell input\" there first");
                 }
                 const agent = (await (allowShell ? deps.listAgents(controller.signal, { includeShells: true }) : deps.listAgents(controller.signal))).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
                 if (closed) return;
-                if (!agent) throw new Error(`The Herdr agent in terminal ${parsed.data.terminalId} is no longer running`);
-                if (allowShell && agent.agent) throw new Error(`Herdr detects ${agent.agent} in terminal ${parsed.data.terminalId}; shell input applies only to plain shell panes`);
+                if (!agent) throw new Error(`The agent in terminal ${parsed.data.terminalId} is no longer running`);
+                if (allowShell && agent.agent) throw new Error(`The terminal backend detects ${agent.agent} in terminal ${parsed.data.terminalId}; shell input applies only to plain shell panes`);
                 // New binding: route by kind, so a specific adapter wins over this one even if it is the fallback.
-                if (resolver.select(agent.agent) !== adapter) throw new Error(`The Herdr agent in terminal ${parsed.data.terminalId} is not a ${adapter.label} agent`);
+                if (resolver.select(agent.agent) !== adapter) throw new Error(`The agent in terminal ${parsed.data.terminalId} is not a ${adapter.label} agent`);
                 const binding = bindingOf(agent, adapter, deps.getHerdrSession?.() ?? null, { allowShell, ...(allowShellEpoch !== null ? { allowShellEpoch } : {}) });
                 if (sessions.has(input.sessionId)) throw new Error("Session already open");
                 const session = register(input.sessionId, binding, deps);
@@ -309,7 +309,7 @@ export function createHerdrProvider(
               // An adapter without a launch spec is import/bind only; refuse before the companion
               // check or any Herdr I/O, so nothing is started on its behalf.
               if (!adapter.launch) {
-                throw new Error(`${adapter.label} agents can't be started from Paseo; start one in a Herdr terminal and import it instead.`);
+                throw new Error(`${adapter.label} agents can't be started from Paseo; start one in a terminal pane and import it instead.`);
               }
               // A created agent on legacy Herdr without the input companion would be read-only at once; refuse before launching.
               // On herdr-core / tmux, adapters fall back to backend prompt delivery so launching without a companion still works.
@@ -374,7 +374,7 @@ export function createHerdrProvider(
             const target = deps.getHerdrSession?.() ?? null;
             if (binding.herdrSession !== target) {
               const name = (session: string | null) => (session ? `Herdr session "${session}"` : "the default Herdr session");
-              throw new Error(`This conversation belongs to ${name(binding.herdrSession)}, but the Herdr plugin now targets ${name(target)}. Change the plugin's Herdr settings back to reopen it.`);
+              throw new Error(`This conversation belongs to ${name(binding.herdrSession)}, but the Mux plugin now targets ${name(target)}. Change the plugin's Herdr settings back to reopen it.`);
             }
             if (sessions.has(input.sessionId)) throw new Error("Session already open");
             const session = register(input.sessionId, binding, deps, false);

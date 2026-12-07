@@ -474,7 +474,7 @@ describe("launchAgent", () => {
       });
       const error = await failure(run(sim));
       expect(error.code).toBe("unreachable");
-      expect(error.message).toContain("Herdr became unreachable during launch");
+      expect(error.message).toContain("The terminal backend became unreachable during launch");
       expect(error.message).toContain("ECONNREFUSED");
       expect(error.message).toContain("inspect the pane with: herdr pane read p1");
       expect(error.message).not.toContain("attach");
@@ -669,7 +669,7 @@ describe("launchAgent", () => {
     expect(sim.methods).not.toContain("workspace.close");
   });
 
-  it("fails fast when Herdr detects a different agent kind", async () => {
+  it("fails fast when The terminal backend detects a different agent kind", async () => {
     const sim = new Sim();
     sim.on("agent.get", (p) => ({ type: "agent_info", agent: agent({ name: String(p.target), agent: "other", launch_pending: true }) }));
     const error = await failure(run(sim));

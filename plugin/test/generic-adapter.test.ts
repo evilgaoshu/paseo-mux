@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
@@ -201,7 +201,7 @@ describe("generic adapter", () => {
 
 /* ---------- session level ---------- */
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface WorldOptions { adapter?: HarnessAdapter; agent?: Partial<AgentInfo>; process?: PaneProcessInfo; routesNewWork?: (kind: string | null | undefined) => boolean }
@@ -226,7 +226,7 @@ async function world(options: WorldOptions = {}) {
     }
     return { type: "ok" };
   };
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
     adapter, listAgents: async () => [structuredClone(agent)], request,
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),

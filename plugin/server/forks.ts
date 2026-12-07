@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import type { NativeFork, TranscriptLocator } from "./harness/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 
 export const FORK_SCAN_INTERVAL_MS = 30_000;
 
@@ -22,7 +22,7 @@ export class ForkWatcher {
   /** Fork paths seen in exactly one scan so far; notified only if still foreign on the next scan. */
   private readonly pending = new Set<string>();
 
-  constructor(private readonly session: HerdrHarnessSession) {}
+  constructor(private readonly session: MuxHarnessSession) {}
 
   start(): void {
     if (this.running || !this.session.adapter.findForks) return;

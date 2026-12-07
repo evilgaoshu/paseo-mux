@@ -1,3 +1,4 @@
+import { STATE_DIR_NAME } from "../shared/persisted-names.js";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, constants, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -35,19 +36,19 @@ function resolveDir(configured: string | undefined, fallback: string, home: stri
 }
 
 /** Base state directory (`~/.local/state/paseo4herdr`, honoring `XDG_STATE_HOME`). */
-export function paseo4herdrStateBase(host?: HarnessHostContext): string {
+export function pluginStateBase(host?: HarnessHostContext): string {
   const home = host?.home ?? homedir();
   const env = host?.env ?? process.env;
   const xdgState = resolveDir(env.XDG_STATE_HOME, join(home, ".local", "state"), home);
-  return join(xdgState, "paseo4herdr");
+  return join(xdgState, STATE_DIR_NAME);
 }
 
 export function claudeQuotaCachePath(host?: HarnessHostContext): string {
-  return join(paseo4herdrStateBase(host), "claude-quota.json");
+  return join(pluginStateBase(host), "claude-quota.json");
 }
 
 export function agyQuotaCachePath(host?: HarnessHostContext): string {
-  return join(paseo4herdrStateBase(host), "agy-quota.json");
+  return join(pluginStateBase(host), "agy-quota.json");
 }
 
 function clampPercent(value: unknown): number | null {

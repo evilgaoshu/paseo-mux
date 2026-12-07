@@ -1,6 +1,6 @@
 import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
-import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, HerdrAgentStatus, HerdrTarget, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, HerdrTarget, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./sort.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
@@ -42,7 +42,7 @@ export const OVERVIEW_QUERY_KEY = ["herdr", "overview"] as const;
 export const TARGET_QUERY_KEY = ["herdr", "target"] as const;
 export const OVERVIEW_REFETCH_MS = 4000;
 
-const STATUS_LABELS: Record<HerdrAgentStatus, string> = {
+const STATUS_LABELS: Record<PaneAgentStatus, string> = {
   idle: "Idle",
   working: "Working",
   blocked: "Blocked",
@@ -59,14 +59,14 @@ export function withShellSwitch<T extends { allowShell: boolean; allowShellEpoch
   return { ...values, allowShell, allowShellEpoch: Math.max(now, values.allowShellEpoch + 1) };
 }
 
-export function statusLabel(status: HerdrAgentStatus): string {
+export function statusLabel(status: PaneAgentStatus): string {
   return STATUS_LABELS[status];
 }
 
 /** Status is never colour alone: each has a glyph and a word. */
-const STATUS_GLYPHS: Record<HerdrAgentStatus, string> = { working: "▶", blocked: "!", done: "✓", idle: "○", unknown: "?" };
+const STATUS_GLYPHS: Record<PaneAgentStatus, string> = { working: "▶", blocked: "!", done: "✓", idle: "○", unknown: "?" };
 
-export function statusGlyph(status: HerdrAgentStatus): string {
+export function statusGlyph(status: PaneAgentStatus): string {
   return STATUS_GLYPHS[status];
 }
 
@@ -156,7 +156,7 @@ function spokenAgo(iso: string | null, nowMs: number): string {
 
 export type StatusTone = "success" | "warning" | "danger" | "muted" | "accent";
 
-export function statusTone(status: HerdrAgentStatus): StatusTone {
+export function statusTone(status: PaneAgentStatus): StatusTone {
   switch (status) {
     case "working":
       return "accent";

@@ -1,0 +1,24 @@
+/**
+ * Names this plugin has already written to users' machines, inherited from paseo4herdr.
+ *
+ * They are contracts with existing files, not branding: hook scripts registered in each agent's settings
+ * (`~/.claude/settings.json`, `~/.codex/hooks.json`, …), the session-id state those hooks keep writing,
+ * the Pi input companion and the markers uninstall uses to recognise only our own files. Renaming any of
+ * them strands installed hooks (they write where the plugin no longer reads) and makes uninstall skip
+ * them, so a rename needs a migration that reads and cleans both names.
+ *
+ * `scripts/*.mjs` and `harness-extension/pi.ts` run outside the plugin and keep their own copies;
+ * `test/persisted-names.test.ts` keeps them in step.
+ */
+
+/** Directory under `$XDG_STATE_HOME` (default `~/.local/state`) holding hook state, quota caches and attachments. */
+export const STATE_DIR_NAME = "paseo4herdr";
+export const TMUX_HOOK_MARKER = "paseo4herdr tmux session hook";
+export const CLAUDE_STATUSLINE_MARKER = "paseo4herdr claude statusline hook";
+export const HOOK_SCRIPT_NAME = "paseo4herdr-tmux-session.sh";
+export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo4herdr-claude-statusline.sh";
+export const PI_HOOK_EXT_NAME = "paseo4herdr-tmux-session.ts";
+export const PI_COMPANION_NAME = "paseo4herdr-pi-input.ts";
+export const PI_COMPANION_MARKER = "// paseo4herdr Pi input companion.";
+/** Key of our entry in a hooks JSON object written by older installers. */
+export const LEGACY_HOOKS_KEY = "paseo4herdr-tmux";

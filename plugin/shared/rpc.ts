@@ -5,14 +5,14 @@ import { z } from "zod";
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).
  * The client never sends a socket path: the server resolves the Herdr target from the host settings.
  *
- * There is no `herdr.agent.start`, and the Herdr screen never launches a process: every "New agent" binds a Paseo chat
+ * There is no `herdr.agent.start`, and the Mux screen never launches a process: every "New agent" binds a Paseo chat
  * (`agents.create` with the `herdrBind` option) to a terminal pane that already exists, or to one `herdr.pane.create` or
  * `herdr.workspace.create` just opened. A plugin RPC can't create the chat itself, because the plugin SDK has no
  * agent-import call.
  */
 
 export const agentStatusSchema = z.enum(["idle", "working", "blocked", "done", "unknown"]);
-export type HerdrAgentStatus = z.infer<typeof agentStatusSchema>;
+export type PaneAgentStatus = z.infer<typeof agentStatusSchema>;
 
 export const backendKindSchema = z.enum(["herdr", "herdr-core", "tmux", "rex"]);
 export type BackendKind = z.infer<typeof backendKindSchema>;
@@ -440,7 +440,7 @@ export const folderSuggestionSchema = z.object({ path: z.string(), source: folde
 export type FolderSuggestion = z.infer<typeof folderSuggestionSchema>;
 
 /**
- * Folder autocomplete for the Herdr screen's folder fields. The daemon host owns the filesystem and the
+ * Folder autocomplete for the Mux screen's folder fields. The daemon host owns the filesystem and the
  * home directory, so the client asks here (it also uses `resolved` to turn `~/x` into an absolute path).
  */
 export const herdrFoldersSuggestRpc = defineRpc({

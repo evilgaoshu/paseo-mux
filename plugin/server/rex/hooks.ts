@@ -1,3 +1,4 @@
+import { STATE_DIR_NAME } from "../../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -39,7 +40,7 @@ export function rexHookStateDir(opts: RexHookStoreOptions = {}): string {
   if (envOverride) return resolve(home, expandTilde(envOverride, home));
   const xdg = env.XDG_STATE_HOME?.trim();
   const stateRoot = xdg ? resolve(home, expandTilde(xdg, home)) : join(home, ".local", "state");
-  return join(stateRoot, "paseo4herdr", "rex-sessions");
+  return join(stateRoot, STATE_DIR_NAME, "rex-sessions");
 }
 
 /** Path of the JSON hook record for one Rex block (`block:<uuid>` -> `.../block-<uuid>.json`). */

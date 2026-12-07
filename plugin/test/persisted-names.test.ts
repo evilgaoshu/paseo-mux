@@ -1,0 +1,31 @@
+import { readFile } from "node:fs/promises";
+import { describe, expect, it } from "vitest";
+import * as names from "../shared/persisted-names.js";
+// @ts-expect-error -- plain .mjs installer script without type declarations
+import * as tmuxHooks from "../scripts/install-tmux-hooks.mjs";
+// @ts-expect-error -- plain .mjs installer script without type declarations
+import * as piCompanion from "../scripts/install-pi-companion.mjs";
+
+const read = (rel: string) => readFile(new URL(rel, import.meta.url), "utf8");
+
+describe("persisted on-disk names", () => {
+  it("installer scripts export the same names the plugin reads and uninstalls", () => {
+    expect(tmuxHooks.TMUX_HOOK_MARKER).toBe(names.TMUX_HOOK_MARKER);
+    expect(tmuxHooks.HOOK_SCRIPT_NAME).toBe(names.HOOK_SCRIPT_NAME);
+    expect(tmuxHooks.CLAUDE_STATUSLINE_MARKER).toBe(names.CLAUDE_STATUSLINE_MARKER);
+    expect(tmuxHooks.CLAUDE_STATUSLINE_SCRIPT_NAME).toBe(names.CLAUDE_STATUSLINE_SCRIPT_NAME);
+    expect(tmuxHooks.PI_HOOK_EXT_NAME).toBe(names.PI_HOOK_EXT_NAME);
+    expect(piCompanion.COMPANION_NAME).toBe(names.PI_COMPANION_NAME);
+  });
+
+  it("scripts and the Pi companion spell the state dir, hooks key and companion marker the same way", async () => {
+    const installer = await read("../scripts/install-tmux-hooks.mjs");
+    expect(installer).toContain(`"${names.STATE_DIR_NAME}", "tmux-sessions"`);
+    expect(installer).toContain(`path.join(xdg, "${names.STATE_DIR_NAME}")`);
+    expect(installer).toContain(`cfg["${names.LEGACY_HOOKS_KEY}"]`);
+    for (const script of ["../scripts/install-pi-companion.mjs", "../scripts/uninstall-hooks.mjs"]) {
+      expect(await read(script)).toContain(JSON.stringify(names.PI_COMPANION_MARKER));
+    }
+    expect((await read("../harness-extension/pi.ts")).startsWith(names.PI_COMPANION_MARKER)).toBe(true);
+  });
+});
