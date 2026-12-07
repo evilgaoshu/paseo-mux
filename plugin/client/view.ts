@@ -63,13 +63,29 @@ export function filterCounts(items: readonly FlatAgent[]): Record<PaneFilter, nu
   return counts;
 }
 
-/** Case-insensitive match on what a row shows or could be looked up by: names, place, harness, program, folder, pane id. */
+/** Host identifier for panes running on this machine (not a remote herdr-core peer). */
+export const LOCAL_HOST = "local";
+
+/** Host filter chip selection: `"all"`, `"local"`, or a remote herdr-core machine name. */
+export type HostFilter = "all" | string;
+
+/** The host a pane runs on (`"local"` for local panes, else the remote herdr-core machine name). */
+export function paneHost(agent: Pick<OverviewAgent, "terminalId">): string {
+  return herdrCoreMachine(agent.terminalId) ?? LOCAL_HOST;
+}
+
+export function matchesHost(agent: Pick<OverviewAgent, "terminalId">, hostFilter: HostFilter): boolean {
+  return hostFilter === "all" || paneHost(agent) === hostFilter;
+}
+
+/** Case-insensitive match on what a row shows or could be looked up by: names, host, place, harness, program, folder, pane id. */
 export function matchesQuery(item: FlatAgent, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   const { agent } = item;
   return [
     workspaceText(item.workspace),
+    paneHost(agent),
     tabText(item.tab),
     paneText(agent, item.tabPanes),
     agentLabel(agent),
@@ -88,6 +104,8 @@ export interface PaneSection {
   hiddenTerminals: number;
   /** Machines that this workspace's remote `herdr-core` panes run on, including panes the filter hides. */
   remoteMachines: string[];
+  /** Distinct hosts represented by this workspace's panes (`"local"` when empty or local-only). */
+  hosts: string[];
 }
 
 /** Machines that a workspace's remote `herdr-core` panes run on, in the order the backend lists them; empty when all are local. */
@@ -95,24 +113,85 @@ export function workspaceMachines(workspace: OverviewWorkspace): string[] {
   return [...new Set(workspace.tabs.flatMap((tab) => tab.agents.flatMap((agent) => herdrCoreMachine(agent.terminalId) ?? [])))];
 }
 
+/** Distinct hosts present in a workspace (local first if present, else remote machines; empty workspaces belong to `"local"`). */
+export function workspaceHosts(workspace: OverviewWorkspace): string[] {
+  const seen = new Set<string>();
+  let hasLocal = false;
+  const remotes: string[] = [];
+  for (const tab of workspace.tabs) {
+    for (const agent of tab.agents) {
+      const host = paneHost(agent);
+      if (host === LOCAL_HOST) hasLocal = true;
+      else if (!seen.has(host)) {
+        seen.add(host);
+        remotes.push(host);
+      }
+    }
+  }
+  if (!hasLocal && remotes.length === 0) return [LOCAL_HOST];
+  return hasLocal ? [LOCAL_HOST, ...remotes] : remotes;
+}
+
+/** Distinct hosts across all workspaces, always listing `"local"` first when present. */
+export function availableHosts(workspaces: readonly OverviewWorkspace[]): string[] {
+  let hasLocal = false;
+  const remotes: string[] = [];
+  const seen = new Set<string>();
+  for (const workspace of [...workspaces].sort((a, b) => a.number - b.number)) {
+    for (const host of workspaceHosts(workspace)) {
+      if (host === LOCAL_HOST) hasLocal = true;
+      else if (!seen.has(host)) {
+        seen.add(host);
+        remotes.push(host);
+      }
+    }
+  }
+  return hasLocal ? [LOCAL_HOST, ...remotes] : remotes;
+}
+
+/** Counts of panes matching `filter` grouped by host, plus `"all"`. */
+export function hostCounts(items: readonly FlatAgent[], filter: PaneFilter): Record<string, number> {
+  const counts: Record<string, number> = { all: 0 };
+  for (const { agent } of items) {
+    if (!matchesFilter(agent, filter)) continue;
+    counts.all = (counts.all ?? 0) + 1;
+    const host = paneHost(agent);
+    counts[host] = (counts[host] ?? 0) + 1;
+  }
+  return counts;
+}
+
 /**
- * One section per workspace, in the backend's order, holding the panes that pass the filter and the search. With the `all`
- * filter and no search every workspace is listed, even one with no agent (so it can still offer "+"); otherwise a workspace
- * with nothing to show is left out.
+ * One section per workspace, with local workspaces listed above remote ones (and backend number order within each group),
+ * holding the panes that pass the status filter, host filter, and search. With the `all` filter and no search every
+ * matching workspace is listed, even one with no agent (so it can still offer "+"); otherwise a workspace with nothing to
+ * show is left out.
  */
-export function paneSections(workspaces: readonly OverviewWorkspace[], filter: PaneFilter, query: string): PaneSection[] {
+export function paneSections(
+  workspaces: readonly OverviewWorkspace[],
+  filter: PaneFilter,
+  query: string,
+  hostFilter: HostFilter = "all",
+): PaneSection[] {
   const items = flattenOverview(workspaces).sort(compareMuxOrder);
   const showEmpty = filter === "all" && !query.trim();
+  const ordered = [...workspaces]
+    .map((workspace) => ({ workspace, remoteMachines: workspaceMachines(workspace), hosts: workspaceHosts(workspace) }))
+    .sort((a, b) => Number(a.remoteMachines.length > 0) - Number(b.remoteMachines.length > 0) || a.workspace.number - b.workspace.number);
   const sections: PaneSection[] = [];
-  for (const workspace of [...workspaces].sort((a, b) => a.number - b.number)) {
-    const own = items.filter((item) => item.workspace.id === workspace.workspaceId);
-    const shown = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
-    if (shown.length === 0 && !showEmpty) continue;
+  for (const { workspace, remoteMachines, hosts } of ordered) {
+    const own = items.filter((item) => item.workspace.id === workspace.workspaceId && matchesHost(item.agent, hostFilter));
+    const matched = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
+    const fallbackTerminals = showEmpty && matched.length === 0 ? own.filter((item) => item.agent.plain) : [];
+    const shown = matched.length > 0 ? matched : fallbackTerminals;
+    const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
+    if (shown.length === 0 && !(showEmpty && hostMatches)) continue;
     sections.push({
       workspace: { id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd },
       items: shown,
-      hiddenTerminals: filter === "all" ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
-      remoteMachines: workspaceMachines(workspace),
+      hiddenTerminals: filter === "all" && fallbackTerminals.length === 0 ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
+      remoteMachines,
+      hosts,
     });
   }
   return sections;
