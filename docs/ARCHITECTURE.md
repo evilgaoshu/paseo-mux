@@ -1,185 +1,97 @@
 # Architecture
 
-For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md).
-
-Version `v0.3.0` connects Paseo to Pi, Claude Code, Codex, Antigravity (`agy`), and other agents running in **`herdr-core` (`hc`), Rex, and/or tmux** panes simultaneously (`backendMode: "auto" | "herdr-core" | "rex" | "tmux"`, default `"auto"`). Dedicated adapters read each agent's local JSONL transcript (for timeline, context window usage, read-only model/thinking display, and slash commands); Pi also loads an in-process input companion for live config, steer, and abort, while Tier-2 adapters (`claude`, `codex`, `agy`) and `generic` use the active backend (`agent.prompt`, `pane.send_text`, `pane.send_keys`) for prompt delivery, mid-turn steering (`prompt.steer`), native remote `[Allow]`/`[Deny]` approval cards (`harness/tui-approvals.ts`), and Stop. `herdr-core`, Rex, or tmux owns every terminal and process.
+For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md). Detailed behaviour lives in the code's doc comments; this page is the map.
 
 ```
 Paseo daemon
- ├─ client bundle (index.client.tsx): Mux screen ([herdr-core]/[Rex]/[tmux] badges, Show shells toggle), settings (backendMode, hc socket, rex bin), Reconnect + model composer pills, timeline row
- └─ server bundle (index.server.ts): providers "mux-pi", "mux-claude", "mux-codex", "mux-agy", "mux-generic", management RPCs, hooks
-        │  seam 2: CompositeBackendClient (server/backend/composite.ts + observer.ts)
-        ├──▶ HerdrCoreClient (server/herdr-core/client.ts, JSON-RPC 2.0 NDJSON, prefix "hc:")      ──▶ herdr-core PTYs
-        ├──▶ RexClient (server/rex/client.ts + observer.ts, --autostart=false CLI/NDJSON, "rex:")  ──▶ Rex terminal blocks
-        └──▶ TmuxClient (server/tmux/client.ts + observer.ts, IDs prefixed "tmux:")                ──▶ tmux panes
-               │                 │  seam 3 (Pi only): <tmpdir>/pi-input-<pid>/sock  (JSON line per request)
-               │                 └─ input companion (harness-extension/pi.ts)
-               └─ session files (JSONL) ◀── tailed by the server (FileTail / openJsonlTranscript)
+ ├─ client bundle (index.client.tsx): Mux screen, settings, composer pills, decision rows
+ └─ server bundle (index.server.ts): providers mux-{pi,claude,codex,agy,generic}, management RPCs, hooks
+        │  PaneBackendClient (server/backend/composite.ts)
+        ├──▶ herdr-core  JSON-RPC 2.0 over a Unix socket       ids "hc:…"
+        ├──▶ Rex         CLI + NDJSON event stream, connect-only ids "rex:…"
+        └──▶ tmux        tmux commands + one shared /proc scan   ids "tmux:…"
+               │  Pi only: <tmpdir>/pi-input-<pid>/sock ──▶ input companion (harness-extension/pi.ts)
+               └─ agent transcripts (JSONL), tailed by the server
 ```
 
-## The three seams
+## Seams
 
-| Seam | Direction | What crosses it | Code |
-|---|---|---|---|
-| 1. Paseo plugin API (`@getpaseo/plugin`) | Paseo ⇄ plugin | Provider protocol events (`prompt.steer`, `session.usage`, `session.commands`, `permission.requested`, `session.can_stop_runtime`), settings, RPCs, lifecycle hooks, client screens | `index.server.ts`, `index.client.tsx`, `server/provider.ts`, `server/rpc.ts`, `shared/rpc.ts` |
-| 2. Pane backend (`herdr-core` + Rex + tmux composite) | server → `herdr-core` / Rex / tmux | `ping`, `agent.list`, `agent.start`, `agent.prompt` (with `allowWorking` for steer), `pane.list`, `pane.process_info`, `pane.send_text`, `pane.send_keys`, `workspace.list` / `workspace.create`, `tab.list` / `tab.create`, `integration.list`, `events.subscribe` | `server/backend/composite.ts`, `server/backend/observer.ts`, `server/herdr-core/*`, `server/rex/*`, `server/tmux/*` |
-| 3. Pi input companion | server → Pi process | `inspect`, `submit`, `steer`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
+| Seam | What crosses it | Code |
+|---|---|---|
+| Paseo plugin API | Provider protocol (`session.*`, `timeline.item`, `permission.requested`, `prompt.steer`, `session.usage`/`metrics`), settings, RPCs, screens | `index.server.ts`, `index.client.tsx`, `server/provider.ts`, `server/rpc.ts`, `shared/rpc.ts` |
+| Pane backend | `agent.list`, `agent.start`, `agent.prompt`, `pane.list`, `pane.process_info`, `pane.send_text`/`send_keys`, `workspace.*`, `tab.*`, `events.subscribe` | `server/backend/`, `server/{herdr-core,rex,tmux}/` |
+| Pi companion | `inspect`, `submit`, `steer`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
 
-Every backend implements the typed `PaneBackend` interface (`server/backend/pane-backend.ts`); `request(method, params)` is checked against `BackendParams` at compile time and routed by one shared dispatcher. herdr-core speaks JSON-RPC 2.0 over its Unix socket, Rex is driven through its CLI and NDJSON event stream, and tmux through `tmux` commands plus a shared `/proc` scan per poll for foreground processes. Each backend's event stream reconnects or re-polls and reports gaps. Pi requests use a fresh connection. The protocol checks a nonce, process identity, session reference and companion generation. A write whose outcome is unclear is reported as `uncertain` and is never retried.
+Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `request(method, params)` is type-checked against `BackendParams` and routed by one dispatcher. The composite merges lists from all enabled backends, deduplicates a process seen twice (herdr-core > Rex > tmux), routes by id prefix, and falls back herdr-core → Rex → tmux for creation.
 
-## Module map
+## Modules
 
-### `plugin/server/`
-
-| Module | Role |
-|---|---|
-| `provider.ts` | `createMuxProvider(adapter, getSocketPath, hooks)`: one Paseo provider per harness (`mux-<id>`). Handles `catalog`, `sessions` (import list), `session.open` (create, bind, reopen), `session.prompt`, `session.interrupt`, `session.permission`, `session.configure`, `session.close`, and provider `status()`. |
-| `session.ts` | `MuxHarnessSession`: one open chat. Owns `SessionState`, `create` / `bind` / `open`, `validateAgent`, `freeze`. |
-| `live-session.ts` | `LiveSession`: the reconcile loop (2 s poll, the backend event notifications, transcript tail), early-abort detection, deadline timers. |
-| `turns.ts` | `TurnTracker`: pure turn lifecycle state machine. No I/O. |
-| `prompt.ts` | `PromptController`: prompt admission and delivery, Stop. |
-| `approvals.ts` | `ApprovalController`: Neutral permission and decision plumbing for adapters that expose those capabilities. The registered Pi and Generic adapters leave dialogs in the terminal. |
-| `config.ts` | `ConfigController`, `ModelCache`: model and thinking level selection. |
-| `forks.ts` | `ForkWatcher`: scans for sibling session files forked from the bound one. |
-| `binding.ts` | `Binding` (what a chat is attached to), persistence encode and parse, `sameRef`. |
-| `discovery.ts` | Builds the Import session list from `agent.list`. |
-| `launch.ts` | `launchAgent`: workspace or tab creation, `agent.start`, readiness polling, cleanup on failure. |
-| `restart.ts` | `restartAgent`: in-place SIGTERM and resume for "Restart to enable input". |
-| `rpc.ts` | `registerManagementRpcs`: `mux.target`, `mux.overview`, `mux.diagnostics`, `mux.agent.restart`, `mux.chat.ready`, `mux.duplicates.archive` (compare-and-archive: re-reads the owner chat, never starts the backend), `mux.workspace.create`, `mux.folders.suggest`; chat reconciliation per terminal. |
-| `folders.ts` | Folder suggestion and `~` expansion. |
-| `timeline.ts` | Stable-id diffing of transcript snapshots into `timeline.item` rows. |
-| `file-tail.ts` | `FileTail`: incremental, torn-line-tolerant reads of a growing file. |
-| `bound-sessions.ts`, `pane-claims.ts` | Registry of bound chats awaiting `mux.chat.ready`; one active chat per terminal. |
-| `host.ts` | `PaseoHost`: keeps the Paseo API handle captured from a lifecycle hook, for answering permissions. |
-| `backend/` | Multi-backend composite seam: `composite.ts` (`PaneBackendClient`, `createCompositeBackend`, `isHerdrCoreBackendId`, `isRexBackendId`, `isTmuxBackendId`, simultaneous `herdr-core` + Rex + tmux list merging, live PID / `(pid, tty)` deduplication preferring `herdr-core` > `rex` > `tmux`, `hc:`/`rex:`/`tmux:` prefix routing, creation fallback `herdr-core` → `rex` → `tmux`, `checkHealth()`), `observer.ts` (`mergeSubscriptions` multiplexing multiple `BackendSubscription` streams), `pane-backend.ts` (`BackendParams` request vocabulary, type-checked `BackendRequestFn`, the `PaneBackend` operation interface each backend implements, and the shared `dispatchBackendRequest`), `protocol.ts` (zod wire schemas), `types.ts` (`BackendError`, `RequestOptions`, subscription types), `status.ts` (`checkBackendStatus`), `targets.ts` (`listPaneTargets`), `attach.ts` (`attachHint`/`readHint`: copy-paste recovery commands built from each backend's validated argv builder). |
-| `herdr-core/` | The `herdr-core` (`hc`) backend seam implementing `PaneBackendClient`: `client.ts` (`createHerdrCoreClient`, native JSON-RPC 2.0 NDJSON over Unix socket, `hello { generation: 1 }`, `terminal.*`, `doc.get`, human workspace/tab label parsing, `allowWorking` steer support, live `events.subscribe` translation), `ids.ts` (`hc:` namespace helpers & safe `hcAttachArgs`), `session-resolve.ts` (3-layer session ref resolution: hook file → foreground `argv` flags → `terminals.json` `resume.words`). |
-| `rex/` | The Superlogical Rex backend seam implementing `PaneBackendClient`: `client.ts` (`createRexClient`, strict `--autostart=false` + `REX_AUTOSTART=0`, Perl `(R)?ex` rejection, exit-code-4 server-stopped handling, OSC 7501 `program_status`, 4-layer session ref resolution via `$REX_BLOCK` hook / argv / Claude PID / OSC 7577), `observer.ts` (`rex events --all --json` push NDJSON stream), `ids.ts` (`rex:` namespace helpers & safe `rexFocusArgs`), `hooks.ts` (`~/.local/state/paseo-mux/rex-sessions/`). |
-| `tmux/` | The tmux backend seam implementing `PaneBackendClient`: `client.ts` (`createTmuxClient`, `TmuxClient`, pre-validated `agent.prompt` with `allowWorking` steer support), `observer.ts` (`createTmuxObserver` polling stream), `ids.ts` (`tmux:` namespace helpers and injection-safe `tmuxAttachArgs`/`tmuxAttachCommand`), `process.ts` (`/proc` + `ps` foreground inspection), `detect.ts` (agent occupant & screen status detection + `TmuxStateTracker`), `hooks.ts` (optional lightweight session-ID hook state store). |
-| `harness/` | The adapter contract and routing. `types.ts` (`HarnessAdapter`, `PromptDeliveryContext`, `SessionRefTiming`, `TranscriptLineFolder`), `registry.ts` (Pi, Claude Code, Codex, Antigravity, Generic), `resolve.ts` (kind to adapter), `jsonl-tail.ts` (`openJsonlTranscript`, `parseJsonlRecords`), `process-identity.ts` (`processInstanceId`: pid plus start time), `tui-approvals.ts` (native Paseo remote `[Allow]`/`[Deny]` approval cards for `blocked` Tier-2 TUI panes). |
-| `harness/pi/` | Tier-1 Pi adapter (`mux-pi`, `nativeKinds: ["pi"]`, `muxIntegration: "pi"`): `adapter.ts`, `input.ts` (companion client), `transcript.ts`, `to-provider-items.ts`, `session-path.ts`, `forks.ts`, `companion-install.ts`, `companion-hash.ts` (generated). |
-| `harness/claude/` | Tier-2 Claude Code adapter (`mux-claude`, `nativeKinds: ["claude"]`, `muxIntegration: "claude"`, `sessionRefTiming: "lazy"`): `adapter.ts`, `paths.ts` (`kind: "id"` resolution under `$CLAUDE_CONFIG_DIR/projects/`), `transcript.ts`, `to-provider-items.ts`, `activity.ts`. |
-| `harness/codex/` | Tier-2 Codex adapter (`mux-codex`, `nativeKinds: ["codex"]`, `muxIntegration: "codex"`, `sessionRefTiming: "lazy"`): `adapter.ts`, `paths.ts` (bounded newest-first rollout scan under `$CODEX_HOME/sessions/` + `archived_sessions/`), `transcript.ts`, `to-provider-items.ts`, `activity.ts`. |
-| `harness/agy/` | Tier-2 Antigravity adapter (`mux-agy`, `nativeKinds: ["agy"]`, `muxIntegration: "antigravity-cli"`, `sessionRefTiming: "lazy"`): `adapter.ts`, `paths.ts` (`$AGY_DATA_DIR/brain/<id>/.system_generated/logs/transcript_full.jsonl` with `transcript.jsonl` fallback), `transcript.ts`, `to-provider-items.ts` (FIFO `PLANNER_RESPONSE`/`GENERIC` pairing), `activity.ts`. |
-| `harness/generic/` | Tier-3 generic adapter (`mux-generic`, `nativeKinds: "any"`) for any backend-detected kind without a dedicated adapter: `adapter.ts` (`agent.prompt` submit, shell refusal, identity), `screen.ts` (completed-turn screen samples and an in-memory prompt ledger). |
-| `paseo-usage-guard.ts` | Read-only check of `$PASEO_HOME/config.json` verifying `daemon.usage.enabled === false`, surfaced in `mux.diagnostics` and `mux.overview` (`paseoUsageGuard`). |
-
-### `plugin/client/` and `plugin/index.client.tsx`
+**Neutral core (`server/*.ts`)** — knows no specific agent; `test/core-is-neutral.test.ts` enforces it.
 
 | Module | Role |
 |---|---|
-| `overview.tsx` | The backend screen: workspace cards, agent rows, restart and more sheets, new chat and new workspace forms, connection card. Polls `mux.overview` every 4 s. |
-| `folder-field.tsx` | Folder input with `mux.folders.suggest` suggestions. |
-| `settings.tsx` | Settings screen and the effective-target readout. |
-| `actions.ts` | `createMuxChat` (create a pane through `mux.workspace.create` or `mux.pane.create`, then bind; it never launches a process), `bindNewPane`, and `bindMuxChat` (attach to a running agent or, with `allowShell`, a plain pane, then `mux.chat.ready`). |
-| `home.ts` | The composer pill that leads back to the Mux screen in every `mux-*` chat. |
-| `catalog.ts` | Refreshes a provider's model list when a chat reports a model the list lacks. |
-| `decision-row.tsx` | Renders the timeline row for a decided approval or question. |
-| `sidebar.tsx`, `helpers.ts` | Sidebar entry; pure helpers (labels, target description, folder rules). |
+| `provider.ts` | One Paseo provider per adapter: catalog, import list, `session.open` (create, bind, reopen), prompt, interrupt, permission, configure |
+| `session.ts` | `MuxHarnessSession`: one open chat; binding validation and `freeze` |
+| `live-session.ts` | Reconcile loop: backend events, 2 s poll, transcript tail |
+| `turns.ts` | `TurnTracker`, a pure turn state machine |
+| `prompt.ts` | Admission, delivery, steer, Stop |
+| `approvals.ts`, `harness/tui-approvals.ts` | Permission cards; TUI dialog parsing and safe Allow/Deny |
+| `config.ts`, `quota.ts` | Model/thinking selection; context and quota telemetry |
+| `binding.ts` | What a chat is attached to, and its persistence |
+| `launch.ts`, `restart.ts` | Start an agent in a new pane; in-place SIGTERM + resume |
+| `rpc.ts` | `mux.*` management RPCs and the overview |
+| `timeline.ts`, `file-tail.ts`, `forks.ts` | Transcript diffing into rows, torn-line-safe tailing, fork detection |
 
-### `plugin/shared/`
+**Adapters (`server/harness/`)** — everything agent-specific sits behind `HarnessAdapter` (`types.ts`); `resolve.ts` maps a backend agent kind to one.
 
-Code imported by both server and client: `rpc.ts` (RPC contracts and wire types for the overview), `settings.ts` (`muxSettings`, setting id `mux-connection`), `decision.ts` (decision row schema), `labels.ts`, `model.ts` (`NATIVE_DEFAULT_MODEL`, the `muxBind` option key).
+| Adapter | Kinds | Binding | Turn evidence | Input |
+|---|---|---|---|---|
+| `pi/` | `pi` | native session ref | transcript | companion socket |
+| `claude/`, `codex/`, `agy/` | `claude`, `codex`, `agy` | native ref, adopted lazily on turn 1 | status, then transcript once idle | backend `agent.prompt` / `send_*` |
+| `generic/` | any other | pane | status | backend `agent.prompt` |
 
-### `plugin/harness-extension/` and `plugin/scripts/`
+Optional adapter members (`launch`, `resumeArgs`, `readConfig`, `configure`, `snapshotApprovals`, `findForks`, `listCommands`, `readQuota`, …) switch features on per adapter.
 
-`harness-extension/pi.ts` is a single self-contained extension copied into Pi's extensions directory. It runs in the Pi TUI. The plugin server uses the socket protocol and does not load Pi at runtime.
+**Client (`client/`)** — `overview.tsx` is the Mux screen; pure, tested helpers live in `helpers.ts`, `row.ts`, `sort.ts`, `time.ts`; `actions.ts` creates and binds chats and terminals.
 
-`scripts/install-pi-companion.mjs` installs, updates and removes the Pi input companion; `scripts/install-tmux-hooks.mjs` installs, inspects, or removes optional lightweight session-ID hooks for Claude, Codex, Antigravity, and Pi when running in `herdr-core` (`HC_TERMINAL_ID`) or `tmux` (`TMUX_PANE`) (no-ops when `HERDR_ENV=1`); `scripts/sync-companion-hash.mjs` regenerates `server/harness/pi/companion-hash.ts`. `paseo-plugin.json` runs the Pi installer as the plugin's build step.
+**Shared (`shared/`)** — RPC contracts, settings, labels and `persisted-names.ts` (every name written to users' machines).
 
-### Tests: `plugin/test/`
+## Binding and validation
 
-Vitest. `fake-backend.ts` is an in-process fake of the backend's JSON API over a real Unix socket (seam 2), `fake-harness.ts` is a fake adapter, and `fixtures/pi/` holds Pi session files. `core-is-neutral.test.ts` drives the neutral session, binding, timeline and discovery code with the fake adapter, independently of Pi. `provider-permission.test.ts` exercises the neutral permission seam with the fake harness.
+A chat is bound to a backend **terminal** and persisted with the Paseo chat: `harness`, `terminalId`, `agentName`, `sessionRef`, `cwd`, `submittedMessages`, `occupant` (`{pid, tty, instanceId}` once validated), `decisions`.
 
-## The adapter contract
+Chats are **created** (`launchAgent`, then open), **bound** (`muxBind` option: attach to a running agent, replay history once the client calls `mux.chat.ready`), or **reopened** from persistence.
 
-Everything harness-specific sits behind `HarnessAdapter` (`server/harness/types.ts`): which the backend agent kinds it claims, how to launch and resume it, how to find and read its transcript, how to submit a prompt, interrupt, read configuration, and read and resolve approvals. Optional members (`launch`, `readConfig`, `snapshotApprovals`, `findForks`, and so on) switch features on and off per adapter. The neutral modules (`session`, `live-session`, `turns`, `prompt`, `approvals`, `config`, `launch`, `restart`) call only this interface.
-
-`resolve.ts` maps a backend agent kind to an adapter for new work (`select`) and validates an existing binding (`adapterAcceptsKind`). Dedicated adapters claim their backend kinds (`pi`, `claude`, `codex`, `agy`); Generic is the `"any"` fallback for other detected agents. A disabled dedicated adapter still reserves its kind in the live runtime (`enablePi`, `enableClaude`, `enableCodex`, `enableAgy` in `shared/settings.ts`). Native-ref adapters whose backend hook populates `agent_session` lazily on turn 1 (`sessionRefTiming: "lazy"`, used by `agy`, `codex`, and `claude`) open active in status-evidence mode, allow turn-1 prompts, adopt and persist the first non-null `agent_session` without freezing, attach their transcript reader lazily, and graduate to `"transcript"` mode once idle. Core neutrality (zero imports or hardcoded IDs for specific agents in `index.server.ts`, `server/*.ts`, and `server/harness/{types,resolve,jsonl-tail,process-identity}.ts`) is enforced by `test/core-is-neutral.test.ts`. The contract also has a pane-bound binding mode (`binding: "pane"`), a status-based turn-evidence mode (`turnEvidence: "status"`) and a fallback adapter kind (`nativeKinds: "any"`); `listPaneTargets` is the single place that decides which panes can be bound. An adapter that serves several kinds can give per-kind Stop keys with the optional `interruptKeysFor(kind)`; an empty list refuses Stop. `listPaneTargets` adds `pane.list` plain-shell panes (synthetic entries with `agent: null`, status `unknown`, label "shell (runs as commands)") only when called with `includeShells`, which only a binding with `allowShell` does; the default listing is `agent.list` alone.
-
-### The generic adapter
-
-Generic binds panes with a backend-detected agent outside Pi's dedicated route. It uses the backend for prompts, status and screen reads.
-
-- **Timeline.** An initial read can show the visible pane in a fenced block. Observed turn ends publish at most one new sample under a distinct row ID. The in-memory prompt ledger records delivered Paseo prompts. A failed read can be retried while idle before another turn begins.
-- **Prompts.** `agent.prompt` through `classifyPromptDelivery`. A timeout or any error not proven to precede the write is uncertain and is never resent. Admission is the core's: the backend `idle` or `done` only.
-- **Turns.** the backend status counters plus idle-settle (`turnEvidence: "status"`).
-- **Identity.** pid plus process start time (`processInstanceId`). A `ps` failure means "cannot validate": the prompt is rejected, the chat is not frozen as replaced.
-- **Refusals.** A shell or multiplexer as the foreground leader (`isOccupant` false), and, on first bind, a kind another adapter owns. A binding with `allowShell` is the one exception (next section).
-- **Stop.** `esc` for a detected kind. Approvals stay in the terminal (the backend `blocked` raises the "needs approval" notice).
-
-### Shell opt-in (`allowShell`)
-
-A third piece of the adapter contract, `HarnessAdapter.shell` (`ShellSupport`: `isShell`, `submit`, `interruptKeys`, `notice`), is implemented by the generic adapter. It is used only by a binding whose persisted `allowShell` is true; everything else is the paragraph above, unchanged.
-
-- **Flag and gate.** `Binding.allowShell` and `Binding.allowShellEpoch`, default absent, persisted (`persistenceOf` omits them when the flag is off). Set at bind time by `allowShell` in the `muxBind` option (refused when the backend detects an agent in the pane) and toggled by `mux.chat.allow-shell {agentId, enabled}` through `OpenSessions` (keyed by the `PASEO_AGENT_ID` of the session's env). The flag acts only while the host-scoped plugin setting `allowShell` (`shared/settings.ts`, default off) is on. The settings UI stores a new `allowShellEpoch` (a ms timestamp) in the same save as every move of the switch, on and off (`withShellSwitch`), so a later write that only flips the boolean to true holds an epoch no binding has; the plugin's RPCs and bind option never write the setting, but Paseo's generic settings API can, so it guards against accidental opt-in, not a hostile Paseo client. `SessionDeps.shellEpoch` returns the epoch while the setting is on with a nonzero epoch, else null (read, closed), and rejects when the setting cannot be read; it is read on every validation and before the first write of each prompt. `createShellEpochCache` (`server/shell-epoch-cache.ts`) backs it and `SessionDeps.shellEpochNow`, the synchronous view used between the last foreground look and each write: it holds an epoch, `null` (read, closed) or `"unknown"` (before the first read or notification, after a failed read, after an `invalid` notification), fed by the settings subscription and by every read. The session reads three states (`gateVerdict`): armed (the binding's epoch), revoke (read, closed or another epoch) and unknown. Unknown refuses without revoking: `validateAgent` returns the `unknown` status and sets `shellSettingUnreadable` (the prompt fails with a message that the settings could not be read, not that shell input is off), `shellAllowedNow` and `shellStillAllowed` return false, and the flag, epoch and persisted copy stay, so a transient read failure never forgets an opt-in. The RPC and bind option refuse with the same distinction. A binding records the epoch it opted in under (bind option, `allow-shell {enabled:true}`) and `validateAgent` treats a missing or different epoch (read successfully) as flag-off: flag and epoch deleted and persisted, shell occupant frozen. Turning the setting off and on again therefore re-arms nothing, closed chats included. Migration: a persisted `allowShell` with no epoch counts as off, and a setting that is on with epoch 0 keeps the gate closed. Off by RPC freezes synchronously (`setAllowShell`), which bumps the generation so an in-flight prompt stops before its next write (a synchronous `allowedNow` check, no I/O, sits before each write and before Enter; if it fails after the text was typed the delivery is `uncertain` and Enter is not pressed). An RPC off that matches no open session records the revocation and throws "nothing was stopped now" (never `applied: false`); a revocation for a closed chat is remembered in `OpenSessions.revoked` (in memory) and clears the flag at the next open, because the plugin cannot rewrite Paseo's stored persistence.
-- **Identity.** The occupant is the shell itself: pid = the backend's `shell_pid`, start time from `ps` (Linux: `/proc/<pid>/stat`), `occupant.shell = true`. `shellForeground` (`shell.ts`) reads `pane.process_info`: `idle` = the foreground group is the shell's own pid, every listed foreground process is that pid, the leader is a command shell by kernel name (`COMMAND_SHELLS`; multiplexers and `login` are only in the not-an-agent list), its argv is present and has no operand (a value-taking option such as `zsh -o vi` or `bash --rcfile F` reads as an operand: `exec`, fail closed), and the process listing (`processGroupMembers`, via `ShellSupport.groupMembers`; `checkedShellForeground`) shows the shell as the only pid with that pgid. The listing is `/bin/ps -A -o pid=,pgid=` on macOS and a scan of `/proc/[0-9]*/stat` field 5 on Linux (parsed after the last `)` like `linuxStartTime`; world-readable unless `/proc` is mounted with `hidepid` or `subset=pid`, so no `ps` binary is required; `/proc/self/mountinfo` is read first and such a mount throws, as does a scan over 2 s, so the shell counts as unknown; a pid that vanishes mid-scan is skipped, any other read error, an unparseable stat or an empty `/proc` throws). The cost is one listing per idle shell chat per 2 s poll and two per prompt (about 0.2 s of `ps` each on a loaded Mac); nothing shares a listing between sessions. The backend on macOS drops root and setuid processes from `foreground_processes`, so `sudo vim` in the shell's group would otherwise read as the shell alone; `busy` = another group, or another process in the shell's group, holds the foreground; `exec` = the shell's pid now runs a non-shell or a script, `unknown` = not enough data: no shell pid or group, a leader with no argv, or a listing failure or unparseable listing. A changed shell pid or tty, a changed start time, `exec`, an exited shell or a detected agent freeze the binding (`exec zsh` or `exec bash` keeps the pid and start time and so keeps the binding); a `ps` or `pane.process_info` failure is `unknown` (prompts refused, nothing ends early; the reported counters are the tracker's own). On the first validation with no occupant, a pane with no detected agent that is not at an idle prompt freezes instead of binding the foreground program. The shell track and the `unknown` status write both apply only for a validation that is not older than the last commit (`seq >= committedSeq`).
-- **Turns (`turnEvidence` "process").** The session derives a status for the tracker: `idle` while the shell holds the foreground, `working` while a child does, with counters that move on each change and on each return. The tracker's process mode ends a turn the moment the foreground returns after a child was seen; a shell that stayed idle ends it after `processNoActivitySettleMs` (1.5 s) without the agent-style "no activity" notice. Polling is the existing 2 s reconcile: a `pane.process_info` plus, for a flagged binding, a `pane.list` (`includeShells`) and a plugin-setting read per validation. A prompt that starts an interactive child keeps the turn working until the child exits (fails closed).
-- **Submit.** One line only, at most 1000 UTF-8 bytes (no newline or control character: rejected, nothing written). Order: `ctx.stillAllowed()` first (the one async read of the plugin setting and its epoch, plus generation and flag); then the foreground is re-read (`pane.process_info` + `ps` group check) and `ctx.allowedNow()` (synchronous: generation, flag, the cached setting; a read-and-closed cache revokes, an unknown one only refuses) is checked; then `pane.send_keys ["ctrl+e","ctrl+u"]` (clear the line editor; a vi keymap is unsupported), the foreground is re-read again and `allowedNow()` re-checked, then `pane.send_text`, `allowedNow()` once more (a failure returns `uncertain` without Enter), and `pane.send_keys ["enter"]`. A failed clear is a rejection (nothing typed). An error or timeout after the text or Enter writes is uncertain, never resent, and sets the session's `shellUncertain`: shell prompts are then refused, whatever Stop or the settle window does to the turn, until the conversation is reopened (the user-facing message says so) or `mux.chat.shell-acknowledge` is called (RPC only). A delivered prompt is recorded in the generic prompt ledger. The notice "Prompt text runs as shell commands." shows when the conversation opens with the flag on and with every delivered prompt.
-- **Stop.** `ctrl+c` only while a child holds the foreground; nothing when the shell is idle or unknown.
-
-## Session binding
-
-A chat is bound to a backend terminal, not to a pane id, and the binding is persisted with the Paseo chat (`persistenceOf` in `binding.ts`, version 1):
-
-| Field | Meaning |
-|---|---|
-| `harness` | Adapter id. |
-| `terminalId`, `agentName` | The backend terminal and agent name. |
-| `sessionRef` | The native session (`path` or `id`), as the backend reports it. |
-| `cwd` | Working directory. |
-| `submittedMessages` | Maps transcript user entries to Paseo message ids (capped at 256). |
-| `occupant` | `{ pid, tty, instanceId }` of the validated Pi process, set on first successful validation. |
-| `decisions` | Decided approval rows, capped at 64. |
-
-Three ways to get a bound session: **create** (`session.create`: `launchAgent`, then open), **bind** (`session.open` with the `muxBind` option from `bindMuxChat`: attach to a running agent, then re-send its history as live rows once the client calls `mux.chat.ready`, because Paseo drops rows sent before it subscribes), and **reopen** from persistence after a reload.
-
-`validateAgent` runs before every prompt and on every reconcile. It re-lists agents, checks the terminal, its kind, the native session, and the foreground process via `pane.process_info`, then asks the companion to `inspect`. Any mismatch calls `freeze`, which makes the session read-only, withdraws open approval cards and emits one warning notice. Input is never sent after a freeze. If the terminal id has vanished, the session recovers only when exactly one agent has the same native session ref and the chat already holds retained process evidence (`occupant`); otherwise it freezes. `paneClaims` ensures only one active chat controls a terminal; a read-only chat doesn't block a fresh one.
-
-A persisted chat reopens against its original provider (`provider.ts`, `session.open` with persistence). The connection settings still accept a stored `enableOmp: false` when there is no explicit `enablePi` value.
+`validateAgent` runs before every prompt and on every reconcile: it re-lists agents and checks the terminal, agent kind, native session, foreground process and its identity (`processInstanceId`: pid + start time). Any mismatch calls `freeze`: the chat goes read-only, open cards are withdrawn, one notice is emitted, and no input is ever sent again. A vanished terminal is recovered only if exactly one agent has the same session ref and the chat holds an `occupant`.
 
 ## Turn lifecycle
 
-1. **Admission** (`prompt.ts`): reject unless the session is active and connected, no turn is running, the agent is idle or done, the transcript shows no unfinished turn, and the message is plain text. Revalidate the agent, reserve a turn in the tracker, then submit through the companion. The companion refuses when Pi is working, has queued messages or a terminal draft, or is showing a dialog.
-2. **Delivery result.** Pi acknowledges `accepted` after it records the matching user message. A definite refusal is `rejected`. When delivery cannot be confirmed, the outcome is `uncertain` and the prompt is never resent.
-3. **Observation** (`live-session.ts`): the backend `events.subscribe` notifications for the pane, plus a 2 s poll and transcript file changes, trigger `reconcile`. Each reconcile validates the agent, feeds the tracker the backend's `agent_status`, reads the transcript, and emits only the timeline rows whose content hash changed (`timeline.ts`).
-4. **End of turn**: for Pi (`turnEvidence: "transcript"`) a turn ends when the backend shows idle or done and the transcript's last turn entry is new and known (completed, aborted, error). A turn started in the terminal has no Paseo prompt and is synthesised from the backend `working` or a new user entry.
-5. **Stop.** Pi sends `abort` over the companion socket, bound to the verified instance and native session. The companion calls Pi's `ctx.abort()`. Generic sends its configured key through the backend, and opted-in plain shells send Ctrl+C while a foreground child is running.
-6. **Connectivity**: a lost the backend connection suspends input and emits a notice; after 60 s of outage an in-flight turn is failed instead of left open.
+1. **Admission** — active, connected, no running turn (or a steer into one), agent idle/done; then revalidate and reserve a turn.
+2. **Delivery** — `accepted`, `rejected` (nothing written), or `uncertain` (never resent).
+3. **Observation** — backend events + poll + transcript changes trigger `reconcile`, which feeds the tracker and emits changed timeline rows.
+4. **End** — transcript evidence: backend idle and a new, known turn end in the transcript. Status evidence: backend idle/done held for the settle window.
+5. **Stop** — Pi aborts through the companion; others send `Esc`.
+6. **Connectivity** — a lost backend suspends input; after 60 s an in-flight turn fails.
 
-## Companion install, hash and migration
+## Pi companion
 
-The companion file, `harness-extension/pi.ts`, exists in three forms that must agree:
+`harness-extension/pi.ts` is copied into Pi's extensions directory as `paseo-mux-pi-input.ts` (marker first line). The server compares the installed file against `server/harness/pi/companion-hash.ts`, generated at dev time because the CommonJS server bundle can't read its own source. **After changing `pi.ts`, run `npm run sync:companion-hash`.** The installer writes atomically, never overwrites a foreign file without `--force`, and exits 0 when no Pi profile exists.
 
-| Form | Where | Used for |
-|---|---|---|
-| Source | `plugin/harness-extension/pi.ts` | What the installer copies. |
-| Installed | `<Pi agent dir>/extensions/paseo-mux-pi-input.ts` | What Pi loads. First line is the marker `// paseo-mux Pi input companion.` |
-| Hash | `server/harness/pi/companion-hash.ts` (`COMPANION_SHA256`) | What the server compares the installed file against. |
-
-The server can't read the source at runtime because Paseo bundles plugin server code as CommonJS, where `import.meta.url` is empty; so the hash is generated at development time. After any change to `harness-extension/pi.ts`, run `cd plugin && npm run sync:companion-hash` and commit the regenerated file.
-
-The installer and `piCompanionInstallStatus()` resolve the same profile directory, `$PI_CODING_AGENT_DIR` or `~/.pi/agent`. The status check classifies the target as current when the hash matches, outdated when its marker matches but its hash differs, foreign when it contains unrelated content or is a non-regular file, and missing when the target is absent. The running companion reports its own hash during the handshake.
-
-The installer skips a missing Pi profile with exit status zero. It writes the bundled extension atomically and preserves a foreign target unless explicitly forced. It leaves the previous provider's files alone. Use `/reload` or restart Pi after installation.
-
-## Running the checks
+## Checks
 
 ```bash
 cd plugin
 npm install --legacy-peer-deps
-npm run typecheck          # tsc for server/shared/tests, then the client config
-npm test                   # vitest run
-npx vitest run test/<file>.test.ts
+npm run typecheck   # server + client tsconfigs
+npm test            # vitest
 ```
 
-`npm run typecheck` runs `tsc --noEmit` and `tsc --noEmit -p tsconfig.client.json`. CI (`.github/workflows/ci.yml`) runs both and the full suite on Node 22 and 24 for every push and pull request to `main`.
-
-To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plugin`, then `npm run install:pi-companion` (directory installs don't run the build step), then `paseo plugin logs paseo-mux` while you exercise it.
+CI runs both on Node 22 and 24. To try a working copy: `paseo plugin install /abs/path/to/plugin`, `npm run install:pi-companion` (directory installs skip the build step), then watch `paseo plugin logs paseo-mux`.
 
 ## Conventions
 
-- Server code never imports from `@getpaseo/client` or `@getpaseo/server`; types come from `@getpaseo/plugin`, because the plugin compiler can't resolve other packages in an install without `node_modules`.
-- Anything a user can read is written for them: error and notice strings name what happened and what to do. The docs ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)) quote those strings; change both together.
-- Uncertain outcomes are reported as uncertain, and never retried.
-- Names written to users' machines (state dir, hook script names, hook JSON keys, the Pi companion and its markers) live in `shared/persisted-names.ts`; `test/persisted-names.test.ts` keeps the standalone scripts in step. Renaming one, like provider ids (`mux-*`), `mux.*` RPC names or settings ids, orphans what is already installed or saved, so it needs a migration.
-- Terminal approvals never press Enter blindly: before writing, `harness/tui-approvals.ts` re-reads the screen, refuses when the dialog differs from the card (`dialog_changed`) and refuses Allow unless the cursor is on a one-time yes (`unsafe_selection`).
+- Server code imports types only from `@getpaseo/plugin`, never `@getpaseo/client` or `@getpaseo/server`.
+- User-facing strings say what happened and what to do. TROUBLESHOOTING quotes them; change both together.
+- Uncertain outcomes are reported as uncertain and never retried.
+- Names written to users' machines live in `shared/persisted-names.ts`. Renaming one, a provider id (`mux-*`), an RPC name or a settings id orphans installed state and needs a migration.
+- Approvals never press Enter blindly: the screen is re-read, and Allow is refused unless the dialog matches the card and the cursor is on a one-time yes.
