@@ -1,6 +1,6 @@
 # Troubleshooting paseo-mux
 
-These fixes apply to `v0.2.0-alpha.1`. Look up the message or symptom below. For how things normally work see [USAGE.md](USAGE.md).
+These fixes apply to `v0.3.0`. Look up the message or symptom below. For how things normally work see [USAGE.md](USAGE.md).
 
 ## Quick index
 
@@ -9,33 +9,32 @@ These fixes apply to `v0.2.0-alpha.1`. Look up the message or symptom below. For
 | "read-only" (Compact) or "Read-only: it started before the input companion was installed." (Expanded) | [Agent is read-only](#agent-is-read-only) |
 | Provider status mentions the "Pi input companion" | [Companion missing, outdated or foreign](#companion-missing-outdated-or-foreign) |
 | "Skipped the Pi input companion: no Pi profile at …" | [Pi profile missing](#pi-profile-missing) |
-| "Herdr unavailable: …", "Herdr is not running at …", "Herdr not running: …" | [Herdr is unavailable](#herdr-is-unavailable) |
-| "Herdr 0.9.3 or newer required", "Herdr at … is version …" | [Herdr version too old](#herdr-version-too-old) |
-| `Herdr integration "pi" is not installed` or outdated | [Herdr's Pi integration is missing](#herdrs-pi-integration-is-missing) |
+| "No terminal backend is reachable: …", "Lost connection to the terminal backend" | [No terminal backend is reachable](#no-terminal-backend-is-reachable) |
+| `Optional … session hook for "…" is not installed` or outdated | [Session hook missing or outdated](#session-hook-missing-or-outdated) |
 | A chat went read-only with a warning notice | [A chat froze](#a-chat-froze) |
 | "Agent is already working", "Pi has a terminal draft …" | [Messages from Paseo are refused](#messages-from-paseo-are-refused) |
 | Restart errors | [Restart to enable input fails](#restart-to-enable-input-fails) |
 | New agent fails | [New agent fails](#new-agent-fails) |
 | "Couldn't open a chat: …" | [Couldn't open a chat](#couldnt-open-a-chat) |
-| "This conversation belongs to Herdr session …" | [Chat belongs to another Herdr session](#chat-belongs-to-another-herdr-session) |
+| "This conversation belongs to Herdr session …" | [Chat from the legacy Herdr backend](#chat-from-the-legacy-herdr-backend) |
 | Pi is waiting for a response in its terminal | [Extension dialogs](#extension-dialogs) |
 | Open in terminal is missing | [Open in terminal is missing](#open-in-terminal-is-missing) |
 
 ## Agent is read-only
 
-**Cause.** A running Pi process needs to load the current companion before Paseo can send input. Paseo can still read its recorded conversation. The Herdr screen marks the row "read-only" in Compact view (or "Read-only: it started before the input companion was installed." in Expanded view), and a chat that tries to validate it freezes with **Input companion unavailable**.
+**Cause.** A running Pi process needs to load the current companion before Paseo can send input. Paseo can still read its recorded conversation. The Mux screen marks the row "read-only" in Compact view (or "Read-only: it started before the input companion was installed." in Expanded view), and a chat that tries to validate it freezes with **Input companion unavailable**.
 
 **Fix.**
 
 1. Make sure the companion is current ([Verify the install](#verify-the-install)).
-2. Run `/reload` in Pi, then reopen the agent from the Herdr screen (an already-open chat stays read-only after `/reload`).
+2. Run `/reload` in Pi, then reopen the agent from the Mux screen (an already-open chat stays read-only after `/reload`).
 3. To restart from Paseo, switch to **Expanded**, wait until the agent is idle, then choose **Restart to enable input**. The agent resumes its saved session in the same pane.
 
 Paseo never restarts an agent unless you confirm it.
 
 ## Companion missing, outdated or foreign
 
-The `Pi (Herdr)` provider reports one of these. The provider stays available and imported agents are read-only until it is fixed. The Herdr screen shows the same state as a warning at the top (it names the command to run, and appears whenever the companion isn't current and Pi is enabled in settings); the screen never installs anything itself.
+The `Pi (Mux)` provider reports one of these. The provider stays available and imported agents are read-only until it is fixed. The Mux screen shows the same state as a warning at the top (it names the command to run, and appears whenever the companion isn't current and Pi is enabled in settings); the screen never installs anything itself.
 
 | Status text | Meaning | Fix |
 |---|---|---|
@@ -71,42 +70,27 @@ The installer exits successfully when the Pi profile is absent. Generic works wi
 
 To enable Pi input, set up Pi 1.7.0 on the daemon host, run `herdr integration install pi`, then rerun the installer and reload or restart Pi. With a custom profile, set `PI_CODING_AGENT_DIR` for the installer and the daemon to match the directory Pi uses. The default is `~/.pi/agent`.
 
-## Herdr is unavailable
+## No terminal backend is reachable
 
-The Herdr screen shows **Herdr unavailable: …**, or a provider reports "Herdr not running: …" or "Herdr unavailable: …". The text names the socket path it tried.
+The Mux screen shows **No terminal backend is reachable: …**, or a provider status says so. The text lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`.
 
-| Message | Cause | Fix |
-|---|---|---|
-| Herdr is not running at `<socket>` (…). The default Herdr session is never started automatically | Nothing is listening at the default socket. | Start Herdr, or set a **Herdr session** in settings to a named session, which Paseo may start. |
-| …HERDR_SOCKET_PATH is set in the daemon environment; Paseo only connects to it | The socket from the environment is dead. | Start the Herdr that owns it, or unset the variable for the daemon. |
-| …A socket path is set in settings; Paseo only connects to it | The **Herdr socket path** setting points at a dead socket. | Start that Herdr or clear the setting. |
-| …HERDR_SESSION comes from the environment; only a session named in these settings is started automatically | Same, via `HERDR_SESSION`. | Start the session, or name it in the **Herdr session** setting. |
-| Could not start Herdr session "…" for … | Auto-start couldn't launch `herdr` (not on the daemon's `PATH`?). | Make `herdr` available to the daemon, or start the session yourself. |
-| Started Herdr session "…" but … did not answer in time | The server started but didn't answer within 10 seconds. | Check that session by running `herdr --session <name>` yourself. |
-| Herdr at `<socket>` is not usable: … | The socket exists but answered with an error (protocol or permissions). | Read the error text; check the socket's owner and permissions. |
-
-The daemon reads its own environment, not your shell's. Check what the plugin resolved under **Settings → Herdr → Effective target** or the **Connection** card on the Herdr screen; the order of precedence is in [USAGE.md](USAGE.md#how-the-herdr-socket-is-chosen).
-
-Other errors on the same screen:
-
-| Message | Cause |
+| Backend | Check |
 |---|---|
-| Couldn't check which agents already have a Paseo chat: … | Listing Paseo's chats failed. Agents still show, but rows may say "No chat yet" for an agent that has one. Refresh. |
-| herdr request timed out / herdr socket closed without a response | Herdr stopped answering. Check that it is running and responsive. |
+| herdr-core | `hc` is running and its socket exists: the **herdr-core socket path** setting, else `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`. |
+| Rex | `rex --autostart=false status` succeeds for the daemon's user. The plugin never starts Rex; start it yourself. Set **Rex binary path** if `rex` is not on the daemon's `PATH`. |
+| tmux | `tmux` is on the daemon's `PATH` and a server is running for the daemon's user (`tmux ls`). |
 
-## Herdr version too old
+At least one enabled backend must answer; with **Backend mode** `Auto`, the others may be down. The daemon reads its own environment, not your shell's. The **Connection** card on the Mux screen and **Settings → Plugins → paseo-mux → Connection** show which backends answered.
 
-> Herdr 0.9.3 or newer required
+If an open chat loses its backend it shows "Lost connection to the terminal backend" and suspends input until the backend answers again.
 
-or, on the Herdr screen, "Herdr at … is version X; 0.9.3 or newer is required". Upgrade Herdr. Herdr 0.9.3 is the minimum the plugin accepts.
+## Session hook missing or outdated
 
-## Herdr's Pi integration is missing
+> Optional tmux session hook for "claude" is not installed (run scripts/install-tmux-hooks.mjs for full JSONL transcript binding)
 
-> Herdr integration "pi" is not installed (herdr integration install pi)
+**Cause.** The optional session hooks tell the plugin which transcript belongs to which pane. Without them the provider still works and binds transcripts by scanning processes, which can be ambiguous when several agents share a folder.
 
-**Cause.** The dedicated Pi provider uses the session metadata reported by Herdr's Pi integration.
-
-**Fix.** Run `herdr integration install pi`. If the status says the integration is **outdated**, the provider still works; run the same command to update it.
+**Fix.** Run `node plugin/scripts/install-tmux-hooks.mjs --optional`, then restart the agent. An **outdated** hook is updated by the same command.
 
 ## A chat froze
 
@@ -115,25 +99,25 @@ A warning notice appears in the chat and input is disabled. The conversation sta
 | Notice | Fix |
 |---|---|
 | Input companion unavailable | Verify the companion, then restart the agent. |
-| The bound agent was replaced | Something else is now running in the pane. Open the agent you want from the Herdr screen. |
-| The native session changed / The native conversation branched | You ran `/new`, `/resume` or similar in the terminal. Open the current conversation from the Herdr screen. Don't import it through Paseo's built-in Pi provider; that starts a second Pi process on the same file. |
-| Pi agent unavailable | The pane is gone (Herdr restarted or the pane was closed). Start a new agent. `herdr pane read <pane>` shows what a closed pane last printed, if the pane still exists. |
+| The bound agent was replaced | Something else is now running in the pane. Open the agent you want from the Mux screen. |
+| The native session changed / The native conversation branched | You ran `/new`, `/resume` or similar in the terminal. Open the current conversation from the Mux screen. Don't import it through Paseo's built-in Pi provider; that starts a second Pi process on the same file. |
+| Pi agent unavailable | The pane is gone (the backend restarted or the pane was closed). Start a new agent. the backend's scrollback may still show what a closed pane last printed, if the pane still exists. |
 | This Pi agent is already open in another conversation | Close or archive the other Paseo chat on the agent, then reopen. |
-| This pane is handled by another provider | Herdr now detects a different agent kind in the pane. |
+| This pane is handled by another provider | The terminal backend now detects a different agent kind in the pane. |
 | History unavailable | The agent has no session file the plugin can read. |
 
-"Lost connection to Herdr" is not a freeze: input is suspended and resumes by itself when Herdr answers again.
+"Lost connection to the terminal backend" is not a freeze: input is suspended and resumes by itself when the backend answers again.
 
 ## Messages from Paseo are refused
 
 | Message | Cause | Fix |
 |---|---|---|
 | Agent is already working | A turn is in progress. | Wait, or press **Stop**. |
-| The active conversation has an unfinished or unknown turn; finish it in the terminal | Herdr or Pi shows the agent as busy. | Finish or abort in the terminal. |
+| The active conversation has an unfinished or unknown turn; finish it in the terminal | The backend or Pi shows the agent as busy. | Finish or abort in the terminal. |
 | Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed. | The terminal input box has text. The plugin never overwrites or deletes a draft. | Send or clear it in the terminal. |
 | Pi is showing a dialog; answer it in the terminal first. | A Pi extension is waiting for input. | [Open the terminal](#extension-dialogs) and answer there. |
 | Pi has queued messages … / Pi is working … | Pi has queued messages or is mid-turn. | Wait. |
-| Input is suspended until Herdr and the bound native session are reconciled | Connection was lost, or the agent changed. | Wait a few seconds; refresh the Herdr screen. |
+| Input is suspended until the terminal backend and the bound native session are reconciled | Connection was lost, or the agent changed. | Wait a few seconds; refresh the Mux screen. |
 | This conversation is read-only; import the current native session separately to continue | The chat is frozen. | See [A chat froze](#a-chat-froze). |
 | Only plain-text messages are supported | The message had an attachment or other non-text part. | Send text only. |
 | Prompt delivery is uncertain (notice) | Paseo couldn't confirm the message arrived. It is never sent twice. | Check the terminal; press **Stop** if a turn started that you don't want. |
@@ -150,35 +134,35 @@ A warning notice appears in the chat and input is disabled. The conversation sta
 | Pi didn't exit within 5 s; nothing was started. Check the pane in a terminal. | Pi ignored SIGTERM. Quit it in the terminal. |
 | Pi stopped, but starting it again failed: … Run `pi --session …` in the pane. | The restart started halfway. Run the command shown in the pane. |
 | Pi was started again but input couldn't be verified after 30 s; check the pane in a terminal. | Pi restarted but the companion didn't answer. Verify the companion is current and that the daemon can reach its socket ([Verify the install](#verify-the-install)). |
-| The agent is no longer running in Herdr. / The agent moved to another pane; refresh and try again. | Refresh the Herdr screen. |
+| The agent is no longer running in its terminal. / The agent moved to another pane; refresh and try again. | Refresh the Mux screen. |
 | Can't restart this agent: Paseo's chat list is unavailable (…) | The plugin couldn't list Paseo's chats. Try again. |
-| Pi is turned off in the Herdr plugin settings | Turn **Enable Pi agents** on. |
+| Pi is turned off in the Mux plugin settings | Turn **Enable Pi agents** on. |
 
 ## New agent fails
 
-The Herdr screen's **New agent** buttons never launch a process: they bind a chat to a pane, creating a shell pane first for **New agent in this workspace**. If the new pane appears but no chat opens, the shell setting is off; turn it on in the plugin settings. The rows below apply to starting an agent from Paseo's own agent form.
+The Mux screen's **New agent** buttons never launch a process: they bind a chat to a pane, creating a shell pane first for **New agent in this workspace**. If the new pane appears but no chat opens, the shell setting is off; turn it on in the plugin settings. The rows below apply to starting an agent from Paseo's own agent form.
 
 | Message | Cause | Fix |
 |---|---|---|
 | Pi input companion is not installed … / is outdated … | Starting an agent is refused while the companion isn't current, since it would be read-only. | [Run the installer](#run-the-installer-by-hand). |
 | Working directory must be an absolute path / does not exist or is not a directory | Bad folder. | Enter an existing absolute folder; `~` is expanded on the daemon. |
-| Herdr started the pane in … instead of …; closed the new tab | Herdr fell back to another directory. The plugin closed what it created. | Check the folder's permissions. |
-| Herdr rejected agent.start (…) / Herdr kept reporting the new pane as busy | Herdr refused to start Pi. | Check Herdr's output; check that `pi` is on the `PATH` Herdr uses. |
+| The terminal backend started the pane in … instead of …; closed the new tab | The backend fell back to another directory. The plugin closed what it created. | Check the folder's permissions. |
+| The terminal backend rejected agent.start (…) / the terminal backend kept reporting the new pane as busy | The backend refused to start Pi. | Check the backend's output; check that `pi` is on the `PATH` the backend uses. |
 | pi exited right after starting / exited before it became ready. Last pane output: … | Pi crashed on start. | Read the pane output in the message; try `pi` in that folder yourself. |
-| Herdr became unreachable during launch … | Herdr stopped answering. | Check Herdr and the pane. |
-| Pi is turned off in the Herdr plugin settings | Settings. | Turn **Enable Pi agents** on. |
+| The terminal backend became unreachable during launch … | The backend stopped answering. | Check the terminal backend and the pane. |
+| Pi is turned off in the Mux plugin settings | Settings. | Turn **Enable Pi agents** on. |
 
 A failed launch tells you what it created and gives `herdr agent attach` or `herdr pane read` commands to inspect it.
 
 ## Couldn't open a chat
 
-"Couldn't open a chat: …" appears on an agent row when attaching a chat to the running agent failed, for example "The Herdr agent in terminal … is no longer running" or "This Pi agent is already open in another conversation". Use **Import it instead**, which opens the folder's workspace; there choose Paseo's **Import session** and pick the agent by the name and pane shown.
+"Couldn't open a chat: …" appears on an agent row when attaching a chat to the running agent failed, for example "The agent in terminal … is no longer running" or "This Pi agent is already open in another conversation". Use **Import it instead**, which opens the folder's workspace; there choose Paseo's **Import session** and pick the agent by the name and pane shown.
 
-## Chat belongs to another Herdr session
+## Chat from the legacy Herdr backend
 
-> This conversation belongs to Herdr session "…", but the Herdr plugin now targets …
+> This conversation belongs to Herdr session "…", but the Mux plugin now targets …
 
-The chat was created on one Herdr session and the plugin settings now point at another. Change the settings back to reopen it. See [One Herdr session at a time](USAGE.md#one-herdr-session-at-a-time).
+The chat was created by v0.2 or earlier on a legacy Herdr session, which this version no longer connects to. Its timeline is still readable; to keep talking to that agent, run it under herdr-core, Rex or tmux and import it again from the Mux screen.
 
 ## Extension dialogs
 
@@ -186,18 +170,18 @@ Answer Pi extension dialogs in its terminal. **Open in terminal** attaches to th
 
 ## Open in terminal is missing
 
-**Open in terminal** needs the daemon to find `herdr` on its `PATH` and the `herdr` CLI to reach the same socket by session name. The attach command shown in the row names only the session (`herdr --session <name> agent attach <name>` for a named one), so with a custom socket path make sure the terminal you run it in reaches the same Herdr.
+**Open in terminal** runs the backend's own attach command for the pane: `herdr-core attach <terminal>` for herdr-core, `tmux attach-session -t <session> ; select-pane -t <pane>` for tmux, `rex --autostart=false block focus <block>` for Rex. The daemon must find that CLI on its `PATH`. When it can't, the button is hidden.
 
 ## Verify the install
 
 1. **Where it belongs.** From the plugin directory, `node scripts/install-pi-companion.mjs --print-path` prints the path. It ends in `extensions/paseo4herdr-pi-input.ts` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`.
 2. **That it is current.** Running the installer prints `already current` when the file matches. From a clone, compare the installed file's SHA-256 with that of `plugin/harness-extension/pi.ts`.
-3. **That a running agent loaded it.** After `/reload` or a restart, check input readiness on the Herdr screen. The companion socket is named `pi-input-<pid>/sock`. The daemon probes `/tmp` first and then its own temporary directory.
-4. **That Herdr is ready.** The **Connection** card reports the Herdr version. Check **Pi (Herdr)** provider status for a Pi integration or companion diagnostic.
+3. **That a running agent loaded it.** After `/reload` or a restart, check input readiness on the Mux screen. The companion socket is named `pi-input-<pid>/sock`. The daemon probes `/tmp` first and then its own temporary directory.
+4. **That a backend is ready.** The **Connection** card lists the backends that answered. Check **Pi (Mux)** provider status for a session hook or companion diagnostic.
 
 ## Upgrading from v0.1.x
 
-Version `v0.2.0-alpha.1` removes the `herdr-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Herdr screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → paseo-mux**.
+Version `v0.2.0-alpha.1` removes the `herdr-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Mux screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → paseo-mux**.
 
 ## Uninstall
 
@@ -211,7 +195,7 @@ Version `v0.2.0-alpha.1` removes the `herdr-omp` provider. Its old chats keep th
    The command removes the installed Pi companion when it has this project's marker.
 3. Run `/reload` or restart Pi to unload the companion.
 
-Herdr agents keep running; they only lose the Paseo side.
+Agents keep running; they only lose the Paseo side.
 
 ## Logs
 
@@ -224,14 +208,14 @@ Herdr agents keep running; they only lose the Paseo side.
 
 Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues>.
 
-Start with **Settings → Herdr → Diagnostics → Copy diagnostics** and paste the result. It holds the plugin version, the resolved Herdr target (socket, session, source, auto-start), Herdr's version (and `autoStarted`: whether this plugin started Herdr, possibly because of this very report) or why it couldn't be reached, the input companion state and path, and, for each Herdr agent, its pane id and whether input is ready, with counts. It never holds prompts, titles, working folders, transcript text, environment values or file contents. Your home directory shows as `~` in the socket and companion paths and in the error text. That is all it hides: the Herdr session name, paths outside your home directory (such as `/tmp/...` sockets), `file://` URLs and any other text in an error are shown as they are, and they can contain your user name, so read the report before you post it publicly. If the client has no clipboard access, the same JSON is shown in a selectable block instead. It covers the plugin version, the Herdr version and the Effective target below; the rest still has to come from you. Include:
+Start with **Settings → Plugins → paseo-mux → Diagnostics → Copy diagnostics** and paste the result. It holds the plugin version, each backend's availability and version (or why it couldn't be reached), the input companion state and path, and, for each agent, its pane id and whether input is ready, with counts. It never holds prompts, titles, working folders, transcript text, environment values or file contents. Your home directory shows as `~` in the socket and companion paths and in the error text. That is all it hides: paths outside your home directory (such as `/tmp/...` sockets), `file://` URLs and any other text in an error are shown as they are, and they can contain your user name, so read the report before you post it publicly. If the client has no clipboard access, the same JSON is shown in a selectable block instead. It covers the plugin and backend versions below; the rest still has to come from you. Include:
 
 1. What you did, what you expected and what happened, including the exact message or notice text.
 2. The output of `paseo plugin logs paseo-mux`, and the relevant part of `$PASEO_HOME/daemon.log`.
-3. Versions: Paseo daemon, Herdr (shown on the Connection card), Pi, and the plugin version (`version` in `plugin/package.json`, or the commit you installed).
-4. The **Effective target** (socket, session, auto-start) from the Herdr settings screen.
+3. Versions: Paseo daemon, the backends (shown on the Connection card), Pi, and the plugin version (`version` in `plugin/package.json`, or the commit you installed).
+4. The **Backend mode** setting.
 5. The output of the installer's `--print-path` and `ls -l` of Pi's extensions directory (it shows which companion files are present).
-6. The provider status text for `Pi (Herdr)`.
-7. The Herdr screen row for the agent in Expanded view, if it concerns one, including any "read-only" / "Read-only" marker.
+6. The provider status text for `Pi (Mux)`.
+7. The Mux screen row for the agent in Expanded view, if it concerns one, including any "read-only" / "Read-only" marker.
 
 Remove anything private (paths, prompts) from logs before posting.
