@@ -31,9 +31,12 @@ describe("client contributions", () => {
 
     const quotaCommand = commands.find((cmd) => cmd.id === "mux-refresh-agy-quota");
     expect(quotaCommand).toBeDefined();
-    const rpc = vi.fn(async () => ({}));
-    await quotaCommand!.onSelect!({ rpc });
-    expect(rpc).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "mux.quota.refresh-agy" }), {});
+    const openScreen = vi.fn();
+    await quotaCommand!.onSelect!({ openScreen });
+    expect(openScreen).toHaveBeenCalledExactlyOnceWith({
+      screenId: "mux-overview",
+      params: { sheet: "backends", refreshQuota: expect.any(String) },
+    });
     cleanup();
   });
 });

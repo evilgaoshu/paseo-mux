@@ -40,7 +40,10 @@ export interface TurnTrackerThresholds {
   reconnectGiveUpMs: number;
   /** Disconnect must persist at least this long before emitting a user-facing warning notice. */
   connectivityNoticeDelayMs: number;
-  /** Minimum gap between repeated disconnect notices when no conversation activity occurred in between. */
+  /**
+   * Minimum gap between repeated disconnect notices when no conversation activity occurred in between. Never delays a
+   * notice past `reconnectGiveUpMs` into the current outage.
+   */
   connectivityNoticeCooldownMs: number;
   /** An interrupt that has not ended the turn after this → warning notice. */
   interruptPendingMs: number;
@@ -556,7 +559,9 @@ export class TurnTracker {
     const afterCooldown = this.lastConnectivityNoticeAt !== null
       ? this.lastConnectivityNoticeAt + this.thresholds.connectivityNoticeCooldownMs
       : 0;
-    return Math.max(afterDelay, afterCooldown);
+    // The cooldown only suppresses flaps: an outage that outlasts the reconnect window is real and is shown regardless.
+    const persistent = this.disconnectedSince + Math.max(this.thresholds.reconnectGiveUpMs, this.thresholds.connectivityNoticeDelayMs);
+    return Math.max(afterDelay, Math.min(afterCooldown, persistent));
   }
 
   private maybeEmitConnectivityNotice(now: number): void {

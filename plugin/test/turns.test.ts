@@ -407,6 +407,30 @@ describe("TurnTracker", () => {
     expect(notices.map((e) => e.type === "notice" && e.dismissed === true)).toEqual([false, true, false]);
   });
 
+  it("never holds a persistent outage's notice back past the reconnect window, even inside the flap cooldown", () => {
+    const { tracker, effects, advance } = makeTracker({
+      thresholds: { connectivityNoticeDelayMs: 5_000, connectivityNoticeCooldownMs: 300_000, reconnectGiveUpMs: 60_000 },
+    });
+    const warnings = () => effects.filter((e) => e.type === "notice" && e.id === "connectivity" && !e.dismissed);
+    tracker.observeConnectivityLost();
+    advance(5_000);
+    tracker.tickConnectivity();
+    tracker.observeConnectivityRestored();
+    expect(warnings()).toHaveLength(1);
+
+    // Drops again inside the cooldown and stays down.
+    advance(10_000);
+    tracker.observeConnectivityLost();
+    const lostAt = 15_000;
+    advance(30_000);
+    tracker.tickConnectivity();
+    expect(warnings()).toHaveLength(1);
+    expect(tracker.nextConnectivityNoticeDeadline).toBe(lostAt + 60_000);
+    advance(30_000);
+    tracker.tickConnectivity();
+    expect(warnings()).toHaveLength(2);
+  });
+
   it("dismisses an active connectivity notice on binding loss", () => {
     const { tracker, effects, advance } = makeTracker();
     tracker.observeConnectivityLost();

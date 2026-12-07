@@ -304,6 +304,40 @@ describe("composite backend session scoping", () => {
     expect(tmuxRequest).toHaveBeenCalledTimes(1);
   });
 
+  it("answers a terminal-scoped agent.list for a disabled backend with an empty list (freeze), and passes terminal_id through", async () => {
+    const composite = createCompositeBackend({
+      mode: "tmux",
+      herdrCore: mockBackend({ request: async () => { throw new Error("must not be asked"); } }),
+      tmux: mockBackend({ request: async () => ({ type: "agent_list", agents: [] }) }),
+    });
+    await expect(
+      listPaneTargets((m, p, o) => composite.request(m, p, o), { terminalId: "hc:t1n" }),
+    ).resolves.toEqual([]);
+
+    const rexRequest = vi.fn(async (_method: string, _params?: object) => ({ type: "agent_list", agents: [] }));
+    const rexOnly = createCompositeBackend({ mode: "auto", rex: mockBackend({ request: rexRequest }) });
+    await listPaneTargets((m, p, o) => rexOnly.request(m, p, o), { terminalId: "rex:yue@host/block:b-1" });
+    expect(rexRequest).toHaveBeenCalledWith("agent.list", { terminal_id: "rex:yue@host/block:b-1" });
+  });
+
+  it("deduplicates a terminal-scoped agent.list against higher-priority backends, as the overview does", async () => {
+    const shared = makeAgent({ terminal_id: "hc:t1n", pane_id: "hc:t1n" });
+    const dup = makeAgent({ terminal_id: "tmux:%1", pane_id: "tmux:%1" });
+    const processOf = (paneId: string) => ({
+      type: "pane_process_info",
+      process_info: { pane_id: paneId, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [] },
+    });
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({ request: async (method, params) =>
+        method === "agent.list" ? { type: "agent_list", agents: [shared] } : processOf(String((params as { pane_id: string }).pane_id)) }),
+      tmux: mockBackend({ request: async (method, params) =>
+        method === "agent.list" ? { type: "agent_list", agents: [dup] } : processOf(String((params as { pane_id: string }).pane_id)) }),
+    });
+    const agents = await listPaneTargets((m, p, o) => composite.request(m, p, o), { terminalId: "tmux:%1" });
+    expect(agents.map((a) => a.terminal_id)).toEqual(["hc:t1n"]);
+  });
+
   it("preserves disconnect reason in mergeSubscriptions when all global streams disconnect", async () => {
     const s1 = controlledStream();
     const s2 = controlledStream();

@@ -1,4 +1,5 @@
 import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import { mergeSubscriptions } from "../backend/observer.js";
 import { execFile } from "node:child_process";
 import { access, constants, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -749,6 +750,8 @@ export class RexClient implements PaneBackend {
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private readonly hostSnapshots = new Map<string, HostSnapshot>();
   private readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
+  /** Bumped by every write to a host so a fetch that started before the write never caches its pre-write result. */
+  private readonly hostGeneration = new Map<string, number>();
   private readonly remoteFailureCount = new Map<string, number>();
   private cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   private remoteHostsInFlight: Promise<string[]> | null = null;
@@ -800,8 +803,16 @@ export class RexClient implements PaneBackend {
   }
 
   private invalidateHostCache(host: string | null): void {
-    this.hostSnapshots.delete(host ?? "");
+    const key = host ?? "";
+    this.hostSnapshots.delete(key);
+    // Callers arriving after a write must not join a fetch that started before it.
+    this.hostInFlight.delete(key);
+    this.hostGeneration.set(key, this.generationOf(key) + 1);
     if (host) this.remoteFailureCount.delete(host);
+  }
+
+  private generationOf(key: string): number {
+    return this.hostGeneration.get(key) ?? 0;
   }
 
   private nextRevision(paneKey: string): number {
@@ -957,39 +968,48 @@ export class RexClient implements PaneBackend {
     return dispatchBackendRequest(this, "Rex", method, params, options);
   }
 
-  /** Push-based subscription backed by `rex --autostart=false events --all --json`. */
+  /**
+   * Push-based subscription backed by `rex --autostart=false events --all --json` (`-S <host>` for remote hosts).
+   * Pane/workspace-scoped subscriptions run on their own host; unscoped ones (`pane.updated`, ...) follow every host the
+   * scoped ones name, so a chat bound to a remote pane watches that host rather than the local server. With no scoped
+   * subscription at all everything runs against the local server.
+   */
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
-    let targetHost: string | null | undefined;
+    const byHost = new Map<string | null, SubscriptionDescriptor[]>();
+    const unscoped: SubscriptionDescriptor[] = [];
     for (const sub of subscriptions) {
       const parsed =
         (typeof sub.pane_id === "string" ? parseRexPaneTarget(sub.pane_id) : null) ??
         (typeof sub.workspace_id === "string" ? parseRexWorkspaceTarget(sub.workspace_id) : null);
       if (!parsed) {
-        targetHost = null;
-        break;
+        unscoped.push(sub);
+        continue;
       }
-      if (targetHost === undefined) targetHost = parsed.host;
-      else if (targetHost !== parsed.host) {
-        targetHost = null;
-        break;
-      }
+      const list = byHost.get(parsed.host);
+      if (list) list.push(sub);
+      else byHost.set(parsed.host, [sub]);
     }
-    const server = targetHost ?? null;
+    if (byHost.size === 0) byHost.set(null, []);
+    const streams = [...byHost].map(([server, scoped]) => this.observeHost(server, [...scoped, ...unscoped], options.signal));
+    return mergeSubscriptions(streams, options.signal);
+  }
+
+  private observeHost(server: string | null, subscriptions: SubscriptionDescriptor[], signal?: AbortSignal): BackendSubscription {
     return createRexObserver({
       rexBin: this.explicitRexBin ?? "rex",
       resolveRexBin: this.spawnRex ? undefined : () => this.resolveBin(),
       server,
       env: this.baseEnv,
       spawnRex: this.spawnRex,
-      snapshot: (signal) =>
+      snapshot: (snapSignal) =>
         server
-          ? this.fetchHostSnapshot(server, { signal }).then((snap) => ({ panes: snap.panes, agents: snap.agents }))
-          : this.snapshotState({ signal }),
+          ? this.fetchHostSnapshot(server, { signal: snapSignal }).then((snap) => ({ panes: snap.panes, agents: snap.agents }))
+          : this.snapshotState({ signal: snapSignal }),
       subscriptions,
-      signal: options.signal,
+      signal,
       debounceMs: this.debounceMs,
     });
   }
@@ -1186,19 +1206,25 @@ export class RexClient implements PaneBackend {
     return { type: "pane_list", panes };
   }
 
-  async paneProcessInfo(paneId: string, options: RequestOptions = {}): Promise<PaneProcessInfoResult> {
+  /**
+   * Live by default: identity checks (validation, restart, launch) must not see a pid that outlived an agent restart
+   * by a cache TTL. Only overview reads (`cached`, e.g. cross-backend dedup probes) may use the snapshot cache.
+   */
+  async paneProcessInfo(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessInfoResult> {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
-    const key = target.host ?? "";
-    const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-    const cached = this.hostSnapshots.get(key);
-    if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-      const hit = cached.processByPaneId.get(paneId);
-      if (hit) {
-        return { type: "pane_process_info", process_info: hit };
+    if (cached) {
+      const key = target.host ?? "";
+      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
+      const cached = this.hostSnapshots.get(key);
+      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
+        const hit = cached.processByPaneId.get(paneId);
+        if (hit) {
+          return { type: "pane_process_info", process_info: hit };
+        }
       }
     }
-    const block = await this.resolveBlockTarget(paneId, options);
+    const block = await this.resolveBlockTarget(paneId, options, !cached);
     const [procRaw, pwd] = await Promise.all([
       this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
       this.blockCallPwd(block.host, block.sessionId, block.id, options),
@@ -1283,16 +1309,39 @@ export class RexClient implements PaneBackend {
     return { type: "ok" };
   }
 
-  async agentList(options: RequestOptions = {}): Promise<AgentListResult> {
+  /**
+   * With `terminalId` (a session validating its bound pane) the list is read live from the pane's own host, bypassing
+   * the overview cache, and a remote host that cannot be reached throws instead of yielding an empty list: an outage
+   * must surface as a disconnect, never as "agent unavailable".
+   */
+  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+    const target = terminalId ? parseRexPaneTarget(terminalId) : null;
+    if (target) return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
     const { agents } = await this.snapshotState(options);
     return { type: "agent_list", agents };
+  }
+
+  /**
+   * Live agents for a validation or prompt check: the target block alone when it still holds an agent, otherwise the
+   * whole host (so a moved or restarted agent can be recovered by its native ref). Never served from the cache.
+   */
+  private async liveAgentsFor(target: { id: string; host: string | null }, options: RequestOptions): Promise<AgentInfo[]> {
+    const strict = { throwOnRemoteError: true };
+    const blocks = await this.rawListBlocksFor(target.host, options, strict);
+    const block = blocks.find((b) => b.id === target.id);
+    if (block) {
+      const item = await this.inspectBlock(block, options);
+      if (item.agent) return [item.agent];
+    }
+    return (await this.fetchHostSnapshot(target.host, options, strict)).agents;
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
     const parsed = parseRexPaneTarget(target);
     const nsTarget = parsed ? toRexPaneId(parsed.id, parsed.host) : target;
+    // Prompt readiness checks (working/blocked) read live state, never the overview cache.
     const agents = parsed
-      ? (await this.getHostSnapshot(parsed.host, options)).agents
+      ? await this.liveAgentsFor(parsed, options)
       : (await this.snapshotState(options)).agents;
     const found = agents.find(
       (a) => a.pane_id === nsTarget || a.terminal_id === nsTarget || a.name === target,
@@ -1540,8 +1589,10 @@ export class RexClient implements PaneBackend {
   private startRemoteHostFetch(host: string): Promise<HostSnapshot> {
     const existing = this.hostInFlight.get(host);
     if (existing) return existing;
+    const generation = this.generationOf(host);
     const promise = this.fetchHostSnapshot(host, {}, { throwOnRemoteError: true })
       .then((snap) => {
+        if (this.generationOf(host) !== generation) return snap;
         this.remoteFailureCount.delete(host);
         if (this.remoteCacheTtlMs > 0) {
           this.hostSnapshots.set(host, snap);
@@ -1549,6 +1600,7 @@ export class RexClient implements PaneBackend {
         return snap;
       })
       .catch(() => {
+        if (this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
         const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
         this.remoteFailureCount.set(host, failures);
         const prev = this.hostSnapshots.get(host);
@@ -1624,9 +1676,10 @@ export class RexClient implements PaneBackend {
     let promise = this.hostInFlight.get(key);
     if (!promise) {
       // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
+      const generation = this.generationOf(key);
       const created = this.fetchHostSnapshot(null, {})
         .then((snap) => {
-          if (this.localCacheTtlMs > 0) {
+          if (this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
             this.hostSnapshots.set(key, snap);
           }
           return snap;
@@ -1862,17 +1915,19 @@ export class RexClient implements PaneBackend {
     return null;
   }
 
-  private async resolveBlockTarget(paneId: string, options: RequestOptions): Promise<RawRexBlock> {
+  private async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
-    const key = target.host ?? "";
-    const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-    const cached = this.hostSnapshots.get(key);
-    if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-      const hit = cached.blocks.find((b) => b.id === target.id);
-      if (hit) return hit;
+    if (!fresh) {
+      const key = target.host ?? "";
+      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
+      const cached = this.hostSnapshots.get(key);
+      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
+        const hit = cached.blocks.find((b) => b.id === target.id);
+        if (hit) return hit;
+      }
     }
-    const blocks = await this.rawListBlocksFor(target.host, options);
+    const blocks = await this.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
     const match = blocks.find((b) => b.id === target.id);
     if (!match) throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
     return match;
@@ -2175,10 +2230,14 @@ export class RexClient implements PaneBackend {
     return out;
   }
 
-  private async rawListBlocksFor(host: string | null, options: RequestOptions): Promise<RawRexBlock[]> {
-    const sessions = await this.rawListSessionsFor(host, options);
+  private async rawListBlocksFor(
+    host: string | null,
+    options: RequestOptions,
+    behavior: { throwOnRemoteError?: boolean } = {},
+  ): Promise<RawRexBlock[]> {
+    const sessions = await this.rawListSessionsFor(host, options, behavior);
     const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options),
+      this.rawListSessionLayoutFor(host, session.id, options, behavior),
     );
     return layouts.flatMap((layout) => layout.blocks);
   }

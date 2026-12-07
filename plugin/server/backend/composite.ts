@@ -9,6 +9,7 @@ import {
   TabListResultSchema,
   WorkspaceListResultSchema,
   type AgentInfo,
+  type AgentListResult,
   type IntegrationInfo,
   type IntegrationListResult,
   type PaneInfo,
@@ -109,7 +110,7 @@ async function probeProcessIdentity(
   try {
     const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
     const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    const reply = await client.request("pane.process_info", { pane_id: paneId }, { signal });
+    const reply = await client.request("pane.process_info", { pane_id: paneId, cached: true }, { signal });
     const info: PaneProcessInfo = PaneProcessInfoResultSchema.parse(reply).process_info;
     const pid = info.foreground_process_group_id ?? info.shell_pid;
     if (!pid) return null;
@@ -327,15 +328,40 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     throw firstError ?? new Error(`No terminal backends are configured for backendMode="${mode}"`);
   }
 
+  /**
+   * A session validating a bound terminal passes `terminal_id` to `agent.list`. The owning backend is asked strictly, so
+   * an outage there throws (a disconnect) instead of returning another backend's list and freezing the chat. A disabled
+   * owner answers an empty list, which freezes the chat as before. Higher-priority backends are still merged in
+   * (best effort) so a pane they already own is deduplicated away exactly as in the overview.
+   */
+  async function targetedAgentList(owner: BackendSlot, params: BackendParams["agent.list"], reqOptions?: RequestOptions): Promise<AgentListResult> {
+    const enabled = enabledBackends();
+    const index = enabled.findIndex((entry) => entry.kind === owner);
+    if (index < 0) return { type: "agent_list", agents: [] };
+    const ownerClient = enabled[index]!.client;
+    const own = AgentListResultSchema.parse(await ownerClient.request("agent.list", params, reqOptions)).agents;
+    const higher = enabled.slice(0, index);
+    if (higher.length === 0) return { type: "agent_list", agents: own };
+    const settled = await Promise.allSettled(higher.map((entry) => entry.client.request("agent.list", {}, reqOptions)));
+    const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
+    settled.forEach((result, i) => {
+      if (result.status !== "fulfilled") return;
+      const parsed = AgentListResultSchema.safeParse(result.value);
+      if (parsed.success) groups.push({ client: higher[i]!.client, items: parsed.data.agents });
+    });
+    groups.push({ client: ownerClient, items: own });
+    return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
+  }
+
   async function request<M extends BackendMethod>(method: M, params?: BackendParams[M], reqOptions?: RequestOptions): Promise<unknown> {
     if (method === "ping") return ping(reqOptions);
     const ids = targetIdsOf(params as Record<string, unknown> | undefined);
-    // A session validating a bound terminal passes `terminal_id` to `agent.list`: route strictly to the owning
-    // backend so an outage on that backend throws instead of returning another backend's list and freezing the chat.
     if (method === "agent.list" && ids.length > 0) {
-      if (ids.some(isHerdrCoreBackendId)) return requireBackend("herdr-core").request("agent.list", {}, reqOptions);
-      if (ids.some(isRexBackendId)) return requireBackend("rex").request("agent.list", {}, reqOptions);
-      if (ids.some(isTmuxBackendId)) return requireBackend("tmux").request("agent.list", {}, reqOptions);
+      const owner: BackendSlot | null = ids.some(isHerdrCoreBackendId) ? "herdr-core"
+        : ids.some(isRexBackendId) ? "rex"
+        : ids.some(isTmuxBackendId) ? "tmux"
+        : null;
+      if (owner) return targetedAgentList(owner, params as BackendParams["agent.list"], reqOptions);
     }
     if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
 

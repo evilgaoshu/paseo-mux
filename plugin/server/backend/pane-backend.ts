@@ -28,7 +28,8 @@ export interface BackendParams {
   "tab.close": { tab_id: string };
   "pane.list": { workspace_id?: string; tab_id?: string };
   "pane.close": { pane_id: string };
-  "pane.process_info": { pane_id: string };
+  /** `cached`: an overview read that may be served from a backend's short-lived cache; otherwise read live. */
+  "pane.process_info": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
   "pane.send_keys": { pane_id: string; keys: readonly string[] };
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
@@ -90,11 +91,12 @@ export interface PaneBackend {
   listPanes(options?: RequestOptions): Promise<PaneListResult>;
   /** Optional: backends without a pane-close primitive reject `pane.close` as unknown. */
   closePane?(paneId: string, options?: RequestOptions): Promise<unknown>;
-  paneProcessInfo(paneId: string, options?: RequestOptions): Promise<PaneProcessInfoResult>;
+  paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown>;
   sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<unknown>;
-  agentList(options?: RequestOptions): Promise<AgentListResult>;
+  /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. */
+  agentList(options?: RequestOptions, terminalId?: string): Promise<AgentListResult>;
   agentGet(target: string, options?: RequestOptions): Promise<AgentInfoResult>;
   renameAgent(target: string, name: string | null, options?: RequestOptions): Promise<unknown>;
   startAgent(params: StartAgentParams, options?: RequestOptions): Promise<unknown>;
@@ -143,7 +145,7 @@ export function dispatchBackendRequest(
       if (!backend.closePane) break;
       return backend.closePane(String(params.pane_id ?? ""), options);
     case "pane.process_info":
-      return backend.paneProcessInfo(String(params.pane_id ?? ""), options);
+      return backend.paneProcessInfo(String(params.pane_id ?? ""), options, params.cached === true);
     case "pane.read":
       return backend.readPane(
         String(params.pane_id ?? ""),
@@ -163,7 +165,7 @@ export function dispatchBackendRequest(
     case "pane.send_text":
       return backend.sendText(String(params.pane_id ?? ""), String(params.text ?? ""), options, params.bracketed === true);
     case "agent.list":
-      return backend.agentList(options);
+      return backend.agentList(options, str(params.terminal_id));
     case "agent.get":
       return backend.agentGet(String(params.target ?? ""), options);
     case "agent.rename":

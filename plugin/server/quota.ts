@@ -294,7 +294,9 @@ export function parseAgyUsageOutput(stdout: string, nowMs = Date.now()): QuotaSn
   for (const rawGroup of groups) {
     if (!rawGroup || typeof rawGroup !== "object") continue;
     const group = rawGroup as Record<string, unknown>;
-    const groupLabel = typeof group.name === "string" ? cleanGroupLabel(group.name) : "";
+    const cleanedLabel = typeof group.name === "string" ? cleanGroupLabel(group.name) : "";
+    // With several groups only `groups` is displayed, so an unnamed one needs a label or its windows vanish.
+    const groupLabel = cleanedLabel || (multiGroup ? "Other" : "");
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
     const existingGroup = groupLabel ? groupByLabel.get(groupLabel) : undefined;
     let groupFiveHour: QuotaWindow | undefined = existingGroup?.fiveHour;
