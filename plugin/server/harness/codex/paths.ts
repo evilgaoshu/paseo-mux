@@ -1,7 +1,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
-import type { AgentSessionRef } from "../../herdr/schema.js";
+import type { AgentSessionRef } from "../../backend/protocol.js";
 import type { HarnessHostContext } from "../types.js";
 
 const SAFE_CODEX_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;

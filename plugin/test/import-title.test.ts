@@ -10,7 +10,7 @@ import { createResolver } from "../server/harness/resolve.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter, HerdrRequestFn } from "../server/harness/types.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
 
 const pane = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({

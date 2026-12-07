@@ -1,5 +1,5 @@
-import type { HerdrSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../herdr/client.js";
-import type { AgentInfo, PaneInfo } from "../herdr/schema.js";
+import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../backend/types.js";
+import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
 
 export const DEFAULT_TMUX_POLL_MS = 1500;
 
@@ -68,7 +68,7 @@ function matchesSubscription(
 }
 
 /**
- * Polling-based `HerdrSubscription` observer for tmux panes and agents.
+ * Polling-based `BackendSubscription` observer for tmux panes and agents.
  * - Polls only while actively iterated; stops timers immediately on `close()`, abort, or loop exit.
  * - Emits `observer.connected`, `pane.agent_detected`, `pane.agent_status_changed`, `pane.updated`,
  *   and `observer.disconnected` on transient tmux errors.
@@ -76,7 +76,7 @@ function matchesSubscription(
 export function createTmuxObserver(
   source: TmuxObserverSource,
   options: TmuxObserverOptions = {},
-): HerdrSubscription {
+): BackendSubscription {
   const pollMs = options.pollMs ?? DEFAULT_TMUX_POLL_MS;
   const subscriptions = options.subscriptions;
   const signal = options.signal;

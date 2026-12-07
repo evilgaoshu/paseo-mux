@@ -3,7 +3,8 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeHerdr } from "./fake-herdr.js";
 import { makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
-import { HerdrClient, HerdrError } from "../server/herdr/client.js";
+import { HerdrClient } from "./support/herdr-socket-client.js";
+import { BackendError } from "../server/backend/types.js";
 import { LaunchError, launchAgent, type LaunchDeps } from "../server/launch.js";
 
 const CWD = "/work/project";
@@ -107,7 +108,7 @@ class Sim {
   defaultGet(target: string, sim: Sim) {
     const since = sim.t - (sim.startedAt ?? sim.t);
     const name = sim.currentName();
-    if (target !== name && target !== "p1" && target !== "p2") throw new HerdrError("agent_not_found", "no such agent");
+    if (target !== name && target !== "p1" && target !== "p2") throw new BackendError("agent_not_found", "no such agent");
     if (since < 500) return { type: "agent_info", agent: agent({ name, launch_pending: true }) };
     if (since < 3100) return { type: "agent_info", agent: agent({ name, agent: KIND, launch_pending: true, agent_status: "unknown" }) };
     return { type: "agent_info", agent: agent({ name, ...READY }) };
@@ -134,11 +135,11 @@ class Sim {
   deps(over: Partial<LaunchDeps> = {}): LaunchDeps {
     return {
       request: async (method, params = {}, options) => {
-        if (options?.signal?.aborted) throw new HerdrError("aborted", "aborted");
+        if (options?.signal?.aborted) throw new BackendError("aborted", "aborted");
         this.calls.push({ method, params, at: this.t });
         this.t += 50;
         const handler = this.handlers.get(method);
-        if (!handler) throw new HerdrError("unknown_method", method);
+        if (!handler) throw new BackendError("unknown_method", method);
         return handler(params, this);
       },
       now: () => this.t,
@@ -351,7 +352,7 @@ describe("launchAgent", () => {
       const sim = new Sim();
       const original = sim.handlers.get("agent.start")!;
       sim.on("agent.start", (p, s) => {
-        if (busy-- > 0) throw new HerdrError("agent_pane_busy", "busy");
+        if (busy-- > 0) throw new BackendError("agent_pane_busy", "busy");
         return original(p, s);
       });
       const result = await run(sim);
@@ -365,7 +366,7 @@ describe("launchAgent", () => {
 
     it("gives up on agent_pane_busy after 2 s", async () => {
       const sim = new Sim().on("agent.start", () => {
-        throw new HerdrError("agent_pane_busy", "pane busy");
+        throw new BackendError("agent_pane_busy", "pane busy");
       });
       const error = await failure(run(sim));
       expect(error.code).toBe("start_rejected");
@@ -384,7 +385,7 @@ describe("launchAgent", () => {
       const sim = new Sim();
       const original = sim.handlers.get("agent.start")!;
       sim.on("agent.start", (p, s) => {
-        if (p.name === "paseo-aaaaaa") throw new HerdrError("agent_name_taken", "taken");
+        if (p.name === "paseo-aaaaaa") throw new BackendError("agent_name_taken", "taken");
         return original(p, s);
       });
       const result = await run(sim);
@@ -394,16 +395,16 @@ describe("launchAgent", () => {
 
     it("gives up after three taken names", async () => {
       const sim = new Sim().on("agent.start", () => {
-        throw new HerdrError("agent_name_taken", "taken");
+        throw new BackendError("agent_name_taken", "taken");
       });
       const error = await failure(run(sim));
       expect(error.code).toBe("start_rejected");
       expect(sim.of("agent.start").map((c) => c.params.name)).toEqual(["paseo-aaaaaa", "paseo-bbbbbb", "paseo-cccccc"]);
     });
 
-    it("maps any other HerdrError to start_rejected with resources", async () => {
+    it("maps any other BackendError to start_rejected with resources", async () => {
       const sim = new Sim().on("agent.start", () => {
-        throw new HerdrError("unsupported_agent_kind", "nope");
+        throw new BackendError("unsupported_agent_kind", "nope");
       });
       const error = await failure(run(sim));
       expect(error.code).toBe("start_rejected");
@@ -434,7 +435,7 @@ describe("launchAgent", () => {
         throw new Error("socket closed");
       })
       .on("agent.get", () => {
-        throw new HerdrError("agent_not_found", "none");
+        throw new BackendError("agent_not_found", "none");
       });
     const error = await failure(run(sim));
     expect(error.code).toBe("timeout");
@@ -454,7 +455,7 @@ describe("launchAgent", () => {
         return { type: "agent_info" };
       })
       .on("agent.get", (p) => {
-        if (p.target === "paseo-aaaaaa" && !renamed) throw new HerdrError("agent_not_found", "none");
+        if (p.target === "paseo-aaaaaa" && !renamed) throw new BackendError("agent_not_found", "none");
         return { type: "agent_info", agent: agent({ name: renamed ? "paseo-aaaaaa" : null, ...READY }) };
       });
     const result = await run(sim);
@@ -504,7 +505,7 @@ describe("launchAgent", () => {
       const sim = new Sim().on("agent.get", (p, s) => {
         const since = s.t - s.startedAt!;
         if (since < 3_000) throw refused();
-        if (since < 3_300) throw new HerdrError("internal_error", "busy");
+        if (since < 3_300) throw new BackendError("internal_error", "busy");
         if (since < 6_000) throw refused();
         return s.defaultGet(String(p.target), s);
       });
@@ -534,7 +535,7 @@ describe("launchAgent", () => {
     const exited = () =>
       new Sim().on("agent.get", (p, s) => {
         if (s.t - s.startedAt! < 800) return s.defaultGet(String(p.target), s);
-        throw new HerdrError("agent_not_found", "gone");
+        throw new BackendError("agent_not_found", "gone");
       });
 
     it("attach hint carries --session only for a named session", async () => {
@@ -568,7 +569,7 @@ describe("launchAgent", () => {
     sim.on("agent.get", (p, s) => {
       const since = s.t - s.startedAt!;
       if (since < 800) return s.defaultGet(String(p.target), s);
-      throw new HerdrError("agent_not_found", "gone");
+      throw new BackendError("agent_not_found", "gone");
     });
     const error = await failure(run(sim));
     expect(error.code).toBe("exited");
@@ -583,11 +584,11 @@ describe("launchAgent", () => {
 
   it("still reports EXIT when the diagnostic pane.read fails", async () => {
     const sim = new Sim().on("pane.read", () => {
-      throw new HerdrError("pane_not_found", "x");
+      throw new BackendError("pane_not_found", "x");
     });
     sim.on("agent.get", (p, s) => {
       if (s.t - s.startedAt! < 800) return s.defaultGet(String(p.target), s);
-      throw new HerdrError("agent_not_found", "gone");
+      throw new BackendError("agent_not_found", "gone");
     });
     const error = await failure(run(sim));
     expect(error.code).toBe("exited");
@@ -632,7 +633,7 @@ describe("launchAgent", () => {
       const since = s.t - s.startedAt!;
       const detected = agent({ name: "paseo-aaaaaa", agent: KIND, launch_pending: true });
       if (since < 31_000 || (p.target === "paseo-aaaaaa" && !renamed && since >= 31_000)) {
-        if (p.target === "paseo-aaaaaa" && since >= 30_000 && !renamed) throw new HerdrError("agent_not_found", "cleared");
+        if (p.target === "paseo-aaaaaa" && since >= 30_000 && !renamed) throw new BackendError("agent_not_found", "cleared");
         if (p.target === "p1" && since >= 30_000) return { type: "agent_info", agent: agent({ name: null, ...READY }) };
         return { type: "agent_info", agent: detected };
       }
@@ -703,7 +704,7 @@ describe("launchAgent", () => {
       const controller = new AbortController();
       const sim = new Sim().on("agent.start", () => {
         controller.abort();
-        throw new HerdrError("aborted", "aborted");
+        throw new BackendError("aborted", "aborted");
       });
       const error = await failure(run(sim, controller.signal));
       expect(error.code).toBe("aborted");
@@ -726,7 +727,7 @@ describe("launchAgent", () => {
 
   it("wraps unexpected create failures into LaunchError", async () => {
     const sim = new Sim().on("workspace.create", () => {
-      throw new HerdrError("workspace_create_failed", "boom");
+      throw new BackendError("workspace_create_failed", "boom");
     });
     const error = await failure(run(sim));
     expect(error.code).toBe("start_rejected");

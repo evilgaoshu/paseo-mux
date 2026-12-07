@@ -1,3 +1,4 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,6 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { launchAgent } from "../server/launch.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { registerManagementRpcs } from "../server/rpc.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import {
   agyQuotaCachePath,
@@ -230,7 +230,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const reload = vi.fn(async () => ({}));
     let livePid = 893877;
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
         readTarget: async () => ({
@@ -765,7 +765,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const refreshAgyQuota = vi.fn();
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
         readTarget: async () => ({

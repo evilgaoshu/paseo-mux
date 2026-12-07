@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import type { RestoredPromptOutcome } from "../server/harness/types.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -41,7 +41,7 @@ async function setup(options: { discard?: (text: string) => Promise<RestoredProm
         gate = null;
         rejection = null;
         await held;
-        if (reject) throw new HerdrError("agent_not_ready", reject);
+        if (reject) throw new BackendError("agent_not_ready", reject);
       }
       return { type: "agent_prompted", agent };
     },

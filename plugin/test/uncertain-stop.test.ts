@@ -2,9 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import type { TurnEvidence } from "../server/harness/types.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -32,7 +32,7 @@ async function setup(mode: TurnEvidence) {
   const adapter = makeFakeAdapter(store, { turnEvidence: mode });
   const events: ProviderEvent[] = [];
   const sent: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  let stall: HerdrError | null = null;
+  let stall: BackendError | null = null;
   const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method, params) => {
@@ -49,7 +49,7 @@ async function setup(mode: TurnEvidence) {
   await session.open(config, "skip");
   await session.live.reconcile();
   /** The next `agent.prompt` stalls: the delivery is uncertain. */
-  const stallNext = (message = "stall") => { stall = new HerdrError("agent_prompt_stalled", message); };
+  const stallNext = (message = "stall") => { stall = new BackendError("agent_prompt_stalled", message); };
   const keys = () => sent.filter((request) => request.method === "pane.send_keys");
   const advance = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
   return { session, agent, events, sent, keys, stallNext, advance };

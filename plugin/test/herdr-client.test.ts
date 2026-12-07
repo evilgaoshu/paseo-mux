@@ -5,7 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeHerdr, type FakeHandler, type FakeRequest } from "./fake-herdr.js";
-import { HerdrClient, checkHerdrStatus, type SubscriptionEventEnvelope, type HerdrSubscription } from "../server/herdr/client.js";
+import { HerdrClient } from "./support/herdr-socket-client.js";
+import { type SubscriptionEventEnvelope, type BackendSubscription } from "../server/backend/types.js";
 
 const AGENT = {
   terminal_id: "term-1",
@@ -33,7 +34,7 @@ const AGENT = {
 };
 
 let fake: FakeHerdr | undefined;
-const subscriptions = new Set<HerdrSubscription>();
+const subscriptions = new Set<BackendSubscription>();
 const closeServers: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const sub of subscriptions) sub.close();
@@ -128,14 +129,14 @@ it("passes params through ping, agent.get, and agent.prompt with wait", async ()
   });
 });
 
-it("raises HerdrError with the server's error code and message", async () => {
+it("raises BackendError with the server's error code and message", async () => {
   fake = await FakeHerdr.create();
   fake.handle("agent.get", (request, stream) => {
     stream.end(JSON.stringify({ id: request.id, error: { code: "agent_blocked", message: "agent is blocked" } }) + "\n");
   });
   const client = new HerdrClient(fake.socketPath);
   await expect(client.agentGet("term-1")).rejects.toMatchObject({
-    name: "HerdrError",
+    name: "BackendError",
     code: "agent_blocked",
     message: "agent is blocked",
   });
@@ -160,7 +161,7 @@ it("aborts an in-flight request when the signal fires", async () => {
   const controller = new AbortController();
   const pending = client.ping({ signal: controller.signal });
   queueMicrotask(() => controller.abort());
-  await expect(pending).rejects.toMatchObject({ name: "HerdrError", code: "aborted" });
+  await expect(pending).rejects.toMatchObject({ name: "BackendError", code: "aborted" });
 });
 
 it("yields subscription events in both naming shapes", async () => {
@@ -330,7 +331,7 @@ describe("subscription observer lifecycle", () => {
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "events_lost", data: undefined, eventsLost: true } });
-    await expect(iterator.next()).rejects.toMatchObject({ name: "HerdrError", code: "events_lost", message: "cannot retain history" });
+    await expect(iterator.next()).rejects.toMatchObject({ name: "BackendError", code: "events_lost", message: "cannot retain history" });
     expect(onEventsLost).toHaveBeenCalledExactlyOnceWith({ message: "cannot retain history" });
     expect(server.requests).toHaveLength(1);
   });
@@ -345,7 +346,7 @@ describe("subscription observer lifecycle", () => {
     });
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
-    await expect(iterator.next()).rejects.toMatchObject({ name: "HerdrError", code: "invalid_params", message: "unknown subscription type" });
+    await expect(iterator.next()).rejects.toMatchObject({ name: "BackendError", code: "invalid_params", message: "unknown subscription type" });
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
     expect(server.requests).toHaveLength(1);
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
@@ -361,7 +362,7 @@ describe("subscription observer lifecycle", () => {
     });
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
-    await expect(iterator.next()).rejects.toMatchObject({ name: "HerdrError", code: "unavailable", message: "failed attempt 3" });
+    await expect(iterator.next()).rejects.toMatchObject({ name: "BackendError", code: "unavailable", message: "failed attempt 3" });
     expect(server.requests).toHaveLength(3);
   });
 
@@ -466,62 +467,5 @@ describe("subscription observer lifecycle", () => {
     sub.close();
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
     await vi.waitFor(() => expect(server.sockets.size).toBe(0));
-  });
-});
-
-describe("checkHerdrStatus", () => {
-  it("reports available when version is current and integration is installed", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "pi", label: "pi", command: "pi", available: true, state: "current" }] });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({ available: true });
-  });
-
-  it("reports outdated integration as available with a diagnostic", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "pi", label: "pi", command: "pi", available: true, state: "outdated" }] });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
-      available: true,
-      diagnostic: 'Herdr integration "pi" is outdated; reinstall with herdr integration install pi',
-    });
-  });
-
-  it("reports unavailable for missing integration", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [] });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
-      available: false,
-      diagnostic: 'Herdr integration "pi" is not installed (herdr integration install pi)',
-    });
-  });
-
-  it("skips the integration check for an adapter that needs no integration", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, null)).resolves.toEqual({ available: true });
-    expect(fake.requestsFor("integration.list")).toEqual([]);
-  });
-
-  it("reports unavailable for an old Herdr version", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.2", protocol: 21 });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
-      available: false,
-      diagnostic: "Herdr 0.9.3 or newer required",
-    });
-  });
-
-  it("reports unavailable when the server is not running", async () => {
-    const client = new HerdrClient("/nonexistent/herdr.sock");
-    const result = await checkHerdrStatus(client, "pi");
-    expect(result.available).toBe(false);
-    expect(result.diagnostic).toContain("Herdr not running");
   });
 });

@@ -3,7 +3,7 @@ import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt, type Prov
 import { HerdrHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import { attachCommand, paneReadCommand } from "../server/herdr-commands.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };

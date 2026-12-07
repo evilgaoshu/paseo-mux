@@ -1,12 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import {
-  HerdrError,
-  type AgentPromptParams,
-  type HerdrSubscription,
-  type RequestOptions,
-  type SubscriptionDescriptor,
-} from "../herdr/client.js";
+import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -24,7 +18,7 @@ import type {
   TabListResult,
   WorkspaceCreatedResult,
   WorkspaceListResult,
-} from "../herdr/schema.js";
+} from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
 import { detectTmuxAgentKind, stripAnsi, TmuxStateTracker, type TmuxDetectedAgentKind } from "./detect.js";
@@ -289,7 +283,7 @@ export class TmuxClient {
       options.execTmux ??
       (async (args, execOpts) => {
         if (execOpts?.signal?.aborted) {
-          throw new HerdrError("aborted", "tmux request aborted");
+          throw new BackendError("aborted", "tmux request aborted");
         }
         try {
           const { stdout, stderr } = await execFileAsync(tmuxBin, [...args], {
@@ -300,7 +294,7 @@ export class TmuxClient {
           });
           return { stdout: stdout ?? "", stderr: stderr ?? "" };
         } catch (error) {
-          if (isAbortError(error)) throw new HerdrError("aborted", "tmux request aborted");
+          if (isAbortError(error)) throw new BackendError("aborted", "tmux request aborted");
           throw error;
         }
       });
@@ -319,7 +313,7 @@ export class TmuxClient {
       const { stdout } = await this.execTmux(["-V"], { signal: options.signal });
       versionText = stdout.trim();
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       return {
         installed: false,
         running: false,
@@ -361,7 +355,7 @@ export class TmuxClient {
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.tmuxStatus(options);
     if (!status.installed) {
-      throw new HerdrError("tmux_not_installed", status.diagnostic ?? "tmux is not installed");
+      throw new BackendError("tmux_not_installed", status.diagnostic ?? "tmux is not installed");
     }
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {
@@ -470,7 +464,7 @@ export class TmuxClient {
           options,
         );
       default:
-        throw new HerdrError("unknown_method", `tmux backend does not implement method: ${method}`);
+        throw new BackendError("unknown_method", `tmux backend does not implement method: ${method}`);
     }
   }
 
@@ -478,7 +472,7 @@ export class TmuxClient {
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal; pollMs?: number } = {},
-  ): HerdrSubscription {
+  ): BackendSubscription {
     return createTmuxObserver(this, {
       subscriptions,
       signal: options.signal,
@@ -537,7 +531,7 @@ export class TmuxClient {
         const { stdout } = await this.execTmux(args, { signal: options.signal });
         const [sessionId, windowId, rawPaneId, reportedCwd] = stdout.replace(/\r?\n$/, "").split(TMUX_FIELD_SEP);
         if (!sessionId || !windowId || !rawPaneId) {
-          throw new HerdrError("tmux_error", `Unexpected tmux new-session output: ${stdout.trim()}`);
+          throw new BackendError("tmux_error", `Unexpected tmux new-session output: ${stdout.trim()}`);
         }
         const workspaceId = toTmuxWorkspaceId(sessionId);
         const tabId = toTmuxTabId(windowId);
@@ -563,7 +557,7 @@ export class TmuxClient {
         throw error;
       }
     }
-    throw new HerdrError(
+    throw new BackendError(
       "workspace_create_failed",
       `Could not create tmux session: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
     );
@@ -571,12 +565,12 @@ export class TmuxClient {
 
   async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const raw = parseTmuxWorkspaceId(workspaceId);
-    if (!raw) throw new HerdrError("invalid_params", `Invalid tmux workspace_id: ${workspaceId}`);
+    if (!raw) throw new BackendError("invalid_params", `Invalid tmux workspace_id: ${workspaceId}`);
     try {
       await this.execTmux(["kill-session", "-t", raw], { signal: options.signal });
       return { type: "ok" };
     } catch (error) {
-      if (isNoServerError(error)) throw new HerdrError("not_found", `tmux workspace not found: ${workspaceId}`);
+      if (isNoServerError(error)) throw new BackendError("not_found", `tmux workspace not found: ${workspaceId}`);
       throw error;
     }
   }
@@ -609,7 +603,7 @@ export class TmuxClient {
   ): Promise<TabCreatedResult> {
     let rawSession = params.workspaceId ? parseTmuxWorkspaceId(params.workspaceId) : null;
     if (params.workspaceId && !rawSession) {
-      throw new HerdrError("invalid_params", `Invalid tmux workspace_id: ${params.workspaceId}`);
+      throw new BackendError("invalid_params", `Invalid tmux workspace_id: ${params.workspaceId}`);
     }
     if (!rawSession) {
       const sessions = await this.safeRawListSessions(options);
@@ -632,7 +626,7 @@ export class TmuxClient {
     const { stdout } = await this.execTmux(args, { signal: options.signal });
     const [sessionId, windowId, rawPaneId, reportedCwd] = stdout.replace(/\r?\n$/, "").split(TMUX_FIELD_SEP);
     if (!sessionId || !windowId || !rawPaneId) {
-      throw new HerdrError("tmux_error", `Unexpected tmux new-window output: ${stdout.trim()}`);
+      throw new BackendError("tmux_error", `Unexpected tmux new-window output: ${stdout.trim()}`);
     }
     const workspaceId = toTmuxWorkspaceId(sessionId);
     const tabId = toTmuxTabId(windowId);
@@ -654,12 +648,12 @@ export class TmuxClient {
 
   async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const raw = parseTmuxTabId(tabId);
-    if (!raw) throw new HerdrError("invalid_params", `Invalid tmux tab_id: ${tabId}`);
+    if (!raw) throw new BackendError("invalid_params", `Invalid tmux tab_id: ${tabId}`);
     try {
       await this.execTmux(["kill-window", "-t", raw], { signal: options.signal });
       return { type: "ok" };
     } catch (error) {
-      if (isNoServerError(error)) throw new HerdrError("not_found", `tmux tab not found: ${tabId}`);
+      if (isNoServerError(error)) throw new BackendError("not_found", `tmux tab not found: ${tabId}`);
       throw error;
     }
   }
@@ -677,7 +671,7 @@ export class TmuxClient {
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
     const { agents } = await this.snapshotState(options);
     const found = this.resolveAgent(agents, target);
-    if (!found) throw new HerdrError("agent_not_found", `tmux agent not found: ${target}`);
+    if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
     return { type: "agent_info", agent: found };
   }
 
@@ -688,9 +682,9 @@ export class TmuxClient {
   ): Promise<AgentInfoResult> {
     const { agents } = await this.snapshotState(options);
     const found = this.resolveAgent(agents, target);
-    if (!found) throw new HerdrError("agent_not_found", `tmux agent not found: ${target}`);
+    if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
     const rawPane = parseTmuxPaneId(found.pane_id);
-    if (!rawPane) throw new HerdrError("agent_not_found", `invalid tmux pane: ${found.pane_id}`);
+    if (!rawPane) throw new BackendError("agent_not_found", `invalid tmux pane: ${found.pane_id}`);
     await this.execTmux(["select-pane", "-t", rawPane, "-T", name ?? ""], { signal: options.signal });
     this.tracker.setName(found.pane_id, name);
     return {
@@ -701,10 +695,10 @@ export class TmuxClient {
 
   async getProcessInfo(paneId: string, options: RequestOptions = {}): Promise<PaneProcessInfo> {
     const rawPane = parseTmuxPaneId(paneId);
-    if (!rawPane) throw new HerdrError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     const rawPanes = await this.safeRawListPanes(options);
     const match = rawPanes.find((p) => p.id === rawPane);
-    if (!match) throw new HerdrError("pane_not_found", `tmux pane not found: ${paneId}`);
+    if (!match) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
     return this.inspectProcess({
       paneId: toTmuxPaneId(match.id),
       panePid: match.pid,
@@ -725,7 +719,7 @@ export class TmuxClient {
     options: RequestOptions = {},
   ): Promise<PaneReadResult> {
     const rawPane = parseTmuxPaneId(paneId);
-    if (!rawPane) throw new HerdrError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     const args = ["capture-pane", "-p", "-t", rawPane];
     if (params.source === "recent" || params.source === "recent-unwrapped") {
       const lineCount = Math.max(1, Math.min(params.lines ?? 80, 2000));
@@ -737,7 +731,7 @@ export class TmuxClient {
       const text = params.stripAnsi === false ? stdout : stripAnsi(stdout);
       return { type: "pane_read", read: { pane_id: toTmuxPaneId(rawPane), text } };
     } catch (error) {
-      if (isNoServerError(error)) throw new HerdrError("pane_not_found", `tmux pane not found: ${paneId}`);
+      if (isNoServerError(error)) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
       throw error;
     }
   }
@@ -748,7 +742,7 @@ export class TmuxClient {
     options: RequestOptions = {},
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
-    if (!rawPane) throw new HerdrError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapHerdrKeyToTmux);
     await this.execTmux(["send-keys", "-t", rawPane, ...mapped], { signal: options.signal });
@@ -762,7 +756,7 @@ export class TmuxClient {
     bracketed = false,
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
-    if (!rawPane) throw new HerdrError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     if (!text) return { type: "ok" };
     if (bracketed) {
       const safeText = text.replace(/\x1b\[20[01]~|\0/g, "");
@@ -794,11 +788,11 @@ export class TmuxClient {
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     if (!isKnownAgentKind(params.kind)) {
-      throw new HerdrError("unsupported_agent_kind", `Unsupported tmux agent kind: ${params.kind}`);
+      throw new BackendError("unsupported_agent_kind", `Unsupported tmux agent kind: ${params.kind}`);
     }
     const extraArgs = params.args ?? [];
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
-      throw new HerdrError("invalid_params", "Agent launch arguments must not contain control characters");
+      throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
 
     let paneId = params.paneId;
@@ -811,10 +805,10 @@ export class TmuxClient {
     }
 
     const rawPane = parseTmuxPaneId(paneId);
-    if (!rawPane) throw new HerdrError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     const rawPanes = await this.safeRawListPanes(options);
     const pane = rawPanes.find((p) => p.id === rawPane);
-    if (!pane) throw new HerdrError("pane_not_found", `tmux pane not found: ${paneId}`);
+    if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
 
     const proc = await this.inspectProcess({
       paneId: toTmuxPaneId(pane.id),
@@ -824,7 +818,7 @@ export class TmuxClient {
       paneCurrentPath: pane.cwd,
     });
     if (detectTmuxAgentKind(proc) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
-      throw new HerdrError("target_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
+      throw new BackendError("target_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
     }
 
     const executable = AGENT_EXECUTABLE[params.kind];
@@ -884,29 +878,29 @@ export class TmuxClient {
     options: RequestOptions = {},
   ): Promise<AgentPromptedResult> {
     if (!params.text) {
-      throw new HerdrError("empty_agent_prompt", "agent prompt must not be empty");
+      throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
     const { agents } = await this.snapshotState(options);
     const agent = this.resolveAgent(agents, params.target);
     if (!agent) {
-      throw new HerdrError("agent_not_found", `tmux agent not found: ${params.target}`);
+      throw new BackendError("agent_not_found", `tmux agent not found: ${params.target}`);
     }
     const rawPane = parseTmuxPaneId(agent.pane_id);
     if (!rawPane) {
-      throw new HerdrError("agent_not_found", `invalid tmux pane: ${agent.pane_id}`);
+      throw new BackendError("agent_not_found", `invalid tmux pane: ${agent.pane_id}`);
     }
     if (agent.agent_status === "blocked") {
-      throw new HerdrError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
     if (agent.launch_pending || !agent.agent) {
-      throw new HerdrError("agent_not_ready", `agent ${params.target} is not ready for input`);
+      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
     // Re-verify foreground occupant right before writing so we never type a prompt into a shell.
     const proc = await this.getProcessInfo(agent.pane_id, options);
     const liveKind = detectTmuxAgentKind(proc);
     if (!liveKind || liveKind !== agent.agent) {
-      throw new HerdrError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
 
     // Re-check live screen right before writing in case an approval dialog just appeared.
@@ -916,7 +910,7 @@ export class TmuxClient {
     if (liveScreen && detectTmuxAgentKind(proc) === agent.agent) {
       const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
       if (liveStatus === "blocked") {
-        throw new HerdrError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+        throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
       }
     }
 
@@ -955,7 +949,7 @@ export class TmuxClient {
     const agents: AgentInfo[] = [];
 
     for (const raw of rawPanes) {
-      if (options.signal?.aborted) throw new HerdrError("aborted", "tmux request aborted");
+      if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
       const nsPaneId = toTmuxPaneId(raw.id);
       const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
       const nsTabId = toTmuxTabId(raw.windowId);

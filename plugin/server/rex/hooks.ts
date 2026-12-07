@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { AgentSessionInfo } from "../herdr/schema.js";
+import type { AgentSessionInfo } from "../backend/protocol.js";
 import { isValidRexBlockId, parseRexPaneId, sanitizeRexBlockFilename } from "./ids.js";
 
 const MAX_HOOK_BYTES = 64 * 1024;

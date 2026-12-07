@@ -1,6 +1,6 @@
 import type { HarnessAdapter, PromptDelivery, ShellSupport, TranscriptLocator, TranscriptReader } from "../types.js";
-import { PaneProcessInfoResultSchema, type PaneProcessInfo } from "../../herdr/schema.js";
-import { HerdrError } from "../../herdr/client.js";
+import { PaneProcessInfoResultSchema, type PaneProcessInfo } from "../../backend/protocol.js";
+import { BackendError } from "../../backend/types.js";
 import { classifyHerdrPrompt } from "../../prompt.js";
 import { checkedShellForeground, shellTextProblem } from "../../shell.js";
 import { processGroupMembers, processInstanceId } from "../process-identity.js";
@@ -80,7 +80,7 @@ const shellSupport: ShellSupport = {
     try {
       await request("pane.send_text", { pane_id: target.paneId, text }, { signal });
     } catch (error) {
-      if (error instanceof HerdrError && Object.hasOwn(BEFORE_WRITE, error.code)) return { type: "rejected", message: error.message };
+      if (error instanceof BackendError && Object.hasOwn(BEFORE_WRITE, error.code)) return { type: "rejected", message: error.message };
       return { type: "uncertain", message: `Typing the command may have partly reached the shell (${error instanceof Error ? error.message : String(error)})` };
     }
     // A switch that landed while the text was in flight: leave the text on the line for the user to see, never press Enter.

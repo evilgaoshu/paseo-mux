@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import type { AgentSessionRef } from "../../herdr/schema.js";
+import type { AgentSessionRef } from "../../backend/protocol.js";
 import { parsePiHeader, record, string, type PiSessionHeader } from "./transcript.js";
 
 export const MAX_PI_HEADER_BYTES = 1024 * 1024;

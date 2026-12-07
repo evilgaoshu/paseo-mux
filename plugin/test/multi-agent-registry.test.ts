@@ -1,3 +1,4 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { type ManagementDeps } from "../server/rpc.js";
 import { diagnosticsSchema, herdrDiagnosticsRpc, herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
 import { herdrSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
@@ -191,7 +192,7 @@ describe("multi-agent overview & diagnostics integration", () => {
   function setupRpcs(overrides: Partial<ManagementDeps> = {}) {
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((contract: { name: string }, handler: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); }) as never },
       {
         readTarget: async () => ({ target, piEnabled: true }),

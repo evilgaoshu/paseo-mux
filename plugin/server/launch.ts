@@ -3,7 +3,7 @@ import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
-import { HerdrError } from "./herdr/client.js";
+import { BackendError } from "./backend/types.js";
 import { attachCommand, paneReadCommand } from "./herdr-commands.js";
 import { supportsApprovals } from "./approvals.js";
 import {
@@ -16,7 +16,7 @@ import {
   WorkspaceCreatedResultSchema,
   type AgentInfo,
   type AgentSessionRef,
-} from "./herdr/schema.js";
+} from "./backend/protocol.js";
 
 /**
  * Create path (P3): launch a harness agent in Herdr and wait until it is ready.
@@ -25,7 +25,7 @@ import {
  */
 
 export interface LaunchDeps {
-  /** One-shot Herdr request (client.request). Errors are HerdrError with `.code`. */
+  /** One-shot Herdr request (client.request). Errors are BackendError with `.code`. */
   request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
   /** Injected for tests; default Date.now / setTimeout. */
   now?: () => number;
@@ -108,7 +108,7 @@ function describe(error: unknown): string {
 }
 
 function isNotFound(error: unknown): boolean {
-  return error instanceof HerdrError && error.code === "agent_not_found";
+  return error instanceof BackendError && error.code === "agent_not_found";
 }
 
 export async function launchAgent(
@@ -316,7 +316,7 @@ export async function launchAgent(
         break;
       } catch (error) {
         if (signal.aborted) throw abortedError();
-        if (!(error instanceof HerdrError)) {
+        if (!(error instanceof BackendError)) {
           noteTransportFailure(error); // starts the unreachable clock; polling decides whether Herdr comes back
           break; // Unknown whether the start happened: reconcile by polling.
         }
@@ -368,7 +368,7 @@ export async function launchAgent(
         reply = await call("agent.get", { target: key });
       } catch (error) {
         if (signal.aborted) throw abortedError();
-        if (!(error instanceof HerdrError)) noteTransportFailure(error);
+        if (!(error instanceof BackendError)) noteTransportFailure(error);
         else noteReply();
         if (isNotFound(error)) return null;
         throw error;

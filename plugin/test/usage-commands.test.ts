@@ -1,13 +1,13 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createHerdrProvider } from "../server/provider.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
 import { ModelCache } from "../server/config.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, TranscriptSnapshot, TranscriptUsage } from "../server/harness/types.js";
 import { observePiBranch, parsePiTranscript, piModelContextWindow } from "../server/harness/pi/transcript.js";
 import { listPiCommands } from "../server/harness/pi/commands.js";
@@ -127,7 +127,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
       expect.arrayContaining(["session.metrics", "prompt.command"]),
     );
 
-    const provider = createHerdrProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
     const connection = await provider.connect({
       versions: [1],
       capabilities: ["session.list", "session.persistence", "prompt.message", "prompt.command", "session.metrics"],

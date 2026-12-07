@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { AgentSessionRef } from "../../herdr/schema.js";
+import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId } from "../process-identity.js";
 import type { ConfigureResult, HarnessConfig, HarnessModel, InterruptResult, PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";

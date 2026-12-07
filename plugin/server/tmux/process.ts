@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { PaneProcessInfo, PaneProcessInfoProcess } from "../herdr/schema.js";
+import type { PaneProcessInfo, PaneProcessInfoProcess } from "../backend/protocol.js";
 
 const execFileAsync = promisify(execFile);
 const PS_TIMEOUT_MS = 2000;

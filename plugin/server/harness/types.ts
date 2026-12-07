@@ -1,5 +1,5 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../herdr/schema.js";
+import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";

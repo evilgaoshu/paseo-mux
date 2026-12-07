@@ -2,13 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  HerdrError,
-  type AgentPromptParams,
-  type HerdrSubscription,
-  type RequestOptions,
-  type SubscriptionDescriptor,
-} from "../herdr/client.js";
+import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -27,7 +21,7 @@ import type {
   TabListResult,
   WorkspaceCreatedResult,
   WorkspaceListResult,
-} from "../herdr/schema.js";
+} from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
 import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
@@ -332,7 +326,7 @@ function mapAgentExecutable(kind: string, extraArgs: readonly string[]): string[
     case "pi":
       return ["pi", ...extraArgs];
     default:
-      throw new HerdrError("unsupported_agent_kind", `Unsupported Rex agent kind: ${kind}`);
+      throw new BackendError("unsupported_agent_kind", `Unsupported Rex agent kind: ${kind}`);
   }
 }
 
@@ -472,7 +466,7 @@ function defaultExecRex(rexBin: string, baseEnv: NodeJS.ProcessEnv): RexExecFn {
   return (args, options) =>
     new Promise((resolve, reject) => {
       if (options?.signal?.aborted) {
-        reject(new HerdrError("aborted", "rex request aborted"));
+        reject(new BackendError("aborted", "rex request aborted"));
         return;
       }
       const child = execFile(
@@ -488,7 +482,7 @@ function defaultExecRex(rexBin: string, baseEnv: NodeJS.ProcessEnv): RexExecFn {
         (error, stdout, stderr) => {
           if (error) {
             if (isAbortError(error)) {
-              reject(new HerdrError("aborted", "rex request aborted"));
+              reject(new BackendError("aborted", "rex request aborted"));
               return;
             }
             const enriched = error as NodeJS.ErrnoException & { stderr?: string };
@@ -586,7 +580,7 @@ export class RexClient {
         };
       }
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       return {
         installed: false,
         running: false,
@@ -614,7 +608,7 @@ export class RexClient {
         blocks: reportedBlocks ?? blocksList.length,
       };
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       if (isRexServerUnreachable(error)) {
         return {
           installed: true,
@@ -640,7 +634,7 @@ export class RexClient {
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.rexStatus(options);
     if (!status.installed || !status.running) {
-      throw new HerdrError("rex_unavailable", status.diagnostic ?? "Rex server is unavailable");
+      throw new BackendError("rex_unavailable", status.diagnostic ?? "Rex server is unavailable");
     }
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {
@@ -766,7 +760,7 @@ export class RexClient {
           params.allowWorking === true,
         );
       default:
-        throw new HerdrError("unknown_method", `Rex backend does not implement method: ${method}`);
+        throw new BackendError("unknown_method", `Rex backend does not implement method: ${method}`);
     }
   }
 
@@ -774,7 +768,7 @@ export class RexClient {
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
-  ): HerdrSubscription {
+  ): BackendSubscription {
     return createRexObserver({
       rexBin: this.rexBin,
       env: this.baseEnv,
@@ -826,7 +820,7 @@ export class RexClient {
     const created = asRecord(parseJsonSafe(stdout));
     const rawSessionId = asString(created?.session_id) ?? asString(created?.id);
     if (!rawSessionId) {
-      throw new HerdrError("rex_error", `Unexpected 'rex new --json' output: ${stdout.trim()}`);
+      throw new BackendError("rex_error", `Unexpected 'rex new --json' output: ${stdout.trim()}`);
     }
     const sessionId = rawSessionId.startsWith("session:") ? rawSessionId : `session:${rawSessionId}`;
 
@@ -847,7 +841,7 @@ export class RexClient {
       blockId = blockId ?? blocks.find((b) => b.sessionId === sessionId)?.id;
     }
     if (!windowId || !blockId) {
-      throw new HerdrError("rex_error", `Created Rex session ${sessionId} without initial window/block`);
+      throw new BackendError("rex_error", `Created Rex session ${sessionId} without initial window/block`);
     }
 
     const wsId = toRexWorkspaceId(sessionId);
@@ -870,7 +864,7 @@ export class RexClient {
 
   async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const sessionId = parseRexWorkspaceId(workspaceId);
-    if (!sessionId) throw new HerdrError("invalid_params", `Invalid Rex workspace_id: ${workspaceId}`);
+    if (!sessionId) throw new BackendError("invalid_params", `Invalid Rex workspace_id: ${workspaceId}`);
     await this.runServer(["kill", sessionId], { signal: options.signal });
     return { type: "ok" };
   }
@@ -903,7 +897,7 @@ export class RexClient {
   ): Promise<TabCreatedResult> {
     let sessionId = params.workspaceId ? parseRexWorkspaceId(params.workspaceId) : null;
     if (params.workspaceId && !sessionId) {
-      throw new HerdrError("invalid_params", `Invalid Rex workspace_id: ${params.workspaceId}`);
+      throw new BackendError("invalid_params", `Invalid Rex workspace_id: ${params.workspaceId}`);
     }
     if (!sessionId) {
       const sessions = await this.rawListSessions(options);
@@ -930,7 +924,7 @@ export class RexClient {
     const blockId =
       asString(created?.block_id) ?? (Array.isArray(created?.block_ids) ? asString(created.block_ids[0]) : undefined);
     if (!windowId || !blockId) {
-      throw new HerdrError("rex_error", `Unexpected 'rex window new --json' output: ${stdout.trim()}`);
+      throw new BackendError("rex_error", `Unexpected 'rex window new --json' output: ${stdout.trim()}`);
     }
     const wsId = toRexWorkspaceId(sessionId);
     const tabId = toRexTabId(windowId);
@@ -951,10 +945,10 @@ export class RexClient {
 
   async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const windowId = parseRexTabId(tabId);
-    if (!windowId) throw new HerdrError("invalid_params", `Invalid Rex tab_id: ${tabId}`);
+    if (!windowId) throw new BackendError("invalid_params", `Invalid Rex tab_id: ${tabId}`);
     const windows = await this.rawListWindows(options);
     const match = windows.find((w) => w.id === windowId);
-    if (!match) throw new HerdrError("tab_not_found", `Rex window not found: ${tabId}`);
+    if (!match) throw new BackendError("tab_not_found", `Rex window not found: ${tabId}`);
     await this.runServer(["window", "close", "-s", match.sessionId, windowId], { signal: options.signal });
     return { type: "ok" };
   }
@@ -1063,7 +1057,7 @@ export class RexClient {
     const found = agents.find(
       (a) => a.pane_id === nsTarget || a.terminal_id === nsTarget || a.name === target,
     );
-    if (!found) throw new HerdrError("agent_not_found", `Rex agent not found: ${target}`);
+    if (!found) throw new BackendError("agent_not_found", `Rex agent not found: ${target}`);
     return { type: "agent_info", agent: found };
   }
 
@@ -1089,7 +1083,7 @@ export class RexClient {
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     const extraArgs = params.args ?? [];
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
-      throw new HerdrError("invalid_params", "Agent launch arguments must not contain control characters");
+      throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
     const argv = mapAgentExecutable(params.kind, extraArgs);
 
@@ -1099,7 +1093,7 @@ export class RexClient {
       const block = await this.resolveBlockTarget(params.paneId, options);
       const { pane } = await this.inspectBlock(block, options);
       if (pane.agent !== null) {
-        throw new HerdrError("agent_pane_busy", `Rex block ${params.paneId} is already running an agent`);
+        throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is already running an agent`);
       }
       const agentName = params.name?.trim() || `${params.kind}-${block.id}`;
       this.customNames.set(block.id, agentName);
@@ -1171,7 +1165,7 @@ export class RexClient {
     const blockId =
       asString(created?.block_id) ?? (Array.isArray(created?.block_ids) ? asString(created.block_ids[0]) : undefined);
     if (!windowId || !blockId) {
-      throw new HerdrError("rex_error", `Unexpected 'rex run --json' output: ${stdout.trim()}`);
+      throw new BackendError("rex_error", `Unexpected 'rex run --json' output: ${stdout.trim()}`);
     }
     if (params.name?.trim()) {
       this.customNames.set(blockId, params.name.trim());
@@ -1214,17 +1208,17 @@ export class RexClient {
     allowWorking = false,
   ): Promise<AgentPromptedResult> {
     if (!params.text) {
-      throw new HerdrError("empty_agent_prompt", "agent prompt must not be empty");
+      throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
     const { agent } = await this.agentGet(params.target, options);
     if (!agent.agent) {
-      throw new HerdrError("agent_not_found", `No active coding agent in Rex pane: ${params.target}`);
+      throw new BackendError("agent_not_found", `No active coding agent in Rex pane: ${params.target}`);
     }
     if (agent.agent_status === "blocked") {
-      throw new HerdrError("agent_blocked", `Rex agent ${params.target} is blocked and requires interactive approval`);
+      throw new BackendError("agent_blocked", `Rex agent ${params.target} is blocked and requires interactive approval`);
     }
     if (agent.agent_status === "working" && !allowWorking) {
-      throw new HerdrError("agent_not_ready", `Rex agent ${params.target} is currently working`);
+      throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
     }
     const block = await this.resolveBlockTarget(agent.pane_id, options);
     const eventJson = JSON.stringify({
@@ -1256,7 +1250,7 @@ export class RexClient {
     const agents: AgentInfo[] = [];
 
     for (const block of blocks) {
-      if (options.signal?.aborted) throw new HerdrError("aborted", "rex request aborted");
+      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
       const mapped = await this.inspectBlock(block, options);
       panes.push(mapped.pane);
       if (mapped.agent) agents.push(mapped.agent);
@@ -1439,10 +1433,10 @@ export class RexClient {
 
   private async resolveBlockTarget(paneId: string, options: RequestOptions): Promise<RawRexBlock> {
     const blockId = parseRexPaneId(paneId);
-    if (!blockId) throw new HerdrError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    if (!blockId) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     const blocks = await this.rawListBlocks(options);
     const match = blocks.find((b) => b.id === blockId);
-    if (!match) throw new HerdrError("pane_not_found", `Rex block not found: ${paneId}`);
+    if (!match) throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
     return match;
   }
 
@@ -1458,7 +1452,7 @@ export class RexClient {
       });
       return parseJsonSafe(stdout);
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       return null;
     }
   }
@@ -1480,7 +1474,7 @@ export class RexClient {
       if (obj) return parseRexFileUrl(asString(obj.pwd) ?? asString(obj.url) ?? asString(obj.path));
       return parseRexFileUrl(trimmed);
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       return null;
     }
   }
@@ -1502,7 +1496,7 @@ export class RexClient {
       if (obj) return asString(obj.title)?.trim() || null;
       return trimmed;
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       return null;
     }
   }
@@ -1548,7 +1542,7 @@ export class RexClient {
     const sessions = await this.rawListSessions(options);
     const out: RawRexWindow[] = [];
     for (const session of sessions) {
-      if (options.signal?.aborted) throw new HerdrError("aborted", "rex request aborted");
+      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
       try {
         const { stdout } = await this.runServer(["window", "ls", "-s", session.id, "--json"], {
           signal: options.signal,
@@ -1577,7 +1571,7 @@ export class RexClient {
           });
         }
       } catch (error) {
-        if (error instanceof HerdrError && error.code === "aborted") throw error;
+        if (error instanceof BackendError && error.code === "aborted") throw error;
         if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
       }
     }
@@ -1588,7 +1582,7 @@ export class RexClient {
     const sessions = await this.rawListSessions(options);
     const out: RawRexBlock[] = [];
     for (const session of sessions) {
-      if (options.signal?.aborted) throw new HerdrError("aborted", "rex request aborted");
+      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
       try {
         const [winRes, blkRes] = await Promise.all([
           this.runServer(["window", "ls", "-s", session.id, "--json"], { signal: options.signal }).catch(() => ({ stdout: "", stderr: "" })),
@@ -1632,7 +1626,7 @@ export class RexClient {
           });
         }
       } catch (error) {
-        if (error instanceof HerdrError && error.code === "aborted") throw error;
+        if (error instanceof BackendError && error.code === "aborted") throw error;
         if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
       }
     }

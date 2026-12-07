@@ -1,15 +1,15 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
-import { listPaneTargets } from "../server/herdr/targets.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
+import { BackendError } from "../server/backend/types.js";
+import { listPaneTargets } from "../server/backend/targets.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import type { HerdrRequestFn } from "../server/harness/types.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { processGroupMembers, processInstanceId } from "../server/harness/process-identity.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { registerManagementRpcs } from "../server/rpc.js";
 import { herdrChatAllowShellRpc, herdrChatShellAcknowledgeRpc } from "../shared/rpc.js";
 
 vi.mock("../server/harness/process-identity.js", () => ({ processInstanceId: vi.fn(), processGroupMembers: vi.fn() }));
@@ -322,7 +322,7 @@ describe("shell opt-in: submission", () => {
     expect(promptResults(unknown.events)).toEqual(["p1:turn"]);
     expect(unknown.log.filter((entry) => entry.method === "pane.send_keys" && (entry.params?.keys as string[]).includes("enter"))).toEqual([]);
     const proven = await world({ allowShell: true });
-    proven.state.sendText = new HerdrError("pane_not_found", "no such pane");
+    proven.state.sendText = new BackendError("pane_not_found", "no such pane");
     await proven.session.prompt(prompt("p1"));
     expect(promptResults(proven.events)).toEqual(["p1:failed"]);
   });
@@ -382,7 +382,7 @@ describe("herdr.chat.allow-shell", () => {
   async function rpcWorld() {
     const openSessions = new OpenSessions();
     const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
-    registerManagementRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
+    registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
       { readTarget: async () => { throw new Error("unused"); }, shellEpoch: async () => EPOCH, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions,
         companionStatus: async () => ({ state: "current", path: "/x" }) });
     const w = await world({ allowShell: true, env: { PASEO_AGENT_ID: "agent-9" } });
@@ -639,7 +639,7 @@ describe("review fix P2-3: the plugin setting is the global gate", () => {
   async function rpcOf(setting: boolean) {
     const openSessions = new OpenSessions();
     const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
-    registerManagementRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
+    registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
       { readTarget: async () => { throw new Error("unused"); }, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions, shellEpoch: async () => setting ? EPOCH : null,
         companionStatus: async () => ({ state: "current", path: "/x" }) });
     return { openSessions, call: (name: string, input: Record<string, unknown>) => handlers.get(name)!(input as never, {} as never) };
@@ -892,7 +892,7 @@ describe("round 3: process group, argv, epoch, ordering", () => {
     it("herdr.chat.allow-shell enabled:true hands the setting's epoch to the conversation", async () => {
       const openSessions = new OpenSessions();
       const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
-      registerManagementRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
+      registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
         { readTarget: async () => { throw new Error("unused"); }, shellEpoch: async () => 41, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions,
           companionStatus: async () => ({ state: "current", path: "/x" }) });
       const w = await world({ allowShell: true, env: { PASEO_AGENT_ID: "agent-e" } });
@@ -999,7 +999,7 @@ describe("round 3: process group, argv, epoch, ordering", () => {
 
     it("herdr.chat.allow-shell enabled:true says the setting could not be read, not that it is off", async () => {
       const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
-      registerManagementRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
+      registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
         { readTarget: async () => { throw new Error("unused"); }, shellEpoch: async () => { throw new Error("EIO"); }, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions: new OpenSessions(),
           companionStatus: async () => ({ state: "current", path: "/x" }) });
       const call = handlers.get(herdrChatAllowShellRpc.name)!({ agentId: "a", enabled: true } as never, {} as never);

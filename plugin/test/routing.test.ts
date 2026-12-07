@@ -1,6 +1,5 @@
+import { createSocketProvider, registerSocketRpcs } from "./support/socket-backend.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createHerdrProvider } from "../server/provider.js";
-import { registerManagementRpcs } from "../server/rpc.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { persistenceOf } from "../server/binding.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
@@ -53,7 +52,7 @@ const generic: typeof specific = makeFakeAdapter(undefined, { id: "generic", nat
 const resolver = createResolver([specific, generic]);
 
 async function connect(adapter: typeof specific): Promise<{ connection: ProviderConnection; events: ProviderEvent[] }> {
-  const provider = createHerdrProvider(adapter, async () => fake.socketPath, { resolver });
+  const provider = createSocketProvider(adapter, async () => fake.socketPath, { resolver });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
   connections.push(connection);
   const events: ProviderEvent[] = [];
@@ -103,10 +102,10 @@ it("a provider whose adapter has no launch spec refuses to create, with no Herdr
 });
 
 it("status() checks the integration only for adapters that require one", async () => {
-  const providerGeneric = createHerdrProvider(generic, async () => fake.socketPath, { resolver });
+  const providerGeneric = createSocketProvider(generic, async () => fake.socketPath, { resolver });
   expect(await providerGeneric.status?.({})).toEqual({ available: true });
   expect(fake.requestsFor("integration.list")).toHaveLength(0);
-  const providerSpecific = createHerdrProvider(specific, async () => fake.socketPath, { resolver });
+  const providerSpecific = createSocketProvider(specific, async () => fake.socketPath, { resolver });
   expect(await providerSpecific.status?.({})).toEqual({ available: true });
   expect(fake.requestsFor("integration.list")).toHaveLength(1);
 });
@@ -123,7 +122,7 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
   let piEnabled = false;
   const handlers = new Map<string, (input: any, ctx: any) => Promise<any>>();
   const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-  registerManagementRpcs({ handle: ((contract: { name: string }, handler: (input: any, ctx: any) => Promise<any>) => { handlers.set(contract.name, handler); }) as never }, {
+  registerSocketRpcs({ handle: ((contract: { name: string }, handler: (input: any, ctx: any) => Promise<any>) => { handlers.set(contract.name, handler); }) as never }, {
     readTarget: async () => ({ target, piEnabled, enabled: (adapterId: string) => piEnabled || adapterId !== "pi" }),
     ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
     harnesses,
@@ -187,7 +186,7 @@ it("aborting the discovery scope aborts a pane read that passed its own long-liv
       return "";
     },
   });
-  const provider = createHerdrProvider(paneGeneric, async () => fake.socketPath, { resolver: createResolver([paneGeneric]) });
+  const provider = createSocketProvider(paneGeneric, async () => fake.socketPath, { resolver: createResolver([paneGeneric]) });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
   connections.push(connection);
   const events: ProviderEvent[] = [];

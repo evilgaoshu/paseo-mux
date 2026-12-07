@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../herdr/schema.js";
+import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyHerdrPrompt } from "../../prompt.js";
 import { processInstanceId } from "../process-identity.js";
 import type { HarnessAdapter, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";

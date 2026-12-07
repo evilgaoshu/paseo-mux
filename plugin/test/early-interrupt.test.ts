@@ -3,7 +3,7 @@ import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/prov
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { RestoredPromptOutcome } from "../server/harness/types.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**

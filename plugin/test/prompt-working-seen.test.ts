@@ -2,8 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -41,7 +41,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
         gate = null;
         if (held) {
           await held;
-          throw new HerdrError("agent_not_ready", "Agent is busy");
+          throw new BackendError("agent_not_ready", "Agent is busy");
         }
       }
       return { type: "agent_prompted", agent };
@@ -109,7 +109,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
       request: async (method) => {
         if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
           foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
-        if (method === "agent.prompt" && stall) { stall = false; throw new HerdrError("agent_prompt_stalled", "stall"); }
+        if (method === "agent.prompt" && stall) { stall = false; throw new BackendError("agent_prompt_stalled", "stall"); }
         return { type: "agent_prompted", agent };
       },
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),

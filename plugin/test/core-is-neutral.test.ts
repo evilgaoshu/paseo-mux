@@ -1,15 +1,15 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "../server/binding.js";
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
 import { HerdrHarnessSession } from "../server/session.js";
-import { registerManagementRpcs } from "../server/rpc.js";
 import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
 import { herdrSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -443,7 +443,7 @@ describe("neutral core", () => {
 
       const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
       const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-      stop = registerManagementRpcs({ handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never }, {
+      stop = registerSocketRpcs({ handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never }, {
         readTarget: async () => ({ target, piEnabled: true }),
         ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
         harnesses: [customAdapter],

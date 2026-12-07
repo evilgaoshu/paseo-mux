@@ -1,15 +1,16 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { decodePluginPersistence, herdrChats, registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { decodePluginPersistence, herdrChats, type ManagementDeps } from "../server/rpc.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 import { herdrAgentRestartRpc, herdrDiagnosticsRpc, herdrDuplicatesArchiveRpc, herdrOverviewRpc, herdrPaneCreateRpc, herdrTargetRpc, herdrWorkspaceCreateRpc, type HerdrTarget } from "../shared/rpc.js";
 import { FakeHerdr } from "./fake-herdr.js";
-import { HerdrClient } from "../server/herdr/client.js";
+import { HerdrClient } from "./support/herdr-socket-client.js";
 
 let fake: FakeHerdr;
 let dir: string;
@@ -22,7 +23,7 @@ type Handler = (input: any, ctx: any) => Promise<any> | any;
 function setup(overrides: Partial<ManagementDeps> = {}) {
   const handlers = new Map<string, Handler>();
   const t = target(fake.socketPath);
-  registerManagementRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
+  registerSocketRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
     readTarget: async () => ({ target: t, piEnabled: true }),
     ensureReady: async (x) => ({ target: x, version: "0.9.3", autoStarted: false }),
     harnesses: [piAdapter],

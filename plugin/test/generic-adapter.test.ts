@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, HerdrRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { harnesses } from "../server/harness/registry.js";
@@ -314,7 +314,7 @@ describe("generic adapter in a session", () => {
 
   it("a definite Herdr rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
     const { session, state, events, count } = await world();
-    state.promptError = new HerdrError("agent_not_ready", "Agent is not ready");
+    state.promptError = new BackendError("agent_not_ready", "Agent is not ready");
     await session.prompt(prompt("p1", "ignored"));
     expect(promptResults(events)).toEqual(["p1:failed"]);
     expect(turnStates(events)).toEqual([]);

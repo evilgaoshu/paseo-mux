@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AgentInfoSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "../herdr/schema.js";
+import { AgentInfoSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "../backend/protocol.js";
 import type {
   ApprovalContext,
   ApprovalSnapshot,

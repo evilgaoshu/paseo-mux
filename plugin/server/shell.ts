@@ -1,4 +1,4 @@
-import type { PaneProcessInfo } from "./herdr/schema.js";
+import type { PaneProcessInfo } from "./backend/protocol.js";
 import type { ShellSupport } from "./harness/types.js";
 
 /**

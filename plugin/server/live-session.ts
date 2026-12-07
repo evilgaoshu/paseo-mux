@@ -1,4 +1,4 @@
-import type { HerdrSubscription, SubscriptionEventEnvelope } from "./herdr/client.js";
+import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import { diffTimeline, hashItem } from "./timeline.js";
 import type { HerdrHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
@@ -90,7 +90,7 @@ export class LiveSession {
     const abort = () => controller.abort();
     session.signal.addEventListener("abort", abort, { once: true });
     void (async () => {
-      let handle: HerdrSubscription | null = null;
+      let handle: BackendSubscription | null = null;
       try {
         handle = await session.deps.subscribe([
           { type: "pane.agent_status_changed", pane_id: paneId },

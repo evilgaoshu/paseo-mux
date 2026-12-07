@@ -3,7 +3,7 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { InterruptResult } from "../server/harness/types.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /** An adapter with its own identity-bound Stop is used instead of terminal keys. */

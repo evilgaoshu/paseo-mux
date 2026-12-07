@@ -1,3 +1,4 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderPersistence, type ProviderPrompt, type ProviderSessionConfig,
@@ -7,8 +8,8 @@ import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { createHerdrProvider } from "../server/provider.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
-import type { SubscriptionDescriptor, SubscriptionEventEnvelope, HerdrSubscription } from "../server/herdr/client.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { SubscriptionDescriptor, SubscriptionEventEnvelope, BackendSubscription } from "../server/backend/types.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { LaunchResult } from "../server/launch.js";
 import { FakeHerdr } from "./fake-herdr.js";
 import { FakeTranscript, makeFakeAdapter, type FakeTranscriptEntry } from "./fake-harness.js";
@@ -58,7 +59,7 @@ class Sub {
   push(event: string, extra: Partial<SubscriptionEventEnvelope> = {}): void { this.queue.push({ event, data: undefined, ...extra }); this.wake?.(); }
   fail(error: Error): void { this.error = error; this.wake?.(); }
   close(): void { this.closed = true; this.wake?.(); }
-  handle(): HerdrSubscription {
+  handle(): BackendSubscription {
     const self = this;
     return {
       close: () => this.close(),
@@ -410,7 +411,7 @@ async function providerRig(entry: Entry, options: { sessionRef?: boolean } = {})
   let launches = 0;
   const boundSessions = new BoundSessions();
   const adapter = makeFakeAdapter(store);
-  const provider = createHerdrProvider(adapter, async () => fake!.socketPath, {
+  const provider = createSocketProvider(adapter, async () => fake!.socketPath, {
     getHerdrSession: () => null, bindHistoryDelayMs: 60_000, boundSessions,
     launch: async () => { launches++; return launchOf(world.agent); },
   });

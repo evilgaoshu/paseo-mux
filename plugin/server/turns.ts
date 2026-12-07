@@ -1,5 +1,5 @@
 import type { NativeTurnEnd, TurnEvidence } from "./harness/types.js";
-import type { AgentStatus } from "./herdr/schema.js";
+import type { AgentStatus } from "./backend/protocol.js";
 
 /**
  * TurnTracker: pure turn-lifecycle state machine for one Herdr session.

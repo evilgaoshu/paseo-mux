@@ -1,11 +1,12 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderRegistration, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createHerdrProvider, type ProviderHooks } from "../server/provider.js";
+import { type ProviderHooks } from "../server/provider.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { LaunchResult } from "../server/launch.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
@@ -47,7 +48,7 @@ async function rig() {
     tabId: "t1", workspaceId: "w1", createdWorkspace: false, cwd: "/work", sessionRef: { kind: "id", value: "fake-session-1" } };
   const launch = vi.fn(async () => launched);
   const provider = (options: { adapter?: HarnessAdapter; socket?: () => Promise<string>; hooks?: ProviderHooks } = {}) =>
-    createHerdrProvider(options.adapter ?? adapter, options.socket ?? (async () => fake.socketPath), {
+    createSocketProvider(options.adapter ?? adapter, options.socket ?? (async () => fake.socketPath), {
       getHerdrSession: () => "work", boundSessions, bindHistoryDelayMs: 60_000, launch, ...options.hooks,
     });
   const connect = async (registration: ProviderRegistration = provider()) => {

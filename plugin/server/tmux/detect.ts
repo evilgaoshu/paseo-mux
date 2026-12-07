@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AgentStatus, PaneProcessInfo } from "../herdr/schema.js";
+import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { isAgyProcess } from "../harness/agy/adapter.js";
 import { isClaudeProcess } from "../harness/claude/adapter.js";
 import { isCodexProcess } from "../harness/codex/adapter.js";

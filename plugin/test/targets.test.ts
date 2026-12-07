@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { listPaneTargets } from "../server/herdr/targets.js";
+import { listPaneTargets } from "../server/backend/targets.js";
 import type { HerdrRequestFn } from "../server/harness/types.js";
 
 function agent(over: Record<string, unknown> = {}) {

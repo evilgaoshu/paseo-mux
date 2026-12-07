@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import {
   AgentListResultSchema,
   AgentPromptedResultSchema,
@@ -14,7 +14,7 @@ import {
   TabListResultSchema,
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
-} from "../server/herdr/schema.js";
+} from "../server/backend/protocol.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { launchAgent } from "../server/launch.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -219,7 +219,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
     // 4. Foreground dropped back to shell -> refuses with agent_not_found / agent_not_ready and sends nothing
     screen = "Ready\n";
     isAgent = false;
-    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf /" })).rejects.toBeInstanceOf(HerdrError);
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf /" })).rejects.toBeInstanceOf(BackendError);
     expect(sent).toEqual([]);
   });
 
