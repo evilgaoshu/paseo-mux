@@ -939,4 +939,152 @@ describe("RexClient (mocked execRex runner)", () => {
     const second = await client.listWorkspaces();
     expect(second.workspaces.map((w) => w.workspace_id)).toEqual(["rex:slow.example.com/session:s-slow"]);
   });
+
+  it("preserves warm remote cache across transient SSH failures, expires after 3 consecutive failures, and caches cold offline backoff", async () => {
+    let remoteHealthy = true;
+    let offlineAttempts = 0;
+
+    const client = createRexClient({
+      home: dir,
+      env: {},
+      localCacheTtlMs: 20,
+      remoteCacheTtlMs: 25,
+      hostListCacheTtlMs: 5000,
+      remoteColdWaitMs: 200,
+      execRex: async (args) => {
+        const hostIdx = args.indexOf("-S");
+        const host = hostIdx !== -1 ? args[hostIdx + 1] : null;
+        if (!host && args.includes("hosts")) {
+          return {
+            stdout: JSON.stringify({
+              hosts: [
+                { host: { label: "flaky.example.com" } },
+                { host: { label: "offline.example.com" } },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (host === "offline.example.com") {
+          offlineAttempts += 1;
+          throw Object.assign(new Error("ssh timeout"), { code: 4 });
+        }
+        if (host === "flaky.example.com") {
+          if (!remoteHealthy) throw Object.assign(new Error("transient ssh hiccup"), { code: 4 });
+          if (args.includes("ls") && !args.includes("window")) {
+            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-flaky", label: "flaky-ws" }] }), stderr: "" };
+          }
+          if (args.includes("window")) {
+            return {
+              stdout: JSON.stringify({
+                windows: [
+                  {
+                    window_id: "window:w-flaky",
+                    label: "W",
+                    focused_block_id: "block:b-flaky",
+                    layers: [{ blocks: [{ block_id: "block:b-flaky", label: "shell", creator_name: "com.superlogical.terminal" }] }],
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return { stdout: "{}", stderr: "" };
+        }
+        if (args.includes("ls") && !args.includes("window")) {
+          return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // Warm up flaky host; offline host fails cold and gets cached empty backoff
+    const warm = await client.listWorkspaces();
+    expect(warm.workspaces.map((w) => w.workspace_id)).toEqual(["rex:flaky.example.com/session:s-flaky"]);
+    expect(offlineAttempts).toBe(1);
+
+    // Immediate next poll within TTL should NOT retry offline host
+    await client.listWorkspaces();
+    expect(offlineAttempts).toBe(1);
+
+    // Trigger failure #1 & #2 after TTL expiry -> warm cache must still be preserved
+    remoteHealthy = false;
+    await new Promise((r) => setTimeout(r, 35));
+    await client.listWorkspaces(); // triggers bg failure #1
+    await new Promise((r) => setTimeout(r, 15));
+    const afterFail1 = await client.listWorkspaces();
+    expect(afterFail1.workspaces.map((w) => w.workspace_id)).toEqual(["rex:flaky.example.com/session:s-flaky"]);
+
+    await new Promise((r) => setTimeout(r, 35));
+    await client.listWorkspaces(); // triggers bg failure #2
+    await new Promise((r) => setTimeout(r, 15));
+    const afterFail2 = await client.listWorkspaces();
+    expect(afterFail2.workspaces.map((w) => w.workspace_id)).toEqual(["rex:flaky.example.com/session:s-flaky"]);
+
+    // Failure #3 -> permanently dead host clears stale snapshot
+    await new Promise((r) => setTimeout(r, 35));
+    await client.listWorkspaces(); // triggers bg failure #3
+    await new Promise((r) => setTimeout(r, 15));
+    const afterFail3 = await client.listWorkspaces();
+    expect(afterFail3.workspaces).toEqual([]);
+  });
+
+  it("isolates caller AbortSignal on shared in-flight hosts and local snapshot fetches", async () => {
+    let releaseLocal!: () => void;
+    const localGate = new Promise<void>((resolve) => {
+      releaseLocal = resolve;
+    });
+    let releaseHosts!: () => void;
+    const hostsGate = new Promise<void>((resolve) => {
+      releaseHosts = resolve;
+    });
+
+    const client = createRexClient({
+      home: dir,
+      env: {},
+      localCacheTtlMs: 2000,
+      remoteCacheTtlMs: 2000,
+      hostListCacheTtlMs: 2000,
+      execRex: async (args) => {
+        if (args.includes("hosts")) {
+          await hostsGate;
+          return { stdout: JSON.stringify({ hosts: [] }), stderr: "" };
+        }
+        if (args.includes("ls") && !args.includes("window")) {
+          await localGate;
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-shared", label: "shared" }] }), stderr: "" };
+        }
+        if (args.includes("window")) {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-shared",
+                  label: "W",
+                  focused_block_id: "block:b-shared",
+                  layers: [{ blocks: [{ block_id: "block:b-shared", label: "shell", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const abortA = new AbortController();
+    const callerA = client.listWorkspaces({ signal: abortA.signal });
+    const callerB = client.listPanes();
+
+    // Caller A aborts while both local snapshot and remote host list are in flight
+    abortA.abort();
+    await expect(callerA).rejects.toMatchObject({ code: "aborted" });
+
+    // Caller B sharing those in-flight promises must still succeed once backend replies
+    releaseHosts();
+    releaseLocal();
+    const panesB = await callerB;
+    expect(panesB.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-shared"]);
+  });
 });
