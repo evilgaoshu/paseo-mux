@@ -90,6 +90,11 @@ export interface PaneSection {
   remoteMachines: string[];
 }
 
+/** Machines that a workspace's remote `herdr-core` panes run on, in the order the backend lists them; empty when all are local. */
+export function workspaceMachines(workspace: OverviewWorkspace): string[] {
+  return [...new Set(workspace.tabs.flatMap((tab) => tab.agents.flatMap((agent) => herdrCoreMachine(agent.terminalId) ?? [])))];
+}
+
 /**
  * One section per workspace, in the backend's order, holding the panes that pass the filter and the search. With the `all`
  * filter and no search every workspace is listed, even one with no agent (so it can still offer "+"); otherwise a workspace
@@ -107,7 +112,7 @@ export function paneSections(workspaces: readonly OverviewWorkspace[], filter: P
       workspace: { id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd },
       items: shown,
       hiddenTerminals: filter === "all" ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
-      remoteMachines: [...new Set(own.flatMap((item) => herdrCoreMachine(item.agent.terminalId) ?? []))],
+      remoteMachines: workspaceMachines(workspace),
     });
   }
   return sections;

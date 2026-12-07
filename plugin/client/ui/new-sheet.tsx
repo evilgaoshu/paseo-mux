@@ -6,13 +6,14 @@ import { useMutation } from "@tanstack/react-query";
 import { muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { FolderField } from "../folder-field.js";
-import { errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
+import { agentBlockedReason, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
 import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
-type Workspace = FlatAgent["workspace"];
+/** A workspace the sheet can open something in; `remoteMachines` is non-empty when its panes run on another machine. */
+type Workspace = FlatAgent["workspace"] & { remoteMachines: readonly string[] };
 /** Where the new pane goes: a new tab in an existing backend workspace, or a new workspace in a folder. */
 type Where = { kind: "workspace"; id: string } | { kind: "folder" };
 
@@ -67,19 +68,19 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const toast = useToast();
   const createWorkspace = useRpc(muxWorkspaceCreateRpc);
   const createPane = useRpc(muxPaneCreateRpc);
-  const [what, setWhat] = useState<string>(() => launchAgents[0]?.provider ?? TERMINAL_LAUNCH_ID);
-  const [where, setWhere] = useState<Where>(() => {
-    const initial = workspaces.find((workspace) => workspace.id === initialWorkspaceId) ?? null;
-    return initial ? { kind: "workspace", id: initial.id } : { kind: "folder" };
-  });
+  const initial = workspaces.find((workspace) => workspace.id === initialWorkspaceId) ?? null;
+  // "+" on a remote workspace can only open a terminal there, so start on Terminal rather than on a blocked agent.
+  const [what, setWhat] = useState<string>(() => (initial?.remoteMachines.length ? TERMINAL_LAUNCH_ID : launchAgents[0]?.provider ?? TERMINAL_LAUNCH_ID));
+  const [where, setWhere] = useState<Where>(() => (initial ? { kind: "workspace", id: initial.id } : { kind: "folder" }));
   const [folder, setFolder] = useState("");
   const [name, setName] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
 
   const agent = launchAgents.find((option) => option.provider === what) ?? null;
   const workspace = where.kind === "workspace" ? workspaces.find((candidate) => candidate.id === where.id) ?? null : null;
-  // An agent needs a folder to start in; a workspace the backend reports without one can only take a terminal.
-  const agentBlocked = Boolean(agent && workspace && !workspace.cwd);
+  // An agent needs a local folder to start in: a remote workspace, or one reported without a folder, only takes a terminal.
+  const blockedReason = agent ? agentBlockedReason(workspace) : null;
+  const agentBlocked = blockedReason !== null;
   const resolveHome = useResolveHome();
 
   const mutation = useMutation({
@@ -142,7 +143,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
           {sortedWorkspaces.map((candidate) => (
             <Chip
               key={candidate.id}
-              label={workspaceText(candidate)}
+              label={candidate.remoteMachines.length ? `${workspaceText(candidate)} · on ${candidate.remoteMachines.join(", ")}` : workspaceText(candidate)}
               selected={where.kind === "workspace" && where.id === candidate.id}
               disabled={isPending}
               onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
@@ -152,8 +153,10 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
           ))}
           <Chip label="New folder…" selected={where.kind === "folder"} disabled={isPending} onPress={() => setWhere({ kind: "folder" })} styles={styles} theme={theme} />
         </View>
-        {workspace?.cwd ? <Text style={styles.small} numberOfLines={1}>{workspace.cwd}</Text> : null}
-        {agentBlocked ? <Text style={styles.warning}>This workspace has no folder, so an agent can't start in it. Pick a folder, or open a terminal.</Text> : null}
+        {workspace?.cwd ? (
+          <Text style={styles.small} numberOfLines={1}>{workspace.remoteMachines.length ? `${workspace.remoteMachines.join(", ")}: ${workspace.cwd}` : workspace.cwd}</Text>
+        ) : null}
+        {blockedReason ? <Text style={styles.warning}>{blockedReason}</Text> : null}
         {where.kind === "folder" ? (
           <View style={styles.stack}>
             <FolderField
