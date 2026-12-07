@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -42,7 +42,7 @@ const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
  * and filter chips; then one section per backend workspace. A row's tap does the obvious thing and "⋯" holds the rest, so
  * the list itself carries no toggles.
  */
-export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenProps) {
+export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginScreenProps) {
   const compact = layout.compact;
   const styles = useStyles(theme, compact);
   const { query, refresh, refreshing } = useOverview();
@@ -56,6 +56,12 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const [search, setSearch] = useState("");
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
+  // The "Refresh Antigravity quota" command opens this screen on the Backends sheet, where the result is shown.
+  const sheetParam = params?.sheet;
+  const refreshQuotaKey = params?.refreshQuota ?? null;
+  useEffect(() => {
+    if (sheetParam === "backends") setSheet({ kind: "backends" });
+  }, [sheetParam, refreshQuotaKey]);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
   const showTerminals = useCallback(() => setFilter("terminals"), []);
@@ -284,6 +290,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
         connection={data?.connection ?? null}
         backends={data?.backends}
         agyEnabled={data?.enabledHarnesses?.agy !== false}
+        refreshQuotaKey={refreshQuotaKey}
         styles={styles}
       />
     </ScrollView>

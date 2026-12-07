@@ -6,7 +6,6 @@ import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
 import { DecisionRow } from "./client/decision-row";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
-import { muxQuotaRefreshAgyRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -42,7 +41,8 @@ export default function contribute(client: PluginClientContext) {
       icon: "Gauge",
       keywords: ["mux", "quota", "usage", "antigravity", "agy", "limit", "refresh"],
       context: "global",
-      onSelect: async ({ rpc }) => { await rpc(muxQuotaRefreshAgyRpc, {}); },
+      // Opens the Backends sheet, which runs the refresh and shows its result or error (the command center has no toast).
+      onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID, params: { sheet: "backends", refreshQuota: String(Date.now()) } }),
     }),
   ];
   return () => {

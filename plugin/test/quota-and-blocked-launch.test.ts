@@ -695,6 +695,22 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     ).toThrow("No active usage quota windows reported by Antigravity");
   });
 
+  it("labels an unnamed Antigravity group so its windows still show when several groups are listed", () => {
+    const now = Date.parse("2026-12-06T08:25:00Z");
+    const bucket = (window: string, remaining: number) => ({ window, remaining_fraction: remaining, reset_time: "1970-01-01T00:00:00Z" });
+    const parsed = parseAgyUsageOutput(JSON.stringify({
+      status: "SUCCESS",
+      command: { name: "usage", data: { groups: [
+        { name: "Gemini Models", buckets: [bucket("5h", 0.5)] },
+        { name: "", buckets: [bucket("5h", 0.05)] },
+        { name: "Claude and GPT models", buckets: [bucket("5h", 1)] },
+      ] } },
+    }), now);
+    expect(parsed.groups?.map((group) => group.label)).toEqual(["Gemini", "Other", "Claude & GPT"]);
+    expect(formatQuotaMetrics(parsed, now).map((row) => row.label)).toContain("Other 5h");
+    expect(formatQuotaMetrics(parsed, now).find((row) => row.label === "Other 5h")?.value).toBe("5% left");
+  });
+
   it("resolveAgyBinary finds ~/.local/bin/agy fallback and buildAgyUsageEnv strips nested parent-agent ANTIGRAVITY_* env vars", async () => {
     const localBin = join(dir, ".local", "bin");
     const agyExe = join(localBin, "agy");

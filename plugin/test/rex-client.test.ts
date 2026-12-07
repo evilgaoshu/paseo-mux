@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1086,5 +1088,144 @@ describe("RexClient (mocked execRex runner)", () => {
     releaseLocal();
     const panesB = await callerB;
     expect(panesB.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-shared"]);
+  });
+});
+
+describe("RexClient live validation reads and per-host subscriptions", () => {
+  const REMOTE = "yue@100.112.26.64";
+  const PANE = `rex:${REMOTE}/block:b-1`;
+
+  /** One remote host with one Pi agent in `block:b-1`; status, pid and reachability are mutable. */
+  function remoteFixture() {
+    const state = { healthy: true, status: "done", pid: 7777 };
+    const execRex = async (args: readonly string[]) => {
+      const hostIdx = args.indexOf("-S");
+      const host = hostIdx !== -1 ? args[hostIdx + 1] : null;
+      const rest = args.filter((arg, i) => arg !== "--autostart=false" && arg !== "-S" && (hostIdx === -1 || i !== hostIdx + 1));
+      if (!host) {
+        if (rest[0] === "hosts") return { stdout: JSON.stringify({ hosts: [{ host: { label: REMOTE } }] }), stderr: "" };
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+        return { stdout: "{}", stderr: "" };
+      }
+      if (!state.healthy) throw Object.assign(new Error("ssh: connect to host timed out"), { code: 255 });
+      if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+      if (rest[0] === "window") {
+        return {
+          stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "W", focused_block_id: "block:b-1",
+            layers: [{ blocks: [{ block_id: "block:b-1", label: "pi", creator_name: "com.superlogical.terminal" }] }] }] }),
+          stderr: "",
+        };
+      }
+      if (rest[0] === "block" && rest[1] === "call") {
+        const method = rest[rest.indexOf("-b") + 2];
+        if (method === "process") return { stdout: JSON.stringify({ child: { pid: state.pid - 7 }, foreground: { pid: state.pid, name: "node", argv0: "pi", cwd: "/repo" } }), stderr: "" };
+        if (method === "title") return { stdout: JSON.stringify({ title: "π" }), stderr: "" };
+        if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: state.status }] }), stderr: "" };
+        if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+        return { stdout: "{}", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+    return { state, execRex };
+  }
+
+  it("subscribes a remote pane, unscoped lifecycle subscriptions included, against that host only", async () => {
+    const { execRex } = remoteFixture();
+    const spawned: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      env: {},
+      execRex,
+      spawnRex: (args) => {
+        spawned.push([...args]);
+        return Object.assign(new EventEmitter(), { stdout: new PassThrough(), kill: () => true });
+      },
+    });
+    const sub = client.subscribe([
+      { type: "pane.agent_status_changed", pane_id: PANE },
+      { type: "pane.updated" },
+      { type: "pane.moved" },
+      { type: "pane.agent_detected" },
+    ]);
+    const iter = sub[Symbol.asyncIterator]();
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+    expect(spawned).toEqual([["--autostart=false", "-S", REMOTE, "events", "--all", "--json"]]);
+    sub.close();
+  });
+
+  it("validates against live remote state: status and pid changes show through a warm cache, and an outage throws", async () => {
+    const { state, execRex } = remoteFixture();
+    const client = createRexClient({
+      home: dir,
+      env: {},
+      execRex,
+      localCacheTtlMs: 60_000,
+      remoteCacheTtlMs: 60_000,
+      hostListCacheTtlMs: 60_000,
+      remoteColdWaitMs: 5_000,
+    });
+    const warm = AgentListResultSchema.parse(await client.request("agent.list", {}));
+    expect(warm.agents.map((a) => [a.terminal_id, a.agent_status])).toEqual([[PANE, "done"]]);
+
+    state.status = "working";
+    state.pid = 8888;
+    const live = AgentListResultSchema.parse(await client.request("agent.list", { terminal_id: PANE }));
+    expect(live.agents.map((a) => [a.terminal_id, a.agent_status])).toEqual([[PANE, "working"]]);
+    expect(AgentInfoResultSchema.parse(await client.request("agent.get", { target: PANE })).agent.agent_status).toBe("working");
+    const proc = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: PANE })).process_info;
+    expect(proc.foreground_process_group_id).toBe(8888);
+    // Overview reads may still use the warm cache.
+    const cached = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: PANE, cached: true })).process_info;
+    expect(cached.foreground_process_group_id).toBe(7777);
+
+    state.healthy = false;
+    await expect(client.request("agent.list", { terminal_id: PANE })).rejects.toThrow(/timed out/);
+    await expect(client.request("pane.process_info", { pane_id: PANE })).rejects.toThrow(/timed out/);
+    // The overview keeps serving the warm snapshot.
+    expect(AgentListResultSchema.parse(await client.request("agent.list", {})).agents).toHaveLength(1);
+  });
+
+  it("never serves or caches a snapshot that was in flight across a write", async () => {
+    let blocks = ["block:b-1"];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let enteredFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => { enteredFirst = resolve; });
+    let windowCalls = 0;
+    const client = createRexClient({
+      home: dir,
+      env: {},
+      localCacheTtlMs: 60_000,
+      hostListCacheTtlMs: 60_000,
+      includeRemoteHosts: false,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+        if (rest[0] === "window") {
+          const seen = [...blocks];
+          if (++windowCalls === 1) {
+            enteredFirst();
+            await firstGate;
+          }
+          return {
+            stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "W", focused_block_id: "block:b-1",
+              layers: [{ blocks: seen.map((id) => ({ block_id: id, label: "sh", creator_name: "com.superlogical.terminal" })) }] }] }),
+            stderr: "",
+          };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const stale = client.listPanes();
+    await firstEntered;
+    blocks = ["block:b-1", "block:b-2"];
+    await client.request("pane.send_text", { pane_id: "rex:block:b-1", text: "x" });
+
+    const fresh = await client.listPanes();
+    expect(fresh.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-1", "rex:block:b-2"]);
+    releaseFirst();
+    expect((await stale).panes.map((p) => p.pane_id)).toEqual(["rex:block:b-1"]);
+    const after = await client.listPanes();
+    expect(after.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-1", "rex:block:b-2"]);
   });
 });
