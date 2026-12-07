@@ -19,7 +19,7 @@ import { listPaneTargets } from "./backend/targets.js";
 import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext, QuotaSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harness/resolve.js";
-import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type PaneBackendClient } from "./backend/composite.js";
+import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { StateStamper, TranscriptSummaryCache, EMPTY_SUMMARY, cacheInfo, laterIso, pickLastActivity, type TranscriptSummary } from "./activity.js";
 import { checkPaseoUsageGuard } from "./paseo-usage-guard.js";
 import { refreshAgyQuotaManual } from "./quota.js";
@@ -75,9 +75,17 @@ export interface ManagementDeps {
   paseoUsageGuard?(): Promise<PaseoUsageGuard>;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
-   * state-change time. The loop starts with the first overview call and never starts the backend.
+   * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,
+   * and never starts the backend.
    */
   statePollMs?: number;
+  /**
+   * How long (ms) the state-change polling loop stays active after the last `mux.overview` request before stopping.
+   * Defaults to `DEFAULT_STATE_POLL_LEASE_MS` (60s).
+   */
+  statePollLeaseMs?: number;
+  /** TTL (ms) for caching `CompositeBackendClient.checkHealth()` results. Defaults to `DEFAULT_HEALTH_CACHE_TTL_MS` (10s). */
+  healthCacheTtlMs?: number;
   /**
    * Directories a harness's session files may be read from (the overview reads a session file's times and model).
    * Defaults to calling `adapter.sessionRoots({ home, env })` for each registered adapter.
@@ -106,6 +114,8 @@ export async function findOnPath(name: string, env: Readonly<Record<string, stri
 
 /** Longest the overview waits for one agent's session-file facts; past it the row simply has none (the read carries on in the background). */
 export const FACTS_DEADLINE_MS = 1500;
+/** How long the background state-polling loop stays active after the last `mux.overview` request. */
+export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
 
 /** `promise`'s value, or null when it hasn't settled within `ms`: a hung mount can't stall the overview. */
 export async function withDeadline<T>(promise: Promise<T | null>, ms: number): Promise<T | null> {
@@ -368,9 +378,18 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return typeof deps.rexClient === "function" ? await deps.rexClient() : deps.rexClient;
   };
 
+  let cachedComposite: {
+    mode: BackendMode;
+    herdrCore: PaneBackendClient | null;
+    rex: PaneBackendClient | null;
+    tmux: PaneBackendClient | null;
+    client: CompositeBackendClient;
+  } | null = null;
+
   /**
    * Resolve the active request runner + per-backend health: `deps.backend` as-is when injected (tests), otherwise
-   * every configured backend (`herdr-core`, `rex`, `tmux`) composed under `backendMode`. Never starts a backend.
+   * every configured backend (`herdr-core`, `rex`, `tmux`) composed under `backendMode`. Reuses the composite client
+   * instance until backend mode or underlying client instances change. Never starts a backend.
    */
   const resolveActiveBackend = async (
     mode: BackendMode | undefined,
@@ -392,12 +411,32 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       useRex ? resolveRexClient() : Promise.resolve(null),
     ]);
     const tmuxClient = useTmux ? (deps.tmuxClient ?? null) : null;
-    const composite = createCompositeBackend({
-      mode: effectiveMode,
-      ...(deps.herdrCoreClient !== undefined ? { herdrCore: herdrCoreClient } : {}),
-      ...(deps.rexClient !== undefined ? { rex: rexClient } : {}),
-      tmux: tmuxClient,
-    });
+    let composite: CompositeBackendClient;
+    if (
+      cachedComposite &&
+      cachedComposite.mode === effectiveMode &&
+      cachedComposite.herdrCore === herdrCoreClient &&
+      cachedComposite.rex === rexClient &&
+      cachedComposite.tmux === tmuxClient
+    ) {
+      composite = cachedComposite.client;
+    } else {
+      composite = createCompositeBackend({
+        mode: effectiveMode,
+        ...(deps.herdrCoreClient !== undefined ? { herdrCore: herdrCoreClient } : {}),
+        ...(deps.rexClient !== undefined ? { rex: rexClient } : {}),
+        tmux: tmuxClient,
+        now,
+        ...(deps.healthCacheTtlMs !== undefined ? { healthCacheTtlMs: deps.healthCacheTtlMs } : {}),
+      });
+      cachedComposite = {
+        mode: effectiveMode,
+        herdrCore: herdrCoreClient,
+        rex: rexClient,
+        tmux: tmuxClient,
+        client: composite,
+      };
+    }
     const backends = await composite.checkHealth();
     const anyAvailable = Boolean(backends.herdrCore?.available) || Boolean(backends.rex?.available) || backends.tmux.available;
     if (!anyAvailable) {
@@ -435,18 +474,37 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       // Backend is down or busy: keep the stamps; a restart shows up as a changed or reset sequence on the next good sample.
     }
   };
+  const statePollLeaseMs = Math.max(0, deps.statePollLeaseMs ?? DEFAULT_STATE_POLL_LEASE_MS);
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let lastOverviewAt: number | null = null;
   let stopped = false;
   let sampling = false;
+  const stopStatePoll = (): void => {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = undefined;
+  };
+  const isPollLeaseExpired = (): boolean =>
+    lastOverviewAt !== null && now() - lastOverviewAt >= statePollLeaseMs;
   const sampleOnce = async (): Promise<void> => {
     if (sampling) return;
     sampling = true;
     try { await sampleStates(); } finally { sampling = false; }
   };
-  /** Starts the loop on first use and waits for its first sample, so the first overview already has first-sight stamps. */
+  /**
+   * Refreshes the overview polling lease; starts the loop lazily when inactive and waits for its first sample
+   * so the overview already has first-sight stamps. Stops automatically once no overview arrives for `statePollLeaseMs`.
+   */
   const ensureStatePoll = async (): Promise<void> => {
-    if (!deps.statePollMs || pollTimer || stopped) return;
-    pollTimer = setInterval(() => { void sampleOnce(); }, deps.statePollMs);
+    if (!deps.statePollMs || stopped) return;
+    lastOverviewAt = now();
+    if (pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (stopped || isPollLeaseExpired()) {
+        stopStatePoll();
+        return;
+      }
+      void sampleOnce();
+    }, deps.statePollMs);
     pollTimer.unref?.();
     await sampleOnce();
   };
@@ -1048,7 +1106,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   /** Stops the state-change loop (plugin shutdown). */
   return () => {
     stopped = true;
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = undefined;
+    stopStatePoll();
+    cachedComposite = null;
   };
 }
