@@ -1,0 +1,2 @@
+# False positive: the constant was named LEGACY_HOOKS_KEY and holds a hooks-JSON entry name, not a secret (renamed since).
+8de8a4d25bb86d7cfbf1aac0f555718bd990fc04:plugin/shared/persisted-names.ts:generic-api-key:24
