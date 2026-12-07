@@ -136,6 +136,35 @@ function spokenAgo(iso: string | null, nowMs: number): string {
 
 export type StatusTone = "success" | "warning" | "danger" | "muted" | "accent";
 
+export interface HarnessBadgeSpec {
+  id: "claude" | "codex" | "agy" | "pi" | "generic";
+  label: string;
+  color: string | null;
+  icon?: string;
+  glyph?: string;
+}
+
+/** Visual badge metadata for an agent harness (null for plain non-agent terminal panes). */
+export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null }): HarnessBadgeSpec | null {
+  if (agent.plain) return null;
+  const kind = agent.kind?.trim().toLowerCase() ?? "";
+  const provider = agent.provider?.trim().toLowerCase() ?? "";
+  const harness = agent.harness?.trim().toLowerCase() ?? "";
+  if (kind === "claude" || provider === "mux-claude" || harness.includes("claude")) {
+    return { id: "claude", label: agent.harness ?? "Claude Code", color: "#D97757", icon: "Sparkles" };
+  }
+  if (kind === "codex" || provider === "mux-codex" || harness.includes("codex")) {
+    return { id: "codex", label: agent.harness ?? "Codex", color: "#10A37F", icon: "Terminal" };
+  }
+  if (kind === "agy" || provider === "mux-agy" || harness.includes("antigravity") || harness === "agy") {
+    return { id: "agy", label: agent.harness ?? "Antigravity", color: "#60A5FA", icon: "Triangle" };
+  }
+  if (kind === "pi" || provider === "mux-pi" || harness === "pi") {
+    return { id: "pi", label: agent.harness ?? "Pi", color: "#C084FC", glyph: "π" };
+  }
+  return { id: "generic", label: agent.harness ?? agent.kind ?? "Agent", color: null, icon: "Bot" };
+}
+
 export function statusTone(status: PaneAgentStatus): StatusTone {
   switch (status) {
     case "working":

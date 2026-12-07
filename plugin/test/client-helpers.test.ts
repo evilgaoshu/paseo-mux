@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, herdrCoreMachine, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, herdrCoreMachine, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
     expect(statusLabel("blocked")).toBe("Blocked");
     expect(statusTone("working")).toBe("accent");
     expect(statusTone("unknown")).toBe("muted");
+  });
+  it("resolves harness badge specs and skips plain terminals", () => {
+    expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: "mux-generic" })).toBeNull();
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", icon: "Sparkles" });
+    expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", icon: "Terminal" });
+    expect(harnessBadgeSpec({ kind: "agy", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy", icon: "Triangle" });
+    expect(harnessBadgeSpec({ kind: "pi", harness: "Pi", provider: "mux-pi" })).toMatchObject({ id: "pi", glyph: "π" });
+    expect(harnessBadgeSpec({ kind: "custom", harness: "Custom", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot" });
   });
   it("validates folder", () => {
     expect(validateFolder("  ")).toBe("Enter a folder path");

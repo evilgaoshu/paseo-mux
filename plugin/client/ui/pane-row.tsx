@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
@@ -7,7 +7,7 @@ import { agentLabel, errorMessage, herdrCoreMachine, plainRowTitle, primaryRowAc
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
-import { Button, ErrorText, IconButton, RowButton, StatusGlyph } from "./primitives.js";
+import { Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
 /**
@@ -17,7 +17,7 @@ import type { Navigation, Styles, Theme } from "./styles.js";
  * row stays one line. Memoised on plain strings: the screen's clock re-renders every row, and only one whose text changed
  * repaints.
  */
-export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, speech, first, compact, theme, styles, navigation, onChanged, onMore }: {
+export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, speech, first, showRowHost = false, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore }: {
   item: FlatAgent;
   place: string;
   pin: string;
@@ -25,6 +25,8 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
   alert: boolean;
   speech: string;
   first: boolean;
+  showRowHost?: boolean;
+  canEnablePiInput?: boolean;
   compact: boolean;
   theme: Theme;
   styles: Styles;
@@ -59,6 +61,18 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
   };
   const remoteMachine = herdrCoreMachine(agent.terminalId);
+  const showEnableInput = canEnablePiInput && !remoteMachine && agent.inputReady === false && (agent.provider === "mux-pi" || agent.kind === "pi");
+  const enableInputButton = showEnableInput ? (
+    <RowButton
+      key="enable-input"
+      label={compact ? "Input" : "Enable input"}
+      accessibilityLabel={`Enable input for ${label}`}
+      warn
+      disabled={busy}
+      onPress={() => onMore(item)}
+      styles={styles}
+    />
+  ) : null;
   const chatButton = actions.openAgent ? (
     <RowButton
       key="chat"
@@ -82,17 +96,16 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     />
   ) : null;
   const inline = compact
-    ? [primary === "openAgent" ? null : chatButton, primary === "openTerminal" ? null : terminalButton]
-    : [chatButton, terminalButton];
+    ? [enableInputButton, primary === "openAgent" ? null : chatButton, primary === "openTerminal" ? null : terminalButton]
+    : [enableInputButton, chatButton, terminalButton];
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
-  const harness = !agent.plain && agent.harness && agent.harness.trim().toLowerCase() !== title.trim().toLowerCase() ? agent.harness : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : statusLabel(agent.status);
   const line2 = [compact ? null : head, place, pin || null].filter(Boolean).join(" · ");
-  const timeStyle = useMemo(() => (alert ? [styles.meta, { color: theme.colors.statusWarning }] : styles.meta), [alert, styles, theme]);
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
+  const line2Tail = pending ?? (times || null);
   const actionHint = primary === "openAgent" ? (agent.paseoAgentId ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
 
   return (
@@ -104,19 +117,25 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
           accessibilityHint={actionHint}
           disabled={!primary || busy}
           onPress={press}
-          style={[styles.row, styles.grow, { gap: 12 }]}
+          style={[styles.row, styles.grow, { gap: 10 }]}
         >
           <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
+          <HarnessBadge agent={agent} styles={styles} theme={theme} />
           <View style={styles.paneMain}>
             <View style={styles.row}>
               <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
-              {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
-              {remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{`on ${remoteMachine}`}</Text> : null}
+              {showRowHost && remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{remoteMachine}</Text> : null}
             </View>
-            {line2 ? <Text style={styles.muted} numberOfLines={1}>{line2}</Text> : null}
-            {compact && (pending || times) ? <Text style={pending ? styles.small : timeStyle} numberOfLines={1}>{pending ?? times}</Text> : null}
+            {line2 || line2Tail ? (
+              <Text style={styles.muted} numberOfLines={1}>
+                {line2}
+                {line2 && line2Tail ? " · " : ""}
+                {line2Tail ? (
+                  <Text style={!pending && alert ? { color: theme.colors.statusWarning } : undefined}>{line2Tail}</Text>
+                ) : null}
+              </Text>
+            ) : null}
           </View>
-          {!compact && (pending || times) ? <Text style={pending ? styles.meta : timeStyle} numberOfLines={1}>{pending ?? times}</Text> : null}
         </Pressable>
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
         <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
