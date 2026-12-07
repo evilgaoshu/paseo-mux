@@ -75,7 +75,7 @@ Chats are **created** (`launchAgent`, then open), **bound** (`muxBind` option: a
 
 ## Pi companion
 
-`harness-extension/pi.ts` is copied into Pi's extensions directory as `paseo-mux-pi-input.ts` (marker first line). The server compares the installed file against `server/harness/pi/companion-hash.ts`, generated at dev time because the CommonJS server bundle can't read its own source. **After changing `pi.ts`, run `npm run sync:companion-hash`.** The installer writes atomically, never overwrites a foreign file without `--force`, and exits 0 when no Pi profile exists.
+`harness-extension/pi.ts` is copied into Pi's extensions directory as `paseo-mux-pi-input.ts` (marker first line). The CommonJS server bundle can't read files beside its source, so `server/harness/pi/companion-source.ts` carries the companion text, generated at dev time; the server hashes it to tell a current install from an outdated one. **After changing `pi.ts`, run `npm run sync:companion-source`** (a test fails until you do). The plugin installs the companion only on an explicit **Install** (`mux.pi-companion` RPC, `installPiCompanion`); there is no build step. Both it and `scripts/install-pi-companion.mjs` write atomically, refuse a foreign file unless asked to replace it, and refuse when no Pi profile exists.
 
 ## Checks
 
@@ -86,7 +86,7 @@ npm run typecheck   # server + client tsconfigs
 npm test            # vitest
 ```
 
-CI runs both on Node 22 and 24. To try a working copy: `paseo plugin install /abs/path/to/plugin`, `npm run install:pi-companion` (directory installs skip the build step), then watch `paseo plugin logs paseo-mux`.
+CI runs both on Node 22 and 24. To try a working copy: `paseo plugin install /abs/path/to/plugin`, install the Pi companion from the Mux screen if you use Pi, then watch `paseo plugin logs paseo-mux`.
 
 ## Conventions
 

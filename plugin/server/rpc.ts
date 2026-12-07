@@ -6,7 +6,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
 type PaseoApi = PluginHandlerContext["paseo"];
-import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
@@ -995,6 +995,16 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const clipped = firstLine.length > 88 ? `${firstLine.slice(0, 87)}…` : firstLine;
     return `Refresh failed: ${clipped}`;
   };
+
+  server.handle(muxCompanionRpc, async ({ action }) => {
+    const adapter = deps.harnesses.find((candidate) => candidate.companionStatus && candidate.installCompanion);
+    if (!adapter) throw new Error("No enabled agent uses an input companion.");
+    const ctx = hostContext();
+    const status = action === "status"
+      ? await adapter.companionStatus!(ctx).catch((): CompanionStatus => ({ state: "unknown" }))
+      : await adapter.installCompanion!(ctx, { replace: action === "replace" });
+    return status.path === undefined ? { state: status.state } : { state: status.state, path: status.path };
+  });
 
   server.handle(muxQuotaRefreshAgyRpc, async () => {
     console.log("[mux-harness] mux.quota.refresh-agy invoked");

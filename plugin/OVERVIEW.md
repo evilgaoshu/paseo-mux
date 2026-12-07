@@ -6,7 +6,7 @@ Use Paseo on desktop or phone to chat with Claude Code, Codex, Antigravity (`agy
 
 The plugin runs on macOS and Linux hosts with Paseo daemon 0.11.1 or later (0.19.x recommended) with plugins enabled, at least one terminal backend (`herdr-core`, `rex`, or `tmux`), and Node on the daemon host. Disable Paseo's built-in daemon usage polling (`"daemon": { "usage": { "enabled": false } }` in `~/.paseo/config.json`) when using consumer subscriptions. See the [setup guide](https://github.com/evilgaoshu/paseo-mux#install) for commands and settings.
 
-The optional preparation step copies the bundled Pi input companion into Pi's profile under `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR/extensions`). It skips with a notice when the profile is absent or when a foreign file already occupies that path.
+Pi agents need a small input companion, an extension Pi loads, before they can take prompts from Paseo. The plugin never installs it by itself: the Mux screen and the plugin's settings show an **Install companion** button that copies the bundled file into Pi's profile under `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR/extensions`). It refuses when Pi isn't set up yet, and leaves a file it didn't write alone unless you choose **Replace file**. Without it, Pi chats are read-only.
 
 ## Chats and terminals
 
@@ -20,7 +20,7 @@ The optional preparation step copies the bundled Pi input companion into Pi's pr
 
 - **Where data goes.** The plugin makes no network requests of its own. Prompts and images you send are typed into the agent running in the pane, and that agent sends them to its own provider (Anthropic, OpenAI, Google, or whatever Pi is configured for), exactly as if you had typed them in the terminal.
 - **What it reads.** Workspace, pane and process metadata from `herdr-core`'s local Unix socket, Rex's connect-only CLI (`--autostart=false`) and local `tmux`; agent session transcripts under `~/.claude`, `~/.codex`, `~/.pi` and Antigravity's data directory, and Codex's local rate-limit data.
-- **What it writes.** Its own state under `~/.local/state/paseo-mux` (image attachments, quota caches and pane-to-session maps), the Pi input companion described above, and, only if you run the optional hooks script from the setup guide, small session-reporting hooks for Claude Code (including a status line hook), Codex, Antigravity and Pi. The uninstall script in the setup guide removes all of them.
+- **What it writes.** Its own state under `~/.local/state/paseo-mux` (image attachments, quota caches and pane-to-session maps), the Pi input companion when you press **Install companion**, and, only if you run the optional hooks script from the setup guide, small session-reporting hooks for Claude Code (including a status line hook), Codex, Antigravity and Pi. The uninstall script in the setup guide removes all of them.
 - **What it runs.** `tmux` and `rex` commands, and requests over `herdr-core`'s socket, to list panes and send keys to them. It runs `agy -p /usage` only when you press **Refresh quota**. It never types into a pane without a detected agent.
 - **Approvals.** **Allow** on an approval card confirms only the exact terminal dialog the card shows, once.
 - **Limits.** When an agent's native session changes or leaves the pane, its old chat becomes read-only; open the current session from the **Mux** screen.

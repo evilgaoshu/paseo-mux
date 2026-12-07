@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { AppState } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { muxChatReadyRpc, muxOverviewRpc, type OverviewAgent } from "../../shared/rpc.js";
+import { muxChatReadyRpc, muxOverviewRpc, muxCompanionRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat, openMuxTerminal } from "../actions.js";
-import { backendLabel, backendOf, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS } from "../helpers.js";
+import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, type CompanionAction } from "../helpers.js";
 import type { Navigation } from "./styles.js";
 
 /** The overview, refetched every few seconds, plus a manual refresh whose spinner lasts until that fetch lands. */
@@ -74,3 +75,26 @@ export function useTick(intervalMs: number): number {
   }, [intervalMs]);
   return tick;
 }
+
+export const PI_COMPANION_QUERY_KEY = ["mux", "pi-companion"] as const;
+
+/**
+ * Installs, updates or replaces the Pi input companion when the user presses the button; never otherwise. On success it
+ * refreshes everything that shows the companion's state and says what to do next.
+ */
+export function useInstallCompanion() {
+  const run = useRpc(muxCompanionRpc);
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  return useMutation({
+    mutationFn: (action: CompanionAction) => run({ action }),
+    onSuccess: (status) => {
+      void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: PI_COMPANION_QUERY_KEY });
+      if (status.state === "current") toast.show("Companion installed. Run /reload in Pi agents, or restart them from ⋯.", { variant: "success" });
+      else toast.error(`The companion is still ${status.state}${status.path ? ` at ${status.path}` : ""}.`);
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  });
+}
+
