@@ -152,7 +152,7 @@ export interface HerdrCoreClientOptions {
   bin?: string;
   /** Override `~/.local/state/herdr-core/<session>` for read-only `terminals.json` fallback. */
   stateDir?: string;
-  /** Override `~/.local/state/paseo4herdr/hc-sessions` for session hooks. */
+  /** Override `~/.local/state/paseo-mux/hc-sessions` for session hooks. */
   hookStateDir?: string;
   /** Host home/env overrides (for tests). */
   home?: string;
@@ -246,7 +246,7 @@ async function defaultResolveTty(pid: number): Promise<string | null> {
   }
 }
 
-/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical Herdr/paseo4herdr agent kinds. */
+/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical the backend/paseo-mux agent kinds. */
 export function mapHcAppToAgentKind(app: string | null | undefined): string | null {
   if (!app) return null;
   switch (app.trim().toLowerCase()) {
@@ -270,7 +270,7 @@ export function mapHcAppToAgentKind(app: string | null | undefined): string | nu
   }
 }
 
-/** Map `herdr-core` status word (`idle|working|done|blocked|error`) to Herdr `AgentStatus`. */
+/** Map `herdr-core` status word (`idle|working|done|blocked|error`) to the backend `AgentStatus`. */
 export function mapHcStatusState(status: HcStatus | null | undefined): AgentStatus {
   switch (status?.state) {
     case "idle":
@@ -410,7 +410,7 @@ function matchesSubscription(
 /**
  * Native JSON-RPC 2.0 NDJSON client for `herdr-core` (`hc 0.1.x`).
  * Implements `PaneBackendClient` (`request`, `ping`, `integrationList`, `subscribe`) so `CompositeBackend`
- * can compose legacy `herdr`, `herdr-core`, and `tmux` simultaneously.
+ * can compose `herdr-core`, Rex and `tmux` simultaneously.
  */
 export class HerdrCoreClient implements PaneBackend {
   readonly socketPath: string;
@@ -468,7 +468,7 @@ export class HerdrCoreClient implements PaneBackend {
     }
   }
 
-  /** Herdr-compatible version/protocol probe (`ping`). */
+  /** The backend-compatible version/protocol probe (`ping`). */
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.hcStatus(options);
     if (!status.available) {
@@ -1153,7 +1153,7 @@ export class HerdrCoreClient implements PaneBackend {
   /**
    * Open a long-lived JSON-RPC 2.0 `events.subscribe` stream on the `herdr-core` socket.
    * Translates `created`/`status`/`turn`/`title`/`labels`/`finished`/`removed`/`missed` notifications
-   * into `SubscriptionEventEnvelope`s matching `HerdrClient.subscribe`.
+   * into `SubscriptionEventEnvelope`s matching `SocketBackendClient.subscribe`.
    */
   subscribe(
     subscriptions: SubscriptionDescriptor[],
@@ -1622,7 +1622,7 @@ export class HerdrCoreClient implements PaneBackend {
     try {
       const res = (await this.rpcCall(
         "doc.get",
-        { name: "herdr-app" },
+        { name: "mux-app" },
         DEFAULT_REQUEST_TIMEOUT_MS,
         options.signal,
       )) as { value?: { spaces?: HcSpaceDoc[] } | null };

@@ -21,8 +21,9 @@ export interface PiPathContext {
 
 export type PiSessionRef = AgentSessionRef & { source?: string; agent?: string };
 
+/** A ref a backend reported for a Pi pane it detected itself (`hc:pi`, `rex:pi`, `tmux:pi`). */
 export function isOfficialPiRef(ref: PiSessionRef): boolean {
-  return ref.source === "herdr:pi" && ref.agent === "pi";
+  return ref.agent === "pi" && (ref.source === "hc:pi" || ref.source === "rex:pi" || ref.source === "tmux:pi");
 }
 
 function option(argv: readonly string[] | undefined, name: string): string | undefined {
@@ -242,7 +243,7 @@ export async function resolvePiSession(ref: PiSessionRef | null, context: PiPath
   }
 }
 
-/** Check a trusted Herdr path against a known root without walking arbitrary descendants. */
+/** Check a trusted backend path against a known root without walking arbitrary descendants. */
 export function inPiForkRoot(path: string, roots: readonly string[], profileRoot?: string): boolean {
   const directory = dirname(path);
   return roots.includes(directory) || (profileRoot !== undefined && dirname(directory) === profileRoot &&

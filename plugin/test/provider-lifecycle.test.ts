@@ -9,13 +9,13 @@ import type { HarnessAdapter } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { LaunchResult } from "../server/launch.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const connections: ProviderConnection[] = [];
-const servers: FakeHerdr[] = [];
+const servers: FakeBackend[] = [];
 afterEach(async () => {
   for (const connection of connections.splice(0)) await connection.close();
   for (const server of servers.splice(0)) await server.close();
@@ -29,7 +29,7 @@ function deferred<T>() {
 }
 
 async function rig() {
-  const fake = await FakeHerdr.create();
+  const fake = await FakeBackend.create();
   servers.push(fake);
   const agent: AgentInfo = { terminal_id: "term-live", pane_id: "pane-live", agent: "fake", name: "demo", cwd: "/work", foreground_cwd: "/work",
     title: null, terminal_title: null, terminal_title_stripped: null, display_agent: "fake",
@@ -67,7 +67,7 @@ async function rig() {
   const persistence = persistenceOf(bindingOf(agent, adapter));
   const open = (connection: ProviderConnection, sessionId: string, entry: "bind" | "import" | "create" = "bind") =>
     connection.send({ type: "session.open", requestId: sessionId, sessionId, history: "skip",
-      config: entry === "bind" ? { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: agent.terminal_id } } } : config,
+      config: entry === "bind" ? { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: agent.terminal_id } } } : config,
       ...(entry === "import" ? { persistence } : {}),
     });
   return { fake, agent, adapter, transcript, boundSessions, launched, launch, provider, connect, open, persistence };
@@ -284,7 +284,7 @@ it("shares claims between connections of one provider and between different harn
   const other = await world.connect(world.provider({ adapter: { ...world.adapter, id: "other", label: "Other", nativeKinds: ["other"] } }));
   world.fake.reply("agent.list", { type: "agent_list", agents: [{ ...world.agent, agent: "other" }] });
   await other.connection.send({ type: "session.open", requestId: "other", sessionId: "other", history: "skip",
-    config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "term-live" } } } });
+    config: { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "term-live" } } } });
   expect(await other.failure("other")).toMatchObject({ error: { message: "This Other agent is already open in another conversation" } });
 });
 
@@ -303,7 +303,7 @@ it("moves a validated pane claim to its new terminal and releases both keys at t
   expect(owner.state.binding.terminalId).toBe("term-moved");
   expect(owner.state.outcome).toBe("active");
   const second = await world.connect();
-  const movedConfig = { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "term-moved" } } };
+  const movedConfig = { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "term-moved" } } };
   await second.connection.send({ type: "session.open", requestId: "competing", sessionId: "competing", config: movedConfig, history: "skip" });
   expect(await second.failure("competing")).toMatchObject({ error: { message: "This Fake agent is already open in another conversation" } });
   const replacement = { ...world.agent, agent_session: { ...world.agent.agent_session!, value: "replacement-session" } };
@@ -333,7 +333,7 @@ it("freezes a moving conversation when its destination terminal is already claim
   world.fake.reply("agent.list", { type: "agent_list", agents: [world.agent, moved] });
   const second = await world.connect();
   await second.connection.send({ type: "session.open", requestId: "destination", sessionId: "destination", history: "skip",
-    config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "term-moved" } } } });
+    config: { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "term-moved" } } } });
   await second.ready("destination");
   const destination = added.mock.calls[1][0];
   world.fake.reply("agent.list", { type: "agent_list", agents: [moved] });
@@ -348,7 +348,7 @@ it("freezes a moving conversation when its destination terminal is already claim
   expect(destination.state.outcome).toBe("active");
   const third = await world.connect();
   await third.connection.send({ type: "session.open", requestId: "competing", sessionId: "competing", history: "skip",
-    config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "term-moved" } } } });
+    config: { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "term-moved" } } } });
   expect(await third.failure("competing")).toMatchObject({ error: { message: "This Fake agent is already open in another conversation" } });
 });
 

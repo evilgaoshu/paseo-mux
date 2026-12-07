@@ -17,7 +17,7 @@ export const SHELL_LABEL = "shell (runs as commands)";
 
 /**
  * The panes Paseo can bind a harness session to: every `agent.list` entry (any agent kind or none), plus, only when
- * `includeShells` is set, the plain shell panes Herdr lists in `pane.list` but not in `agent.list`. A merged shell
+ * `includeShells` is set, the plain shell panes the backend lists in `pane.list` but not in `agent.list`. A merged shell
  * carries `agent_status: "unknown"`; its real state comes from the foreground process (see the session's shell path).
  */
 export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {

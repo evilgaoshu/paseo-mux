@@ -7,10 +7,10 @@ import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
  * SC: the status-evidence turn lifecycle through a real MuxHarnessSession on a `turnEvidence: "status"` fake.
- * Herdr's agent status plus its `state_change_seq`/`completion_seq` counters are the only turn evidence:
+ * The backend's agent status plus its `state_change_seq`/`completion_seq` counters are the only turn evidence:
  * a Paseo turn ends with no native transcript end marker, a terminal turn right after it still starts (no
  * staleWorking echo suppression), the early-abort cancel never runs, and the tracker's next deadline drives
- * one reconcile timer. `agent.list` is mutated per poll the way Herdr's counter updates arrive.
+ * one reconcile timer. `agent.list` is mutated per poll the way the backend's counter updates arrive.
  */
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", pane_id: "pane", agent: "fake", name: "demo", agent_status: status,
@@ -99,7 +99,7 @@ describe("status-evidence turns (turnEvidence: status)", () => {
     await session.prompt(prompt("p1"));
     await session.interrupt("stop-1");
     expect(sent).toContain("pane.send_keys");
-    agent.agent_status = "idle"; // Herdr never reports working; no user entry ever appears
+    agent.agent_status = "idle"; // the backend never reports working; no user entry ever appears
     let elapsed = 0;
     for (const at of [1_200, 2_400, 4_000, 9_000, 14_000]) { advance(at - elapsed); elapsed = at; await session.live.reconcile(); }
     expect(turnStates(events)).toEqual(["started"]); // transcript mode would have canceled by ~2.4 s
@@ -174,7 +174,7 @@ describe("status-evidence turns (turnEvidence: status)", () => {
     expect(results(events)).toEqual(["p1:turn", "p2:turn"]);
   });
 
-  it("an uncertain delivery is accepted when Herdr shows the work", async () => {
+  it("an uncertain delivery is accepted when the backend shows the work", async () => {
     const { session, agent, events } = await setup({ stallFirstPrompt: true });
     await session.prompt(prompt("p1"));
     expect(results(events)).toEqual(["p1:turn"]); // reported as uncertain, not failed

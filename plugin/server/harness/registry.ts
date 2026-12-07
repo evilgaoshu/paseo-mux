@@ -7,7 +7,7 @@ import { genericAdapter } from "./generic/adapter.js";
 
 export { createResolver, adapterAcceptsKind, type AdapterResolver } from "./resolve.js";
 
-/** Dedicated adapters win for their Herdr agent kinds; the generic adapter is the single `"any"` fallback (resolve.ts). */
+/** Dedicated adapters win for their backend agent kinds; the generic adapter is the single `"any"` fallback (resolve.ts). */
 export const harnesses: readonly HarnessAdapter[] = [piAdapter, claudeAdapter, codexAdapter, agyAdapter, genericAdapter];
 
 export const harnessById: Readonly<Record<string, HarnessAdapter>> = Object.fromEntries(

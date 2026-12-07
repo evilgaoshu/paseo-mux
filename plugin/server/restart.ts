@@ -63,8 +63,8 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     if (now() >= deadline) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
   }
 
-  // The pane is back at its shell; Herdr may still report the old agent for a moment (agent_pane_busy).
-  // Manually started agents can be unnamed, but Herdr's agent.start requires a name.
+  // The pane is back at its shell; the backend may still report the old agent for a moment (agent_pane_busy).
+  // Manually started agents can be unnamed, but the backend's agent.start requires a name.
   const params = { kind, pane_id: target.paneId, timeout_ms: READY_TIMEOUT_MS, args,
     name: agent.name ?? `paseo-${randomBytes(6).toString("hex")}` };
   let startError: unknown;
@@ -98,7 +98,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
       const after = await foreground();
       const nextPid = after.foreground_process_group_id;
       if (after.pane_id === target.paneId && nextPid && nextPid !== pid && adapter.isOccupant(after)) {
-        // Resumed agents can remain launch_pending in Herdr even with a working
+        // Resumed agents can remain launch_pending in the backend even with a working
         // TUI. The process-local companion proves that input is actually enabled.
         const identity = await adapter.inspectInput({ pid: nextPid, ref: { kind: ref.kind, value: ref.value } }).catch(() => null);
         if (identity?.pid === nextPid) return { pid: nextPid };

@@ -24,10 +24,10 @@ import {
 } from "../../server/backend/types.js";
 
 /**
- * TEST SUPPORT ONLY — not shipped. Socket client for the legacy Herdr newline-delimited JSON API, used to
- * drive `test/fake-herdr.ts` end-to-end. Production code talks to backends through `PaneBackendClient`.
+ * TEST SUPPORT ONLY — not shipped. Socket client for the legacy the backend newline-delimited JSON API, used to
+ * drive `test/fake-backend.ts` end-to-end. Production code talks to backends through `PaneBackendClient`.
  *
- * Client for Herdr's newline-delimited JSON API over a Unix domain socket
+ * Client for the backend's newline-delimited JSON API over a Unix domain socket
  * (Windows: named pipe). Wire contract (herdr/src/api/schema.rs, response.rs):
  * one request per connection — the client writes a single JSON line and the
  * server replies with a single JSON line, then closes. `events.subscribe` keeps
@@ -56,10 +56,10 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-/** Minimum legacy Herdr version this test client accepts. */
+/** Minimum legacy the backend version this test client accepts. */
 export const MIN_HERDR_VERSION: [number, number, number] = [0, 9, 3];
 
-export class HerdrClient {
+export class SocketBackendClient {
   constructor(private readonly socketPath: string) {}
 
   /**

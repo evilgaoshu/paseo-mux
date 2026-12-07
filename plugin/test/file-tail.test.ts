@@ -12,7 +12,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 async function setup() {
-  const root = await mkdtemp(join(tmpdir(), "herdr-file-tail-"));
+  const root = await mkdtemp(join(tmpdir(), "mux-file-tail-"));
   roots.push(root);
   const path = join(root, "session.jsonl");
   const tail = new FileTail(path, { pollMs: 20 });

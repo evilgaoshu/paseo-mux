@@ -9,7 +9,7 @@ import type { BackendRequestFn, PaneObservation, TranscriptReader, TranscriptSna
  */
 
 /**
- * `visible`, not `recent`: for an idle agent running on the alternate screen, Herdr satisfies a `recent` read taller
+ * `visible`, not `recent`: for an idle agent running on the alternate screen, the backend satisfies a `recent` read taller
  * than the viewport by scrolling the live TUI with wheel reports (herdr src/server/headless.rs, `alt_screen_read_spec`).
  * This reader runs on every reconcile, so that would nudge the user's terminal every couple of seconds.
  */
@@ -29,8 +29,8 @@ class PromptLedger {
 }
 
 /**
- * Keyed by the session's pinned Herdr request function (`PaneObservation.request` and the `submitPrompt` context's
- * `request` are the same function for one session), then by terminal: a session on another Herdr socket never sees
+ * Keyed by the session's pinned backend request function (`PaneObservation.request` and the `submitPrompt` context's
+ * `request` are the same function for one session), then by terminal: a session on another the backend socket never sees
  * these prompts, and the ledger dies with its session. It is deliberately not persisted (a reopened chat shows only the screen).
  */
 const ledgers = new WeakMap<BackendRequestFn, Map<string, PromptLedger>>();

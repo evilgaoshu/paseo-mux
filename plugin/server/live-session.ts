@@ -173,7 +173,7 @@ export class LiveSession {
         if (!agent || !session.current(generation)) return;
         const state = session.state;
         if (this.statusEvidence) {
-          // Status evidence: the tracker owns turn starts and ends from Herdr's counters alone; the transcript
+          // Status evidence: the tracker owns turn starts and ends from the backend's counters alone; the transcript
           // echo bookkeeping (turn baseline, staleWorking, workingSeen) below is transcript-mode machinery.
           state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
         } else {
@@ -298,7 +298,7 @@ export class LiveSession {
   }
 
   /**
-   * A Stop that lands before the harness records the prompt leaves no transcript trace, so only Herdr's idle status plus
+   * A Stop that lands before the harness records the prompt leaves no transcript trace, so only the backend's idle status plus
    * the missing user entry can end the turn (see TurnTracker.observeEarlyAbort).
    */
   private checkEarlyAbort(generation: number): void {
@@ -317,7 +317,7 @@ export class LiveSession {
       state.pending = null;
       state.workingSeen = false;
       state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
-      // A late Herdr `working` for the aborted turn must not open a phantom turn that can never end.
+      // A late the backend `working` for the aborted turn must not open a phantom turn that can never end.
       state.staleWorking = { endId: state.snapshot?.lastTurnEndId, echoed: false };
       void session.discardRestoredPrompt(pending.text, generation);
     }

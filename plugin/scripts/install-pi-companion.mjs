@@ -8,8 +8,8 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-export const COMPANION_NAME = "paseo4herdr-pi-input.ts";
-const MARKER = "// paseo4herdr Pi input companion.";
+export const COMPANION_NAME = "paseo-mux-pi-input.ts";
+const MARKER = "// paseo-mux Pi input companion.";
 const SOURCE = fileURLToPath(new URL("../harness-extension/pi.ts", import.meta.url));
 
 function expandTilde(value, home) {
@@ -109,7 +109,7 @@ export function main(argv, env, home) {
       return 0;
     }
     if (current.directory || (!current.ours && !force)) {
-      console.error(`Refusing to remove ${target}: it is not a paseo4herdr Pi companion.`);
+      console.error(`Refusing to remove ${target}: it is not a paseo-mux Pi companion.`);
       return 1;
     }
     fs.rmSync(target);
@@ -130,7 +130,7 @@ export function main(argv, env, home) {
     if (current.ours) label = "updated";
     else if (force && !current.directory) label = "replaced";
     else {
-      console.error(`Refusing to overwrite ${target}: it is not a paseo4herdr Pi companion.${current.directory ? "" : " Rerun with --force to replace it."}`);
+      console.error(`Refusing to overwrite ${target}: it is not a paseo-mux Pi companion.${current.directory ? "" : " Rerun with --force to replace it."}`);
       if (optional) {
         console.error("Continuing without the Pi input companion; Generic agents work without it.");
         return 0;
@@ -138,7 +138,7 @@ export function main(argv, env, home) {
       return 1;
     }
   }
-  console.log(`Writing the paseo4herdr Pi input companion ${COMPANION_NAME} to ${extensionDir}`);
+  console.log(`Writing the paseo-mux Pi input companion ${COMPANION_NAME} to ${extensionDir}`);
   try {
     fs.mkdirSync(extensionDir, { recursive: true });
     writeAtomic(target, source);
@@ -150,7 +150,7 @@ export function main(argv, env, home) {
     throw error;
   }
   console.log(`${label}: ${target}`);
-  console.log("Run /reload in running Pi agents (or restart them), then reopen any already-open chat from the Herdr screen. Do not also pass this file with -e.");
+  console.log("Run /reload in running Pi agents (or restart them), then reopen any already-open chat from the Mux screen. Do not also pass this file with -e.");
   return 0;
 }
 

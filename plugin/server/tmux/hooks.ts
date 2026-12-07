@@ -36,7 +36,7 @@ export function tmuxSessionStateDir(opts: TmuxHookStoreOptions = {}): string {
   if (opts.stateDir) return opts.stateDir;
   const home = opts.home ?? homedir();
   const env = opts.env ?? process.env;
-  const override = env.PASEO4HERDR_TMUX_STATE_DIR?.trim();
+  const override = env.PASEO_MUX_TMUX_STATE_DIR?.trim();
   if (override) return resolve(home, expandTilde(override, home));
   const xdgState = env.XDG_STATE_HOME?.trim();
   const stateRoot = xdgState ? resolve(home, expandTilde(xdgState, home)) : join(home, ".local", "state");

@@ -18,7 +18,7 @@ let home: string;
 let output: string[];
 const run = (argv: string[] = [], env: Record<string, string> = {}): number => main(argv, env, home) as number;
 const agentDir = () => path.join(home, ".pi", "agent");
-const target = () => path.join(agentDir(), "extensions", "paseo4herdr-pi-input.ts");
+const target = () => path.join(agentDir(), "extensions", "paseo-mux-pi-input.ts");
 const status = async (env: NodeJS.ProcessEnv = {}) => (await piCompanionInstallStatus(env, home)).state;
 const read = (file: string) => fs.readFile(file, "utf8");
 const exists = (file: string) => fs.lstat(file).then(() => true, () => false);
@@ -68,7 +68,7 @@ describe("install-pi-companion", () => {
     expect(await fs.readdir(home)).toEqual([]);
   });
 
-  it("installs, stays idempotent, updates its own file and uninstalls, leaving Herdr's integration alone", async () => {
+  it("installs, stays idempotent, updates its own file and uninstalls, leaving the backend's integration alone", async () => {
     const herdr = path.join(agentDir(), "extensions", "herdr-agent-state.ts");
     await put(herdr, "// herdr\n");
     expect(run()).toBe(0);

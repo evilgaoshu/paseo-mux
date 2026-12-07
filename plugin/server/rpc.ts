@@ -6,7 +6,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
 type PaseoApi = PluginHandlerContext["paseo"];
-import { herdrPaneCreateRpc, herdrAgentRestartRpc, herdrChatAllowShellRpc, herdrChatShellAcknowledgeRpc, herdrChatReadyRpc, herdrChatReconnectRpc, herdrDiagnosticsRpc, herdrDuplicatesArchiveRpc, herdrFoldersSuggestRpc, herdrOverviewRpc, herdrQuotaRefreshAgyRpc, herdrTargetRpc, herdrWorkspaceCreateRpc, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatAllowShellRpc, muxChatShellAcknowledgeRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
@@ -26,7 +26,7 @@ import { refreshAgyQuotaManual } from "./quota.js";
 export interface ManagementDeps {
   /**
    * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
-   * backward-compatible clients. `backendMode` selects `"auto"` (Herdr + herdr-core + tmux), `"herdr"`, `"herdr-core"`, or `"tmux"`.
+   * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
    */
   readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; enabled?(adapterId: string): boolean }>;
   /**
@@ -59,11 +59,11 @@ export interface ManagementDeps {
   homedir?(): string;
   /** Tests: replaces the in-place restart. */
   restart?: typeof restartAgent;
-  /** Bound chats awaiting `herdr.chat.ready`. */
+  /** Bound chats awaiting `mux.chat.ready`. */
   boundSessions?: BoundSessions;
   /** The plugin's `allowShell` gate: its enable epoch while the setting is on, else null. Shell input can only be turned on while it is open. Absent = closed. */
   shellEpoch?: () => Promise<number | null>;
-  /** Open conversations by Paseo agent id (`herdr.chat.allow-shell`). */
+  /** Open conversations by Paseo agent id (`mux.chat.allow-shell`). */
   openSessions?: OpenSessions;
   /** Environment the CLI would resolve its socket with; defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
@@ -75,8 +75,8 @@ export interface ManagementDeps {
   /** Optional override for the Paseo ToS safety check (`daemon.usage.enabled`); defaults to reading `$PASEO_HOME/config.json`. */
   paseoUsageGuard?(): Promise<PaseoUsageGuard>;
   /**
-   * How often a server-side loop samples Herdr to stamp status changes (ms). Absent = no loop, so no agent has a
-   * state-change time. The loop starts with the first overview call and never starts Herdr.
+   * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
+   * state-change time. The loop starts with the first overview call and never starts the backend.
    */
   statePollMs?: number;
   /**
@@ -96,7 +96,7 @@ export interface ManagementDeps {
   agyQuotaCooldownMs?: number;
 }
 
-/** First executable `herdr` on PATH. Paseo terminals run commands without a shell, so pass an absolute path. */
+/** First executable `name` on PATH. Paseo terminals run commands without a shell, so pass an absolute path. */
 export async function findOnPath(name: string, env: Readonly<Record<string, string | undefined>> = process.env): Promise<string | null> {
   for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
     const candidate = join(dir, name);
@@ -144,8 +144,8 @@ export function decodePluginPersistence(handle: { sessionId: string; metadata?: 
   }
 }
 
-/** A Paseo chat owned by a herdr-* provider, with the Herdr binding decoded from its persistence. */
-export interface HerdrChat {
+/** A Paseo chat owned by a mux-* provider, with the binding decoded from its persistence. */
+export interface MuxChat {
   agentId: string;
   terminalId: string;
   harness: string;
@@ -160,10 +160,10 @@ export interface HerdrChat {
 }
 
 /** Every unarchived Paseo chat owned by one of the registered harness providers. */
-export async function herdrChats(paseo: PaseoApi, harnesses: readonly HarnessAdapter[]): Promise<HerdrChat[]> {
+export async function muxChats(paseo: PaseoApi, harnesses: readonly HarnessAdapter[]): Promise<MuxChat[]> {
   // Keyed by agent id: a list whose order shifts between pages can return one chat twice; the newest copy wins.
-  const chats = new Map<string, HerdrChat>();
-  const byProvider = new Map(harnesses.map((adapter) => [`herdr-${adapter.id}`, adapter]));
+  const chats = new Map<string, MuxChat>();
+  const byProvider = new Map(harnesses.map((adapter) => [`mux-${adapter.id}`, adapter]));
   let cursor: string | undefined;
   for (let page = 0; page < 50; page++) {
     const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } });
@@ -173,7 +173,7 @@ export async function herdrChats(paseo: PaseoApi, harnesses: readonly HarnessAda
       if (!adapter || !persistence) continue;
       try {
         const binding = parseBinding({ version: persistence.version, data: persistence.data as never }, adapter);
-        const chat: HerdrChat = {
+        const chat: MuxChat = {
           agentId: agent.id, terminalId: binding.terminalId, harness: adapter.label,
           harnessId: adapter.id, sessionRef: binding.sessionRef,
           title: agent.title ?? null, cwd: agent.cwd,
@@ -193,14 +193,14 @@ export async function herdrChats(paseo: PaseoApi, harnesses: readonly HarnessAda
 }
 
 const timestamp = (iso: string) => Date.parse(iso) || 0;
-const newestFirst = (a: HerdrChat, b: HerdrChat) => timestamp(b.lastActivityAt) - timestamp(a.lastActivityAt) || a.agentId.localeCompare(b.agentId);
+const newestFirst = (a: MuxChat, b: MuxChat) => timestamp(b.lastActivityAt) - timestamp(a.lastActivityAt) || a.agentId.localeCompare(b.agentId);
 
 /** Activity includes a reply arriving after the user's last message. */
 function activityTime(userMessageAt: string | null | undefined, updatedAt: string): string {
   return userMessageAt && timestamp(userMessageAt) > timestamp(updatedAt) ? userMessageAt : updatedAt;
 }
 
-/** The foreground process of terminals hosting a pane-mode chat that bound a process; `null` when Herdr could not say. */
+/** The foreground process of terminals hosting a pane-mode chat that bound a process; `null` when the backend could not say. */
 type PaneProcesses = ReadonlyMap<string, PaneProcessInfo | null>;
 
 
@@ -210,7 +210,7 @@ type PaneProcesses = ReadonlyMap<string, PaneProcessInfo | null>;
  * terminal; a terminal nobody bound a process to costs nothing.
  */
 async function paneProcesses(
-  chats: readonly HerdrChat[],
+  chats: readonly MuxChat[],
   agents: ReadonlyMap<string, AgentInfo>,
   resolver: AdapterResolver,
   read: BackendRequestFn,
@@ -229,7 +229,7 @@ async function paneProcesses(
   return new Map(await Promise.all([...panes].map(async ([terminalId, agent]): Promise<[string, PaneProcessInfo | null]> => {
     try {
       const { process_info: info } = PaneProcessInfoResultSchema.parse(await read("pane.process_info", { pane_id: agent.pane_id }));
-      // An alias answer (Herdr resolved a moved pane id) is not evidence about this terminal.
+      // An alias answer (the backend resolved a moved pane id) is not evidence about this terminal.
       return [terminalId, info.pane_id === agent.pane_id ? info : null];
     } catch {
       return [terminalId, null];
@@ -238,13 +238,13 @@ async function paneProcesses(
 }
 
 /** The same replacement test the session applies on validation: not the harness, another pid, or another tty. */
-function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<HerdrChat["occupant"]>, info: PaneProcessInfo): boolean {
+function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<MuxChat["occupant"]>, info: PaneProcessInfo): boolean {
   const pid = info.foreground_process_group_id;
   return !pid || !adapter.isOccupant(info) || pid !== occupant.pid || (info.tty ?? null) !== occupant.tty;
 }
 
 /** A terminal can host a new native conversation after /new; keep its older chats separate. */
-function liveChat(chat: HerdrChat, agents: ReadonlyMap<string, AgentInfo>, resolver: AdapterResolver, processes?: PaneProcesses): AgentInfo | undefined {
+function liveChat(chat: MuxChat, agents: ReadonlyMap<string, AgentInfo>, resolver: AdapterResolver, processes?: PaneProcesses): AgentInfo | undefined {
   const agent = agents.get(chat.terminalId);
   if (!agent) return undefined;
   // An existing binding keeps its adapter even after the pane is later detected as another
@@ -263,18 +263,18 @@ function liveChat(chat: HerdrChat, agents: ReadonlyMap<string, AgentInfo>, resol
 
 /** One terminal's live chats: the newest owns the row, the others are duplicates the client may archive. */
 export interface ReconciledTerminal {
-  owner: HerdrChat;
-  duplicates: HerdrChat[];
+  owner: MuxChat;
+  duplicates: MuxChat[];
 }
 
 /**
- * F4: reconcile the chats bound to each live Herdr agent. The owner is the newest live chat
+ * F4: reconcile the chats bound to each live backend agent. The owner is the newest live chat
  * (deterministic; ties by agent id); the other live chats on the same terminal are reported as
  * `duplicates` so the client can archive them — the server never archives from a read RPC.
  * Chats that are no longer live (an older native conversation after /new) stay separate.
  */
 export function reconcileChats(
-  chats: HerdrChat[],
+  chats: MuxChat[],
   live: ReadonlyMap<string, AgentInfo>,
   resolver: AdapterResolver,
   processes?: PaneProcesses,
@@ -290,7 +290,7 @@ export function reconcileChats(
 }
 
 /**
- * The adapter a Herdr pane's overview row belongs to: the terminal's owner chat keeps the
+ * The adapter a backend pane's overview row belongs to: the terminal's owner chat keeps the
  * adapter it was bound with (a saved fallback chat survives the pane being detected as a
  * specific kind); a chat-less pane routes to the adapter for new work.
  */
@@ -337,11 +337,11 @@ function defaultRexFocusArgs(terminalId: string): string[] | null {
   return ["--autostart=false", "block", "focus", raw];
 }
 
-function backendKindOfId(id: string): "herdr" | "herdr-core" | "tmux" | "rex" {
+function backendKindOfId(id: string): BackendKind | undefined {
   if (isHerdrCoreBackendId(id)) return "herdr-core";
   if (isRexBackendId(id)) return "rex";
   if (isTmuxBackendId(id)) return "tmux";
-  return "herdr";
+  return undefined;
 }
 
 export function registerManagementRpcs(server: Pick<PluginServerContext, "handle">, deps: ManagementDeps): () => void {
@@ -360,7 +360,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const enabledMap = (enabled: (adapterId: string) => boolean): Record<string, boolean> =>
     Object.fromEntries(deps.harnesses.map((adapter) => [adapter.id, enabled(adapter.id)]));
 
-  const hasMultiBackend = !deps.backend;
   const resolveHerdrCoreClient = async (): Promise<PaneBackendClient | null> => {
     if (!deps.herdrCoreClient) return null;
     return typeof deps.herdrCoreClient === "function" ? await deps.herdrCoreClient() : deps.herdrCoreClient;
@@ -424,7 +423,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     };
   };
 
-  /** One sample of Herdr/tmux agent list for the state-change stamps. Never starts Herdr; a failed sample changes nothing. */
+  /** One sample of the backend/tmux agent list for the state-change stamps. Never starts the backend; a failed sample changes nothing. */
   const sampleStates = async (): Promise<void> => {
     try {
       const { backendMode } = await deps.readSettings();
@@ -492,7 +491,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   };
 
   /** Folders the configured backends' workspaces and agents are in; empty when unavailable. */
-  const herdrFolders = async (): Promise<string[]> => {
+  const muxFolders = async (): Promise<string[]> => {
     try {
       const { backendMode } = await deps.readSettings();
       const { req } = await resolveActiveBackend(backendMode);
@@ -572,7 +571,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     })));
 
   /**
-   * The foreground program of each pane with no agent (one `pane.process_info` each, bounded). A pane Herdr can't read, or one
+   * The foreground program of each pane with no agent (one `pane.process_info` each, bounded). A pane the backend can't read, or one
    * that answers too slowly, has no entry: the row then says "Terminal" instead of a program name.
    */
   const readPrograms = async (
@@ -624,24 +623,24 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const readUsageGuard = (): Promise<PaseoUsageGuard> =>
     deps.paseoUsageGuard ? deps.paseoUsageGuard() : checkPaseoUsageGuard(hostContext());
 
-  server.handle(herdrTargetRpc, async () => {
+  server.handle(muxTargetRpc, async () => {
     const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     return { piEnabled, enabledHarnesses: enabledMap(enabled), ...(backendMode ? { backendMode } : {}) };
   });
 
-  // Only folders Herdr/tmux already uses are offered as known: Paseo's own workspaces are not Herdr's and never leak in here.
-  server.handle(herdrFoldersSuggestRpc, async ({ query }) => {
-    const known: FolderSuggestion[] = (await herdrFolders()).map((path) => ({ path, source: "herdr" as const }));
+  // Only folders the backend/tmux already uses are offered as known: Paseo's own workspaces are not the backend's and never leak in here.
+  server.handle(muxFoldersSuggestRpc, async ({ query }) => {
+    const known: FolderSuggestion[] = (await muxFolders()).map((path) => ({ path, source: "backend" as const }));
     return suggestFolders(query, home(), known);
   });
 
-  server.handle(herdrOverviewRpc, async ({ noAutoStart }, { paseo }) => {
+  server.handle(muxOverviewRpc, async ({ noAutoStart }, { paseo }) => {
     const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
     if (!noAutoStart) await ensureStatePoll();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const [chatResult, backendResult] = await Promise.allSettled([
-      herdrChats(paseo, deps.harnesses),
+      muxChats(paseo, deps.harnesses),
       resolveActiveBackend(backendMode),
     ]);
     const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
@@ -685,13 +684,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         const activeOwner = owner && enabled(owner.id) && !isPlain(agent) ? owner : undefined;
         return [agent.terminal_id, await readFacts(agent, reconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
       })));
-      // Keep each stamp current with what Herdr says now (idempotent with the loop), so a change never leaves a gap before the next sample.
+      // Keep each stamp current with what the backend says now (idempotent with the loop), so a change never leaves a gap before the next sample.
       if (deps.statePollMs) {
         const seen = now();
         for (const agent of agents) if (!isPlain(agent)) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
-      // Pane numbers: Herdr's own when it sends one, else the 1-based position among the tab's panes in list order.
+      // Pane numbers: The backend's own when it sends one, else the 1-based position among the tab's panes in list order.
       const paneNumber = new Map<string, number>();
       const perTab = new Map<string, number>();
       for (const pane of panes) {
@@ -721,7 +720,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
               const program = plain ? programs.get(agent.terminal_id) ?? null : null;
               const bound = reconciled.get(agent.terminal_id);
               const fact = facts.get(agent.terminal_id)!;
-              // A stamp counts only while it still matches the status and sequence Herdr reports now.
+              // A stamp counts only while it still matches the status and sequence the backend reports now.
               const stamp = stamper.get(agent.terminal_id);
               const stampCurrent = stamp !== null && stamp.status === agent.agent_status && stamp.seq === agent.state_change_seq;
               const model = fact.summary.model;
@@ -735,7 +734,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
                 ? (deps.tmuxAttachArgs ?? defaultTmuxAttachArgs)(agent.terminal_id, { workspaceId: agent.workspace_id, tabId: agent.tab_id })
                 : null;
               return {
-                ...(hasMultiBackend ? { backend: backendKind } : {}),
+                ...(backendKind ? { backend: backendKind } : {}),
                 terminalId: agent.terminal_id,
                 paneId: agent.pane_id,
                 name: agent.name ?? null,
@@ -743,7 +742,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
                 kind: agent.agent ?? null,
                 // A plain pane has no harness; its provider is the shell-capable one, used only to chat with it as a shell.
                 harness: plain ? null : adapter?.label ?? null,
-                provider: adapter && (!plain || adapter.shell) ? `herdr-${adapter.id}` : null,
+                provider: adapter && (!plain || adapter.shell) ? `mux-${adapter.id}` : null,
                 status: plain ? "unknown" : agent.agent_status,
                 cwd: agent.cwd ?? agent.foreground_cwd ?? null,
                 paseoAgentId: bound?.owner.agentId ?? null,
@@ -781,7 +780,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
             }),
           }));
         return {
-          ...(hasMultiBackend ? { backend: backendKindOfId(workspace.workspace_id) } : {}),
+          ...(backendKindOfId(workspace.workspace_id) ? { backend: backendKindOfId(workspace.workspace_id) } : {}),
           workspaceId: workspace.workspace_id,
           number: workspace.number,
           label: workspace.label,
@@ -797,19 +796,19 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     }
   });
 
-  server.handle(herdrDiagnosticsRpc, async (_input, { paseo }) => {
+  server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
     const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const [{ companion, companions }, paseoUsageGuard] = await Promise.all([readCompanions(), readUsageGuard()]);
-    let herdr: DiagnosticsInput["herdr"] = { connected: false, version: null, error: null };
+    let backend: DiagnosticsInput["backend"] = { connected: false, version: null, error: null };
     let backends: BackendsHealth | undefined;
     let agents: DiagnosticsInput["agents"] = [];
     try {
       const active = await resolveActiveBackend(backendMode);
       backends = active.backends;
-      herdr = { connected: true, version: active.version, error: null };
+      backend = { connected: true, version: active.version, error: null };
       const listed = await listPaneTargets(active.req);
-      const chats = await herdrChats(paseo, deps.harnesses).catch((): HerdrChat[] => []);
+      const chats = await muxChats(paseo, deps.harnesses).catch((): MuxChat[] => []);
       const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
       const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
       const inputReady = await readInputReady(active.req, listed, reconciled, enabled);
@@ -817,13 +816,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     } catch (error) {
       const err = error as Error & { backends?: BackendsHealth };
       if (err?.backends) backends = err.backends;
-      herdr = { ...herdr, error: errorMessage(error) };
+      backend = { ...backend, error: errorMessage(error) };
     }
     return buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       piEnabled,
       enabledHarnesses: enabledMap(enabled),
-      herdr,
+      backend,
       companion,
       companions,
       paseoUsageGuard,
@@ -833,13 +832,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     });
   });
 
-  server.handle(herdrDuplicatesArchiveRpc, async ({ terminalId, paneId, ownerId, ids }, { paseo }) => {
+  server.handle(muxDuplicatesArchiveRpc, async ({ terminalId, paneId, ownerId, ids }, { paseo }) => {
     const { backendMode } = await deps.readSettings();
-    // A button tap must not spawn Herdr: an unreachable Herdr fails the call with its real reason.
+    // A button tap must not spawn the backend: an unreachable backend fails the call with its real reason.
     const active = await resolveActiveBackend(backendMode);
     const agents = await listPaneTargets(active.req);
-    let chats: HerdrChat[];
-    try { chats = await herdrChats(paseo, deps.harnesses); }
+    let chats: MuxChat[];
+    try { chats = await muxChats(paseo, deps.harnesses); }
     catch (error) { throw new Error(`Paseo's chat list is unavailable (${errorMessage(error)}), so the chats can't be checked.`); }
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
@@ -859,7 +858,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     };
   });
 
-  server.handle(herdrAgentRestartRpc, async ({ terminalId, paneId }, { paseo }) => {
+  server.handle(muxAgentRestartRpc, async ({ terminalId, paneId }, { paseo }) => {
     const { backendMode, enabled: enabledFor } = await deps.readSettings();
     const active = await resolveActiveBackend(backendMode);
     const agents = await listPaneTargets(active.req);
@@ -868,8 +867,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     // Same routing as the overview row: the owner chat's adapter if one exists, else new-work routing.
     // Without the chat list the owner is unknown and `select` could pick a different adapter than the
     // overview offered, so a failed listing refuses the restart instead of guessing.
-    let chats: HerdrChat[];
-    try { chats = await herdrChats(paseo, deps.harnesses); }
+    let chats: MuxChat[];
+    try { chats = await muxChats(paseo, deps.harnesses); }
     catch (error) { throw new Error(`Can't restart this agent: Paseo's chat list is unavailable (${errorMessage(error)}), so the adapter that owns it is unknown. Try again.`); }
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
@@ -927,28 +926,28 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return { reconnected, skipped };
   };
 
-  server.handle(herdrChatReadyRpc, async ({ terminalId }) => {
+  server.handle(muxChatReadyRpc, async ({ terminalId }) => {
     return { flushed: deps.boundSessions?.flushHistory(terminalId) ?? 0 };
   });
 
-  server.handle(herdrChatReconnectRpc, async ({ agentId, force }, { paseo }) => {
+  server.handle(muxChatReconnectRpc, async ({ agentId, force }, { paseo }) => {
     const { backendMode } = await deps.readSettings();
     let active: Awaited<ReturnType<typeof resolveActiveBackend>>;
     try {
-      // Reconnect must never spawn Herdr on its own.
+      // Reconnect must never spawn the backend on its own.
       active = await resolveActiveBackend(backendMode);
     } catch {
       return { reconnected: [], skipped: agentId ? [agentId] : [] };
     }
     const [agents, chats] = await Promise.all([
       listPaneTargets(active.req, { includeShells: true }),
-      herdrChats(paseo, deps.harnesses),
+      muxChats(paseo, deps.harnesses),
     ]);
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const processes = await paneProcesses(chats, live, resolver, active.req);
     const reconciled = reconcileChats(chats, live, resolver, processes);
     if (agentId) {
-      // `herdrChats` excludes archived (`archivedAt`) and non-`herdr-*` chats; never unarchive.
+      // `muxChats` excludes archived (`archivedAt`) and non-`mux-*` chats; never unarchive.
       const chat = chats.find((candidate) => candidate.agentId === agentId);
       if (!chat || !liveChat(chat, live, resolver, processes)) {
         return { reconnected: [], skipped: [agentId] };
@@ -966,7 +965,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return reconnectCandidates(paseo, candidateIds, nonLiveSkipped, { force });
   });
 
-  server.handle(herdrChatAllowShellRpc, async ({ agentId, enabled }) => {
+  server.handle(muxChatAllowShellRpc, async ({ agentId, enabled }) => {
     const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
     let epoch: number | null = null;
     if (enabled) {
@@ -988,7 +987,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return { enabled, applied };
   });
 
-  server.handle(herdrChatShellAcknowledgeRpc, async ({ agentId }) => {
+  server.handle(muxChatShellAcknowledgeRpc, async ({ agentId }) => {
     const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
     if (sessions.length === 0) throw new Error("This conversation is not open in the Mux plugin; open it in Paseo first.");
     let acknowledged = false;
@@ -996,7 +995,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return { acknowledged };
   });
 
-  server.handle(herdrWorkspaceCreateRpc, async ({ cwd, label }) => {
+  server.handle(muxWorkspaceCreateRpc, async ({ cwd, label }) => {
     const real = await check(expandHome(cwd.trim(), home()));
     const { backendMode } = await deps.readSettings();
     const active = await resolveActiveBackend(backendMode);
@@ -1009,10 +1008,10 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     };
   });
 
-  server.handle(herdrPaneCreateRpc, async ({ workspaceId }) => {
+  server.handle(muxPaneCreateRpc, async ({ workspaceId }) => {
     const { backendMode } = await deps.readSettings();
     const active = await resolveActiveBackend(backendMode);
-    // One new tab with one shell pane; no program is started in it. Without `cwd` Herdr roots it in the workspace.
+    // One new tab with one shell pane; no program is started in it. Without `cwd` the backend roots it in the workspace.
     const created = TabCreatedResultSchema.parse(await active.req("tab.create", { workspace_id: workspaceId, focus: false }));
     return {
       workspaceId: created.tab.workspace_id,
@@ -1036,8 +1035,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return `Refresh failed: ${clipped}`;
   };
 
-  server.handle(herdrQuotaRefreshAgyRpc, async () => {
-    console.log("[herdr-harness] herdr.quota.refresh-agy invoked");
+  server.handle(muxQuotaRefreshAgyRpc, async () => {
+    console.log("[mux-harness] mux.quota.refresh-agy invoked");
     if (agyQuotaInFlight) return agyQuotaInFlight;
     const elapsed = lastAgyQuotaAttemptAt === null ? Infinity : now() - lastAgyQuotaAttemptAt;
     if (elapsed < agyQuotaCooldownMs) {
@@ -1059,7 +1058,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         return snapshot;
       } catch (error) {
         const detail = errorMessage(error);
-        console.error(`[herdr-harness] herdr.quota.refresh-agy failed: ${detail}`);
+        console.error(`[mux-harness] mux.quota.refresh-agy failed: ${detail}`);
         const concise = conciseQuotaError(error);
         for (const session of deps.openSessions?.all() ?? []) {
           if (session.adapter.quotaEmptyHint) {

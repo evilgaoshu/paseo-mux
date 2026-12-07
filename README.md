@@ -1,6 +1,6 @@
 # paseo-mux
 
-A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting, from desktop or phone, with Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi) and other agents that keep running in **herdr-core**, **[Rex](https://superlogical.ai/rex)** or **tmux** panes. Forked from [frdminc/paseo4herdr](https://github.com/frdminc/paseo4herdr).
+A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting, from desktop or phone, with Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi) and other agents that keep running in **herdr-core**, **[Rex](https://superlogical.ai/rex)** or **tmux** panes. Forked from [frdminc/paseo-mux](https://github.com/frdminc/paseo-mux).
 
 | Provider | Timeline | Input & Stop | Extras |
 |---|---|---|---|

@@ -6,13 +6,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { herdrOverviewRpc } from "../shared/rpc.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { muxOverviewRpc } from "../shared/rpc.js";
+import { FakeBackend } from "./fake-backend.js";
 
-let fake: FakeHerdr;
+let fake: FakeBackend;
 let dir: string;
 const stops: (() => void)[] = [];
-beforeEach(async () => { fake = await FakeHerdr.create(); dir = await mkdtemp(join(tmpdir(), "facts-test-")); });
+beforeEach(async () => { fake = await FakeBackend.create(); dir = await mkdtemp(join(tmpdir(), "facts-test-")); });
 afterEach(async () => { for (const stop of stops.splice(0)) stop(); await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
 type Handler = (input: unknown, ctx: unknown) => Promise<unknown> | unknown;
@@ -23,12 +23,12 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
     connect: async () => ({ version: "0.9.3" }),
     harnesses: [piAdapter],
     sessionRoots: () => [dir],
-    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
+    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
     ...overrides,
   });
   stops.push(stop);
   const overview = async (paseo: unknown = noChats) => {
-    const result = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, { paseo }));
+    const result = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo }));
     return result;
   };
   return { overview, stop };
@@ -101,7 +101,7 @@ describe("panes with no agent", () => {
 });
 
 describe("overview facts", () => {
-  it("numbers panes within their tab (Herdr's own number when it sends one) and sends the daemon clock", async () => {
+  it("numbers panes within their tab (the backend's own number when it sends one) and sends the daemon clock", async () => {
     seed([pane("p1"), pane("p2", { number: 5 }), pane("p3")], [agent("p1"), agent("p2"), agent("p3")]);
     const { overview } = setup({ now: () => Date.parse("2026-11-12T12:00:00Z") });
     const result = await overview();

@@ -5,7 +5,7 @@ export class BoundSessions {
   private readonly sessions = new Set<MuxHarnessSession>();
   add(session: MuxHarnessSession): void { this.sessions.add(session); }
   delete(session: MuxHarnessSession): void { this.sessions.delete(session); }
-  /** Send any held history for chats bound to this agent (`herdr.chat.ready`). */
+  /** Send any held history for chats bound to this agent (`mux.chat.ready`). */
   flushHistory(terminalId: string): number {
     let flushed = 0;
     for (const session of this.sessions) {
@@ -23,7 +23,7 @@ export class BoundSessions {
   }
 }
 
-/** Every open session, so a management RPC can reach a live conversation by its Paseo agent id (`herdr.chat.allow-shell`). */
+/** Every open session, so a management RPC can reach a live conversation by its Paseo agent id (`mux.chat.allow-shell`). */
 export class OpenSessions {
   private readonly sessions = new Set<MuxHarnessSession>();
   /**

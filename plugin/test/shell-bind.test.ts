@@ -6,13 +6,13 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 
 vi.mock("../server/harness/process-identity.js", () => ({ processInstanceId: vi.fn(async (pid: number) => `${pid}@Sat Oct 31 00:33:57 2026`), processGroupMembers: vi.fn(async (pgid: number) => [pgid]) }));
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const bound = (extra: Record<string, unknown> = {}): ProviderSessionConfig =>
-  ({ ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "t-shell", paneId: "pane-shell", ...extra } } });
+  ({ ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "t-shell", paneId: "pane-shell", ...extra } } });
 
 let server: Server | undefined;
 let directory: string | undefined;
@@ -29,7 +29,7 @@ const paneRow = { pane_id: "pane-shell", terminal_id: "t-shell", workspace_id: "
 const agentRow = { terminal_id: "t-shell", pane_id: "pane-shell", agent: "grok", name: null, agent_status: "idle", workspace_id: "w", tab_id: "t", focused: true, revision: 1, cwd: "/work" };
 
 async function rig(listedAgents: unknown[] = [], shellAllowed: boolean | Error = true) {
-  directory = await mkdtemp(join(tmpdir(), "herdr-shell-bind-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-shell-bind-"));
   const socket = join(directory, "herdr.sock");
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
   server = createServer((stream) => {

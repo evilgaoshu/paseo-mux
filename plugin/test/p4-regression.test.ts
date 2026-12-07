@@ -7,18 +7,18 @@ import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/s
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { createMuxProvider } from "../server/provider.js";
 import { BoundSessions } from "../server/bound-sessions.js";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import type { SubscriptionDescriptor, SubscriptionEventEnvelope, BackendSubscription } from "../server/backend/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { LaunchResult } from "../server/launch.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter, type FakeTranscriptEntry } from "./fake-harness.js";
 
 /**
  * P4 release regression: the P2.5 move / reconnect / reload / changed-session contracts, proven for all three ways
  * a session starts: import (persistence), create (launch) and bind (attach to a running agent).
  * Session-level tests (4A, 4B, /new) drive one MuxHarnessSession over a scripted world; provider-level tests (4C)
- * go through createMuxProvider and a real fake Herdr socket, the way Paseo reopens a chat after a reload.
+ * go through createMuxProvider and a real fake the backend socket, the way Paseo reopens a chat after a reload.
  */
 type Entry = "import" | "create" | "bind";
 const ALL: Entry[] = ["import", "create", "bind"];
@@ -76,7 +76,7 @@ class Sub {
   }
 }
 
-/** The Herdr side of one session test: the agent as Herdr lists it, its foreground process, the transcript, and outage switches. */
+/** The backend side of one session test: the agent as the backend lists it, its foreground process, the transcript, and outage switches. */
 class World {
   agent = makeAgent();
   extraAgents: AgentInfo[] = [];
@@ -138,7 +138,7 @@ async function start(entry: Entry) {
   await session.live.reconcile();
   return { world, events, session };
 }
-/** Wait for the observer to notice a lost event stream or an unreachable Herdr. */
+/** Wait for the observer to notice a lost event stream or an unreachable backend. */
 const disconnected = (session: MuxHarnessSession) => vi.waitFor(() => expect(session.state.connected).toBe(false));
 const connected = (session: MuxHarnessSession) => vi.waitFor(() => expect(session.state.connected).toBe(true));
 
@@ -221,7 +221,7 @@ describe.each(ALL)("4A pane moves: %s", (entry) => {
   });
 });
 
-describe.each(ALL)("4B Herdr restart / event loss: %s", (entry) => {
+describe.each(ALL)("4B the backend restart / event loss: %s", (entry) => {
   it("revalidates a move between agent.list and process_info without freezing or sending to the old pane", async () => {
     const { world, session } = await start(entry);
     world.moveDuringProcessRead = () => { world.agent.pane_id = "pane-moved"; world.moveDuringProcessRead = null; };
@@ -296,7 +296,7 @@ describe.each(ALL)("4B Herdr restart / event loss: %s", (entry) => {
     expect(world.delivered.filter((r) => r.method === "agent.start" || r.method === "workspace.create")).toEqual([]);
   });
 
-  it("Herdr unreachable never admits input, never marks the agent failed, and recovers when it is back", async () => {
+  it("The backend unreachable never admits input, never marks the agent failed, and recovers when it is back", async () => {
     const { world, events, session } = await start(entry);
     world.down = new Error("connect ECONNREFUSED");
     await session.prompt(prompt("raced")); // connectivity still looks fine; preflight must refuse
@@ -345,7 +345,7 @@ describe.each(ALL)("4B Herdr restart / event loss: %s", (entry) => {
     expect(persistenceOf(session.state.binding)).toEqual(before);
   });
 
-  it("a Herdr restart that no longer lists the agent leaves the chat read-only with its history", async () => {
+  it("a backend restart that no longer lists the agent leaves the chat read-only with its history", async () => {
     const { world, events, session } = await start(entry);
     const rows = timelineIds(events).length;
     world.gone = true;
@@ -385,7 +385,7 @@ describe.each(NEW_ONLY)("changed native session (/new): %s", (entry) => {
 
 // --- 4C: reload / refresh through the provider, reopening with the persistence last emitted -----------------
 
-let fake: FakeHerdr | undefined;
+let fake: FakeBackend | undefined;
 const connections: ProviderConnection[] = [];
 afterEach(async () => {
   for (const connection of connections.splice(0)) await connection.close();
@@ -394,7 +394,7 @@ afterEach(async () => {
 });
 
 async function providerRig(entry: Entry, options: { sessionRef?: boolean } = {}) {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   const store = new FakeTranscript();
   if (entry !== "create") store.set(HISTORY);
   const world = { agent: makeAgent(), pid: 77 };
@@ -429,7 +429,7 @@ async function providerRig(entry: Entry, options: { sessionRef?: boolean } = {})
       persistence: persistenceOf(bindingOf(world.agent, adapter)) });
     else if (how === "create") await connection.send({ type: "session.open", requestId, sessionId, config, history: "skip" });
     else await connection.send({ type: "session.open", requestId, sessionId, history: "skip",
-      config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "terminal", paneId: "pane" } } } });
+      config: { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "terminal", paneId: "pane" } } } });
   };
   const fresh = async (sessionId: string, entry: Entry) => {
     await open(sessionId, entry);
@@ -585,7 +585,7 @@ describe("4C create: reopening before the first transcript arrives", () => {
     const reopened = latestPersistence(rig.events, "second");
     const adapter = makeFakeAdapter();
     expect(parseBinding(reopened, adapter)).toEqual({ ...parseBinding(early, adapter), importTitled: true });
-    expect(rig.idsOf("second")).toEqual(["herdr-import-title:terminal"]);
+    expect(rig.idsOf("second")).toEqual(["mux-import-title:terminal"]);
     await rig.send("second", "m1", "hello");
     await vi.waitFor(() => expect(rig.events.some((event) => event.type === "session.prompt_result" && event.clientMessageId === "m1" && event.result.type === "failed")).toBe(true));
     expect(rig.prompts()).toEqual([]);

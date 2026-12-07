@@ -195,7 +195,7 @@ describe("rejection racing a status observation", () => {
 
   it("a working echo right after a rejected send starts no terminal turn (F2)", async () => {
     const { session, agent, events, hold } = await setup();
-    // The previous Paseo turn was stopped fast: its native end is consumed, so Herdr's late `working` is an echo.
+    // The previous Paseo turn was stopped fast: its native end is consumed, so the backend's late `working` is an echo.
     session.state.staleWorking = { endId: "old-end", echoed: false };
     const release = hold("Agent is busy");
     const pending = session.prompt(prompt("p1"));
@@ -221,7 +221,7 @@ describe("restored-prompt notice (F10)", () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); });
   afterEach(() => { vi.useRealTimers(); });
   const advance = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
-  /** Stop right after a prompt, then Herdr idles with no user entry: the early-abort path cancels and asks the adapter. */
+  /** Stop right after a prompt, then the backend idles with no user entry: the early-abort path cancels and asks the adapter. */
   async function abortEarly(discard?: (text: string) => Promise<RestoredPromptOutcome>) {
     const rig = await setup({ discard });
     await rig.session.prompt(prompt("p1"));

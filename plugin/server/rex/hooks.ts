@@ -10,7 +10,7 @@ const MAX_HOOK_BYTES = 64 * 1024;
 const ALLOWED_AGENTS = new Set(["claude", "codex", "agy", "pi"]);
 
 export interface RexHookStoreOptions {
-  /** Override `~/.local/state/paseo4herdr/rex-sessions` for deterministic tests. */
+  /** Override `~/.local/state/paseo-mux/rex-sessions` for deterministic tests. */
   hookStateDir?: string;
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
@@ -31,12 +31,12 @@ function expandTilde(value: string, home: string): string {
   return value;
 }
 
-/** Directory holding per-block Rex session hook JSON files (`~/.local/state/paseo4herdr/rex-sessions`). */
+/** Directory holding per-block Rex session hook JSON files (`~/.local/state/paseo-mux/rex-sessions`). */
 export function rexHookStateDir(opts: RexHookStoreOptions = {}): string {
   const home = opts.home ?? homedir();
   const env = opts.env ?? process.env;
   if (opts.hookStateDir) return resolve(home, expandTilde(opts.hookStateDir, home));
-  const envOverride = env.PASEO4HERDR_REX_STATE_DIR?.trim();
+  const envOverride = env.PASEO_MUX_REX_STATE_DIR?.trim();
   if (envOverride) return resolve(home, expandTilde(envOverride, home));
   const xdg = env.XDG_STATE_HOME?.trim();
   const stateRoot = xdg ? resolve(home, expandTilde(xdg, home)) : join(home, ".local", "state");
@@ -72,7 +72,7 @@ function sanitizeHookValue(kind: "id" | "path", raw: string): string | null {
 }
 
 /**
- * Read a lightweight `$REX_BLOCK` session hook file (`~/.local/state/paseo4herdr/rex-sessions/block-<uuid>.json`).
+ * Read a lightweight `$REX_BLOCK` session hook file (`~/.local/state/paseo-mux/rex-sessions/block-<uuid>.json`).
  * Strictly rejects symlinks, oversized files, mismatched block IDs, and malformed values.
  */
 export async function readRexSessionHook(

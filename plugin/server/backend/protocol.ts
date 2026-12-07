@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 /**
- * Herdr JSON wire schemas (herdr/src/api/schema/*.rs, tagged by `type` in
+ * The backend JSON wire schemas (herdr/src/api/schema/*.rs, tagged by `type` in
  * snake_case; responses carry `{id, result:{type,...}}` or `{id, error}`).
  *
  * Two event naming shapes exist on the wire (IMPLEMENTATION.md finding 3):
@@ -62,7 +62,7 @@ export const PaneInfoSchema = z.object({
   workspace_id: z.string(),
   tab_id: z.string(),
   focused: z.boolean(),
-  /** 1-based pane number within its tab, when this Herdr sends one. */
+  /** 1-based pane number within its tab, when this backend sends one. */
   number: z.number().int().nullish(),
   cwd: z.string().nullish(),
   foreground_cwd: z.string().nullish(),
@@ -296,7 +296,7 @@ export const subscriptionEventSchema = z.union([
 ]);
 export type SubscriptionEvent = z.infer<typeof subscriptionEventSchema>;
 
-export interface HerdrResult {
+export interface MuxResult {
   type: string;
   [key: string]: unknown;
 }

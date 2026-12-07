@@ -111,7 +111,7 @@ export interface RexClientOptions {
   execRex?: RexExecFn;
   /** Injectable streaming event spawner for offline tests. */
   spawnRex?: RexSpawnFn;
-  /** Override `~/.local/state/paseo4herdr/rex-sessions` for `$REX_BLOCK` hooks. */
+  /** Override `~/.local/state/paseo-mux/rex-sessions` for `$REX_BLOCK` hooks. */
   hookStateDir?: string;
   /** Override home directory for tests. */
   home?: string;
@@ -255,7 +255,7 @@ export function parseRexFileUrl(raw: string | null | undefined): string | null {
   return null;
 }
 
-/** Map Rex OSC 7501 `program_status` record to Herdr `AgentStatus`. */
+/** Map Rex OSC 7501 `program_status` record to the backend `AgentStatus`. */
 export function mapRexProgramStatus(status: RexProgramStatus | null | undefined): AgentStatus {
   const state = status?.state?.trim().toLowerCase();
   if (state === "blocked") return "blocked";
@@ -266,7 +266,7 @@ export function mapRexProgramStatus(status: RexProgramStatus | null | undefined)
   return "unknown";
 }
 
-/** Translate Herdr key names to Superlogical Rex `send-key` syntax. */
+/** Translate the backend key names to Superlogical Rex `send-key` syntax. */
 export function mapRexKeyName(key: string): string {
   const raw = key.trim();
   if (!raw) return raw;
@@ -631,7 +631,7 @@ export class RexClient implements PaneBackend {
     }
   }
 
-  /** Herdr-compatible version/health probe. Throws `rex_unavailable` if Rex is not installed or stopped. */
+  /** The backend-compatible version/health probe. Throws `rex_unavailable` if Rex is not installed or stopped. */
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.rexStatus(options);
     if (!status.installed || !status.running) {

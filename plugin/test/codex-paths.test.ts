@@ -15,7 +15,7 @@ import { openCodexTranscript, resolveCodexTranscript } from "../server/harness/c
 const dirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "paseo4herdr-codex-paths-"));
+  const dir = await mkdtemp(join(tmpdir(), "paseo-mux-codex-paths-"));
   dirs.push(dir);
   return dir;
 }

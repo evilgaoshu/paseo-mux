@@ -29,7 +29,7 @@ export interface PromptExpectation {
   terminalId: string;
   /** The bound native session the reply must name; null (pane-bound sessions) accepts whatever ref the agent reports. */
   sessionRef: AgentSessionRef | null;
-  /** Whether the reply's Herdr `agent` kind belongs to the bound adapter. */
+  /** Whether the backend's `agent` kind in the reply belongs to the bound adapter. */
   accepts(kind: string | null | undefined): boolean;
 }
 
@@ -172,7 +172,7 @@ export class PromptController {
         if (agent.agent_status === "blocked") {
           return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.");
         }
-        // Status evidence: the pane's screen is not a native turn state, so only Herdr's own idle/done gates input.
+        // Status evidence: the pane's screen is not a native turn state, so only the backend's own idle/done gates input.
         const nativeBusy = session.adapter.turnEvidence === "transcript" && snapshot !== null && snapshot.turnState !== "idle";
         if (state.tracker.activeTurn || (agent.agent_status !== "idle" && agent.agent_status !== "done") || nativeBusy) {
           return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal");
@@ -312,7 +312,7 @@ export class PromptController {
       if (!session.current(generation)) return;
       if (outcome.type === "rejected") {
         // A definite rejection starts no terminal turn here: the tracker cannot see the stale-`working` echo guard, so
-        // the reconcile below lets Herdr's real status decide whether the pane is busy with someone else's work.
+        // the reconcile below lets the backend's real status decide whether the pane is busy with someone else's work.
         state.tracker.rejectPending(outcome.message, { startTerminalTurn: false });
         state.workingSeen = false;
         state.pending = null;
@@ -350,7 +350,7 @@ export class PromptController {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected || !stoppable()) { done(); return; }
       if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
-        // Paseo never learned whether the prompt arrived, and Herdr shows the pane idle: send no key (a bare ctrl+c
+        // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
         // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
         if (agent.agent_status === "idle" || agent.agent_status === "done") {
           if (state.tracker.cancelUncertain("Stopped. Paseo could not confirm delivery; nothing was resent.")) {

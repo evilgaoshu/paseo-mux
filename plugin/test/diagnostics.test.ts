@@ -7,17 +7,17 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { herdrDiagnosticsRpc, diagnosticsSchema } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, diagnosticsSchema } from "../shared/rpc.js";
 import { diagnosticsText } from "../client/helpers.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
-let fake: FakeHerdr;
+let fake: FakeBackend;
 let dir: string;
-beforeEach(async () => { fake = await FakeHerdr.create(); dir = await mkdtemp(join(tmpdir(), "diag-test-")); });
+beforeEach(async () => { fake = await FakeBackend.create(); dir = await mkdtemp(join(tmpdir(), "diag-test-")); });
 afterEach(async () => { await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
-const TOP_KEYS = ["agents", "companion", "counts", "herdr", "piEnabled", "pluginVersion"];
-const RPC_TOP_KEYS = ["agents", "companion", "companions", "counts", "enabledHarnesses", "herdr", "paseoUsageGuard", "piEnabled", "pluginVersion"];
+const TOP_KEYS = ["agents", "backend", "companion", "counts", "piEnabled", "pluginVersion"];
+const RPC_TOP_KEYS = ["agents", "backend", "companion", "companions", "counts", "enabledHarnesses", "paseoUsageGuard", "piEnabled", "pluginVersion"];
 
 const safeGuard = (configPath: string) => ({ configPath, usageEnabled: false as const, safe: true, warning: null });
 
@@ -29,13 +29,13 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
     readSettings: async () => ({ piEnabled: true }),
     connect: async () => ({ version: "0.9.3" }),
     harnesses: [piAdapter],
-    companionStatus: async () => ({ state: "missing", path: join(dir, "paseo4herdr-pi-input.ts") }),
+    companionStatus: async () => ({ state: "missing", path: join(dir, "paseo-mux-pi-input.ts") }),
     paseoUsageGuard: async () => safeGuard(join(dir, ".paseo", "config.json")),
     env: { PATH: "/nonexistent", ANTHROPIC_API_KEY: "sk-super-secret-env-value" },
     ...overrides,
   });
   return (paseo: unknown = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } }) =>
-    handlers.get(herdrDiagnosticsRpc.name)!({}, { paseo });
+    handlers.get(muxDiagnosticsRpc.name)!({}, { paseo });
 }
 
 const agentRow = (id: string, kind: string | null) => ({
@@ -48,7 +48,7 @@ it("plugin version constant matches package.json", async () => {
   expect(PLUGIN_VERSION).toBe(pkg.version);
 });
 
-it("herdr.diagnostics returns the bug-report shape with backend version, companion, usage guard and per-agent readiness", async () => {
+it("mux.diagnostics returns the bug-report shape with backend version, companion, usage guard and per-agent readiness", async () => {
   fake.reply("agent.list", { type: "agent_list", agents: [agentRow("p1", "pi"), agentRow("p2", "claude")] });
   fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: null, foreground_processes: [] } });
   const result = diagnosticsSchema.parse(await setup()());
@@ -57,16 +57,16 @@ it("herdr.diagnostics returns the bug-report shape with backend version, compani
     pluginVersion: PLUGIN_VERSION,
     piEnabled: true,
     enabledHarnesses: { pi: true },
-    herdr: { connected: true, version: "0.9.3", error: null },
-    companion: { state: "missing", path: join(dir, "paseo4herdr-pi-input.ts") },
-    companions: { pi: { state: "missing", path: join(dir, "paseo4herdr-pi-input.ts") } },
+    backend: { connected: true, version: "0.9.3", error: null },
+    companion: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") },
+    companions: { pi: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") } },
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
     agents: [{ paneId: "p1", inputReady: null }, { paneId: "p2", inputReady: null }],
     counts: { agents: 2, inputReady: 0, readOnly: 0, unknown: 2 },
   });
 });
 
-it("herdr.diagnostics reports input readiness and counts for an Pi agent", async () => {
+it("mux.diagnostics reports input readiness and counts for an Pi agent", async () => {
   fake.reply("agent.list", { type: "agent_list", agents: [agentRow("p1", "pi")] });
   fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: 41, foreground_processes: [{ pid: 41, name: "pi" }] } });
   const reachable = async (ready: boolean) => (await setup({ harnesses: [{ ...piAdapter, inputReachable: async () => ready }] })());
@@ -74,21 +74,21 @@ it("herdr.diagnostics reports input readiness and counts for an Pi agent", async
   expect(await reachable(false)).toMatchObject({ agents: [{ paneId: "p1", inputReady: false }], counts: { agents: 1, inputReady: 0, readOnly: 1, unknown: 0 } });
 });
 
-it("herdr.diagnostics never leaks prompts, titles, folders, agent names or env values", async () => {
+it("mux.diagnostics never leaks prompts, titles, folders, agent names or env values", async () => {
   fake.reply("agent.list", { type: "agent_list", agents: [agentRow("p1", "pi")] });
   const text = JSON.stringify(await setup()());
   for (const secret of ["SECRET PRPiT", "payroll", "/home/alice", "secretname", "sk-super-secret-env-value", "not shown", "t-p1"]) expect(text).not.toContain(secret);
 });
 
-it("herdr.diagnostics still answers when Herdr is unavailable", async () => {
-  const result = await setup({ connect: async () => { throw new Error(`Herdr is not running at ${fake.socketPath}`); } })();
+it("mux.diagnostics still answers when no backend is reachable", async () => {
+  const result = await setup({ connect: async () => { throw new Error(`The backend is not running at ${fake.socketPath}`); } })();
   expect(diagnosticsSchema.parse(result)).toMatchObject({
-    herdr: { connected: false, version: null, error: `Herdr is not running at ${fake.socketPath}` },
+    backend: { connected: false, version: null, error: `The backend is not running at ${fake.socketPath}` },
     agents: [], counts: { agents: 0, inputReady: 0, readOnly: 0, unknown: 0 },
   });
 });
 
-it("herdr.diagnostics reports a failed companion check as unknown without a path", async () => {
+it("mux.diagnostics reports a failed companion check as unknown without a path", async () => {
   fake.reply("agent.list", { type: "agent_list", agents: [] });
   const result = await setup({ companionStatus: async () => { throw new Error("EACCES: /secret/dir"); } })();
   expect(result.companion).toEqual({ state: "unknown" });
@@ -100,7 +100,7 @@ it("buildDiagnostics copies allowlisted fields only, counts readiness and bounds
     pluginVersion: "9.9.9",
     target: { socketPath: "/s-secret", apiToken: "tok-secret" },
     piEnabled: false,
-    herdr: { connected: false, version: null, error: "x".repeat(1000), env: { KEY: "v-secret" } },
+    backend: { connected: false, version: null, error: "x".repeat(1000), env: { KEY: "v-secret" } },
     companion: { state: "outdated", path: "/e/x.ts", contents: "file-secret" },
     agents: [
       { paneId: "a", inputReady: true, prompt: "prompt-secret", cwd: "/cwd-secret", env: { K: "env-secret" } },
@@ -111,74 +111,74 @@ it("buildDiagnostics copies allowlisted fields only, counts readiness and bounds
   } as unknown as DiagnosticsInput;
   const out = buildDiagnostics(input);
   expect(Object.keys(out).sort()).toEqual(TOP_KEYS);
-  expect(Object.keys(out.herdr).sort()).toEqual(["connected", "error", "version"]);
+  expect(Object.keys(out.backend).sort()).toEqual(["connected", "error", "version"]);
   expect(Object.keys(out.companion).sort()).toEqual(["path", "state"]);
   expect(out.agents.map((a) => Object.keys(a).sort())).toEqual([["inputReady", "paneId"], ["inputReady", "paneId"], ["inputReady", "paneId"]]);
   expect(out.counts).toEqual({ agents: 3, inputReady: 1, readOnly: 1, unknown: 1 });
-  expect(out.herdr.error).toHaveLength(300);
+  expect(out.backend.error).toHaveLength(300);
   expect(JSON.stringify(out)).not.toMatch(/secret/);
 });
 
 const homeInput = (over: Partial<DiagnosticsInput>): DiagnosticsInput => ({
-  pluginVersion: "1", piEnabled: true, herdr: { connected: true, version: null, error: null }, companion: { state: "current" }, agents: [], home: "/Users/bob", ...over,
+  pluginVersion: "1", piEnabled: true, backend: { connected: true, version: null, error: null }, companion: { state: "current" }, agents: [], home: "/Users/bob", ...over,
 });
 
 it("buildDiagnostics shows a path under the home directory as ~/..., in the socket, companion path and error text", () => {
   const out = buildDiagnostics(homeInput({
-    companion: { state: "missing", path: "/Users/bob/.pi/agent/extensions/paseo4herdr-pi-input.ts" },
-    herdr: { connected: false, version: null, error: "Herdr is not running at /Users/bob/.config/herdr/herdr.sock (ENOENT /Users/bob/.config/herdr/herdr.sock)" },
+    companion: { state: "missing", path: "/Users/bob/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+    backend: { connected: false, version: null, error: "The backend is not running at /Users/bob/.config/herdr/herdr.sock (ENOENT /Users/bob/.config/herdr/herdr.sock)" },
   }));
-  expect(out.companion.path).toBe("~/.pi/agent/extensions/paseo4herdr-pi-input.ts");
-  expect(out.herdr.error).toBe("Herdr is not running at ~/.config/herdr/herdr.sock (ENOENT ~/.config/herdr/herdr.sock)");
+  expect(out.companion.path).toBe("~/.pi/agent/extensions/paseo-mux-pi-input.ts");
+  expect(out.backend.error).toBe("The backend is not running at ~/.config/herdr/herdr.sock (ENOENT ~/.config/herdr/herdr.sock)");
   expect(JSON.stringify(out)).not.toContain("bob");
 });
 
 it("buildDiagnostics also abbreviates the home directory itself and one that ends the text or is quoted", () => {
   const out = buildDiagnostics(homeInput({
     companion: { state: "missing", path: "/Users/bob" },
-    herdr: { connected: false, version: null, error: "cannot read '/Users/bob': denied; tried /Users/bob" },
+    backend: { connected: false, version: null, error: "cannot read '/Users/bob': denied; tried /Users/bob" },
   }));
   expect(out.companion.path).toBe("~");
-  expect(out.herdr.error).toBe("cannot read '~': denied; tried ~");
+  expect(out.backend.error).toBe("cannot read '~': denied; tried ~");
 });
 
 it("buildDiagnostics leaves paths outside the home directory alone", () => {
   const out = buildDiagnostics(homeInput({
     companion: { state: "missing", path: "/opt/Users/bob/x.ts" },
-    herdr: { connected: false, version: null, error: "no socket at /tmp/herdr.sock" },
+    backend: { connected: false, version: null, error: "no socket at /tmp/herdr.sock" },
   }));
   expect(out.companion.path).toBe("/opt/Users/bob/x.ts");
-  expect(out.herdr.error).toBe("no socket at /tmp/herdr.sock");
+  expect(out.backend.error).toBe("no socket at /tmp/herdr.sock");
 });
 
 it("buildDiagnostics only abbreviates on a path-segment boundary", () => {
   const out = buildDiagnostics(homeInput({
     companion: { state: "missing", path: "/Users/bob.old/x.ts" },
-    herdr: { connected: false, version: null, error: "at /Users/bobby/a and /Users/bob/b" },
+    backend: { connected: false, version: null, error: "at /Users/bobby/a and /Users/bob/b" },
   }));
   expect(out.companion.path).toBe("/Users/bob.old/x.ts");
-  expect(out.herdr.error).toBe("at /Users/bobby/a and ~/b");
+  expect(out.backend.error).toBe("at /Users/bobby/a and ~/b");
 });
 
 it("buildDiagnostics abbreviates the bare home directory before } > | a sentence full stop, and leaves case and file:// forms alone", () => {
   const out = buildDiagnostics(homeInput({
-    herdr: { connected: false, version: null, error: "{path:/Users/bob} <cwd=/Users/bob> a|/Users/bob|b see /Users/bob. next /Users/bob.old /users/bob file:///Users/bob/x" },
+    backend: { connected: false, version: null, error: "{path:/Users/bob} <cwd=/Users/bob> a|/Users/bob|b see /Users/bob. next /Users/bob.old /users/bob file:///Users/bob/x" },
   }));
-  expect(out.herdr.error).toBe("{path:~} <cwd=~> a|~|b see ~. next /Users/bob.old /users/bob file:///Users/bob/x");
+  expect(out.backend.error).toBe("{path:~} <cwd=~> a|~|b see ~. next /Users/bob.old /users/bob file:///Users/bob/x");
 });
 
 it("buildDiagnostics abbreviates the home directory before cutting the error text, and a trailing-slash home still matches", () => {
   const out = buildDiagnostics(homeInput({
     home: "/Users/bob/",
-    herdr: { connected: false, version: null, error: `${"x".repeat(290)} /Users/bob/.config/herdr.sock` },
+    backend: { connected: false, version: null, error: `${"x".repeat(290)} /Users/bob/.config/herdr.sock` },
   }));
-  expect(out.herdr.error).not.toContain("/Users");
-  expect(out.herdr.error).toBe(`${"x".repeat(290)} ~/.config`);
+  expect(out.backend.error).not.toContain("/Users");
+  expect(out.backend.error).toBe(`${"x".repeat(290)} ~/.config`);
 });
 
 it("buildDiagnostics abbreviates paseoUsageGuard.configPath and companions paths and strips unknown fields", () => {
   const out = buildDiagnostics(homeInput({
-    companions: { pi: { state: "outdated", path: "/Users/bob/.pi/agent/extensions/paseo4herdr-pi-input.ts" } },
+    companions: { pi: { state: "outdated", path: "/Users/bob/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
     paseoUsageGuard: {
       configPath: "/Users/bob/.paseo/config.json",
       usageEnabled: "default",
@@ -187,7 +187,7 @@ it("buildDiagnostics abbreviates paseoUsageGuard.configPath and companions paths
       ...({ secretToken: "oauth-secret" } as object),
     },
   }));
-  expect(out.companions).toEqual({ pi: { state: "outdated", path: "~/.pi/agent/extensions/paseo4herdr-pi-input.ts" } });
+  expect(out.companions).toEqual({ pi: { state: "outdated", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } });
   expect(out.paseoUsageGuard).toEqual({
     configPath: "~/.paseo/config.json",
     usageEnabled: "default",
@@ -199,7 +199,7 @@ it("buildDiagnostics abbreviates paseoUsageGuard.configPath and companions paths
 });
 
 it("diagnosticsText is pretty-printed JSON that round-trips", () => {
-  const d = buildDiagnostics({ pluginVersion: "1", piEnabled: true, herdr: { connected: true, version: "0.9.3", error: null }, companion: { state: "current" }, agents: [] });
+  const d = buildDiagnostics({ pluginVersion: "1", piEnabled: true, backend: { connected: true, version: "0.9.3", error: null }, companion: { state: "current" }, agents: [] });
   const text = diagnosticsText(d);
   expect(text).toContain("\n  \"pluginVersion\": \"1\"");
   expect(JSON.parse(text)).toEqual(d);

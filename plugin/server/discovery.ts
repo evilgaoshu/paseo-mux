@@ -66,7 +66,7 @@ export async function discoverSessions(
             reader.close();
           }
         }
-        // Same naming as the plugin's Herdr screen, so the user can match rows across the two.
+        // Same naming as the plugin's Mux screen, so the user can match rows across the two.
         // Skip live terminal titles on plain shell panes so preexec commands are not exposed as chat titles.
         const title = chatTitle({ terminalTitle: agent.agent ? (agent.terminal_title_stripped ?? agent.terminal_title) : undefined, transcriptTitle,
           agentName: agent.name, harnessLabel: adapter.label, paneId: agent.pane_id });

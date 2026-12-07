@@ -139,7 +139,7 @@ export class ApprovalController {
     await this.pollSerial();
   }
 
-  /** Every Herdr status observation (also repeated ones). */
+  /** Every the backend status observation (also repeated ones). */
   observeStatus(status: string): void {
     if (this.enabled === "off" || this.closed) return;
     const blocked = status === "blocked";
@@ -276,7 +276,7 @@ export class ApprovalController {
         options: item.options.map((option) => ({ label: option.label, ...(option.description ? { description: option.description } : {}) })),
         multiSelect: item.multi, allowOther: true, allowEmpty: item.multi, dismissLabel: "Chat instead",
       })) },
-      metadata: { herdr: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
+      metadata: { mux: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
     };
     return { request, headers };
   }
@@ -293,7 +293,7 @@ export class ApprovalController {
         { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
         { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
       ],
-      metadata: { herdr: { kind: "tool", ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}) } },
+      metadata: { mux: { kind: "tool", ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}) } },
     };
   }
 
@@ -369,12 +369,12 @@ export class ApprovalController {
   // ---- outcomes decided away from this Paseo click ----------------------------------------------------------------
 
   private responseFor(card: Card, record: DecisionRecord): ProviderPermissionResponse {
-    const herdr = { outcome: record.outcome, source: record.source };
+    const mux = { outcome: record.outcome, source: record.source };
     switch (record.outcome) {
       case "approved": return { behavior: "allow", selectedActionId: "allow" };
       case "denied": return { behavior: "deny", selectedActionId: "deny", message: "Denied in the terminal" };
       case "cancelled": return { behavior: "deny", message: "Cancelled in the terminal", interrupt: true };
-      case "chat": return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers: {}, herdr } };
+      case "chat": return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers: {}, mux } };
       case "answered":
       case "timed_out": {
         const answers: Record<string, string> = {};
@@ -385,7 +385,7 @@ export class ApprovalController {
           const parts = [...answer.selectedOptions, ...(answer.customInput ? [answer.customInput] : [])];
           answers[card.headers[index]] = questions[index].multi ? parts.join(", ") : (answer.customInput ?? answer.selectedOptions.join(", "));
         }
-        return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers, herdr } };
+        return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers, mux } };
       }
     }
   }

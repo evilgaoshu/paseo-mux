@@ -7,7 +7,7 @@ import type { TranscriptLineFolder, TranscriptRead, TranscriptSummary } from "./
 export type { TranscriptLineFolder, TranscriptRead, TranscriptSummary };
 
 /**
- * Facts the overview shows per agent beyond what Herdr reports: a cached summary of the session file, the newest-activity
+ * Facts the overview shows per agent beyond what the backend reports: a cached summary of the session file, the newest-activity
  * pick, the prompt-cache estimate, and "when did the state change" stamps taken by a poll loop. Nothing here invents a
  * time: a fact it can't find is null.
  */
@@ -419,7 +419,7 @@ export interface StateStamp {
 /**
  * Remembers when each agent's status or `state_change_seq` last changed, as seen by a server-side poll loop (the overview
  * RPC only runs while a client is watching, so it can't be the one that stamps). Stamps live in memory and are lost on a
- * restart: the first sight of an agent is stamped `exact: false`. A drop in the sequence counts as a change, because Herdr
+ * restart: the first sight of an agent is stamped `exact: false`. A drop in the sequence counts as a change, because the backend
  * resets it when it restarts. Accurate only to the poll interval.
  */
 export class StateStamper {

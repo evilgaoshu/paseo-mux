@@ -35,7 +35,7 @@ function resolveDir(configured: string | undefined, fallback: string, home: stri
   return trimmed ? resolve(home, expandTilde(trimmed, home)) : fallback;
 }
 
-/** Base state directory (`~/.local/state/paseo4herdr`, honoring `XDG_STATE_HOME`). */
+/** Base state directory (`~/.local/state/paseo-mux`, honoring `XDG_STATE_HOME`). */
 export function pluginStateBase(host?: HarnessHostContext): string {
   const home = host?.home ?? homedir();
   const env = host?.env ?? process.env;
@@ -134,7 +134,7 @@ async function writeSafeJsonFile(filePath: string, data: unknown): Promise<void>
 }
 
 /**
- * Passively read Claude Code's local `statusLine`-populated quota cache (`~/.local/state/paseo4herdr/claude-quota.json`).
+ * Passively read Claude Code's local `statusLine`-populated quota cache (`~/.local/state/paseo-mux/claude-quota.json`).
  * Zero network calls, zero OAuth reads; rejects symlinks and drops expired windows.
  */
 export async function readClaudeQuotaCache(
@@ -163,8 +163,8 @@ export async function readClaudeQuotaCache(
 }
 
 /**
- * Passively read Antigravity's locally cached quota (`~/.local/state/paseo4herdr/agy-quota.json`),
- * populated ONLY when the user explicitly clicks manual refresh (`herdr.quota.refreshAgy`).
+ * Passively read Antigravity's locally cached quota (`~/.local/state/paseo-mux/agy-quota.json`),
+ * populated ONLY when the user explicitly clicks manual refresh (`mux.quota.refreshAgy`).
  */
 export async function readAgyQuotaCache(
   host?: HarnessHostContext,

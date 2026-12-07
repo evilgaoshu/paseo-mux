@@ -17,7 +17,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const TINY_PNG_B64 =
@@ -152,7 +152,7 @@ describe("prompt.image session integration & shell rejection", () => {
         },
       });
       expect(submitted).toHaveLength(1);
-      expect(submitted[0]).toMatch(/^\[Attached image: .*\/paseo4herdr\/attachments\/[0-9a-f-]+\.png\]$/);
+      expect(submitted[0]).toMatch(/^\[Attached image: .*\/paseo-mux\/attachments\/[0-9a-f-]+\.png\]$/);
       const match = /\[Attached image: (.+)\]/.exec(submitted[0]!);
       expect(match).not.toBeNull();
       expect((await fs.lstat(match![1]!)).mode & 0o777).toBe(0o600);
@@ -185,7 +185,7 @@ describe("prompt.image session integration & shell rejection", () => {
     });
     const failed = events.find((e) => e.type === "session.prompt_result");
     expect(failed).toMatchObject({ result: { type: "failed", error: { message: expect.stringMatching(/not supported for shell/i) } } });
-    await expect(fs.lstat(path.join(stateDir, "paseo4herdr", "attachments"))).rejects.toThrow();
+    await expect(fs.lstat(path.join(stateDir, "paseo-mux", "attachments"))).rejects.toThrow();
     session.close();
   });
 });
@@ -234,7 +234,7 @@ describe("transcript-mode idle-settle safety valve", () => {
 
 describe("Paseo listDraftControls probe guard", () => {
   it("answers session.open without PASEO_AGENT_ID as an empty probe session without invoking launch()", async () => {
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     const launch = vi.fn(async () => {
       throw new Error("launch must NOT be called for draft-controls probe");
     });

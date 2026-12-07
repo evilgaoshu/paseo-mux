@@ -30,7 +30,7 @@ export interface SessionDeps {
   /** Claim a validated terminal, releasing the previous terminal after a move. */
   claimPane?: (terminalId: string) => boolean;
   /**
-   * New-work routing: whether Herdr `agent` kind `kind` routes to this session's adapter (`resolver.select(kind) === adapter`).
+   * New-work routing: whether the backend `agent` kind `kind` routes to this session's adapter (`resolver.select(kind) === adapter`).
    * Checked on the first validation of a binding (no occupant yet), so a pane detected as a specific kind
    * after it was listed is not driven by the fallback adapter. Absent = not checked.
    */
@@ -66,7 +66,7 @@ export interface SessionDeps {
 }
 /**
  * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
- * (plugin-provider.ts:1116, agent-manager.ts:1320). The client calls `herdr.chat.ready` once its create
+ * (plugin-provider.ts:1116, agent-manager.ts:1320). The client calls `mux.chat.ready` once its create
  * resolves (so Paseo is listening), which flushes; this fallback covers a client that never does.
  */
 export const BIND_HISTORY_FALLBACK_MS = 5000;
@@ -95,11 +95,11 @@ export interface SessionState {
   /** Accepted mid-turn steers awaiting transcript echo correlation to prevent duplicate user bubbles. */
   pendingSteers: Array<{ clientMessageId: string; text: string; previousUserIds: Set<string> }>;
   turnBaselineEndId: string | null;
-  /** Herdr reported `working`/`blocked` while the current Paseo turn was open. */
+  /** The backend reported `working`/`blocked` while the current Paseo turn was open. */
   workingSeen: boolean;
   /**
-   * Set when the transcript ended a Paseo turn before Herdr ever reported it working (a Stop that aborts the turn
-   * within milliseconds). Herdr's late `working` for that finished turn must not open a new turn: its end is already
+   * Set when the transcript ended a Paseo turn before the backend ever reported it working (a Stop that aborts the turn
+   * within milliseconds). The backend's late `working` for that finished turn must not open a new turn: its end is already
    * consumed, so a phantom turn could never end.
    */
   staleWorking: { endId: string | undefined; echoed: boolean } | null;
@@ -162,9 +162,9 @@ export class MuxHarnessSession {
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
   paseoAgentId: string | null = null;
   /**
-   * A shell binding has no Herdr agent status: its status and counters are derived from the foreground process.
+   * A shell binding has no backend agent status: its status and counters are derived from the foreground process.
    * `seq` moves on every working/idle change and `completion` on every return to the shell, so the turn tracker reads
-   * them like Herdr's own counters.
+   * them like the backend's own counters.
    */
   private shellTrack: { status: "idle" | "working" | null; seq: number; completion: number } = { status: null, seq: 0, completion: 0 };
   /**
@@ -204,7 +204,7 @@ export class MuxHarnessSession {
     this.approvals = new ApprovalController(this);
   }
   get adapter(): HarnessAdapter { return this.deps.adapter; }
-  /** True for native-ref adapters whose Herdr `agent_session` may arrive lazily after launch (e.g. on turn 1). */
+  /** True for native-ref adapters whose backend `agent_session` may arrive lazily after launch (e.g. on turn 1). */
   get lazySessionRef(): boolean { return this.adapter.binding === "native-ref" && this.adapter.sessionRefTiming === "lazy"; }
   get signal(): AbortSignal { return this.controller.signal; }
   get isAborted(): boolean { return this.signal.aborted; }
@@ -530,7 +530,7 @@ export class MuxHarnessSession {
       harnessLabel: this.adapter.label,
       paneId: agent?.pane_id,
     });
-    return { type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-import-title:${terminalId}`, type: "user_message",
+    return { type: "timeline.item", sessionId: this.sessionId, item: { id: `mux-import-title:${terminalId}`, type: "user_message",
       text: `${title}\n(Title added by the Mux plugin on import. Nothing was sent to the pane.)` } };
   }
 
@@ -540,7 +540,7 @@ export class MuxHarnessSession {
    */
   refusePrompt(clientMessageId: string, message: string): void {
     this.flushHistory();
-    this.emit({ type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-refused:${clientMessageId}`, type: "error", message } });
+    this.emit({ type: "timeline.item", sessionId: this.sessionId, item: { id: `mux-refused:${clientMessageId}`, type: "error", message } });
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "completed" } });
   }
 
@@ -684,7 +684,7 @@ export class MuxHarnessSession {
   /** True while the last validation could not read the plugin setting: shell input is refused, but it was not turned off and no opt-in was forgotten. */
   shellSettingUnreadable = false;
 
-  /** True when this chat's flag was turned off through `herdr.chat.allow-shell` while it was closed (the plugin setting may still be on). */
+  /** True when this chat's flag was turned off through `mux.chat.allow-shell` while it was closed (the plugin setting may still be on). */
   private chatShellRevoked(): boolean {
     const agentId = this.paseoAgentId;
     return Boolean(agentId && this.deps.shellRevoked?.(agentId));
@@ -799,7 +799,7 @@ export class MuxHarnessSession {
     const process = result.process_info;
     const pid = process.foreground_process_group_id;
     if (process.pane_id !== agent.pane_id) {
-      // Herdr resolves an old pane id to its new location after a move. The move
+      // The backend resolves an old pane id to its new location after a move. The move
       // can happen between agent.list and process_info; re-read both identities
       // instead of treating an alias response as a replaced process.
       if (!moveRetry) return this.validateAgent(true, seq);
@@ -852,7 +852,7 @@ export class MuxHarnessSession {
   }
 
   /**
-   * Validation of a shell binding. The occupant is the shell itself (pid = Herdr's `shell_pid`, start time from `ps`):
+   * Validation of a shell binding. The occupant is the shell itself (pid = the backend's `shell_pid`, start time from `ps`):
    * the shell exiting, being replaced by another program or by another process freezes it. Idle = the shell owns the foreground;
    * working = a child owns it. Anything unreadable is `unknown`, which rejects prompts and ends nothing.
    */
@@ -867,7 +867,7 @@ export class MuxHarnessSession {
     if (previous && (previous.pid !== shellPid || previous.tty !== (process.tty ?? null))) {
       return replaced("The pane's shell process changed; no input will be sent to the replacement.");
     }
-    // `idle` needs `ps` to agree that the shell is alone in its group; it also sees the root processes Herdr hides.
+    // `idle` needs `ps` to agree that the shell is alone in its group; it also sees the root processes the backend hides.
     const foreground = known ?? await checkedShellForeground(shell, process);
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     if (foreground === "exec") return replaced("The shell's process now runs another program; no input will be sent to it.");

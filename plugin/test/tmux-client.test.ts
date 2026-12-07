@@ -280,7 +280,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       args: ["resume", "sess'id"],
     });
     const launchCmdCall = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
-    expect(launchCmdCall?.[5]).toBe("PASEO4HERDR_TMUX_PANE='%2' 'codex' 'resume' 'sess'\\''id'");
+    expect(launchCmdCall?.[5]).toBe("PASEO_MUX_TMUX_PANE='%2' 'codex' 'resume' 'sess'\\''id'");
 
     // Read pane strips ANSI by default
     const read = PaneReadResultSchema.parse(
@@ -326,7 +326,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(afterInstall.integrations.every((i) => i.state === "current")).toBe(true);
 
     // Verify HERDR_ENV=1 guard & TMUX_PANE guard in installed script
-    const claudeScript = await readFile(join(fakeHome, ".claude", "hooks", "paseo4herdr-tmux-session.sh"), "utf8");
+    const claudeScript = await readFile(join(fakeHome, ".claude", "hooks", "paseo-mux-tmux-session.sh"), "utf8");
     expect(claudeScript).toContain('HERDR_ENV:-}" != "1"');
     expect(claudeScript).toContain("TMUX_PANE");
 
@@ -541,6 +541,6 @@ describe("TmuxClient (mocked tmux runner)", () => {
       workspaceId: "tmux:ws:$9",
       cwd: "/repo",
     });
-    expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO4HERDR_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
+    expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO_MUX_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
   });
 });

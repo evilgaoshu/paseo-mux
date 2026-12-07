@@ -4,14 +4,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const bound = (terminalId = "term-live", extra: Record<string, unknown> = {}): ProviderSessionConfig =>
-  ({ ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId, paneId: "pane-live", ...extra } } });
+  ({ ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId, paneId: "pane-live", ...extra } } });
 let server: Server | undefined;
 let directory: string | undefined;
 const connections: ProviderConnection[] = [];
@@ -30,7 +30,7 @@ const liveAgent = (overrides: Record<string, unknown> = {}) => ({ terminal_id: "
   state_change_seq: 0, completion_seq: null, revision: 0, ...overrides });
 
 async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled?: () => Promise<boolean>; delay?: number; boundSessions?: BoundSessions } = {}) {
-  directory = await mkdtemp(join(tmpdir(), "herdr-bind-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-bind-"));
   const socket = join(directory, "herdr.sock");
   const agents = options.agents ?? [liveAgent()];
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -122,8 +122,8 @@ it("refuses an agent that is gone, one of another kind, and a malformed option, 
   expect(await failure("gone")).toBe("The agent in terminal term-missing is no longer running");
   await open("b", "kind", bound("term-other"));
   expect(await failure("kind")).toBe("The agent in terminal term-other is not a Fake agent");
-  await open("c", "bad", { ...config, providerOptions: { [HERDR_BIND_OPTION]: { paneId: "p" } } });
-  expect(await failure("bad")).toBe("Invalid herdrBind option: expected { terminalId, paneId? }");
+  await open("c", "bad", { ...config, providerOptions: { [MUX_BIND_OPTION]: { paneId: "p" } } });
+  expect(await failure("bad")).toBe("Invalid muxBind option: expected { terminalId, paneId? }");
   expect(launches).toEqual([]);
   expect(events.some((event) => event.type === "session.opened")).toBe(false);
 });

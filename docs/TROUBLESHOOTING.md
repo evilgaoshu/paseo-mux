@@ -16,7 +16,6 @@ These fixes apply to `v0.3.0`. Look up the message or symptom below. For how thi
 | Restart errors | [Restart to enable input fails](#restart-to-enable-input-fails) |
 | New agent fails | [New agent fails](#new-agent-fails) |
 | "Couldn't open a chat: …" | [Couldn't open a chat](#couldnt-open-a-chat) |
-| "This conversation belongs to Herdr session …" | [Chat from the legacy Herdr backend](#chat-from-the-legacy-herdr-backend) |
 | Pi is waiting for a response in its terminal | [Extension dialogs](#extension-dialogs) |
 | Open in terminal is missing | [Open in terminal is missing](#open-in-terminal-is-missing) |
 
@@ -38,9 +37,9 @@ The `Pi (Mux)` provider reports one of these. The provider stays available and i
 
 | Status text | Meaning | Fix |
 |---|---|---|
-| "Pi input companion is not installed at …; imported agents are read-only." | `paseo4herdr-pi-input.ts` isn't in Pi's extensions directory. | Run `paseo plugin update paseo-mux`, or the installer directly ([below](#run-the-installer-by-hand)), then restart Pi agents. |
+| "Pi input companion is not installed at …; imported agents are read-only." | `paseo-mux-pi-input.ts` isn't in Pi's extensions directory. | Run `paseo plugin update paseo-mux`, or the installer directly ([below](#run-the-installer-by-hand)), then restart Pi agents. |
 | "Pi input companion is outdated." | The installed file differs from this plugin's companion. | Run `paseo plugin update paseo-mux`, or rerun the installer. Then reload or restart Pi. |
-| "A different file exists at …; it was left untouched. To replace it, run `node scripts/install-pi-companion.mjs --force` from the installed plugin directory." | A file named `paseo4herdr-pi-input.ts` exists that this project didn't write (it doesn't start with the marker line). | Inspect it. If it is safe to lose, run the installer with `--force`. |
+| "A different file exists at …; it was left untouched. To replace it, run `node scripts/install-pi-companion.mjs --force` from the installed plugin directory." | A file named `paseo-mux-pi-input.ts` exists that this project didn't write (it doesn't start with the marker line). | Inspect it. If it is safe to lose, run the installer with `--force`. |
 | "Input companion check failed: …" | The check itself threw, for example an unreadable directory. | Fix the error shown (permissions on Pi's extensions directory). |
 
 ### Run the installer by hand
@@ -158,12 +157,6 @@ A failed launch tells you what it created and gives the backend's own command to
 
 "Couldn't open a chat: …" appears on an agent row when attaching a chat to the running agent failed, for example "The agent in terminal … is no longer running" or "This Pi agent is already open in another conversation". Use **Import it instead**, which opens the folder's workspace; there choose Paseo's **Import session** and pick the agent by the name and pane shown.
 
-## Chat from the legacy Herdr backend
-
-> This conversation belongs to Herdr session "…", but the Mux plugin now targets …
-
-The chat was created by v0.2 or earlier on a legacy Herdr session, which this version no longer connects to. Its timeline is still readable; to keep talking to that agent, run it under herdr-core, Rex or tmux and import it again from the Mux screen.
-
 ## Extension dialogs
 
 Answer Pi extension dialogs in its terminal. **Open in terminal** attaches to the same pane, or copy the attach command from its row in Expanded view.
@@ -174,14 +167,14 @@ Answer Pi extension dialogs in its terminal. **Open in terminal** attaches to th
 
 ## Verify the install
 
-1. **Where it belongs.** From the plugin directory, `node scripts/install-pi-companion.mjs --print-path` prints the path. It ends in `extensions/paseo4herdr-pi-input.ts` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`.
+1. **Where it belongs.** From the plugin directory, `node scripts/install-pi-companion.mjs --print-path` prints the path. It ends in `extensions/paseo-mux-pi-input.ts` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`.
 2. **That it is current.** Running the installer prints `already current` when the file matches. From a clone, compare the installed file's SHA-256 with that of `plugin/harness-extension/pi.ts`.
 3. **That a running agent loaded it.** After `/reload` or a restart, check input readiness on the Mux screen. The companion socket is named `pi-input-<pid>/sock`. The daemon probes `/tmp` first and then its own temporary directory.
 4. **That a backend is ready.** The **Connection** card lists the backends that answered. Check **Pi (Mux)** provider status for a session hook or companion diagnostic.
 
 ## Upgrading from v0.1.x
 
-Version `v0.2.0-alpha.1` removes the `herdr-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Mux screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → paseo-mux**.
+Version `v0.2.0-alpha.1` removes the `mux-omp` provider. Its old chats keep their original bindings. To chat with Pi, open a new chat from the Mux screen. If **Enable Pi agents** stayed off after upgrade because the previous dedicated provider was disabled, turn it on in **Settings → Plugins → paseo-mux**.
 
 ## Uninstall
 

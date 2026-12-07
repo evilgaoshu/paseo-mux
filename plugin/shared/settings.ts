@@ -3,22 +3,20 @@ import { z } from "zod";
 
 /**
  * Host-scoped plugin settings, shared by the server (registerSettings) and the client (useSettings).
- * Keep the existing settings ID and schema version so old host values still load.
  */
 export const HARNESS_SETTING_KEYS = ["enablePi", "enableClaude", "enableCodex", "enableAgy"] as const;
 export type HarnessSettingKey = (typeof HARNESS_SETTING_KEYS)[number];
 
 export const BACKEND_MODES = ["auto", "herdr-core", "tmux", "rex"] as const;
 export type BackendMode = (typeof BACKEND_MODES)[number];
-const INPUT_BACKEND_MODES = ["auto", "herdr", "herdr-core", "tmux", "rex"] as const;
 
-export const herdrSettings = defineSettings({
-  id: "herdr-connection",
+export const muxSettings = defineSettings({
+  id: "mux-connection",
   scope: "host",
   version: 1,
   schema: z.object({
     /** Which terminal backend(s) to use: `auto` runs herdr-core + tmux + Rex simultaneously; single values restrict to one. */
-    backendMode: z.enum(INPUT_BACKEND_MODES).default("auto"),
+    backendMode: z.enum(BACKEND_MODES).default("auto"),
     /** Optional explicit Unix socket path for `herdr-core` (`hc`); empty uses `HC_SOCKET` / `${XDG_RUNTIME_DIR}/herdr-core/default.sock`. */
     herdrCoreSocketPath: z.string().default(""),
     /** Optional explicit path to the `rex` binary; empty uses `PATH`. */
@@ -48,9 +46,8 @@ export const herdrSettings = defineSettings({
      * or an `allowShell` written without the UI switch) keeps the gate closed.
      */
     allowShellEpoch: z.number().int().nonnegative().default(0),
-  }).transform(({ enablePi, enableOmp, backendMode, ...values }) => ({
+  }).transform(({ enablePi, enableOmp, ...values }) => ({
     ...values,
-    backendMode: (backendMode === "herdr" ? "auto" : backendMode) as BackendMode,
     enablePi: enablePi ?? (enableOmp !== false),
   })),
 });
@@ -76,8 +73,8 @@ export type ShellGate = number | null | "unknown";
  * shares the choice. `hideShellNotice`: the "new terminal opened, shell input is off" dialog was dismissed with "Don't show
  * this again"; the screen then shows the same text as a longer toast.
  */
-export const herdrNoticeSettings = defineSettings({
-  id: "herdr-overview-notices",
+export const muxNoticeSettings = defineSettings({
+  id: "mux-overview-notices",
   scope: "host",
   version: 1,
   schema: z.object({
@@ -87,14 +84,14 @@ export const herdrNoticeSettings = defineSettings({
 
 /**
  * How the Mux screen orders its agents. Host-scoped (the SDK has no per-device store), so every device that opens this
- * host shares one choice. `field` is validated by the client against its sort list, so an unknown value falls back to Herdr order.
+ * host shares one choice. `field` is validated by the client against its sort list, so an unknown value falls back to the backend order.
  */
-export const herdrViewSettings = defineSettings({
-  id: "herdr-overview-view",
+export const muxViewSettings = defineSettings({
+  id: "mux-overview-view",
   scope: "host",
   version: 1,
   schema: z.object({
-    field: z.string().max(32).default("herdr"),
+    field: z.string().max(32).default("order"),
     dir: z.enum(["asc", "desc"]).nullable().default(null),
     grouped: z.boolean().default(true),
     /** Off by default so plain shell panes do not clutter AI agent rows. */
@@ -103,12 +100,12 @@ export const herdrViewSettings = defineSettings({
 });
 
 /**
- * Whether Herdr overview rows show the compact summary (default: status badge, names, one time fact and the main button)
+ * Whether the backend overview rows show the compact summary (default: status badge, names, one time fact and the main button)
  * or expanded details (all facts, raw ids, attach command, restart and duplicate archiving). Host-scoped like
- * `herdr-overview-view`, so every device that opens this host shares one choice.
+ * `mux-overview-view`, so every device that opens this host shares one choice.
  */
-export const herdrDensitySettings = defineSettings({
-  id: "herdr-overview-density",
+export const muxDensitySettings = defineSettings({
+  id: "mux-overview-density",
   scope: "host",
   version: 1,
   schema: z.object({

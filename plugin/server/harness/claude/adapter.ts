@@ -51,7 +51,7 @@ const baseName = (value: string | null | undefined): string => {
 };
 
 /**
- * Identify a live Claude Code foreground process leader in a Herdr pane.
+ * Identify a live Claude Code foreground process leader in a backend pane.
  * Supports:
  * - Native binary (`claude` / `claude-code`), including Linux where `/proc/<pid>/comm` is the
  *   versioned binary name (e.g. `2.1.337`) under `~/.local/share/claude/versions/<ver>` with `argv0 === "claude"`.
@@ -152,7 +152,7 @@ export const claudeAdapter: ClaudeAdapter = {
   label: "Claude Code",
   settingKey: "enableClaude",
   nativeKinds: ["claude"],
-  herdrIntegration: "claude",
+  muxIntegration: "claude",
   binding: "native-ref",
   sessionRefTiming: "lazy",
   turnEvidence: "transcript",
