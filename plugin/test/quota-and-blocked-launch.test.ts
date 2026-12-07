@@ -706,7 +706,9 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
   });
 
   it("mux.quota.refresh-agy surfaces failures in session.metrics, enforces 60s server-side cooldown, and pushes quota immediately on success", async () => {
-    let clockMs = Date.UTC(2026, 11, 6, 10, 0, 0);
+    // Start from the real clock: the RPC takes this injected clock, but the session prunes quota windows against Date.now(),
+    // so a fixed date makes the weekly window expire once the real date passes it.
+    let clockMs = Date.now();
     const openSessions = new OpenSessions();
     const agyEvents: ProviderEvent[] = [];
     const passiveEvents: ProviderEvent[] = [];

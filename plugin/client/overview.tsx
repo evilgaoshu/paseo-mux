@@ -12,6 +12,7 @@ import {
   flattenOverview,
   PANE_FILTERS,
   paneSections,
+  workspaceMachines,
   type FlatAgent,
   type PaneFilter,
 } from "./view.js";
@@ -54,7 +55,10 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const sections = useMemo(() => paneSections(workspaces, filter, search), [workspaces, filter, search]);
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const multiBackend = useMemo(() => new Set(items.map((item) => backendOf(item.agent)).filter(Boolean)).size > 1, [items]);
-  const workspaceList = useMemo(() => workspaces.map((workspace) => ({ id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd })), [workspaces]);
+  const workspaceList = useMemo(
+    () => workspaces.map((workspace) => ({ id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd, remoteMachines: workspaceMachines(workspace) })),
+    [workspaces],
+  );
   const launchAgents = useMemo(() => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled), [data?.enabledHarnesses, data?.piEnabled]);
 
   // One clock for the whole screen, corrected by the daemon's; fast only while a cache countdown is close.
