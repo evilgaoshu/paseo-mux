@@ -17,6 +17,7 @@ import {
   freshDuplicatesToArchive,
   herdrCoreMachine,
   PASEO_MUX_INSTALL_COMMAND,
+  isLocalPiAgent,
   plainState,
   rowActions,
   statusLabel,
@@ -117,8 +118,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
   const installCompanion = useInstallCompanion();
 
   const remoteMachine = herdrCoreMachine(agent.terminalId);
-  const isLocalPi = !remoteMachine && (agent.provider === "mux-pi" || agent.kind === "pi");
-  const piCompanion = isLocalPi ? companion : null;
+  const piCompanion = isLocalPiAgent(agent) ? companion : null;
   const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending || installCompanion.isPending;
   const summary = [
     agent.plain ? plainState(agent) : statusLabel(agent.status),
@@ -164,7 +164,8 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
         >
           {piCompanion.text}
         </Banner>
-      ) : readOnly ? (
+      ) : null}
+      {readOnly ? (
         <Banner tone="warning" title="Read-only" styles={styles} theme={theme}>
           {actions.restart ? (idle ? "Paseo can't verify live input for this agent. Restart it to enable input." : "Paseo can't verify live input for this agent. Restart becomes available once it's idle.") : "Paseo can't verify live input for this agent."}
         </Banner>

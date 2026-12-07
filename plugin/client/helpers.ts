@@ -391,6 +391,16 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
   }
 }
 
+/** A Pi agent on this machine: the only kind the local Pi input companion can serve. */
+export function isLocalPiAgent(agent: { terminalId: string; provider?: string | null; kind?: string | null }): boolean {
+  return !herdrCoreMachine(agent.terminalId) && (agent.provider === "mux-pi" || agent.kind === "pi");
+}
+
+/** Whether a row offers "Enable input", which opens the pane's sheet where the companion notice and its action live. */
+export function offersPiInputEnable(agent: { terminalId: string; provider?: string | null; kind?: string | null; inputReady?: boolean | null }, notice: CompanionNotice | null): boolean {
+  return Boolean(notice?.action) && agent.inputReady === false && isLocalPiAgent(agent);
+}
+
 /** Resolve which backend owns a workspace or agent row (falls back to ID prefix for older daemons). */
 export function backendOf(item: { backend?: BackendKind; terminalId?: string; workspaceId?: string }): BackendKind | null {
   if (item.backend) return item.backend;

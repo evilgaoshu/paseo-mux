@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
 import {
   availableHosts,
@@ -15,7 +15,6 @@ import {
   LOCAL_HOST,
   matchesHost,
   PANE_FILTERS,
-  paneHost,
   paneSections,
   workspaceMachines,
   type FlatAgent,
@@ -23,7 +22,7 @@ import {
   type PaneFilter,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { useOverview, useTick } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview, useTick } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
@@ -54,6 +53,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const closeSheet = useCallback(() => setSheet(null), []);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
+  const showTerminals = useCallback(() => setFilter("terminals"), []);
 
   // Sorted and grouped only when data or the choice changes, never on a clock tick, so rows don't jump.
   const items = useMemo(() => flattenOverview(workspaces), [workspaces]);
@@ -62,7 +62,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const multiHost = hosts.length > 1;
   const hostScopedItems = useMemo(() => items.filter((item) => matchesHost(item.agent, activeHost)), [items, activeHost]);
   const counts = useMemo(() => filterCounts(hostScopedItems), [hostScopedItems]);
-  const perHostCounts = useMemo(() => hostCounts(items, filter), [items, filter]);
+  const perHostCounts = useMemo(() => hostCounts(workspaces, hosts, filter), [workspaces, hosts, filter]);
   const sections = useMemo(() => paneSections(workspaces, filter, search, activeHost), [workspaces, filter, search, activeHost]);
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
@@ -80,12 +80,17 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const status = backendSummary(data?.connection, data?.backends);
   const statusDot = useMemo(() => ({ color: toneColor(theme, status.tone), fontSize: 10 }), [theme, status.tone]);
-  const hasPiAgents = useMemo(
-    () => items.some(({ agent }) => paneHost(agent) === LOCAL_HOST && (agent.provider === "mux-pi" || agent.kind === "pi")),
-    [items],
-  );
+  const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
+  // A read-only local Pi row offers "Enable input", which opens the notice in its sheet. Any other notice (outdated or
+  // foreign file with every Pi agent able to take input, no Pi pane on screen, or a state with no action) stays on the
+  // overview, or nothing would show it.
+  const companionOnRows = useMemo(
+    () => sections.some((section) => section.items.some(({ agent }) => offersPiInputEnable(agent, companion))),
+    [sections, companion],
+  );
+  const installCompanion = useInstallCompanion();
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setSearch(""); }, []);
@@ -109,6 +114,20 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
         <Banner tone="danger" title="No terminal backend is reachable" styles={styles} theme={theme}
           action={<Button label="Backends" onPress={() => setSheet({ kind: "backends" })} styles={styles} />}>
           {data.connection.error}
+        </Banner>
+      ) : null}
+      {companion && !companionOnRows ? (
+        <Banner tone="warning" title={companion.title} styles={styles} theme={theme}
+          action={companion.action && companion.actionLabel ? (
+            <Button
+              kind={companion.action === "replace" ? "destructive" : "primary"}
+              label={installCompanion.isPending ? "Installing…" : companion.actionLabel}
+              disabled={installCompanion.isPending}
+              onPress={() => installCompanion.mutate(companion.action!)}
+              styles={styles}
+            />
+          ) : undefined}>
+          {companion.text}
         </Banner>
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
@@ -206,6 +225,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
           onChanged={refresh}
           onMore={openPane}
           onNew={openNew}
+          onShowTerminals={showTerminals}
         />
       ))}
 
