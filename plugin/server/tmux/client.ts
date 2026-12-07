@@ -727,7 +727,7 @@ export class TmuxClient implements PaneBackend {
       paneCurrentPath: pane.cwd,
     });
     if (detectTmuxAgentKind(proc) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
-      throw new BackendError("target_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
+      throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
     }
 
     const executable = AGENT_EXECUTABLE[params.kind];

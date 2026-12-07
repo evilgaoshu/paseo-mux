@@ -18,7 +18,12 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
-import { createHerdrCoreClient, encodeHcFrame, HC_FRAME_KIND } from "../server/herdr-core/client.js";
+import {
+  createHerdrCoreClient,
+  encodeHcFrame,
+  HC_FRAME_KIND,
+  resolveHerdrCoreSocketPath,
+} from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
@@ -773,5 +778,44 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     await expect(
       client.request("agent.start", { pane_id: "hc:t10", name: "paseo-dup", kind: "codex" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
+  });
+});
+
+describe("resolveHerdrCoreSocketPath", () => {
+  it("falls back to ~/.local/state/herdr-core/<session>/<session>.sock when XDG_RUNTIME_DIR is unset (macOS)", () => {
+    expect(resolveHerdrCoreSocketPath({ home: "/Users/alice", env: {} })).toBe(
+      "/Users/alice/.local/state/herdr-core/default/default.sock",
+    );
+    expect(
+      resolveHerdrCoreSocketPath({ home: "/Users/alice", env: { HC_SESSION: "work" } }),
+    ).toBe("/Users/alice/.local/state/herdr-core/work/work.sock");
+    expect(
+      resolveHerdrCoreSocketPath({
+        home: "/Users/alice",
+        env: { XDG_STATE_HOME: "/custom/state", HC_SESSION: "dev" },
+      }),
+    ).toBe("/custom/state/herdr-core/dev/dev.sock");
+  });
+
+  it("prefers explicit socketPath, then HC_SOCKET, then XDG_RUNTIME_DIR", () => {
+    expect(
+      resolveHerdrCoreSocketPath({
+        home: "/Users/alice",
+        socketPath: "~/custom.sock",
+        env: { HC_SOCKET: "/env/hc.sock", XDG_RUNTIME_DIR: "/run/user/1000" },
+      }),
+    ).toBe("/Users/alice/custom.sock");
+    expect(
+      resolveHerdrCoreSocketPath({
+        home: "/Users/alice",
+        env: { HC_SOCKET: "~/env/hc.sock", XDG_RUNTIME_DIR: "/run/user/1000" },
+      }),
+    ).toBe("/Users/alice/env/hc.sock");
+    expect(
+      resolveHerdrCoreSocketPath({
+        home: "/Users/alice",
+        env: { XDG_RUNTIME_DIR: "/run/user/1000", HC_SESSION: "work" },
+      }),
+    ).toBe("/run/user/1000/herdr-core/work.sock");
   });
 });
