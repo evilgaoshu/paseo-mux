@@ -47,6 +47,17 @@ interface SnapshotRevision {
 }
 const revisions = new WeakMap<TranscriptSnapshot, SnapshotRevision>();
 
+/**
+ * File times come from a coarse kernel clock, so a same-length rewrite in the same tick as our read leaves size, mtime and
+ * ctime unchanged and the revision would match a stale cache entry. Like git's "racily clean" check, a file modified this
+ * close to the read (or apparently in the future) is never served from cache; it is re-read until its mtime is older.
+ */
+const RACY_REVISION_MS = 2000;
+function isRacy(mtimeIso: string): boolean {
+  const mtime = Date.parse(mtimeIso);
+  return !Number.isFinite(mtime) || Date.now() - mtime < RACY_REVISION_MS;
+}
+
 function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): PiTranscriptSnapshot {
   return {
     items: [], timestamps: {}, chainHead: null, chainIds: [], turnState, updatedAt,
@@ -66,7 +77,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
   let closed = false;
   let watcher: FSWatcher | undefined;
   let timer: NodeJS.Timeout | undefined;
-  let cached: { fileRevision: string; leaf: string | null | undefined; snapshot: PiTranscriptSnapshot } | undefined;
+  let cached: { fileRevision: string; leaf: string | null | undefined; snapshot: PiTranscriptSnapshot; racy: boolean } | undefined;
 
   function notify() {
     for (const listener of listeners) listener();
@@ -111,7 +122,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       signal?.throwIfAborted();
       if (closed) throw new Error("Pi transcript reader is closed");
       const leaf = await options.liveLeaf?.();
-      if (cached?.fileRevision === fileRevision && cached.leaf === leaf) return cached.snapshot;
+      if (cached?.fileRevision === fileRevision && cached.leaf === leaf && !cached.racy) return cached.snapshot;
       // Read at most the size sampled at open. Concurrent appends are read on the next snapshot.
       const bytes = Buffer.alloc(size);
       let offset = 0;
@@ -172,7 +183,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         },
       };
       revisions.set(result, revision);
-      cached = { fileRevision, leaf, snapshot: result };
+      cached = { fileRevision, leaf, snapshot: result, racy: isRacy(updatedAt) };
       return result;
     } finally {
       await file.close();
