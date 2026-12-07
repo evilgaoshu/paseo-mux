@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { overviewAgentSchema } from "../shared/rpc.js";
 import { clockText, clockTextMs, cacheColdAtMs, classifyCache, cacheText, stateDurationText, tickIntervalMs } from "../client/time.js";
 import { detailLines, rowTexts } from "../client/row.js";
-import { dirLabel, sortAgents, type FlatAgent } from "../client/sort.js";
+import type { FlatAgent } from "../client/view.js";
 import { agentLabel } from "../client/helpers.js";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
@@ -38,20 +38,6 @@ describe("hostile times in the details sheet", () => {
     const hostile = item({ cache: { provider: "anthropic", anchorAt: "+275760-09-13T00:00:00.000Z", ttlSec: 300, ttlKnown: false }, lastActivityAt: "+275760-09-13T00:00:00.000Z" });
     expect(cacheColdAtMs(hostile.agent.cache)).toBeNull();
     expect(() => detailLines(hostile, NOW)).not.toThrow();
-  });
-});
-
-describe("sort details", () => {
-  it("cache cold ranks a working agent last, not first on its stale estimate", () => {
-    const working = item({ status: "working", cache: cache(900) }, "w");
-    const blocked = item({ status: "blocked", cache: cache(260) }, "b");
-    expect(sortAgents([working, blocked], "cacheCold", "asc").map((x) => x.agent.terminalId)).toEqual(["b", "w"]);
-  });
-  it("Title sorts on the label the row shows, including the terminal-id fallback", () => {
-    const bare = item({ title: null, name: null, kind: null }, "aaa");
-    const named = item({ title: "zzz" }, "t2");
-    // "aaa" is what the row shows for the bare agent, so it sorts first alphabetically.
-    expect(sortAgents([named, bare], "title", "asc").map((x) => x.agent.terminalId)).toEqual(["aaa", "t2"]);
   });
 });
 
@@ -100,13 +86,7 @@ describe("panes with no agent", () => {
     expect(lines).toContainEqual({ label: "Running", value: "zsh (shell)" });
     expect(lines.map((line) => line.label)).toEqual(["Running", "Folder", "Pane", "Terminal"]);
   });
-  it("sort: they rank after every agent state and have no cache or time to sort on", () => {
-    const shell = plain();
-    const idle = item({ status: "idle" }, "idle");
-    expect(sortAgents([shell, idle], "status", "asc").map((x) => x.agent.terminalId)).toEqual(["idle", "sh1"]);
-    expect(sortAgents([idle, shell], "cacheCold", "asc")[1]!.agent.terminalId).toBe("sh1");
-  });
-  it("the title sort and label fall back to the program name", () => {
+  it("the label falls back to the program name", () => {
     expect(agentLabel({ title: null, name: null, kind: null, terminalId: "t-1", program: "zsh" })).toBe("zsh");
   });
 });
@@ -135,9 +115,6 @@ describe("tick interval", () => {
     expect(tickIntervalMs([far])).toBe(15000);
     expect(tickIntervalMs([far, warm])).toBe(1000);
     expect(tickIntervalMs([])).toBe(15000);
-  });
-  it("the default sort direction chip does not repeat the field name", () => {
-    expect(dirLabel("order", "asc")).toBe("Pane order");
   });
 });
 
