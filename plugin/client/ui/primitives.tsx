@@ -10,12 +10,24 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
   label: string;
   onPress(): void;
   styles: Styles;
-  kind?: "primary" | "secondary" | "destructive";
+  kind?: "primary" | "secondary" | "outline" | "destructive";
   disabled?: boolean;
   accessibilityLabel?: string;
 }) {
-  const box = kind === "primary" ? styles.primary : kind === "destructive" ? styles.destructive : styles.secondary;
-  const text = kind === "secondary" ? styles.secondaryText : styles.primaryText;
+  const box =
+    kind === "primary"
+      ? styles.primary
+      : kind === "destructive"
+        ? styles.destructive
+        : kind === "outline"
+          ? styles.outline
+          : styles.secondary;
+  const text =
+    kind === "primary"
+      ? styles.primaryText
+      : kind === "destructive"
+        ? styles.destructiveText
+        : styles.secondaryText;
   return (
     <Pressable
       accessibilityRole="button"
@@ -23,14 +35,14 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
-      style={disabled ? [box, styles.disabled] : box}
+      style={({ pressed }) => [box, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
     >
       <Text style={text} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
 }
 
-/** A small in-row button; `hitSlop` stretches its 28pt box to a comfortable touch target. */
+/** A small in-row pill button; `hitSlop` stretches its compact box to a comfortable touch target. */
 export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPress, styles }: {
   label: string; accessibilityLabel: string; on?: boolean; warn?: boolean; disabled?: boolean; onPress(): void; styles: Styles;
 }) {
@@ -44,14 +56,14 @@ export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPre
       disabled={disabled}
       onPress={onPress}
       hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
-      style={disabled ? [box, styles.disabled] : box}
+      style={({ pressed }) => [box, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
     >
       <Text style={textStyle} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
 }
 
-/** A square, glyph-only button with a spoken label. Glyphs instead of icons: they render the same on every client. */
+/** A circular, glyph-only ghost button with a spoken label. Glyphs render consistently across clients. */
 export function IconButton({ glyph, label, onPress, styles, disabled }: {
   glyph: string; label: string; onPress(): void; styles: Styles; disabled?: boolean;
 }) {
@@ -59,24 +71,24 @@ export function IconButton({ glyph, label, onPress, styles, disabled }: {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
-      hitSlop={4}
-      style={disabled ? [styles.iconButton, styles.disabled] : styles.iconButton}
+      hitSlop={6}
+      style={({ pressed }) => [styles.iconButton, pressed && !disabled && styles.iconButtonPressed, disabled && styles.disabled]}
     >
       <Text style={styles.iconText}>{glyph}</Text>
     </Pressable>
   );
 }
 
-export function Chip({ label, count, selected, tone, icon, shape = "pill", onPress, styles, theme, disabled }: {
+export function Chip({ label, count, selected, tone, icon, onPress, styles, theme, disabled }: {
   label: string;
   count?: number;
   selected: boolean;
   /** Colours the count of an unselected chip (e.g. warning for agents that need you). */
   tone?: StatusTone;
   icon?: ReactNode;
-  shape?: "pill" | "rect";
   onPress(): void;
   styles: Styles;
   theme: Theme;
@@ -86,7 +98,7 @@ export function Chip({ label, count, selected, tone, icon, shape = "pill", onPre
     () => (selected ? styles.chipCountOn : tone && count ? [styles.chipCount, { color: toneColor(theme, tone), fontWeight: "600" as const }] : styles.chipCount),
     [selected, tone, count, styles, theme],
   );
-  const baseStyle = shape === "rect" ? (selected ? styles.hostChipOn : styles.hostChip) : (selected ? styles.chipOn : styles.chip);
+  const baseStyle = selected ? styles.chipOn : styles.chip;
   return (
     <Pressable
       accessibilityRole="button"
@@ -94,12 +106,60 @@ export function Chip({ label, count, selected, tone, icon, shape = "pill", onPre
       accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
       disabled={disabled}
       onPress={onPress}
-      style={disabled ? [baseStyle, styles.disabled] : baseStyle}
+      style={({ pressed }) => [baseStyle, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
     >
       {icon}
       <Text style={selected ? styles.chipTextOn : styles.chipText} numberOfLines={1}>{label}</Text>
       {count !== undefined ? <Text style={countStyle}>{count}</Text> : null}
     </Pressable>
+  );
+}
+
+/** Paseo-native pill badge for status, host, and metadata tags. */
+export function Badge({ label, tone = "muted", size = "sm", dot, icon, styles }: {
+  label: string;
+  tone?: StatusTone;
+  size?: "sm" | "xs";
+  dot?: boolean;
+  icon?: ReactNode;
+  styles: Styles;
+}) {
+  const toneBox =
+    tone === "success"
+      ? styles.badgeSuccess
+      : tone === "warning"
+        ? styles.badgeWarning
+        : tone === "danger"
+          ? styles.badgeDanger
+          : tone === "accent"
+            ? styles.badgeAccent
+            : styles.badgeMuted;
+  const toneText =
+    tone === "success"
+      ? styles.badgeTextSuccess
+      : tone === "warning"
+        ? styles.badgeTextWarning
+        : tone === "danger"
+          ? styles.badgeTextDanger
+          : tone === "accent"
+            ? styles.badgeTextAccent
+            : styles.badgeTextMuted;
+  const toneDot =
+    tone === "success"
+      ? styles.badgeDotSuccess
+      : tone === "warning"
+        ? styles.badgeDotWarning
+        : tone === "danger"
+          ? styles.badgeDotDanger
+          : tone === "accent"
+            ? styles.badgeDotAccent
+            : styles.badgeDotMuted;
+  return (
+    <View style={[styles.badge, size === "xs" && styles.badgeXs, toneBox]}>
+      {dot ? <View style={[styles.badgeDot, toneDot]} /> : null}
+      {icon}
+      <Text style={[styles.badgeText, size === "xs" && styles.badgeTextXs, toneText]} numberOfLines={1}>{label}</Text>
+    </View>
   );
 }
 
@@ -136,12 +196,14 @@ export function HostIcon({ remote, color, size = 12 }: { remote: boolean; color:
 }
 
 export function HostBadge({ host, remote, styles, theme }: { host: string; remote: boolean; styles: Styles; theme: Theme }) {
-  const iconColor = remote ? theme.colors.accent : theme.colors.foreground;
+  const iconColor = remote ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
   return (
-    <View style={remote ? styles.hostBadgeRemote : styles.hostBadge}>
-      <HostIcon remote={remote} color={iconColor} size={12} />
-      <Text style={remote ? styles.hostBadgeTextRemote : styles.hostBadgeText} numberOfLines={1}>{host}</Text>
-    </View>
+    <Badge
+      label={host}
+      tone={remote ? "accent" : "muted"}
+      icon={<HostIcon remote={remote} color={iconColor} size={12} />}
+      styles={styles}
+    />
   );
 }
 

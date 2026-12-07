@@ -191,7 +191,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
           action={(
             <>
               <Button kind="destructive" label={restart.isPending ? "Restarting…" : "Restart"} disabled={restart.isPending} onPress={() => restart.mutate()} styles={styles} />
-              <Button label="Cancel" disabled={restart.isPending} onPress={() => setConfirmRestart(false)} styles={styles} />
+              <Button kind="outline" label="Cancel" disabled={restart.isPending} onPress={() => setConfirmRestart(false)} styles={styles} />
             </>
           )}
         >

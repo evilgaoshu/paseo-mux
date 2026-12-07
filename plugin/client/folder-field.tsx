@@ -89,7 +89,7 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
                 accessibilityRole="button"
                 accessibilityLabel={`Use folder ${folder.path}`}
                 onPressIn={() => pick(folder.path)}
-                style={styles.option}
+                style={({ pressed }) => [styles.option, pressed && { opacity: 0.75 }]}
               >
                 <View style={styles.optionLine}>
                   <Text style={styles.text} numberOfLines={1}>{folder.path}</Text>
