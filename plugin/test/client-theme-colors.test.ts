@@ -199,7 +199,8 @@ describe("derivePalette WCAG AA contrast across all Paseo themes", () => {
     expect(palette.surface3).toBe(nonHex.surface2);
     expect(palette.accentTint).toBe("rgba(32, 116, 74, 0.18)");
     expect(palette.successTint).toBe("rgba(108, 177, 123, 0.16)");
-    expect(palette.dangerForeground).toBe("#ffffff");
+    // rgb() is readable now, so the solid danger fill picks its higher-contrast text (the dark surface).
+    expect(palette.dangerForeground).toBe(nonHex.surface0);
   });
 
   it("never tints an unparseable tone into a fill the same color as its text", () => {
