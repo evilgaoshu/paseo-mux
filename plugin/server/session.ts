@@ -13,6 +13,7 @@ import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
 import type { LaunchResult } from "./launch.js";
 import { attachHint, fillAttachPlaceholder } from "./backend/attach.js";
+import { parseHcPaneId } from "./herdr-core/ids.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
 import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
@@ -20,7 +21,7 @@ import type { PermissionResponder } from "./host.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
-  listAgents(signal?: AbortSignal): Promise<AgentInfo[]>;
+  listAgents(signal?: AbortSignal, terminalId?: string): Promise<AgentInfo[]>;
   request: BackendRequestFn;
   subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
   emit(event: ProviderEvent): void;
@@ -48,6 +49,10 @@ export interface SessionDeps {
   negotiatedCapabilities?: readonly string[];
   /** Tests: replaces the real timer between approval polls. Must resolve on abort. */
   approvalSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Tests: override how long a disconnect must persist before emitting a warning notice (default 5000ms). */
+  connectivityNoticeDelayMs?: number;
+  /** Tests: override minimum cooldown between repeated disconnect notices (default 5m). */
+  connectivityNoticeCooldownMs?: number;
 }
 /**
  * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
@@ -161,6 +166,10 @@ export class MuxHarnessSession {
       pending: null, pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
+        thresholds: {
+          ...(deps.connectivityNoticeDelayMs !== undefined ? { connectivityNoticeDelayMs: deps.connectivityNoticeDelayMs } : {}),
+          ...(deps.connectivityNoticeCooldownMs !== undefined ? { connectivityNoticeCooldownMs: deps.connectivityNoticeCooldownMs } : {}),
+        },
         onEffect: (effect) => this.applyEffect(effect),
       }),
     };
@@ -584,9 +593,9 @@ export class MuxHarnessSession {
   /** Refresh terminal, native session, foreground leader and process-local nonce. */
   async validateAgent(moveRetry = false, seq = ++this.validationSeq): Promise<AgentInfo | null> {
     const generation = this.state.generation;
-    const agents = await this.deps.listAgents(this.signal);
-    if (!this.current(generation) || this.state.outcome !== "active") return null;
     const binding = this.state.binding;
+    const agents = await this.deps.listAgents(this.signal, binding.terminalId || undefined);
+    if (!this.current(generation) || this.state.outcome !== "active") return null;
     let agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
     const nativeRef = this.adapter.binding === "native-ref";
     const awaitingLazyRef = this.lazySessionRef && binding.sessionRef === null;
@@ -632,7 +641,8 @@ export class MuxHarnessSession {
       // A newer commit already proved the pane reachable: this older observation must not mark it disconnected.
       if (seq < this.committedSeq) return this.committed;
       this.state.connected = false;
-      this.state.tracker.observeConnectivityLost();
+      this.state.tracker.observeConnectivityLost("pane moved during validation");
+      this.live.scheduleConnectivityNotice();
       return null;
     }
     if (!pid || !this.adapter.isOccupant(process)) {
@@ -717,8 +727,26 @@ export class MuxHarnessSession {
     } else if (effect.type === "notice") {
       // With approvals on, the cards replace the "needs approval in the terminal" notice; dismissals always pass.
       if (effect.id === "blocked" && !effect.dismissed && this.approvals.enabled === "on") return;
+      const { type: _type, reason, ...noticeBase } = effect;
+      if (effect.id === "connectivity") {
+        const title = `Disconnected from ${connectivityTargetLabel(this.state.binding.terminalId)}`;
+        if (effect.dismissed) {
+          this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
+            id: effect.id, severity: effect.severity, title, dismissed: true,
+          } });
+          return;
+        }
+        const summary = summarizeDisconnectReason(reason);
+        const description = summary
+          ? `${summary}. Reconnecting automatically; input is paused until restored.`
+          : "Reconnecting automatically; input is paused until restored.";
+        this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
+          id: effect.id, severity: effect.severity, title, description,
+        } });
+        return;
+      }
       this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
-        ...effect, ...(effect.id === "blocked" ? { description: this.blockedDescription() } : {}),
+        ...noticeBase, ...(effect.id === "blocked" ? { description: this.blockedDescription() } : {}),
       } });
     }
   }
@@ -729,4 +757,38 @@ export class MuxHarnessSession {
   }
 
 }
+
+export function connectivityTargetLabel(terminalId: string): string {
+  if (terminalId.startsWith("hc:")) {
+    const raw = parseHcPaneId(terminalId);
+    if (raw) {
+      const slash = raw.indexOf("/");
+      if (slash > 0) return `herdr-core (${raw.slice(0, slash)})`;
+    }
+    return "herdr-core";
+  }
+  if (terminalId.startsWith("rex:")) {
+    const rest = terminalId.slice("rex:".length);
+    const slash = rest.indexOf("/");
+    if (slash > 0) return `Rex (${rest.slice(0, slash)})`;
+    return "Rex";
+  }
+  if (terminalId.startsWith("tmux:")) return "tmux";
+  return "terminal backend";
+}
+
+export function summarizeDisconnectReason(raw?: string | null): string | null {
+  const cleaned = raw?.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (/timed?\s*out/i.test(cleaned)) return "Request timed out";
+  if (/\bENOENT\b|socket .*not found|no such file/i.test(cleaned)) return "Backend socket unavailable";
+  if (/\bECONNREFUSED\b|connection refused/i.test(cleaned)) return "Backend refused connection";
+  if (/socket closed|\bECONNRESET\b|\bEPIPE\b|stream ended|exited/i.test(cleaned)) return "Connection closed";
+  if (/events?_lost|fell behind/i.test(cleaned)) return "Event stream fell behind";
+  const stripped = cleaned.replace(/^(?:herdr-core|rex|tmux)\s+/i, "").replace(/\.+$/, "");
+  if (!stripped) return null;
+  const capped = stripped.length > 96 ? `${stripped.slice(0, 95).trimEnd()}…` : stripped;
+  return capped.charAt(0).toUpperCase() + capped.slice(1);
+}
+
 export function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }

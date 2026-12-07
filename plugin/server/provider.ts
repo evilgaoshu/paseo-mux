@@ -123,7 +123,8 @@ export function createMuxProvider(
         return {
           socketPath,
           adapter,
-          listAgents: async (signal?: AbortSignal) => listPaneTargets(request, { signal }),
+          listAgents: async (signal?: AbortSignal, terminalId?: string) =>
+            listPaneTargets(request, { signal, ...(terminalId ? { terminalId } : {}) }),
           request,
           subscribe: async (subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }) => backend.subscribe(subscriptions, options),
           emit,

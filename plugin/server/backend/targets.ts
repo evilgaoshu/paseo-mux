@@ -5,6 +5,11 @@ export interface ListPaneTargetsOptions {
   /** Abort the in-flight `agent.list` request. */
   signal?: AbortSignal;
   /**
+   * Scope `agent.list` to the backend owning this terminal ID (`hc:`, `rex:`, `tmux:`) so a partial
+   * outage on that backend throws instead of degrading to another backend's empty list.
+   */
+  terminalId?: string;
+  /**
    * Also list `pane.list` panes that have no detected agent (a shell, an editor, a build), as synthetic entries with
    * `agent: null`, status `unknown` and the label {@link PLAIN_PANE_LABEL}. Only the Mux screen asks: a plain pane is
    * shown there (to open as a terminal) but can never be bound to a chat.
@@ -20,7 +25,8 @@ export const PLAIN_PANE_LABEL = "terminal";
  * in `pane.list` but not in `agent.list`. A merged plain pane carries `agent_status: "unknown"`.
  */
 export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {
-  const agents = AgentListResultSchema.parse(await request("agent.list", {}, { signal: opts.signal })).agents;
+  const params = opts.terminalId ? { terminal_id: opts.terminalId } : {};
+  const agents = AgentListResultSchema.parse(await request("agent.list", params, { signal: opts.signal })).agents;
   if (!opts.includePlain) return agents;
   const panes = PaneListResultSchema.parse(await request("pane.list", {}, { signal: opts.signal })).panes;
   const listed = new Set(agents.map((agent) => agent.terminal_id));
