@@ -28,6 +28,19 @@ describe("client helpers", () => {
     expect(harnessBadgeSpec({ kind: "opencode", harness: null, provider: null })).toMatchObject({ id: "generic", label: "opencode" });
     expect(harnessBadgeSpec({ kind: null, harness: null, provider: null })).toMatchObject({ id: "generic", label: "Agent" });
   });
+  it("names the Paseo provider whose official icon the badge draws", () => {
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Claude Code", provider: "mux-claude" })?.provider).toBe("claude");
+    expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })?.provider).toBe("codex");
+    expect(harnessBadgeSpec({ kind: "agy", harness: "Antigravity", provider: "mux-agy" })?.provider).toBe("antigravity");
+    expect(harnessBadgeSpec({ kind: "pi", harness: "Pi", provider: "mux-pi" })?.provider).toBe("pi");
+    expect(harnessBadgeSpec({ kind: "OpenCode", harness: "Generic", provider: "mux-generic" })?.provider).toBe("opencode");
+    expect(harnessBadgeSpec({ kind: null, harness: "Generic", provider: "mux-generic" })?.provider).toBeNull();
+  });
+  it("never draws an adapter's official icon on a chat the generic adapter drives", () => {
+    for (const kind of ["claude", "codex", "agy", "antigravity", "pi"]) {
+      expect(harnessBadgeSpec({ kind, harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", provider: null });
+    }
+  });
   it("tells generic agents apart by the program they run", () => {
     const opencode = harnessBadgeSpec({ kind: "opencode", harness: "Generic", provider: "mux-generic" });
     const omp = harnessBadgeSpec({ kind: "omp", harness: "Generic", provider: "mux-generic" });

@@ -140,6 +140,11 @@ export type StatusTone = "success" | "warning" | "danger" | "muted" | "accent";
 export interface HarnessBadgeSpec {
   id: "claude" | "codex" | "agy" | "pi" | "generic";
   label: string;
+  /**
+   * Paseo provider id whose official icon the badge draws (Paseo ≥ 0.19 `ProviderIcon`), or null for the generic robot.
+   * `icon`/`glyph` and `color` are the fallback on older hosts.
+   */
+  provider: string | null;
   color: string | null;
   icon?: string;
   glyph?: string;
@@ -148,10 +153,10 @@ export interface HarnessBadgeSpec {
 type HarnessId = HarnessBadgeSpec["id"];
 
 const HARNESS_BADGES: Record<Exclude<HarnessId, "generic">, HarnessBadgeSpec> = {
-  claude: { id: "claude", label: "Claude Code", color: "#D97757", icon: "Sparkles" },
-  codex: { id: "codex", label: "Codex", color: "#10A37F", icon: "CodeXml" },
-  agy: { id: "agy", label: "Antigravity", color: "#60A5FA", icon: "Triangle" },
-  pi: { id: "pi", label: "Pi", color: "#C084FC", glyph: "π" },
+  claude: { id: "claude", label: "Claude Code", provider: "claude", color: "#D97757", icon: "Sparkles" },
+  codex: { id: "codex", label: "Codex", provider: "codex", color: "#10A37F", icon: "CodeXml" },
+  agy: { id: "agy", label: "Antigravity", provider: "antigravity", color: "#60A5FA", icon: "Triangle" },
+  pi: { id: "pi", label: "Pi", provider: "pi", color: "#C084FC", glyph: "π" },
 };
 
 function knownHarness(id: string): Exclude<HarnessId, "generic"> | null {
@@ -164,7 +169,9 @@ function knownHarness(id: string): Exclude<HarnessId, "generic"> | null {
  * The badge follows the adapter that owns the chat (`provider`, always `mux-<adapter id>`), not the program the backend
  * detects in the pane (`kind`): a chat bound under the generic adapter stays generic even after the pane is later
  * detected as Claude, and its badge must say so. `kind` decides only when there is no owning adapter, and names the
- * program on a generic badge so opencode, omp, gemini… can be told apart.
+ * program on a generic badge so opencode, omp, gemini… can be told apart. A generic badge also asks Paseo for that
+ * program's icon (it has ones for opencode and omp, and draws its robot for the rest), except for a program Mux has its
+ * own adapter for: that icon would claim the adapter drives the chat.
  */
 export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null }): HarnessBadgeSpec | null {
   if (agent.plain) return null;
@@ -176,7 +183,8 @@ export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null;
     const badge = HARNESS_BADGES[id];
     return { ...badge, label: (adapter !== null ? agent.harness?.trim() : null) || badge.label };
   }
-  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), color: null, icon: "Bot" };
+  const program = kind && !knownHarness(kind.toLowerCase()) && kind.toLowerCase() !== "antigravity" ? kind.toLowerCase() : null;
+  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), provider: program, color: null, icon: "Bot" };
 }
 
 export function statusTone(status: PaneAgentStatus): StatusTone {
