@@ -167,8 +167,20 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 
 
 /** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
+/** Command to install Paseo CLI and the paseo-mux plugin on a remote machine. */
+export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
+
+/** Machine prefix for remote `herdr-core` panes (`hc:<machine>/<addr>` -> `<machine>`), or null for local/other backends. */
+export function herdrCoreMachine(terminalId: string): string | null {
+  if (!terminalId.startsWith("hc:")) return null;
+  const raw = terminalId.slice(3);
+  const slash = raw.indexOf("/");
+  if (slash <= 0 || slash === raw.length - 1 || raw.indexOf("/", slash + 1) !== -1) return null;
+  return raw.slice(0, slash);
+}
+
 export interface RowActions {
-  /** Open the pane's Paseo chat (or bind one); never offered for a pane with no agent. */
+  /** Open the pane's Paseo chat (or bind one); never offered for a pane with no agent or a remote `herdr-core` pane. */
   openAgent: "open" | "bind" | null;
   /** Open the pane as a Paseo terminal. Agent panes call it "Open in terminal"; plain panes "Open existing terminal". */
   openTerminal: boolean;
@@ -176,15 +188,16 @@ export interface RowActions {
 }
 
 export function rowActions(
-  agent: { plain: boolean; paseoAgentId: string | null; provider: string | null; cwd: string | null; attach: unknown; canRestart: boolean },
+  agent: { terminalId?: string; plain: boolean; paseoAgentId: string | null; provider: string | null; cwd: string | null; attach: unknown; canRestart: boolean },
   opts: { canNavigate: boolean },
 ): RowActions {
   const { canNavigate } = opts;
+  const remote = agent.terminalId ? herdrCoreMachine(agent.terminalId) !== null : false;
   const hasCwd = Boolean(agent.cwd);
   return {
-    openAgent: !canNavigate ? null : agent.paseoAgentId ? "open" : !agent.plain && agent.provider && hasCwd ? "bind" : null,
-    openTerminal: Boolean(canNavigate && agent.attach && hasCwd),
-    restart: agent.canRestart,
+    openAgent: !canNavigate || remote ? null : agent.paseoAgentId ? "open" : !agent.plain && agent.provider && hasCwd ? "bind" : null,
+    openTerminal: Boolean(canNavigate && agent.attach && (hasCwd || remote)),
+    restart: remote ? false : agent.canRestart,
   };
 }
 

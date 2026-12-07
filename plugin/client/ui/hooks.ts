@@ -3,7 +3,7 @@ import { AppState } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { muxChatReadyRpc, muxOverviewRpc, muxCompanionRpc, type OverviewAgent } from "../../shared/rpc.js";
+import { muxChatReadyRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat, openMuxTerminal } from "../actions.js";
 import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, type CompanionAction } from "../helpers.js";
 import type { Navigation } from "./styles.js";
@@ -49,9 +49,11 @@ export function useOpenAgent(navigation: Navigation, onChanged: () => void) {
 /** Opens a backend pane as a Paseo terminal (the backend's attach command, no shell) and goes there. */
 export function useOpenTerminal(navigation: Navigation) {
   const paseo = usePaseo();
+  const suggest = useRpc(muxFoldersSuggestRpc);
+  const resolveHome = useCallback(async (path: string) => (await suggest({ query: path })).resolved, [suggest]);
   return useMutation({
     mutationFn: ({ agent, label, workspaceId }: { agent: OverviewAgent; label: string; workspaceId?: string }) =>
-      openMuxTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${backendLabel(backendOf(agent))}: ${label}`, terminalId: agent.terminalId, workspaceId }),
+      openMuxTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${backendLabel(backendOf(agent))}: ${label}`, terminalId: agent.terminalId, workspaceId }, resolveHome),
     onSuccess: (workspaceId) => navigation?.openWorkspace({ workspaceId }),
   });
 }

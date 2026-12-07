@@ -15,6 +15,8 @@ import {
   duplicateChatsToArchive,
   errorMessage,
   freshDuplicatesToArchive,
+  herdrCoreMachine,
+  PASEO_MUX_INSTALL_COMMAND,
   plainState,
   rowActions,
   statusLabel,
@@ -118,11 +120,22 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
     }
   }, [agent.attachCommand, toast]);
 
+  const copyInstall = useCallback(async () => {
+    try {
+      await copyText(PASEO_MUX_INSTALL_COMMAND);
+      toast.show("Copied install command", { variant: "success" });
+    } catch {
+      toast.error("Couldn't copy. Select the text instead.");
+    }
+  }, [toast]);
+
+  const remoteMachine = herdrCoreMachine(agent.terminalId);
   const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending;
   const summary = [
     agent.plain ? plainState(agent) : statusLabel(agent.status),
     agent.harness,
     backendLabel(backendOf(agent)),
+    remoteMachine ? `remote: ${remoteMachine}` : null,
     agent.model,
   ].filter(Boolean).join(" · ");
   const openChatLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
@@ -131,6 +144,18 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
   return (
     <>
       <Text style={styles.muted}>{summary}</Text>
+
+      {remoteMachine ? (
+        <Banner
+          tone="accent"
+          title={`Remote machine (${remoteMachine})`}
+          styles={styles}
+          theme={theme}
+          action={<Button label="Copy install command" onPress={copyInstall} styles={styles} />}
+        >
+          {`This pane runs on ${remoteMachine}, so local chat is disabled. Attach to its terminal below, or run Paseo daemon with paseo-mux on ${remoteMachine} and connect to it directly.`}
+        </Banner>
+      ) : null}
 
       {readOnly ? (
         <Banner tone="warning" title="Read-only" styles={styles} theme={theme}>

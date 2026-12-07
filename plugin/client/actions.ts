@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { errorMessage, needsHomeExpansion, validateFolder } from "./helpers.js";
+import { errorMessage, herdrCoreMachine, needsHomeExpansion, validateFolder } from "./helpers.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { OverviewAgent } from "../shared/rpc.js";
 
@@ -63,12 +63,14 @@ export function herdrCoreClientAttachSpec(terminalId: string): AttachSpec | null
 export async function openMuxTerminal(
   paseo: Paseo,
   target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string; terminalId?: string; workspaceId?: string },
+  resolveHome?: (folder: string) => Promise<string | null>,
 ): Promise<string> {
   const isRex = Boolean(target.terminalId?.startsWith("rex:"));
   if (isRex) {
     throw new Error("Rex panes don't support interactive CLI terminal attach; open the pane in your Rex app or chat with the agent directly here.");
   }
   const isHc = Boolean(target.terminalId?.startsWith("hc:"));
+  const isRemoteHc = Boolean(target.terminalId && herdrCoreMachine(target.terminalId));
   const isTmux = Boolean(target.terminalId?.startsWith("tmux:"));
   const attach =
     target.attach ??
@@ -77,11 +79,13 @@ export async function openMuxTerminal(
       : isTmux && target.terminalId
         ? tmuxClientAttachSpec(target.terminalId, target.workspaceId)
         : null);
-  if (!attach || !target.cwd) {
+  // Remote herdr-core folders belong to the remote host; open the terminal in the local daemon's home folder instead.
+  const localCwd = isRemoteHc ? (resolveHome ? await resolveHome("~") : null) : target.cwd;
+  if (!attach || !localCwd) {
     const cli = isHc ? "herdr-core" : isTmux ? "tmux" : "terminal";
     throw new Error(`This pane can't be opened as a terminal here: the daemon could not find the ${cli} command, or the pane has no folder`);
   }
-  const workspace = await paseo.workspaces.open(target.cwd);
+  const workspace = await paseo.workspaces.open(localCwd);
   await workspace.terminals.create({ name: target.name, command: attach.command, args: attach.args });
   return workspace.id;
 }

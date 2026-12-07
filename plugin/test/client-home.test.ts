@@ -59,6 +59,24 @@ describe("openMuxTerminal", () => {
     await expect(openMuxTerminal({ workspaces: { open } } as never, { cwd: null, attach: { command: "h", args: [] }, name: "x" })).rejects.toThrow(/can't be opened as a terminal/);
     expect(open).not.toHaveBeenCalled();
   });
+  it("opens remote herdr-core panes in the local daemon's home folder instead of the remote cwd", async () => {
+    const create = vi.fn(async () => ({}));
+    const open = vi.fn(async () => ({ id: "ws-local", terminals: { create } }));
+    const resolveHome = vi.fn(async () => "/Users/yue");
+    const id = await openMuxTerminal(
+      { workspaces: { open } } as never,
+      { cwd: "/home/yue/repo/quipu", attach: { command: "/Users/yue/.local/bin/herdr-core", args: ["attach", "homelab/t3"] }, name: "herdr-core: antigravity", terminalId: "hc:homelab/t3" },
+      resolveHome,
+    );
+    expect(id).toBe("ws-local");
+    expect(resolveHome).toHaveBeenCalledWith("~");
+    expect(open).toHaveBeenCalledWith("/Users/yue");
+    expect(create).toHaveBeenCalledWith({
+      name: "herdr-core: antigravity",
+      command: "/Users/yue/.local/bin/herdr-core",
+      args: ["attach", "homelab/t3"],
+    });
+  });
 });
 
 describe("openNewPane", () => {
