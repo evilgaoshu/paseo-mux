@@ -1,4 +1,4 @@
-import type { FlatAgent } from "./sort.js";
+import type { FlatAgent } from "./view.js";
 import { agentSpeech, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
 import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, type CacheState } from "./time.js";
 

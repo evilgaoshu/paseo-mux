@@ -44,34 +44,3 @@ export function isHarnessEnabled(
 ): boolean {
   return settingKey ? values[settingKey] !== false : true;
 }
-
-/**
- * How the Mux screen orders its agents. Host-scoped (the SDK has no per-device store), so every device that opens this
- * host shares one choice. `field` is validated by the client against its sort list, so an unknown value falls back to the backend order.
- */
-export const muxViewSettings = defineSettings({
-  id: "mux-overview-view",
-  scope: "host",
-  version: 1,
-  schema: z.object({
-    field: z.string().max(32).default("order"),
-    dir: z.enum(["asc", "desc"]).nullable().default(null),
-    grouped: z.boolean().default(true),
-    /** Off by default so plain shell panes do not clutter AI agent rows. */
-    showShells: z.boolean().default(false),
-  }),
-});
-
-/**
- * Whether the backend overview rows show the compact summary (default: status badge, names, one time fact and the main button)
- * or expanded details (all facts, raw ids, attach command, restart and duplicate archiving). Host-scoped like
- * `mux-overview-view`, so every device that opens this host shares one choice.
- */
-export const muxDensitySettings = defineSettings({
-  id: "mux-overview-density",
-  scope: "host",
-  version: 1,
-  schema: z.object({
-    expanded: z.boolean().default(false),
-  }),
-});
