@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { access, constants, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import type { HarnessHostContext, QuotaSnapshot, QuotaWindow } from "./harness/types.js";
+import type { HarnessHostContext, QuotaGroup, QuotaSnapshot, QuotaWindow } from "./harness/types.js";
 
 export interface QuotaMetricRow {
   label: string;
@@ -21,8 +21,6 @@ const MAX_QUOTA_FILE_BYTES = 128 * 1024;
 const MAX_ROLLOUT_TAIL_BYTES = 256 * 1024;
 const CODEX_SCAN_TTL_MS = 10_000;
 const AGY_USAGE_TIMEOUT_MS = 20_000;
-
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 function expandTilde(value: string, home: string): string {
   if (value === "~") return home;
@@ -89,6 +87,30 @@ function parseWindow(raw: unknown, nowMs: number): QuotaWindow | undefined {
   return { usedPercent, ...(resetsAt !== undefined ? { resetsAt } : {}), ...(label ? { label } : {}) };
 }
 
+function parseGroup(raw: unknown, nowMs: number): QuotaGroup | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : "";
+  if (!label) return undefined;
+  const fiveHour = parseWindow(rec.fiveHour ?? rec.five_hour, nowMs);
+  const weekly = parseWindow(rec.weekly ?? rec.seven_day, nowMs);
+  if (!fiveHour && !weekly) return undefined;
+  return { label, ...(fiveHour ? { fiveHour } : {}), ...(weekly ? { weekly } : {}) };
+}
+
+function pruneGroup(group: QuotaGroup, nowMs: number): QuotaGroup | null {
+  const fiveHour =
+    group.fiveHour && (group.fiveHour.resetsAt === undefined || group.fiveHour.resetsAt > nowMs)
+      ? group.fiveHour
+      : undefined;
+  const weekly =
+    group.weekly && (group.weekly.resetsAt === undefined || group.weekly.resetsAt > nowMs)
+      ? group.weekly
+      : undefined;
+  if (!fiveHour && !weekly) return null;
+  return { label: group.label, ...(fiveHour ? { fiveHour } : {}), ...(weekly ? { weekly } : {}) };
+}
+
 function pruneSnapshot(raw: QuotaSnapshot | null, nowMs: number): QuotaSnapshot | null {
   if (!raw) return null;
   const fiveHour =
@@ -99,10 +121,15 @@ function pruneSnapshot(raw: QuotaSnapshot | null, nowMs: number): QuotaSnapshot 
     raw.weekly && (raw.weekly.resetsAt === undefined || raw.weekly.resetsAt > nowMs)
       ? raw.weekly
       : undefined;
-  if (!fiveHour && !weekly) return null;
+  const groups = Array.isArray(raw.groups)
+    ? raw.groups.map((group) => pruneGroup(group, nowMs)).filter((group): group is QuotaGroup => group !== null)
+    : undefined;
+  const hasGroups = groups !== undefined && groups.length > 0;
+  if (!fiveHour && !weekly && !hasGroups) return null;
   return {
     ...(fiveHour ? { fiveHour } : {}),
     ...(weekly ? { weekly } : {}),
+    ...(hasGroups ? { groups } : {}),
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
   };
 }
@@ -174,17 +201,26 @@ export async function readAgyQuotaCache(
   if (!data) return null;
   const fiveHour = parseWindow(data.fiveHour ?? data.five_hour, nowMs);
   const weekly = parseWindow(data.weekly ?? data.seven_day, nowMs);
-  if (!fiveHour && !weekly) return null;
+  const groups = Array.isArray(data.groups)
+    ? data.groups.map((raw) => parseGroup(raw, nowMs)).filter((group): group is QuotaGroup => group !== undefined)
+    : undefined;
+  const hasGroups = groups !== undefined && groups.length > 0;
+  if (!fiveHour && !weekly && !hasGroups) return null;
   const updatedAt = typeof data.updatedAt === "string" ? data.updatedAt : undefined;
   return {
     ...(fiveHour ? { fiveHour } : {}),
     ...(weekly ? { weekly } : {}),
+    ...(hasGroups ? { groups } : {}),
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
 
 function cleanGroupLabel(name: string): string {
-  return name.trim().replace(/(?:^|\s+)models$/i, "").trim();
+  return name
+    .trim()
+    .replace(/(?:^|\s+)models$/i, "")
+    .replace(/\s+and\s+/gi, " & ")
+    .trim();
 }
 
 function isApiKeySignIn(message: string): boolean {
@@ -252,13 +288,19 @@ export function parseAgyUsageOutput(stdout: string, nowMs = Date.now()): QuotaSn
 
   let fiveHour: QuotaWindow | undefined;
   let weekly: QuotaWindow | undefined;
+  const groupByLabel = new Map<string, QuotaGroup>();
   const multiGroup = groups.length > 1;
 
   for (const rawGroup of groups) {
     if (!rawGroup || typeof rawGroup !== "object") continue;
     const group = rawGroup as Record<string, unknown>;
-    const groupLabel = typeof group.name === "string" ? cleanGroupLabel(group.name) : "";
+    const cleanedLabel = typeof group.name === "string" ? cleanGroupLabel(group.name) : "";
+    // With several groups only `groups` is displayed, so an unnamed one needs a label or its windows vanish.
+    const groupLabel = cleanedLabel || (multiGroup ? "Other" : "");
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    const existingGroup = groupLabel ? groupByLabel.get(groupLabel) : undefined;
+    let groupFiveHour: QuotaWindow | undefined = existingGroup?.fiveHour;
+    let groupWeekly: QuotaWindow | undefined = existingGroup?.weekly;
     for (const rawBucket of buckets) {
       if (!rawBucket || typeof rawBucket !== "object") continue;
       const bucket = rawBucket as Record<string, unknown>;
@@ -273,16 +315,28 @@ export function parseAgyUsageOutput(stdout: string, nowMs = Date.now()): QuotaSn
       const parsedReset = normalizeResetMs(bucket.reset_time);
       const resetsAt = parsedReset !== undefined && parsedReset > nowMs ? parsedReset : undefined;
       const win = typeof bucket.window === "string" ? bucket.window.trim().toLowerCase() : "";
-      const candidate: QuotaWindow = {
+      const groupCandidate: QuotaWindow = {
         usedPercent,
         ...(resetsAt !== undefined ? { resetsAt } : {}),
+      };
+      const topCandidate: QuotaWindow = {
+        ...groupCandidate,
         ...(multiGroup && groupLabel ? { label: groupLabel } : {}),
       };
       if (win === "5h" || win === "five_hour") {
-        if (!fiveHour || candidate.usedPercent > fiveHour.usedPercent) fiveHour = candidate;
+        if (!fiveHour || topCandidate.usedPercent > fiveHour.usedPercent) fiveHour = topCandidate;
+        if (!groupFiveHour || groupCandidate.usedPercent > groupFiveHour.usedPercent) groupFiveHour = groupCandidate;
       } else if (win === "weekly" || win === "7d" || win === "seven_day") {
-        if (!weekly || candidate.usedPercent > weekly.usedPercent) weekly = candidate;
+        if (!weekly || topCandidate.usedPercent > weekly.usedPercent) weekly = topCandidate;
+        if (!groupWeekly || groupCandidate.usedPercent > groupWeekly.usedPercent) groupWeekly = groupCandidate;
       }
+    }
+    if (groupLabel && (groupFiveHour || groupWeekly)) {
+      groupByLabel.set(groupLabel, {
+        label: groupLabel,
+        ...(groupFiveHour ? { fiveHour: groupFiveHour } : {}),
+        ...(groupWeekly ? { weekly: groupWeekly } : {}),
+      });
     }
   }
 
@@ -290,9 +344,11 @@ export function parseAgyUsageOutput(stdout: string, nowMs = Date.now()): QuotaSn
     throw new Error("No active usage quota windows reported by Antigravity.");
   }
 
+  const parsedGroups = [...groupByLabel.values()];
   return {
     ...(fiveHour ? { fiveHour } : {}),
     ...(weekly ? { weekly } : {}),
+    ...(parsedGroups.length > 1 ? { groups: parsedGroups } : {}),
     updatedAt: new Date(nowMs).toISOString(),
   };
 }
@@ -561,14 +617,20 @@ export function clearQuotaCachesForTests(): void {
   codexScanCache.clear();
 }
 
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
+function remainingPercent(usedPercent: number): number {
+  return Math.max(0, Math.min(100, 100 - Math.round(usedPercent)));
 }
 
-function formatResetTime(resetsAtMs: number, includeWeekday: boolean): string {
-  const d = new Date(resetsAtMs);
-  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  return includeWeekday ? `${WEEKDAYS[d.getDay()]!} ${hhmm}` : hhmm;
+function formatResetIn(resetsAtMs: number, nowMs: number): string {
+  const diffMs = Math.max(0, resetsAtMs - nowMs);
+  const totalMinutes = Math.round(diffMs / 60_000);
+  if (totalMinutes < 1) return "<1m";
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return `${minutes}m`;
 }
 
 function quotaTone(usedPercent: number): "default" | "warning" | "danger" {
@@ -577,35 +639,58 @@ function quotaTone(usedPercent: number): "default" | "warning" | "danger" {
   return "default";
 }
 
+function formatWindowValue(window: QuotaWindow, nowMs: number, includeLabel: boolean): string {
+  const parts = [`${remainingPercent(window.usedPercent)}% left`];
+  if (window.resetsAt !== undefined && window.resetsAt > nowMs) {
+    parts.push(`resets in ${formatResetIn(window.resetsAt, nowMs)}`);
+  }
+  if (includeLabel && window.label) parts.push(window.label);
+  return parts.join(" · ");
+}
+
 /**
  * Format 5h & weekly quota windows into clean `SessionMetric` rows for Paseo's Context Window popover.
- * Drops expired windows (`resetsAt <= nowMs`).
+ * Drops expired windows (`resetsAt <= nowMs`) and preserves all model groups when multiple are reported.
  */
 export function formatQuotaMetrics(quota: QuotaSnapshot | null | undefined, nowMs = Date.now()): QuotaMetricRow[] {
   const pruned = pruneSnapshot(quota ?? null, nowMs);
   if (!pruned) return [];
   const rows: QuotaMetricRow[] = [];
 
-  if (pruned.fiveHour) {
-    const w = pruned.fiveHour;
-    const parts = [`${Math.round(w.usedPercent)}% used`];
-    if (w.resetsAt !== undefined) parts.push(`resets ${formatResetTime(w.resetsAt, false)}`);
-    if (w.label) parts.push(w.label);
+  if (pruned.groups && pruned.groups.length > 1) {
+    for (const group of pruned.groups) {
+      if (group.weekly) {
+        rows.push({
+          label: `${group.label} Weekly`,
+          value: formatWindowValue(group.weekly, nowMs, false),
+          tone: quotaTone(group.weekly.usedPercent),
+        });
+      }
+      if (group.fiveHour) {
+        rows.push({
+          label: `${group.label} 5h`,
+          value: formatWindowValue(group.fiveHour, nowMs, false),
+          tone: quotaTone(group.fiveHour.usedPercent),
+        });
+      }
+    }
+    return rows;
+  }
+
+  const fiveHour = pruned.fiveHour ?? pruned.groups?.[0]?.fiveHour;
+  const weekly = pruned.weekly ?? pruned.groups?.[0]?.weekly;
+  if (fiveHour) {
     rows.push({
       label: "5h Quota",
-      value: parts.join(" · "),
-      tone: quotaTone(w.usedPercent),
+      value: formatWindowValue(fiveHour, nowMs, true),
+      tone: quotaTone(fiveHour.usedPercent),
     });
   }
-  if (pruned.weekly) {
-    const w = pruned.weekly;
-    const parts = [`${Math.round(w.usedPercent)}% used`];
-    if (w.resetsAt !== undefined) parts.push(`resets ${formatResetTime(w.resetsAt, true)}`);
-    if (w.label) parts.push(w.label);
+  if (weekly) {
     rows.push({
       label: "Weekly Quota",
-      value: parts.join(" · "),
-      tone: quotaTone(w.usedPercent),
+      value: formatWindowValue(weekly, nowMs, true),
+      tone: quotaTone(weekly.usedPercent),
     });
   }
   return rows;

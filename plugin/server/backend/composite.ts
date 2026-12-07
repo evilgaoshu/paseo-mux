@@ -9,6 +9,7 @@ import {
   TabListResultSchema,
   WorkspaceListResultSchema,
   type AgentInfo,
+  type AgentListResult,
   type IntegrationInfo,
   type IntegrationListResult,
   type PaneInfo,
@@ -17,6 +18,7 @@ import {
 } from "./protocol.js";
 import type { BackendMode } from "../../shared/settings.js";
 import type { BackendsHealth } from "../../shared/rpc.js";
+import { herdrCoreMachine } from "../../shared/remote.js";
 import { mergeSubscriptions } from "./observer.js";
 
 /**
@@ -95,6 +97,7 @@ function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo
 const PROC_PROBE_TIMEOUT_MS = 1500;
 
 interface ProcessIdentity {
+  host: string | null;
   pid: number;
   tty: string | null;
 }
@@ -107,18 +110,19 @@ async function probeProcessIdentity(
   try {
     const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
     const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    const reply = await client.request("pane.process_info", { pane_id: paneId }, { signal });
+    const reply = await client.request("pane.process_info", { pane_id: paneId, cached: true }, { signal });
     const info: PaneProcessInfo = PaneProcessInfoResultSchema.parse(reply).process_info;
     const pid = info.foreground_process_group_id ?? info.shell_pid;
     if (!pid) return null;
     const tty = info.tty?.trim() || null;
-    return { pid, tty };
+    return { host: herdrCoreMachine(paneId), pid, tty };
   } catch {
     return null;
   }
 }
 
 function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
+  if (a.host !== b.host) return false;
   if (a.pid !== b.pid) return false;
   if (a.tty !== null && b.tty !== null) return a.tty === b.tty;
   return true;
@@ -324,11 +328,42 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     throw firstError ?? new Error(`No terminal backends are configured for backendMode="${mode}"`);
   }
 
+  /**
+   * A session validating a bound terminal passes `terminal_id` to `agent.list`. The owning backend is asked strictly, so
+   * an outage there throws (a disconnect) instead of returning another backend's list and freezing the chat. A disabled
+   * owner answers an empty list, which freezes the chat as before. Higher-priority backends are still merged in
+   * (best effort) so a pane they already own is deduplicated away exactly as in the overview.
+   */
+  async function targetedAgentList(owner: BackendSlot, params: BackendParams["agent.list"], reqOptions?: RequestOptions): Promise<AgentListResult> {
+    const enabled = enabledBackends();
+    const index = enabled.findIndex((entry) => entry.kind === owner);
+    if (index < 0) return { type: "agent_list", agents: [] };
+    const ownerClient = enabled[index]!.client;
+    const own = AgentListResultSchema.parse(await ownerClient.request("agent.list", params, reqOptions)).agents;
+    const higher = enabled.slice(0, index);
+    if (higher.length === 0) return { type: "agent_list", agents: own };
+    const settled = await Promise.allSettled(higher.map((entry) => entry.client.request("agent.list", {}, reqOptions)));
+    const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
+    settled.forEach((result, i) => {
+      if (result.status !== "fulfilled") return;
+      const parsed = AgentListResultSchema.safeParse(result.value);
+      if (parsed.success) groups.push({ client: higher[i]!.client, items: parsed.data.agents });
+    });
+    groups.push({ client: ownerClient, items: own });
+    return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
+  }
+
   async function request<M extends BackendMethod>(method: M, params?: BackendParams[M], reqOptions?: RequestOptions): Promise<unknown> {
     if (method === "ping") return ping(reqOptions);
-    if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
-
     const ids = targetIdsOf(params as Record<string, unknown> | undefined);
+    if (method === "agent.list" && ids.length > 0) {
+      const owner: BackendSlot | null = ids.some(isHerdrCoreBackendId) ? "herdr-core"
+        : ids.some(isRexBackendId) ? "rex"
+        : ids.some(isTmuxBackendId) ? "tmux"
+        : null;
+      if (owner) return targetedAgentList(owner, params as BackendParams["agent.list"], reqOptions);
+    }
+    if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
 
     if (ids.some(isHerdrCoreBackendId)) {
       return requireBackend("herdr-core").request(method, params, reqOptions);
@@ -361,6 +396,14 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     subscriptions: SubscriptionDescriptor[],
     subOptions?: { signal?: AbortSignal; reconnect?: ReconnectOptions },
   ): BackendSubscription {
+    const targeted = new Set<BackendSlot>();
+    for (const sub of subscriptions) {
+      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
+      if (!paneId) continue;
+      if (isHerdrCoreBackendId(paneId)) targeted.add("herdr-core");
+      else if (isRexBackendId(paneId)) targeted.add("rex");
+      else if (isTmuxBackendId(paneId)) targeted.add("tmux");
+    }
     const hcSubs: SubscriptionDescriptor[] = [];
     const rexSubs: SubscriptionDescriptor[] = [];
     const tmuxSubs: SubscriptionDescriptor[] = [];
@@ -371,10 +414,13 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         else if (isRexBackendId(paneId)) rexSubs.push(sub);
         else if (isTmuxBackendId(paneId)) tmuxSubs.push(sub);
       } else {
-        // Unscoped lifecycle events (pane.updated, pane.moved, pane.agent_detected) go to every enabled backend.
-        hcSubs.push(sub);
-        rexSubs.push(sub);
-        tmuxSubs.push(sub);
+        // When the subscription targets specific backend pane(s), scope unscoped lifecycle events
+        // (`pane.updated`, `pane.moved`, `pane.agent_detected`) to those backend(s) only so an
+        // unrelated backend's reconnect flap cannot bleed `observer.disconnected` / `observer.resync`
+        // into this session. Truly global subscriptions (`targeted.size === 0`) fan out to all backends.
+        if (targeted.size === 0 || targeted.has("herdr-core")) hcSubs.push(sub);
+        if (targeted.size === 0 || targeted.has("rex")) rexSubs.push(sub);
+        if (targeted.size === 0 || targeted.has("tmux")) tmuxSubs.push(sub);
       }
     }
     const streams: BackendSubscription[] = [];

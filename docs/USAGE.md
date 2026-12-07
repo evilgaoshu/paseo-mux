@@ -10,7 +10,7 @@ Each chat belongs to one Mux provider. The provider is picked by the agent the b
 |---|---|---|---|---|
 | **Claude Code (Mux)** | `claude` | Claude's JSONL transcript | Typed into the pane; `Esc` stops | Context and quota telemetry, `/` commands, images, steer, `[Allow]`/`[Deny]` cards |
 | **Codex (Mux)** | `codex` | Codex rollout file | Typed into the pane; `Esc` stops | Same as Claude Code |
-| **Antigravity (Mux)** | `agy` | agy transcript | Typed into the pane; `Esc` stops | Same; quota refreshes only when you tap the **Quota** pill |
+| **Antigravity (Mux)** | `agy` | agy transcript | Typed into the pane; `Esc` stops | Same; quota shows in Context Window (refresh via Backends or Command Center) |
 | **Pi (Mux)** | `pi` | Pi session file | Pi input companion | Live model and thinking-level controls |
 | **Generic (Mux)** | anything else | Screen samples | Typed into the pane; `Esc` stops | — |
 

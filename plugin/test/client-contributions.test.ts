@@ -12,12 +12,15 @@ vi.mock("../client/home", () => ({ registerMuxHome: () => () => {} }));
 const PASEO_ID = /^[a-z][a-z0-9-]*$/;
 
 describe("client contributions", () => {
-  it("uses only ids and timeline renderer kinds that Paseo's loader accepts", async () => {
+  it("uses only ids and timeline renderer kinds that Paseo's loader accepts, and wires the quota refresh command", async () => {
     const ids: string[] = [];
-    const record = (value: string) => { ids.push(value); return () => {}; };
+    const commands: Array<{ id?: string; onSelect?: (ctx: { openScreen: (input: { screenId: string; params?: Record<string, string> }) => void }) => Promise<void> | void }> = [];
     const client = new Proxy({}, {
-      get: (_target, method: string) => (contribution: { id?: string; kind?: string }) =>
-        record(method === "addTimelineRenderer" ? contribution.kind ?? "" : contribution.id ?? ""),
+      get: (_target, method: string) => (contribution: { id?: string; kind?: string; onSelect?: (ctx: never) => Promise<void> | void }) => {
+        ids.push(method === "addTimelineRenderer" ? contribution.kind ?? "" : contribution.id ?? "");
+        if (method === "addCommandCenterItem") commands.push(contribution as (typeof commands)[number]);
+        return () => {};
+      },
     });
     // A computed specifier: the server tsconfig that checks tests has no JSX; Vitest resolves the .tsx at run time.
     const entry = "../index.client.js";
@@ -25,6 +28,15 @@ describe("client contributions", () => {
     const cleanup = contribute(client as never);
     expect(ids.length).toBeGreaterThan(0);
     expect(ids.filter((id) => !PASEO_ID.test(id))).toEqual([]);
+
+    const quotaCommand = commands.find((cmd) => cmd.id === "mux-refresh-agy-quota");
+    expect(quotaCommand).toBeDefined();
+    const openScreen = vi.fn();
+    await quotaCommand!.onSelect!({ openScreen });
+    expect(openScreen).toHaveBeenCalledExactlyOnceWith({
+      screenId: "mux-overview",
+      params: { sheet: "backends", refreshQuota: expect.any(String) },
+    });
     cleanup();
   });
 });

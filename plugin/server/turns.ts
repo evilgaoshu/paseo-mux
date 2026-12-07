@@ -38,6 +38,13 @@ export interface TurnTrackerThresholds {
   unknownBindingLossMs: number;
   /** Reconnect attempts give up after this long → connectivity failure. */
   reconnectGiveUpMs: number;
+  /** Disconnect must persist at least this long before emitting a user-facing warning notice. */
+  connectivityNoticeDelayMs: number;
+  /**
+   * Minimum gap between repeated disconnect notices when no conversation activity occurred in between. Never delays a
+   * notice past `reconnectGiveUpMs` into the current outage.
+   */
+  connectivityNoticeCooldownMs: number;
   /** An interrupt that has not ended the turn after this → warning notice. */
   interruptPendingMs: number;
   /** Uncertain delivery with no transcript entry settles only after native idle has held this long. */
@@ -59,6 +66,8 @@ export interface TurnTrackerThresholds {
 export const DEFAULT_TURN_THRESHOLDS: TurnTrackerThresholds = {
   unknownBindingLossMs: 30_000,
   reconnectGiveUpMs: 60_000,
+  connectivityNoticeDelayMs: 5_000,
+  connectivityNoticeCooldownMs: 5 * 60_000,
   interruptPendingMs: 10_000,
   uncertainSettleMs: 15_000,
   idleSettleMs: 3_000,
@@ -72,7 +81,7 @@ export type TurnEffect =
   | { type: "prompt_accepted"; clientMessageId: string; turnId: string }
   | { type: "prompt_failed"; clientMessageId: string; message: string }
   | { type: "prompt_uncertain"; clientMessageId: string; turnId: string; message?: string }
-  | { type: "notice"; id: string; severity: "info" | "warning" | "error"; title: string; description?: string; dismissed?: boolean };
+  | { type: "notice"; id: string; severity: "info" | "warning" | "error"; title: string; description?: string; dismissed?: boolean; reason?: string };
 
 /** Reservation baseline: the counters the backend reported when the prompt was admitted (status-evidence mode). */
 export interface TurnBaseline {
@@ -112,6 +121,9 @@ export class TurnTracker {
   private lastStatus: AgentStatus = "unknown";
   private unknownSince: number | null = null;
   private disconnectedSince: number | null = null;
+  private connectivityNoticed = false;
+  private lastConnectivityNoticeAt: number | null = null;
+  private disconnectReason: string | null = null;
   private interruptedAt: number | null = null;
   private interruptNoticed = false;
   /** Consecutive qualifying early-abort observations: when the first was made and how many so far. */
@@ -497,6 +509,12 @@ export class TurnTracker {
   /** The bound pane/agent disappeared or was replaced. */
   bindingLost(message: string): void {
     this.clearInterrupt();
+    if (this.connectivityNoticed) {
+      this.connectivityNoticed = false;
+      this.emit({ type: "notice", id: "connectivity", severity: "warning", title: "Disconnected from terminal backend", dismissed: true });
+    }
+    this.disconnectedSince = null;
+    this.disconnectReason = null;
     if (this.phase.kind === "active" || this.phase.kind === "ending") {
       const { turnId } = this.phase;
       this.phase = { kind: "idle" };
@@ -514,15 +532,51 @@ export class TurnTracker {
   }
 
   /** The observer lost its connection to the backend (not a native failure). */
-  observeConnectivityLost(): void {
-    if (this.disconnectedSince !== null) return;
-    this.disconnectedSince = this.now();
+  observeConnectivityLost(reason?: string): void {
+    const trimmed = reason?.trim() || null;
+    if (trimmed) this.disconnectReason = trimmed;
+    if (this.disconnectedSince === null) {
+      this.disconnectedSince = this.now();
+    }
+    this.maybeEmitConnectivityNotice(this.now());
+  }
+
+  /** Re-check whether an ongoing disconnect has crossed its notice grace/cooldown boundary. */
+  tickConnectivity(): void {
+    if (this.disconnectedSince === null) return;
+    this.maybeEmitConnectivityNotice(this.now());
+  }
+
+  /** Real conversation progress happened (new message or turn), so a later outage should not be suppressed by flap cooldown. */
+  noteConversationActivity(): void {
+    this.lastConnectivityNoticeAt = null;
+  }
+
+  /** Earliest timestamp at which an ongoing disconnect should emit its user-facing warning notice, or null. */
+  get nextConnectivityNoticeDeadline(): number | null {
+    if (this.disconnectedSince === null || this.connectivityNoticed) return null;
+    const afterDelay = this.disconnectedSince + this.thresholds.connectivityNoticeDelayMs;
+    const afterCooldown = this.lastConnectivityNoticeAt !== null
+      ? this.lastConnectivityNoticeAt + this.thresholds.connectivityNoticeCooldownMs
+      : 0;
+    // The cooldown only suppresses flaps: an outage that outlasts the reconnect window is real and is shown regardless.
+    const persistent = this.disconnectedSince + Math.max(this.thresholds.reconnectGiveUpMs, this.thresholds.connectivityNoticeDelayMs);
+    return Math.max(afterDelay, Math.min(afterCooldown, persistent));
+  }
+
+  private maybeEmitConnectivityNotice(now: number): void {
+    if (this.disconnectedSince === null || this.connectivityNoticed) return;
+    const deadline = this.nextConnectivityNoticeDeadline;
+    if (deadline === null || now < deadline) return;
+    this.connectivityNoticed = true;
+    this.lastConnectivityNoticeAt = now;
     this.emit({
       type: "notice",
       id: "connectivity",
       severity: "warning",
-      title: "Lost connection to the terminal backend",
-      description: "Input is suspended until the connection is restored.",
+      title: "Disconnected from terminal backend",
+      description: "Reconnecting automatically; input is paused until restored.",
+      ...(this.disconnectReason ? { reason: this.disconnectReason } : {}),
     });
   }
 
@@ -530,8 +584,13 @@ export class TurnTracker {
   observeConnectivityRestored(): void {
     if (this.disconnectedSince === null) return;
     const elapsed = this.now() - this.disconnectedSince;
+    const wasNoticed = this.connectivityNoticed;
     this.disconnectedSince = null;
-    this.emit({ type: "notice", id: "connectivity", severity: "warning", title: "Lost connection to the terminal backend", dismissed: true });
+    this.connectivityNoticed = false;
+    this.disconnectReason = null;
+    if (wasNoticed) {
+      this.emit({ type: "notice", id: "connectivity", severity: "warning", title: "Disconnected from terminal backend", dismissed: true });
+    }
     if (this.phase.kind === "active" || this.phase.kind === "ending") {
       if (elapsed > this.thresholds.reconnectGiveUpMs) {
         const { turnId } = this.phase;
@@ -623,6 +682,8 @@ export class TurnTracker {
     this.phase = { kind: "idle" };
     this.clearInterrupt();
     this.disconnectedSince = null;
+    this.connectivityNoticed = false;
+    this.disconnectReason = null;
     this.unknownSince = null;
     this.idleSince = null;
   }
@@ -630,6 +691,8 @@ export class TurnTracker {
   private emit(effect: TurnEffect): void {
     if (effect.type === "notice" && effect.id === "blocked") {
       this.lastWasBlocked = effect.dismissed ? false : true;
+    } else if (effect.type === "turn" && (effect.state === "started" || effect.state === "completed")) {
+      this.lastConnectivityNoticeAt = null;
     }
     this.onEffect(effect);
   }

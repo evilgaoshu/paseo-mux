@@ -1,5 +1,5 @@
-import { agentLabel, herdrCoreMachine, paneText, tabText, workspaceText } from "./helpers.js";
-import type { BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
+import { agentLabel, backendOf, herdrCoreMachine, paneText, tabText, workspaceText } from "./helpers.js";
+import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
 /**
  * What the Mux screen shows, as pure functions of the overview: the panes flattened with their place, the filter chips and
@@ -9,7 +9,7 @@ import type { BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus 
 
 export interface FlatAgent {
   agent: OverviewAgent;
-  workspace: { id: string; number: number; label: string; cwd: string | null };
+  workspace: { id: string; number: number; label: string; cwd: string | null; backend?: BackendKind };
   tab: { id: string; number: number; label: string };
   /** How many panes (agents and plain terminals) the tab holds; a pane number is shown only when this is more than one. */
   tabPanes: number;
@@ -18,7 +18,13 @@ export interface FlatAgent {
 export function flattenOverview(workspaces: readonly OverviewWorkspace[]): FlatAgent[] {
   return workspaces.flatMap((workspace) => workspace.tabs.flatMap((tab) => tab.agents.map((agent): FlatAgent => ({
     agent,
-    workspace: { id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd },
+    workspace: {
+      id: workspace.workspaceId,
+      number: workspace.number,
+      label: workspace.label,
+      cwd: workspace.cwd,
+      ...(workspace.backend ? { backend: workspace.backend } : {}),
+    },
     tab: { id: tab.tabId, number: tab.number, label: tab.label },
     tabPanes: tab.agents.length,
   }))));
@@ -78,7 +84,36 @@ export function matchesHost(agent: Pick<OverviewAgent, "terminalId">, hostFilter
   return hostFilter === "all" || paneHost(agent) === hostFilter;
 }
 
-/** Case-insensitive match on what a row shows or could be looked up by: names, host, place, harness, program, folder, pane id. */
+/** Backend filter chip selection: `"all"` or one of the supported terminal backends. */
+export type BackendFilter = "all" | BackendKind;
+
+/** Supported backend filter chips in canonical display order (`herdr-core`, `Rex`, `tmux`). */
+export const BACKEND_FILTERS: readonly { id: BackendKind; label: string }[] = [
+  { id: "herdr-core", label: "herdr-core" },
+  { id: "rex", label: "Rex" },
+  { id: "tmux", label: "tmux" },
+];
+
+/** The backend owning a pane (`"herdr-core"`, `"rex"`, `"tmux"`), falling back to its workspace when the pane has none. */
+export function paneBackend(
+  agent: Pick<OverviewAgent, "backend" | "terminalId">,
+  workspace?: { backend?: BackendKind; id?: string; workspaceId?: string },
+): BackendKind | null {
+  return (
+    backendOf(agent) ??
+    (workspace ? backendOf({ backend: workspace.backend, workspaceId: workspace.workspaceId ?? workspace.id }) : null)
+  );
+}
+
+export function matchesBackend(
+  agent: Pick<OverviewAgent, "backend" | "terminalId">,
+  backendFilter: BackendFilter,
+  workspace?: { backend?: BackendKind; id?: string; workspaceId?: string },
+): boolean {
+  return backendFilter === "all" || paneBackend(agent, workspace) === backendFilter;
+}
+
+/** Case-insensitive match on what a row shows or could be looked up by: names, host, backend, place, harness, program, folder, pane id. */
 export function matchesQuery(item: FlatAgent, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
@@ -86,6 +121,7 @@ export function matchesQuery(item: FlatAgent, query: string): boolean {
   return [
     workspaceText(item.workspace),
     paneHost(agent),
+    paneBackend(agent, item.workspace) ?? "",
     tabText(item.tab),
     paneText(agent, item.tabPanes),
     agentLabel(agent),
@@ -149,42 +185,113 @@ export function availableHosts(workspaces: readonly OverviewWorkspace[]): string
   return hasLocal ? [LOCAL_HOST, ...remotes] : remotes;
 }
 
+/** Distinct backends represented in a workspace, in canonical display order (`herdr-core`, `rex`, `tmux`). */
+export function workspaceBackends(workspace: OverviewWorkspace): BackendKind[] {
+  const seen = new Set<BackendKind>();
+  for (const tab of workspace.tabs) {
+    for (const agent of tab.agents) {
+      const backend = paneBackend(agent, workspace);
+      if (backend) seen.add(backend);
+    }
+  }
+  if (seen.size === 0) {
+    const wsBackend = backendOf(workspace);
+    if (wsBackend) seen.add(wsBackend);
+  }
+  return BACKEND_FILTERS.map((entry) => entry.id).filter((backend) => seen.has(backend));
+}
+
 /**
- * How many rows each Host chip would list under `filter`, plus `"all"`: exactly what `paneSections` returns for that host,
- * so a host whose workspaces show only their plain terminals (see `paneSections`) counts those rows too.
+ * Backends offered by the Backend filter in canonical display order (`herdr-core`, `rex`, `tmux`):
+ * every backend enabled in daemon health plus any backend present in `workspaces`. Older daemons that omit
+ * `backends` health show all three so the filter remains usable.
  */
-export function hostCounts(workspaces: readonly OverviewWorkspace[], hosts: readonly string[], filter: PaneFilter): Record<string, number> {
-  const rows = (host: HostFilter) => paneSections(workspaces, filter, "", host).reduce((sum, section) => sum + section.items.length, 0);
+export function availableBackends(workspaces: readonly OverviewWorkspace[], backends?: BackendsHealth): BackendKind[] {
+  if (!backends) return BACKEND_FILTERS.map((entry) => entry.id);
+  const enabled: Record<BackendKind, boolean> = {
+    "herdr-core": Boolean(backends.herdrCore?.enabled),
+    rex: Boolean(backends.rex?.enabled),
+    tmux: Boolean(backends.tmux.enabled),
+  };
+  const present = new Set(workspaces.flatMap(workspaceBackends));
+  return BACKEND_FILTERS.map((entry) => entry.id).filter((backend) => enabled[backend] || present.has(backend));
+}
+
+/**
+ * How many rows each Host chip would list under `filter` and `backendFilter`, plus `"all"`: exactly what `paneSections`
+ * returns for that host, so a host whose workspaces show only their plain terminals (see `paneSections`) counts those rows too.
+ */
+export function hostCounts(
+  workspaces: readonly OverviewWorkspace[],
+  hosts: readonly string[],
+  filter: PaneFilter,
+  backendFilter: BackendFilter = "all",
+): Record<string, number> {
+  const rows = (host: HostFilter) =>
+    paneSections(workspaces, filter, "", host, backendFilter).reduce((sum, section) => sum + section.items.length, 0);
   return Object.fromEntries([["all", rows("all")], ...hosts.map((host) => [host, rows(host)])]);
 }
 
 /**
+ * How many rows each Backend chip would list under `filter` and `hostFilter`, plus `"all"`: exactly what `paneSections`
+ * returns for that backend, including fallback plain terminals when a workspace has no agents.
+ */
+export function backendCounts(
+  workspaces: readonly OverviewWorkspace[],
+  backends: readonly BackendKind[],
+  filter: PaneFilter,
+  hostFilter: HostFilter = "all",
+): Record<string, number> {
+  const rows = (backend: BackendFilter) =>
+    paneSections(workspaces, filter, "", hostFilter, backend).reduce((sum, section) => sum + section.items.length, 0);
+  return Object.fromEntries([["all", rows("all")], ...backends.map((backend) => [backend, rows(backend)])]);
+}
+
+/**
  * One section per workspace, with workspaces that have a local pane listed above purely remote ones (and backend number order within each group),
- * holding the panes that pass the status filter, host filter, and search. With the `all` filter and no search every
- * matching workspace is listed, even one with no agent (so it can still offer "+"); otherwise a workspace with nothing to
- * show is left out.
+ * holding the panes that pass the status filter, host filter, backend filter, and search. With the `all` filter and no search every
+ * matching empty workspace is still listed (so it can still offer "+"); otherwise a workspace with nothing to show is left out.
  */
 export function paneSections(
   workspaces: readonly OverviewWorkspace[],
   filter: PaneFilter,
   query: string,
   hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
 ): PaneSection[] {
   const items = flattenOverview(workspaces).sort(compareMuxOrder);
   const showEmpty = filter === "all" && !query.trim();
   const ordered = [...workspaces]
-    .map((workspace) => ({ workspace, remoteMachines: workspaceMachines(workspace), hosts: workspaceHosts(workspace) }))
+    .map((workspace) => ({
+      workspace,
+      remoteMachines: workspaceMachines(workspace),
+      hosts: workspaceHosts(workspace),
+      backends: workspaceBackends(workspace),
+    }))
     .sort((a, b) => Number(!a.hosts.includes(LOCAL_HOST)) - Number(!b.hosts.includes(LOCAL_HOST)) || a.workspace.number - b.workspace.number);
   const sections: PaneSection[] = [];
-  for (const { workspace, remoteMachines, hosts } of ordered) {
-    const own = items.filter((item) => item.workspace.id === workspace.workspaceId && matchesHost(item.agent, hostFilter));
+  for (const { workspace, remoteMachines, hosts, backends } of ordered) {
+    const own = items.filter(
+      (item) =>
+        item.workspace.id === workspace.workspaceId &&
+        matchesHost(item.agent, hostFilter) &&
+        matchesBackend(item.agent, backendFilter, item.workspace),
+    );
     const matched = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
     const fallbackTerminals = showEmpty && matched.length === 0 ? own.filter((item) => item.agent.plain) : [];
     const shown = matched.length > 0 ? matched : fallbackTerminals;
+    const isEmptyWorkspace = workspace.tabs.every((tab) => tab.agents.length === 0);
     const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
-    if (shown.length === 0 && !(showEmpty && hostMatches)) continue;
+    const backendMatches = backendFilter === "all" || backends.includes(backendFilter);
+    if (shown.length === 0 && !(showEmpty && isEmptyWorkspace && hostMatches && backendMatches)) continue;
     sections.push({
-      workspace: { id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd },
+      workspace: {
+        id: workspace.workspaceId,
+        number: workspace.number,
+        label: workspace.label,
+        cwd: workspace.cwd,
+        ...(workspace.backend ? { backend: workspace.backend } : {}),
+      },
       items: shown,
       hiddenTerminals: filter === "all" && fallbackTerminals.length === 0 ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
       remoteMachines,

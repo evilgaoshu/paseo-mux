@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
@@ -9,12 +9,14 @@ import { Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Styles } from "./styles.js";
 
 /** Which terminal backends answered, and the one manual action that lives with them: refreshing Antigravity's quota. */
-export function BackendsSheet({ open, onClose, connection, backends, agyEnabled, styles }: {
+export function BackendsSheet({ open, onClose, connection, backends, agyEnabled, refreshQuotaKey = null, styles }: {
   open: boolean;
   onClose(): void;
   connection: MuxConnection | null;
   backends: BackendsHealth | undefined;
   agyEnabled: boolean;
+  /** Set by the "Refresh Antigravity quota" command: refresh once per distinct key, so the result shows right here. */
+  refreshQuotaKey?: string | null;
   styles: Styles;
 }) {
   const onOpenChange = useCallback((next: boolean) => { if (!next) onClose(); }, [onClose]);
@@ -27,21 +29,44 @@ export function BackendsSheet({ open, onClose, connection, backends, agyEnabled,
           {describeBackends(backends).map((line) => <Text key={line} style={styles.muted} selectable>{line}</Text>)}
           <Text style={styles.small}>Change the backend mode, socket or binary path in Settings → Plugins → paseo-mux.</Text>
         </SheetSection>
-        {agyEnabled ? <AgyQuota styles={styles} /> : null}
+        {agyEnabled ? <AgyQuota refreshKey={open ? refreshQuotaKey : null} styles={styles} /> : null}
       </Modal.Content>
     </Modal>
   );
 }
 
+function leftPct(usedPercent: number): number {
+  return Math.max(0, Math.min(100, 100 - Math.round(usedPercent)));
+}
+
+/** Command keys already acted on: remounting the screen with the same URL must not refresh again. */
+const handledRefreshKeys = new Set<string>();
+
 /** Antigravity's quota is never polled: it refreshes only when someone asks. */
-function AgyQuota({ styles }: { styles: Styles }) {
+function AgyQuota({ refreshKey, styles }: { refreshKey: string | null; styles: Styles }) {
   const refreshQuota = useRpc(muxQuotaRefreshAgyRpc);
   const { isPending, error, data, mutate } = useMutation({ mutationFn: () => refreshQuota({}) });
+  useEffect(() => {
+    if (!refreshKey || handledRefreshKeys.has(refreshKey)) return;
+    handledRefreshKeys.add(refreshKey);
+    mutate();
+  }, [refreshKey, mutate]);
   const summary = data
-    ? [
-        data.fiveHour ? `5h: ${Math.round(data.fiveHour.usedPercent)}% used` : null,
-        data.weekly ? `Weekly: ${Math.round(data.weekly.usedPercent)}% used` : null,
-      ].filter(Boolean).join(" · ") || "Quota refreshed"
+    ? (data.groups && data.groups.length > 1
+        ? data.groups
+            .map((group) => {
+              const parts = [
+                group.weekly ? `Weekly ${leftPct(group.weekly.usedPercent)}% left` : null,
+                group.fiveHour ? `5h ${leftPct(group.fiveHour.usedPercent)}% left` : null,
+              ].filter(Boolean);
+              return parts.length > 0 ? `${group.label}: ${parts.join(", ")}` : null;
+            })
+            .filter(Boolean)
+            .join(" · ")
+        : [
+            data.fiveHour ? `5h: ${leftPct(data.fiveHour.usedPercent)}% left` : null,
+            data.weekly ? `Weekly: ${leftPct(data.weekly.usedPercent)}% left` : null,
+          ].filter(Boolean).join(" · ")) || "Quota refreshed"
     : null;
   return (
     <SheetSection label="Antigravity quota" styles={styles}>

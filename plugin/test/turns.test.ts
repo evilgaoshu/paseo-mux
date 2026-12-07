@@ -344,8 +344,12 @@ describe("TurnTracker", () => {
     const { tracker, effects, advance } = makeTracker({ thresholds: { reconnectGiveUpMs: 60_000 } });
     tracker.observeStatus("working");
     tracker.observeConnectivityLost();
+    // Transient blips within the grace period stay silent.
+    expect(effects.some((e) => e.type === "notice" && e.id === "connectivity")).toBe(false);
+    advance(5_000);
+    tracker.tickConnectivity();
     expect(effects.some((e) => e.type === "notice" && e.id === "connectivity" && !e.dismissed)).toBe(true);
-    advance(10_000);
+    advance(5_000);
     tracker.observeConnectivityRestored();
     expect(turnEvents(effects)).toHaveLength(1); // turn still open
     // A new disconnect of the same open turn lasts too long.
@@ -356,21 +360,85 @@ describe("TurnTracker", () => {
     expect(turnEvents(effects).at(-1)?.state).toBe("failed");
   });
 
-  it("emits the connectivity notice once per loss, not on every failed reconcile", () => {
-    const { tracker, effects } = makeTracker();
-    tracker.observeConnectivityLost();
-    tracker.observeConnectivityLost();
-    tracker.observeConnectivityLost();
+  it("emits the connectivity notice once per sustained loss, not on every failed reconcile", () => {
+    const { tracker, effects, advance } = makeTracker();
+    tracker.observeConnectivityLost("socket closed");
+    advance(2_000);
+    tracker.observeConnectivityLost("socket closed");
+    expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity")).toHaveLength(0);
+    advance(3_000);
+    tracker.tickConnectivity();
+    tracker.observeConnectivityLost("socket closed");
+    tracker.observeConnectivityLost("socket closed");
     expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity")).toHaveLength(1);
   });
 
-  it("emits a new connectivity notice for each loss after a restore", () => {
-    const { tracker, effects } = makeTracker();
+  it("suppresses transient blips and rapid flaps within cooldown, and re-notifies after cooldown or activity", () => {
+    const { tracker, effects, advance } = makeTracker({
+      thresholds: { connectivityNoticeDelayMs: 5_000, connectivityNoticeCooldownMs: 300_000 },
+    });
+    // Transient blip (< 5s): neither warning nor dismissal.
     tracker.observeConnectivityLost();
+    advance(2_000);
     tracker.observeConnectivityRestored();
+    expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity")).toHaveLength(0);
+
+    // Sustained outage (>= 5s): warns once, dismisses on restore.
     tracker.observeConnectivityLost();
+    advance(5_000);
+    tracker.tickConnectivity();
+    tracker.observeConnectivityRestored();
+    expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity").map((e) => e.type === "notice" && e.dismissed === true))
+      .toEqual([false, true]);
+
+    // Immediate flap within cooldown with no conversation activity: suppressed.
+    tracker.observeConnectivityLost();
+    advance(10_000);
+    tracker.tickConnectivity();
+    tracker.observeConnectivityRestored();
+    expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity")).toHaveLength(2);
+
+    // After conversation activity, a new sustained outage notifies again.
+    tracker.noteConversationActivity();
+    tracker.observeConnectivityLost();
+    advance(5_000);
+    tracker.tickConnectivity();
     const notices = effects.filter((e) => e.type === "notice" && e.id === "connectivity");
     expect(notices.map((e) => e.type === "notice" && e.dismissed === true)).toEqual([false, true, false]);
+  });
+
+  it("never holds a persistent outage's notice back past the reconnect window, even inside the flap cooldown", () => {
+    const { tracker, effects, advance } = makeTracker({
+      thresholds: { connectivityNoticeDelayMs: 5_000, connectivityNoticeCooldownMs: 300_000, reconnectGiveUpMs: 60_000 },
+    });
+    const warnings = () => effects.filter((e) => e.type === "notice" && e.id === "connectivity" && !e.dismissed);
+    tracker.observeConnectivityLost();
+    advance(5_000);
+    tracker.tickConnectivity();
+    tracker.observeConnectivityRestored();
+    expect(warnings()).toHaveLength(1);
+
+    // Drops again inside the cooldown and stays down.
+    advance(10_000);
+    tracker.observeConnectivityLost();
+    const lostAt = 15_000;
+    advance(30_000);
+    tracker.tickConnectivity();
+    expect(warnings()).toHaveLength(1);
+    expect(tracker.nextConnectivityNoticeDeadline).toBe(lostAt + 60_000);
+    advance(30_000);
+    tracker.tickConnectivity();
+    expect(warnings()).toHaveLength(2);
+  });
+
+  it("dismisses an active connectivity notice on binding loss", () => {
+    const { tracker, effects, advance } = makeTracker();
+    tracker.observeConnectivityLost();
+    advance(5_000);
+    tracker.tickConnectivity();
+    tracker.bindingLost("gone");
+    const notices = effects.filter((e) => e.type === "notice" && e.id === "connectivity");
+    expect(notices.map((e) => e.type === "notice" && e.dismissed === true)).toEqual([false, true]);
   });
 
   it("preserves the first disconnect timestamp across repeated connectivity-loss observations", () => {

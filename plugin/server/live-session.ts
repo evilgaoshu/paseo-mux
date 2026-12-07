@@ -33,6 +33,8 @@ export class LiveSession {
   private lastNotifyAt = 0;
   /** Status-evidence mode: one reconcile timer armed for the tracker's next deadline. */
   private deadlineTimer: NodeJS.Timeout | undefined;
+  /** Grace/cooldown timer before surfacing a user-facing disconnect warning notice. */
+  private connectivityNoticeTimer: NodeJS.Timeout | undefined;
   /** Transcript-mode idle-settle safety valve: prevents an active turn from spinning forever if the backend is idle/done without a trailing text turn-end. */
   private transcriptIdleSince: number | null = null;
   private transcriptSettleTimer: NodeJS.Timeout | undefined;
@@ -70,6 +72,8 @@ export class LiveSession {
     this.notifyTimer = undefined;
     clearTimeout(this.deadlineTimer);
     this.deadlineTimer = undefined;
+    clearTimeout(this.connectivityNoticeTimer);
+    this.connectivityNoticeTimer = undefined;
     clearTimeout(this.transcriptSettleTimer);
     this.transcriptSettleTimer = undefined;
     this.transcriptIdleSince = null;
@@ -101,8 +105,10 @@ export class LiveSession {
           if (controller.signal.aborted || epoch !== this.streamEpoch) return;
           await this.onEvent(event, paneId);
         }
-      } catch {
-        if (!controller.signal.aborted && epoch === this.streamEpoch) this.disconnected();
+      } catch (error) {
+        if (!controller.signal.aborted && epoch === this.streamEpoch) {
+          this.disconnected(error instanceof Error ? error.message : String(error));
+        }
       } finally {
         handle?.close();
         session.signal.removeEventListener("abort", abort);
@@ -110,15 +116,39 @@ export class LiveSession {
     })();
   }
 
-  private disconnected(): void {
+  /** Arm (or clear) the delayed connectivity-notice timer from the tracker's next notice deadline. */
+  scheduleConnectivityNotice(): void {
+    clearTimeout(this.connectivityNoticeTimer);
+    this.connectivityNoticeTimer = undefined;
+    if (!this.running || this.session.isAborted || this.session.state.outcome !== "active") return;
+    const deadline = this.session.state.tracker.nextConnectivityNoticeDeadline;
+    if (deadline === null) return;
+    const wait = Math.max(deadline - Date.now(), 0);
+    this.connectivityNoticeTimer = setTimeout(() => {
+      this.connectivityNoticeTimer = undefined;
+      if (!this.running || this.session.isAborted || this.session.state.outcome !== "active") return;
+      this.session.state.tracker.tickConnectivity();
+      this.scheduleConnectivityNotice();
+    }, wait);
+    this.connectivityNoticeTimer.unref?.();
+  }
+
+  private disconnected(reason?: string): void {
     if (this.session.isAborted || this.session.state.outcome !== "active") return;
     this.session.state.connected = false;
-    this.session.state.tracker.observeConnectivityLost();
+    this.session.state.tracker.observeConnectivityLost(reason);
+    this.scheduleConnectivityNotice();
   }
 
   private async onEvent(event: SubscriptionEventEnvelope, subscribedPane: string): Promise<void> {
     if (event.event === "observer.disconnected" || event.eventsLost || event.event === "events_lost") {
-      this.disconnected();
+      const data = event.data && typeof event.data === "object" ? (event.data as Record<string, unknown>) : undefined;
+      const reason = typeof data?.reason === "string"
+        ? data.reason
+        : (event.eventsLost || event.event === "events_lost")
+          ? "event stream fell behind"
+          : undefined;
+      this.disconnected(reason);
       return;
     }
     // Even a valid socket acknowledgement is not a validated native session. A resync marker means notifications were
@@ -221,13 +251,17 @@ export class LiveSession {
           state.tracker.setEvidenceMode(session.adapter.turnEvidence);
         }
         state.connected = true;
+        clearTimeout(this.connectivityNoticeTimer);
+        this.connectivityNoticeTimer = undefined;
         state.tracker.observeConnectivityRestored();
         if (!wasConnected) session.approvals.connectivityRestored();
         // Early abort is a transcript-evidence heuristic; in status mode the tracker's own end rules apply.
         if (this.statusEvidence) this.armDeadline();
         else this.checkEarlyAbort(generation);
-      } catch {
-        if (session.current(generation)) this.disconnected();
+      } catch (error) {
+        if (session.current(generation)) {
+          this.disconnected(error instanceof Error ? error.message : String(error));
+        }
       }
     });
     this.queuedReconcile = next;
@@ -438,6 +472,7 @@ export class LiveSession {
       const raw = rawById.get(row.item.id);
       if (raw) nextTimeline.set(raw.id, hashItem(raw));
     }
+    if (rows.length > 0) state.tracker.noteConversationActivity();
     state.timeline = nextTimeline;
     state.snapshot = snapshot;
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;

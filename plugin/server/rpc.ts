@@ -227,7 +227,7 @@ async function paneProcesses(
   }
   return new Map(await Promise.all([...panes].map(async ([terminalId, agent]): Promise<[string, PaneProcessInfo | null]> => {
     try {
-      const { process_info: info } = PaneProcessInfoResultSchema.parse(await read("pane.process_info", { pane_id: agent.pane_id }));
+      const { process_info: info } = PaneProcessInfoResultSchema.parse(await read("pane.process_info", { pane_id: agent.pane_id, cached: true }));
       // An alias answer (the backend resolved a moved pane id) is not evidence about this terminal.
       return [terminalId, info.pane_id === agent.pane_id ? info : null];
     } catch {
@@ -561,7 +561,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       const adapter = ownerAdapter(reconciled, agent, resolver);
       if (!agent.agent || !adapter?.inputReachable || !enabled(adapter.id)) return [agent.terminal_id, null];
       try {
-        const process = PaneProcessInfoResultSchema.parse(await req("pane.process_info", { pane_id: agent.pane_id })).process_info;
+        const process = PaneProcessInfoResultSchema.parse(await req("pane.process_info", { pane_id: agent.pane_id, cached: true })).process_info;
         const pid = process.foreground_process_group_id;
         return [agent.terminal_id, pid && adapter.isOccupant(process) ? await adapter.inputReachable(pid, { paneId: agent.pane_id, terminalId: agent.terminal_id }) : null];
       } catch {
@@ -579,7 +579,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   ): Promise<Map<string, { name: string; isShell: boolean }>> => {
     const entries = await Promise.all(plain.map(async (agent): Promise<[string, { name: string; isShell: boolean }] | null> => {
       const info = await withDeadline(
-        req("pane.process_info", { pane_id: agent.pane_id }).then((reply) => PaneProcessInfoResultSchema.parse(reply).process_info, () => null),
+        req("pane.process_info", { pane_id: agent.pane_id, cached: true }).then((reply) => PaneProcessInfoResultSchema.parse(reply).process_info, () => null),
         FACTS_DEADLINE_MS,
       );
       if (!info) return null;

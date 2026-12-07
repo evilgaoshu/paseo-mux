@@ -18,6 +18,7 @@ export function mergeSubscriptions(
   const waiters: Array<(item: IteratorResult<SubscriptionEventEnvelope>) => void> = [];
   const connected = new Array<boolean>(sources.length).fill(false);
   let wasAnyConnected = false;
+  let lastDisconnectData: unknown = undefined;
   let remaining = sources.length;
 
   const push = (envelope: SubscriptionEventEnvelope) => {
@@ -48,15 +49,17 @@ export function mergeSubscriptions(
     else signal.addEventListener("abort", close, { once: true });
   }
 
-  const noteState = (index: number, isConnected: boolean) => {
+  const noteState = (index: number, isConnected: boolean, data?: unknown) => {
     connected[index] = isConnected;
+    if (!isConnected && data !== undefined) lastDisconnectData = data;
     const anyConnected = connected.some(Boolean);
     if (anyConnected && !wasAnyConnected) {
       wasAnyConnected = true;
+      lastDisconnectData = undefined;
       push({ event: "observer.connected", data: undefined });
     } else if (!anyConnected && wasAnyConnected) {
       wasAnyConnected = false;
-      push({ event: "observer.disconnected", data: undefined });
+      push({ event: "observer.disconnected", data: lastDisconnectData });
     }
   };
 
@@ -73,13 +76,16 @@ export function mergeSubscriptions(
               continue;
             }
             if (event.event === "observer.disconnected") {
-              noteState(index, false);
+              noteState(index, false, event.data);
               continue;
             }
             push(event);
           }
-        } catch {
-          if (!closed) noteState(index, false);
+        } catch (error) {
+          if (!closed) {
+            const reason = error instanceof Error ? error.message : String(error);
+            noteState(index, false, reason ? { reason } : undefined);
+          }
         } finally {
           remaining--;
           if (!closed && remaining === 0) {
