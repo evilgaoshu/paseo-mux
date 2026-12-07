@@ -64,6 +64,14 @@ describe("sections", () => {
     expect(paneSections(sample, "all", "deploy").map((s) => ids(s.items))).toEqual([["b1"]]);
     expect(paneSections(sample, "idle", "nothing like it")).toEqual([]);
   });
+  it("names the machines a workspace's remote herdr-core panes run on, hidden terminals included", () => {
+    const remote = [
+      ws(1, "lab", [tab(1, "t", [agent("hc:homelab/t1"), plain("hc:homelab/t2"), plain("hc:pi4/t3"), agent("hc:t4")])]),
+      ws(2, "local", [tab(1, "t", [agent("hc:t5")])]),
+    ];
+    expect(paneSections(remote, "all", "").map((s) => s.remoteMachines)).toEqual([["homelab", "pi4"], []]);
+    expect(paneSections(remote, "blocked", "")).toEqual([]);
+  });
   it("with a search under All, only matching terminals are counted as hidden", () => {
     expect(paneSections(sample, "all", "gamma")).toEqual([]);
     expect(paneSections(sample, "all", "beta")[0]!).toMatchObject({ hiddenTerminals: 1 });

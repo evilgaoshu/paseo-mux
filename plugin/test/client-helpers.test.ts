@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, herdrCoreMachine, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -171,6 +171,18 @@ describe("rowActions", () => {
     expect(rowActions(flat({ paseoAgentId: "c" }).agent, { ...go, canNavigate: false })).toMatchObject({ openAgent: null, openTerminal: false });
     expect(rowActions(flat({ attach: null }).agent, go).openTerminal).toBe(false);
     expect(rowActions(flat({ canRestart: true }).agent, go).restart).toBe(true);
+  });
+  it("disables chat and restart for remote herdr-core panes while keeping terminal attach available", () => {
+    expect(herdrCoreMachine("hc:homelab/t3")).toBe("homelab");
+    expect(herdrCoreMachine("hc:t1n")).toBeNull();
+    expect(herdrCoreMachine("tmux:%1")).toBeNull();
+    const remote = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", canRestart: true }).agent;
+    expect(rowActions(remote, go)).toEqual({ openAgent: null, openTerminal: true, restart: false });
+    expect(primaryRowAction(rowActions(remote, go))).toBe("openTerminal");
+    // A remote pane that already has a chat still opens it: nothing needs binding on this machine.
+    const bound = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", paseoAgentId: "chat" }).agent;
+    expect(rowActions(bound, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false });
+    expect(primaryRowAction(rowActions(bound, go))).toBe("openAgent");
   });
 });
 
