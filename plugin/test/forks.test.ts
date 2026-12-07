@@ -79,7 +79,7 @@ describe("ForkWatcher", () => {
     store.set([{ id: "u", kind: "user", text: "q" }, { id: "a", kind: "assistant", text: "r" }]);
     const adapter = { ...makeFakeAdapter(store), findForks: async () => { state.calls++; return state.forks; } };
     const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession("local", bindingOf(state.agent, adapter, null), {
+    const session = new MuxHarnessSession("local", bindingOf(state.agent, adapter), {
       adapter, listAgents: async () => [state.agent],
       request: async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane", foreground_process_group_id: 100, tty: "/dev/pts/fake",

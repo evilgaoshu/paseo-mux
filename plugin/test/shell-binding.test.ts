@@ -69,7 +69,7 @@ async function world(options: { allowShell?: boolean; setting?: boolean; unreada
     }
     return { type: "ok" };
   };
-  const binding = bindingOf(shellPane(), genericAdapter, null, options.allowShell ? { allowShell: true, ...(options.bindingEpoch === null ? {} : { allowShellEpoch: options.bindingEpoch ?? EPOCH }) } : {});
+  const binding = bindingOf(shellPane(), genericAdapter, options.allowShell ? { allowShell: true, ...(options.bindingEpoch === null ? {} : { allowShellEpoch: options.bindingEpoch ?? EPOCH }) } : {});
   const session = new MuxHarnessSession("s", binding, {
     adapter: genericAdapter,
     listAgents: async (_signal, listOptions) => { listCalls.push(listOptions); return listOptions?.includeShells ? [shellPane()] : []; },
@@ -138,7 +138,7 @@ describe("shell opt-in: the flag", () => {
     const reparsed = parseBinding(persisted, genericAdapter);
     expect(reparsed.allowShell).toBe(true);
     expect(reparsed.occupant?.shell).toBe(true);
-    expect(Object.keys(persistenceOf(bindingOf(shellPane(), genericAdapter, null)).data as object)).not.toContain("allowShell");
+    expect(Object.keys(persistenceOf(bindingOf(shellPane(), genericAdapter)).data as object)).not.toContain("allowShell");
   });
 
   it("the kill switch freezes a shell conversation and nothing is typed afterwards", async () => {
@@ -155,7 +155,7 @@ describe("shell opt-in: the flag", () => {
   it("refuses to turn shell input on for a conversation bound to an agent", async () => {
     const agent = shellPane({ agent: "grok", agent_status: "idle" });
     const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession("s", bindingOf(agent, genericAdapter, null), {
+    const session = new MuxHarnessSession("s", bindingOf(agent, genericAdapter), {
       adapter: genericAdapter, listAgents: async () => [agent],
       request: async (method) => method === "pane.process_info"
         ? { type: "pane_process_info", process_info: process_(300, "grok", { shell_pid: SHELL_PID }) }

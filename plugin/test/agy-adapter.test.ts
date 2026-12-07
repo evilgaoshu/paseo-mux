@@ -261,7 +261,6 @@ describe("agyAdapter contract & process identity", () => {
       "sess-agy-1",
       {
         harness: "agy",
-        herdrSession: null,
         terminalId: currentAgent.terminal_id,
         agentName: currentAgent.name ?? null,
         sessionRef: null,

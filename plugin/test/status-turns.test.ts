@@ -29,7 +29,7 @@ async function setup(options: { stallFirstPrompt?: boolean } = {}) {
   const events: ProviderEvent[] = [];
   const sent: string[] = [];
   let stalled = false;
-  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",

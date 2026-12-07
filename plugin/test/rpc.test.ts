@@ -43,10 +43,10 @@ function seed() {
   fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", "tab1", "pi", "paseo-abc"), agent("p2", "tab2", "claude", null)] });
 }
 
-const paseoAgent = (id: string, provider: string, terminalId: string, herdrSession: string | null, extra: object = {}) => ({
+const paseoAgent = (id: string, provider: string, terminalId: string, extra: object = {}) => ({
   id, provider, archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
-  persistence: { provider, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", herdrSession, terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
+  persistence: { provider, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
   ...extra,
 });
 const list = (entries: unknown[], pages?: unknown[][]) => {
@@ -64,9 +64,7 @@ it("overview builds workspaces/tabs/agents with provider, cwd and paseo binding"
   seed();
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([
-    paseoAgent("pa1", "herdr-pi", "t-p1", null),
-    // Bound under a retired named Herdr session: history, never the live pane's chat.
-    paseoAgent("pa2", "herdr-pi", "t-p2", "other"),
+    paseoAgent("pa1", "herdr-pi", "t-p1"),
   ]));
   expect(result.connection).toEqual({ status: "connected", version: "0.9.3" });
   const [ws] = result.workspaces;
@@ -97,9 +95,9 @@ it("overview reports unavailable instead of throwing", async () => {
 });
 
 it("herdrChats skips archived, foreign providers, bad persistence; follows pages; reads sessionId fallback", async () => {
-  const p = persistenceOf({ harness: "pi", herdrSession: null, terminalId: "tx", agentName: null, sessionRef: null, cwd: "", submittedMessages: {} });
+  const p = persistenceOf({ harness: "pi", terminalId: "tx", agentName: null, sessionRef: null, cwd: "", submittedMessages: {} });
   const chats = await herdrChats(list([], [
-    [paseoAgent("a", "herdr-pi", "t1", "work", { archivedAt: "2026-01-01" }), paseoAgent("b", "claude", "t2", "work"), { id: "c", provider: "herdr-pi", persistence: { provider: "herdr-pi", sessionId: "junk" } }],
+    [paseoAgent("a", "herdr-pi", "t1", { archivedAt: "2026-01-01" }), paseoAgent("b", "claude", "t2"), { id: "c", provider: "herdr-pi", persistence: { provider: "herdr-pi", sessionId: "junk" } }],
     [{ id: "d", provider: "herdr-pi", archivedAt: null, persistence: { provider: "herdr-pi", sessionId: `plugin:${JSON.stringify(p)}` } }],
   ]) as never, [piAdapter]);
   expect(chats.map((chat) => [chat.agentId, chat.terminalId, chat.harnessId])).toEqual([["d", "tx", "pi"]]);
@@ -169,7 +167,7 @@ it("workspace.create propagates readiness failure and does not retry a Herdr err
 
 it("reports Herdr unavailable without failing the overview", async () => {
   const { call } = setup({ connect: async () => { throw new Error("Herdr is not running"); } });
-  const result = herdrOverviewRpc.output.parse(await call(herdrOverviewRpc, {}, list([paseoAgent("pa1", "herdr-pi", "t-p1", null)])));
+  const result = herdrOverviewRpc.output.parse(await call(herdrOverviewRpc, {}, list([paseoAgent("pa1", "herdr-pi", "t-p1")])));
   expect(result).toMatchObject({ connection: { status: "unavailable", error: "Herdr is not running" }, workspaces: [], chatError: null });
 });
 
@@ -179,13 +177,13 @@ it("parses an overview row from a daemon that lacks duplicateChatIds, and report
     paseoAgentId: "a", duplicateChatIds: ["x"], attachCommand: "herdr", attach: null, inputReady: null, canRestart: false,
   };
   const overview = herdrOverviewRpc.output.parse({
-    target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, piEnabled: true,
+    target: { socketPath: "/s", source: "default", autoStart: false, autoStartDisabledReason: null }, piEnabled: true,
     connection: { status: "connected", version: "0.9.3", autoStarted: false }, chatError: null,
     workspaces: [{ workspaceId: "w", number: 1, label: "w", focused: true, cwd: null, status: "idle", tabs: [{ tabId: "t", number: 1, label: "t", focused: true, status: "idle", agents: [oldRow] }] }],
   });
   expect(overview.workspaces[0]!.tabs[0]!.agents[0]!.duplicateChatIds).toEqual([]);
   const diagnostics = herdrDiagnosticsRpc.output.parse({
-    pluginVersion: "1", target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false }, piEnabled: true,
+    pluginVersion: "1", target: { socketPath: "/s", source: "default", autoStart: false }, piEnabled: true,
     herdr: { connected: true, version: "0.9.3", autoStarted: false, error: null }, companion: { state: "current" }, agents: [], counts: { agents: 0, inputReady: 0, readOnly: 0, unknown: 0 },
   });
   expect(diagnostics).not.toHaveProperty("target");
@@ -205,8 +203,8 @@ it("offers Open chat for the current native conversation when older chats share 
   seed();
   const nativeRef = { kind: "path", value: "/sessions/new.jsonl" };
   fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { ...nativeRef, source: "herdr:pi", agent: "pi" } }] });
-  const withRef = (id: string, value: string) => paseoAgent(id, "herdr-pi", "t-p1", null, {
-    persistence: { sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", herdrSession: null, terminalId: "t-p1", agentName: null, cwd: "/a", sessionRef: { kind: "path", value }, submittedMessages: {} }) } },
+  const withRef = (id: string, value: string) => paseoAgent(id, "herdr-pi", "t-p1", {
+    persistence: { sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", terminalId: "t-p1", agentName: null, cwd: "/a", sessionRef: { kind: "path", value }, submittedMessages: {} }) } },
   });
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([withRef("current", nativeRef.value), withRef("old", "/sessions/old.jsonl")]));
@@ -214,7 +212,7 @@ it("offers Open chat for the current native conversation when older chats share 
 });
 
 it("counts an arriving reply as recent activity and compares dates across time zones", async () => {
-  const chats = await herdrChats(list([paseoAgent("a", "herdr-pi", "t1", "work", {
+  const chats = await herdrChats(list([paseoAgent("a", "herdr-pi", "t1", {
     lastUserMessageAt: "2026-10-13T09:00:00Z", updatedAt: "2026-10-13T10:00:00Z",
   })]) as never, [piAdapter]);
   expect(chats[0].lastActivityAt).toBe("2026-10-13T10:00:00Z");
@@ -241,7 +239,7 @@ it("restarts through the injected routine and refuses an agent that is gone", as
 const chatWith = (id: string, harnessId: string, terminalId: string, extra: object = {}) => ({
   id, provider: `herdr-${harnessId}`, archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
-  persistence: { provider: `herdr-${harnessId}`, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: harnessId, herdrSession: null, terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
+  persistence: { provider: `herdr-${harnessId}`, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: harnessId, terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
   ...extra,
 });
 
@@ -412,7 +410,7 @@ const paneChat = (id: string, occupant: { pid: number; tty: string | null } | nu
   id, provider: "herdr-panefake", archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
   persistence: { provider: "herdr-panefake", sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({
-    harness: "panefake", herdrSession: null, terminalId: "t-p1", agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {},
+    harness: "panefake", terminalId: "t-p1", agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {},
     ...(occupant ? { occupant: { ...occupant, instanceId: "fake-instance" } } : {}),
   }) } },
   ...extra,

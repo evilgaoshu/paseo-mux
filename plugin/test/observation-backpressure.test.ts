@@ -43,7 +43,7 @@ async function setup() {
   const queue: SubscriptionEventEnvelope[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
-  const session = new MuxHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter,
     listAgents: async () => { calls.push(pushed); if (block) await gate; return [agent]; },
     request: async (method) => {

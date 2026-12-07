@@ -79,7 +79,6 @@ describe("createTuiApprovalSupport", () => {
     const controller = new AbortController();
     const pane: PaneObservation = {
       terminalId: "hc:t6",
-      herdrSession: null,
       paneId: () => "hc:t6",
       request,
       signal: controller.signal,
@@ -165,7 +164,6 @@ describe("createTuiApprovalSupport", () => {
     const controller = new AbortController();
     const pane: PaneObservation = {
       terminalId: "hc:t11",
-      herdrSession: null,
       paneId: () => "hc:t11",
       request: async (method) => {
         if (method === "pane.read") {
@@ -204,7 +202,6 @@ describe("createTuiApprovalSupport", () => {
       const controller = new AbortController();
       const pane: PaneObservation = {
         terminalId: "hc:t9",
-        herdrSession: null,
         paneId: () => "hc:t9",
         request: async (method: string, params: Record<string, unknown> = {}) => {
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
@@ -325,7 +322,7 @@ describe("createTuiApprovalSupport", () => {
     };
     const agent = makeAgent({ terminal_id: "hc:t6", pane_id: "hc:t6", agent_status: "blocked" });
     const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession("s-hc", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s-hc", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
       request: async (method) => {

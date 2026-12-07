@@ -147,7 +147,6 @@ export function decodePluginPersistence(handle: { sessionId: string; metadata?: 
 /** A Paseo chat owned by a herdr-* provider, with the Herdr binding decoded from its persistence. */
 export interface HerdrChat {
   agentId: string;
-  herdrSession: string | null;
   terminalId: string;
   harness: string;
   harnessId: string;
@@ -175,7 +174,7 @@ export async function herdrChats(paseo: PaseoApi, harnesses: readonly HarnessAda
       try {
         const binding = parseBinding({ version: persistence.version, data: persistence.data as never }, adapter);
         const chat: HerdrChat = {
-          agentId: agent.id, herdrSession: binding.herdrSession, terminalId: binding.terminalId, harness: adapter.label,
+          agentId: agent.id, terminalId: binding.terminalId, harness: adapter.label,
           harnessId: adapter.id, sessionRef: binding.sessionRef,
           title: agent.title ?? null, cwd: agent.cwd,
           lastActivityAt: activityTime(agent.lastUserMessageAt, agent.updatedAt),
@@ -193,7 +192,6 @@ export async function herdrChats(paseo: PaseoApi, harnesses: readonly HarnessAda
   return [...chats.values()];
 }
 
-const chatKey = (herdrSession: string | null, terminalId: string) => `${herdrSession ?? ""}\0${terminalId}`;
 const timestamp = (iso: string) => Date.parse(iso) || 0;
 const newestFirst = (a: HerdrChat, b: HerdrChat) => timestamp(b.lastActivityAt) - timestamp(a.lastActivityAt) || a.agentId.localeCompare(b.agentId);
 
@@ -205,12 +203,6 @@ function activityTime(userMessageAt: string | null | undefined, updatedAt: strin
 /** The foreground process of terminals hosting a pane-mode chat that bound a process; `null` when Herdr could not say. */
 type PaneProcesses = ReadonlyMap<string, PaneProcessInfo | null>;
 
-/**
- * The `herdrSession` every live chat is bound under. Only the retired Herdr backend had named sessions; a chat
- * persisted under one is history that no current backend can reach, so it never matches a live terminal.
- */
-const LIVE_SCOPE = null;
-const liveKey = (terminalId: string): string => chatKey(LIVE_SCOPE, terminalId);
 
 /**
  * Pane-mode bindings carry no native session ref, so the persisted occupant is the only evidence that the
@@ -230,7 +222,7 @@ async function paneProcesses(
     const needsOccupantCheck =
       adapter?.binding === "pane" ||
       (adapter?.binding === "native-ref" && adapter.sessionRefTiming === "lazy" && chat.sessionRef === null);
-    if (chat.herdrSession === LIVE_SCOPE && agent && chat.occupant && needsOccupantCheck) {
+    if (agent && chat.occupant && needsOccupantCheck) {
       panes.set(chat.terminalId, agent);
     }
   }
@@ -253,7 +245,6 @@ function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<HerdrCh
 
 /** A terminal can host a new native conversation after /new; keep its older chats separate. */
 function liveChat(chat: HerdrChat, agents: ReadonlyMap<string, AgentInfo>, resolver: AdapterResolver, processes?: PaneProcesses): AgentInfo | undefined {
-  if (chat.herdrSession !== LIVE_SCOPE) return undefined;
   const agent = agents.get(chat.terminalId);
   if (!agent) return undefined;
   // An existing binding keeps its adapter even after the pane is later detected as another
@@ -290,7 +281,7 @@ export function reconcileChats(
 ): Map<string, ReconciledTerminal> {
   const out = new Map<string, ReconciledTerminal>();
   for (const chat of chats.filter((chat) => liveChat(chat, live, resolver, processes)).sort(newestFirst)) {
-    const key = chatKey(chat.herdrSession, chat.terminalId);
+    const key = chat.terminalId;
     const entry = out.get(key);
     if (entry) entry.duplicates.push(chat);
     else out.set(key, { owner: chat, duplicates: [] });
@@ -308,7 +299,7 @@ function ownerAdapter(
   agent: AgentInfo,
   resolver: AdapterResolver,
 ): HarnessAdapter | undefined {
-  const owner = reconciled.get(liveKey(agent.terminal_id))?.owner;
+  const owner = reconciled.get(agent.terminal_id)?.owner;
   return ((owner && resolver.byId(owner.harnessId)) ?? resolver.select(agent.agent)) ?? undefined;
 }
 
@@ -440,8 +431,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       const { req } = await resolveActiveBackend(backendMode);
       const agents = await listPaneTargets(req);
       const at = now();
-      for (const agent of agents) stamper.observe(liveKey(agent.terminal_id), agent.agent_status, agent.state_change_seq, at);
-      stamper.retain(new Set(agents.map((agent) => liveKey(agent.terminal_id))));
+      for (const agent of agents) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
+      stamper.retain(new Set(agents.map((agent) => agent.terminal_id)));
     } catch {
       // Backend is down or busy: keep the stamps; a restart shows up as a changed or reset sequence on the next good sample.
     }
@@ -692,12 +683,12 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         const owner = ownerAdapter(reconciled, agent, resolver);
         // A pane with no agent has no session file: nothing is read for it.
         const activeOwner = owner && enabled(owner.id) && !isPlain(agent) ? owner : undefined;
-        return [agent.terminal_id, await readFacts(agent, reconciled.get(liveKey(agent.terminal_id))?.owner.lastActivityAt ?? null, activeOwner)];
+        return [agent.terminal_id, await readFacts(agent, reconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
       })));
       // Keep each stamp current with what Herdr says now (idempotent with the loop), so a change never leaves a gap before the next sample.
       if (deps.statePollMs) {
         const seen = now();
-        for (const agent of agents) if (!isPlain(agent)) stamper.observe(liveKey(agent.terminal_id), agent.agent_status, agent.state_change_seq, seen);
+        for (const agent of agents) if (!isPlain(agent)) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
       // Pane numbers: Herdr's own when it sends one, else the 1-based position among the tab's panes in list order.
@@ -728,10 +719,10 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
               const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
               const plain = isPlain(agent);
               const program = plain ? programs.get(agent.terminal_id) ?? null : null;
-              const bound = reconciled.get(liveKey(agent.terminal_id));
+              const bound = reconciled.get(agent.terminal_id);
               const fact = facts.get(agent.terminal_id)!;
               // A stamp counts only while it still matches the status and sequence Herdr reports now.
-              const stamp = stamper.get(liveKey(agent.terminal_id));
+              const stamp = stamper.get(agent.terminal_id);
               const stampCurrent = stamp !== null && stamp.status === agent.agent_status && stamp.seq === agent.state_change_seq;
               const model = fact.summary.model;
               const backendKind = backendKindOfId(agent.terminal_id);
@@ -853,7 +844,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
     if (live.get(terminalId)?.pane_id !== paneId) return { skip: "agent-gone" as const, archived: [], failures: [] };
-    const bound = reconciled.get(liveKey(terminalId));
+    const bound = reconciled.get(terminalId);
     if (bound?.owner.agentId !== ownerId) return { skip: "owner-changed" as const, archived: [], failures: [] };
     const stillDuplicates = new Set(bound.duplicates.map((chat) => chat.agentId));
     // Defence in depth: the owner is never a duplicate, whatever the chat list looked like.
@@ -937,7 +928,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   };
 
   server.handle(herdrChatReadyRpc, async ({ terminalId }) => {
-    return { flushed: deps.boundSessions?.flushHistory(LIVE_SCOPE, terminalId) ?? 0 };
+    return { flushed: deps.boundSessions?.flushHistory(terminalId) ?? 0 };
   });
 
   server.handle(herdrChatReconnectRpc, async ({ agentId, force }, { paseo }) => {

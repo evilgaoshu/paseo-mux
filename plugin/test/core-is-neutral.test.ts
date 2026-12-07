@@ -53,7 +53,7 @@ describe("neutral core", () => {
   it("binds, persists, and re-parses with the fake adapter", () => {
     const adapter = makeFakeAdapter();
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     expect(binding.harness).toBe(FAKE_HARNESS_ID);
     expect(binding.sessionRef).toEqual({ kind: "id", value: "fake-session-1" });
     const persistence = persistenceOf(binding);
@@ -65,7 +65,7 @@ describe("neutral core", () => {
   it("rejects persistence belonging to another harness", () => {
     const adapter = makeFakeAdapter();
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const persistence = {
       ...persistenceOf(binding),
       data: { ...(persistenceOf(binding).data as Record<string, unknown>), harness: "pi" },
@@ -150,7 +150,7 @@ describe("neutral core", () => {
     const adapter = makeFakeAdapter(store);
     const agent = fakeAgent();
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
@@ -177,7 +177,7 @@ describe("neutral core", () => {
     const adapter = makeFakeAdapter();
     const agent = fakeAgent();
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [],
@@ -201,7 +201,7 @@ describe("neutral core", () => {
       agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "path", value: "/unreadable.jsonl" },
     });
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
@@ -273,7 +273,7 @@ describe("neutral core", () => {
     };
     let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(currentAgent, adapter, null);
+    const binding = bindingOf(currentAgent, adapter);
     expect(binding.sessionRef).toBeNull();
 
     const session = new MuxHarnessSession("lazy-1", binding, {
@@ -357,7 +357,7 @@ describe("neutral core", () => {
     };
     let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(currentAgent, adapter, null);
+    const binding = bindingOf(currentAgent, adapter);
 
     const session = new MuxHarnessSession("lazy-fast", binding, {
       adapter,

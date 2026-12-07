@@ -31,7 +31,7 @@ async function setup(options: { discard?: (text: string) => Promise<RestoredProm
   const events: ProviderEvent[] = [];
   let gate: Promise<void> | null = null;
   let rejection: string | null = null;
-  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",

@@ -265,7 +265,6 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
       "paseo-sess-1",
       {
         harness: "claude",
-        herdrSession: null,
         terminalId: currentAgent.terminal_id,
         agentName: currentAgent.name ?? null,
         sessionRef: null,

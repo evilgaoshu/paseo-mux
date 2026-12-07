@@ -22,7 +22,7 @@ afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 /** An opened-before native-ref binding on a terminal that is gone from every listing, so each validation recovers by ref and may move it. */
 function rig(processInfoFor: (paneId: string, call: number) => string = (paneId) => paneId) {
-  const binding: Binding = { harness: adapter.id, herdrSession: null, terminalId: "t-0", agentName: null,
+  const binding: Binding = { harness: adapter.id, terminalId: "t-0", agentName: null,
     sessionRef: { kind: "id", value: "r1" }, cwd: "/work", submittedMessages: {},
     occupant: { pid: 100, tty: "/dev/pts/x", instanceId: "fake-instance" } };
   const lists: Array<PromiseWithResolvers<AgentInfo[]>> = [];
@@ -39,7 +39,7 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: () => {},
     claimPane: (terminalId) => {
-      const release = paneClaims.move(SOCKET, null, session.state.binding.terminalId, terminalId, session);
+      const release = paneClaims.move(SOCKET, session.state.binding.terminalId, terminalId, session);
       return release !== null;
     },
   });
@@ -48,10 +48,10 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
 }
 /** Whether a different session is refused the terminal, i.e. `session` holds its claim. */
 const claimHeld = (terminalId: string): boolean => {
-  const intruder = new MuxHarnessSession("probe", { harness: adapter.id, herdrSession: null, terminalId, agentName: null, sessionRef: null, cwd: "/", submittedMessages: {} }, {
+  const intruder = new MuxHarnessSession("probe", { harness: adapter.id, terminalId, agentName: null, sessionRef: null, cwd: "/", submittedMessages: {} }, {
     adapter, listAgents: async () => [], request: async () => ({}), subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }), emit: () => {} });
   sessions.push(intruder);
-  const release = paneClaims.claim(SOCKET, null, terminalId, intruder);
+  const release = paneClaims.claim(SOCKET, terminalId, intruder);
   release?.();
   return release === null;
 };

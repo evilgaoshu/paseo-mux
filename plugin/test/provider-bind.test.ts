@@ -60,7 +60,7 @@ async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled
   transcript.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
   const launches: unknown[] = [];
   const provider = createSocketProvider(makeFakeAdapter(transcript), async () => socket, {
-    getHerdrSession: () => "work", isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
+    isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
     launch: async (launchConfig) => { launches.push(launchConfig); throw new Error("must not launch"); },
   });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
@@ -176,11 +176,11 @@ it("sends the history as soon as the client says Paseo is listening, without wai
   await open("s1", "o1");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
   expect(texts(events)).toEqual([]);
-  expect(boundSessions.flushHistory("work", "term-live")).toBe(1);
+  expect(boundSessions.flushHistory("term-live")).toBe(1);
   expect(texts(events)).toEqual(["Hello", "Hi"]);
-  boundSessions.flushHistory("work", "term-live");
+  boundSessions.flushHistory("term-live");
   expect(texts(events)).toEqual(["Hello", "Hi"]);
-  expect(boundSessions.flushHistory(null, "term-live")).toBe(0);
+  expect(boundSessions.flushHistory("term-other")).toBe(0);
 });
 
 it("lets a fresh chat bind an agent whose existing chat is read-only", async () => {

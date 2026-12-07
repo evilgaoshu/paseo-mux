@@ -6,8 +6,6 @@ import { bindingOf, persistenceOf } from "./binding.js";
 import { agentPlace, chatTitle } from "../shared/labels.js";
 
 export interface DiscoveryOptions {
-  /** Optional hook to stamp the resolved Herdr session name into persistence. */
-  getHerdrSession?: () => string | null;
   /** Adapter routing for new work: a pane is listed only when `resolver.select(agent)` picks this adapter. */
   resolver: AdapterResolver;
   /**
@@ -30,7 +28,6 @@ export async function discoverSessions(
   input: Extract<ProviderInput, { type: "sessions" }>,
   options: DiscoveryOptions,
 ): Promise<ProviderSessionSummary[]> {
-  const herdrSession = options.getHerdrSession?.() ?? null;
   const filtered = agents.filter(
     (agent) =>
       options.resolver.select(agent.agent) === adapter &&
@@ -42,7 +39,7 @@ export async function discoverSessions(
 
   return Promise.all(
     limited.map(async (agent) => {
-      const binding = bindingOf(agent, adapter, herdrSession);
+      const binding = bindingOf(agent, adapter);
       // A pane-mode adapter reads the pane itself, so it gets a discovery-scoped observation
       // whose signal dies with this snapshot; adapters must not persist the locator.
       const paneScope = paneMode ? new AbortController() : null;

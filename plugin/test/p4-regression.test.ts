@@ -110,7 +110,7 @@ class World {
         return { type: "agent_prompted", agent: this.agent };
       },
       subscribe: async (descriptors, options) => { const sub = new Sub(descriptors, options?.signal); this.subs.push(sub); return sub.handle(); },
-      emit, getHerdrSession: () => null, bindHistoryDelayMs: 60_000,
+      emit, bindHistoryDelayMs: 60_000,
       launch: async () => launchOf(this.agent),
     };
   }
@@ -130,7 +130,7 @@ async function start(entry: Entry) {
   const world = new World(entry);
   const events: ProviderEvent[] = [];
   const deps = world.deps((event) => events.push(event));
-  const session = new MuxHarnessSession("s", entry === "create" ? pendingBinding(world.adapter, null, "/work") : bindingOf(world.agent, world.adapter, null), deps);
+  const session = new MuxHarnessSession("s", entry === "create" ? pendingBinding(world.adapter, "/work") : bindingOf(world.agent, world.adapter), deps);
   sessions.push(session);
   if (entry === "create") await session.create(config, "skip", "req");
   else if (entry === "bind") { await session.bind(config, "req"); session.flushHistory(); }
@@ -412,7 +412,7 @@ async function providerRig(entry: Entry, options: { sessionRef?: boolean } = {})
   const boundSessions = new BoundSessions();
   const adapter = makeFakeAdapter(store);
   const provider = createSocketProvider(adapter, async () => fake!.socketPath, {
-    getHerdrSession: () => null, bindHistoryDelayMs: 60_000, boundSessions,
+    bindHistoryDelayMs: 60_000, boundSessions,
     launch: async () => { launches++; return launchOf(world.agent); },
   });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
@@ -426,7 +426,7 @@ async function providerRig(entry: Entry, options: { sessionRef?: boolean } = {})
     const requestId = `open-${sessionId}`;
     if (how === "reopen") await connection.send({ type: "session.open", requestId, sessionId, config, persistence, history: "replay" });
     else if (how === "import") await connection.send({ type: "session.open", requestId, sessionId, config, history: "replay",
-      persistence: persistenceOf(bindingOf(world.agent, adapter, null)) });
+      persistence: persistenceOf(bindingOf(world.agent, adapter)) });
     else if (how === "create") await connection.send({ type: "session.open", requestId, sessionId, config, history: "skip" });
     else await connection.send({ type: "session.open", requestId, sessionId, history: "skip",
       config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "terminal", paneId: "pane" } } } });
@@ -434,7 +434,7 @@ async function providerRig(entry: Entry, options: { sessionRef?: boolean } = {})
   const fresh = async (sessionId: string, entry: Entry) => {
     await open(sessionId, entry);
     await ready(sessionId);
-    if (entry === "bind") boundSessions.flushHistory(null, "terminal");
+    if (entry === "bind") boundSessions.flushHistory("terminal");
   };
   const close = async (sessionId: string) => {
     await connection.send({ type: "session.close", sessionId, requestId: `close-${sessionId}` });
@@ -610,7 +610,7 @@ describe("4C bind: reopening the bound chat's persistence", () => {
     await rig.ready("reopened");
     const once = rig.idsOf("reopened");
     expect(once).toEqual(rig.store.items.map((item) => item.id));
-    expect(rig.boundSessions.flushHistory(null, "terminal")).toBe(0); // an import is not a bound session: nothing to flush
+    expect(rig.boundSessions.flushHistory("terminal")).toBe(0); // an import is not a bound session: nothing to flush
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(rig.idsOf("reopened")).toEqual(once);
     await rig.send("reopened", "m1", "next");

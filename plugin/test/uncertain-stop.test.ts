@@ -33,7 +33,7 @@ async function setup(mode: TurnEvidence) {
   const events: ProviderEvent[] = [];
   const sent: Array<{ method: string; params?: Record<string, unknown> }> = [];
   let stall: BackendError | null = null;
-  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",

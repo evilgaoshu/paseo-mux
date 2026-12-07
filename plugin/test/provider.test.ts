@@ -146,7 +146,7 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
 
 // --- Create path (no persistence): provider dispatch ---------------------------------------
 async function createRig(options: { companion?: { ok: boolean; diagnostic?: string }; launch: (signal: AbortSignal) => Promise<LaunchResult>; config?: FakeConfig; isEnabled?: () => Promise<boolean>;
-  target?: { socket?: (rigSocket: string) => string; session?: () => string | null } }) {
+  target?: { socket?: (rigSocket: string) => string } }) {
   directory = await mkdtemp(join(tmpdir(), "herdr-create-"));
   const socket = join(directory, "herdr.sock");
   const agent = { terminal_id: "term-new", pane_id: "pane-new", agent: "fake", name: "paseo-abc123", cwd: "/work",
@@ -183,7 +183,7 @@ async function createRig(options: { companion?: { ok: boolean; diagnostic?: stri
   const provider = createSocketProvider(
     { ...adapter, ...(options.companion ? { inputCompanionStatus: async () => options.companion! } : {}) },
     async () => options.target?.socket?.(socket) ?? socket,
-    { getHerdrSession: options.target?.session ?? (() => "work"), isEnabled: options.isEnabled, launch: async (config, signal) => { launches.push(signal); launchConfigs.push(config); return options.launch(signal); } },
+    { isEnabled: options.isEnabled, launch: async (config, signal) => { launches.push(signal); launchConfigs.push(config); return options.launch(signal); } },
   );
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message", "session.configure"] });
   connections.push(connection);
@@ -207,7 +207,7 @@ it("creates an agent without persistence, announces how to attach, and admits a 
   await connection.send(openNew);
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
   expect(events.find((event) => event.type === "session.opened")).toMatchObject({ requestId: "open", persistence: { data: {
-    terminalId: "term-new", agentName: "paseo-abc123", herdrSession: "work", sessionRef: { kind: "id", value: "fake-session-1" } } } });
+    terminalId: "term-new", agentName: "paseo-abc123", sessionRef: { kind: "id", value: "fake-session-1" } } } });
   const notices = events.filter((event) => event.type === "session.notice");
   expect(notices).toHaveLength(1);
   expect(notices[0]).toMatchObject({ notice: { id: "attach", severity: "info",
@@ -261,22 +261,6 @@ it("keeps an open session on the Herdr socket it opened on after the target chan
   await connection.send({ type: "session.prompt", sessionId: "new", prompt: {
     clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Go" }] } } });
   await vi.waitFor(() => expect(sent.some((request) => request.method === "agent.prompt")).toBe(true));
-});
-
-it("refuses to reopen a conversation from another Herdr session instead of redirecting it", async () => {
-  let session: string | null = "work";
-  const { connection, events } = await createRig({ companion: { ok: true }, launch: async () => launchedAgent(),
-    target: { session: () => session } });
-  await connection.send(openNew);
-  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
-  const opened = events.find((event) => event.type === "session.opened");
-  if (!opened || opened.type !== "session.opened" || !opened.persistence) throw new Error("Missing persistence");
-  await connection.send({ type: "session.close", requestId: "close", sessionId: "new" });
-  session = null;
-  await connection.send({ type: "session.open", requestId: "reopen", sessionId: "again", config, persistence: opened.persistence, history: "replay" });
-  await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "reopen")).toBe(true));
-  expect(events.find((event) => event.type === "request.failed" && event.requestId === "reopen")).toMatchObject({
-    error: { message: expect.stringContaining('bound to a terminal in the Herdr session "work", which the Mux plugin no longer reaches (it now uses the current terminal backends)') } });
 });
 
 it("fails the request on LaunchError and does not leave the session registered", async () => {

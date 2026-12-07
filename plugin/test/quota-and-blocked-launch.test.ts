@@ -145,7 +145,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
 
     // 2. Opening the session with sessionRef: null while blocked immediately emits a Paseo permission card
     const events: ProviderEvent[] = [];
-    const binding = bindingOf(liveAgent(), agyAdapter, null);
+    const binding = bindingOf(liveAgent(), agyAdapter);
     expect(binding.sessionRef).toBeNull();
 
     const session = new MuxHarnessSession("s-trust-1", binding, {
@@ -192,7 +192,6 @@ describe("blocked startup launch + immediate TUI approval card", () => {
   it("herdr.overview and herdr.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
     const binding = {
       harness: agyAdapter.id,
-      herdrSession: null,
       terminalId: "hc:t11",
       agentName: "paseo-15240e",
       sessionRef: null,
@@ -463,7 +462,6 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       "s-metrics-1",
       {
         harness: adapter.id,
-        herdrSession: null,
         terminalId: "hc:t1",
         agentName: "demo",
         sessionRef: { kind: "id", value: "ref-1" },
@@ -517,7 +515,6 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       "s-metrics-hint",
       {
         harness: adapter.id,
-        herdrSession: null,
         terminalId: "hc:t11",
         agentName: "demo",
         sessionRef: { kind: "id", value: "ref-2" },
@@ -729,7 +726,6 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
         id,
         {
           harness: adapter.id,
-          herdrSession: null,
           terminalId: `hc:${id}`,
           agentName: id,
           sessionRef: { kind: "id", value: id },

@@ -30,7 +30,7 @@ async function setup(overrides: Partial<SessionDeps> = {}) {
   const delivered: Array<{ method: string; params?: Record<string, unknown> }> = [];
   let pid = 100;
   let promptError: unknown = null;
-  const session = new MuxHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [agent],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {

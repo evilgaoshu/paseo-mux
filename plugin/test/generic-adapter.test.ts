@@ -40,7 +40,7 @@ function observationOf(screen: { text: string | Error }, terminalId = "t1"): { o
     if (screen.text instanceof Error) throw screen.text;
     return { type: "pane_read", read: { pane_id: "pane-1", text: screen.text } };
   };
-  return { observation: { terminalId, herdrSession: null, paneId: () => "pane-1", request, signal: new AbortController().signal }, calls };
+  return { observation: { terminalId, paneId: () => "pane-1", request, signal: new AbortController().signal }, calls };
 }
 const screenItem = (snapshot: TranscriptSnapshot) => snapshot.items.find((item) => item.id.endsWith(":screen"));
 
@@ -143,7 +143,7 @@ describe("generic adapter", () => {
   it("does not reopen a legacy OMP binding through Pi or the generic fallback", () => {
     const resolver = createResolver(harnesses);
     const legacy = persistenceOf({
-      ...bindingOf(agentOf(), genericAdapter, null),
+      ...bindingOf(agentOf(), genericAdapter),
       harness: "omp",
       sessionRef: { kind: "path", value: "/work/old.jsonl" },
     });
@@ -226,7 +226,7 @@ async function world(options: WorldOptions = {}) {
     }
     return { type: "ok" };
   };
-  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)], request,
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),

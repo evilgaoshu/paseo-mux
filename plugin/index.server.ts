@@ -95,7 +95,6 @@ export default function contribute(server: PluginServerContext) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,
       ignoreDraftControlsProbe: true,
-      getHerdrSession: () => null,
       isEnabled: async () => harnessEnabled(await readSettings(), adapter.id),
       shellEpoch: shellGate.read,
       shellEpochNow: shellGate.now,
