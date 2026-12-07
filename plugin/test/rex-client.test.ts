@@ -869,11 +869,15 @@ describe("RexClient (mocked execRex runner)", () => {
     const lsCalls = seenCalls.filter((c) => c.includes("ls") && !c.includes("window") && !c.includes("hosts"));
     expect(lsCalls).toHaveLength(4);
 
-    // Cached `pane.process_info` serves from snapshot cache without another SSH call
+    // An overview (`cached`) `pane.process_info` serves from the snapshot cache without another SSH call
     const callsBeforeProc = seenCalls.length;
-    const procInfo = await client.paneProcessInfo("rex:yue@100.112.26.64/block:b-rem");
+    const procInfo = await client.paneProcessInfo("rex:yue@100.112.26.64/block:b-rem", {}, true);
     expect(procInfo.process_info.foreground_process_group_id).toBe(7777);
     expect(seenCalls.length).toBe(callsBeforeProc);
+    // An identity check (the default) reads the host live
+    const liveProc = await client.paneProcessInfo("rex:yue@100.112.26.64/block:b-rem");
+    expect(liveProc.process_info.foreground_process_group_id).toBe(7777);
+    expect(seenCalls.length).toBeGreaterThan(callsBeforeProc);
 
     // Targeted remote action (`pane.read`) routes with `-S <host>`
     const captured = await client.readPane("rex:root@jp.evilgaoshu.com/block:b-jp");
