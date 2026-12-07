@@ -149,20 +149,17 @@ export function availableHosts(workspaces: readonly OverviewWorkspace[]): string
   return hasLocal ? [LOCAL_HOST, ...remotes] : remotes;
 }
 
-/** Counts of panes matching `filter` grouped by host, plus `"all"`. */
-export function hostCounts(items: readonly FlatAgent[], filter: PaneFilter): Record<string, number> {
-  const counts: Record<string, number> = { all: 0 };
-  for (const { agent } of items) {
-    if (!matchesFilter(agent, filter)) continue;
-    counts.all = (counts.all ?? 0) + 1;
-    const host = paneHost(agent);
-    counts[host] = (counts[host] ?? 0) + 1;
-  }
-  return counts;
+/**
+ * How many rows each Host chip would list under `filter`, plus `"all"`: exactly what `paneSections` returns for that host,
+ * so a host whose workspaces show only their plain terminals (see `paneSections`) counts those rows too.
+ */
+export function hostCounts(workspaces: readonly OverviewWorkspace[], hosts: readonly string[], filter: PaneFilter): Record<string, number> {
+  const rows = (host: HostFilter) => paneSections(workspaces, filter, "", host).reduce((sum, section) => sum + section.items.length, 0);
+  return Object.fromEntries([["all", rows("all")], ...hosts.map((host) => [host, rows(host)])]);
 }
 
 /**
- * One section per workspace, with local workspaces listed above remote ones (and backend number order within each group),
+ * One section per workspace, with workspaces that have a local pane listed above purely remote ones (and backend number order within each group),
  * holding the panes that pass the status filter, host filter, and search. With the `all` filter and no search every
  * matching workspace is listed, even one with no agent (so it can still offer "+"); otherwise a workspace with nothing to
  * show is left out.
@@ -177,7 +174,7 @@ export function paneSections(
   const showEmpty = filter === "all" && !query.trim();
   const ordered = [...workspaces]
     .map((workspace) => ({ workspace, remoteMachines: workspaceMachines(workspace), hosts: workspaceHosts(workspace) }))
-    .sort((a, b) => Number(a.remoteMachines.length > 0) - Number(b.remoteMachines.length > 0) || a.workspace.number - b.workspace.number);
+    .sort((a, b) => Number(!a.hosts.includes(LOCAL_HOST)) - Number(!b.hosts.includes(LOCAL_HOST)) || a.workspace.number - b.workspace.number);
   const sections: PaneSection[] = [];
   for (const { workspace, remoteMachines, hosts } of ordered) {
     const own = items.filter((item) => item.workspace.id === workspace.workspaceId && matchesHost(item.agent, hostFilter));

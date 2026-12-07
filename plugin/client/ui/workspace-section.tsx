@@ -1,4 +1,4 @@
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { agentLabel, backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
 import { rowTexts } from "../row.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
@@ -11,7 +11,7 @@ import type { Navigation, Styles, Theme } from "./styles.js";
  * One backend workspace: its host badge (when multiple hosts or remote), name, backend tag, its panes as rows, and "+"
  * to start something new in it. A workspace with panes on another machine says so in its header and footer.
  */
-export function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore, onNew }: {
+export function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore, onNew, onShowTerminals }: {
   section: PaneSection;
   nowMs: number;
   multiHost: boolean;
@@ -23,21 +23,24 @@ export function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput =
   onChanged(): void;
   onMore(item: FlatAgent): void;
   onNew(workspaceId: string): void;
+  onShowTerminals(): void;
 }) {
   const copyText = useCopyText();
-  const { workspace, items, remoteMachines, hosts } = section;
+  const { workspace, items, hiddenTerminals, remoteMachines, hosts } = section;
   const name = workspaceText(workspace);
   const backend = backendOf({ workspaceId: workspace.id });
-  const isRemote = remoteMachines.length > 0;
+  // A workspace with a local pane is badged local, naming its remote machines too: "local, homelab".
+  const isRemote = !hosts.includes(LOCAL_HOST);
   const machines = remoteMachines.join(", ");
-  const showHost = isRemote || multiHost;
+  const showHost = remoteMachines.length > 0 || multiHost;
+  const terminals = `${hiddenTerminals} ${hiddenTerminals === 1 ? "terminal" : "terminals"}`;
   return (
     <View style={styles.section}>
       <View style={styles.sectionHeader}>
         <View style={styles.headerTitleRow}>
           {showHost ? (
             <>
-              <HostBadge host={isRemote ? machines : LOCAL_HOST} remote={isRemote} styles={styles} theme={theme} />
+              <HostBadge host={hosts.join(", ")} remote={isRemote} styles={styles} theme={theme} />
               <Text style={styles.hostSlash}>/</Text>
             </>
           ) : null}
@@ -76,10 +79,15 @@ export function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput =
             />
           );
         })}
+        {hiddenTerminals > 0 ? (
+          <Pressable accessibilityRole="button" accessibilityLabel={`Show ${terminals}`} onPress={onShowTerminals} style={items.length > 0 ? styles.footnote : [styles.footnote, { borderTopWidth: 0, paddingTop: 0 }]}>
+            <Text style={styles.small}>{`+ ${terminals} without an agent · Show`}</Text>
+          </Pressable>
+        ) : null}
         {machines ? (
-          <View style={[styles.footnote, styles.wrap, items.length > 0 ? null : { borderTopWidth: 0 }]}>
+          <View style={[styles.footnote, styles.wrap, items.length > 0 || hiddenTerminals > 0 ? null : { borderTopWidth: 0 }]}>
             <Text style={[styles.small, styles.grow]}>
-              {`Remote host · set up Paseo on ${machines} to attach chats`}
+              {isRemote ? `Remote host · set up Paseo on ${machines} to attach chats` : `Panes on ${machines} are remote · set up Paseo there to attach chats`}
             </Text>
             <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={() => copyText(PASEO_MUX_INSTALL_COMMAND)} styles={styles} />
           </View>

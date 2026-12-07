@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, harnessBadgeSpec, herdrCoreMachine, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
+import { agentLabel, errorMessage, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
@@ -61,7 +61,7 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
   };
   const remoteMachine = herdrCoreMachine(agent.terminalId);
-  const showEnableInput = canEnablePiInput && !remoteMachine && agent.inputReady === false && (agent.provider === "mux-pi" || agent.kind === "pi");
+  const showEnableInput = canEnablePiInput && agent.inputReady === false && isLocalPiAgent(agent);
   const enableInputButton = showEnableInput ? (
     <RowButton
       key="enable-input"
