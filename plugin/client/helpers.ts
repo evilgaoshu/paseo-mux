@@ -116,7 +116,8 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
     ? plainState(agent).toLowerCase()
     : [statusLabel(agent.status).toLowerCase(), stateDurationSpeech(agent.stateChangedAt, agent.stateChangedExact, nowMs)].filter(Boolean).join(" ");
   const parts = [label, state];
-  if (agent.harness) parts.push(agent.harness);
+  const harness = harnessBadgeSpec(agent)?.label;
+  if (harness && harness.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(harness);
   if (agent.inputReady === false) parts.push("read-only, input unavailable");
   const tab = tabText(item.tab);
   const pane = paneText(agent, item.tabPanes);
@@ -144,25 +145,38 @@ export interface HarnessBadgeSpec {
   glyph?: string;
 }
 
-/** Visual badge metadata for an agent harness (null for plain non-agent terminal panes). */
+type HarnessId = HarnessBadgeSpec["id"];
+
+const HARNESS_BADGES: Record<Exclude<HarnessId, "generic">, HarnessBadgeSpec> = {
+  claude: { id: "claude", label: "Claude Code", color: "#D97757", icon: "Sparkles" },
+  codex: { id: "codex", label: "Codex", color: "#10A37F", icon: "CodeXml" },
+  agy: { id: "agy", label: "Antigravity", color: "#60A5FA", icon: "Triangle" },
+  pi: { id: "pi", label: "Pi", color: "#C084FC", glyph: "π" },
+};
+
+function knownHarness(id: string): Exclude<HarnessId, "generic"> | null {
+  return Object.hasOwn(HARNESS_BADGES, id) ? (id as Exclude<HarnessId, "generic">) : null;
+}
+
+/**
+ * Visual badge metadata for an agent harness (null for plain non-agent terminal panes).
+ *
+ * The badge follows the adapter that owns the chat (`provider`, always `mux-<adapter id>`), not the program the backend
+ * detects in the pane (`kind`): a chat bound under the generic adapter stays generic even after the pane is later
+ * detected as Claude, and its badge must say so. `kind` decides only when there is no owning adapter, and names the
+ * program on a generic badge so opencode, omp, gemini… can be told apart.
+ */
 export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null }): HarnessBadgeSpec | null {
   if (agent.plain) return null;
-  const kind = agent.kind?.trim().toLowerCase() ?? "";
+  const kind = agent.kind?.trim() || null;
   const provider = agent.provider?.trim().toLowerCase() ?? "";
-  const harness = agent.harness?.trim().toLowerCase() ?? "";
-  if (kind === "claude" || provider === "mux-claude" || harness.includes("claude")) {
-    return { id: "claude", label: agent.harness ?? "Claude Code", color: "#D97757", icon: "Sparkles" };
+  const adapter = provider.startsWith("mux-") ? provider.slice(4) : null;
+  const id = adapter !== null ? knownHarness(adapter) : knownHarness(kind?.toLowerCase() ?? "");
+  if (id) {
+    const badge = HARNESS_BADGES[id];
+    return { ...badge, label: (adapter !== null ? agent.harness?.trim() : null) || badge.label };
   }
-  if (kind === "codex" || provider === "mux-codex" || harness.includes("codex")) {
-    return { id: "codex", label: agent.harness ?? "Codex", color: "#10A37F", icon: "Terminal" };
-  }
-  if (kind === "agy" || provider === "mux-agy" || harness.includes("antigravity") || harness === "agy") {
-    return { id: "agy", label: agent.harness ?? "Antigravity", color: "#60A5FA", icon: "Triangle" };
-  }
-  if (kind === "pi" || provider === "mux-pi" || harness === "pi") {
-    return { id: "pi", label: agent.harness ?? "Pi", color: "#C084FC", glyph: "π" };
-  }
-  return { id: "generic", label: agent.harness ?? agent.kind ?? "Agent", color: null, icon: "Bot" };
+  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), color: null, icon: "Bot" };
 }
 
 export function statusTone(status: PaneAgentStatus): StatusTone {

@@ -10,10 +10,29 @@ describe("client helpers", () => {
   it("resolves harness badge specs and skips plain terminals", () => {
     expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: "mux-generic" })).toBeNull();
     expect(harnessBadgeSpec({ kind: "claude", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", icon: "Sparkles" });
-    expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", icon: "Terminal" });
+    expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", icon: "CodeXml" });
     expect(harnessBadgeSpec({ kind: "agy", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy", icon: "Triangle" });
     expect(harnessBadgeSpec({ kind: "pi", harness: "Pi", provider: "mux-pi" })).toMatchObject({ id: "pi", glyph: "π" });
-    expect(harnessBadgeSpec({ kind: "custom", harness: "Custom", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot" });
+    expect(harnessBadgeSpec({ kind: "custom", harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot", label: "custom" });
+  });
+  it("badges the adapter that owns the chat, not the program detected in the pane", () => {
+    // A chat bound under the generic adapter stays generic after the pane is detected as Claude.
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot", label: "claude" });
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", label: "Codex" });
+    expect(harnessBadgeSpec({ kind: "codex", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", label: "Claude Code" });
+    expect(harnessBadgeSpec({ kind: "pi", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy" });
+  });
+  it("falls back to the detected program only when no adapter owns the pane", () => {
+    expect(harnessBadgeSpec({ kind: "claude", harness: null, provider: null })).toMatchObject({ id: "claude", label: "Claude Code" });
+    expect(harnessBadgeSpec({ kind: "agy", harness: null, provider: null })).toMatchObject({ id: "agy", label: "Antigravity" });
+    expect(harnessBadgeSpec({ kind: "opencode", harness: null, provider: null })).toMatchObject({ id: "generic", label: "opencode" });
+    expect(harnessBadgeSpec({ kind: null, harness: null, provider: null })).toMatchObject({ id: "generic", label: "Agent" });
+  });
+  it("tells generic agents apart by the program they run", () => {
+    const opencode = harnessBadgeSpec({ kind: "opencode", harness: "Generic", provider: "mux-generic" });
+    const omp = harnessBadgeSpec({ kind: "omp", harness: "Generic", provider: "mux-generic" });
+    expect(opencode?.label).toBe("opencode");
+    expect(omp?.label).toBe("omp");
   });
   it("validates folder", () => {
     expect(validateFolder("  ")).toBe("Enter a folder path");

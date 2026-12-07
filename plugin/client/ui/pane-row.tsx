@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, herdrCoreMachine, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
+import { agentLabel, errorMessage, harnessBadgeSpec, herdrCoreMachine, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
@@ -101,6 +101,9 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
+  // The icon alone doesn't say which harness runs the row; name it too, unless the title already does.
+  const harnessLabel = harnessBadgeSpec(agent)?.label ?? null;
+  const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : statusLabel(agent.status);
   const line2 = [compact ? null : head, place, pin || null].filter(Boolean).join(" · ");
@@ -124,6 +127,7 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
           <View style={styles.paneMain}>
             <View style={styles.row}>
               <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
+              {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
               {showRowHost && remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{remoteMachine}</Text> : null}
             </View>
             {line2 || line2Tail ? (
