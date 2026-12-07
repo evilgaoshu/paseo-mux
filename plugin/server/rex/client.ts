@@ -105,6 +105,7 @@ const DEFAULT_LOCAL_CACHE_TTL_MS = 1500;
 const DEFAULT_REMOTE_CACHE_TTL_MS = 15_000;
 const DEFAULT_REMOTE_COLD_WAIT_MS = 3500;
 const DEFAULT_HOST_LIST_CACHE_TTL_MS = 15_000;
+const MAX_REMOTE_STALE_FAILURES = 3;
 const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
 const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CAPTURE_MAX_LINES = 2000;
@@ -697,6 +698,21 @@ function emptyHostSnapshot(host: string | null): HostSnapshot {
   };
 }
 
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new BackendError("aborted", "rex request aborted"));
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new BackendError("aborted", "rex request aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
+
 function sanitizeBracketedText(text: string): string {
   return text.replace(/\x1b\[20[01]~|\0/g, "");
 }
@@ -733,6 +749,7 @@ export class RexClient implements PaneBackend {
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private readonly hostSnapshots = new Map<string, HostSnapshot>();
   private readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
+  private readonly remoteFailureCount = new Map<string, number>();
   private cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   private remoteHostsInFlight: Promise<string[]> | null = null;
 
@@ -784,6 +801,7 @@ export class RexClient implements PaneBackend {
 
   private invalidateHostCache(host: string | null): void {
     this.hostSnapshots.delete(host ?? "");
+    if (host) this.remoteFailureCount.delete(host);
   }
 
   private nextRevision(paneKey: string): number {
@@ -1486,6 +1504,8 @@ export class RexClient implements PaneBackend {
 
   private async fullSnapshot(options: RequestOptions): Promise<HostSnapshot> {
     const localPromise = this.getHostSnapshot(null, options);
+    // Prevent unhandled rejection if `rawListRemoteHosts` aborts/throws before `localPromise` is awaited below.
+    localPromise.catch(() => undefined);
     const remoteHosts = this.includeRemoteHosts ? await this.rawListRemoteHosts(options) : [];
     const [localSnap, ...remoteSnaps] = await Promise.all([
       localPromise,
@@ -1520,12 +1540,33 @@ export class RexClient implements PaneBackend {
   private startRemoteHostFetch(host: string): Promise<HostSnapshot> {
     const existing = this.hostInFlight.get(host);
     if (existing) return existing;
-    const promise = this.fetchHostSnapshot(host, {})
+    const promise = this.fetchHostSnapshot(host, {}, { throwOnRemoteError: true })
       .then((snap) => {
-        this.hostSnapshots.set(host, snap);
+        this.remoteFailureCount.delete(host);
+        if (this.remoteCacheTtlMs > 0) {
+          this.hostSnapshots.set(host, snap);
+        }
         return snap;
       })
-      .catch(() => this.hostSnapshots.get(host) ?? emptyHostSnapshot(host))
+      .catch(() => {
+        const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
+        this.remoteFailureCount.set(host, failures);
+        const prev = this.hostSnapshots.get(host);
+        if (prev && failures < MAX_REMOTE_STALE_FAILURES) {
+          const preserved: HostSnapshot = { ...prev, fetchedAt: Date.now() };
+          if (this.remoteCacheTtlMs > 0) {
+            this.hostSnapshots.set(host, preserved);
+          }
+          return preserved;
+        }
+        const empty: HostSnapshot = { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+        if (this.remoteCacheTtlMs > 0) {
+          this.hostSnapshots.set(host, empty);
+        } else {
+          this.hostSnapshots.delete(host);
+        }
+        return empty;
+      })
       .finally(() => {
         if (this.hostInFlight.get(host) === promise) {
           this.hostInFlight.delete(host);
@@ -1536,6 +1577,9 @@ export class RexClient implements PaneBackend {
   }
 
   private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "rex request aborted");
+    }
     const key = host ?? "";
     const ttl = host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
     const cached = this.hostSnapshots.get(key);
@@ -1577,47 +1621,35 @@ export class RexClient implements PaneBackend {
       }
     }
 
-    const existing = this.hostInFlight.get(key);
-    if (existing) {
-      if (!options.signal) return existing;
-      let onAbort: (() => void) | undefined;
-      try {
-        return await Promise.race([
-          existing,
-          new Promise<never>((_resolve, reject) => {
-            if (options.signal!.aborted) {
-              reject(new BackendError("aborted", "rex request aborted"));
-              return;
-            }
-            onAbort = () => reject(new BackendError("aborted", "rex request aborted"));
-            options.signal!.addEventListener("abort", onAbort, { once: true });
-          }),
-        ]);
-      } finally {
-        if (onAbort) options.signal.removeEventListener("abort", onAbort);
-      }
+    let promise = this.hostInFlight.get(key);
+    if (!promise) {
+      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
+      const created = this.fetchHostSnapshot(null, {})
+        .then((snap) => {
+          if (this.localCacheTtlMs > 0) {
+            this.hostSnapshots.set(key, snap);
+          }
+          return snap;
+        })
+        .finally(() => {
+          if (this.hostInFlight.get(key) === created) {
+            this.hostInFlight.delete(key);
+          }
+        });
+      this.hostInFlight.set(key, created);
+      promise = created;
     }
-
-    const promise = this.fetchHostSnapshot(null, options)
-      .then((snap) => {
-        if (this.localCacheTtlMs > 0) {
-          this.hostSnapshots.set(key, snap);
-        }
-        return snap;
-      })
-      .finally(() => {
-        if (this.hostInFlight.get(key) === promise) {
-          this.hostInFlight.delete(key);
-        }
-      });
-    this.hostInFlight.set(key, promise);
-    return promise;
+    return raceAbort(promise, options.signal);
   }
 
-  private async fetchHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
-    const sessions = await this.rawListSessionsFor(host, options);
+  private async fetchHostSnapshot(
+    host: string | null,
+    options: RequestOptions,
+    behavior: { throwOnRemoteError?: boolean } = {},
+  ): Promise<HostSnapshot> {
+    const sessions = await this.rawListSessionsFor(host, options, behavior);
     const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options),
+      this.rawListSessionLayoutFor(host, session.id, options, behavior),
     );
     const windows: RawRexWindow[] = [];
     const blocks: RawRexBlock[] = [];
@@ -1911,32 +1943,42 @@ export class RexClient implements PaneBackend {
   }
 
   private async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "rex request aborted");
+    }
     if (this.cachedRemoteHosts && this.hostListCacheTtlMs > 0 && Date.now() - this.cachedRemoteHosts.fetchedAt < this.hostListCacheTtlMs) {
       return this.cachedRemoteHosts.hosts;
     }
-    if (this.remoteHostsInFlight) return this.remoteHostsInFlight;
-    const promise = (async () => {
-      try {
-        const { stdout } = await this.runServerFor(null, ["hosts", "list", "--json"], { signal: options.signal });
-        const hosts = parseRexHostsJson(stdout);
-        if (this.hostListCacheTtlMs > 0) {
-          this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
+    let promise = this.remoteHostsInFlight;
+    if (!promise) {
+      // Run shared in-flight discovery without a caller-specific signal so one caller aborting cannot cancel another.
+      const created = (async () => {
+        try {
+          const { stdout } = await this.runServerFor(null, ["hosts", "list", "--json"], {});
+          const hosts = parseRexHostsJson(stdout);
+          if (this.hostListCacheTtlMs > 0) {
+            this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
+          }
+          return hosts;
+        } catch {
+          return this.cachedRemoteHosts?.hosts ?? [];
         }
-        return hosts;
-      } catch (error) {
-        if (error instanceof BackendError && error.code === "aborted") throw error;
-        return this.cachedRemoteHosts?.hosts ?? [];
-      }
-    })().finally(() => {
-      if (this.remoteHostsInFlight === promise) {
-        this.remoteHostsInFlight = null;
-      }
-    });
-    this.remoteHostsInFlight = promise;
-    return promise;
+      })().finally(() => {
+        if (this.remoteHostsInFlight === created) {
+          this.remoteHostsInFlight = null;
+        }
+      });
+      this.remoteHostsInFlight = created;
+      promise = created;
+    }
+    return raceAbort(promise, options.signal);
   }
 
-  private async rawListSessionsFor(host: string | null, options: RequestOptions): Promise<RawRexSession[]> {
+  private async rawListSessionsFor(
+    host: string | null,
+    options: RequestOptions,
+    behavior: { throwOnRemoteError?: boolean } = {},
+  ): Promise<RawRexSession[]> {
     try {
       const { stdout } = await this.runServerFor(host, ["ls", "--json"], { signal: options.signal });
       const parsed = parseJsonSafe(stdout);
@@ -1958,7 +2000,10 @@ export class RexClient implements PaneBackend {
       return out;
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
-      if (host !== null) return [];
+      if (host !== null) {
+        if (behavior.throwOnRemoteError) throw error;
+        return [];
+      }
       if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
       throw error;
     }
@@ -2050,6 +2095,7 @@ export class RexClient implements PaneBackend {
     host: string | null,
     sessionId: string,
     options: RequestOptions,
+    behavior: { throwOnRemoteError?: boolean } = {},
   ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
     if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
     try {
@@ -2057,6 +2103,7 @@ export class RexClient implements PaneBackend {
         signal: options.signal,
       }).catch((error) => {
         if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (host !== null && behavior.throwOnRemoteError) throw error;
         return { stdout: "", stderr: "" };
       });
       const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = this.parseWindowsAndEmbeddedBlocks(
@@ -2102,6 +2149,7 @@ export class RexClient implements PaneBackend {
       return { windows, blocks: fallbackBlocks };
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (host !== null && behavior.throwOnRemoteError) throw error;
       if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
         return { windows: [], blocks: [] };
       }
