@@ -6,6 +6,7 @@ import {
   deriveReadableTone,
   isDarkTheme,
   mixHex,
+  parseColor,
   parseHex,
   withAlpha,
   type ThemeColors,
@@ -198,6 +199,56 @@ describe("derivePalette WCAG AA contrast across all Paseo themes", () => {
     expect(palette.surface3).toBe(nonHex.surface2);
     expect(palette.accentTint).toBe("rgba(32, 116, 74, 0.18)");
     expect(palette.successTint).toBe("rgba(108, 177, 123, 0.16)");
-    expect(palette.dangerForeground).toBe(nonHex.accentForeground);
+    expect(palette.dangerForeground).toBe("#ffffff");
+  });
+
+  it("never tints an unparseable tone into a fill the same color as its text", () => {
+    const hsl: ThemeColors = {
+      surface0: "#181B1A",
+      surface1: "#1E2120",
+      surface2: "#2A2E2C",
+      border: "#2F3432",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "hsl(150 57% 29%)",
+      accentForeground: "#ffffff",
+      statusSuccess: "oklch(0.7 0.1 150)",
+      statusWarning: "orange",
+      statusDanger: "#d8847b",
+    };
+    const palette = derivePalette(hsl);
+    expect(palette.readableAccent).toBe(hsl.accent);
+    for (const [tone, tintColor] of [
+      [palette.readableAccent, palette.accentTint],
+      [palette.statusSuccess, palette.successTint],
+      [palette.statusWarning, palette.warningTint],
+    ] as const) {
+      expect(tintColor).not.toBe(tone);
+      expect(tintColor).toBe(palette.surface3);
+    }
+    expect(palette.dangerTint).toMatch(/^rgba\(/);
+  });
+
+  it("keeps translucent theme colors translucent", () => {
+    expect(parseColor("#ffffff14")).toEqual({ rgb: [1, 1, 1], alpha: 0x14 / 255 });
+    expect(parseColor("#0008")!.alpha).toBeCloseTo(0x88 / 255);
+    expect(parseColor("rgba(255, 255, 255, 0.1)")).toEqual({ rgb: [1, 1, 1], alpha: 0.1 });
+    expect(parseColor("rgb(0 0 0 / 50%)")).toEqual({ rgb: [0, 0, 0], alpha: 0.5 });
+    expect(parseColor("hsl(0 0% 0%)")).toBeNull();
+
+    expect(mixHex("#ffffff14", "#000000", 0.5)).toBe("rgba(128, 128, 128, 0.078)");
+    expect(mixHex("rgba(255, 255, 255, 0.1)", "#fafafa", 0.1)).toMatch(/, 0\.1\)$/);
+    expect(mixHex("#ffffff", "#000000", 0.5)).toBe("#808080");
+
+    const palette = derivePalette({ ...PASEO_THEMES.DefaultDark!, border: "#ffffff14" });
+    expect(palette.borderControl).toMatch(/^rgba\(.*, 0\.078\)$/);
+    expect(palette.pillBorder).toMatch(/^#/);
+  });
+
+  it("reads light and dark themes written in rgb()", () => {
+    expect(isDarkTheme("rgb(255, 255, 255)")).toBe(false);
+    expect(isDarkTheme("rgba(250, 250, 250, 1)")).toBe(false);
+    expect(isDarkTheme("rgb(20, 20, 20)")).toBe(true);
+    expect(derivePalette({ ...PASEO_THEMES.Light!, surface0: "rgb(255, 255, 255)" }).isDark).toBe(false);
   });
 });

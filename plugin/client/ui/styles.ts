@@ -95,7 +95,7 @@ export function useStyles(theme: Theme, compact: boolean) {
 
       // Header
       header: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
-      backendsLink: { alignSelf: "flex-start" as const, borderRadius: RADIUS.pill },
+      backendsLink: { alignSelf: "flex-start" as const, justifyContent: "center" as const, minHeight: compact ? HIT : 28, borderRadius: RADIUS.pill },
       search: {
         backgroundColor: c.surface1,
         borderColor: p.borderControl,
