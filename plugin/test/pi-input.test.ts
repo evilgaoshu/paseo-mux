@@ -2,9 +2,10 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createPiInputCompanion } from "../harness-extension/pi.js";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
-import { abortPi, configurePi, inspectPiInput, piInputReachable, steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
-import { cleanupPi, REF, startPi, tempBase, waitFor } from "./pi-fake.js";
+import { abortPi, configurePi, defaultSocketBases, inspectPiInput, piInputReachable, steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
+import { cleanupPi, FakePi, REF, startPi, tempBase, waitFor } from "./pi-fake.js";
 
 afterEach(cleanupPi);
 const pid = process.pid;
@@ -48,7 +49,14 @@ async function fakeEndpoint(respond: (request: Record<string, unknown>) => Recor
 
 describe("Pi input companion: activation and handshake", () => {
   it("stays inert outside a backend-managed TUI", async () => {
-    for (const options of [{ env: {} }, { env: { HERDR_ENV: "1" } }, { env: { HERDR_PANE_ID: "p" } }]) {
+    for (const options of [
+      { env: {} },
+      { env: { HC_TERMINAL_ID: "   " } },
+      { env: { REX_BLOCK: "" } },
+      { env: { TMUX_PANE: "" } },
+      { env: { HERDR_ENV: "1" } },
+      { env: { HERDR_PANE_ID: "p" } },
+    ]) {
       const started = await startPi(options);
       await expect(fs.stat(started.directory)).rejects.toThrow();
       await cleanupPi();
@@ -60,12 +68,28 @@ describe("Pi input companion: activation and handshake", () => {
     }
   });
 
+  it("activates independently for each active backend env var (HC_TERMINAL_ID, REX_BLOCK, TMUX_PANE) and legacy HERDR", async () => {
+    const cases: Array<{ env: Record<string, string>; expectedPaneId: string }> = [
+      { env: { HC_TERMINAL_ID: "t7" }, expectedPaneId: "t7" },
+      { env: { REX_BLOCK: "block:b-42" }, expectedPaneId: "block:b-42" },
+      { env: { TMUX_PANE: "%12" }, expectedPaneId: "%12" },
+      { env: { PASEO_MUX_TMUX_PANE: "%19" }, expectedPaneId: "%19" },
+      { env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" }, expectedPaneId: "w1:p1" },
+    ];
+    for (const { env, expectedPaneId } of cases) {
+      const started = await startPi({ env });
+      const live = await started.connect();
+      expect(live).toMatchObject({ pid, paneId: expectedPaneId, leafId: "leaf-1", idle: true });
+      await cleanupPi();
+    }
+  });
+
   it("binds a private socket and reports identity and readiness without draft bytes", async () => {
     const started = await startPi();
     const live = await started.connect();
     expect((await fs.lstat(started.directory)).mode & 0o777).toBe(0o700);
     expect((await fs.lstat(started.socket)).mode & 0o777).toBe(0o600);
-    expect(live).toMatchObject({ pid, paneId: "w1:p1", leafId: "leaf-1", idle: true });
+    expect(live).toMatchObject({ pid, paneId: "t1", leafId: "leaf-1", idle: true });
     expect(live.instanceId).toMatch(new RegExp(`^${pid}@fixture\\|[0-9a-f-]+\\.\\d+$`));
 
     started.pi.draft = "secret draft text";
@@ -94,6 +118,51 @@ describe("Pi input companion: activation and handshake", () => {
     expect((await fs.stat(path.join(second, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
     // The directory it did not create is left alone.
     expect((await fs.stat(path.join(first, `pi-input-${pid}`))).isDirectory()).toBe(true);
+  });
+
+  it("falls back to the next socket base on async server.listen error (e.g. socket path exceeding sun_path limit)", async () => {
+    const root = await tempBase();
+    // Create a writable directory whose `<dir>/pi-input-<pid>/sock` exceeds the 108-byte Unix socket limit.
+    const tooLong = path.join(root, "a".repeat(60), "b".repeat(60));
+    await fs.mkdir(tooLong, { recursive: true });
+    const fallback = await tempBase();
+    const started = await startPi({ socketBases: [tooLong, fallback] });
+    await expect(started.connect()).resolves.toMatchObject({ pid, paneId: "t1" });
+    expect((await fs.stat(path.join(fallback, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
+    // The directory created under the failed first base is cleaned up.
+    await expect(fs.stat(path.join(tooLong, `pi-input-${pid}`))).rejects.toThrow();
+    expect(started.pi.notifications).toEqual([]);
+  });
+
+  it("warns once when all candidate socket bases fail asynchronously", async () => {
+    const root = await tempBase();
+    const tooLong = path.join(root, "x".repeat(60), "y".repeat(60));
+    await fs.mkdir(tooLong, { recursive: true });
+    const started = await startPi({ socketBases: [tooLong] });
+    await waitFor(() => started.pi.notifications.length > 0);
+    expect(started.pi.notifications).toHaveLength(1);
+    expect(started.pi.notifications[0]?.type).toBe("warning");
+    await expect(fs.stat(path.join(tooLong, `pi-input-${pid}`))).rejects.toThrow();
+  });
+
+  it("prefers $XDG_RUNTIME_DIR before /tmp in both companion and server socketBases", async () => {
+    expect(defaultSocketBases({ XDG_RUNTIME_DIR: "/run/user/1000" })[0]).toBe("/run/user/1000");
+    expect(defaultSocketBases({ XDG_RUNTIME_DIR: "relative/path" })[0]).toBe("/tmp");
+    expect(defaultSocketBases({})[0]).toBe("/tmp");
+
+    const xdg = await tempBase();
+    const pi = new FakePi();
+    const env = { HC_TERMINAL_ID: "t9", XDG_RUNTIME_DIR: xdg };
+    createPiInputCompanion({ env, evidenceMs: 120, holdMs: 500, settleMs: 200 })(pi.api);
+    pi.emit("session_start", { reason: "startup" });
+    try {
+      const deps = { socketBases: defaultSocketBases(env), processIdentity: async (p: number) => `${p}@xdg` };
+      await waitFor(() => piInputReachable(pid, deps));
+      expect((await fs.stat(path.join(xdg, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
+      await expect(inspectPiInput(pid, REF, undefined, deps)).resolves.toMatchObject({ pid, paneId: "t9" });
+    } finally {
+      pi.emit("session_shutdown", { reason: "quit" });
+    }
   });
 
   it("rejects insecure and symlinked endpoints", async () => {
