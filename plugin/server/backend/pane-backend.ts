@@ -32,7 +32,7 @@ export interface BackendParams {
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
   "pane.send_keys": { pane_id: string; keys: readonly string[] };
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
-  "agent.list": Record<string, never>;
+  "agent.list": { terminal_id?: string };
   "agent.get": { target: string };
   "agent.rename": { target: string; name: string | null };
   "agent.start": {

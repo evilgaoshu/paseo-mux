@@ -234,11 +234,12 @@ export function createTmuxObserver(
               yield event;
             }
           }
-        } catch {
+        } catch (error) {
           if (closed) return;
           if (connected) {
             connected = false;
-            yield { event: "observer.disconnected", data: undefined };
+            const reason = error instanceof Error ? error.message : String(error);
+            yield { event: "observer.disconnected", data: reason ? { reason } : undefined };
           }
         } finally {
           if (activePollController === pollController) activePollController = null;

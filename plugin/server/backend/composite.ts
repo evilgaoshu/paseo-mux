@@ -326,9 +326,15 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
 
   async function request<M extends BackendMethod>(method: M, params?: BackendParams[M], reqOptions?: RequestOptions): Promise<unknown> {
     if (method === "ping") return ping(reqOptions);
-    if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
-
     const ids = targetIdsOf(params as Record<string, unknown> | undefined);
+    // A session validating a bound terminal passes `terminal_id` to `agent.list`: route strictly to the owning
+    // backend so an outage on that backend throws instead of returning another backend's list and freezing the chat.
+    if (method === "agent.list" && ids.length > 0) {
+      if (ids.some(isHerdrCoreBackendId)) return requireBackend("herdr-core").request("agent.list", {}, reqOptions);
+      if (ids.some(isRexBackendId)) return requireBackend("rex").request("agent.list", {}, reqOptions);
+      if (ids.some(isTmuxBackendId)) return requireBackend("tmux").request("agent.list", {}, reqOptions);
+    }
+    if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
 
     if (ids.some(isHerdrCoreBackendId)) {
       return requireBackend("herdr-core").request(method, params, reqOptions);
@@ -361,6 +367,14 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     subscriptions: SubscriptionDescriptor[],
     subOptions?: { signal?: AbortSignal; reconnect?: ReconnectOptions },
   ): BackendSubscription {
+    const targeted = new Set<BackendSlot>();
+    for (const sub of subscriptions) {
+      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
+      if (!paneId) continue;
+      if (isHerdrCoreBackendId(paneId)) targeted.add("herdr-core");
+      else if (isRexBackendId(paneId)) targeted.add("rex");
+      else if (isTmuxBackendId(paneId)) targeted.add("tmux");
+    }
     const hcSubs: SubscriptionDescriptor[] = [];
     const rexSubs: SubscriptionDescriptor[] = [];
     const tmuxSubs: SubscriptionDescriptor[] = [];
@@ -371,10 +385,13 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         else if (isRexBackendId(paneId)) rexSubs.push(sub);
         else if (isTmuxBackendId(paneId)) tmuxSubs.push(sub);
       } else {
-        // Unscoped lifecycle events (pane.updated, pane.moved, pane.agent_detected) go to every enabled backend.
-        hcSubs.push(sub);
-        rexSubs.push(sub);
-        tmuxSubs.push(sub);
+        // When the subscription targets specific backend pane(s), scope unscoped lifecycle events
+        // (`pane.updated`, `pane.moved`, `pane.agent_detected`) to those backend(s) only so an
+        // unrelated backend's reconnect flap cannot bleed `observer.disconnected` / `observer.resync`
+        // into this session. Truly global subscriptions (`targeted.size === 0`) fan out to all backends.
+        if (targeted.size === 0 || targeted.has("herdr-core")) hcSubs.push(sub);
+        if (targeted.size === 0 || targeted.has("rex")) rexSubs.push(sub);
+        if (targeted.size === 0 || targeted.has("tmux")) tmuxSubs.push(sub);
       }
     }
     const streams: BackendSubscription[] = [];
