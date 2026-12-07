@@ -59,9 +59,44 @@ describe("openMuxTerminal", () => {
     await expect(openMuxTerminal({ workspaces: { open } } as never, { cwd: null, attach: { command: "h", args: [] }, name: "x" })).rejects.toThrow(/can't be opened as a terminal/);
     expect(open).not.toHaveBeenCalled();
   });
+  it("opens remote herdr-core panes in the local daemon's home folder instead of the remote cwd", async () => {
+    const create = vi.fn(async () => ({}));
+    const open = vi.fn(async () => ({ id: "ws-local", terminals: { create } }));
+    const resolveHome = vi.fn(async () => "/Users/yue");
+    const id = await openMuxTerminal(
+      { workspaces: { open } } as never,
+      { cwd: "/home/yue/repo/quipu", attach: { command: "/Users/yue/.local/bin/herdr-core", args: ["attach", "homelab/t3"] }, name: "herdr-core: antigravity", terminalId: "hc:homelab/t3" },
+      resolveHome,
+    );
+    expect(id).toBe("ws-local");
+    expect(resolveHome).toHaveBeenCalledWith("~");
+    expect(open).toHaveBeenCalledWith("/Users/yue");
+    expect(create).toHaveBeenCalledWith({
+      name: "herdr-core: antigravity",
+      command: "/Users/yue/.local/bin/herdr-core",
+      args: ["attach", "homelab/t3"],
+    });
+  });
+  it("says the local folder is the problem when a remote pane's home can't be resolved", async () => {
+    const open = vi.fn();
+    const target = { cwd: "/home/yue/repo", attach: { command: "herdr-core", args: ["attach", "homelab/t3"] }, name: "x", terminalId: "hc:homelab/t3" };
+    await expect(openMuxTerminal({ workspaces: { open } } as never, target)).rejects.toThrow(/runs on another machine/);
+    await expect(openMuxTerminal({ workspaces: { open } } as never, target, async () => null)).rejects.toThrow(/runs on another machine/);
+    expect(open).not.toHaveBeenCalled();
+  });
 });
 
 describe("openNewPane", () => {
+  it("opens a new remote herdr-core pane in the daemon's home folder, even without a folder of its own", async () => {
+    const create = vi.fn(async () => ({}));
+    const open = vi.fn(async () => ({ id: "ws-home", terminals: { create } }));
+    const remote = { terminalId: "hc:homelab/t9", paneId: "p", cwd: "/home/yue/repo" };
+    const resolveHome = vi.fn(async () => "/Users/yue");
+    expect(await openNewPane({ workspaces: { open } } as never, remote, null, "repo", resolveHome)).toEqual({ agentId: null, workspaceId: "ws-home", note: null });
+    expect(open).toHaveBeenCalledExactlyOnceWith("/Users/yue");
+    expect(create).toHaveBeenCalledWith({ name: "herdr-core: repo", command: "herdr-core", args: ["attach", "homelab/t9"] });
+    await expect(openNewPane({ workspaces: { open } } as never, { ...remote, cwd: null }, null, "repo")).rejects.toThrow(/couldn't open it here: This pane runs on another machine/);
+  });
   it("falls back to the workspace folder when the backend reports none for the pane, and opens nothing without any folder", async () => {
     const create = vi.fn(async () => ({}));
     const open = vi.fn(async () => ({ id: "ws", terminals: { create } }));

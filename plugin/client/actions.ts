@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { errorMessage, needsHomeExpansion, validateFolder } from "./helpers.js";
+import { errorMessage, herdrCoreMachine, needsHomeExpansion, validateFolder } from "./helpers.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { OverviewAgent } from "../shared/rpc.js";
 
@@ -56,19 +56,25 @@ export function herdrCoreClientAttachSpec(terminalId: string): AttachSpec | null
   return { command: "herdr-core", args: ["attach", raw] };
 }
 
+/** Asks the daemon for the absolute form of a `~` path (the client can't know the daemon's home). */
+export type ResolveHome = (folder: string) => Promise<string | null>;
+
 /**
  * Open a herdr-core, Rex or tmux pane as a Paseo terminal in the workspace for `cwd`: a terminal running the attach
- * command without a shell. Returns the Paseo workspace to navigate to.
+ * command without a shell. A remote herdr-core pane's folder is on the other machine, so its terminal opens in this
+ * daemon's home folder instead (through `resolveHome`). Returns the Paseo workspace to navigate to.
  */
 export async function openMuxTerminal(
   paseo: Paseo,
   target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string; terminalId?: string; workspaceId?: string },
+  resolveHome?: ResolveHome,
 ): Promise<string> {
   const isRex = Boolean(target.terminalId?.startsWith("rex:"));
   if (isRex) {
     throw new Error("Rex panes don't support interactive CLI terminal attach; open the pane in your Rex app or chat with the agent directly here.");
   }
   const isHc = Boolean(target.terminalId?.startsWith("hc:"));
+  const isRemoteHc = Boolean(target.terminalId && herdrCoreMachine(target.terminalId));
   const isTmux = Boolean(target.terminalId?.startsWith("tmux:"));
   const attach =
     target.attach ??
@@ -77,11 +83,15 @@ export async function openMuxTerminal(
       : isTmux && target.terminalId
         ? tmuxClientAttachSpec(target.terminalId, target.workspaceId)
         : null);
-  if (!attach || !target.cwd) {
-    const cli = isHc ? "herdr-core" : isTmux ? "tmux" : "terminal";
-    throw new Error(`This pane can't be opened as a terminal here: the daemon could not find the ${cli} command, or the pane has no folder`);
+  const cli = isHc ? "herdr-core" : isTmux ? "tmux" : "terminal";
+  if (!attach) throw new Error(`This pane can't be opened as a terminal here: the daemon could not find the ${cli} command`);
+  const localCwd = isRemoteHc ? (resolveHome ? await resolveHome("~") : null) : target.cwd;
+  if (!localCwd) {
+    throw new Error(isRemoteHc
+      ? "This pane runs on another machine, and the daemon couldn't tell which local folder to open its terminal in"
+      : "This pane can't be opened as a terminal here: the pane has no folder");
   }
-  const workspace = await paseo.workspaces.open(target.cwd);
+  const workspace = await paseo.workspaces.open(localCwd);
   await workspace.terminals.create({ name: target.name, command: attach.command, args: attach.args });
   return workspace.id;
 }
@@ -109,14 +119,23 @@ export async function bindMuxChat(paseo: Paseo, ready: Ready, agent: BindTarget,
  * A pane the backend just opened (an empty shell): show it as a Paseo terminal so the user can start whatever they want in
  * it. Only when that is impossible does `note` say where to find it.
  */
-export async function openNewPane(paseo: Paseo, pane: NewPane, fallbackCwd: string | null, title: string): Promise<NewAgentResult> {
+export async function openNewPane(
+  paseo: Paseo,
+  pane: NewPane,
+  fallbackCwd: string | null,
+  title: string,
+  resolveHome?: ResolveHome,
+): Promise<NewAgentResult> {
   const cwd = pane.cwd ?? fallbackCwd;
   const isHc = pane.terminalId.startsWith("hc:");
   const isTmux = pane.terminalId.startsWith("tmux:");
-  if (cwd && (pane.attach || isHc || isTmux)) {
+  // A remote herdr-core pane opens in this daemon's home folder (see openMuxTerminal), so it needs no folder of its own.
+  const remote = herdrCoreMachine(pane.terminalId) !== null;
+  if ((cwd || remote) && (pane.attach || isHc || isTmux)) {
     const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Terminal";
     try {
-      return { agentId: null, workspaceId: await openMuxTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
+      const target = { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId };
+      return { agentId: null, workspaceId: await openMuxTerminal(paseo, target, resolveHome), note: null };
     } catch (error) {
       throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
     }
@@ -163,8 +182,7 @@ export async function createMuxTerminal(
   paseo: Paseo,
   folder: string,
   createWorkspace: (cwd: string) => Promise<NewPane & { label: string }>,
-  /** Asks the daemon for the absolute form of a `~` path (the client can't know the daemon's home). */
-  resolve?: (folder: string) => Promise<string | null>,
+  resolve?: ResolveHome,
 ): Promise<NewAgentResult> {
   const invalid = validateFolder(folder);
   if (invalid) throw new Error(invalid);
@@ -175,5 +193,5 @@ export async function createMuxTerminal(
     cwd = resolved;
   }
   const pane = await createWorkspace(cwd);
-  return openNewPane(paseo, pane, cwd, pane.label);
+  return openNewPane(paseo, pane, cwd, pane.label, resolve);
 }
