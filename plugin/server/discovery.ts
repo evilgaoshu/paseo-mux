@@ -1,7 +1,7 @@
 import type { ProviderInput, ProviderSessionSummary } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
-import type { AgentInfo } from "./herdr/schema.js";
+import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, persistenceOf } from "./binding.js";
 import { agentPlace, chatTitle } from "../shared/labels.js";
 

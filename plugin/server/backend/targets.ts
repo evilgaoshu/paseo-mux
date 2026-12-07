@@ -1,4 +1,4 @@
-import { AgentInfoSchema, AgentListResultSchema, PaneListResultSchema, type AgentInfo } from "./schema.js";
+import { AgentInfoSchema, AgentListResultSchema, PaneListResultSchema, type AgentInfo } from "./protocol.js";
 import type { HerdrRequestFn } from "../harness/types.js";
 
 export interface ListPaneTargetsOptions {

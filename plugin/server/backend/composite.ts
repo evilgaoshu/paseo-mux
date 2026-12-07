@@ -1,9 +1,4 @@
-import type {
-  HerdrSubscription,
-  ReconnectOptions,
-  RequestOptions,
-  SubscriptionDescriptor,
-} from "../herdr/client.js";
+import type { BackendSubscription, ReconnectOptions, RequestOptions, SubscriptionDescriptor } from "./types.js";
 import {
   AgentListResultSchema,
   IntegrationListResultSchema,
@@ -18,7 +13,7 @@ import {
   type PaneInfo,
   type PaneProcessInfo,
   type PingResult,
-} from "../herdr/schema.js";
+} from "./protocol.js";
 import type { BackendMode } from "../../shared/settings.js";
 import type { BackendsHealth } from "../../shared/rpc.js";
 import { mergeSubscriptions } from "./observer.js";
@@ -33,7 +28,7 @@ export interface PaneBackendClient {
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options?: { signal?: AbortSignal },
-  ): HerdrSubscription;
+  ): BackendSubscription;
 }
 
 export const HC_ID_PREFIX = "hc:";
@@ -364,7 +359,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
   function subscribe(
     subscriptions: SubscriptionDescriptor[],
     subOptions?: { signal?: AbortSignal; reconnect?: ReconnectOptions },
-  ): HerdrSubscription {
+  ): BackendSubscription {
     const hcSubs: SubscriptionDescriptor[] = [];
     const rexSubs: SubscriptionDescriptor[] = [];
     const tmuxSubs: SubscriptionDescriptor[] = [];
@@ -381,7 +376,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         tmuxSubs.push(sub);
       }
     }
-    const streams: HerdrSubscription[] = [];
+    const streams: BackendSubscription[] = [];
     const signalOpts = subOptions?.signal ? { signal: subOptions.signal } : undefined;
     if (herdrCore && hcSubs.length > 0) streams.push(herdrCore.subscribe(hcSubs, signalOpts));
     if (rex && rexSubs.length > 0) streams.push(rex.subscribe(rexSubs, signalOpts));

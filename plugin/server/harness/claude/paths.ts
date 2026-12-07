@@ -1,7 +1,7 @@
 import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, normalize, resolve } from "node:path";
-import type { AgentSessionRef } from "../../herdr/schema.js";
+import type { AgentSessionRef } from "../../backend/protocol.js";
 
 const MAX_PROJECT_SCAN = 2048;
 const MAX_PID_SESSION_BYTES = 64 * 1024;

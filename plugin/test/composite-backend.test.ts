@@ -1,3 +1,4 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,12 +12,13 @@ import {
   type PaneBackendClient,
 } from "../server/backend/composite.js";
 import { mergeSubscriptions } from "../server/backend/observer.js";
-import { checkHerdrStatus, type HerdrSubscription, type SubscriptionEventEnvelope } from "../server/herdr/client.js";
+import { checkBackendStatus } from "../server/backend/status.js";
+import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createHerdrCoreClient, hcAttachArgs } from "../server/herdr-core/client.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP, tmuxAttachArgs } from "../server/tmux/client.js";
-import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { type ManagementDeps } from "../server/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import {
   diagnosticsSchema,
@@ -34,7 +36,7 @@ import { backendLabel, backendOf, describeBackends } from "../client/helpers.js"
 function mockBackend(handlers: {
   ping?: () => Promise<{ type: "pong"; version: string; protocol: number; capabilities?: Record<string, unknown> }>;
   request?: (method: string, params?: object) => Promise<unknown>;
-  subscribe?: () => HerdrSubscription;
+  subscribe?: () => BackendSubscription;
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
@@ -45,7 +47,7 @@ function mockBackend(handlers: {
   };
 }
 
-function scriptedSubscription(events: SubscriptionEventEnvelope[]): HerdrSubscription & { closed: boolean } {
+function scriptedSubscription(events: SubscriptionEventEnvelope[]): BackendSubscription & { closed: boolean } {
   let closed = false;
   return {
     get closed() { return closed; },
@@ -333,7 +335,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
         readTarget: async () => ({ target, piEnabled: true, backendMode: "auto" }),
@@ -532,7 +534,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     // Overview RPC + openHerdrTerminal with herdr-core
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
         readTarget: async () => ({ target, piEnabled: true, backendMode: "herdr-core" }),
@@ -735,13 +737,13 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     }
   });
 
-  it("checkHerdrStatus keeps dedicated providers available on herdr-core, Rex, and tmux without optional hooks, while keeping legacy strict", async () => {
+  it("checkBackendStatus keeps dedicated providers available on herdr-core, Rex, and tmux without optional hooks", async () => {
     const notInstalled = (target: string) => ({
       type: "integration_list" as const,
       integrations: [{ target, label: target, command: target, available: true, state: "not_installed" as const }],
     });
 
-    const hcStatus = await checkHerdrStatus(
+    const hcStatus = await checkBackendStatus(
       {
         ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1, capabilities: { backend: "herdr-core" } }),
         integrationList: async () => notInstalled("claude"),
@@ -751,7 +753,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(hcStatus.available).toBe(true);
     expect(hcStatus.diagnostic).toContain("Optional herdr-core session hook");
 
-    const rexStatus = await checkHerdrStatus(
+    const rexStatus = await checkBackendStatus(
       {
         ping: async () => ({ type: "pong", version: "0.9.5+rex.0.4.0", protocol: 1, capabilities: { backend: "rex" } }),
         integrationList: async () => notInstalled("codex"),
@@ -761,7 +763,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(rexStatus.available).toBe(true);
     expect(rexStatus.diagnostic).toContain("Optional rex session hook");
 
-    const tmuxStatus = await checkHerdrStatus(
+    const tmuxStatus = await checkBackendStatus(
       {
         ping: async () => ({ type: "pong", version: "0.9.5+tmux.3.4", protocol: 1, capabilities: { backend: "tmux" } }),
         integrationList: async () => notInstalled("antigravity-cli"),
@@ -781,20 +783,20 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       rex: mockBackend({ ping: async () => { throw new Error("rex missing"); } }),
       tmux: mockBackend({ ping: async () => { throw new Error("tmux missing"); } }),
     });
-    const compositeStatus = await checkHerdrStatus(hcOnlyComposite, "pi");
+    const compositeStatus = await checkBackendStatus(hcOnlyComposite, "pi");
     expect(compositeStatus.available).toBe(true);
     expect(compositeStatus.diagnostic).toContain("Optional herdr-core session hook");
 
-    // Unknown/legacy backend with not_installed integration -> remains strict available: false
-    const legacyStatus = await checkHerdrStatus(
+    // No backend answers ping -> unavailable, naming the failure
+    const downStatus = await checkBackendStatus(
       {
-        ping: async () => ({ type: "pong", version: "0.9.5", protocol: 1 }),
+        ping: async () => { throw new Error("connect ENOENT"); },
         integrationList: async () => notInstalled("claude"),
       },
       "claude",
     );
-    expect(legacyStatus.available).toBe(false);
-    expect(legacyStatus.diagnostic).toContain('Herdr integration "claude" is not installed');
+    expect(downStatus.available).toBe(false);
+    expect(downStatus.diagnostic).toContain("No terminal backend is reachable");
   });
 
   it("piAdapter falls back gracefully to backend prompt/esc on hc:, rex:, and tmux: panes without companion", async () => {

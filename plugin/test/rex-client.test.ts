@@ -16,7 +16,7 @@ import {
   TabListResultSchema,
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
-} from "../server/herdr/schema.js";
+} from "../server/backend/protocol.js";
 import {
   clearRexSessionHook,
   createRexClient,

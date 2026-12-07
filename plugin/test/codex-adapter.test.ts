@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import { codexAdapter, isCodexProcess } from "../server/harness/codex/adapter.js";
 import { CODEX_BUILTIN_COMMANDS } from "../server/harness/codex/commands.js";
@@ -117,7 +117,7 @@ describe("codexAdapter", () => {
     const rejected = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
       request: async () => {
-        throw new HerdrError("agent_blocked", "Agent is blocked");
+        throw new BackendError("agent_blocked", "Agent is blocked");
       },
     });
     expect(rejected).toEqual({ type: "rejected", message: "Agent is blocked" });

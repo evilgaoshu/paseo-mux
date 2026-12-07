@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, open, readlink, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, resolve, sep } from "node:path";
-import type { AgentStatus } from "./herdr/schema.js";
+import type { AgentStatus } from "./backend/protocol.js";
 import type { TranscriptLineFolder, TranscriptRead, TranscriptSummary } from "./harness/types.js";
 
 export type { TranscriptLineFolder, TranscriptRead, TranscriptSummary };

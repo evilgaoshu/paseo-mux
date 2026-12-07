@@ -3,7 +3,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { SubscriptionEventEnvelope } from "../server/herdr/client.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
@@ -17,7 +17,7 @@ import {
   TabListResultSchema,
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
-} from "../server/herdr/schema.js";
+} from "../server/backend/protocol.js";
 import { createHerdrCoreClient, encodeHcFrame, HC_FRAME_KIND } from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";

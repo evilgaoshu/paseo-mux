@@ -5,8 +5,9 @@ import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/serv
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { claudeAdapter, isClaudeProcess } from "../server/harness/claude/adapter.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
-import { HerdrClient, HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
+import { HerdrClient } from "./support/herdr-socket-client.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
@@ -195,7 +196,7 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     const rejected = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
       request: async () => {
-        throw new HerdrError("agent_blocked", "Claude is waiting for approval");
+        throw new BackendError("agent_blocked", "Claude is waiting for approval");
       },
     });
     expect(rejected).toEqual({ type: "rejected", message: "Claude is waiting for approval" });

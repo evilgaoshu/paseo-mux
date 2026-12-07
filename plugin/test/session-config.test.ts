@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };

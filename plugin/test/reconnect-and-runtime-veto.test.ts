@@ -1,11 +1,10 @@
+import { createSocketProvider, registerSocketRpcs } from "./support/socket-backend.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createHerdrProvider } from "../server/provider.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { registerManagementRpcs } from "../server/rpc.js";
 import { capabilitiesFor } from "../server/session.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { herdrChatReconnectRpc, herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import { FakeHerdr } from "./fake-herdr.js";
@@ -63,7 +62,7 @@ describe("session.can_stop_runtime", () => {
     const adapter = makeFakeAdapter(new FakeTranscript());
     expect(capabilitiesFor(adapter)).toContain("session.can_stop_runtime");
 
-    const provider = createHerdrProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
 
     const withCap = await provider.connect({
       versions: [1],
@@ -102,7 +101,7 @@ describe("session.can_stop_runtime", () => {
     const transcript = new FakeTranscript();
     transcript.set([{ id: "a1", kind: "assistant", text: "Hello" }]);
     const adapter = makeFakeAdapter(transcript);
-    const provider = createHerdrProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
     const connection = await provider.connect({
       versions: [1],
       capabilities: ["session.list", "session.persistence", "prompt.message", "session.can_stop_runtime"],
@@ -204,7 +203,7 @@ describe("herdr.chat.reconnect", () => {
         })),
       },
     };
-    const stop = registerManagementRpcs(
+    const stop = registerSocketRpcs(
       {
         handle: ((contract: { name: string }, fn: (input: unknown, ctx: unknown) => Promise<unknown>) => {
           handlers.set(contract.name, fn);

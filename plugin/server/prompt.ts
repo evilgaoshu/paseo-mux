@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import type { PromptDelivery } from "./harness/types.js";
-import { AgentPromptedResultSchema, type AgentSessionRef } from "./herdr/schema.js";
-import { HerdrError } from "./herdr/client.js";
+import { AgentPromptedResultSchema, type AgentSessionRef } from "./backend/protocol.js";
+import { BackendError } from "./backend/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import { formatPromptWithAttachments, savePromptImages, type ImageAttachmentInput } from "./attachments.js";
 import type { HerdrHarnessSession } from "./session.js";
@@ -36,7 +36,7 @@ export interface PromptExpectation {
 /** Only server errors proven to occur before input submission are definite rejection. */
 export function classifyHerdrPrompt(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
   if (error !== undefined) {
-    return error instanceof HerdrError && DEFINITE_HERDR_REJECTIONS.has(error.code)
+    return error instanceof BackendError && DEFINITE_HERDR_REJECTIONS.has(error.code)
       ? { type: "rejected", message: error.message }
       : { type: "uncertain", message: error instanceof Error ? error.message : String(error) };
   }

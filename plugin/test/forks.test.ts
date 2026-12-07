@@ -8,7 +8,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FORK_SCAN_INTERVAL_MS } from "../server/forks.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { NativeFork } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 

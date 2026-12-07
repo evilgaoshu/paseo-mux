@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { RestartError, restartAgent } from "../server/restart.js";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
 const piAdapter = { ...realPiAdapter, inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: "restarted" }) };
 
@@ -28,10 +28,10 @@ function rig(options: { name?: string; status?: string; exits?: boolean; startEr
       if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? proc(5, "zsh") : proc(20, "node", "pi");
       if (method === "agent.start") {
         if (typeof params?.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(params.name)) {
-          throw new HerdrError("invalid_params", "agent.start requires a valid name");
+          throw new BackendError("invalid_params", "agent.start requires a valid name");
         }
         const error = startErrors.shift();
-        if (error && !(error instanceof HerdrError)) phase = "new";
+        if (error && !(error instanceof BackendError)) phase = "new";
         if (error) throw error;
         phase = "new";
         return { type: "agent_started", agent: agentInfo({ launch_pending: true }) };
@@ -84,11 +84,11 @@ it("never starts a second process when the old one doesn't exit", async () => {
 });
 
 it("retries only while Herdr still reports the pane busy", async () => {
-  const busy = rig({ startErrors: [new HerdrError("agent_pane_busy", "busy"), new HerdrError("agent_pane_busy", "busy")] });
+  const busy = rig({ startErrors: [new BackendError("agent_pane_busy", "busy"), new BackendError("agent_pane_busy", "busy")] });
   await expect(restartAgent(busy.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
   expect(busy.calls.filter((call) => call.method === "agent.start")).toHaveLength(3);
 
-  const failed = rig({ startErrors: [new HerdrError("invalid_request", "bad args")] });
+  const failed = rig({ startErrors: [new BackendError("invalid_request", "bad args")] });
   const error = await restartAgent(failed.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
   expect(error).toBeInstanceOf(RestartError);
   expect(String(error)).toMatch(/starting it again failed.*pi --session \/s\/a.jsonl/);

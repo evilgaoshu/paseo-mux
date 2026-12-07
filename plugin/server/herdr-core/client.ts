@@ -6,14 +6,7 @@ import { isAgyProcess } from "../harness/agy/adapter.js";
 import { isClaudeProcess } from "../harness/claude/adapter.js";
 import { isCodexProcess } from "../harness/codex/adapter.js";
 import { isPiProcess } from "../harness/pi/adapter.js";
-import {
-  HerdrError,
-  type AgentPromptParams,
-  type HerdrSubscription,
-  type RequestOptions,
-  type SubscriptionDescriptor,
-  type SubscriptionEventEnvelope,
-} from "../herdr/client.js";
+import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor, type SubscriptionEventEnvelope } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -31,7 +24,7 @@ import type {
   TabListResult,
   WorkspaceCreatedResult,
   WorkspaceListResult,
-} from "../herdr/schema.js";
+} from "../backend/protocol.js";
 import { stripAnsi } from "../tmux/detect.js";
 import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
@@ -337,22 +330,22 @@ function mapKeyNameForHc(key: string): string {
   return trimmed;
 }
 
-function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): HerdrError {
+function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): BackendError {
   const kind = err.data?.kind ?? "hc_error";
   const message = err.message ?? kind;
   switch (kind) {
     case "blocked":
-      return new HerdrError("agent_blocked", message);
+      return new BackendError("agent_blocked", message);
     case "not_found":
-      return new HerdrError("agent_not_found", message);
+      return new BackendError("agent_not_found", message);
     case "status_mismatch":
     case "finished":
-      return new HerdrError("agent_not_ready", message);
+      return new BackendError("agent_not_ready", message);
     case "invalid_params":
     case "invalid_request":
-      return new HerdrError("invalid_params", message);
+      return new BackendError("invalid_params", message);
     default:
-      return new HerdrError(kind, message);
+      return new BackendError(kind, message);
   }
 }
 
@@ -383,7 +376,7 @@ function mapAgentExecutable(kind: string, args: readonly string[]): string[] {
     case "pi":
       return ["pi", ...args];
     default:
-      throw new HerdrError("unsupported_agent_kind", `Unsupported herdr-core agent kind: ${kind}`);
+      throw new BackendError("unsupported_agent_kind", `Unsupported herdr-core agent kind: ${kind}`);
   }
 }
 
@@ -463,7 +456,7 @@ export class HerdrCoreClient {
         liveTerminals: typeof status?.live === "number" ? status.live : 0,
       };
     } catch (error) {
-      if (error instanceof HerdrError && error.code === "aborted") throw error;
+      if (error instanceof BackendError && error.code === "aborted") throw error;
       return {
         available: false,
         socketPath: this.socketPath,
@@ -478,7 +471,7 @@ export class HerdrCoreClient {
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.hcStatus(options);
     if (!status.available) {
-      throw new HerdrError("hc_unavailable", status.diagnostic ?? `herdr-core unreachable at ${this.socketPath}`);
+      throw new BackendError("hc_unavailable", status.diagnostic ?? `herdr-core unreachable at ${this.socketPath}`);
     }
     const cleanVer = (status.version ?? "0.1.0").replace(/[^A-Za-z0-9._-]/g, "");
     return {
@@ -602,7 +595,7 @@ export class HerdrCoreClient {
           options,
         );
       default:
-        throw new HerdrError("unknown_method", `herdr-core backend does not implement method: ${method}`);
+        throw new BackendError("unknown_method", `herdr-core backend does not implement method: ${method}`);
     }
   }
 
@@ -689,7 +682,7 @@ export class HerdrCoreClient {
 
   async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const spaceId = parseHcWorkspaceId(workspaceId);
-    if (!spaceId) throw new HerdrError("invalid_params", `Invalid herdr-core workspace_id: ${workspaceId}`);
+    if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${workspaceId}`);
     const terminals = await this.fetchLiveTerminals(options);
     const matching = terminals.filter((t) => (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === spaceId);
     for (const term of matching) {
@@ -742,7 +735,7 @@ export class HerdrCoreClient {
     options: RequestOptions = {},
   ): Promise<TabCreatedResult> {
     const spaceId = params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : DEFAULT_SPACE_ID;
-    if (!spaceId) throw new HerdrError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
+    if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
     const tabRawId =
       (params.label ?? "")
         .trim()
@@ -783,7 +776,7 @@ export class HerdrCoreClient {
 
   async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const parsed = parseHcTabId(tabId);
-    if (!parsed) throw new HerdrError("invalid_params", `Invalid herdr-core tab_id: ${tabId}`);
+    if (!parsed) throw new BackendError("invalid_params", `Invalid herdr-core tab_id: ${tabId}`);
     const terminals = await this.fetchLiveTerminals(options);
     const matching = terminals.filter(
       (t) =>
@@ -805,7 +798,7 @@ export class HerdrCoreClient {
 
   async paneProcessInfo(paneId: string, options: RequestOptions = {}): Promise<PaneProcessInfoResult> {
     const addr = parseHcPaneId(paneId);
-    if (!addr) throw new HerdrError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     const term = (await this.rpcCall(
       "terminal.get",
       { terminal: addr },
@@ -822,7 +815,7 @@ export class HerdrCoreClient {
     options: RequestOptions = {},
   ): Promise<PaneReadResult> {
     const addr = parseHcPaneId(paneId);
-    if (!addr) throw new HerdrError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     const lines = params.source === "visible" ? 0 : Math.max(0, Math.min(params.lines ?? 0, 2000));
     const reply = (await this.rpcCall(
       "terminal.read",
@@ -842,7 +835,7 @@ export class HerdrCoreClient {
 
   async paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
-    if (!addr) throw new HerdrError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     if (!keys.length) return { type: "ok" };
     await this.rpcCall(
       "terminal.keys",
@@ -860,7 +853,7 @@ export class HerdrCoreClient {
     bracketed = false,
   ): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
-    if (!addr) throw new HerdrError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     if (!text) return { type: "ok" };
     if (bracketed) {
       await this.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
@@ -890,7 +883,7 @@ export class HerdrCoreClient {
 
     await new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
-        reject(new HerdrError("aborted", "herdr-core request aborted"));
+        reject(new BackendError("aborted", "herdr-core request aborted"));
         return;
       }
       const sock = connect({ path: this.socketPath });
@@ -912,11 +905,11 @@ export class HerdrCoreClient {
         }
       };
 
-      const onAbort = () => finish(new HerdrError("aborted", "herdr-core request aborted"));
+      const onAbort = () => finish(new BackendError("aborted", "herdr-core request aborted"));
       signal?.addEventListener("abort", onAbort, { once: true });
 
       const timer = setTimeout(() => {
-        finish(new HerdrError("hc_timeout", `herdr-core framed paste timed out after ${timeoutMs}ms`));
+        finish(new BackendError("hc_timeout", `herdr-core framed paste timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
 
@@ -943,7 +936,7 @@ export class HerdrCoreClient {
           }
           const result = msg.result as { channel?: number; automatic_input?: boolean } | undefined;
           if (typeof result?.channel !== "number") {
-            finish(new HerdrError("hc_error", "herdr-core terminal.attach reply missing channel"));
+            finish(new BackendError("hc_error", "herdr-core terminal.attach reply missing channel"));
             return;
           }
           const pastePayload = Buffer.from(`\x1b[200~${safeText}\x1b[201~`, "utf8");
@@ -963,7 +956,7 @@ export class HerdrCoreClient {
           finish();
           return;
         }
-        finish(new HerdrError("hc_unavailable", `herdr-core socket error (${this.socketPath}): ${err.message}`));
+        finish(new BackendError("hc_unavailable", `herdr-core socket error (${this.socketPath}): ${err.message}`));
       });
 
       sock.on("close", () => {
@@ -971,7 +964,7 @@ export class HerdrCoreClient {
           if (closingCleanly) {
             finish();
           } else {
-            finish(new HerdrError("hc_closed", "herdr-core socket closed before framed paste completed"));
+            finish(new BackendError("hc_closed", "herdr-core socket closed before framed paste completed"));
           }
         }
       });
@@ -987,7 +980,7 @@ export class HerdrCoreClient {
           try {
             helloMsg = JSON.parse(line) as JsonRpcResponse;
           } catch {
-            finish(new HerdrError("hc_error", "Invalid herdr-core hello response"));
+            finish(new BackendError("hc_error", "Invalid herdr-core hello response"));
             return;
           }
           if (helloMsg.error) {
@@ -996,7 +989,7 @@ export class HerdrCoreClient {
           }
           const helloResult = helloMsg.result as { framed?: boolean } | undefined;
           if (!helloResult?.framed) {
-            finish(new HerdrError("hc_unsupported", "herdr-core did not enable framed mode"));
+            finish(new BackendError("hc_unsupported", "herdr-core did not enable framed mode"));
             return;
           }
           framed = true;
@@ -1047,7 +1040,7 @@ export class HerdrCoreClient {
     const found = agents.find(
       (a) => a.pane_id === nsTarget || a.terminal_id === nsTarget || a.name === target,
     );
-    if (!found) throw new HerdrError("agent_not_found", `herdr-core agent not found: ${target}`);
+    if (!found) throw new BackendError("agent_not_found", `herdr-core agent not found: ${target}`);
     return { type: "agent_info", agent: found };
   }
 
@@ -1077,7 +1070,7 @@ export class HerdrCoreClient {
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     const extraArgs = params.args ?? [];
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
-      throw new HerdrError("invalid_params", "Agent launch arguments must not contain control characters");
+      throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
     const argv = mapAgentExecutable(params.kind, extraArgs);
 
@@ -1085,7 +1078,7 @@ export class HerdrCoreClient {
     // shell terminal so the shell inherits the user's login PATH and no duplicate orphan terminal is created.
     if (params.paneId) {
       const addr = parseHcPaneId(params.paneId);
-      if (!addr) throw new HerdrError("pane_not_found", `Invalid herdr-core pane_id: ${params.paneId}`);
+      if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${params.paneId}`);
       const term = (await this.rpcCall(
         "terminal.get",
         { terminal: addr },
@@ -1093,11 +1086,11 @@ export class HerdrCoreClient {
         options.signal,
       )) as HcTerminal | null;
       if (!term || !term.address || term.state === "finished") {
-        throw new HerdrError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
+        throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
       if (detectHcAgentKind(term, proc) !== null) {
-        throw new HerdrError("agent_pane_busy", `herdr-core terminal ${params.paneId} is already running an agent`);
+        throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is already running an agent`);
       }
 
       const agentName = params.name?.trim() || `${params.kind}-${addr}`;
@@ -1216,15 +1209,15 @@ export class HerdrCoreClient {
     options: RequestOptions = {},
   ): Promise<AgentPromptedResult> {
     if (!params.text) {
-      throw new HerdrError("empty_agent_prompt", "agent prompt must not be empty");
+      throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
     const { agent } = await this.agentGet(params.target, options);
     const addr = parseHcPaneId(agent.pane_id)!;
     if (agent.agent_status === "blocked") {
-      throw new HerdrError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
     if ((agent.agent_status === "working" && !params.allowWorking) || agent.launch_pending || !agent.agent) {
-      throw new HerdrError("agent_not_ready", `agent ${params.target} is not ready for input`);
+      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
     // Do NOT pass `if: "idle"` because idle `herdr-core` agents frequently sit in `"done"`.
@@ -1256,7 +1249,7 @@ export class HerdrCoreClient {
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
-  ): HerdrSubscription {
+  ): BackendSubscription {
     const signal = options.signal;
     const self = this;
     let closed = false;
@@ -1355,7 +1348,7 @@ export class HerdrCoreClient {
               s.on("close", () => {
                 if (!settled) {
                   settled = true;
-                  reject(new HerdrError("aborted", "herdr-core socket closed before connect"));
+                  reject(new BackendError("aborted", "herdr-core socket closed before connect"));
                 } else {
                   pushItem({ error: new Error("herdr-core subscription socket closed") });
                 }
@@ -1737,7 +1730,7 @@ export class HerdrCoreClient {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (signal?.aborted) return Promise.reject(new HerdrError("aborted", "herdr-core request aborted"));
+    if (signal?.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
     return new Promise<unknown>((resolve, reject) => {
       const sock = connect({ path: this.socketPath });
       let buffer = "";
@@ -1755,7 +1748,7 @@ export class HerdrCoreClient {
         sock.destroy();
         reject(err);
       };
-      const onAbort = () => fail(new HerdrError("aborted", "herdr-core request aborted"));
+      const onAbort = () => fail(new BackendError("aborted", "herdr-core request aborted"));
 
       timer = setTimeout(() => {
         fail(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`));

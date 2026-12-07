@@ -1,3 +1,4 @@
+import { BackendError } from "./backend/types.js";
 import { z } from "zod";
 import {
   negotiateProviderCapabilities,
@@ -8,10 +9,11 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
-import { HerdrClient, checkHerdrStatus, type SubscriptionDescriptor } from "./herdr/client.js";
+import { checkBackendStatus } from "./backend/status.js";
+import { type SubscriptionDescriptor } from "./backend/types.js";
 import type { PaneBackendClient } from "./backend/composite.js";
-import { listPaneTargets } from "./herdr/targets.js";
-import type { AgentInfo } from "./herdr/schema.js";
+import { listPaneTargets } from "./backend/targets.js";
+import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, parseBinding, type Binding } from "./binding.js";
 import { discoverSessions } from "./discovery.js";
 import { launchAgent } from "./launch.js";
@@ -24,7 +26,7 @@ import { HERDR_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { ShellGate } from "../shared/settings.js";
 
 export interface ProviderHooks {
-  /** Optional factory for the backend client (e.g. composite Herdr + tmux); defaults to `new HerdrClient(await getSocketPath())`. */
+  /** Factory for the backend client (the composite herdr-core + Rex + tmux backend in production). */
   createClient?: () => Promise<PaneBackendClient>;
   /** Optional hook to stamp the resolved Herdr session name into persistence. */
   getHerdrSession?: () => string | null;
@@ -74,8 +76,10 @@ export function createHerdrProvider(
   getSocketPath: () => Promise<string>,
   hooks: ProviderHooks = {},
 ): ProviderRegistration {
-  const client = async (): Promise<PaneBackendClient> =>
-    hooks.createClient ? hooks.createClient() : new HerdrClient(await getSocketPath());
+  const client = async (): Promise<PaneBackendClient> => {
+    if (!hooks.createClient) throw new BackendError("no_backend", "No terminal backend is configured");
+    return hooks.createClient();
+  };
   const resolver = hooks.resolver ?? createResolver([adapter]);
   // The model list is install-wide, so it outlives connections.
   const modelCache = new ModelCache();
@@ -87,7 +91,7 @@ export function createHerdrProvider(
     async status() {
       try {
         const herdr = await client();
-        const result = await checkHerdrStatus(herdr, adapter.herdrIntegration);
+        const result = await checkBackendStatus(herdr, adapter.herdrIntegration);
         if (!result.available) return { available: false, diagnostic: result.diagnostic ?? "Herdr unavailable" };
         // Import still works read-only without the companion, so the provider stays available.
         let companion: { ok: boolean; diagnostic?: string } | undefined;
@@ -97,7 +101,7 @@ export function createHerdrProvider(
           ? { available: true, diagnostic: companion.diagnostic }
           : { available: true, diagnostic: result.diagnostic };
       } catch (error) {
-        return { available: false, diagnostic: `Herdr unavailable: ${String(error)}` };
+        return { available: false, diagnostic: `No terminal backend is reachable: ${String(error)}` };
       }
     },
     async connect(request) {

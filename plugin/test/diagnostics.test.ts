@@ -1,3 +1,4 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { readFile } from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
-import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { type ManagementDeps } from "../server/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { herdrDiagnosticsRpc, diagnosticsSchema, type HerdrTarget } from "../shared/rpc.js";
 import { diagnosticsText } from "../client/helpers.js";
@@ -25,7 +26,7 @@ const safeGuard = (configPath: string) => ({ configPath, usageEnabled: false as 
 type Handler = (input: any, ctx: any) => Promise<any>;
 function setup(overrides: Partial<ManagementDeps> = {}) {
   const handlers = new Map<string, Handler>();
-  registerManagementRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
+  registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
     readTarget: async () => ({ target: baseTarget(fake.socketPath), piEnabled: true }),
     ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
     harnesses: [piAdapter],

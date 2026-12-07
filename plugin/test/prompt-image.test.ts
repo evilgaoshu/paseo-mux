@@ -1,3 +1,4 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,12 +11,11 @@ import {
   savePromptImages,
 } from "../server/attachments.js";
 import { bindingOf } from "../server/binding.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { createHerdrProvider } from "../server/provider.js";
 import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
 import { FakeHerdr } from "./fake-herdr.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -241,7 +241,7 @@ describe("Paseo listDraftControls probe guard", () => {
     const adapter = makeFakeAdapter(undefined, {
       launch: { kind: FAKE_HARNESS_ID, args: () => [] },
     });
-    const provider = createHerdrProvider(adapter, async () => fake.socketPath, {
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, {
       ignoreDraftControlsProbe: true,
       launch,
     });

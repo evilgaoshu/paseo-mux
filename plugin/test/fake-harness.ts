@@ -19,7 +19,7 @@ import type {
   TranscriptSnapshot,
   TurnEvidence,
 } from "../server/harness/types.js";
-import type { AgentSessionRef } from "../server/herdr/schema.js";
+import type { AgentSessionRef } from "../server/backend/protocol.js";
 import { classifyHerdrPrompt } from "../server/prompt.js";
 import type { NativeTurnEnd } from "../server/harness/types.js";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";

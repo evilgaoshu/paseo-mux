@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter, isAgyProcess } from "../server/harness/agy/adapter.js";
 import { AGY_BUILTIN_COMMANDS, listAgyCommands, parseMarkdownFrontmatter } from "../server/harness/agy/commands.js";
-import { HerdrClient, HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
+import { HerdrClient } from "./support/herdr-socket-client.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { launchAgent } from "../server/launch.js";
 import { HerdrHarnessSession } from "../server/session.js";
 import { FakeHerdr } from "./fake-herdr.js";
@@ -181,7 +182,7 @@ describe("agyAdapter contract & process identity", () => {
 
     // Definite Herdr rejection returns rejected.
     const reqBlocked = vi.fn(async () => {
-      throw new HerdrError("agent_blocked", "Agent is awaiting approval");
+      throw new BackendError("agent_blocked", "Agent is awaiting approval");
     });
     const deliveryBlocked = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },

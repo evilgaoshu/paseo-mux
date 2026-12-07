@@ -1,9 +1,9 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, realpath, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createHerdrProvider } from "../server/provider.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { classifyHerdrPrompt } from "../server/prompt.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
@@ -72,7 +72,7 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
     });
   });
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
-  const provider = createHerdrProvider({ ...piAdapter,
+  const provider = createSocketProvider({ ...piAdapter,
     inputCompanionStatus: async () => ({ ok: true }),
     inspectInput: async ({ pid }) => ({ pid, instanceId: "test-instance" }),
     submitPrompt: async (target, text, ctx) => {
@@ -81,11 +81,11 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
     },
   }, async () => socket);
   expect(await provider.status?.({})).toEqual({ available: true });
-  const missingCompanion = createHerdrProvider({ ...piAdapter,
+  const missingCompanion = createSocketProvider({ ...piAdapter,
     inputCompanionStatus: async () => ({ ok: false, diagnostic: "companion missing" }),
   }, async () => socket);
   expect(await missingCompanion.status?.({})).toEqual({ available: true, diagnostic: "companion missing" });
-  const throwingCompanion = createHerdrProvider({ ...piAdapter,
+  const throwingCompanion = createSocketProvider({ ...piAdapter,
     inputCompanionStatus: async () => { throw new Error("EACCES"); },
   }, async () => socket);
   expect(await throwingCompanion.status?.({})).toMatchObject({ available: true, diagnostic: expect.stringContaining("EACCES") });
@@ -180,7 +180,7 @@ async function createRig(options: { companion?: { ok: boolean; diagnostic?: stri
   const adapter = makeFakeAdapter(new FakeTranscript(), { config: options.config });
   const launches: AbortSignal[] = [];
   const launchConfigs: unknown[] = [];
-  const provider = createHerdrProvider(
+  const provider = createSocketProvider(
     { ...adapter, ...(options.companion ? { inputCompanionStatus: async () => options.companion! } : {}) },
     async () => options.target?.socket?.(socket) ?? socket,
     { getHerdrSession: options.target?.session ?? (() => "work"), isEnabled: options.isEnabled, launch: async (config, signal) => { launches.push(signal); launchConfigs.push(config); return options.launch(signal); } },

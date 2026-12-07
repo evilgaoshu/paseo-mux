@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { SubscriptionEventEnvelope } from "../server/herdr/client.js";
-import type { AgentInfo, PaneInfo } from "../server/herdr/schema.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import type { AgentInfo, PaneInfo } from "../server/backend/protocol.js";
 import { createTmuxObserver, type TmuxObserverSnapshot } from "../server/tmux/observer.js";
 
 function makePane(overrides: Partial<PaneInfo> = {}): PaneInfo {

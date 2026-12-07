@@ -1,5 +1,5 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import { PaneReadResultSchema } from "../../herdr/schema.js";
+import { PaneReadResultSchema } from "../../backend/protocol.js";
 import type { HerdrRequestFn, PaneObservation, TranscriptReader, TranscriptSnapshot } from "../types.js";
 
 /**

@@ -2,11 +2,11 @@ import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
-import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./herdr/schema.js";
+import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./backend/protocol.js";
 import { checkedShellForeground, type ShellForeground } from "./shell.js";
 import type { ShellGate } from "../shared/settings.js";
 import { chatTitle } from "../shared/labels.js";
-import type { HerdrSubscription, SubscriptionDescriptor } from "./herdr/client.js";
+import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
@@ -27,7 +27,7 @@ export interface SessionDeps {
   /** `includeShells` also lists plain shell panes; only a binding that opted into shell input asks for it. */
   listAgents(signal?: AbortSignal, options?: { includeShells?: boolean }): Promise<AgentInfo[]>;
   request: HerdrRequest;
-  subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<HerdrSubscription>;
+  subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
   emit(event: ProviderEvent): void;
   getHerdrSession?: () => string | null;
   /** Claim a validated terminal, releasing the previous terminal after a move. */

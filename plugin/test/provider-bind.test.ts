@@ -1,9 +1,9 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createHerdrProvider } from "../server/provider.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -59,7 +59,7 @@ async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled
   const transcript = new FakeTranscript();
   transcript.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
   const launches: unknown[] = [];
-  const provider = createHerdrProvider(makeFakeAdapter(transcript), async () => socket, {
+  const provider = createSocketProvider(makeFakeAdapter(transcript), async () => socket, {
     getHerdrSession: () => "work", isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
     launch: async (launchConfig) => { launches.push(launchConfig); throw new Error("must not launch"); },
   });

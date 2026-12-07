@@ -1,10 +1,10 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createHerdrProvider } from "../server/provider.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
 
@@ -55,7 +55,7 @@ async function rig(listedAgents: unknown[] = [], shellAllowed: boolean | Error =
     });
   });
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
-  const provider = createHerdrProvider(genericAdapter, async () => socket, { getHerdrSession: () => null, bindHistoryDelayMs: 60_000, shellEpoch: async () => { if (shellAllowed instanceof Error) throw shellAllowed; return shellAllowed ? 7 : null; } });
+  const provider = createSocketProvider(genericAdapter, async () => socket, { getHerdrSession: () => null, bindHistoryDelayMs: 60_000, shellEpoch: async () => { if (shellAllowed instanceof Error) throw shellAllowed; return shellAllowed ? 7 : null; } });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
   connections.push(connection);
   const events: ProviderEvent[] = [];

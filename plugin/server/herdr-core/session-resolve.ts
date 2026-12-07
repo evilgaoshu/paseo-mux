@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
-import type { AgentSessionInfo, AgentSessionRef } from "../herdr/schema.js";
+import type { AgentSessionInfo, AgentSessionRef } from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
 import { parseHcPaneId, sanitizeHcAddrFilename } from "./ids.js";

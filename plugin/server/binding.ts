@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ProviderPersistence, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
-import type { AgentInfo, AgentSessionRef } from "./herdr/schema.js";
+import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { DecisionRowSchema, type DecisionRowData } from "../shared/decision.js";
 
 export const PERSISTENCE_VERSION = 1;

@@ -1,7 +1,7 @@
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
-import { HerdrError } from "./herdr/client.js";
-import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultSchema, type AgentInfo } from "./herdr/schema.js";
+import { BackendError } from "./backend/types.js";
+import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultSchema, type AgentInfo } from "./backend/protocol.js";
 
 /**
  * In-place restart of an idle harness agent so it loads extensions installed after it started (R35):
@@ -74,11 +74,11 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     } catch (error) {
       // A timed-out reply does not prove the start failed. Observe the process
       // below; never send agent.start again after an uncertain outcome.
-      if (!(error instanceof HerdrError) || error.code === "timeout" || error.code === "agent_not_ready") {
+      if (!(error instanceof BackendError) || error.code === "timeout" || error.code === "agent_not_ready") {
         startError = error;
         break;
       }
-      if (!(error instanceof HerdrError && error.code === "agent_pane_busy") || now() >= deadline) {
+      if (!(error instanceof BackendError && error.code === "agent_pane_busy") || now() >= deadline) {
         throw new RestartError(`${adapter.label} stopped, but starting it again failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`);
       }
       await sleep(POLL_MS);

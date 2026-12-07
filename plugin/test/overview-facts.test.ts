@@ -1,9 +1,10 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
-import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { type ManagementDeps } from "../server/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
@@ -19,7 +20,7 @@ type Handler = (input: unknown, ctx: unknown) => Promise<unknown> | unknown;
 function setup(overrides: Partial<ManagementDeps> = {}) {
   const handlers = new Map<string, Handler>();
   const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: false, autoStartDisabledReason: null };
-  const stop = registerManagementRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
+  const stop = registerSocketRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
     readTarget: async () => ({ target, piEnabled: true }),
     ensureReady: async (x) => ({ target: x, version: "0.9.3", autoStarted: false }),
     harnesses: [piAdapter],

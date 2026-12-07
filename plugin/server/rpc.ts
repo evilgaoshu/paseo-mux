@@ -1,3 +1,4 @@
+import { BackendError } from "./backend/types.js";
 import { access, constants, stat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, isAbsolute, join } from "node:path";
@@ -15,9 +16,8 @@ import { PLUGIN_VERSION } from "./plugin-version.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { attachArgs, attachCommand, terminalAttachArgs, terminalAttachCommand } from "./herdr-commands.js";
 import { resolveSocketPath } from "./herdr/socket-path.js";
-import { HerdrClient } from "./herdr/client.js";
-import { listPaneTargets } from "./herdr/targets.js";
-import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./herdr/schema.js";
+import { listPaneTargets } from "./backend/targets.js";
+import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { ReadyTarget } from "./herdr/target.js";
 import type { HarnessAdapter, HarnessHostContext, QuotaSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harness/resolve.js";
@@ -33,7 +33,7 @@ export interface ManagementDeps {
    */
   readTarget(): Promise<{ target: HerdrTarget; piEnabled: boolean; backendMode?: BackendMode; enabled?(adapterId: string): boolean }>;
   ensureReady(target: HerdrTarget): Promise<ReadyTarget>;
-  /** Defaults to a fresh `HerdrClient(socketPath).request(...)`. */
+  /** Single-backend request runner (tests); production always supplies the multi-backend clients below. */
   request?(socketPath: string, method: string, params?: object): Promise<unknown>;
   /** Optional `herdr-core` (`hc`) backend client or lazy factory; when supplied, `auto`/`herdr-core` modes include it. */
   herdrCoreClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
@@ -353,7 +353,9 @@ function backendKindOfId(id: string): "herdr" | "herdr-core" | "tmux" | "rex" {
 }
 
 export function registerManagementRpcs(server: Pick<PluginServerContext, "handle">, deps: ManagementDeps): () => void {
-  const request = deps.request ?? ((socketPath, method, params) => new HerdrClient(socketPath).request(method, params));
+  const request = deps.request ?? (async (): Promise<unknown> => {
+    throw new BackendError("no_backend", "No terminal backend is configured");
+  });
   const check = deps.checkDirectory ?? checkDirectory;
   const home = () => (deps.homedir ?? homedir)();
   const resolver = deps.resolver ?? createResolver(deps.harnesses);

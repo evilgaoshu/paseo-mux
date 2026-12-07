@@ -1,8 +1,9 @@
+import { registerSocketRpcs } from "./support/socket-backend.js";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
+import { type ManagementDeps } from "../server/rpc.js";
 import { expandHome, resolveQuery, splitParent, TYPED_LIMIT } from "../server/folders.js";
 import { herdrFoldersSuggestRpc, herdrWorkspaceCreateRpc, type HerdrTarget } from "../shared/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
@@ -22,7 +23,7 @@ type Handler = (input: any, ctx: any) => Promise<any>;
 function setup(overrides: Partial<ManagementDeps> = {}) {
   const handlers = new Map<string, Handler>();
   const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: false, autoStartDisabledReason: null };
-  registerManagementRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
+  registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
     readTarget: async () => ({ target, piEnabled: true }),
     ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
     harnesses: [piAdapter],
@@ -120,7 +121,7 @@ describe("herdr.workspace.create with ~", () => {
   it("expands ~ before checking the directory", async () => {
     fake.handle("workspace.create", (req, s) => s.end(JSON.stringify({ id: req.id, result: { type: "workspace_created", workspace: { workspace_id: "w9" }, tab: { tab_id: "t9" }, root_pane: { pane_id: "p", terminal_id: "tt", workspace_id: "w9", tab_id: "t9" } } }) + "\n"));
     const handlers = new Map<string, Handler>();
-    registerManagementRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
+    registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
       readTarget: async () => ({ target: { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, piEnabled: true }),
       ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
       harnesses: [piAdapter], homedir: () => home,

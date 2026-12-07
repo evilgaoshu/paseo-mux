@@ -1,12 +1,8 @@
 import { spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import type { Readable } from "node:stream";
-import type {
-  HerdrSubscription,
-  SubscriptionDescriptor,
-  SubscriptionEventEnvelope,
-} from "../herdr/client.js";
-import type { AgentInfo, PaneInfo } from "../herdr/schema.js";
+import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../backend/types.js";
+import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
 
 export const DEFAULT_REX_DEBOUNCE_MS = 80;
 const DEFAULT_RECONNECT_BASE_MS = 500;
@@ -122,11 +118,11 @@ function defaultSpawnRex(rexBin: string): RexSpawnFn {
 }
 
 /**
- * Push-based `HerdrSubscription` backed by `rex --autostart=false events --all --json`.
+ * Push-based `BackendSubscription` backed by `rex --autostart=false events --all --json`.
  * Debounces bursty Rex NDJSON events, diffs coherent snapshots into Herdr event envelopes,
  * and tears down the child process and timers cleanly on `close()` or `AbortSignal`.
  */
-export function createRexObserver(options: RexObserverOptions): HerdrSubscription {
+export function createRexObserver(options: RexObserverOptions): BackendSubscription {
   const rexBin = options.rexBin ?? "rex";
   const spawnRex = options.spawnRex ?? defaultSpawnRex(rexBin);
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS);

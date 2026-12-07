@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { HerdrHarnessSession, type SessionDeps } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrClient, type HerdrSubscription, type SubscriptionEventEnvelope } from "../server/herdr/client.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import { HerdrClient } from "./support/herdr-socket-client.js";
+import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
@@ -16,7 +17,7 @@ function makeAgent(): AgentInfo {
 }
 
 const sessions: HerdrHarnessSession[] = [];
-const subscriptions = new Set<HerdrSubscription>();
+const subscriptions = new Set<BackendSubscription>();
 let fake: FakeHerdr | undefined;
 afterEach(async () => {
   for (const session of sessions.splice(0)) session.close();

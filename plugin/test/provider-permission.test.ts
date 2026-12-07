@@ -1,3 +1,4 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,11 +8,10 @@ import {
   ProviderEventSchema, ProviderInputSchema, type ProviderConnection, type ProviderEvent, type ProviderPermissionResponse,
 } from "@getpaseo/plugin/server/provider";
 import { HerdrHarnessSession, capabilitiesFor } from "../server/session.js";
-import { createHerdrProvider } from "../server/provider.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
 import type { PermissionResponder } from "../server/host.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
 import { DecisionRowSchema, describeDecision } from "../shared/decision.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -529,7 +529,7 @@ it("uses the session's Paseo agent id and the provider routes session.permission
     approvals.add(tool("t1"));
     const store = new FakeTranscript();
     store.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
-    const provider = createHerdrProvider(makeFakeAdapter(store, { approvals }), async () => socket, {
+    const provider = createSocketProvider(makeFakeAdapter(store, { approvals }), async () => socket, {
       getHerdrSession: () => "work", approvalSleep: (_ms, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
     });
     connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message", "permission", "timeline.plugin"] });

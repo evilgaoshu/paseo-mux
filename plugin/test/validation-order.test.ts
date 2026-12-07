@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { HerdrHarnessSession } from "../server/session.js";
 import { paneClaims } from "../server/pane-claims.js";
 import type { Binding } from "../server/binding.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { access, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { AgentSessionInfo, IntegrationInfo } from "../herdr/schema.js";
+import type { AgentSessionInfo, IntegrationInfo } from "../backend/protocol.js";
 import { parseTmuxPaneId, sanitizePaneFilename } from "./ids.js";
 
 export const TMUX_HOOK_MARKER = "paseo4herdr tmux session hook";

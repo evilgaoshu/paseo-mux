@@ -1,4 +1,4 @@
-import type { AgentSessionRef, PaneProcessInfo } from "../../herdr/schema.js";
+import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyHerdrPrompt } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
