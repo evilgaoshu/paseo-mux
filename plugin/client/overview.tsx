@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendOf, companionBanner, errorMessage, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendOf, companionNotice, errorMessage, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
 import {
   backendSummary,
@@ -16,7 +16,7 @@ import {
   type PaneFilter,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { useOverview, useTick } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview, useTick } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Banner, Button, Chip, IconButton } from "./ui/primitives.js";
@@ -66,7 +66,9 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const status = backendSummary(data?.connection, data?.backends);
   const statusDot = useMemo(() => ({ color: toneColor(theme, status.tone), fontSize: 10 }), [theme, status.tone]);
-  const companionNotice = data ? companionBanner(data.companion, data.piEnabled) : null;
+  const hasPiAgents = useMemo(() => items.some(({ agent }) => agent.provider === "mux-pi" || agent.kind === "pi"), [items]);
+  const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
+  const installCompanion = useInstallCompanion();
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setSearch(""); }, []);
@@ -92,7 +94,20 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
           {data.connection.error}
         </Banner>
       ) : null}
-      {companionNotice ? <Banner tone="warning" styles={styles} theme={theme}>{companionNotice}</Banner> : null}
+      {companion ? (
+        <Banner tone="warning" title={companion.title} styles={styles} theme={theme}
+          action={companion.action && companion.actionLabel ? (
+            <Button
+              kind={companion.action === "replace" ? "destructive" : "primary"}
+              label={installCompanion.isPending ? "Installing…" : companion.actionLabel}
+              disabled={installCompanion.isPending}
+              onPress={() => installCompanion.mutate(companion.action!)}
+              styles={styles}
+            />
+          ) : undefined}>
+          {companion.text}
+        </Banner>
+      ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
       {data?.chatError ? <Banner tone="warning" styles={styles} theme={theme}>{`Couldn't check which agents already have a Paseo chat: ${data.chatError}`}</Banner> : null}
       {blocked.length > 0 && filter !== "blocked" ? (

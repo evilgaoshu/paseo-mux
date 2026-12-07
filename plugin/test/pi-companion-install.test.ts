@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COMPANION_NAME, main } from "../scripts/install-pi-companion.mjs";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { COMPANION_INSTALL_NAME } from "../shared/companion.js";
-import { PI_COMPANION_MARKER, piCompanionDiagnostic, piCompanionInstallStatus } from "../server/harness/pi/companion-install.js";
+import { installPiCompanion, PI_COMPANION_MARKER, piCompanionDiagnostic, piCompanionInstallStatus } from "../server/harness/pi/companion-install.js";
+import { COMPANION_SOURCE } from "../server/harness/pi/companion-source.js";
 
 const SOURCE = fileURLToPath(new URL("../harness-extension/pi.ts", import.meta.url));
 const SCRIPT = fileURLToPath(new URL("../scripts/install-pi-companion.mjs", import.meta.url));
@@ -38,9 +39,9 @@ afterEach(async () => {
 });
 
 describe("Pi companion hash", () => {
-  it("matches the extension source", async () => {
-    const actual = createHash("sha256").update(await fs.readFile(SOURCE)).digest("hex");
-    expect(COMPANION_SHA256, `set COMPANION_SHA256 in server/harness/pi/companion-hash.ts to ${actual}`).toBe(actual);
+  it("the bundled source is exactly the extension file, so the hash matches it", async () => {
+    expect(COMPANION_SOURCE === await read(SOURCE), "run `npm run sync:companion-source` after changing harness-extension/pi.ts").toBe(true);
+    expect(COMPANION_SHA256).toBe(createHash("sha256").update(await fs.readFile(SOURCE)).digest("hex"));
   });
 
   it("agrees on the file name and marker, and imports only Node built-ins at runtime", async () => {
@@ -50,6 +51,58 @@ describe("Pi companion hash", () => {
     const specifiers = [...source.matchAll(/(?:from|import\()\s*"([^"]+)"/g)].map((match) => match[1]);
     expect(specifiers.length).toBeGreaterThan(0);
     expect(specifiers.filter((name) => !name.startsWith("node:"))).toEqual([]);
+  });
+});
+
+describe("installPiCompanion (the Install button)", () => {
+  const install = (options: { replace?: boolean; env?: NodeJS.ProcessEnv } = {}) => installPiCompanion({ env: {}, ...options, home });
+
+  it("refuses without a Pi profile and creates nothing", async () => {
+    await expect(install()).rejects.toThrow("no Pi profile");
+    expect(await exists(path.join(home, ".pi"))).toBe(false);
+  });
+
+  it("installs the bundled companion, stays idempotent, and updates its own outdated file", async () => {
+    await fs.mkdir(agentDir(), { recursive: true });
+    expect(await install()).toEqual({ state: "current", path: target() });
+    expect(await read(target())).toBe(await read(SOURCE));
+    expect((await fs.stat(target())).mode & 0o777).toBe(0o644);
+    expect(await install()).toMatchObject({ state: "current" });
+    await fs.writeFile(target(), `${PI_COMPANION_MARKER}\n// old\n`);
+    expect(await status()).toBe("outdated");
+    expect(await install()).toMatchObject({ state: "current" });
+    expect((await fs.readdir(path.dirname(target()))).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("leaves a foreign file alone unless asked to replace it, and never replaces a directory", async () => {
+    await put(target(), "// someone else's extension\n");
+    await expect(install()).rejects.toThrow("left untouched");
+    expect(await read(target())).toBe("// someone else's extension\n");
+    expect(await install({ replace: true })).toMatchObject({ state: "current" });
+    await fs.rm(target());
+    await fs.mkdir(target());
+    await expect(install({ replace: true })).rejects.toThrow("is a directory");
+  });
+
+  it("replaces a link at the target instead of writing through it", async () => {
+    const outside = path.join(home, "outside.ts");
+    await fs.writeFile(outside, "outside\n");
+    await fs.mkdir(path.dirname(target()), { recursive: true });
+    await fs.symlink(outside, target());
+    await expect(install()).rejects.toThrow("left untouched");
+    expect(await install({ replace: true })).toMatchObject({ state: "current" });
+    expect(await read(outside)).toBe("outside\n");
+    expect((await fs.lstat(target())).isFile()).toBe(true);
+  });
+
+  it("follows PI_CODING_AGENT_DIR and refuses a profile inside ~/.omp", async () => {
+    const custom = path.join(home, "custom-pi");
+    await fs.mkdir(custom, { recursive: true });
+    expect(await install({ env: { PI_CODING_AGENT_DIR: custom } })).toMatchObject({ state: "current", path: path.join(custom, "extensions", COMPANION_INSTALL_NAME) });
+    const omp = path.join(home, ".omp", "agent");
+    await fs.mkdir(omp, { recursive: true });
+    await expect(install({ env: { PI_CODING_AGENT_DIR: omp } })).rejects.toThrow("inside ~/.omp");
+    expect(await exists(path.join(omp, "extensions"))).toBe(false);
   });
 });
 
@@ -94,7 +147,7 @@ describe("install-pi-companion", () => {
   it("refuses a foreign file unless forced, and stays non-fatal under --optional", async () => {
     await put(target(), "// mine\n");
     expect(await status()).toBe("foreign");
-    expect((await piCompanionDiagnostic({}, home)).diagnostic).toContain("--force");
+    expect((await piCompanionDiagnostic({}, home)).diagnostic).toContain("Replace file");
     expect(run()).toBe(1);
     expect(run(["--optional"])).toBe(0);
     expect(run(["--uninstall"])).toBe(1);

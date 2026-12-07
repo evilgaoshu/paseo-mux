@@ -1,4 +1,3 @@
-import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
@@ -61,10 +60,14 @@ export function statusGlyph(status: PaneAgentStatus): string {
 
 const RAW_HASH_ID_RE = /^(?:sp|tb|hc:ws:sp|hc:tab:)[0-9a-f]{12,}$/i;
 
-/** The workspace as the backend names it; its number when it has no human name (or only a raw hash id). */
+/**
+ * The workspace as the backend names it; its number when it has no human name (or only a raw hash id). A bare number
+ * is an automatic name (tmux's sessions `0`, `1`…), so it reads `workspace 0`, not a lone `0`.
+ */
 export function workspaceText(workspace: { number: number; label: string }): string {
   const label = workspace.label.trim();
-  return !label || RAW_HASH_ID_RE.test(label) ? `workspace ${workspace.number}` : label;
+  if (!label || RAW_HASH_ID_RE.test(label)) return `workspace ${workspace.number}`;
+  return /^\d+$/.test(label) ? `workspace ${label}` : label;
 }
 
 /** The tab as the backend names it. Auto numeric names and raw hash ids render as `tab N`. */
@@ -293,22 +296,29 @@ export function archiveDuplicatesLabel(count: number): string {
   return `Archive ${count} duplicate ${count === 1 ? "chat" : "chats"}`;
 }
 
+export type CompanionAction = "install" | "replace";
+export interface CompanionNotice { title: string; text: string; action: CompanionAction | null; actionLabel: string | null }
+
 /**
- * Warn about an outdated or conflicting Pi input companion while Pi is enabled.
- * A missing companion is NOT a top-level alert: Pi is fully read-write on herdr-core, Rex, and tmux
- * (the companion is strictly optional for live model/thinking switching).
+ * What the screen says about the Pi input companion, and the one button that fixes it. Nothing installs the companion
+ * by itself, so a missing one is reported, but only while Pi agents are on screen (they're read-only without it), so
+ * someone who doesn't use Pi is never nagged. The text names the file written, so pressing the button is informed consent.
  */
-export function companionBanner(companion: CompanionStatus | undefined, piEnabled: boolean): string | null {
-  if (!companion || !piEnabled || companion.state === "current" || companion.state === "missing") return null;
-  const where = companion.path ? ` (${companion.path})` : "";
-  const reload = "then run /reload in Pi or restart it.";
+export function companionNotice(companion: CompanionStatus | undefined, piEnabled: boolean, hasPiAgents: boolean): CompanionNotice | null {
+  if (!companion || !piEnabled || companion.state === "current") return null;
+  const where = companion.path ? ` at ${companion.path}` : "";
+  const after = "Afterwards, run /reload in Pi agents (or restart them from ⋯).";
   switch (companion.state) {
+    case "missing":
+      return hasPiAgents
+        ? { title: "Pi agents are read-only", text: `Sending to Pi needs the Pi input companion, a small extension Pi loads. Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
+        : null;
     case "outdated":
-      return `The Pi input companion is outdated${where}. To update it, ${COMPANION_INSTALL_STEP}, ${reload}`;
+      return { title: "The Pi input companion is outdated", text: `Update replaces the file${where} with this plugin's version. ${after}`, action: "install", actionLabel: "Update companion" };
     case "foreign":
-      return `A file that isn't this plugin's companion is in the way${where}. Inspect it. To replace it, run \`node scripts/install-pi-companion.mjs --force\` from the installed plugin directory, ${reload}`;
+      return { title: "Another file is in the companion's place", text: `A file that isn't this plugin's companion is${where}. Inspect it first: Replace overwrites it. ${after}`, action: "replace", actionLabel: "Replace file" };
     case "unknown":
-      return "Couldn't check the Pi input companion. See Troubleshooting for help.";
+      return { title: "Couldn't check the Pi input companion", text: "See Troubleshooting for help.", action: null, actionLabel: null };
   }
 }
 

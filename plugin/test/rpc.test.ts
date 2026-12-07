@@ -8,7 +8,7 @@ import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
-import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCreateRpc, muxTargetRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCreateRpc, muxCompanionRpc, muxTargetRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { FakeBackend } from "./fake-backend.js";
 
 let fake: FakeBackend;
@@ -486,4 +486,32 @@ it("overview schema requires a known companion state when one is sent, and accep
 it("the server always sends the companion state in the overview", async () => {
   const { call } = setup();
   expect(muxOverviewRpc.output.parse(await call(muxOverviewRpc, {}, list([]))).companion).toBeDefined();
+});
+
+const withCompanion = (companion: Pick<typeof piAdapter, "companionStatus" | "installCompanion">) => ({ ...piAdapter, ...companion });
+
+it("the companion RPC only reads status unless asked to install, and passes replace through", async () => {
+  const calls: boolean[] = [];
+  const { call } = setup({
+    harnesses: [withCompanion({
+      companionStatus: async () => ({ state: "missing", path: "/p/ext/paseo-mux-pi-input.ts" }),
+      installCompanion: async (_ctx, { replace }) => { calls.push(replace); return { state: "current", path: "/p/ext/paseo-mux-pi-input.ts" }; },
+    })],
+  });
+  expect(await call(muxCompanionRpc, { action: "status" })).toEqual({ state: "missing", path: "/p/ext/paseo-mux-pi-input.ts" });
+  expect(calls).toEqual([]);
+  expect(await call(muxCompanionRpc, { action: "install" })).toMatchObject({ state: "current" });
+  await call(muxCompanionRpc, { action: "replace" });
+  expect(calls).toEqual([false, true]);
+});
+
+it("a failed status check reads as unknown, and a failed install surfaces its error", async () => {
+  const { call } = setup({
+    harnesses: [withCompanion({
+      companionStatus: async () => { throw new Error("EACCES"); },
+      installCompanion: async () => { throw new Error("Pi isn't set up yet"); },
+    })],
+  });
+  expect(await call(muxCompanionRpc, { action: "status" })).toEqual({ state: "unknown" });
+  await expect(call(muxCompanionRpc, { action: "install" })).rejects.toThrow("Pi isn't set up yet");
 });

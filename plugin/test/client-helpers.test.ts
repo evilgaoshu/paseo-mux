@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -95,25 +95,23 @@ describe("agentLabel", () => {
     expect(archiveDuplicatesLabel(1)).toBe("Archive 1 duplicate chat");
     expect(archiveDuplicatesLabel(3)).toBe("Archive 3 duplicate chats");
   });
-  it("shows no companion banner when current, missing, or when Pi is off", () => {
-    expect(companionBanner({ state: "current", path: "/e/paseo-mux-pi-input.ts" }, true)).toBeNull();
-    expect(companionBanner({ state: "missing", path: "/e/paseo-mux-pi-input.ts" }, true)).toBeNull();
-    expect(companionBanner({ state: "missing", path: "/e/paseo-mux-pi-input.ts" }, false)).toBeNull();
+  it("says nothing about the companion when it is current, when Pi is off, or when the daemon sent no state", () => {
+    expect(companionNotice({ state: "current", path: "/e/paseo-mux-pi-input.ts" }, true, true)).toBeNull();
+    expect(companionNotice({ state: "outdated", path: "/e/paseo-mux-pi-input.ts" }, false, true)).toBeNull();
+    expect(companionNotice(undefined, true, true)).toBeNull();
   });
-  it("shows no companion banner when the daemon sent no companion state", () => {
-    expect(companionBanner(undefined, true)).toBeNull();
-    expect(companionBanner(undefined, false)).toBeNull();
+  it("reports a missing companion only while Pi agents are on screen, and offers Install", () => {
+    expect(companionNotice({ state: "missing", path: "/e/paseo-mux-pi-input.ts" }, true, false)).toBeNull();
+    const missing = companionNotice({ state: "missing", path: "/e/paseo-mux-pi-input.ts" }, true, true)!;
+    expect(missing).toMatchObject({ action: "install", actionLabel: "Install companion" });
+    expect(missing.text).toContain("/e/paseo-mux-pi-input.ts");
   });
-  it("words the companion banner per state and names the fix command", () => {
-    const fix = "paseo plugin update paseo-mux";
-    const script = "node scripts/install-pi-companion.mjs";
-    const outdated = companionBanner({ state: "outdated", path: "/e/paseo-mux-pi-input.ts" }, true)!;
-    expect(outdated).toContain("is outdated (/e/paseo-mux-pi-input.ts)");
-    expect(outdated).toContain(fix);
-    const foreign = companionBanner({ state: "foreign", path: "/e/paseo-mux-pi-input.ts" }, true)!;
-    expect(foreign).toContain("/e/paseo-mux-pi-input.ts");
-    expect(foreign).toContain(`${script} --force`);
-    expect(companionBanner({ state: "unknown" }, true)).toContain("Couldn't check");
+  it("offers Update for an outdated companion, Replace for a foreign file, and no action when the check failed", () => {
+    expect(companionNotice({ state: "outdated", path: "/e/x.ts" }, true, false)).toMatchObject({ action: "install", actionLabel: "Update companion" });
+    const foreign = companionNotice({ state: "foreign", path: "/e/x.ts" }, true, false)!;
+    expect(foreign).toMatchObject({ action: "replace", actionLabel: "Replace file" });
+    expect(foreign.text).toContain("Inspect it first");
+    expect(companionNotice({ state: "unknown" }, true, true)).toMatchObject({ action: null });
   });
 });
 
@@ -122,6 +120,7 @@ describe("The backend names", () => {
     expect(workspaceText({ number: 3, label: "misc" })).toBe("misc");
     expect(workspaceText({ number: 3, label: " " })).toBe("workspace 3");
     expect(workspaceText({ number: 1, label: "spd13862ad3edfd4ee5e397e0da563fec9" })).toBe("workspace 1");
+    expect(workspaceText({ number: 1, label: "0" })).toBe("workspace 0");
     expect(tabText({ number: 26, label: "codexbar" })).toBe("codexbar");
     expect(tabText({ number: 2, label: "2" })).toBe("tab 2");
     expect(tabText({ number: 4, label: "tb9a1a48f556e58615e22659e46ffe030c" })).toBe("tab 4");

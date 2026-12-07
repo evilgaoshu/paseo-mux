@@ -6,14 +6,16 @@ import {
   SettingsAction,
   SettingsCard,
   SettingsInput,
+  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useQueryClient } from "@tanstack/react-query";
-import { muxDiagnosticsRpc, type PaseoUsageGuard } from "../shared/rpc.js";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
 import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner } from "./helpers.js";
+import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
@@ -79,6 +81,47 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
   );
 }
 
+/**
+ * The Pi input companion's state, with the one action that fixes it. Installing is always this explicit press (or the
+ * same button on the Mux screen); the plugin never installs it by itself.
+ */
+function PiCompanion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
+  const fetchStatus = useRpc(muxCompanionRpc);
+  const status = useQuery({ queryKey: PI_COMPANION_QUERY_KEY, queryFn: () => fetchStatus({ action: "status" }) });
+  const install = useInstallCompanion();
+  const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
+  const where = status.data?.path ? ` (${status.data.path})` : "";
+  const reload = "Afterwards, run /reload in Pi agents or restart them.";
+  const busy = install.isPending ? "Installing…" : null;
+  let row;
+  switch (status.data?.state) {
+    case undefined:
+      row = <SettingsRow label={status.error ? "Couldn't check" : "Checking…"} hint={status.error ? errorMessage(status.error) : undefined} />;
+      break;
+    case "current":
+      row = <SettingsRow label="Installed and current" hint={status.data.path} />;
+      break;
+    case "missing":
+      row = <SettingsAction label="Not installed" hint={`Pi agents are read-only without it. Install copies this plugin's companion into Pi's extensions folder${where}. ${reload}`} actionLabel={busy ?? "Install"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
+      break;
+    case "outdated":
+      row = <SettingsAction label="Outdated" hint={`Update replaces the file${where} with this plugin's version. ${reload}`} actionLabel={busy ?? "Update"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
+      break;
+    case "foreign":
+      row = <SettingsAction label="Another file is in its place" hint={`A file that isn't this plugin's companion is there${where}. Inspect it first: Replace overwrites it.`} actionLabel={busy ?? "Replace"} disabled={install.isPending} onPress={() => install.mutate("replace")} />;
+      break;
+    case "unknown":
+      row = <SettingsRow label="Couldn't check" hint="See Troubleshooting for help." />;
+      break;
+  }
+  return (
+    <SettingsSection title="Pi input companion">
+      <SettingsCard>{row}</SettingsCard>
+      {install.error ? <Text accessibilityRole="alert" style={danger}>{errorMessage(install.error)}</Text> : null}
+    </SettingsSection>
+  );
+}
+
 const BACKEND_MODE_OPTIONS: readonly { label: string; value: BackendMode }[] = [
   { label: "Auto (herdr-core + Rex + tmux)", value: "auto" },
   { label: "herdr-core only", value: "herdr-core" },
@@ -87,10 +130,10 @@ const BACKEND_MODE_OPTIONS: readonly { label: string; value: BackendMode }[] = [
 ];
 
 const HARNESS_TOGGLES: readonly { key: HarnessSettingKey; label: string; hint: string }[] = [
-  { key: "enablePi", label: "Enable Pi agents", hint: "Off: no new Pi discovery, import or launch. Open chats keep working." },
-  { key: "enableClaude", label: "Enable Claude Code agents", hint: "Off: no new Claude Code discovery, import or launch. Open chats keep working." },
-  { key: "enableCodex", label: "Enable Codex agents", hint: "Off: no new Codex discovery, import or launch. Open chats keep working." },
-  { key: "enableAgy", label: "Enable Antigravity (agy) agents", hint: "Off: no new Antigravity discovery, import or launch. Open chats keep working." },
+  { key: "enableClaude", label: "Claude Code", hint: "Off: no new Claude Code discovery, import or launch. Open chats keep working." },
+  { key: "enableCodex", label: "Codex", hint: "Off: no new Codex discovery, import or launch. Open chats keep working." },
+  { key: "enableAgy", label: "Antigravity (agy)", hint: "Off: no new Antigravity discovery, import or launch. Open chats keep working." },
+  { key: "enablePi", label: "Pi", hint: "Off: no new Pi discovery, import or launch. Open chats keep working." },
 ];
 
 function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSurfaceProps["theme"] }) {
@@ -121,6 +164,7 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
   );
   const changeHerdrCoreSocket = useCallback((herdrCoreSocket: string) => setDraft((d) => ({ ...d, herdrCoreSocket })), []);
   const changeRexBin = useCallback((rexBin: string) => setDraft((d) => ({ ...d, rexBin })), []);
+  const pathsChanged = draft.herdrCoreSocket.trim() !== settings.values.herdrCoreSocketPath || draft.rexBin.trim() !== settings.values.rexBin;
   const save = useCallback(async () => {
     const values = {
       ...settings.values,
@@ -132,26 +176,16 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
 
   return (
     <>
-      <SettingsSection title="Terminal Backends & Agents">
+      <SettingsSection title="Backends">
         <SettingsCard>
           <SettingsSelect
             label="Backend mode"
-            hint="Auto runs herdr-core, Rex, and tmux simultaneously. Pick a single backend to restrict discovery."
+            hint="Auto runs herdr-core, Rex, and tmux side by side. Pick one to limit discovery to it."
             value={settings.values.backendMode}
             options={BACKEND_MODE_OPTIONS}
             disabled={settings.saving}
             onValueChange={changeBackendMode}
           />
-          {HARNESS_TOGGLES.map((toggle) => (
-            <SettingsSwitch
-              key={toggle.key}
-              label={toggle.label}
-              hint={toggle.hint}
-              value={settings.values[toggle.key]}
-              disabled={settings.saving}
-              onValueChange={(enabled) => void toggleHarness(toggle.key, enabled)}
-            />
-          ))}
           <SettingsInput
             label="herdr-core socket path"
             hint="Optional Unix socket for herdr-core (hc). Empty uses HC_SOCKET or the default runtime socket."
@@ -162,16 +196,17 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
           />
           <SettingsInput
             label="Rex binary path"
-            hint="Optional path to the rex CLI binary. Empty uses rex on PATH (never auto-starts a Rex server)."
+            hint="Optional path to the rex CLI. Empty uses rex on PATH. Mux never starts a Rex server."
             initialValue={draft.rexBin}
             placeholder="auto"
             disabled={settings.saving}
             onChangeText={changeRexBin}
           />
           <SettingsAction
-            label="Connection"
+            label="Apply paths"
+            hint={pathsChanged ? "The socket and binary paths above take effect when saved." : "No unsaved changes."}
             actionLabel={settings.saving ? "Saving…" : "Save"}
-            disabled={settings.saving}
+            disabled={settings.saving || !pathsChanged}
             onPress={save}
           />
         </SettingsCard>
@@ -181,6 +216,21 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
           </Text>
         ) : null}
       </SettingsSection>
+      <SettingsSection title="Agents">
+        <SettingsCard>
+          {HARNESS_TOGGLES.map((toggle) => (
+            <SettingsSwitch
+              key={toggle.key}
+              label={toggle.label}
+              hint={toggle.hint}
+              value={settings.values[toggle.key]}
+              disabled={settings.saving}
+              onValueChange={(enabled) => void toggleHarness(toggle.key, enabled)}
+            />
+          ))}
+        </SettingsCard>
+      </SettingsSection>
+      {settings.values.enablePi ? <PiCompanion theme={theme} /> : null}
       <CopyDiagnostics theme={theme} />
     </>
   );
