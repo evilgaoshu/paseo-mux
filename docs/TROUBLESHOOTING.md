@@ -54,12 +54,12 @@ The **Pi (Mux)** provider status and a warning on the Mux screen report the comp
 
 | Status | Fix |
 |---|---|
-| not installed | `paseo plugin update paseo-mux`, then reload or restart Pi |
-| outdated | Same |
-| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, rerun the installer with `--force`. |
-| Skipped …: no Pi profile at … | Pi isn't set up for the daemon's user. Set `PI_CODING_AGENT_DIR` for both the installer and the daemon if Pi uses a non-default profile (default `~/.pi/agent`). |
+| not installed | Choose **Install companion** on the Mux screen or **Install** in **Settings → Plugins → Mux**, then run `/reload` in Pi or restart it |
+| outdated | Same button, labelled **Update** |
+| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, choose **Replace file**. A directory is never replaced. |
+| Pi isn't set up yet: no Pi profile at … | Pi isn't set up for the daemon's user. Run Pi once, or set `PI_CODING_AGENT_DIR` for the daemon if Pi uses a non-default profile (default `~/.pi/agent`). |
 
-To run the installer by hand, from the installed plugin directory (the DIRECTORY column of `paseo plugin ls`, or `plugin/` in a clone):
+Nothing installs the companion automatically; it is written only when you press one of those buttons. To run the installer by hand instead, from the installed plugin directory (the DIRECTORY column of `paseo plugin ls`, or `plugin/` in a clone):
 
 ```bash
 node scripts/install-pi-companion.mjs              # install or update

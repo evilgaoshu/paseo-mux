@@ -28,7 +28,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "vitest run",
     "install:pi-companion": "node scripts/install-pi-companion.mjs",
-    "sync:companion-hash": "node scripts/sync-companion-hash.mjs"
+    "sync:companion-source": "node scripts/sync-companion-source.mjs"
   },
   "devDependencies": {
     "@getpaseo/client": "^0.11.2",

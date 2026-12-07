@@ -321,6 +321,8 @@ export interface HarnessAdapter {
   inputCompanionStatus?(): Promise<{ ok: boolean; diagnostic?: string }>;
   /** Optional: structured install status of this adapter's companion extension (overview/diagnostics). */
   companionStatus?(ctx?: HarnessHostContext): Promise<CompanionInstallStatus>;
+  /** Writes the input companion. Only ever called for an explicit user action; `replace` overwrites a file that isn't ours. */
+  installCompanion?(ctx: HarnessHostContext | undefined, options: { replace: boolean }): Promise<CompanionInstallStatus>;
   /** P3.5A: live model/thinking state and the install-wide model list. */
   readConfig?(target: ConfigTarget, signal?: AbortSignal): Promise<HarnessConfig>;
   /** P3.5A: change model and/or thinking level; only while idle; validates exactly, applies nothing on refusal. */

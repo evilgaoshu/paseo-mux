@@ -21,7 +21,19 @@ export interface RowTexts {
 }
 
 /** Workspace and tab of the place line, without the pane (see `pin`). */
-const grouped = (item: FlatAgent, isGrouped: boolean): string => (isGrouped ? [] : [workspaceText(item.workspace)]).concat(tabText(item.tab)).join(" › ");
+/**
+ * A tab or pane name, unless it only repeats what the row already says: its title, harness, kind or program. Backends
+ * name tabs after the program (a tmux window `pi`) and panes after their title, which would print the same word twice.
+ */
+export function addedName(name: string, item: FlatAgent, label: string): string {
+  const key = name.trim().toLowerCase();
+  if (!key) return "";
+  const { agent } = item;
+  const shown = [label, agent.harness, agent.kind, agent.program].map((value) => value?.trim().toLowerCase());
+  return shown.includes(key) ? "" : name;
+}
+
+const grouped = (item: FlatAgent, isGrouped: boolean, tab: string): string => (isGrouped ? [] : [workspaceText(item.workspace)]).concat(tab).filter(Boolean).join(" › ");
 
 const stripAgo = (text: string | null): string | null => (text ? text.replace(/ ago$/, "") : null);
 
@@ -61,7 +73,8 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
   const active = agoText(agent.lastActivityAt, nowMs);
   const started = agoText(agent.sessionStartedAt, nowMs, false);
   const showCwd = agent.cwd && (!opts.grouped || agent.cwd !== item.workspace.cwd);
-  const pane = paneText(agent, item.tabPanes);
+  const pane = addedName(paneText(agent, item.tabPanes), item, label);
+  const tab = addedName(tabText(item.tab), item, label);
   const cacheAlert = isCacheAlert(state, agent.status);
   let place: string;
   let times: string[];
@@ -71,19 +84,19 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
     const inlineStateDur = opts.compact && !readOnly && !(cacheAlert && cache) && !active && Boolean(stateDur);
     if (opts.compact) {
       const head = agent.plain ? plainState(agent) : `${statusLabel(agent.status)}${inlineStateDur ? ` ${stateDur}` : ""}`;
-      place = [head, opts.grouped ? null : workspaceText(item.workspace), tabText(item.tab)].filter(Boolean).join(" · ");
+      place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     } else {
-      place = grouped(item, opts.grouped);
+      place = grouped(item, opts.grouped, tab);
     }
     const one = inlineStateDur ? "" : compactTimeFact(agent, state, active, stateDur, started, cache, opts.compact);
     times = one ? [one] : [];
   } else if (opts.compact) {
     const head = agent.plain ? plainState(agent) : `${statusLabel(agent.status)}${stateDur ? ` ${stateDur}` : ""}`;
-    place = [head, opts.grouped ? null : workspaceText(item.workspace), tabText(item.tab)].filter(Boolean).join(" · ");
+    place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     times = [active ? `active ${stripAgo(active)}` : null, cache].filter((part): part is string => Boolean(part));
   } else {
     // The pane number is returned apart from the place, so a narrow row can shorten the place and still show it.
-    place = [grouped(item, opts.grouped), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
+    place = [grouped(item, opts.grouped, tab), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
     times = [
       active ? `active ${active}` : null,
       stateDur ? `${agent.status} ${stateDur}` : null,

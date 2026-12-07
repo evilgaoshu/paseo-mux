@@ -6,7 +6,7 @@ import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo
 import { classifyPromptDelivery } from "../../prompt.js";
 import { processInstanceId } from "../process-identity.js";
 import type { HarnessAdapter, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
-import { piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
+import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
 import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, steerPiInput, submitPiInput } from "./input.js";
@@ -417,7 +417,7 @@ export const piAdapter: PiAdapter = {
       return {
         type: "rejected",
         code: "companion_unavailable",
-        message: "Install the Pi input companion (node scripts/install-pi-companion.mjs) and run /reload in Pi to change model or thinking level from Paseo.",
+        message: "Install the Pi input companion (Install companion on the Mux screen or in Settings → Plugins → Mux) and run /reload in Pi to change model or thinking level from Paseo.",
       };
     }
     return configurePi(pid, ref, instanceId, changes, signal);
@@ -428,6 +428,7 @@ export const piAdapter: PiAdapter = {
     (await piInputReachable(pid)) || isBackendFallbackPane(pane?.paneId ?? pane?.terminalId),
   inputCompanionStatus: () => piCompanionDiagnostic(),
   companionStatus: (ctx) => piCompanionInstallStatus(ctx?.env, ctx?.home),
+  installCompanion: (ctx, { replace }) => installPiCompanion({ replace, env: ctx?.env, home: ctx?.home }),
   // Stop goes through `interrupt`; no key is ever sent to Pi.
   interruptKeys: [],
   promptWhileWorking: "reject",

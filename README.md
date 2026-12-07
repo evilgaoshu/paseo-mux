@@ -19,7 +19,7 @@ paseo plugin install git:evilgaoshu/paseo-mux:plugin
 node plugin/scripts/install-tmux-hooks.mjs --optional   # optional: exact transcript binding per pane
 ```
 
-Then disable Paseo's own usage polling, which reads agent OAuth credentials, in `~/.paseo/config.json`: `{ "daemon": { "usage": { "enabled": false } } }` (the plugin warns until you do). Run `/reload` in Pi agents that were already running, and open **Mux** in the sidebar.
+Then disable Paseo's own usage polling, which reads agent OAuth credentials, in `~/.paseo/config.json`: `{ "daemon": { "usage": { "enabled": false } } }` (the plugin warns until you do). Open **Mux** in the sidebar. If you use Pi, choose **Install companion** there (or in **Settings → Plugins → Mux**) so Pi agents can take input; the plugin never installs it by itself.
 
 Update with `paseo plugin update paseo-mux`. To remove every hook, cache and companion the plugin installed, run `node plugin/scripts/uninstall-hooks.mjs`; `paseo plugin remove paseo-mux` does the same while the plugin is enabled.
 
@@ -33,4 +33,4 @@ Update with `paseo plugin update paseo-mux`. To remove every hook, cache and com
 cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
 ```
 
-After changing `harness-extension/pi.ts`, run `npm run sync:companion-hash`. MIT licensed.
+After changing `harness-extension/pi.ts`, run `npm run sync:companion-source`. MIT licensed.
