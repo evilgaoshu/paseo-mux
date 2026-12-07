@@ -156,4 +156,27 @@ describe("RexObserver (push NDJSON stream)", () => {
     sub.close();
     expect(children[1]?.killed).toBe(true);
   });
+
+  it("passes -S <server> when observing a remote Rex host", async () => {
+    const spawnCalls: string[][] = [];
+    const children: FakeRexChild[] = [];
+    const sub = createRexObserver({
+      server: "yue@100.112.26.64",
+      debounceMs: 0,
+      subscriptions: [{ type: "pane.updated", pane_id: "rex:yue@100.112.26.64/block:b-1" }],
+      snapshot: async () => ({ panes: [], agents: [] }),
+      spawnRex: (args) => {
+        spawnCalls.push([...args]);
+        const child = new FakeRexChild();
+        children.push(child);
+        return child;
+      },
+    });
+    const iter = sub[Symbol.asyncIterator]();
+    const ev = await iter.next();
+    expect(ev.value).toEqual({ event: "observer.connected", data: undefined });
+    expect(spawnCalls[0]).toEqual(["--autostart=false", "-S", "yue@100.112.26.64", "events", "--all", "--json"]);
+    sub.close();
+    expect(children[0]?.killed).toBe(true);
+  });
 });

@@ -26,6 +26,10 @@ export interface RexObserverSnapshot {
 
 export interface RexObserverOptions {
   rexBin?: string;
+  /** Optional lazy resolver for the `rex` executable path (e.g. macOS Rex.app bundle fallback). */
+  resolveRexBin?: () => Promise<string>;
+  /** Optional remote Rex host label (`rex -S <host>`). */
+  server?: string | null;
   env?: Readonly<Record<string, string | undefined>>;
   spawnRex?: RexSpawnFn;
   snapshot: (signal?: AbortSignal) => Promise<RexObserverSnapshot>;
@@ -124,7 +128,7 @@ function defaultSpawnRex(rexBin: string): RexSpawnFn {
  */
 export function createRexObserver(options: RexObserverOptions): BackendSubscription {
   const rexBin = options.rexBin ?? "rex";
-  const spawnRex = options.spawnRex ?? defaultSpawnRex(rexBin);
+  const server = options.server ?? null;
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS);
   const reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
   const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
@@ -373,7 +377,11 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
 
         let child: RexChildProcess;
         try {
-          child = spawnRex(["--autostart=false", "events", "--all", "--json"], {
+          const spawnRex = options.spawnRex ?? defaultSpawnRex(options.resolveRexBin ? await options.resolveRexBin() : rexBin);
+          const eventArgs = server
+            ? ["--autostart=false", "-S", server, "events", "--all", "--json"]
+            : ["--autostart=false", "events", "--all", "--json"];
+          child = spawnRex(eventArgs, {
             env: baseEnv,
             signal: controller.signal,
           });
