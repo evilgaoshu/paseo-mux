@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, herdrCoreMachine, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, herdrCoreMachine, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -183,6 +183,16 @@ describe("rowActions", () => {
     const bound = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", paseoAgentId: "chat" }).agent;
     expect(rowActions(bound, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false });
     expect(primaryRowAction(rowActions(bound, go))).toBe("openAgent");
+  });
+});
+
+describe("agentBlockedReason", () => {
+  it("blocks agents in a remote workspace (its folder is on another machine) and in one without a folder", () => {
+    expect(agentBlockedReason(null)).toBeNull();
+    expect(agentBlockedReason({ cwd: "/repo", remoteMachines: [] })).toBeNull();
+    expect(agentBlockedReason({ cwd: "/home/yue/repo", remoteMachines: ["homelab"] })).toMatch(/runs on homelab.*would run on this machine.*homelab's own Paseo/);
+    expect(agentBlockedReason({ cwd: "/repo", remoteMachines: ["homelab", "pi4"] })).toMatch(/runs on other machines.*their own Paseo/);
+    expect(agentBlockedReason({ cwd: null, remoteMachines: [] })).toMatch(/no folder/);
   });
 });
 

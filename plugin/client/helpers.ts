@@ -1,4 +1,5 @@
 import { cleanTitle } from "../shared/labels.js";
+import { herdrCoreMachine } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
@@ -169,17 +170,21 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 /** Command that sets up Paseo and the paseo-mux plugin on another machine, so its own daemon can serve its panes. */
 export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
 
+export { herdrCoreMachine };
+
 /**
- * The machine a remote `herdr-core` pane runs on (`hc:<machine>/<addr>` -> `<machine>`), or null for a local pane or another
- * backend. herdr-core addresses its own terminals bare (`t6`) and only a peer's with a machine prefix (`box/t7`); see
- * `server/herdr-core/ids.ts`.
+ * Why the New sheet can't start an agent in `workspace`, or null when it can. A remote workspace's folder is on another
+ * machine, and an agent started from here runs on this one; a workspace with no folder gives an agent nowhere to start.
  */
-export function herdrCoreMachine(terminalId: string): string | null {
-  if (!terminalId.startsWith("hc:")) return null;
-  const raw = terminalId.slice(3);
-  const slash = raw.indexOf("/");
-  if (slash <= 0 || slash === raw.length - 1 || raw.indexOf("/", slash + 1) !== -1) return null;
-  return raw.slice(0, slash);
+export function agentBlockedReason(workspace: { cwd: string | null; remoteMachines: readonly string[] } | null): string | null {
+  if (!workspace) return null;
+  const [machine, ...more] = workspace.remoteMachines;
+  if (machine) {
+    const where = more.length === 0 ? machine : "other machines";
+    return `This workspace runs on ${where}, and an agent started here would run on this machine. Open a terminal here instead, or start the agent from ${more.length === 0 ? `${machine}'s` : "their"} own Paseo.`;
+  }
+  if (!workspace.cwd) return "This workspace has no folder, so an agent can't start in it. Pick a folder, or open a terminal.";
+  return null;
 }
 
 /** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */

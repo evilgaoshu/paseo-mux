@@ -245,6 +245,17 @@ describe("launchAgent", () => {
     expect(sim.methods).not.toContain("workspace.create");
   });
 
+  it("never opens the agent's tab in a remote herdr-core pane's workspace, even when the folder path matches", async () => {
+    const sim = new Sim().on("pane.list", () => ({
+      type: "pane_list",
+      panes: [pane({ pane_id: "hc:homelab/t3", terminal_id: "hc:homelab/t3", workspace_id: "hc:ws:lab" })],
+    }));
+    await run(sim);
+
+    expect(sim.methods.slice(0, 3)).toEqual(["pane.list", "workspace.create", "agent.start"]);
+    expect(sim.methods).not.toContain("tab.create");
+  });
+
   it("reuses a workspace whose pane cwd is a symlink to the requested cwd", async () => {
     const sim = new Sim()
       .on("pane.list", () => ({ type: "pane_list", panes: [pane({ workspace_id: "wL", cwd: "/link/project", foreground_cwd: "/link/project" })] }))
