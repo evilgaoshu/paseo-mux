@@ -46,7 +46,7 @@ Shown as **read-only** on the Mux screen. For Pi, the running process hasn't loa
 
 1. Make sure the companion is current ([below](#pi-input-companion)).
 2. Run `/reload` in Pi, then reopen the agent from the Mux screen. An already-open chat stays read-only.
-3. Or, in Expanded view on an idle agent, choose **Restart to enable input**.
+3. Or, on an idle agent, open **⋯** and choose **Restart to enable input**.
 
 ## Pi input companion
 
