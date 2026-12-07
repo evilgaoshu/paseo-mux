@@ -2,11 +2,11 @@
 
 For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md).
 
-Version `v0.2.0-alpha.1` (branch `feat/multi-agent-adapters`) connects Paseo to Pi, Claude Code, Codex, Antigravity (`agy`), and other agents running in **`herdr-core` (`hc`), Rex, and/or tmux** panes simultaneously (`backendMode: "auto" | "herdr-core" | "rex" | "tmux"`, default `"auto"`). Dedicated adapters read each agent's local JSONL transcript (for timeline, context window usage, read-only model/thinking display, and slash commands); Pi also loads an in-process input companion for live config, steer, and abort, while Tier-2 adapters (`claude`, `codex`, `agy`) and `generic` use the active backend (`agent.prompt`, `pane.send_text`, `pane.send_keys`) for prompt delivery, mid-turn steering (`prompt.steer`), native remote `[Allow]`/`[Deny]` approval cards (`harness/tui-approvals.ts`), and Stop. `herdr-core`, Rex, or tmux owns every terminal and process.
+Version `v0.3.0` connects Paseo to Pi, Claude Code, Codex, Antigravity (`agy`), and other agents running in **`herdr-core` (`hc`), Rex, and/or tmux** panes simultaneously (`backendMode: "auto" | "herdr-core" | "rex" | "tmux"`, default `"auto"`). Dedicated adapters read each agent's local JSONL transcript (for timeline, context window usage, read-only model/thinking display, and slash commands); Pi also loads an in-process input companion for live config, steer, and abort, while Tier-2 adapters (`claude`, `codex`, `agy`) and `generic` use the active backend (`agent.prompt`, `pane.send_text`, `pane.send_keys`) for prompt delivery, mid-turn steering (`prompt.steer`), native remote `[Allow]`/`[Deny]` approval cards (`harness/tui-approvals.ts`), and Stop. `herdr-core`, Rex, or tmux owns every terminal and process.
 
 ```
 Paseo daemon
- ├─ client bundle (index.client.tsx): Herdr screen ([herdr-core]/[Rex]/[tmux] badges, Show shells toggle), settings (backendMode, hc socket, rex bin), Reconnect + model composer pills, timeline row
+ ├─ client bundle (index.client.tsx): Mux screen ([herdr-core]/[Rex]/[tmux] badges, Show shells toggle), settings (backendMode, hc socket, rex bin), Reconnect + model composer pills, timeline row
  └─ server bundle (index.server.ts): providers "herdr-pi", "herdr-claude", "herdr-codex", "herdr-agy", "herdr-generic", management RPCs, hooks
         │  seam 2: CompositeBackendClient (server/backend/composite.ts + observer.ts)
         ├──▶ HerdrCoreClient (server/herdr-core/client.ts, JSON-RPC 2.0 NDJSON, prefix "hc:")      ──▶ herdr-core PTYs
@@ -25,7 +25,7 @@ Paseo daemon
 | 2. Pane backend (`herdr-core` + Rex + tmux composite) | server → `herdr-core` / Rex / tmux | `ping`, `agent.list`, `agent.start`, `agent.prompt` (with `allowWorking` for steer), `pane.list`, `pane.process_info`, `pane.send_text`, `pane.send_keys`, `workspace.list` / `workspace.create`, `tab.list` / `tab.create`, `integration.list`, `events.subscribe` | `server/backend/composite.ts`, `server/backend/observer.ts`, `server/herdr-core/*`, `server/rex/*`, `server/tmux/*` |
 | 3. Pi input companion | server → Pi process | `inspect`, `submit`, `steer`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
 
-The Herdr socket uses a fresh connection per request. The timeout is 5 s for standard requests and 15 s for `agent.prompt`. The event subscription reconnects with backoff and reports gaps. Pi requests also use a fresh connection. The protocol checks a nonce, process identity, session reference and companion generation. A write whose outcome is unclear is reported as `uncertain` and is never retried.
+Every backend implements the typed `PaneBackend` interface (`server/backend/pane-backend.ts`); `request(method, params)` is checked against `BackendParams` at compile time and routed by one shared dispatcher. herdr-core speaks JSON-RPC 2.0 over its Unix socket, Rex is driven through its CLI and NDJSON event stream, and tmux through `tmux` commands plus a shared `/proc` scan per poll for foreground processes. Each backend's event stream reconnects or re-polls and reports gaps. Pi requests use a fresh connection. The protocol checks a nonce, process identity, session reference and companion generation. A write whose outcome is unclear is reported as `uncertain` and is never retried.
 
 ## Module map
 
@@ -33,8 +33,8 @@ The Herdr socket uses a fresh connection per request. The timeout is 5 s for sta
 
 | Module | Role |
 |---|---|
-| `provider.ts` | `createHerdrProvider(adapter, getSocketPath, hooks)`: one Paseo provider per harness (`herdr-<id>`). Handles `catalog`, `sessions` (import list), `session.open` (create, bind, reopen), `session.prompt`, `session.interrupt`, `session.permission`, `session.configure`, `session.close`, and provider `status()`. |
-| `session.ts` | `HerdrHarnessSession`: one open chat. Owns `SessionState`, `create` / `bind` / `open`, `validateAgent`, `freeze`. |
+| `provider.ts` | `createMuxProvider(adapter, getSocketPath, hooks)`: one Paseo provider per harness (`herdr-<id>`). Handles `catalog`, `sessions` (import list), `session.open` (create, bind, reopen), `session.prompt`, `session.interrupt`, `session.permission`, `session.configure`, `session.close`, and provider `status()`. |
+| `session.ts` | `MuxHarnessSession`: one open chat. Owns `SessionState`, `create` / `bind` / `open`, `validateAgent`, `freeze`. |
 | `live-session.ts` | `LiveSession`: the reconcile loop (2 s poll, Herdr event notifications, transcript tail), early-abort detection, deadline timers. |
 | `turns.ts` | `TurnTracker`: pure turn lifecycle state machine. No I/O. |
 | `prompt.ts` | `PromptController`: prompt admission and delivery, Stop. |
@@ -52,8 +52,8 @@ The Herdr socket uses a fresh connection per request. The timeout is 5 s for sta
 | `bound-sessions.ts`, `pane-claims.ts` | Registry of bound chats awaiting `herdr.chat.ready`; one active chat per terminal. |
 | `host.ts` | `PaseoHost`: keeps the Paseo API handle captured from a lifecycle hook, for answering permissions. |
 | `herdr-commands.ts` | Builds `herdr agent attach` and `pane read` commands. |
-| `backend/` | Multi-backend composite seam: `composite.ts` (`PaneBackendClient`, `createCompositeBackend`, `isHerdrCoreBackendId`, `isRexBackendId`, `isTmuxBackendId`, simultaneous `herdr-core` + Rex + tmux list merging, live PID / `(pid, tty)` deduplication preferring `herdr-core` > `rex` > `tmux`, `hc:`/`rex:`/`tmux:` prefix routing, creation fallback `herdr-core` → `rex` → `tmux`, `checkHealth()`), `observer.ts` (`mergeSubscriptions` multiplexing multiple `HerdrSubscription` streams). |
-| `herdr/` | Shared backend protocol schemas & status helper (`schema.ts` zod wire schemas, `client.ts` `checkHerdrStatus` & `HerdrError`, `targets.ts` `listPaneTargets`). The legacy Herdr daemon client is no longer instantiated in runtime. |
+| `backend/` | Multi-backend composite seam: `composite.ts` (`PaneBackendClient`, `createCompositeBackend`, `isHerdrCoreBackendId`, `isRexBackendId`, `isTmuxBackendId`, simultaneous `herdr-core` + Rex + tmux list merging, live PID / `(pid, tty)` deduplication preferring `herdr-core` > `rex` > `tmux`, `hc:`/`rex:`/`tmux:` prefix routing, creation fallback `herdr-core` → `rex` → `tmux`, `checkHealth()`), `observer.ts` (`mergeSubscriptions` multiplexing multiple `BackendSubscription` streams), `pane-backend.ts` (`BackendParams` request vocabulary, type-checked `BackendRequestFn`, the `PaneBackend` operation interface each backend implements, and the shared `dispatchBackendRequest`), `protocol.ts` (zod wire schemas), `types.ts` (`BackendError`, `RequestOptions`, subscription types), `status.ts` (`checkBackendStatus`), `targets.ts` (`listPaneTargets`). |
+| `herdr/` | Legacy target scope only (`target.ts` `resolveTarget`, `socket-path.ts`), which still keys pane claims and the diagnostics target. The legacy Herdr socket client lives in `test/support/` and drives `test/fake-herdr.ts`; it is not shipped. |
 | `herdr-core/` | The `herdr-core` (`hc`) backend seam implementing `PaneBackendClient`: `client.ts` (`createHerdrCoreClient`, native JSON-RPC 2.0 NDJSON over Unix socket, `hello { generation: 1 }`, `terminal.*`, `doc.get`, human workspace/tab label parsing, `allowWorking` steer support, live `events.subscribe` translation), `ids.ts` (`hc:` namespace helpers & safe `hcAttachArgs`), `session-resolve.ts` (3-layer session ref resolution: hook file → foreground `argv` flags → `terminals.json` `resume.words`). |
 | `rex/` | The Superlogical Rex backend seam implementing `PaneBackendClient`: `client.ts` (`createRexClient`, strict `--autostart=false` + `REX_AUTOSTART=0`, Perl `(R)?ex` rejection, exit-code-4 server-stopped handling, OSC 7501 `program_status`, 4-layer session ref resolution via `$REX_BLOCK` hook / argv / Claude PID / OSC 7577), `observer.ts` (`rex events --all --json` push NDJSON stream), `ids.ts` (`rex:` namespace helpers & safe `rexFocusArgs`), `hooks.ts` (`~/.local/state/paseo4herdr/rex-sessions/`). |
 | `tmux/` | The tmux backend seam implementing `PaneBackendClient`: `client.ts` (`createTmuxClient`, `TmuxClient`, pre-validated `agent.prompt` with `allowWorking` steer support), `observer.ts` (`createTmuxObserver` polling stream), `ids.ts` (`tmux:` namespace helpers and injection-safe `tmuxAttachArgs`/`tmuxAttachCommand`), `process.ts` (`/proc` + `ps` foreground inspection), `detect.ts` (agent occupant & screen status detection + `TmuxStateTracker`), `hooks.ts` (optional lightweight session-ID hook state store). |
@@ -103,7 +103,7 @@ Everything harness-specific sits behind `HarnessAdapter` (`server/harness/types.
 Generic binds panes with a Herdr-detected agent outside Pi's dedicated route. It uses Herdr for prompts, status and screen reads.
 
 - **Timeline.** An initial read can show the visible pane in a fenced block. Observed turn ends publish at most one new sample under a distinct row ID. The in-memory prompt ledger records delivered Paseo prompts. A failed read can be retried while idle before another turn begins.
-- **Prompts.** `agent.prompt` through `classifyHerdrPrompt`. A timeout or any error not proven to precede the write is uncertain and is never resent. Admission is the core's: Herdr `idle` or `done` only.
+- **Prompts.** `agent.prompt` through `classifyPromptDelivery`. A timeout or any error not proven to precede the write is uncertain and is never resent. Admission is the core's: Herdr `idle` or `done` only.
 - **Turns.** Herdr status counters plus idle-settle (`turnEvidence: "status"`).
 - **Identity.** pid plus process start time (`processInstanceId`). A `ps` failure means "cannot validate": the prompt is rejected, the chat is not frozen as replaced.
 - **Refusals.** A shell or multiplexer as the foreground leader (`isOccupant` false), and, on first bind, a kind another adapter owns. A binding with `allowShell` is the one exception (next section).
@@ -174,7 +174,7 @@ npm test                   # vitest run
 npx vitest run test/<file>.test.ts
 ```
 
-`npm run typecheck` runs `tsc --noEmit` and `tsc --noEmit -p tsconfig.client.json`.
+`npm run typecheck` runs `tsc --noEmit` and `tsc --noEmit -p tsconfig.client.json`. CI (`.github/workflows/ci.yml`) runs both and the full suite on Node 22 and 24 for every push and pull request to `main`.
 
 To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plugin`, then `npm run install:pi-companion` (directory installs don't run the build step), then `paseo plugin logs paseo-mux` while you exercise it.
 
@@ -183,3 +183,5 @@ To try a working copy in Paseo, run `paseo plugin install /absolute/path/to/plug
 - Server code never imports from `@getpaseo/client` or `@getpaseo/server`; types come from `@getpaseo/plugin`, because the plugin compiler can't resolve other packages in an install without `node_modules`.
 - Anything a user can read is written for them: error and notice strings name what happened and what to do. The docs ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)) quote those strings; change both together.
 - Uncertain outcomes are reported as uncertain, and never retried.
+- Names already written to users' machines (state dir, hook script names, hook JSON keys, the Pi companion and its markers) live in `shared/persisted-names.ts` and keep their inherited `paseo4herdr` spelling on purpose; renaming one strands installed hooks. Provider ids (`herdr-*`), `herdr.*` RPC names, settings ids and the `herdrSession` / `herdrBind` fields are kept for the same reason: they key persisted chats and settings.
+- Terminal approvals never press Enter blindly: before writing, `harness/tui-approvals.ts` re-reads the screen, refuses when the dialog differs from the card (`dialog_changed`) and refuses Allow unless the cursor is on a one-time yes (`unsafe_selection`).
