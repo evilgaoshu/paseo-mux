@@ -5,6 +5,7 @@ import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutc
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
+import { herdrCoreMachine } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
@@ -594,6 +595,14 @@ export class MuxHarnessSession {
   async validateAgent(moveRetry = false, seq = ++this.validationSeq): Promise<AgentInfo | null> {
     const generation = this.state.generation;
     const binding = this.state.binding;
+    const bindingRemoteHost = herdrCoreMachine(binding.terminalId);
+    if (bindingRemoteHost) {
+      this.freeze(
+        "Remote pane cannot be validated locally",
+        `This pane runs on remote host ${bindingRemoteHost}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
+      );
+      return null;
+    }
     const agents = await this.deps.listAgents(this.signal, binding.terminalId || undefined);
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     let agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
@@ -616,7 +625,11 @@ export class MuxHarnessSession {
     if (!agent) {
       // Recovery by native ref only exists for native-ref bindings with a known ref; a null ref cannot disambiguate panes.
       const matches = nativeRef && binding.sessionRef !== null
-        ? agents.filter((candidate) => adapterAcceptsKind(this.adapter, candidate.agent) && sameRef(sessionRefOf(candidate), binding.sessionRef))
+        ? agents.filter((candidate) =>
+          herdrCoreMachine(candidate.terminal_id) === null &&
+          herdrCoreMachine(candidate.pane_id) === null &&
+          adapterAcceptsKind(this.adapter, candidate.agent) &&
+          sameRef(sessionRefOf(candidate), binding.sessionRef))
         : [];
       // Recovery never trusts a native path alone; require retained process evidence below.
       if (matches.length !== 1 || !binding.occupant) {
@@ -627,6 +640,14 @@ export class MuxHarnessSession {
     }
     if (nativeRef && !binding.sessionRef && !this.lazySessionRef) {
       this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
+      return null;
+    }
+    const remoteHost = herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id);
+    if (remoteHost) {
+      this.freeze(
+        "Remote pane cannot be validated locally",
+        `This pane runs on remote host ${remoteHost}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
+      );
       return null;
     }
     const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(await this.deps.request("pane.process_info", { pane_id: agent.pane_id }, { signal: this.signal }));
