@@ -1,12 +1,12 @@
 import type { MuxHarnessSession } from "./session.js";
 
-/** Open sessions created by binding an existing agent, by (Herdr session, terminal id); lets management RPCs reach them. */
+/** Open sessions created by binding an existing agent, by terminal id; lets management RPCs reach them. */
 export class BoundSessions {
   private readonly sessions = new Set<MuxHarnessSession>();
   add(session: MuxHarnessSession): void { this.sessions.add(session); }
   delete(session: MuxHarnessSession): void { this.sessions.delete(session); }
   /** Send any held history for chats bound to this agent (`herdr.chat.ready`). */
-  flushHistory(herdrSession: string | null, terminalId: string): number {
+  flushHistory(terminalId: string): number {
     let flushed = 0;
     for (const session of this.sessions) {
       if (session.isAborted) {
@@ -14,7 +14,7 @@ export class BoundSessions {
         continue;
       }
       const { binding } = session.state;
-      if (binding.herdrSession === herdrSession && binding.terminalId === terminalId) {
+      if (binding.terminalId === terminalId) {
         session.flushHistory();
         flushed++;
       }

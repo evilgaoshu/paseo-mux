@@ -23,13 +23,12 @@ const prompt = (id: string): ProviderPrompt => ({ clientMessageId: id, delivery:
 const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
-function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo; herdrSession?: string | null } = {}) {
+function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo } = {}) {
   const agent = options.agent ?? makeAgent();
   const adapter = makeFakeAdapter(new FakeTranscript());
   const events: ProviderEvent[] = [];
   const delivered: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  const herdrSession = options.herdrSession ?? null;
-  const session = new MuxHarnessSession("created", pendingBinding(adapter, herdrSession, config.cwd), {
+  const session = new MuxHarnessSession("created", pendingBinding(adapter, config.cwd), {
     adapter, listAgents: async () => [agent],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
@@ -39,8 +38,7 @@ function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo; her
     },
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(ProviderEventSchema.parse(event)),
-    getHerdrSession: () => herdrSession,
-    launch: options.launch ?? (async () => launched()),
+        launch: options.launch ?? (async () => launched()),
   });
   sessions.push(session);
   return { session, events, delivered, agent };
@@ -123,7 +121,7 @@ it("close during launch with a launcher that rejects on abort stays quiet", asyn
 
 it("refuses to create when no launcher is wired", async () => {
   const { session } = setup();
-  const bare = new MuxHarnessSession("x", pendingBinding(session.adapter, null, "/work"), { ...session.deps, launch: undefined });
+  const bare = new MuxHarnessSession("x", pendingBinding(session.adapter, "/work"), { ...session.deps, launch: undefined });
   await expect(bare.create(config, "skip")).rejects.toThrow(/not supported/);
 });
 

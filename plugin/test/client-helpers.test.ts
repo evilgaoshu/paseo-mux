@@ -3,10 +3,10 @@ import { herdrDensitySettings, shellGateEpoch } from "../shared/settings.js";
 import { withShellSwitch, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, NOTICE_TOAST_MS, DEFAULT_TOAST_MS, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, plainPaneBindable, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("withShellSwitch", () => {
-  const base = { herdrSession: "s", allowShell: false, allowShellEpoch: 0 };
+  const base = { allowShell: false, allowShellEpoch: 0 };
   it("turning the switch on stores a new epoch, and a second enable never reuses one", () => {
     const first = withShellSwitch(base, true, 1000);
-    expect(first).toEqual({ herdrSession: "s", allowShell: true, allowShellEpoch: 1000 });
+    expect(first).toEqual({ allowShell: true, allowShellEpoch: 1000 });
     const off = withShellSwitch(first, false, 2000);
     expect(off.allowShell).toBe(false);
     expect(withShellSwitch(off, true, 3000).allowShellEpoch).toBe(3000);

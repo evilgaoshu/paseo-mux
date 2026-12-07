@@ -19,7 +19,6 @@ export interface StoredDecision { id: string; data: DecisionRowData; }
  */
 export interface Binding {
   harness: string;
-  herdrSession: string | null;
   terminalId: string;
   agentName: string | null;
   sessionRef: AgentSessionRef | null;
@@ -46,10 +45,9 @@ export function sessionRefOf(agent: AgentInfo): AgentSessionRef | null {
   return agent.agent_session ? { kind: agent.agent_session.kind, value: agent.agent_session.value } : null;
 }
 
-export function bindingOf(agent: AgentInfo, adapter: HarnessAdapter, herdrSession: string | null, options: { allowShell?: boolean; allowShellEpoch?: number } = {}): Binding {
+export function bindingOf(agent: AgentInfo, adapter: HarnessAdapter, options: { allowShell?: boolean; allowShellEpoch?: number } = {}): Binding {
   return {
     harness: adapter.id,
-    herdrSession,
     terminalId: agent.terminal_id,
     agentName: agent.name ?? null,
     sessionRef: sessionRefOf(agent),
@@ -73,7 +71,6 @@ export function persistenceOf(binding: Binding): ProviderPersistence {
     version: PERSISTENCE_VERSION,
     data: {
       harness: binding.harness,
-      herdrSession: binding.herdrSession,
       terminalId: binding.terminalId,
       agentName: binding.agentName,
       sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
@@ -91,7 +88,6 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
   if (persistence.version !== PERSISTENCE_VERSION) throw new Error("Invalid Mux session persistence version");
   const parsed = z.object({
     harness: z.string(),
-    herdrSession: z.string().nullable().default(null),
     terminalId: z.string().min(1),
     agentName: z.string().nullable(),
     cwd: z.string(),
@@ -107,7 +103,6 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
   if (parsed.harness !== adapter.id) throw new Error("Mux session belongs to another harness");
   return {
     harness: parsed.harness,
-    herdrSession: parsed.herdrSession,
     terminalId: parsed.terminalId,
     agentName: parsed.agentName,
     sessionRef: parsed.sessionRef ? { kind: parsed.sessionRef.kind, value: parsed.sessionRef.value } : null,

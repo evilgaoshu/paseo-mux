@@ -30,7 +30,7 @@ it.each<[InterruptResult, string | null, boolean]>([
   const events: ProviderEvent[] = [];
   const methods: string[] = [];
   const current = structuredClone(agent);
-  const session = new MuxHarnessSession("s", bindingOf(current, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
     adapter, listAgents: async () => [structuredClone(current)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -68,7 +68,7 @@ it("emits interrupt-unavailable when adapter Stop runs with no committed occupan
   const events: ProviderEvent[] = [];
   const methods: string[] = [];
   const current = { ...structuredClone(agent), agent_status: "working" as const };
-  const session = new MuxHarnessSession("s", bindingOf(current, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
     adapter, listAgents: async () => [structuredClone(current)],
     request: async (method) => {
       methods.push(method);

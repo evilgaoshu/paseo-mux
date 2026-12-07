@@ -146,7 +146,7 @@ describe("codexAdapter", () => {
       inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}:fixed` }),
     };
 
-    const binding = bindingOf(currentAgent, adapterWithFakePid, null);
+    const binding = bindingOf(currentAgent, adapterWithFakePid);
     const session = new MuxHarnessSession("sess-codex-int", binding, {
       adapter: adapterWithFakePid,
       listAgents: async () => [currentAgent],

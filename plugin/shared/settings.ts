@@ -19,9 +19,6 @@ export const herdrSettings = defineSettings({
   schema: z.object({
     /** Which terminal backend(s) to use: `auto` runs herdr-core + tmux + Rex simultaneously; single values restrict to one. */
     backendMode: z.enum(INPUT_BACKEND_MODES).default("auto"),
-    /** Deprecated legacy Herdr fields kept optional in schema so existing host configs remain valid. */
-    herdrSocketPath: z.string().default(""),
-    herdrSession: z.string().default(""),
     /** Optional explicit Unix socket path for `herdr-core` (`hc`); empty uses `HC_SOCKET` / `${XDG_RUNTIME_DIR}/herdr-core/default.sock`. */
     herdrCoreSocketPath: z.string().default(""),
     /** Optional explicit path to the `rex` binary; empty uses `PATH`. */

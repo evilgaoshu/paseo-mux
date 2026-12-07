@@ -52,7 +52,7 @@ async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_s
   const sleeps: number[] = [];
   const waiting: Array<() => void> = [];
   const paseoState = { fail: false, present: true };
-  const binding = bindingOf(agent, adapter, null);
+  const binding = bindingOf(agent, adapter);
   options.binding?.(binding);
   const session: MuxHarnessSession = new MuxHarnessSession("local", binding, {
     adapter, listAgents: async () => [agent],
@@ -486,7 +486,7 @@ it("replays persisted decision rows on open and never shows a decided card again
 
 it("persists decision rows as an optional binding field, capped at 64, with the version unchanged", () => {
   const adapter = makeFakeAdapter();
-  const binding = bindingOf(makeAgent(), adapter, null);
+  const binding = bindingOf(makeAgent(), adapter);
   expect(persistenceOf(binding).data).not.toHaveProperty("decisions");
   expect(parseBinding(persistenceOf(binding), adapter).decisions).toBeUndefined();
   binding.decisions = Array.from({ length: 70 }, (_, i) => ({ id: `d${i}`, data: { kind: "tool" as const, outcome: "denied" as const, source: "paseo" as const, title: "t", at: AT } }));
@@ -530,13 +530,13 @@ it("uses the session's Paseo agent id and the provider routes session.permission
     const store = new FakeTranscript();
     store.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
     const provider = createSocketProvider(makeFakeAdapter(store, { approvals }), async () => socket, {
-      getHerdrSession: () => "work", approvalSleep: (_ms, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+      approvalSleep: (_ms, signal) => new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
     });
     connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message", "permission", "timeline.plugin"] });
     expect(connection.capabilities).toEqual(expect.arrayContaining(["permission", "timeline.plugin"]));
     const events: ProviderEvent[] = [];
     connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
-    const persistence = persistenceOf(bindingOf(agent, makeFakeAdapter(), "work"));
+    const persistence = persistenceOf(bindingOf(agent, makeFakeAdapter()));
     await connection.send({ type: "session.open", requestId: "r1", sessionId: "s1", config, persistence, history: "skip" });
     await vi.waitFor(() => expect(permissions(events)).toHaveLength(1));
     await connection.send({ type: "session.permission", sessionId: "s1", permissionId: "t1", response: { behavior: "deny" } });

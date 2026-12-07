@@ -59,7 +59,7 @@ const NOTE = "(Title added by the Mux plugin on import. Nothing was sent to the 
 describe("herdr-generic import title", () => {
   it("names an agent pane after its terminal title, after session.opened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    const events = await open(genericAdapter, bindingOf(agent, genericAdapter, null), [agent]);
+    const events = await open(genericAdapter, bindingOf(agent, genericAdapter), [agent]);
     expect(userRows(events)).toEqual([`Pong reply request\n${NOTE}`]);
     const opened = events.findIndex((e) => e.type === "session.opened");
     const row = events.findIndex((e) => e.type === "timeline.item" && e.item.type === "user_message");
@@ -78,15 +78,15 @@ describe("herdr-generic import title", () => {
 
   it("names a plain shell pane after its agent name or pane, never its live terminal title", async () => {
     const titled = pane({ agent: null, agent_status: "unknown", terminal_title: "mysql -pSecret", terminal_title_stripped: "mysql -pSecret" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter, null), [titled]))).toBe("Generic · pane w3N:p1");
+    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter), [titled]))).toBe("Generic · pane w3N:p1");
     const named = pane({ agent: null, agent_status: "unknown", name: "dev-shell", terminal_title: "curl -H 'Authorization: Bearer x'" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(named, genericAdapter, null), [named]))).toBe("dev-shell");
+    expect(tabTitle(await open(genericAdapter, bindingOf(named, genericAdapter), [named]))).toBe("dev-shell");
     const bare = pane({ agent: null, agent_status: "unknown" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter, null), [bare]))).toBe("Generic · pane w3N:p1");
+    expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter), [bare]))).toBe("Generic · pane w3N:p1");
   });
 
   it("still names a chat whose pane is gone, and does not re-emit the title row on a later resume without an occupant", async () => {
-    const events = await open(genericAdapter, bindingOf(pane(), genericAdapter, null), []);
+    const events = await open(genericAdapter, bindingOf(pane(), genericAdapter), []);
     expect(tabTitle(events)).toBe("Generic agent");
     const opened = events.find((e) => e.type === "session.opened");
     expect(opened?.type).toBe("session.opened");
@@ -114,12 +114,12 @@ describe("herdr-generic import title", () => {
 
   it.each(["skip", "replay-live"] as const)("adds no row when history is %s (create, bind)", async (history) => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    expect(userRows(await open(genericAdapter, bindingOf(agent, genericAdapter, null), [agent], history))).toEqual([]);
+    expect(userRows(await open(genericAdapter, bindingOf(agent, genericAdapter), [agent], history))).toEqual([]);
   });
 
   it("adds no row when a conversation that already has an occupant is reopened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    const binding: Binding = { ...bindingOf(agent, genericAdapter, null), occupant: { pid: 200, tty: "/dev/ttys001", instanceId: "i" } };
+    const binding: Binding = { ...bindingOf(agent, genericAdapter), occupant: { pid: 200, tty: "/dev/ttys001", instanceId: "i" } };
     expect(userRows(await open(genericAdapter, binding, [agent]))).toEqual([]);
   });
 });
@@ -142,13 +142,13 @@ describe("herdr-pi import title", () => {
 
   it("titles an empty conversation from the transcript title", async () => {
     const { adapter, agent } = await piWith([title]);
-    const events = await open(adapter, bindingOf(agent, adapter, null), [agent]);
+    const events = await open(adapter, bindingOf(agent, adapter), [agent]);
     expect(userRows(events)).toEqual([`Fix the tests\n${NOTE}`]);
   });
 
   it("titles an empty, untitled conversation from its pane", async () => {
     const { adapter, agent } = await piWith([]);
-    expect(tabTitle(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toBe("Pi · pane w3N:p1");
+    expect(tabTitle(await open(adapter, bindingOf(agent, adapter), [agent]))).toBe("Pi · pane w3N:p1");
   });
 
   it("adds no row when the history has a user message: Paseo titles the chat from it", async () => {
@@ -156,7 +156,7 @@ describe("herdr-pi import title", () => {
       title,
       { type: "message", id: "a", parentId: title.id, timestamp, message: { role: "user", content: [{ type: "text", text: "make the tests pass" }] } },
     ]);
-    expect(userRows(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toEqual(["make the tests pass"]);
+    expect(userRows(await open(adapter, bindingOf(agent, adapter), [agent]))).toEqual(["make the tests pass"]);
   });
 });
 

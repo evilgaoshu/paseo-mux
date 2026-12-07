@@ -4,8 +4,8 @@ import type { MuxHarnessSession } from "./session.js";
 class PaneClaims {
   private readonly sessions = new Map<string, MuxHarnessSession>();
 
-  claim(socketPath: string, herdrSession: string | null, terminalId: string, session: MuxHarnessSession): (() => void) | null {
-    const key = JSON.stringify([socketPath, herdrSession, terminalId]);
+  claim(socketPath: string, terminalId: string, session: MuxHarnessSession): (() => void) | null {
+    const key = JSON.stringify([socketPath, terminalId]);
     const owner = this.sessions.get(key);
     // Read-only history doesn't prevent a fresh chat from binding the running agent.
     if (owner && owner !== session && !owner.isAborted && owner.state.outcome === "active") return null;
@@ -13,10 +13,10 @@ class PaneClaims {
     return () => { if (this.sessions.get(key) === session) this.sessions.delete(key); };
   }
 
-  move(socketPath: string, herdrSession: string | null, oldTerminalId: string, terminalId: string, session: MuxHarnessSession): (() => void) | null {
-    const release = this.claim(socketPath, herdrSession, terminalId, session);
+  move(socketPath: string, oldTerminalId: string, terminalId: string, session: MuxHarnessSession): (() => void) | null {
+    const release = this.claim(socketPath, terminalId, session);
     if (!release) return null;
-    const oldKey = JSON.stringify([socketPath, herdrSession, oldTerminalId]);
+    const oldKey = JSON.stringify([socketPath, oldTerminalId]);
     if (oldTerminalId !== terminalId && this.sessions.get(oldKey) === session) this.sessions.delete(oldKey);
     return release;
   }

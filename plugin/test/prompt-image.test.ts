@@ -127,7 +127,7 @@ describe("prompt.image session integration & shell rejection", () => {
     expect(capabilitiesFor(adapter)).toContain("prompt.image");
 
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession("s1", binding, {
       adapter,
@@ -167,7 +167,7 @@ describe("prompt.image session integration & shell rejection", () => {
 
     const adapter = makeFakeAdapter(undefined, { binding: "pane", turnEvidence: "status" });
     const agent = fakeAgent({ agent: null, agent_session: null });
-    const binding = { ...bindingOf(agent, adapter, null), allowShell: true, allowShellEpoch: 1, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true as const } };
+    const binding = { ...bindingOf(agent, adapter), allowShell: true, allowShellEpoch: 1, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true as const } };
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession("s-shell", binding, {
       adapter,
@@ -195,7 +195,7 @@ describe("transcript-mode idle-settle safety valve", () => {
     const transcript = new FakeTranscript();
     const adapter = makeFakeAdapter(transcript);
     let currentAgent = fakeAgent({ agent_status: "idle", completion_seq: 1 });
-    const binding = bindingOf(currentAgent, adapter, null);
+    const binding = bindingOf(currentAgent, adapter);
     const events: ProviderEvent[] = [];
 
     const session = new MuxHarnessSession("s-settle", binding, {
@@ -299,7 +299,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       },
     };
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const session = new MuxHarnessSession("s-bline", binding, {
       adapter,
       imagePasteSettleMs: 0,
@@ -389,7 +389,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       },
     };
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const session = new MuxHarnessSession("s-beach", binding, {
       adapter,
       imagePasteSettleMs: 0,

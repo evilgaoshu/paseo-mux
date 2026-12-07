@@ -127,7 +127,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
       expect.arrayContaining(["session.metrics", "prompt.command"]),
     );
 
-    const provider = createSocketProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath);
     const connection = await provider.connect({
       versions: [1],
       capabilities: ["session.list", "session.persistence", "prompt.message", "prompt.command", "session.metrics"],
@@ -144,7 +144,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
       sessionId: "s1",
       history: "replay",
       config: baseConfig,
-      persistence: persistenceOf(bindingOf(agent, adapter, "work")),
+      persistence: persistenceOf(bindingOf(agent, adapter)),
     });
     await vi.waitFor(() => {
       expect(rawEvents.some((e) => e.type === "session.ready")).toBe(true);
@@ -228,7 +228,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
     const events: ProviderEvent[] = [];
     const adapter = withUsage(makeFakeAdapter(transcript), () => usage);
     const agent = makeAgent();
-    const session = new MuxHarnessSession("s-cache", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s-cache", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
       request: async (method) => {

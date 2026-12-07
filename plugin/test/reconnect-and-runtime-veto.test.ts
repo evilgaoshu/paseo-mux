@@ -62,7 +62,7 @@ describe("session.can_stop_runtime", () => {
     const adapter = makeFakeAdapter(new FakeTranscript());
     expect(capabilitiesFor(adapter)).toContain("session.can_stop_runtime");
 
-    const provider = createSocketProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath);
 
     const withCap = await provider.connect({
       versions: [1],
@@ -101,7 +101,7 @@ describe("session.can_stop_runtime", () => {
     const transcript = new FakeTranscript();
     transcript.set([{ id: "a1", kind: "assistant", text: "Hello" }]);
     const adapter = makeFakeAdapter(transcript);
-    const provider = createSocketProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath);
     const connection = await provider.connect({
       versions: [1],
       capabilities: ["session.list", "session.persistence", "prompt.message", "session.can_stop_runtime"],
@@ -118,7 +118,7 @@ describe("session.can_stop_runtime", () => {
         sessionId,
         history: "skip",
         config: baseConfig,
-        persistence: persistenceOf(bindingOf(targetAgent, adapter, "work")),
+        persistence: persistenceOf(bindingOf(targetAgent, adapter)),
       });
       await vi.waitFor(() =>
         expect(rawEvents.some((e) => e.type === "session.ready" && e.requestId === `open-${sessionId}`)).toBe(true),
@@ -225,7 +225,7 @@ describe("herdr.chat.reconnect", () => {
   }
 
   function makePaseoEntry(id: string, adapter: ReturnType<typeof makeFakeAdapter>, agent: AgentInfo, overrides: Record<string, unknown> = {}) {
-    const persistence = persistenceOf(bindingOf(agent, adapter, null));
+    const persistence = persistenceOf(bindingOf(agent, adapter));
     return {
       agent: {
         id,

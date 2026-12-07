@@ -41,7 +41,7 @@ function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] |
   adapter.submitPrompt = async (target, text, ctx) => { targets.push(target); return submit(target, text, ctx); };
   const open = async (agent: AgentInfo, id = `s-${agent.terminal_id}`) => {
     const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession(id, bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession(id, bindingOf(agent, adapter), {
       adapter, listAgents: async () => agents.map((candidate) => structuredClone(candidate)),
       request: async (method: string, params?: Record<string, unknown>) => {
         if (method === "pane.process_info") {

@@ -150,7 +150,7 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
 
 // A fallback chat imported while Herdr listed its pane without a kind: the pane is detected as "fake" before the import opens.
 const importedGeneric = (occupant?: { pid: number; tty: string | null; instanceId: string }) => persistenceOf({
-  harness: "generic", herdrSession: null, terminalId: "term-fake", agentName: null,
+  harness: "generic", terminalId: "term-fake", agentName: null,
   sessionRef: { kind: "id", value: "fake-session-1" }, cwd: "/work", submittedMessages: {}, ...(occupant ? { occupant } : {}),
 });
 const openPersisted = async (persistence: ProviderPersistence) => {

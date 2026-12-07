@@ -73,7 +73,7 @@ describe("prompt.steer", () => {
     };
 
     const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession("s-steer", bindingOf(currentAgent, adapter, null), {
+    const session = new MuxHarnessSession("s-steer", bindingOf(currentAgent, adapter), {
       adapter,
       listAgents: async () => [currentAgent],
       request: async (method) => {

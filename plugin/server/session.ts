@@ -27,7 +27,6 @@ export interface SessionDeps {
   request: BackendRequestFn;
   subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
   emit(event: ProviderEvent): void;
-  getHerdrSession?: () => string | null;
   /** Claim a validated terminal, releasing the previous terminal after a move. */
   claimPane?: (terminalId: string) => boolean;
   /**
@@ -73,8 +72,8 @@ export interface SessionDeps {
 export const BIND_HISTORY_FALLBACK_MS = 5000;
 
 /** Placeholder binding for a session whose agent is still being launched. */
-export function pendingBinding(adapter: HarnessAdapter, herdrSession: string | null, cwd: string): Binding {
-  return { harness: adapter.id, herdrSession, terminalId: "", agentName: null, sessionRef: null, cwd, submittedMessages: {} };
+export function pendingBinding(adapter: HarnessAdapter, cwd: string): Binding {
+  return { harness: adapter.id, terminalId: "", agentName: null, sessionRef: null, cwd, submittedMessages: {} };
 }
 
 
@@ -195,7 +194,6 @@ export class MuxHarnessSession {
     const state = this.state;
     this.observation = {
       get terminalId() { return state.binding.terminalId; },
-      get herdrSession() { return state.binding.herdrSession; },
       paneId: () => state.paneId,
       request: deps.request,
       signal: this.controller.signal,
@@ -376,7 +374,6 @@ export class MuxHarnessSession {
     this.launchedHere = true;
     this.state.binding = {
       harness: this.adapter.id,
-      herdrSession: this.deps.getHerdrSession?.() ?? null,
       terminalId: launched.terminalId,
       agentName: launched.agentName,
       sessionRef: launched.sessionRef ? { kind: launched.sessionRef.kind, value: launched.sessionRef.value } : null,

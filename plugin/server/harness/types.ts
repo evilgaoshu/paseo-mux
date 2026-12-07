@@ -70,7 +70,6 @@ import type { BackendRequestFn } from "../backend/pane-backend.js";
  */
 export interface PaneObservation {
   readonly terminalId: string;
-  readonly herdrSession: string | null;
   /** Current pane id; follows pane moves. */
   paneId(): string | null;
   /** The session's pinned Herdr request. */

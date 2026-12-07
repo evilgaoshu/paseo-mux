@@ -31,7 +31,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
   const events: ProviderEvent[] = [];
   let release!: () => void;
   let gate: Promise<void> | null = null;
-  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -104,7 +104,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     const adapter = makeFakeAdapter(store);
     const events: ProviderEvent[] = [];
     let stall = true;
-    const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
       adapter, listAgents: async () => [structuredClone(agent)],
       request: async (method) => {
         if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",

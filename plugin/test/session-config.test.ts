@@ -30,7 +30,7 @@ async function setup(options: { withConfig?: boolean; open?: boolean; agent?: Pa
   const adapter = makeFakeAdapter(store, { config: live });
   const events: ProviderEvent[] = [];
   const delivered: string[] = [];
-  const session = new MuxHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [agent],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {

@@ -55,7 +55,7 @@ async function rig(listedAgents: unknown[] = [], shellAllowed: boolean | Error =
     });
   });
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
-  const provider = createSocketProvider(genericAdapter, async () => socket, { getHerdrSession: () => null, bindHistoryDelayMs: 60_000, shellEpoch: async () => { if (shellAllowed instanceof Error) throw shellAllowed; return shellAllowed ? 7 : null; } });
+  const provider = createSocketProvider(genericAdapter, async () => socket, { bindHistoryDelayMs: 60_000, shellEpoch: async () => { if (shellAllowed instanceof Error) throw shellAllowed; return shellAllowed ? 7 : null; } });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
   connections.push(connection);
   const events: ProviderEvent[] = [];

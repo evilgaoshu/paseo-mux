@@ -28,8 +28,6 @@ import type { ShellGate } from "../shared/settings.js";
 export interface ProviderHooks {
   /** Factory for the backend client (the composite herdr-core + Rex + tmux backend in production). */
   createClient?: () => Promise<PaneBackendClient>;
-  /** Optional hook to stamp the resolved Herdr session name into persistence. */
-  getHerdrSession?: () => string | null;
   /**
    * Adapter routing for new work (discovery, herdrBind): a specific kind match in the shared
    * resolver wins over this provider's adapter. Defaults to a resolver over this one adapter.
@@ -128,7 +126,6 @@ export function createMuxProvider(
       const sessionDeps = async (): Promise<SessionDeps & { socketPath: string }> => {
         const socketPath = await getSocketPath();
         const herdr = await client();
-        const herdrSession = hooks.getHerdrSession?.() ?? null;
         const request: SessionDeps["request"] = (method, params, options) => herdr.request(method, params, options);
         return {
           socketPath,
@@ -141,7 +138,6 @@ export function createMuxProvider(
           negotiatedCapabilities: capabilities,
           ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
           ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
-          getHerdrSession: () => herdrSession,
           ...(hooks.shellEpoch ? { shellEpoch: hooks.shellEpoch } : {}),
           ...(hooks.shellEpochNow ? { shellEpochNow: hooks.shellEpochNow } : {}),
           shellRevoked: (agentId) => hooks.openSessions?.isRevoked(agentId) ?? false,
@@ -155,7 +151,7 @@ export function createMuxProvider(
       };
 
       const claim = (session: MuxHarnessSession, socketPath: string, terminalId = session.state.binding.terminalId) => {
-        const release = paneClaims.claim(socketPath, session.state.binding.herdrSession, terminalId, session);
+        const release = paneClaims.claim(socketPath, terminalId, session);
         if (!release) throw new Error(`This ${adapter.label} agent is already open in another conversation`);
         claims.set(session, release);
       };
@@ -163,7 +159,7 @@ export function createMuxProvider(
         const session = new MuxHarnessSession(sessionId, binding, deps);
         deps.claimPane = (terminalId) => {
           const binding = session.state.binding;
-          const release = paneClaims.move(deps.socketPath, binding.herdrSession, binding.terminalId, terminalId, session);
+          const release = paneClaims.move(deps.socketPath, binding.terminalId, terminalId, session);
           if (!release) {
             claims.get(session)?.();
             claims.delete(session);
@@ -225,14 +221,12 @@ export function createMuxProvider(
             );
             if (closed) return;
             const summaries = await discoverSessions(adapter, agents, input, {
-              getHerdrSession: hooks.getHerdrSession,
               resolver,
               // A pane-mode adapter reads panes through a discovery-scoped observation on this connection.
               ...(adapter.binding === "pane"
                 ? {
                     observe: (agent: AgentInfo, signal: AbortSignal): PaneObservation => ({
                       terminalId: agent.terminal_id,
-                      herdrSession: hooks.getHerdrSession?.() ?? null,
                       paneId: () => agent.pane_id,
                       // The discovery scope must still abort a read whose adapter passed its own, longer-lived signal.
                       request: (method, params, options) => herdr.request(method, params, { ...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal }),
@@ -273,7 +267,7 @@ export function createMuxProvider(
                 if (allowShell && agent.agent) throw new Error(`The terminal backend detects ${agent.agent} in terminal ${parsed.data.terminalId}; shell input applies only to plain shell panes`);
                 // New binding: route by kind, so a specific adapter wins over this one even if it is the fallback.
                 if (resolver.select(agent.agent) !== adapter) throw new Error(`The agent in terminal ${parsed.data.terminalId} is not a ${adapter.label} agent`);
-                const binding = bindingOf(agent, adapter, deps.getHerdrSession?.() ?? null, { allowShell, ...(allowShellEpoch !== null ? { allowShellEpoch } : {}) });
+                const binding = bindingOf(agent, adapter, { allowShell, ...(allowShellEpoch !== null ? { allowShellEpoch } : {}) });
                 if (sessions.has(input.sessionId)) throw new Error("Session already open");
                 const session = register(input.sessionId, binding, deps);
                 if (!session) return;
@@ -345,7 +339,7 @@ export function createMuxProvider(
               if (closed) return;
               if (sessions.has(input.sessionId)) throw new Error("Session already open");
               const session = register(input.sessionId,
-                pendingBinding(adapter, deps.getHerdrSession?.() ?? null, input.config.cwd), deps);
+                pendingBinding(adapter, input.config.cwd), deps);
               if (!session) return;
               const launch = deps.launch!;
               deps.launch = async (config, signal) => {
@@ -371,11 +365,6 @@ export function createMuxProvider(
             const binding = parseBinding(input.persistence, adapter);
             const deps = await sessionDeps();
             if (closed) return;
-            const target = deps.getHerdrSession?.() ?? null;
-            if (binding.herdrSession !== target) {
-              const name = (session: string | null) => (session ? `the Herdr session "${session}"` : "the current terminal backends");
-              throw new Error(`This conversation is bound to a terminal in ${name(binding.herdrSession)}, which the Mux plugin no longer reaches (it now uses ${name(target)}). Its history stays readable; start a new chat to continue.`);
-            }
             if (sessions.has(input.sessionId)) throw new Error("Session already open");
             const session = register(input.sessionId, binding, deps, false);
             if (!session) return;

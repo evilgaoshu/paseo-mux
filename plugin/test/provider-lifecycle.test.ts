@@ -49,7 +49,7 @@ async function rig() {
   const launch = vi.fn(async () => launched);
   const provider = (options: { adapter?: HarnessAdapter; socket?: () => Promise<string>; hooks?: ProviderHooks } = {}) =>
     createSocketProvider(options.adapter ?? adapter, options.socket ?? (async () => fake.socketPath), {
-      getHerdrSession: () => "work", boundSessions, bindHistoryDelayMs: 60_000, launch, ...options.hooks,
+      boundSessions, bindHistoryDelayMs: 60_000, launch, ...options.hooks,
     });
   const connect = async (registration: ProviderRegistration = provider()) => {
     const connection = await registration.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
@@ -64,7 +64,7 @@ async function rig() {
     };
     return { connection, events, ready, failure };
   };
-  const persistence = persistenceOf(bindingOf(agent, adapter, "work"));
+  const persistence = persistenceOf(bindingOf(agent, adapter));
   const open = (connection: ProviderConnection, sessionId: string, entry: "bind" | "import" | "create" = "bind") =>
     connection.send({ type: "session.open", requestId: sessionId, sessionId, history: "skip",
       config: entry === "bind" ? { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: agent.terminal_id } } } : config,
@@ -188,7 +188,7 @@ it.each(["session.close", "connection.close", "failure"] as const)("removes boun
   const session = added.mock.calls[0][0];
   expect(session.isAborted).toBe(true);
   expect(removed).toHaveBeenCalledExactlyOnceWith(session);
-  expect(world.boundSessions.flushHistory("work", "term-live")).toBe(0);
+  expect(world.boundSessions.flushHistory("term-live")).toBe(0);
   const second = await world.connect();
   await world.open(second.connection, "replacement");
   await second.ready("replacement");
@@ -388,14 +388,11 @@ it("allows a fresh bind over read-only history without letting the old close rel
   expect(await third.failure("third")).toMatchObject({ error: { message: "This Fake agent is already open in another conversation" } });
 });
 
-it("keeps identical terminal IDs independent on different pinned Herdr targets", async () => {
+it("keeps identical terminal IDs independent on different backend sockets", async () => {
   const world = await rig();
   const first = await world.connect();
   await world.open(first.connection, "first");
   await first.ready("first");
-  const otherSession = await world.connect(world.provider({ hooks: { getHerdrSession: () => "other" } }));
-  await world.open(otherSession.connection, "other-session");
-  await otherSession.ready("other-session");
   const otherSocket = await rig();
   const other = await otherSocket.connect();
   await otherSocket.open(other.connection, "other-socket");
