@@ -578,6 +578,26 @@ describe("createTuiApprovalSupport", () => {
         expect(parsed.preview).toContain("❯ 1. Yes");
       });
 
+      it("preserves an oversized single-line command even when a short description line sits between it and titleIdx", () => {
+        const longCmd = `  curl -X POST https://api.example.com/prod/deploy --data '${"b".repeat(1500)}'`;
+        const screen = [
+          "────────────────────────────",
+          "Bash command",
+          longCmd,
+          "  Deploy to production",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code");
+        expect(parsed.preview.length).toBeLessThanOrEqual(1200);
+        expect(parsed.preview).toContain("curl -X POST https://api.example.com/prod/deploy");
+        expect(parsed.preview).toContain("Deploy to production");
+        expect(parsed.preview).toContain("Do you want to proceed?");
+        expect(parsed.preview).toContain("❯ 1. Yes");
+      });
+
       it("preserves question, command head, and options for an oversized Codex command below the question", () => {
         const longBody = Array.from({ length: 40 }, (_, i) => `  step_${i + 1} ${"z".repeat(45)}`);
         const screen = [
