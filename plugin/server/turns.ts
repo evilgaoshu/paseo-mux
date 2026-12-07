@@ -46,8 +46,6 @@ export interface TurnTrackerThresholds {
   idleSettleMs: number;
   /** Status evidence: `idle`/`done` held this long with no observed activity ends the turn (with an info notice). */
   noActivitySettleMs: number;
-  /** Process evidence: the shell idle this long with no child ever seen in the foreground ends the turn (a command that finished between polls). */
-  processNoActivitySettleMs: number;
   /**
    * Early-abort detection (a Stop that lands before the harness recorded the prompt): only observations at least this
    * long after the interrupt count. Normal startup lag (R17) keeps the backend on `idle` for seconds, but there the user
@@ -65,7 +63,6 @@ export const DEFAULT_TURN_THRESHOLDS: TurnTrackerThresholds = {
   uncertainSettleMs: 15_000,
   idleSettleMs: 3_000,
   noActivitySettleMs: 15_000,
-  processNoActivitySettleMs: 1_500,
   earlyAbortMinAfterInterruptMs: 1_000,
   earlyAbortSettleMs: 1_000,
 };
@@ -149,25 +146,23 @@ export class TurnTracker {
     if (!this.modePinned) this.mode = mode;
   }
 
-  /** Current turn-evidence mode (`"transcript"`, `"status"`, or `"process"`). */
+  /** Current turn-evidence mode (`"transcript"` or `"status"`). */
   get evidenceMode(): TurnEvidence { return this.mode; }
 
   /**
-   * Switch the evidence mode of a tracker with no turn in flight. The session uses it to move a binding between
-   * The backend status evidence and shell process evidence; an open turn keeps the mode it began under.
+   * Switch the evidence mode of a tracker with no turn in flight (a lazy-ref binding graduates from status to
+   * transcript evidence); an open turn keeps the mode it began under.
    */
   setEvidenceMode(mode: TurnEvidence): void {
     if (this.phase.kind === "idle") this.mode = mode;
   }
 
-  /** Both "status" and "process" are fed by `observeStatusEvidence`; only their settle rules differ. */
+  /** "status" is fed by `observeStatusEvidence`. */
   private get statusLike(): boolean { return this.mode !== "transcript"; }
 
-  /** How long `idle`/`done` must hold to end a turn that has seen activity (`active`) or none (`quiet`). Process evidence is exact, so activity ends at once. */
+  /** How long `idle`/`done` must hold to end a turn that has seen activity (`active`) or none (`quiet`). */
   private get settleWindows(): { active: number; quiet: number } {
-    return this.mode === "process"
-      ? { active: 0, quiet: this.thresholds.processNoActivitySettleMs }
-      : { active: this.thresholds.idleSettleMs, quiet: this.thresholds.noActivitySettleMs };
+    return { active: this.thresholds.idleSettleMs, quiet: this.thresholds.noActivitySettleMs };
   }
 
   get activeTurn(): string | null {
@@ -473,7 +468,7 @@ export class TurnTracker {
     this.phase = { kind: "idle" };
     this.clearInterrupt();
     this.emit({ type: "turn", turnId, state });
-    if (viaNoActivity && state === "completed" && this.mode !== "process") {
+    if (viaNoActivity && state === "completed") {
       // Nothing but idle was ever observed: the "turn" may only be slow to start, so the heuristic is labelled.
       this.emit({
         type: "notice",

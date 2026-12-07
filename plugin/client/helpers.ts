@@ -34,8 +34,6 @@ export function availableLaunchAgents(
   });
 }
 
-/** Paseo provider id of the fallback harness, the only one that can chat with a plain shell pane (and only with shell input allowed). */
-export const MUX_SHELL_PROVIDER = "mux-generic";
 export const OVERVIEW_SCREEN_ID = "mux-overview";
 
 export const OVERVIEW_QUERY_KEY = ["mux", "overview"] as const;
@@ -49,15 +47,6 @@ const STATUS_LABELS: Record<PaneAgentStatus, string> = {
   done: "Done",
   unknown: "Unknown",
 };
-
-/**
- * The settings document after the "Allow shell input" switch moves. Every move, on or off, stores a new enable epoch (never
- * equal to the previous one, even on a repeated clock reading): conversations that opted in under an older epoch stay
- * disarmed, and so does a later write that only flips `allowShell` back to true, because it keeps the epoch the off-save stored.
- */
-export function withShellSwitch<T extends { allowShell: boolean; allowShellEpoch: number }>(values: T, allowShell: boolean, now: number): T {
-  return { ...values, allowShell, allowShellEpoch: Math.max(now, values.allowShellEpoch + 1) };
-}
 
 export function statusLabel(status: PaneAgentStatus): string {
   return STATUS_LABELS[status];
@@ -105,11 +94,6 @@ export function placeText(
 /** What a pane with no agent is doing, in the backend's terms: `Shell`, or the program in the foreground. */
 export function plainState(agent: { isShell: boolean; program: string | null }): string {
   return agent.isShell ? "Shell" : agent.program ?? "Terminal";
-}
-
-/** "New agent in this pane" applies to a pane with no agent only when it is a real shell and shell input is allowed. */
-export function plainPaneBindable(agent: { plain: boolean; isShell: boolean }, shellInput: boolean): boolean {
-  return !agent.plain || (shellInput && agent.isShell);
 }
 
 /**
@@ -232,16 +216,6 @@ export function pickerPlace(item: FlatAgent): string {
   return placeText(item, false);
 }
 
-/** Toast length a notice used before it moved into a dialog; the screen shows it at {@link NOTICE_TOAST_MS} after "Don't show this again". */
-export const DEFAULT_TOAST_MS = 2200;
-export const NOTICE_TOAST_MS = DEFAULT_TOAST_MS * 3;
-
-/** One line that says what turning shell input on does, shown next to the "Turn on shell input" action. */
-export const SHELL_INPUT_EXPLANATION =
-  "Shell input lets a Paseo chat type your messages into this shell as commands. It is off by default; turning it on applies to this whole host.";
-
-/** The plain-text route to the same switch, for anyone who prefers settings. */
-export const SHELL_INPUT_SETTINGS_PATH = "Settings > Plugins > paseo-mux > Allow shell input";
 
 /** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
 export interface RowActions {
@@ -249,25 +223,19 @@ export interface RowActions {
   openAgent: "open" | "bind" | null;
   /** Open the pane as a Paseo terminal. Agent panes call it "Open in terminal"; plain panes "Open existing terminal". */
   openTerminal: boolean;
-  newAgentHere: boolean;
   restart: boolean;
-  /** A shell pane that can't take a chat because shell input is off: offer the switch. */
-  turnOnShell: boolean;
 }
 
 export function rowActions(
-  agent: { plain: boolean; isShell: boolean; paseoAgentId: string | null; provider: string | null; cwd: string | null; attach: unknown; canRestart: boolean },
-  opts: { shellInput: boolean; canNavigate: boolean },
+  agent: { plain: boolean; paseoAgentId: string | null; provider: string | null; cwd: string | null; attach: unknown; canRestart: boolean },
+  opts: { canNavigate: boolean },
 ): RowActions {
-  const { canNavigate, shellInput } = opts;
+  const { canNavigate } = opts;
   const hasCwd = Boolean(agent.cwd);
   return {
     openAgent: !canNavigate ? null : agent.paseoAgentId ? "open" : !agent.plain && agent.provider && hasCwd ? "bind" : null,
     openTerminal: Boolean(canNavigate && agent.attach && hasCwd),
-    // An agent pane without a chat is bound by "Open agent"; "New agent in this pane" is for a real shell with no chat yet.
-    newAgentHere: Boolean(canNavigate && agent.plain && !agent.paseoAgentId && agent.provider && hasCwd && plainPaneBindable(agent, shellInput)),
     restart: agent.canRestart,
-    turnOnShell: agent.plain && agent.isShell && !shellInput,
   };
 }
 
@@ -298,16 +266,15 @@ export function densityToggleA11y(expanded: boolean): {
 }
 
 /** Which single action button compact view shows for a row, or null when none applies. */
-export type PrimaryRowAction = "openAgent" | "openTerminal" | "newAgentHere" | null;
+export type PrimaryRowAction = "openAgent" | "openTerminal" | null;
 
 /**
- * The one main button shown in compact view: open or bind the agent's chat first, else open the pane as a terminal,
- * else start a new agent in the shell pane. Restart, duplicate archiving and secondary buttons appear in expanded view.
+ * The one main button shown in compact view: open or bind the agent's chat first, else open the pane as a terminal.
+ * Restart, duplicate archiving and secondary buttons appear in expanded view.
  */
 export function primaryRowAction(actions: RowActions): PrimaryRowAction {
   if (actions.openAgent) return "openAgent";
   if (actions.openTerminal) return "openTerminal";
-  if (actions.newAgentHere) return "newAgentHere";
   return null;
 }
 

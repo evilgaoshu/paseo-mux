@@ -32,7 +32,6 @@ import {
   normalizeExpanded,
   OVERVIEW_QUERY_KEY,
   OVERVIEW_REFETCH_MS,
-  NOTICE_TOAST_MS,
   PICKER_LIMIT,
   pickerItems,
   pickerPlace,
@@ -40,8 +39,6 @@ import {
   plainRowTitle,
   primaryRowAction,
   rowActions,
-  SHELL_INPUT_EXPLANATION,
-  SHELL_INPUT_SETTINGS_PATH,
   shortPath,
   statusGlyph,
   statusLabel,
@@ -49,13 +46,12 @@ import {
   TERMINAL_LAUNCH_ID,
   usageGuardBanner,
   validateFolder,
-  withShellSwitch,
   workspaceText,
   type LaunchAgentOption,
   type PickerKind,
 } from "./helpers.js";
 import { agentPlace } from "../shared/labels.js";
-import { muxDensitySettings, muxNoticeSettings, muxSettings, muxViewSettings } from "../shared/settings.js";
+import { muxDensitySettings, muxViewSettings } from "../shared/settings.js";
 import {
   DEFAULT_VIEW,
   SORT_FIELD_IDS,
@@ -73,7 +69,7 @@ import {
 } from "./sort.js";
 import { clockSkewMs, classifyCache, tickIntervalMs } from "./time.js";
 import { detailLines, rowTexts, type DetailLine } from "./row.js";
-import { bindMuxChat, bindNewPane, createMuxChat, launchMuxAgent, openMuxTerminal, type NewAgentResult, type NewPane } from "./actions.js";
+import { bindMuxChat, createMuxTerminal, launchMuxAgent, openNewPane, openMuxTerminal, type NewAgentResult, type NewPane } from "./actions.js";
 import { FolderField } from "./folder-field.js";
 
 type Theme = PluginScreenProps["theme"];
@@ -171,7 +167,6 @@ function useStyles(theme: Theme, compact: boolean) {
       placeLine: { flexDirection: "row" as const, alignItems: "center" as const, flexWrap: "nowrap" as const, overflow: "hidden" as const },
       placeText: { flexShrink: 1, minWidth: 0 },
       placePin: { flexShrink: 0, marginLeft: 6 },
-      shellExplain: { flexShrink: 1, minWidth: 0 },
       detailsWrap: { flexDirection: "row" as const, flexWrap: "wrap" as const, columnGap: 20, rowGap: 2 },
       detailsStacked: { gap: 2 },
       detailPair: { flexShrink: 1, minWidth: 0 },
@@ -262,32 +257,6 @@ function RestartSheet({ agent, label, open, onOpenChange, onRestarted, styles }:
   );
 }
 
-/** What the screen hands every row so it can offer "Turn on shell input"; stable between renders so rows stay memoised. */
-interface ShellControl {
-  /** The setting could be read, so the switch can be saved. */
-  available: boolean;
-  pending: boolean;
-  error: string | null;
-  turnOn(): void;
-}
-
-/**
- * One line saying what shell input is, the action that turns it on, and the plain-text route to the same switch. The action
- * writes the same `Allow shell input` plugin setting as Settings > Plugins > mux-harness; nothing flips it silently.
- */
-function ShellInputAction({ shell, styles }: { shell: ShellControl; styles: Styles }) {
-  return (
-    <View style={styles.row}>
-      <Text style={[styles.muted, styles.shellExplain]}>{SHELL_INPUT_EXPLANATION}</Text>
-      {shell.available ? (
-        <Button label={shell.pending ? "Turning on…" : "Turn on shell input"} secondary disabled={shell.pending} onPress={shell.turnOn} styles={styles} />
-      ) : null}
-      <Text style={[styles.muted, styles.shellExplain]}>Or: {SHELL_INPUT_SETTINGS_PATH}</Text>
-      {shell.error ? <Text accessibilityRole="alert" style={styles.danger}>{shell.error}</Text> : null}
-    </View>
-  );
-}
-
 /** The agent's facts, shown in expanded view: exact times with their source, model, folder and the raw pane and terminal ids. */
 function RowDetails({ lines, attachCommand, compact, styles }: { lines: DetailLine[]; attachCommand: string; compact: boolean; styles: Styles }) {
   const toast = useToast();
@@ -357,9 +326,9 @@ function useOpenAgent(navigation: Navigation, onChanged: () => void) {
  * and duplicate archiving. Tapping the text of an agent row opens its chat. Memoised: the screen's clock tick re-renders
  * every row, and a row repaints only when the text it shows changed (`place`, `times`, `alert`, `speech` are plain values).
  */
-const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, alert, speech, compact, expanded, shellInput, shell, theme, styles, navigation, onChanged }: {
-  item: FlatAgent; place: string; pin: string; times: string; alert: boolean; speech: string; compact: boolean; expanded: boolean; shellInput: boolean;
-  shell: ShellControl; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void;
+const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, alert, speech, compact, expanded, theme, styles, navigation, onChanged }: {
+  item: FlatAgent; place: string; pin: string; times: string; alert: boolean; speech: string; compact: boolean; expanded: boolean;
+  theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void;
 }) {
   const { agent } = item;
   const toast = useToast();
@@ -424,13 +393,12 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
     },
     onError: (error) => toast.error(`Couldn't check the chats before archiving: ${errorMessage(error)}`),
   });
-  const actions = rowActions(agent, { shellInput, canNavigate: Boolean(navigation) });
+  const actions = rowActions(agent, { canNavigate: Boolean(navigation) });
   const primary = primaryRowAction(actions);
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const titleName = plainTitle ? plainTitle.name : label;
   const openLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat";
   const terminalLabel = terminal.isPending ? "Opening…" : "Terminal";
-  const newHereLabel = link.isPending ? "Starting…" : "New agent";
   const restartLabel = readOnly ? "Restart to enable input" : "Restart agent";
   const showHarnessBadge =
     Boolean(agent.harness) &&
@@ -466,7 +434,6 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
   const mainButton =
     primary === "openAgent" ? <Button label={openLabel} secondary disabled={busy} onPress={() => open(agent, label)} styles={styles} />
     : primary === "openTerminal" ? <Button label={terminalLabel} secondary disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })} styles={styles} />
-    : primary === "newAgentHere" ? <Button label={newHereLabel} secondary disabled={busy} onPress={() => link.mutate({ agent, label })} styles={styles} />
     : null;
   return (
     <View style={styles.agent}>
@@ -489,7 +456,6 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
           <View style={styles.row}>
             {actions.openAgent ? <Button label={openLabel} secondary disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
             {actions.openTerminal ? <Button label={terminalLabel} secondary disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })} styles={styles} /> : null}
-            {actions.newAgentHere ? <Button label={newHereLabel} secondary disabled={busy} onPress={() => link.mutate({ agent, label })} styles={styles} /> : null}
             {actions.restart && (!readOnly || idle) ? <Button label={restartLabel} secondary={!readOnly} onPress={() => setRestarting(true)} styles={styles} /> : null}
             {duplicates.length > 0 ? (
               <Button label={archiveDuplicatesLabel(duplicates.length)} secondary disabled={archiveDuplicates.isPending} onPress={() => archiveDuplicates.mutate()} styles={styles} />
@@ -502,7 +468,6 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
             </View>
           ) : null}
           {duplicates.length > 0 ? <Text style={styles.muted}>More than one chat is bound to this agent.</Text> : null}
-          {actions.turnOnShell ? <ShellInputAction shell={shell} styles={styles} /> : null}
         </>
       )}
       {link.error ? (
@@ -546,7 +511,6 @@ function NewChatForm({
 }) {
   const paseo = usePaseo();
   const suggest = useRpc(muxFoldersSuggestRpc);
-  const ready = useRpc(muxChatReadyRpc);
   const createWorkspace = useRpc(muxWorkspaceCreateRpc);
   const [cwd, setCwd] = useState("");
   const [selected, setSelected] = useState<string>(() => launchAgents[0]?.provider ?? TERMINAL_LAUNCH_ID);
@@ -563,14 +527,13 @@ function NewChatForm({
       if (!isTerminal && activeChoice) {
         return launchMuxAgent(paseo, cwd, activeChoice.provider, { resolve: resolveHome });
       }
-      return createMuxChat(
+      return createMuxTerminal(
         paseo,
-        ready,
         cwd,
         async (folder) => {
           const created = await createWorkspace({ cwd: folder });
           if (!created.paneId || !created.terminalId) throw new Error("This Paseo daemon runs an older Mux plugin; update it to start a chat from a folder.");
-          return { label: created.label, paneId: created.paneId, terminalId: created.terminalId, cwd: created.cwd, shellInput: created.shellInput ?? false, attach: created.attach ?? null };
+          return { label: created.label, paneId: created.paneId, terminalId: created.terminalId, cwd: created.cwd, attach: created.attach ?? null };
         },
         resolveHome,
       );
@@ -670,8 +633,6 @@ function WorkspaceCard({
   compact,
   expanded,
   nowMs,
-  shellInput,
-  shell,
   launchAgents,
   theme,
   styles,
@@ -684,8 +645,6 @@ function WorkspaceCard({
   compact: boolean;
   expanded: boolean;
   nowMs: number;
-  shellInput: boolean;
-  shell: ShellControl;
   launchAgents: readonly LaunchAgentOption[];
   theme: Theme;
   styles: Styles;
@@ -716,8 +675,6 @@ function WorkspaceCard({
             speech={texts.speech}
             compact={compact}
             expanded={expanded}
-            shellInput={shellInput}
-            shell={shell}
             theme={theme}
             styles={styles}
             navigation={navigation}
@@ -760,7 +717,6 @@ function NewAgentInWorkspaceButton({
 }) {
   const paseo = usePaseo();
   const createPane = useRpc(muxPaneCreateRpc);
-  const ready = useRpc(muxChatReadyRpc);
   const title = workspaceText(workspace);
   const [open, setOpen] = useState(false);
   const mutation = useMutation({
@@ -769,7 +725,7 @@ function NewAgentInWorkspaceButton({
         return launchMuxAgent(paseo, workspace.cwd, provider, { title });
       }
       const pane: NewPane = await createPane({ workspaceId: workspace.id });
-      return bindNewPane(paseo, ready, pane, workspace.cwd, title);
+      return openNewPane(paseo, pane, workspace.cwd, title);
     },
     onSuccess: (result) => {
       setOpen(false);
@@ -1030,28 +986,6 @@ function MuxPicker({ kind, items, open, onOpenChange, navigation, onChanged, the
   );
 }
 
-/**
- * Said when a new backend pane was opened but could not be shown as a terminal or a chat. A dialog with OK and "Don't show this
- * again"; once the latter is chosen the screen shows the same text as a toast three times as long.
- */
-function ShellNoticeModal({ note, onClose, onNever, shell, styles }: {
-  note: string | null; onClose(): void; onNever(): void; shell: ShellControl; styles: Styles;
-}) {
-  const onOpenChange = useCallback((next: boolean) => { if (!next) onClose(); }, [onClose]);
-  return (
-    <Modal title="New terminal opened" open={note !== null} onOpenChange={onOpenChange}>
-      <Modal.Content>
-        <Text style={styles.text}>{note}</Text>
-        <ShellInputAction shell={shell} styles={styles} />
-        <View style={styles.row}>
-          <Button label="OK" onPress={onClose} styles={styles} />
-          <Button label="Don't show this again" secondary onPress={onNever} styles={styles} />
-        </View>
-      </Modal.Content>
-    </Modal>
-  );
-}
-
 function SortPicker({ view, open, onOpenChange, onChange, styles }: {
   view: SortView; open: boolean; onOpenChange(open: boolean): void; onChange(next: SortView): void; styles: Styles;
 }) {
@@ -1173,30 +1107,6 @@ function NewWorkspaceForm({ styles, theme, onCreated }: { styles: Styles; theme:
   );
 }
 
-/**
- * "Turn on shell input" for the rows and the new-terminal dialog. It writes the same plugin setting as Settings > Plugins >
- * mux-harness > Allow shell input (through the same helper, so the enable epoch moves too); it is only ever called by a tap.
- */
-function useShellControl(onChanged: () => void): ShellControl {
-  const settings = useSettings(muxSettings);
-  const latest = useRef(settings);
-  latest.current = settings;
-  const [state, setState] = useState<{ pending: boolean; error: string | null }>({ pending: false, error: null });
-  const available = settings.status === "ready";
-  const turnOn = useCallback(() => {
-    const current = latest.current;
-    if (current.status !== "ready") return;
-    setState({ pending: true, error: null });
-    void current.save(withShellSwitch(current.values, true, Date.now()), current.revision).then(
-      (ok) => {
-        setState({ pending: false, error: ok ? null : `Couldn't save the setting. Use ${SHELL_INPUT_SETTINGS_PATH}.` });
-        if (ok) onChanged();
-      },
-      (error) => setState({ pending: false, error: errorMessage(error) }),
-    );
-  }, [onChanged]);
-  return useMemo(() => ({ available, pending: state.pending, error: state.error, turnOn }), [available, state, turnOn]);
-}
 
 function RefreshAgyQuotaButton({ styles }: { styles: Styles }) {
   const refreshQuota = useRpc(muxQuotaRefreshAgyRpc);
@@ -1252,19 +1162,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const [picking, setPicking] = useState<PickerKind | null>(null);
   const closePicker = useCallback((next: boolean) => { if (!next) setPicking(null); }, []);
   const toast = useToast();
-  const shell = useShellControl(refresh);
-  const [notice, setNotice] = useState<string | null>(null);
-  const notices = useSettings(muxNoticeSettings);
-  const hideShellNotice = notices.status === "ready" && notices.values.hideShellNotice;
-  const showNotice = useCallback((note: string) => {
-    if (hideShellNotice) toast.show(note, { variant: "info", durationMs: NOTICE_TOAST_MS });
-    else setNotice(note);
-  }, [hideShellNotice, toast]);
-  const closeNotice = useCallback(() => setNotice(null), []);
-  const neverNotice = useCallback(() => {
-    setNotice(null);
-    if (notices.status === "ready") void notices.save({ ...notices.values, hideShellNotice: true }, notices.revision);
-  }, [notices]);
+  const showNotice = useCallback((note: string) => toast.show(note, { variant: "info" }), [toast]);
   // Only the backend's own panes feed the pickers, so nothing from Paseo's workspaces or chats can appear in them.
   const paneItems = useMemo(() => (data?.workspaces ? flattenOverview(data.workspaces) : []), [data?.workspaces]);
   const shellCount = useMemo(() => paneItems.filter((item) => item.agent.plain).length, [paneItems]);
@@ -1318,7 +1216,6 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
       {navigation ? (
         <MuxPicker kind="terminal" items={paneItems} open={picking === "terminal"} onOpenChange={closePicker} navigation={navigation} onChanged={refresh} theme={theme} styles={styles} />
       ) : null}
-      <ShellNoticeModal note={notice} onClose={closeNotice} onNever={neverNotice} shell={shell} styles={styles} />
       {data && data.connection.status === "connected" ? (
         <SortBar
           view={view}
@@ -1361,8 +1258,6 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
               compact={layout.compact}
               expanded={expanded}
               nowMs={nowMs}
-              shellInput={data.shellInput}
-              shell={shell}
               launchAgents={launchAgents}
               theme={theme}
               styles={styles}

@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { errorMessage, MUX_SHELL_PROVIDER, needsHomeExpansion, SHELL_INPUT_SETTINGS_PATH, validateFolder } from "./helpers.js";
+import { errorMessage, needsHomeExpansion, validateFolder } from "./helpers.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { OverviewAgent } from "../shared/rpc.js";
 
@@ -9,24 +9,21 @@ export interface AttachSpec { command: string; args: string[] }
 type Paseo = PluginClientContext["paseo"];
 type Ready = (input: { terminalId: string }) => Promise<unknown>;
 
-/** A pane the screen can bind a chat to. `plain` is a pane with no detected agent (a shell): it binds as shell input. */
-export type BindTarget = Pick<OverviewAgent, "terminalId" | "paneId" | "provider" | "cwd"> & { plain?: boolean };
+/** A pane with a detected agent the screen can bind a chat to. */
+export type BindTarget = Pick<OverviewAgent, "terminalId" | "paneId" | "provider" | "cwd">;
 
 /** A new pane the backend just opened (a plain shell), as `mux.pane.create` and `mux.workspace.create` report it. */
 export interface NewPane {
   terminalId: string;
   paneId: string;
   cwd: string | null;
-  /** The plugin setting that lets a chat type into a plain shell is on. */
-  shellInput: boolean;
   /** The backend's attach argv for the pane (`herdr-core attach`, `tmux attach-session`); absent or null when the daemon can't offer it. */
   attach?: AttachSpec | null;
 }
 
 /**
- * What "New agent" did with the pane the backend opened: `agentId` is a chat bound to it to open; `workspaceId` is the Paseo
- * workspace now holding a terminal attached to it (no chat is possible while shell input is off); a bare `note` means neither
- * could be done and the user needs to be told.
+ * What a create action did: `agentId` is a chat to open; `workspaceId` is the Paseo workspace now holding a terminal attached
+ * to a new pane; a bare `note` means neither could be done and the user needs to be told.
  */
 export type NewAgentResult =
   | { agentId: string; note: null }
@@ -92,8 +89,7 @@ export async function openMuxTerminal(
 /**
  * One-tap "open chat" for a running pane: create a chat in its folder's workspace that binds the existing pane (no process
  * is launched), then tell the server Paseo is listening so the earlier conversation arrives (IMPLEMENTATION.md C27). A
- * failed `ready` call is harmless: the server re-sends after a fallback delay. A pane with no agent binds as shell input,
- * which the server refuses unless the plugin setting allows it.
+ * failed `ready` call is harmless: the server re-sends after a fallback delay.
  */
 export async function bindMuxChat(paseo: Paseo, ready: Ready, agent: BindTarget, title: string): Promise<string> {
   if (!agent.provider || !agent.cwd) throw new Error("This agent can't be opened in Paseo");
@@ -102,7 +98,7 @@ export async function bindMuxChat(paseo: Paseo, ready: Ready, agent: BindTarget,
     title,
     config: {
       provider: `${agent.provider}/${NATIVE_DEFAULT_MODEL}`,
-      options: { [MUX_BIND_OPTION]: { terminalId: agent.terminalId, paneId: agent.paneId, ...(agent.plain ? { allowShell: true } : {}) } },
+      options: { [MUX_BIND_OPTION]: { terminalId: agent.terminalId, paneId: agent.paneId } },
     },
   });
   await ready({ terminalId: agent.terminalId }).catch(() => undefined);
@@ -110,35 +106,22 @@ export async function bindMuxChat(paseo: Paseo, ready: Ready, agent: BindTarget,
 }
 
 /**
- * "New agent" for a pane the backend just opened: bind a chat to it. Never starts a process: the pane stays an empty shell. Without
- * the shell setting a chat can't type into it, so the pane opens as a Paseo terminal instead (the user types in it there); only
- * when that is impossible does `note` say what to do.
+ * A pane the backend just opened (an empty shell): show it as a Paseo terminal so the user can start whatever they want in
+ * it. Only when that is impossible does `note` say where to find it.
  */
-export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fallbackCwd: string | null, title: string): Promise<NewAgentResult> {
+export async function openNewPane(paseo: Paseo, pane: NewPane, fallbackCwd: string | null, title: string): Promise<NewAgentResult> {
   const cwd = pane.cwd ?? fallbackCwd;
-  if (!pane.shellInput || !cwd) {
-    // No chat can type into the shell, so show the pane itself as a Paseo terminal the user can type in.
-    const isHc = pane.terminalId.startsWith("hc:");
-    const isTmux = pane.terminalId.startsWith("tmux:");
-    if (cwd && (pane.attach || isHc || isTmux)) {
-      const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Terminal";
-      try {
-        return { agentId: null, workspaceId: await openMuxTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
-      } catch (error) {
-        throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
-      }
+  const isHc = pane.terminalId.startsWith("hc:");
+  const isTmux = pane.terminalId.startsWith("tmux:");
+  if (cwd && (pane.attach || isHc || isTmux)) {
+    const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Terminal";
+    try {
+      return { agentId: null, workspaceId: await openMuxTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
+    } catch (error) {
+      throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
     }
-    return {
-      agentId: null,
-      note: `Opened a new terminal in ${title}. Open it from the list below with "Open existing terminal". A chat can type into a plain shell only when "Allow shell input" is on (${SHELL_INPUT_SETTINGS_PATH}).`,
-    };
   }
-  try {
-    const agentId = await bindMuxChat(paseo, ready, { terminalId: pane.terminalId, paneId: pane.paneId, provider: MUX_SHELL_PROVIDER, cwd, plain: true }, title);
-    return { agentId, note: null };
-  } catch (error) {
-    throw new Error(`Opened a new terminal in ${title}, but couldn't attach a chat to it: ${errorMessage(error)}`);
-  }
+  return { agentId: null, note: `Opened a new terminal in ${title}. Open it from the list below.` };
 }
 
 /**
@@ -175,13 +158,9 @@ export async function launchMuxAgent(
   return { agentId: chat.id, note: null };
 }
 
-/**
- * "New agent" for a folder: open a new backend workspace there (`createWorkspace`) and bind a chat to its first pane.
- * Same limits as {@link bindNewPane}.
- */
-export async function createMuxChat(
+/** Open a new backend workspace in `folder` and show its first pane as a Paseo terminal (see {@link openNewPane}). */
+export async function createMuxTerminal(
   paseo: Paseo,
-  ready: Ready,
   folder: string,
   createWorkspace: (cwd: string) => Promise<NewPane & { label: string }>,
   /** Asks the daemon for the absolute form of a `~` path (the client can't know the daemon's home). */
@@ -196,5 +175,5 @@ export async function createMuxChat(
     cwd = resolved;
   }
   const pane = await createWorkspace(cwd);
-  return bindNewPane(paseo, ready, pane, cwd, pane.label);
+  return openNewPane(paseo, pane, cwd, pane.label);
 }
