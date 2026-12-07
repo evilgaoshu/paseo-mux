@@ -1,3 +1,4 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
@@ -19,9 +20,8 @@ import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
 import type { PermissionResponder } from "./host.js";
 
-export interface HerdrRequest {
-  (method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
-}
+/** Type-checked backend request runner (see `BackendParams`). */
+export type HerdrRequest = BackendRequestFn;
 export interface SessionDeps {
   adapter: HarnessAdapter;
   /** `includeShells` also lists plain shell panes; only a binding that opted into shell input asks for it. */

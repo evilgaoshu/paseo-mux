@@ -1,3 +1,4 @@
+import type { BackendMethod, BackendParams, BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
@@ -26,7 +27,7 @@ import {
 
 export interface LaunchDeps {
   /** One-shot Herdr request (client.request). Errors are BackendError with `.code`. */
-  request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
+  request: BackendRequestFn;
   /** Injected for tests; default Date.now / setTimeout. */
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -140,7 +141,8 @@ export async function launchAgent(
   /** True once an agent.start request has been sent that might have taken effect. */
   let startAttempted = false;
 
-  const call = (method: string, params?: Record<string, unknown>) => deps.request(method, params, { signal });
+  const call: <M extends BackendMethod>(method: M, params?: BackendParams[M]) => Promise<unknown> = (method, params) =>
+    deps.request(method, params, { signal });
   const resources = (): Resources | undefined => (created ? { ...created, ...(agentName ? { agentName } : {}) } : undefined);
   const herdrSession = deps.herdrSession ?? null;
   const backendAttach = (paneId: string, name: string): string => {

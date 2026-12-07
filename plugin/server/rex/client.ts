@@ -1,3 +1,4 @@
+import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
@@ -516,7 +517,7 @@ function posixQuote(value: string): string {
  * Enforces `--autostart=false` + `REX_AUTOSTART=0` on every call and validates `rex version --json`
  * so Debian/Fedora Perl `(R)?ex` is never misidentified as Superlogical Rex.
  */
-export class RexClient {
+export class RexClient implements PaneBackend {
   private readonly rexBin: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly execRex: RexExecFn;
@@ -639,7 +640,7 @@ export class RexClient {
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {
       type: "pong",
-      version: `0.9.5+rex.${cleanVer}`,
+      version: cleanVer,
       protocol: 1,
       capabilities: {
         backend: "rex",
@@ -666,102 +667,9 @@ export class RexClient {
     };
   }
 
-  /** Unified `PaneBackendClient.request` dispatch. */
+  /** Route a `BackendParams` request to the typed operations below. */
   async request(method: string, params: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<unknown> {
-    switch (method) {
-      case "ping":
-        return this.ping(options);
-      case "integration.list":
-        return this.integrationList(options);
-      case "workspace.list":
-        return this.listWorkspaces(options);
-      case "workspace.create":
-        return this.createWorkspace(
-          {
-            cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-            label: typeof params.label === "string" ? params.label : undefined,
-          },
-          options,
-        );
-      case "workspace.close":
-        return this.closeWorkspace(String(params.workspace_id ?? ""), options);
-      case "tab.list":
-        return this.listTabs(options);
-      case "tab.create":
-        return this.createTab(
-          {
-            workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : undefined,
-            cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-            label: typeof params.label === "string" ? params.label : undefined,
-          },
-          options,
-        );
-      case "tab.close":
-        return this.closeTab(String(params.tab_id ?? ""), options);
-      case "pane.list":
-        return this.listPanes(options);
-      case "pane.close":
-        return this.closePane(String(params.pane_id ?? ""), options);
-      case "pane.process_info":
-        return this.paneProcessInfo(String(params.pane_id ?? ""), options);
-      case "pane.read":
-        return this.readPane(
-          String(params.pane_id ?? ""),
-          {
-            source: typeof params.source === "string" ? params.source : undefined,
-            lines: typeof params.lines === "number" ? params.lines : undefined,
-            stripAnsi: typeof params.strip_ansi === "boolean" ? params.strip_ansi : true,
-          },
-          options,
-        );
-      case "pane.send_keys":
-        return this.paneSendKeys(
-          String(params.pane_id ?? ""),
-          Array.isArray(params.keys) ? params.keys.map(String) : [],
-          options,
-        );
-      case "pane.send_text":
-        return this.sendText(
-          String(params.pane_id ?? ""),
-          String(params.text ?? ""),
-          options,
-          params.bracketed === true,
-        );
-      case "agent.list":
-        return this.agentList(options);
-      case "agent.get":
-        return this.agentGet(String(params.target ?? ""), options);
-      case "agent.rename":
-        return this.renameAgent(
-          String(params.target ?? ""),
-          typeof params.name === "string" ? params.name : null,
-          options,
-        );
-      case "agent.start":
-        return this.startAgent(
-          {
-            name: typeof params.name === "string" ? params.name : undefined,
-            kind: String(params.kind ?? ""),
-            paneId: typeof params.pane_id === "string" ? params.pane_id : undefined,
-            workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : undefined,
-            tabId: typeof params.tab_id === "string" ? params.tab_id : undefined,
-            cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-            args: Array.isArray(params.args) ? params.args.map(String) : [],
-          },
-          options,
-        );
-      case "agent.prompt":
-        return this.agentPrompt(
-          {
-            target: String(params.target ?? ""),
-            text: String(params.text ?? ""),
-          },
-          options,
-          params.allowWorking === true,
-        );
-      default:
-        throw new BackendError("unknown_method", `Rex backend does not implement method: ${method}`);
-    }
+    return dispatchBackendRequest(this, "Rex", method, params, options);
   }
 
   /** Push-based subscription backed by `rex --autostart=false events --all --json`. */
@@ -1203,10 +1111,10 @@ export class RexClient {
   }
 
   async agentPrompt(
-    params: AgentPromptParams,
+    params: AgentPromptParams & { allowWorking?: boolean },
     options: RequestOptions = {},
-    allowWorking = false,
   ): Promise<AgentPromptedResult> {
+    const allowWorking = params.allowWorking === true;
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }

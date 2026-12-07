@@ -43,7 +43,7 @@ function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] |
     const events: ProviderEvent[] = [];
     const session = new HerdrHarnessSession(id, bindingOf(agent, adapter, null), {
       adapter, listAgents: async () => agents.map((candidate) => structuredClone(candidate)),
-      request: async (method, params) => {
+      request: async (method: string, params?: Record<string, unknown>) => {
         if (method === "pane.process_info") {
           const paneId = String(params?.pane_id);
           const owner = agents.find((candidate) => candidate.pane_id === paneId)!;

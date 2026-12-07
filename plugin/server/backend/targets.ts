@@ -1,5 +1,5 @@
 import { AgentInfoSchema, AgentListResultSchema, PaneListResultSchema, type AgentInfo } from "./protocol.js";
-import type { HerdrRequestFn } from "../harness/types.js";
+import type { BackendRequestFn } from "../harness/types.js";
 
 export interface ListPaneTargetsOptions {
   /** Abort the in-flight `agent.list` request. */
@@ -20,7 +20,7 @@ export const SHELL_LABEL = "shell (runs as commands)";
  * `includeShells` is set, the plain shell panes Herdr lists in `pane.list` but not in `agent.list`. A merged shell
  * carries `agent_status: "unknown"`; its real state comes from the foreground process (see the session's shell path).
  */
-export async function listPaneTargets(request: HerdrRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {
+export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {
   const agents = AgentListResultSchema.parse(await request("agent.list", {}, { signal: opts.signal })).agents;
   if (!opts.includeShells) return agents;
   const panes = PaneListResultSchema.parse(await request("pane.list", {}, { signal: opts.signal })).panes;

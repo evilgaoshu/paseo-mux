@@ -40,7 +40,7 @@ function mockBackend(handlers: {
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
-    request: (method, params = {}) => (method === "ping" && handlers.ping ? handlers.ping() : req(method, params)),
+    request: (method: string, params: Record<string, unknown> = {}) => (method === "ping" && handlers.ping ? handlers.ping() : req(method, params)),
     ping: handlers.ping ?? (async () => ({ type: "pong", version: "0.9.5", protocol: 1 })),
     integrationList: async () => (await req("integration.list", {})) as { type: "integration_list"; integrations: [] },
     subscribe: handlers.subscribe ?? (() => ({ [Symbol.asyncIterator]: async function* () {}, close() {} })),
@@ -130,7 +130,7 @@ describe("CompositeBackendClient", () => {
     const herdrCore = mockBackend({
       ping: async () => ({
         type: "pong",
-        version: "0.9.5+hc.0.1.23",
+        version: "0.1.23",
         protocol: 1,
         capabilities: { herdrCoreVersion: "0.1.23", terminals: 1 },
       }),
@@ -423,7 +423,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
   it("runs herdr-core + Rex + tmux simultaneously in auto mode with priority dedup (herdr-core > Rex > tmux), prefix routing, and fallback creation", async () => {
     const calls: string[] = [];
     const herdrCore = mockBackend({
-      ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1, capabilities: { herdrCoreVersion: "0.1.23", terminals: 1 } }),
+      ping: async () => ({ type: "pong", version: "0.1.23", protocol: 1, capabilities: { herdrCoreVersion: "0.1.23", terminals: 1 } }),
       request: async (method, params) => {
         calls.push(`hc:${method}`);
         if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "hc:ws:default", label: "repo", number: 1, focused: true, agent_status: "idle" }] };
@@ -435,7 +435,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       },
     });
     const rex = mockBackend({
-      ping: async () => ({ type: "pong", version: "0.9.5+rex.0.4.0", protocol: 1, capabilities: { rexVersion: "0.4.0", sessions: 1 } }),
+      ping: async () => ({ type: "pong", version: "0.4.0", protocol: 1, capabilities: { rexVersion: "0.4.0", sessions: 1 } }),
       request: async (method, params) => {
         calls.push(`rex:${method}`);
         if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "rex:ws:s1", label: "Rex", number: 1, focused: false, agent_status: "idle" }] };
@@ -745,7 +745,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const hcStatus = await checkBackendStatus(
       {
-        ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1, capabilities: { backend: "herdr-core" } }),
+        ping: async () => ({ type: "pong", version: "0.1.23", protocol: 1, capabilities: { backend: "herdr-core" } }),
         integrationList: async () => notInstalled("claude"),
       },
       "claude",
@@ -755,7 +755,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const rexStatus = await checkBackendStatus(
       {
-        ping: async () => ({ type: "pong", version: "0.9.5+rex.0.4.0", protocol: 1, capabilities: { backend: "rex" } }),
+        ping: async () => ({ type: "pong", version: "0.4.0", protocol: 1, capabilities: { backend: "rex" } }),
         integrationList: async () => notInstalled("codex"),
       },
       "codex",
@@ -765,7 +765,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const tmuxStatus = await checkBackendStatus(
       {
-        ping: async () => ({ type: "pong", version: "0.9.5+tmux.3.4", protocol: 1, capabilities: { backend: "tmux" } }),
+        ping: async () => ({ type: "pong", version: "3.4", protocol: 1, capabilities: { backend: "tmux" } }),
         integrationList: async () => notInstalled("antigravity-cli"),
       },
       "antigravity-cli",
@@ -777,7 +777,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const hcOnlyComposite = createCompositeBackend({
       mode: "auto",
       herdrCore: mockBackend({
-        ping: async () => ({ type: "pong", version: "0.9.5+hc.0.1.23", protocol: 1 }),
+        ping: async () => ({ type: "pong", version: "0.1.23", protocol: 1 }),
         request: async (method) => (method === "integration.list" ? notInstalled("pi") : {}),
       }),
       rex: mockBackend({ ping: async () => { throw new Error("rex missing"); } }),

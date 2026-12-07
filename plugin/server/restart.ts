@@ -1,3 +1,4 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { BackendError } from "./backend/types.js";
@@ -11,7 +12,7 @@ import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultS
  */
 
 export interface RestartDeps {
-  request(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  request: BackendRequestFn;
   /** Default: `process.kill`. */
   signal?(pid: number, signal: NodeJS.Signals): void;
   now?: () => number;

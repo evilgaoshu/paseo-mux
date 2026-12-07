@@ -1,3 +1,4 @@
+import type { BackendMethod, BackendParams, BackendRequestFn } from "./pane-backend.js";
 import type { BackendSubscription, ReconnectOptions, RequestOptions, SubscriptionDescriptor } from "./types.js";
 import {
   AgentListResultSchema,
@@ -22,7 +23,7 @@ import { mergeSubscriptions } from "./observer.js";
  * Common structural client contract implemented by `HerdrCoreClient`, `RexClient`, and `TmuxClient`.
  */
 export interface PaneBackendClient {
-  request(method: string, params?: Record<string, unknown>, options?: RequestOptions): Promise<unknown>;
+  request: BackendRequestFn;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
   subscribe(
@@ -217,7 +218,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     return client;
   };
 
-  async function requestList(method: string, params: Record<string, unknown>, reqOptions?: RequestOptions): Promise<unknown> {
+  async function requestList<M extends BackendMethod>(method: M, params: BackendParams[M] | undefined, reqOptions?: RequestOptions): Promise<unknown> {
     const enabled = enabledBackends();
     if (enabled.length === 0) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
 
@@ -306,10 +307,10 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     throw firstRejected?.reason ?? new Error("All enabled backends failed ping");
   }
 
-  async function tryInOrder(
+  async function tryInOrder<M extends BackendMethod>(
     clients: readonly PaneBackendClient[],
-    method: string,
-    params: Record<string, unknown>,
+    method: M,
+    params: BackendParams[M] | undefined,
     reqOptions?: RequestOptions,
   ): Promise<unknown> {
     let firstError: unknown;
@@ -323,11 +324,11 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     throw firstError ?? new Error(`No terminal backends are configured for backendMode="${mode}"`);
   }
 
-  async function request(method: string, params: Record<string, unknown> = {}, reqOptions?: RequestOptions): Promise<unknown> {
+  async function request<M extends BackendMethod>(method: M, params?: BackendParams[M], reqOptions?: RequestOptions): Promise<unknown> {
     if (method === "ping") return ping(reqOptions);
     if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
 
-    const ids = targetIdsOf(params);
+    const ids = targetIdsOf(params as Record<string, unknown> | undefined);
 
     if (ids.some(isHerdrCoreBackendId)) {
       return requireBackend("herdr-core").request(method, params, reqOptions);

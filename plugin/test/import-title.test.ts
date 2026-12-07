@@ -9,7 +9,7 @@ import { discoverSessions } from "../server/discovery.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import type { HarnessAdapter, HerdrRequestFn } from "../server/harness/types.js";
+import type { HarnessAdapter, BackendRequestFn } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
 
@@ -25,7 +25,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-const request: HerdrRequestFn = async (method) => {
+const request: BackendRequestFn = async (method) => {
   if (method === "pane.read") return { type: "pane_read", read: { pane_id: "w3N:p1", text: "$ " } };
   if (method === "pane.process_info") {
     return { type: "pane_process_info", process_info: { pane_id: "w3N:p1", shell_pid: 100, foreground_process_group_id: 200, tty: "/dev/ttys001",
