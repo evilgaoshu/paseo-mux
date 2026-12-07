@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Modal } from "@getpaseo/plugin/client/react-native";
+import { Modal } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { muxQuotaRefreshAgyRpc, type MuxConnection, type BackendsHealth } from "../../shared/rpc.js";
 import { describeBackends, errorMessage } from "../helpers.js";

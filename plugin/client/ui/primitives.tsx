@@ -1,6 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PaneAgentStatus } from "../../shared/rpc.js";
 import { harnessBadgeSpec, statusGlyph, statusTone, type StatusTone } from "../helpers.js";
 import { toneColor, type Styles, type Theme } from "./styles.js";
@@ -144,7 +145,14 @@ export function HostBadge({ host, remote, styles, theme }: { host: string; remot
   );
 }
 
-/** Framed 24pt harness icon shown between the status glyph and the session title. */
+// Paseo hands plugins its UI module at runtime, so a host older than 0.19 simply has no ProviderIcon. The badge then
+// draws its Lucide fallback.
+const ProviderIcon: typeof PaseoUi.ProviderIcon | undefined = (PaseoUi as Partial<typeof PaseoUi>).ProviderIcon;
+
+/**
+ * Framed 24pt harness icon shown between the status glyph and the session title: Paseo's official icon for the provider,
+ * drawn muted as Paseo's own lists do, or a coloured Lucide icon where the host has no provider icons.
+ */
 export function HarnessBadge({ agent, styles, theme }: {
   agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null };
   styles: Styles;
@@ -155,7 +163,9 @@ export function HarnessBadge({ agent, styles, theme }: {
   const color = spec.color ?? theme.colors.foregroundMuted;
   return (
     <View style={styles.harnessBadge} accessibilityLabel={spec.label}>
-      {spec.glyph ? (
+      {ProviderIcon && spec.provider ? (
+        <ProviderIcon provider={spec.provider} size={14} color={theme.colors.foregroundMuted} />
+      ) : spec.glyph ? (
         <Text style={[styles.harnessGlyph, { color }]} accessibilityElementsHidden importantForAccessibility="no">{spec.glyph}</Text>
       ) : (
         <Icon name={spec.icon ?? "Bot"} size={14} color={color} />
