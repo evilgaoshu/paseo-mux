@@ -1,7 +1,8 @@
 import { useMemo, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/react-native";
 import type { PaneAgentStatus } from "../../shared/rpc.js";
-import { statusGlyph, statusTone, type StatusTone } from "../helpers.js";
+import { harnessBadgeSpec, statusGlyph, statusTone, type StatusTone } from "../helpers.js";
 import { toneColor, type Styles, type Theme } from "./styles.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
@@ -29,10 +30,11 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
 }
 
 /** A small in-row button; `hitSlop` stretches its 28pt box to a comfortable touch target. */
-export function RowButton({ label, accessibilityLabel, on, disabled, onPress, styles }: {
-  label: string; accessibilityLabel: string; on?: boolean; disabled?: boolean; onPress(): void; styles: Styles;
+export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPress, styles }: {
+  label: string; accessibilityLabel: string; on?: boolean; warn?: boolean; disabled?: boolean; onPress(): void; styles: Styles;
 }) {
-  const box = on ? styles.rowButtonOn : styles.rowButton;
+  const box = warn ? styles.rowButtonWarn : on ? styles.rowButtonOn : styles.rowButton;
+  const textStyle = warn ? styles.rowButtonTextWarn : on ? styles.rowButtonTextOn : styles.rowButtonText;
   return (
     <Pressable
       accessibilityRole="button"
@@ -43,7 +45,7 @@ export function RowButton({ label, accessibilityLabel, on, disabled, onPress, st
       hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
       style={disabled ? [box, styles.disabled] : box}
     >
-      <Text style={on ? styles.rowButtonTextOn : styles.rowButtonText} numberOfLines={1}>{label}</Text>
+      <Text style={textStyle} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
 }
@@ -66,12 +68,14 @@ export function IconButton({ glyph, label, onPress, styles, disabled }: {
   );
 }
 
-export function Chip({ label, count, selected, tone, onPress, styles, theme, disabled }: {
+export function Chip({ label, count, selected, tone, icon, shape = "pill", onPress, styles, theme, disabled }: {
   label: string;
   count?: number;
   selected: boolean;
   /** Colours the count of an unselected chip (e.g. warning for agents that need you). */
   tone?: StatusTone;
+  icon?: ReactNode;
+  shape?: "pill" | "rect";
   onPress(): void;
   styles: Styles;
   theme: Theme;
@@ -81,6 +85,7 @@ export function Chip({ label, count, selected, tone, onPress, styles, theme, dis
     () => (selected ? styles.chipCountOn : tone && count ? [styles.chipCount, { color: toneColor(theme, tone), fontWeight: "600" as const }] : styles.chipCount),
     [selected, tone, count, styles, theme],
   );
+  const baseStyle = shape === "rect" ? (selected ? styles.hostChipOn : styles.hostChip) : (selected ? styles.chipOn : styles.chip);
   return (
     <Pressable
       accessibilityRole="button"
@@ -88,8 +93,9 @@ export function Chip({ label, count, selected, tone, onPress, styles, theme, dis
       accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
       disabled={disabled}
       onPress={onPress}
-      style={selected ? styles.chipOn : disabled ? [styles.chip, styles.disabled] : styles.chip}
+      style={disabled ? [baseStyle, styles.disabled] : baseStyle}
     >
+      {icon}
       <Text style={selected ? styles.chipTextOn : styles.chipText} numberOfLines={1}>{label}</Text>
       {count !== undefined ? <Text style={countStyle}>{count}</Text> : null}
     </Pressable>
@@ -120,6 +126,41 @@ export function StatusGlyph({ status, plain, styles, theme }: { status: PaneAgen
     <Text style={style} accessibilityElementsHidden importantForAccessibility="no">
       {plain ? "$" : statusGlyph(status)}
     </Text>
+  );
+}
+
+/** Framed host badge with a Lucide icon (`Server` for remote peers, `Laptop` for this machine). */
+export function HostIcon({ remote, color, size = 12 }: { remote: boolean; color: string; size?: number }) {
+  return <Icon name={remote ? "Server" : "Laptop"} size={size} color={color} />;
+}
+
+export function HostBadge({ host, remote, styles, theme }: { host: string; remote: boolean; styles: Styles; theme: Theme }) {
+  const iconColor = remote ? theme.colors.accent : theme.colors.foreground;
+  return (
+    <View style={remote ? styles.hostBadgeRemote : styles.hostBadge}>
+      <HostIcon remote={remote} color={iconColor} size={12} />
+      <Text style={remote ? styles.hostBadgeTextRemote : styles.hostBadgeText} numberOfLines={1}>{host}</Text>
+    </View>
+  );
+}
+
+/** Framed 24pt harness icon shown between the status glyph and the session title. */
+export function HarnessBadge({ agent, styles, theme }: {
+  agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null };
+  styles: Styles;
+  theme: Theme;
+}) {
+  const spec = harnessBadgeSpec(agent);
+  if (!spec) return null;
+  const color = spec.color ?? theme.colors.foregroundMuted;
+  return (
+    <View style={styles.harnessBadge} accessibilityLabel={spec.label}>
+      {spec.glyph ? (
+        <Text style={[styles.harnessGlyph, { color }]} accessibilityElementsHidden importantForAccessibility="no">{spec.glyph}</Text>
+      ) : (
+        <Icon name={spec.icon ?? "Bot"} size={14} color={color} />
+      )}
+    </View>
   );
 }
 

@@ -1,11 +1,51 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, herdrCoreMachine, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, offersPiInputEnable, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
     expect(statusLabel("blocked")).toBe("Blocked");
     expect(statusTone("working")).toBe("accent");
     expect(statusTone("unknown")).toBe("muted");
+  });
+  it("resolves harness badge specs and skips plain terminals", () => {
+    expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: "mux-generic" })).toBeNull();
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", icon: "Sparkles" });
+    expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", icon: "CodeXml" });
+    expect(harnessBadgeSpec({ kind: "agy", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy", icon: "Triangle" });
+    expect(harnessBadgeSpec({ kind: "pi", harness: "Pi", provider: "mux-pi" })).toMatchObject({ id: "pi", glyph: "π" });
+    expect(harnessBadgeSpec({ kind: "custom", harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot", label: "custom" });
+  });
+  it("badges the adapter that owns the chat, not the program detected in the pane", () => {
+    // A chat bound under the generic adapter stays generic after the pane is detected as Claude.
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot", label: "claude" });
+    expect(harnessBadgeSpec({ kind: "claude", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", label: "Codex" });
+    expect(harnessBadgeSpec({ kind: "codex", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", label: "Claude Code" });
+    expect(harnessBadgeSpec({ kind: "pi", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy" });
+  });
+  it("falls back to the detected program only when no adapter owns the pane", () => {
+    expect(harnessBadgeSpec({ kind: "claude", harness: null, provider: null })).toMatchObject({ id: "claude", label: "Claude Code" });
+    expect(harnessBadgeSpec({ kind: "agy", harness: null, provider: null })).toMatchObject({ id: "agy", label: "Antigravity" });
+    expect(harnessBadgeSpec({ kind: "opencode", harness: null, provider: null })).toMatchObject({ id: "generic", label: "opencode" });
+    expect(harnessBadgeSpec({ kind: null, harness: null, provider: null })).toMatchObject({ id: "generic", label: "Agent" });
+  });
+  it("tells generic agents apart by the program they run", () => {
+    const opencode = harnessBadgeSpec({ kind: "opencode", harness: "Generic", provider: "mux-generic" });
+    const omp = harnessBadgeSpec({ kind: "omp", harness: "Generic", provider: "mux-generic" });
+    expect(opencode?.label).toBe("opencode");
+    expect(omp?.label).toBe("omp");
+  });
+  it("offers Enable input only on read-only local Pi rows while the companion notice has an action", () => {
+    const install = { title: "t", text: "x", action: "install" as const, actionLabel: "Install companion" };
+    const unknown = { title: "t", text: "x", action: null, actionLabel: null };
+    const pi = { terminalId: "hc:t1", provider: "mux-pi", kind: "pi", inputReady: false };
+    expect(isLocalPiAgent(pi)).toBe(true);
+    expect(isLocalPiAgent({ ...pi, terminalId: "hc:pi4/t1" })).toBe(false);
+    expect(offersPiInputEnable(pi, install)).toBe(true);
+    expect(offersPiInputEnable({ ...pi, inputReady: true }, install)).toBe(false);
+    expect(offersPiInputEnable({ ...pi, inputReady: null }, install)).toBe(false);
+    expect(offersPiInputEnable({ ...pi, terminalId: "hc:pi4/t1" }, install)).toBe(false);
+    expect(offersPiInputEnable(pi, unknown)).toBe(false);
+    expect(offersPiInputEnable(pi, null)).toBe(false);
   });
   it("validates folder", () => {
     expect(validateFolder("  ")).toBe("Enter a folder path");
