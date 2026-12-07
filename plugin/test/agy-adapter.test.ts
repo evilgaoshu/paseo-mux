@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter, isAgyProcess } from "../server/harness/agy/adapter.js";
 import { AGY_BUILTIN_COMMANDS, listAgyCommands, parseMarkdownFrontmatter } from "../server/harness/agy/commands.js";
-import { HerdrClient, HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
+import { SocketBackendClient } from "./support/socket-backend-client.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { launchAgent } from "../server/launch.js";
-import { HerdrHarnessSession } from "../server/session.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { FakeBackend } from "./fake-backend.js";
 
 let tempDir: string;
 let savedAgyDataDir: string | undefined;
@@ -73,7 +74,7 @@ describe("agyAdapter contract & process identity", () => {
     expect(agyAdapter.label).toBe("Antigravity");
     expect(agyAdapter.settingKey).toBe("enableAgy");
     expect(agyAdapter.nativeKinds).toEqual(["agy"]);
-    expect(agyAdapter.herdrIntegration).toBe("antigravity-cli");
+    expect(agyAdapter.muxIntegration).toBe("antigravity-cli");
     expect(agyAdapter.binding).toBe("native-ref");
     expect(agyAdapter.sessionRefTiming).toBe("lazy");
     expect(agyAdapter.turnEvidence).toBe("transcript");
@@ -119,7 +120,7 @@ describe("agyAdapter contract & process identity", () => {
     ).toBe(false);
   });
 
-  it("submits prompts via Herdr agent.prompt for both lazy turn-1 (ref=null) and bound turn-2 (ref=id)", async () => {
+  it("submits prompts via the backend agent.prompt for both lazy turn-1 (ref=null) and bound turn-2 (ref=id)", async () => {
     const id = "66666666-7777-8888-9999-000000000000";
     const ctrl = new AbortController();
 
@@ -179,9 +180,9 @@ describe("agyAdapter contract & process identity", () => {
     );
     expect(deliveryMismatch.type).toBe("uncertain");
 
-    // Definite Herdr rejection returns rejected.
+    // Definite the backend rejection returns rejected.
     const reqBlocked = vi.fn(async () => {
-      throw new HerdrError("agent_blocked", "Agent is awaiting approval");
+      throw new BackendError("agent_blocked", "Agent is awaiting approval");
     });
     const deliveryBlocked = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
@@ -237,8 +238,8 @@ describe("agyAdapter contract & process identity", () => {
     expect(startCall?.params).toMatchObject({ pane_id: "pane-agy-1", kind: "agy", args: [] });
   });
 
-  it("supports lazy sessionRef adoption on Turn 1, transcript graduation, and Esc interrupt via FakeHerdr", async () => {
-    const fake = await FakeHerdr.create();
+  it("supports lazy sessionRef adoption on Turn 1, transcript graduation, and Esc interrupt via FakeBackend", async () => {
+    const fake = await FakeBackend.create();
     const convId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
     let currentAgent = makeAgyAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
     const proc = makeAgyProc(process.pid);
@@ -255,12 +256,11 @@ describe("agyAdapter contract & process identity", () => {
     });
     fake.reply("pane.send_keys", { type: "keys_sent" });
 
-    const client = new HerdrClient(fake.socketPath);
-    const session = new HerdrHarnessSession(
+    const client = new SocketBackendClient(fake.socketPath);
+    const session = new MuxHarnessSession(
       "sess-agy-1",
       {
         harness: "agy",
-        herdrSession: null,
         terminalId: currentAgent.terminal_id,
         agentName: currentAgent.name ?? null,
         sessionRef: null,
@@ -296,7 +296,7 @@ describe("agyAdapter contract & process identity", () => {
       });
       expect(fake.requestsFor("agent.prompt")).toHaveLength(1);
 
-      // Simulate PreInvocation hook firing on Turn 1: Herdr reports agent_session and working status,
+      // Simulate PreInvocation hook firing on Turn 1: the backend reports agent_session and working status,
       // and Antigravity creates transcript_full.jsonl on disk.
       const logsDir = join(tempDir, "brain", convId, ".system_generated", "logs");
       const fullPath = join(logsDir, "transcript_full.jsonl");

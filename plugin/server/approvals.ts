@@ -3,7 +3,7 @@ import type {
   ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
   PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 import { MAX_DECISIONS } from "./binding.js";
 import { DECISION_PLUGIN_ID, DECISION_ROW_KIND, DECISION_ROW_VERSION, type DecisionRowData } from "../shared/decision.js";
 
@@ -17,7 +17,7 @@ const STEADY_DELAY_MS = 1000;
 /** After an uncertain write the harness is polled this many times before the card is shown again. */
 const UNCERTAIN_POLLS = 2;
 const MAX_DESCRIPTION_CHARS = 2048;
-const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision"]);
+const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection"]);
 const GONE_REFUSALS = new Set(["unknown_request", "not_pending", "ref_mismatch", "identity_mismatch", "no_session"]);
 
 type CardState = "open" | "resolving" | "resolved" | "withdrawn";
@@ -101,7 +101,7 @@ export class ApprovalController {
   private queue: Promise<void> = Promise.resolve();
   private readonly notices = new Set<string>();
 
-  constructor(private readonly session: HerdrHarnessSession) {
+  constructor(private readonly session: MuxHarnessSession) {
     this.enabled = supportsApprovals(session.adapter) ? "unknown" : "off";
   }
 
@@ -139,7 +139,7 @@ export class ApprovalController {
     await this.pollSerial();
   }
 
-  /** Every Herdr status observation (also repeated ones). */
+  /** Every the backend status observation (also repeated ones). */
   observeStatus(status: string): void {
     if (this.enabled === "off" || this.closed) return;
     const blocked = status === "blocked";
@@ -276,7 +276,7 @@ export class ApprovalController {
         options: item.options.map((option) => ({ label: option.label, ...(option.description ? { description: option.description } : {}) })),
         multiSelect: item.multi, allowOther: true, allowEmpty: item.multi, dismissLabel: "Chat instead",
       })) },
-      metadata: { herdr: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
+      metadata: { mux: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
     };
     return { request, headers };
   }
@@ -293,7 +293,7 @@ export class ApprovalController {
         { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
         { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
       ],
-      metadata: { herdr: { kind: "tool", ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}) } },
+      metadata: { mux: { kind: "tool", ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}) } },
     };
   }
 
@@ -369,12 +369,12 @@ export class ApprovalController {
   // ---- outcomes decided away from this Paseo click ----------------------------------------------------------------
 
   private responseFor(card: Card, record: DecisionRecord): ProviderPermissionResponse {
-    const herdr = { outcome: record.outcome, source: record.source };
+    const mux = { outcome: record.outcome, source: record.source };
     switch (record.outcome) {
       case "approved": return { behavior: "allow", selectedActionId: "allow" };
       case "denied": return { behavior: "deny", selectedActionId: "deny", message: "Denied in the terminal" };
       case "cancelled": return { behavior: "deny", message: "Cancelled in the terminal", interrupt: true };
-      case "chat": return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers: {}, herdr } };
+      case "chat": return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers: {}, mux } };
       case "answered":
       case "timed_out": {
         const answers: Record<string, string> = {};
@@ -385,7 +385,7 @@ export class ApprovalController {
           const parts = [...answer.selectedOptions, ...(answer.customInput ? [answer.customInput] : [])];
           answers[card.headers[index]] = questions[index].multi ? parts.join(", ") : (answer.customInput ?? answer.selectedOptions.join(", "));
         }
-        return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers, herdr } };
+        return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers, mux } };
       }
     }
   }
@@ -491,6 +491,12 @@ export class ApprovalController {
         this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
           "The conversation lists what was decided, but Paseo's own record of this permission may show your click.");
       }
+    } else if (result.type === "rejected" && result.code === "dialog_changed") {
+      // Nothing was written; the next poll shows a fresh card for the request now on screen.
+      const note = "Card withdrawn: the terminal now shows a different request";
+      await this.withdraw(card, note, note, { inHandler: true });
+      this.notice("approval-dialog-changed", "warning", "The request changed", result.message);
+      this.startLoop();
     } else if (result.type === "rejected" && (GONE_REFUSALS.has(result.code) || result.code === "already_resolved")) {
       const note = "Card withdrawn: the agent changed; decide in the terminal";
       await this.withdraw(card, note, note, { inHandler: true });

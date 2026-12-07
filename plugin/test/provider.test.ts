@@ -1,11 +1,11 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { createServer, type Server } from "node:net";
 import { mkdtemp, realpath, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createHerdrProvider } from "../server/provider.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { classifyHerdrPrompt } from "../server/prompt.js";
+import { classifyPromptDelivery } from "../server/prompt.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -26,7 +26,7 @@ afterEach(async () => {
 });
 
 it("imports an active Pi chain and sends a prompt only to its bound idle pane", async () => {
-  directory = await mkdtemp(join(tmpdir(), "herdr-provider-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-provider-"));
   const transcript = join(await realpath(directory), "session.jsonl");
   const socket = join(directory, "herdr.sock");
   await writeFile(transcript, [
@@ -72,20 +72,20 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
     });
   });
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
-  const provider = createHerdrProvider({ ...piAdapter,
+  const provider = createSocketProvider({ ...piAdapter,
     inputCompanionStatus: async () => ({ ok: true }),
     inspectInput: async ({ pid }) => ({ pid, instanceId: "test-instance" }),
     submitPrompt: async (target, text, ctx) => {
       const result = await ctx.request("agent.prompt", { target: target.paneId, text }, { signal: ctx.signal });
-      return classifyHerdrPrompt(result, undefined, { terminalId: target.terminalId, sessionRef: target.ref, accepts: (kind) => kind === "pi" });
+      return classifyPromptDelivery(result, undefined, { terminalId: target.terminalId, sessionRef: target.ref, accepts: (kind) => kind === "pi" });
     },
   }, async () => socket);
   expect(await provider.status?.({})).toEqual({ available: true });
-  const missingCompanion = createHerdrProvider({ ...piAdapter,
+  const missingCompanion = createSocketProvider({ ...piAdapter,
     inputCompanionStatus: async () => ({ ok: false, diagnostic: "companion missing" }),
   }, async () => socket);
   expect(await missingCompanion.status?.({})).toEqual({ available: true, diagnostic: "companion missing" });
-  const throwingCompanion = createHerdrProvider({ ...piAdapter,
+  const throwingCompanion = createSocketProvider({ ...piAdapter,
     inputCompanionStatus: async () => { throw new Error("EACCES"); },
   }, async () => socket);
   expect(await throwingCompanion.status?.({})).toMatchObject({ available: true, diagnostic: expect.stringContaining("EACCES") });
@@ -146,8 +146,8 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
 
 // --- Create path (no persistence): provider dispatch ---------------------------------------
 async function createRig(options: { companion?: { ok: boolean; diagnostic?: string }; launch: (signal: AbortSignal) => Promise<LaunchResult>; config?: FakeConfig; isEnabled?: () => Promise<boolean>;
-  target?: { socket?: (rigSocket: string) => string; session?: () => string | null } }) {
-  directory = await mkdtemp(join(tmpdir(), "herdr-create-"));
+  target?: { socket?: (rigSocket: string) => string } }) {
+  directory = await mkdtemp(join(tmpdir(), "mux-create-"));
   const socket = join(directory, "herdr.sock");
   const agent = { terminal_id: "term-new", pane_id: "pane-new", agent: "fake", name: "paseo-abc123", cwd: "/work",
     agent_status: "idle", screen_detection_skipped: false, state_labels: {}, tokens: {},
@@ -180,10 +180,10 @@ async function createRig(options: { companion?: { ok: boolean; diagnostic?: stri
   const adapter = makeFakeAdapter(new FakeTranscript(), { config: options.config });
   const launches: AbortSignal[] = [];
   const launchConfigs: unknown[] = [];
-  const provider = createHerdrProvider(
+  const provider = createSocketProvider(
     { ...adapter, ...(options.companion ? { inputCompanionStatus: async () => options.companion! } : {}) },
     async () => options.target?.socket?.(socket) ?? socket,
-    { getHerdrSession: options.target?.session ?? (() => "work"), isEnabled: options.isEnabled, launch: async (config, signal) => { launches.push(signal); launchConfigs.push(config); return options.launch(signal); } },
+    { isEnabled: options.isEnabled, launch: async (config, signal) => { launches.push(signal); launchConfigs.push(config); return options.launch(signal); } },
   );
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message", "session.configure"] });
   connections.push(connection);
@@ -207,11 +207,11 @@ it("creates an agent without persistence, announces how to attach, and admits a 
   await connection.send(openNew);
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
   expect(events.find((event) => event.type === "session.opened")).toMatchObject({ requestId: "open", persistence: { data: {
-    terminalId: "term-new", agentName: "paseo-abc123", herdrSession: "work", sessionRef: { kind: "id", value: "fake-session-1" } } } });
+    terminalId: "term-new", agentName: "paseo-abc123", sessionRef: { kind: "id", value: "fake-session-1" } } } });
   const notices = events.filter((event) => event.type === "session.notice");
   expect(notices).toHaveLength(1);
   expect(notices[0]).toMatchObject({ notice: { id: "attach", severity: "info",
-    description: expect.stringContaining("herdr --session work agent attach paseo-abc123") } });
+    description: expect.not.stringContaining("herdr agent attach") } });
   await connection.send({ type: "session.prompt", sessionId: "new", prompt: {
     clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Go" }] } } });
   await vi.waitFor(() => expect(sent.some((request) => request.method === "agent.prompt")).toBe(true));
@@ -237,7 +237,7 @@ it("refuses to launch while the harness toggle is off, lists nothing, and still 
   await connection.send({ ...openNew, requestId: "off", sessionId: "other" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed")).toBe(true));
   expect(events.find((event) => event.type === "request.failed")).toMatchObject({
-    requestId: "off", error: { message: expect.stringMatching(/is turned off in the Herdr plugin settings/) } });
+    requestId: "off", error: { message: expect.stringMatching(/is turned off in the Mux plugin settings/) } });
   expect(launches).toHaveLength(1);
   const listCalls = sent.filter((request) => request.method === "agent.list").length;
   await connection.send({ type: "sessions", requestId: "list", cwd: "/work" });
@@ -251,7 +251,7 @@ it("refuses to launch while the harness toggle is off, lists nothing, and still 
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.closed")).toBe(true));
 });
 
-it("keeps an open session on the Herdr socket it opened on after the target changes", async () => {
+it("keeps an open session on the backend socket it opened on after the target changes", async () => {
   let path: string | undefined;
   const { connection, events, sent } = await createRig({ companion: { ok: true }, launch: async () => launchedAgent(),
     target: { socket: (rigSocket) => path ?? rigSocket } });
@@ -261,22 +261,6 @@ it("keeps an open session on the Herdr socket it opened on after the target chan
   await connection.send({ type: "session.prompt", sessionId: "new", prompt: {
     clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Go" }] } } });
   await vi.waitFor(() => expect(sent.some((request) => request.method === "agent.prompt")).toBe(true));
-});
-
-it("refuses to reopen a conversation from another Herdr session instead of redirecting it", async () => {
-  let session: string | null = "work";
-  const { connection, events } = await createRig({ companion: { ok: true }, launch: async () => launchedAgent(),
-    target: { session: () => session } });
-  await connection.send(openNew);
-  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
-  const opened = events.find((event) => event.type === "session.opened");
-  if (!opened || opened.type !== "session.opened" || !opened.persistence) throw new Error("Missing persistence");
-  await connection.send({ type: "session.close", requestId: "close", sessionId: "new" });
-  session = null;
-  await connection.send({ type: "session.open", requestId: "reopen", sessionId: "again", config, persistence: opened.persistence, history: "replay" });
-  await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "reopen")).toBe(true));
-  expect(events.find((event) => event.type === "request.failed" && event.requestId === "reopen")).toMatchObject({
-    error: { message: expect.stringContaining('belongs to Herdr session "work", but the Herdr plugin now targets the default Herdr session') } });
 });
 
 it("fails the request on LaunchError and does not leave the session registered", async () => {

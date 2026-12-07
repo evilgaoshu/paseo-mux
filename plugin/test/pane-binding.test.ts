@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { HarnessAdapter, InputTarget, PaneObservation } from "../server/harness/types.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -16,12 +16,12 @@ const agentOf = (terminal: string, pane: string, overrides: Partial<AgentInfo> =
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0, ...overrides });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface Seen { terminalId: string; paneId: string | null; observation: PaneObservation }
 
-/** One Herdr stand-in shared by every session of a test: a mutable agent list, a pid per pane, and a screen per pane id. */
+/** One the backend stand-in shared by every session of a test: a mutable agent list, a pid per pane, and a screen per pane id. */
 function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] | "any"; binding?: "pane" | "native-ref" } = {}) {
   const screens = new Map<string, string>();
   const seen: Seen[] = [];
@@ -41,9 +41,9 @@ function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] |
   adapter.submitPrompt = async (target, text, ctx) => { targets.push(target); return submit(target, text, ctx); };
   const open = async (agent: AgentInfo, id = `s-${agent.terminal_id}`) => {
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(id, bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession(id, bindingOf(agent, adapter), {
       adapter, listAgents: async () => agents.map((candidate) => structuredClone(candidate)),
-      request: async (method, params) => {
+      request: async (method: string, params?: Record<string, unknown>) => {
         if (method === "pane.process_info") {
           const paneId = String(params?.pane_id);
           const owner = agents.find((candidate) => candidate.pane_id === paneId)!;
@@ -80,7 +80,7 @@ it("gives each of two same-cwd panes with no native session its own observation 
   rig.screens.set("pane-2", "screen of pane two");
   const first = await rig.open(agents[0]!);
   const second = await rig.open(agents[1]!);
-  const textOf = (session: HerdrHarnessSession) => session.state.snapshot?.items.map((item) => item.type === "user_message" ? item.text : "");
+  const textOf = (session: MuxHarnessSession) => session.state.snapshot?.items.map((item) => item.type === "user_message" ? item.text : "");
   expect(textOf(first.session)).toEqual(["screen of pane one"]);
   expect(textOf(second.session)).toEqual(["screen of pane two"]);
   // Every read had a validated pane id, and the observation is the session's own live view (not another pane's).
@@ -116,7 +116,7 @@ it("a pane whose terminal is gone at open time opens read-only with one notice, 
 it("submits the prompt with a null ref and the validated pane, and ignores the screen's turn state", async () => {
   const agents = [agentOf("t1", "pane-1")];
   const rig = world(agents);
-  // A one-line screen reads as an unfinished native turn in transcript mode; status mode gates on Herdr alone.
+  // A one-line screen reads as an unfinished native turn in transcript mode; status mode gates on the backend alone.
   rig.screens.set("pane-1", "a single line");
   const { session, events } = await rig.open(agents[0]!);
   expect(session.state.snapshot?.turnState).toBe("working");

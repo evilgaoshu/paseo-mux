@@ -1,5 +1,5 @@
-import type { AgentSessionRef, PaneProcessInfo } from "../../herdr/schema.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -118,7 +118,7 @@ export const codexAdapter: HarnessAdapter = {
   label: "Codex",
   settingKey: "enableCodex",
   nativeKinds: ["codex"],
-  herdrIntegration: "codex",
+  muxIntegration: "codex",
   binding: "native-ref",
   sessionRefTiming: "lazy",
   turnEvidence: "transcript",
@@ -143,7 +143,7 @@ export const codexAdapter: HarnessAdapter = {
       accepts: (kind: string | null | undefined) => kind === "codex",
     };
     try {
-      return classifyHerdrPrompt(
+      return classifyPromptDelivery(
         await request(
           "agent.prompt",
           { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -153,7 +153,7 @@ export const codexAdapter: HarnessAdapter = {
         expectation,
       );
     } catch (error) {
-      return classifyHerdrPrompt(undefined, error, expectation);
+      return classifyPromptDelivery(undefined, error, expectation);
     }
   },
   interruptKeys: ["esc"],
@@ -162,5 +162,5 @@ export const codexAdapter: HarnessAdapter = {
   imagePasteMode: "bracketed-each",
   ...createTuiApprovalSupport({ label: "Codex" }),
   isOccupant: isCodexProcess,
-  blockedHint: "Codex needs approval in the terminal — run: herdr agent attach <target>",
+  blockedHint: "Codex needs approval in the terminal — run: <attach command>",
 };

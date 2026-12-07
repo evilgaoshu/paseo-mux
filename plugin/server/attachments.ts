@@ -1,3 +1,4 @@
+import { STATE_DIR_NAME } from "../shared/persisted-names.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -37,14 +38,14 @@ function expandTilde(value: string, home: string): string {
   return value;
 }
 
-/** Resolve `~/.local/state/paseo4herdr/attachments` (respecting `XDG_STATE_HOME`). */
+/** Resolve `~/.local/state/paseo-mux/attachments` (respecting `XDG_STATE_HOME`). */
 export function attachmentsDir(options: AttachmentStoreOptions = {}): string {
   if (options.dir) return options.dir;
   const env = options.env ?? process.env;
   const home = options.home ?? os.homedir();
   const configured = typeof env.XDG_STATE_HOME === "string" ? env.XDG_STATE_HOME.trim() : "";
   const xdgState = configured ? path.resolve(home, expandTilde(configured, home)) : path.join(home, ".local", "state");
-  return path.join(xdgState, "paseo4herdr", "attachments");
+  return path.join(xdgState, STATE_DIR_NAME, "attachments");
 }
 
 function decodeImagePart(part: ImageAttachmentInput): { ext: string; bytes: Buffer } {

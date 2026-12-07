@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -16,7 +16,7 @@ const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", 
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 const turns = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.turn" ? [e.state] : []);
@@ -31,7 +31,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
   const events: ProviderEvent[] = [];
   let release!: () => void;
   let gate: Promise<void> | null = null;
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -41,7 +41,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
         gate = null;
         if (held) {
           await held;
-          throw new HerdrError("agent_not_ready", "Agent is busy");
+          throw new BackendError("agent_not_ready", "Agent is busy");
         }
       }
       return { type: "agent_prompted", agent };
@@ -71,7 +71,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
   expect(session.state.tracker.activeTurn).toBeNull();
   expect(session.state.workingSeen).toBe(false);
 
-  // The next Paseo turn ends in the transcript before Herdr reports working; Herdr's late `working` is then an echo.
+  // The next Paseo turn ends in the transcript before the backend reports working; the backend's late `working` is then an echo.
   await session.prompt(prompt("p2", "again"));
   store.append({ id: "u2", kind: "user", text: "again" });
   store.append({ id: "a2", kind: "assistant", text: "done fast" });
@@ -92,8 +92,8 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
 
 /**
  * F1: an uncertain delivery that saw `working`, then settled idle ("did not reach the agent"), leaves `workingSeen`
- * set. The next Paseo turn is reserved with that stale flag, so a fast Stop (native end before Herdr's `working`)
- * does not arm the late-`working` guard and Herdr's echo opens a phantom turn that never ends.
+ * set. The next Paseo turn is reserved with that stale flag, so a fast Stop (native end before the backend's `working`)
+ * does not arm the late-`working` guard and the backend's echo opens a phantom turn that never ends.
  */
 it("a working flag left by an uncertain delivery that settled idle does not leak into the next fast Paseo turn (F1)", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -104,12 +104,12 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     const adapter = makeFakeAdapter(store);
     const events: ProviderEvent[] = [];
     let stall = true;
-    const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
       adapter, listAgents: async () => [structuredClone(agent)],
       request: async (method) => {
         if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
           foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
-        if (method === "agent.prompt" && stall) { stall = false; throw new HerdrError("agent_prompt_stalled", "stall"); }
+        if (method === "agent.prompt" && stall) { stall = false; throw new BackendError("agent_prompt_stalled", "stall"); }
         return { type: "agent_prompted", agent };
       },
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -124,7 +124,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     agent.agent_status = "working";
     await session.live.reconcile();
     expect(session.state.workingSeen).toBe(true);
-    // Herdr goes idle with no transcript entry for our text: after the idle hold the reservation settles as failed.
+    // The backend goes idle with no transcript entry for our text: after the idle hold the reservation settles as failed.
     agent.agent_status = "idle";
     await session.live.reconcile();
     vi.setSystemTime(Date.now() + 16_000);
@@ -136,7 +136,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     await session.prompt(prompt("p2", "again"));
     expect(results(events)).toEqual(["p1:turn", "p2:turn"]);
     expect(session.state.workingSeen).toBe(false);
-    // That turn ends fast in the transcript; Herdr's late `working` is an echo, not a new turn.
+    // That turn ends fast in the transcript; the backend's late `working` is an echo, not a new turn.
     store.append({ id: "u2", kind: "user", text: "again" });
     store.append({ id: "a2", kind: "assistant", text: "done fast" });
     await session.live.reconcile();

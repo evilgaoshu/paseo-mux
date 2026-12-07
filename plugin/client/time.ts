@@ -1,7 +1,7 @@
-import type { HerdrAgentStatus, OverviewAgent } from "../shared/rpc.js";
+import type { PaneAgentStatus, OverviewAgent } from "../shared/rpc.js";
 
 /**
- * Pure time formatting and prompt-cache classification for the Herdr screen (no React, no clock reads: every function takes
+ * Pure time formatting and prompt-cache classification for the Mux screen (no React, no clock reads: every function takes
  * `nowMs`). A missing time is null and shows as nothing; nothing here invents one.
  */
 
@@ -37,7 +37,7 @@ export function agoText(iso: string | null, nowMs: number, seconds = true): stri
 }
 
 /**
- * How long an agent has been in its state. Never shows seconds (the plugin samples Herdr, so the time is only good to the
+ * How long an agent has been in its state. Never shows seconds (the plugin samples the backend, so the time is only good to the
  * poll interval). A time that is only a lower bound (the plugin started watching then) reads `≥ 52m`; under a minute either way it reads `<1m`.
  */
 export function stateDurationText(iso: string | null, exact: boolean, nowMs: number): string | null {
@@ -104,7 +104,7 @@ export const coolingThresholdSec = (cache: CacheFacts): number => (cache.ttlSec 
  * Where an Anthropic prompt cache stands. Null cache (any other or unknown model) is hidden: the row shows nothing.
  * A working agent is using its cache.
  */
-export function classifyCache(cache: OverviewAgent["cache"], status: HerdrAgentStatus, nowMs: number): CacheState {
+export function classifyCache(cache: OverviewAgent["cache"], status: PaneAgentStatus, nowMs: number): CacheState {
   if (!cache) return { kind: "hidden" };
   if (status === "working") return { kind: "in-use" };
   const coldAt = cacheColdAtMs(cache);
@@ -161,7 +161,7 @@ export function spoken(totalSeconds: number): string {
 }
 
 /** A blocked agent whose cache is about to go cold: the one case that gets a warning tone on phones too. */
-export function isCacheAlert(state: CacheState, status: HerdrAgentStatus): boolean {
+export function isCacheAlert(state: CacheState, status: PaneAgentStatus): boolean {
   return status === "blocked" && state.kind === "cooling";
 }
 

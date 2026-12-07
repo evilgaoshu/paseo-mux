@@ -1,18 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
-import { attachCommand, paneReadCommand } from "../server/herdr-commands.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const launched = (overrides: Partial<LaunchResult> = {}): LaunchResult => ({
-  agentName: "paseo-abc123", terminalId: "terminal", paneId: "pane", tabId: "t", workspaceId: "w",
+  agentName: "paseo-abc123", terminalId: "hc:t1", paneId: "pane", tabId: "t", workspaceId: "w",
   createdWorkspace: false, cwd: "/work", sessionRef: { kind: "id", value: "fake-session-1" }, ...overrides,
 });
 function makeAgent(sessionRef: { kind: "id" | "path"; value: string } | null = { kind: "id", value: "fake-session-1" }): AgentInfo {
-  return { terminal_id: "terminal", pane_id: "pane", agent: "fake", name: "paseo-abc123", agent_status: "idle",
+  return { terminal_id: "hc:t1", pane_id: "pane", agent: "fake", name: "paseo-abc123", agent_status: "idle",
     ...(sessionRef ? { agent_session: { source: "herdr:fake", agent: "fake", ...sessionRef } } : {}),
     workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false,
     state_labels: {}, tokens: {}, launch_pending: false, interactive_ready: true,
@@ -21,16 +20,15 @@ function makeAgent(sessionRef: { kind: "id" | "path"; value: string } | null = {
 const prompt = (id: string): ProviderPrompt => ({ clientMessageId: id, delivery: "auto",
   input: { type: "message", content: [{ type: "text", text: "hello" }] } });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
-function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo; herdrSession?: string | null } = {}) {
+function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo } = {}) {
   const agent = options.agent ?? makeAgent();
   const adapter = makeFakeAdapter(new FakeTranscript());
   const events: ProviderEvent[] = [];
   const delivered: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  const herdrSession = options.herdrSession ?? null;
-  const session = new HerdrHarnessSession("created", pendingBinding(adapter, herdrSession, config.cwd), {
+  const session = new MuxHarnessSession("created", pendingBinding(adapter, config.cwd), {
     adapter, listAgents: async () => [agent],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
@@ -40,8 +38,7 @@ function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo; her
     },
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(ProviderEventSchema.parse(event)),
-    getHerdrSession: () => herdrSession,
-    launch: options.launch ?? (async () => launched()),
+        launch: options.launch ?? (async () => launched()),
   });
   sessions.push(session);
   return { session, events, delivered, agent };
@@ -53,13 +50,12 @@ it("creates: opened carries launch identity, ready, one attach notice, then prom
   await session.create(config, "replay", "req");
   const opened = events.find((event) => event.type === "session.opened");
   expect(opened).toMatchObject({ requestId: "req", title: "paseo-abc123", cwd: "/work", persistence: { data: {
-    terminalId: "terminal", agentName: "paseo-abc123", sessionRef: { kind: "id", value: "fake-session-1" }, harness: "fake" } } });
+    terminalId: "hc:t1", agentName: "paseo-abc123", sessionRef: { kind: "id", value: "fake-session-1" }, harness: "fake" } } });
   // validateAgent persists the captured occupant identity between opened and ready.
   expect(events.map((event) => event.type)).toEqual(["session.opened", "session.persistence", "session.ready", "session.notice"]);
   expect(notices(events)).toHaveLength(1);
   expect(notices(events)[0]).toMatchObject({ notice: { id: "attach", severity: "info",
-    description: expect.stringContaining("herdr agent attach paseo-abc123") } });
-  expect(JSON.stringify(notices(events))).not.toContain("--session");
+    description: expect.stringContaining("Attach from a terminal with: herdr-core attach t1") } });
   expect(session.state.outcome).toBe("active");
   await session.live.reconcile();
   await session.prompt(prompt("first"));
@@ -67,12 +63,10 @@ it("creates: opened carries launch identity, ready, one attach notice, then prom
   expect(events.filter((event) => event.type === "session.prompt_result" && event.result.type === "failed")).toEqual([]);
 });
 
-it("adds the --session hint only when the Herdr session is named", async () => {
-  const { session, events } = setup({ herdrSession: "my session" });
+it("leaves the attach command out for a terminal no current backend owns", async () => {
+  const { session, events } = setup({ launch: async () => launched({ terminalId: "t-legacy" }), agent: { ...makeAgent(), terminal_id: "t-legacy" } });
   await session.create(config, "skip", "req");
-  expect(notices(events)[0]).toMatchObject({ notice: { description: expect.stringContaining("herdr --session 'my session' agent attach paseo-abc123") } });
-  expect(events.find((event) => event.type === "session.opened")).toMatchObject({
-    persistence: { data: { herdrSession: "my session" } } });
+  expect(notices(events)[0]!.notice.description).not.toMatch(/Attach from a terminal|herdr agent attach/);
 });
 
 it("a launch that reports no session ref stays running but read-only, and says how to attach", async () => {
@@ -82,7 +76,7 @@ it("a launch that reports no session ref stays running but read-only, and says h
   expect(events.some((event) => event.type === "session.ready")).toBe(true);
   expect(session.state.outcome).toBe("readonly");
   expect(notices(events).map((event) => event.notice.id)).toEqual(["history-or-agent-unavailable", "attach"]);
-  expect(notices(events)[1]).toMatchObject({ notice: { description: expect.stringMatching(/attach paseo-abc123.*read-only/) } });
+  expect(notices(events)[1]).toMatchObject({ notice: { description: expect.stringMatching(/herdr-core attach t1.*read-only/) } });
   await session.prompt(prompt("blocked"));
   expect(delivered).toEqual([]);
 });
@@ -91,7 +85,7 @@ it("an open failure after a successful launch fails the request but says where t
   const { session, events } = setup();
   vi.spyOn(session.adapter, "resolveTranscript").mockRejectedValue(new Error("transcript index unreadable"));
   await expect(session.create(config, "replay", "req")).rejects.toThrow(
-    "transcript index unreadable. The agent keeps running in Herdr; attach with: herdr agent attach paseo-abc123");
+    "transcript index unreadable. The agent keeps running in its terminal; attach with: herdr-core attach t1");
   expect(notices(events)).toEqual([]);
 });
 
@@ -127,19 +121,11 @@ it("close during launch with a launcher that rejects on abort stays quiet", asyn
 
 it("refuses to create when no launcher is wired", async () => {
   const { session } = setup();
-  const bare = new HerdrHarnessSession("x", pendingBinding(session.adapter, null, "/work"), { ...session.deps, launch: undefined });
+  const bare = new MuxHarnessSession("x", pendingBinding(session.adapter, "/work"), { ...session.deps, launch: undefined });
   await expect(bare.create(config, "skip")).rejects.toThrow(/not supported/);
 });
 
-it("builds attach and pane-read commands with the session flag only for named sessions", () => {
-  expect(attachCommand(null, "paseo-abc123")).toBe("herdr agent attach paseo-abc123");
-  expect(attachCommand("paseo-spike-e", "paseo-abc123")).toBe("herdr --session paseo-spike-e agent attach paseo-abc123");
-  expect(attachCommand("my session", "a'b")).toBe("herdr --session 'my session' agent attach 'a'\\''b'");
-  expect(paneReadCommand(null, "p1")).toBe("herdr pane read p1");
-  expect(paneReadCommand("paseo-spike-e", "p1")).toBe("herdr --session paseo-spike-e pane read p1");
-});
-
 it("surfaces an unreachable launch failure as the create error message", async () => {
-  const { session } = setup({ launch: async () => { throw new LaunchError("Herdr became unreachable during launch; the agent was probably stopped with it", "unreachable"); } });
-  await expect(session.create(config, "replay", "req")).rejects.toThrow("Herdr became unreachable during launch");
+  const { session } = setup({ launch: async () => { throw new LaunchError("The terminal backend became unreachable during launch; the agent was probably stopped with it", "unreachable"); } });
+  await expect(session.create(config, "replay", "req")).rejects.toThrow("The terminal backend became unreachable during launch");
 });

@@ -1,16 +1,15 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
-import { createHerdrProvider } from "./server/provider.js";
+import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
-import { resolveTarget } from "./server/herdr/target.js";
 import { createCompositeBackend } from "./server/backend/composite.js";
 import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./server/herdr-core/client.js";
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
 import { createTmuxClient, tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost } from "./server/host.js";
-import { herdrDensitySettings, herdrNoticeSettings, herdrSettings, herdrViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
+import { muxDensitySettings, muxNoticeSettings, muxSettings, muxViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { createShellEpochCache } from "./server/shell-epoch-cache.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 
@@ -20,10 +19,10 @@ const STATE_POLL_MS = 5000;
 const MULTI_BACKEND_SCOPE = "multi-backend";
 
 export default function contribute(server: PluginServerContext) {
-  const settings = server.registerSettings(herdrSettings);
-  server.registerSettings(herdrViewSettings);
-  server.registerSettings(herdrDensitySettings);
-  server.registerSettings(herdrNoticeSettings);
+  const settings = server.registerSettings(muxSettings);
+  server.registerSettings(muxViewSettings);
+  server.registerSettings(muxDensitySettings);
+  server.registerSettings(muxNoticeSettings);
   const env = process.env;
   // Adapter routing (F3): one resolver over every registered adapter, shared by providers and RPCs.
   const resolver = createResolver(harnesses);
@@ -61,11 +60,9 @@ export default function contribute(server: PluginServerContext) {
     });
     return cachedRexClient;
   };
-  const readTarget = async () => {
+  const readBackendSettings = async () => {
     const values = await readSettings();
-    const resolved = resolveTarget({ herdrSocketPath: "", herdrSession: "" }, env);
     return {
-      target: { ...resolved, herdrSession: null, autoStart: false, autoStartDisabledReason: null },
       piEnabled: values.enablePi,
       backendMode: values.backendMode,
       herdrCoreSocketPath: values.herdrCoreSocketPath,
@@ -75,7 +72,7 @@ export default function contribute(server: PluginServerContext) {
   };
   const socketPath = async () => MULTI_BACKEND_SCOPE;
   const createClient = async () => {
-    const { backendMode, herdrCoreSocketPath, rexBin } = await readTarget();
+    const { backendMode, herdrCoreSocketPath, rexBin } = await readBackendSettings();
     const useHerdrCore = backendMode === "auto" || backendMode === "herdr-core";
     const useRex = backendMode === "auto" || backendMode === "rex";
     const useTmux = backendMode === "auto" || backendMode === "tmux";
@@ -95,10 +92,9 @@ export default function contribute(server: PluginServerContext) {
     server.on(name, (_event, context) => { host.capture(context.paseo); });
   }
   for (const adapter of harnesses) {
-    server.registerProvider(createHerdrProvider(adapter, socketPath, {
+    server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,
       ignoreDraftControlsProbe: true,
-      getHerdrSession: () => null,
       isEnabled: async () => harnessEnabled(await readSettings(), adapter.id),
       shellEpoch: shellGate.read,
       shellEpochNow: shellGate.now,
@@ -110,9 +106,8 @@ export default function contribute(server: PluginServerContext) {
   }
   const stopRpcs = registerManagementRpcs(server, {
     statePollMs: STATE_POLL_MS,
-    readTarget,
+    readSettings: readBackendSettings,
     shellEpoch: shellGate.read,
-    ensureReady: async (target) => ({ target, version: "multi-backend", autoStarted: false }),
     herdrCoreClient: async () => herdrCoreFor((await readSettings()).herdrCoreSocketPath),
     hcAttachArgs,
     rexClient: async () => rexFor((await readSettings()).rexBin),

@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { bindingOf } from "../server/binding.js";
-import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -73,7 +73,7 @@ describe("prompt.steer", () => {
     };
 
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s-steer", bindingOf(currentAgent, adapter, null), {
+    const session = new MuxHarnessSession("s-steer", bindingOf(currentAgent, adapter), {
       adapter,
       listAgents: async () => [currentAgent],
       request: async (method) => {

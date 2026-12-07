@@ -1,19 +1,19 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createHerdrProvider } from "../server/provider.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
-import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
+import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { ModelCache } from "../server/config.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, TranscriptSnapshot, TranscriptUsage } from "../server/harness/types.js";
 import { observePiBranch, parsePiTranscript, piModelContextWindow } from "../server/harness/pi/transcript.js";
 import { listPiCommands } from "../server/harness/pi/commands.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const baseConfig: ProviderSessionConfig = {
   cwd: "/work",
@@ -24,7 +24,7 @@ const baseConfig: ProviderSessionConfig = {
 };
 
 const connections: ProviderConnection[] = [];
-const servers: FakeHerdr[] = [];
+const servers: FakeBackend[] = [];
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -82,7 +82,7 @@ function withUsage(adapter: HarnessAdapter, getUsage: () => TranscriptUsage | un
 
 describe("session.usage, session.metrics, read-only session.config, and prompt.command", () => {
   it("emits deduped session.usage, negotiated session.metrics, read-only session.config, and session.commands on open and updates", async () => {
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     servers.push(fake);
     const agent = makeAgent();
     fake.reply("agent.list", { type: "agent_list", agents: [agent] });
@@ -127,7 +127,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
       expect.arrayContaining(["session.metrics", "prompt.command"]),
     );
 
-    const provider = createHerdrProvider(adapter, async () => fake.socketPath, { getHerdrSession: () => "work" });
+    const provider = createSocketProvider(adapter, async () => fake.socketPath);
     const connection = await provider.connect({
       versions: [1],
       capabilities: ["session.list", "session.persistence", "prompt.message", "prompt.command", "session.metrics"],
@@ -144,7 +144,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
       sessionId: "s1",
       history: "replay",
       config: baseConfig,
-      persistence: persistenceOf(bindingOf(agent, adapter, "work")),
+      persistence: persistenceOf(bindingOf(agent, adapter)),
     });
     await vi.waitFor(() => {
       expect(rawEvents.some((e) => e.type === "session.ready")).toBe(true);
@@ -228,7 +228,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
     const events: ProviderEvent[] = [];
     const adapter = withUsage(makeFakeAdapter(transcript), () => usage);
     const agent = makeAgent();
-    const session = new HerdrHarnessSession("s-cache", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s-cache", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
       request: async (method) => {

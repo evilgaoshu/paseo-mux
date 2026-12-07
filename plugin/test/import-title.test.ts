@@ -3,14 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { discoverSessions } from "../server/discovery.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import type { HarnessAdapter, HerdrRequestFn } from "../server/harness/types.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { HarnessAdapter, BackendRequestFn } from "../server/harness/types.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
 
 const pane = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
@@ -18,14 +18,14 @@ const pane = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: true, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0, ...overrides });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) session.close();
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-const request: HerdrRequestFn = async (method) => {
+const request: BackendRequestFn = async (method) => {
   if (method === "pane.read") return { type: "pane_read", read: { pane_id: "w3N:p1", text: "$ " } };
   if (method === "pane.process_info") {
     return { type: "pane_process_info", process_info: { pane_id: "w3N:p1", shell_pid: 100, foreground_process_group_id: 200, tty: "/dev/ttys001",
@@ -37,7 +37,7 @@ const request: HerdrRequestFn = async (method) => {
 /** Open `binding` the way Paseo does and return the events up to the open. */
 async function open(adapter: HarnessAdapter, binding: Binding, agents: AgentInfo[], history: "replay" | "skip" | "replay-live" = "replay") {
   const events: ProviderEvent[] = [];
-  const session = new HerdrHarnessSession("s", parseBinding(persistenceOf(binding), adapter), {
+  const session = new MuxHarnessSession("s", parseBinding(persistenceOf(binding), adapter), {
     adapter,
     listAgents: async () => agents,
     request,
@@ -54,12 +54,12 @@ async function open(adapter: HarnessAdapter, binding: Binding, agents: AgentInfo
 const userRows = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "timeline.item" && e.item.type === "user_message" ? [e.item.text] : []);
 /** What Paseo shows on the tab: the first line of the first user message in the replayed history. */
 const tabTitle = (events: ProviderEvent[]) => userRows(events)[0]?.split("\n")[0];
-const NOTE = "(Title added by the Herdr plugin on import. Nothing was sent to the pane.)";
+const NOTE = "(Title added by the Mux plugin on import. Nothing was sent to the pane.)";
 
-describe("herdr-generic import title", () => {
+describe("mux-generic import title", () => {
   it("names an agent pane after its terminal title, after session.opened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    const events = await open(genericAdapter, bindingOf(agent, genericAdapter, null), [agent]);
+    const events = await open(genericAdapter, bindingOf(agent, genericAdapter), [agent]);
     expect(userRows(events)).toEqual([`Pong reply request\n${NOTE}`]);
     const opened = events.findIndex((e) => e.type === "session.opened");
     const row = events.findIndex((e) => e.type === "timeline.item" && e.item.type === "user_message");
@@ -78,15 +78,15 @@ describe("herdr-generic import title", () => {
 
   it("names a plain shell pane after its agent name or pane, never its live terminal title", async () => {
     const titled = pane({ agent: null, agent_status: "unknown", terminal_title: "mysql -pSecret", terminal_title_stripped: "mysql -pSecret" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter, null), [titled]))).toBe("Generic · pane w3N:p1");
+    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter), [titled]))).toBe("Generic · pane w3N:p1");
     const named = pane({ agent: null, agent_status: "unknown", name: "dev-shell", terminal_title: "curl -H 'Authorization: Bearer x'" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(named, genericAdapter, null), [named]))).toBe("dev-shell");
+    expect(tabTitle(await open(genericAdapter, bindingOf(named, genericAdapter), [named]))).toBe("dev-shell");
     const bare = pane({ agent: null, agent_status: "unknown" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter, null), [bare]))).toBe("Generic · pane w3N:p1");
+    expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter), [bare]))).toBe("Generic · pane w3N:p1");
   });
 
   it("still names a chat whose pane is gone, and does not re-emit the title row on a later resume without an occupant", async () => {
-    const events = await open(genericAdapter, bindingOf(pane(), genericAdapter, null), []);
+    const events = await open(genericAdapter, bindingOf(pane(), genericAdapter), []);
     expect(tabTitle(events)).toBe("Generic agent");
     const opened = events.find((e) => e.type === "session.opened");
     expect(opened?.type).toBe("session.opened");
@@ -97,7 +97,7 @@ describe("herdr-generic import title", () => {
     // Resuming with the persisted binding must not re-emit the synthetic title row or query listAgents for it.
     let listCalls = 0;
     const resumeEvents: ProviderEvent[] = [];
-    const resumed = new HerdrHarnessSession("s2", persisted, {
+    const resumed = new MuxHarnessSession("s2", persisted, {
       adapter: genericAdapter,
       listAgents: async () => { listCalls += 1; return []; },
       request,
@@ -114,22 +114,22 @@ describe("herdr-generic import title", () => {
 
   it.each(["skip", "replay-live"] as const)("adds no row when history is %s (create, bind)", async (history) => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    expect(userRows(await open(genericAdapter, bindingOf(agent, genericAdapter, null), [agent], history))).toEqual([]);
+    expect(userRows(await open(genericAdapter, bindingOf(agent, genericAdapter), [agent], history))).toEqual([]);
   });
 
   it("adds no row when a conversation that already has an occupant is reopened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    const binding: Binding = { ...bindingOf(agent, genericAdapter, null), occupant: { pid: 200, tty: "/dev/ttys001", instanceId: "i" } };
+    const binding: Binding = { ...bindingOf(agent, genericAdapter), occupant: { pid: 200, tty: "/dev/ttys001", instanceId: "i" } };
     expect(userRows(await open(genericAdapter, binding, [agent]))).toEqual([]);
   });
 });
 
-describe("herdr-pi import title", () => {
+describe("mux-pi import title", () => {
   const timestamp = "2026-11-01T00:00:00.000Z";
   const title = { type: "session_info", id: "title", parentId: null, timestamp, name: "Fix the tests" };
 
   async function piWith(entries: object[]) {
-    const dir = await mkdtemp(join(tmpdir(), "herdr-title-"));
+    const dir = await mkdtemp(join(tmpdir(), "mux-title-"));
     dirs.push(dir);
     const path = join(await realpath(dir), "session.jsonl");
     const rows = [{ type: "session", version: 3, id: "pi-session", cwd: "/work", timestamp }, ...entries];
@@ -142,13 +142,13 @@ describe("herdr-pi import title", () => {
 
   it("titles an empty conversation from the transcript title", async () => {
     const { adapter, agent } = await piWith([title]);
-    const events = await open(adapter, bindingOf(agent, adapter, null), [agent]);
+    const events = await open(adapter, bindingOf(agent, adapter), [agent]);
     expect(userRows(events)).toEqual([`Fix the tests\n${NOTE}`]);
   });
 
   it("titles an empty, untitled conversation from its pane", async () => {
     const { adapter, agent } = await piWith([]);
-    expect(tabTitle(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toBe("Pi · pane w3N:p1");
+    expect(tabTitle(await open(adapter, bindingOf(agent, adapter), [agent]))).toBe("Pi · pane w3N:p1");
   });
 
   it("adds no row when the history has a user message: Paseo titles the chat from it", async () => {
@@ -156,7 +156,7 @@ describe("herdr-pi import title", () => {
       title,
       { type: "message", id: "a", parentId: title.id, timestamp, message: { role: "user", content: [{ type: "text", text: "make the tests pass" }] } },
     ]);
-    expect(userRows(await open(adapter, bindingOf(agent, adapter, null), [agent]))).toEqual(["make the tests pass"]);
+    expect(userRows(await open(adapter, bindingOf(agent, adapter), [agent]))).toEqual(["make the tests pass"]);
   });
 });
 

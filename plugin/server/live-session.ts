@@ -1,6 +1,6 @@
-import type { HerdrSubscription, SubscriptionEventEnvelope } from "./herdr/client.js";
+import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import { diffTimeline, hashItem } from "./timeline.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 
 /**
@@ -39,7 +39,7 @@ export class LiveSession {
   private activeCompletionBaseline: number | null = null;
   private readonly forks: ForkWatcher;
 
-  constructor(private readonly session: HerdrHarnessSession) {
+  constructor(private readonly session: MuxHarnessSession) {
     this.forks = new ForkWatcher(session);
     // The session constructs the tracker before it is wired here; pin the adapter's evidence mode onto it.
     if (session.adapter.turnEvidence === "status") session.state.tracker.adoptEvidenceMode("status");
@@ -90,7 +90,7 @@ export class LiveSession {
     const abort = () => controller.abort();
     session.signal.addEventListener("abort", abort, { once: true });
     void (async () => {
-      let handle: HerdrSubscription | null = null;
+      let handle: BackendSubscription | null = null;
       try {
         handle = await session.deps.subscribe([
           { type: "pane.agent_status_changed", pane_id: paneId },
@@ -173,7 +173,7 @@ export class LiveSession {
         if (!agent || !session.current(generation)) return;
         const state = session.state;
         if (this.statusEvidence) {
-          // Status evidence: the tracker owns turn starts and ends from Herdr's counters alone; the transcript
+          // Status evidence: the tracker owns turn starts and ends from the backend's counters alone; the transcript
           // echo bookkeeping (turn baseline, staleWorking, workingSeen) below is transcript-mode machinery.
           state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
         } else {
@@ -298,7 +298,7 @@ export class LiveSession {
   }
 
   /**
-   * A Stop that lands before the harness records the prompt leaves no transcript trace, so only Herdr's idle status plus
+   * A Stop that lands before the harness records the prompt leaves no transcript trace, so only the backend's idle status plus
    * the missing user entry can end the turn (see TurnTracker.observeEarlyAbort).
    */
   private checkEarlyAbort(generation: number): void {
@@ -317,7 +317,7 @@ export class LiveSession {
       state.pending = null;
       state.workingSeen = false;
       state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
-      // A late Herdr `working` for the aborted turn must not open a phantom turn that can never end.
+      // A late the backend `working` for the aborted turn must not open a phantom turn that can never end.
       state.staleWorking = { endId: state.snapshot?.lastTurnEndId, echoed: false };
       void session.discardRestoredPrompt(pending.text, generation);
     }
@@ -356,7 +356,7 @@ export class LiveSession {
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
     const previous = state.snapshot;
     if (previous && !snapshot.extendsPrevious(previous)) {
-      session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Herdr provider to import the current conversation separately; do not use the native provider on the same file.");
+      session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.");
       return;
     }
     const oldUserIds = new Set(previous?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);

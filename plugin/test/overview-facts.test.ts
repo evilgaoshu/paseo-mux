@@ -1,35 +1,34 @@
+import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
-import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { muxOverviewRpc } from "../shared/rpc.js";
+import { FakeBackend } from "./fake-backend.js";
 
-let fake: FakeHerdr;
+let fake: FakeBackend;
 let dir: string;
 const stops: (() => void)[] = [];
-beforeEach(async () => { fake = await FakeHerdr.create(); dir = await mkdtemp(join(tmpdir(), "facts-test-")); });
+beforeEach(async () => { fake = await FakeBackend.create(); dir = await mkdtemp(join(tmpdir(), "facts-test-")); });
 afterEach(async () => { for (const stop of stops.splice(0)) stop(); await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
 type Handler = (input: unknown, ctx: unknown) => Promise<unknown> | unknown;
-function setup(overrides: Partial<ManagementDeps> = {}) {
+function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
-  const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: false, autoStartDisabledReason: null };
-  const stop = registerManagementRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
-    readTarget: async () => ({ target, piEnabled: true }),
-    ensureReady: async (x) => ({ target: x, version: "0.9.3", autoStarted: false }),
+  const stop = registerSocketRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
+    socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+    connect: async () => ({ version: "0.9.3" }),
     harnesses: [piAdapter],
     sessionRoots: () => [dir],
-    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
+    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
     ...overrides,
   });
   stops.push(stop);
   const overview = async (paseo: unknown = noChats) => {
-    const result = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, { paseo }));
+    const result = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo }));
     return result;
   };
   return { overview, stop };
@@ -68,7 +67,7 @@ describe("panes with no agent", () => {
     const transcripts = new TranscriptSummaryCache();
     const readWithin = transcripts.readWithin.bind(transcripts);
     transcripts.readWithin = (path, ...rest) => { reads.push(path); return readWithin(path, ...rest); };
-    const { overview } = setup({ harnesses: [piAdapter, genericAdapter], transcripts, findHerdr: async () => "/usr/bin/herdr", env: { HOME: "/home/u", PATH: "/bin" } });
+    const { overview } = setup({ harnesses: [piAdapter, genericAdapter], transcripts, env: { HOME: "/home/u", PATH: "/bin" } });
     const rows = agents(await overview());
     expect(rows.map((row) => row.paneId)).toEqual(["p1", "p2"]);
     const [first, shell] = rows;
@@ -77,7 +76,8 @@ describe("panes with no agent", () => {
       plain: true, status: "unknown", kind: null, harness: null, program: "zsh", isShell: true, canRestart: false, inputReady: null,
       lastActivityAt: null, lastActivitySource: null, stateChangedAt: null, sessionStartedAt: null, model: null, cache: null, paseoAgentId: null,
     });
-    expect(shell!.attachCommand).toBe("herdr --session work terminal attach t-p2");
+    // The fake backend's ids belong to no current backend CLI.
+    expect(shell!.attachCommand).toBe("");
     expect(reads).toEqual([]);
   });
 
@@ -101,7 +101,7 @@ describe("panes with no agent", () => {
 });
 
 describe("overview facts", () => {
-  it("numbers panes within their tab (Herdr's own number when it sends one) and sends the daemon clock", async () => {
+  it("numbers panes within their tab (the backend's own number when it sends one) and sends the daemon clock", async () => {
     seed([pane("p1"), pane("p2", { number: 5 }), pane("p3")], [agent("p1"), agent("p2"), agent("p3")]);
     const { overview } = setup({ now: () => Date.parse("2026-11-12T12:00:00Z") });
     const result = await overview();

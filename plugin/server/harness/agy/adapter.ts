@@ -1,5 +1,5 @@
-import type { AgentSessionRef, PaneProcessInfo } from "../../herdr/schema.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -38,7 +38,7 @@ export function isAgyProcess(proc: PaneProcessInfo): boolean {
   if (!leader) return false;
   const names = [programName(leader.name), programName(leader.argv0), programName(leader.argv?.[0])];
   if (!names.some((name) => AGY_BINARY_NAMES.has(name))) return false;
-  // Exclude headless ACP mode from being treated as an interactive Herdr TUI pane.
+  // Exclude headless ACP mode from being treated as an interactive the backend TUI pane.
   const firstSubcommand = leader.argv?.slice(1).find((arg) => !arg.startsWith("-"));
   if (firstSubcommand === "acp") return false;
   return true;
@@ -95,7 +95,7 @@ export const agyAdapter: HarnessAdapter = {
   label: "Antigravity",
   settingKey: "enableAgy",
   nativeKinds: ["agy"],
-  herdrIntegration: "antigravity-cli",
+  muxIntegration: "antigravity-cli",
   binding: "native-ref",
   sessionRefTiming: "lazy",
   turnEvidence: "transcript",
@@ -134,7 +134,7 @@ export const agyAdapter: HarnessAdapter = {
       accepts: (kind: string | null | undefined) => kind === "agy",
     };
     try {
-      return classifyHerdrPrompt(
+      return classifyPromptDelivery(
         await request(
           "agent.prompt",
           { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -144,7 +144,7 @@ export const agyAdapter: HarnessAdapter = {
         expectation,
       );
     } catch (error) {
-      return classifyHerdrPrompt(undefined, error, expectation);
+      return classifyPromptDelivery(undefined, error, expectation);
     }
   },
   interruptKeys: ["esc"],
@@ -156,5 +156,5 @@ export const agyAdapter: HarnessAdapter = {
   quotaEmptyHint: "Tap Quota pill to refresh",
   ...createTuiApprovalSupport({ label: "Antigravity" }),
   isOccupant: isAgyProcess,
-  blockedHint: "Antigravity needs attention in its terminal — run: herdr agent attach <target>",
+  blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
 };

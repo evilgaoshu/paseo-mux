@@ -4,8 +4,9 @@ import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FakeHerdr, type FakeHandler, type FakeRequest } from "./fake-herdr.js";
-import { HerdrClient, checkHerdrStatus, type SubscriptionEventEnvelope, type HerdrSubscription } from "../server/herdr/client.js";
+import { FakeBackend, type FakeHandler, type FakeRequest } from "./fake-backend.js";
+import { SocketBackendClient } from "./support/socket-backend-client.js";
+import { type SubscriptionEventEnvelope, type BackendSubscription } from "../server/backend/types.js";
 
 const AGENT = {
   terminal_id: "term-1",
@@ -32,8 +33,8 @@ const AGENT = {
   revision: 0,
 };
 
-let fake: FakeHerdr | undefined;
-const subscriptions = new Set<HerdrSubscription>();
+let fake: FakeBackend | undefined;
+const subscriptions = new Set<BackendSubscription>();
 const closeServers: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const sub of subscriptions) sub.close();
@@ -45,7 +46,7 @@ afterEach(async () => {
   await Promise.all(closeServers.splice(0).map((close) => close()));
 });
 
-function subscribe(client: HerdrClient, ...args: Parameters<HerdrClient["subscribe"]>) {
+function subscribe(client: SocketBackendClient, ...args: Parameters<SocketBackendClient["subscribe"]>) {
   const sub = client.subscribe(...args);
   subscriptions.add(sub);
   return sub;
@@ -61,7 +62,7 @@ async function nextContent(iterator: AsyncIterator<SubscriptionEventEnvelope>) {
 
 /** Real Unix socket with explicit acknowledgement control for lifecycle tests. */
 async function socketServer(handle: FakeHandler) {
-  const directory = await mkdtemp(join(tmpdir(), "herdr-observer-"));
+  const directory = await mkdtemp(join(tmpdir(), "mux-observer-"));
   const socketPath = join(directory, "herdr.sock");
   const sockets = new Set<Socket>();
   const requests: FakeRequest[] = [];
@@ -103,20 +104,20 @@ function loseEvents(socket: Socket, message: string): void {
 }
 
 it("opens a fresh connection per request and reads a single response line", async () => {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
   fake.reply("agent.list", { type: "agent_list", agents: [] });
-  const client = new HerdrClient(fake.socketPath);
+  const client = new SocketBackendClient(fake.socketPath);
   await expect(client.ping()).resolves.toEqual({ type: "pong", version: "0.9.3", protocol: 22 });
   await expect(client.agentList()).resolves.toEqual({ type: "agent_list", agents: [] });
   expect(fake.requests.map((request) => request.method)).toEqual(["ping", "agent.list"]);
 });
 
 it("passes params through ping, agent.get, and agent.prompt with wait", async () => {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   fake.reply("agent.get", { type: "agent_info", agent: AGENT });
   fake.reply("agent.prompt", { type: "agent_prompted", agent: AGENT });
-  const client = new HerdrClient(fake.socketPath);
+  const client = new SocketBackendClient(fake.socketPath);
   await expect(client.agentGet("term-1")).resolves.toMatchObject({ type: "agent_info", agent: { terminal_id: "term-1" } });
   await expect(client.agentPrompt({
     target: "term-1", text: "hello", wait: { until: ["working", "blocked", "idle", "done"], timeout_ms: 5000 },
@@ -128,44 +129,44 @@ it("passes params through ping, agent.get, and agent.prompt with wait", async ()
   });
 });
 
-it("raises HerdrError with the server's error code and message", async () => {
-  fake = await FakeHerdr.create();
+it("raises BackendError with the server's error code and message", async () => {
+  fake = await FakeBackend.create();
   fake.handle("agent.get", (request, stream) => {
     stream.end(JSON.stringify({ id: request.id, error: { code: "agent_blocked", message: "agent is blocked" } }) + "\n");
   });
-  const client = new HerdrClient(fake.socketPath);
+  const client = new SocketBackendClient(fake.socketPath);
   await expect(client.agentGet("term-1")).rejects.toMatchObject({
-    name: "HerdrError",
+    name: "BackendError",
     code: "agent_blocked",
     message: "agent is blocked",
   });
 });
 
 it("rejects when the socket is closed without a response line", async () => {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   fake.handle("ping", (_request, stream) => stream.destroy());
-  const client = new HerdrClient(fake.socketPath);
+  const client = new SocketBackendClient(fake.socketPath);
   await expect(client.ping()).rejects.toThrow(/closed without a response/);
 });
 
 it("rejects when no server is listening on the socket path", async () => {
-  const client = new HerdrClient(join(fake?.socketPath ? fake.socketPath : tmpdir(), "missing.sock"));
+  const client = new SocketBackendClient(join(fake?.socketPath ? fake.socketPath : tmpdir(), "missing.sock"));
   await expect(client.ping()).rejects.toThrow();
 });
 
 it("aborts an in-flight request when the signal fires", async () => {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   fake.handle("ping", () => { /* never reply */ });
-  const client = new HerdrClient(fake.socketPath);
+  const client = new SocketBackendClient(fake.socketPath);
   const controller = new AbortController();
   const pending = client.ping({ signal: controller.signal });
   queueMicrotask(() => controller.abort());
-  await expect(pending).rejects.toMatchObject({ name: "HerdrError", code: "aborted" });
+  await expect(pending).rejects.toMatchObject({ name: "BackendError", code: "aborted" });
 });
 
 it("yields subscription events in both naming shapes", async () => {
-  fake = await FakeHerdr.create();
-  const client = new HerdrClient(fake.socketPath);
+  fake = await FakeBackend.create();
+  const client = new SocketBackendClient(fake.socketPath);
   const sub = subscribe(client, [{ type: "pane.agent_status_changed", pane_id: "pane-1" }]);
   const iterator = sub[Symbol.asyncIterator]();
   const first = nextContent(iterator);
@@ -179,8 +180,8 @@ it("yields subscription events in both naming shapes", async () => {
 });
 
 it("emits events_lost and resubscribes without replaying the request", async () => {
-  fake = await FakeHerdr.create();
-  const client = new HerdrClient(fake.socketPath);
+  fake = await FakeBackend.create();
+  const client = new SocketBackendClient(fake.socketPath);
   let lostInfo: { message: string } | undefined;
   const sub = subscribe(client,
     [{ type: "pane.updated" }],
@@ -202,8 +203,8 @@ it("emits events_lost and resubscribes without replaying the request", async () 
 });
 
 it("resets the reconnect budget after a successful resubscribe so separate outages do not accumulate", async () => {
-  fake = await FakeHerdr.create();
-  const client = new HerdrClient(fake.socketPath);
+  fake = await FakeBackend.create();
+  const client = new SocketBackendClient(fake.socketPath);
   const sub = subscribe(client, [{ type: "pane.updated" }], { reconnect: { baseDelayMs: 5, maxDelayMs: 5, maxAttempts: 2 } });
   const iterator = sub[Symbol.asyncIterator]();
   let pending = nextContent(iterator);
@@ -225,8 +226,8 @@ it("resets the reconnect budget after a successful resubscribe so separate outag
 });
 
 it("closing during the connect await leaves no open subscription socket", async () => {
-  fake = await FakeHerdr.create();
-  const client = new HerdrClient(fake.socketPath);
+  fake = await FakeBackend.create();
+  const client = new SocketBackendClient(fake.socketPath);
   const sub = subscribe(client, [{ type: "pane.updated" }], { reconnect: { baseDelayMs: 5, maxDelayMs: 5 } });
   const iterator = sub[Symbol.asyncIterator]();
   const first = nextContent(iterator);
@@ -248,7 +249,7 @@ describe("subscription observer lifecycle", () => {
       if (request.method === "events.subscribe") held.push({ request, socket });
       else socket.end(JSON.stringify({ id: request.id, result: { type: "agent_prompted", agent: AGENT } }) + "\n");
     });
-    const client = new HerdrClient(server.socketPath);
+    const client = new SocketBackendClient(server.socketPath);
     const descriptors = [{ type: "pane.updated", pane_id: "pane-1" }];
     const sub = subscribe(client, descriptors, { reconnect: { baseDelayMs: 0, maxDelayMs: 0 } });
     const iterator = sub[Symbol.asyncIterator]();
@@ -290,7 +291,7 @@ describe("subscription observer lifecycle", () => {
       if (held.length === 1) acknowledge(socket, request);
     });
     const onEventsLost = vi.fn();
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], {
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], {
       reconnect: { baseDelayMs: 0, maxDelayMs: 0, onEventsLost },
     });
     const iterator = sub[Symbol.asyncIterator]();
@@ -324,13 +325,13 @@ describe("subscription observer lifecycle", () => {
   it("signals a pre-ack events_lost even when no retry remains, then rejects with the real error", async () => {
     const server = await socketServer((_request, socket) => loseEvents(socket, "cannot retain history"));
     const onEventsLost = vi.fn();
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], {
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], {
       reconnect: { maxAttempts: 0, onEventsLost },
     });
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "events_lost", data: undefined, eventsLost: true } });
-    await expect(iterator.next()).rejects.toMatchObject({ name: "HerdrError", code: "events_lost", message: "cannot retain history" });
+    await expect(iterator.next()).rejects.toMatchObject({ name: "BackendError", code: "events_lost", message: "cannot retain history" });
     expect(onEventsLost).toHaveBeenCalledExactlyOnceWith({ message: "cannot retain history" });
     expect(server.requests).toHaveLength(1);
   });
@@ -340,12 +341,12 @@ describe("subscription observer lifecycle", () => {
       socket.end(JSON.stringify({ id: request.id, error: { code: "invalid_params", message: "unknown subscription type" } }) + "\n");
     });
     const controller = new AbortController();
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "invalid" }], {
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "invalid" }], {
       signal: controller.signal, reconnect: { baseDelayMs: 0, maxDelayMs: 0, maxAttempts: 3 },
     });
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
-    await expect(iterator.next()).rejects.toMatchObject({ name: "HerdrError", code: "invalid_params", message: "unknown subscription type" });
+    await expect(iterator.next()).rejects.toMatchObject({ name: "BackendError", code: "invalid_params", message: "unknown subscription type" });
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
     expect(server.requests).toHaveLength(1);
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
@@ -356,12 +357,12 @@ describe("subscription observer lifecycle", () => {
     const server = await socketServer((request, socket) => {
       socket.end(JSON.stringify({ id: request.id, error: { code: "unavailable", message: "failed attempt " + ++attempt } }) + "\n");
     });
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], {
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], {
       reconnect: { baseDelayMs: 0, maxDelayMs: 0, maxAttempts: 2 },
     });
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
-    await expect(iterator.next()).rejects.toMatchObject({ name: "HerdrError", code: "unavailable", message: "failed attempt 3" });
+    await expect(iterator.next()).rejects.toMatchObject({ name: "BackendError", code: "unavailable", message: "failed attempt 3" });
     expect(server.requests).toHaveLength(3);
   });
 
@@ -370,7 +371,7 @@ describe("subscription observer lifecycle", () => {
     ["wrong result", JSON.stringify({ result: { type: "pong" } }) + "\n", "did not acknowledge with subscription_started"],
   ])("fails a %s ack without synthesizing a successful connection", async (_name, reply, message) => {
     const server = await socketServer((_request, socket) => socket.end(reply));
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], { reconnect: { maxAttempts: 0 } });
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], { reconnect: { maxAttempts: 0 } });
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toEqual({ done: false, value: { event: "observer.disconnected", data: undefined } });
     await expect(iterator.next()).rejects.toThrow(message);
@@ -386,7 +387,7 @@ describe("subscription observer lifecycle", () => {
       if (phase === "reconnect" && held.length === 1) acknowledge(socket, request);
     });
     const controller = new AbortController();
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], {
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], {
       signal: controller.signal, reconnect: { baseDelayMs: 0, maxDelayMs: 0 },
     });
     const iterator = sub[Symbol.asyncIterator]();
@@ -410,7 +411,7 @@ describe("subscription observer lifecycle", () => {
   it.each(["close", "abort"] as const)("settles a %s during the initial connect without sending a request", async (stop) => {
     const server = await socketServer((_request, socket) => socket.destroy());
     const controller = new AbortController();
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], { signal: controller.signal });
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], { signal: controller.signal });
     const pending = sub[Symbol.asyncIterator]().next();
     if (stop === "close") sub.close();
     else controller.abort();
@@ -429,7 +430,7 @@ describe("subscription observer lifecycle", () => {
       acknowledge(stream, request);
     });
     const controller = new AbortController();
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }], {
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }], {
       signal: controller.signal, reconnect: { baseDelayMs: 10_000, maxDelayMs: 10_000 },
     });
     const iterator = sub[Symbol.asyncIterator]();
@@ -460,68 +461,11 @@ describe("subscription observer lifecycle", () => {
       acknowledge(socket, request);
       socket.write(JSON.stringify({ event: "pane.future_event", data: { buffered: true } }) + "\n");
     });
-    const sub = subscribe(new HerdrClient(server.socketPath), [{ type: "pane.updated" }]);
+    const sub = subscribe(new SocketBackendClient(server.socketPath), [{ type: "pane.updated" }]);
     const iterator = sub[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toMatchObject({ value: { event: "observer.connected" } });
     sub.close();
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
     await vi.waitFor(() => expect(server.sockets.size).toBe(0));
-  });
-});
-
-describe("checkHerdrStatus", () => {
-  it("reports available when version is current and integration is installed", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "pi", label: "pi", command: "pi", available: true, state: "current" }] });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({ available: true });
-  });
-
-  it("reports outdated integration as available with a diagnostic", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [{ target: "pi", label: "pi", command: "pi", available: true, state: "outdated" }] });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
-      available: true,
-      diagnostic: 'Herdr integration "pi" is outdated; reinstall with herdr integration install pi',
-    });
-  });
-
-  it("reports unavailable for missing integration", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    fake.reply("integration.list", { type: "integration_list", integrations: [] });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
-      available: false,
-      diagnostic: 'Herdr integration "pi" is not installed (herdr integration install pi)',
-    });
-  });
-
-  it("skips the integration check for an adapter that needs no integration", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.3", protocol: 22 });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, null)).resolves.toEqual({ available: true });
-    expect(fake.requestsFor("integration.list")).toEqual([]);
-  });
-
-  it("reports unavailable for an old Herdr version", async () => {
-    fake = await FakeHerdr.create();
-    fake.reply("ping", { type: "pong", version: "0.9.2", protocol: 21 });
-    const client = new HerdrClient(fake.socketPath);
-    await expect(checkHerdrStatus(client, "pi")).resolves.toEqual({
-      available: false,
-      diagnostic: "Herdr 0.9.3 or newer required",
-    });
-  });
-
-  it("reports unavailable when the server is not running", async () => {
-    const client = new HerdrClient("/nonexistent/herdr.sock");
-    const result = await checkHerdrStatus(client, "pi");
-    expect(result.available).toBe(false);
-    expect(result.diagnostic).toContain("Herdr not running");
   });
 });

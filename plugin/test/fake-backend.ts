@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /**
- * In-process fake of Herdr's newline-delimited JSON API over a real Unix
+ * In-process fake of the backend's newline-delimited JSON API over a real Unix
  * socket. One request per connection; `events.subscribe` keeps its socket open
  * so tests can push events and simulate `events_lost`/drops.
  */
@@ -21,7 +21,7 @@ export type FakeReply =
 
 export type FakeHandler = (request: FakeRequest, socket: Socket) => void;
 
-export class FakeHerdr {
+export class FakeBackend {
   readonly socketPath: string;
   readonly requests: FakeRequest[] = [];
   readonly openSubscriptions: Socket[] = [];
@@ -37,10 +37,10 @@ export class FakeHerdr {
     this.server = server;
   }
 
-  static async create(): Promise<FakeHerdr> {
-    const directory = await mkdtemp(join(tmpdir(), "fake-herdr-"));
+  static async create(): Promise<FakeBackend> {
+    const directory = await mkdtemp(join(tmpdir(), "fake-backend-"));
     const socketPath = join(directory, "herdr.sock");
-    let fake: FakeHerdr;
+    let fake: FakeBackend;
     const server = createServer((stream) => {
       let buffer = "";
       stream.setEncoding("utf8");
@@ -71,7 +71,7 @@ export class FakeHerdr {
         else stream.end(JSON.stringify({ id: request.id, error: { code: "unknown_method", message: `unknown method: ${request.method}` } }) + "\n");
       });
     });
-    fake = new FakeHerdr(directory, socketPath, server);
+    fake = new FakeBackend(directory, socketPath, server);
     await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     return fake;
   }
@@ -89,7 +89,7 @@ export class FakeHerdr {
     });
   }
 
-  /** Convenience: reply with a Herdr error envelope. */
+  /** Convenience: reply with a backend error envelope. */
   replyError(method: string, code: string, message = code): this {
     return this.handle(method, (request, stream) => {
       stream.end(JSON.stringify({ id: request.id, error: { code, message } }) + "\n");

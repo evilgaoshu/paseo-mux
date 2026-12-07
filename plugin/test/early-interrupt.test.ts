@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { RestoredPromptOutcome } from "../server/harness/types.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -18,7 +18,7 @@ const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", 
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 async function setup(discard?: (text: string) => Promise<RestoredPromptOutcome>) {
@@ -31,7 +31,7 @@ async function setup(discard?: (text: string) => Promise<RestoredPromptOutcome>)
   const events: ProviderEvent[] = [];
   const sent: string[] = [];
   let gate: Promise<void> | null = null;
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -57,7 +57,7 @@ const abortedTurn = (store: FakeTranscript) => {
 };
 
 describe("V2 early Stop", () => {
-  for (const herdrStatus of ["idle", "working", "done"] as const) describe(`herdr status ${herdrStatus}`, () => {
+  for (const muxStatus of ["idle", "working", "done"] as const) describe(`herdr status ${muxStatus}`, () => {
     it("Stop while submit is still in flight ends the turn and keeps input usable", async () => {
       const { session, store, agent, events, sent, hold } = await setup();
       const release = hold();
@@ -73,7 +73,7 @@ describe("V2 early Stop", () => {
       expect(sent.filter((m) => m === "pane.send_keys")).toHaveLength(1);
       expect(events.some((e) => e.type === "request.completed" && e.requestId === "stop-1")).toBe(true);
       abortedTurn(store);
-      agent.agent_status = herdrStatus;
+      agent.agent_status = muxStatus;
       await session.live.reconcile();
       agent.agent_status = "idle";
       await session.live.reconcile();
@@ -88,7 +88,7 @@ describe("V2 early Stop", () => {
       const { session, store, agent, events } = await setup();
       await session.prompt(prompt("p1"));
       await session.interrupt("stop-1");
-      agent.agent_status = herdrStatus;
+      agent.agent_status = muxStatus;
       await session.live.reconcile();
       abortedTurn(store);
       agent.agent_status = "idle";
@@ -102,7 +102,7 @@ describe("V2 early Stop", () => {
       const { session, store, agent, events } = await setup();
       await session.prompt(prompt("p1"));
       store.append({ id: "u1", kind: "user", text: "hello" });
-      agent.agent_status = herdrStatus;
+      agent.agent_status = muxStatus;
       await session.live.reconcile();
       await session.interrupt("stop-1");
       store.append({ id: "a1", kind: "assistant", text: "", end: "aborted" });
@@ -114,8 +114,8 @@ describe("V2 early Stop", () => {
     });
   });
 
-  describe("late Herdr working echo after the transcript already ended the turn", () => {
-    /** The whole turn (user entry + abort) lands before Herdr ever reports `working`; the status arrives afterwards. */
+  describe("late the backend working echo after the transcript already ended the turn", () => {
+    /** The whole turn (user entry + abort) lands before the backend ever reports `working`; the status arrives afterwards. */
     for (const stage of ["submit in flight", "submit resolved", "user entry seen"] as const) {
       it(`does not start a phantom turn that can never end (${stage})`, async () => {
         const { session, store, agent, events, hold } = await setup();
@@ -125,12 +125,12 @@ describe("V2 early Stop", () => {
         const stop = session.interrupt("stop-1"); // with submit in flight, Stop waits for the delivery
         if (stage === "user entry seen") { store.append({ id: "u1", kind: "user", text: "hello" }); await session.live.reconcile(); store.append({ id: "a1", kind: "assistant", text: "", end: "aborted" }); }
         else abortedTurn(store);
-        await session.live.reconcile(); // Herdr still says idle: the transcript alone ends the turn
+        await session.live.reconcile(); // the backend still says idle: the transcript alone ends the turn
         release?.();
         await pending;
         await stop;
         expect(turnStates(events)).toEqual(["started", "canceled"]);
-        agent.agent_status = "working"; // Herdr's late status for the already finished turn
+        agent.agent_status = "working"; // the backend's late status for the already finished turn
         await session.live.reconcile();
         agent.agent_status = "done";
         await session.live.reconcile();
@@ -166,14 +166,14 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
   const advance = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
   const noticeIds = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.notice" ? [e.notice.id] : []);
   const flush = () => new Promise((r) => setTimeout(r, 5));
-  /** Herdr idles with no user entry ever written; observe at the given offsets after the interrupt. */
-  async function observeIdle(session: HerdrHarnessSession, offsets: number[]) {
+  /** The backend idles with no user entry ever written; observe at the given offsets after the interrupt. */
+  async function observeIdle(session: MuxHarnessSession, offsets: number[]) {
     let elapsed = 0;
     for (const at of offsets) { advance(at - elapsed); elapsed = at; await session.live.reconcile(); }
   }
 
-  for (const herdrStatus of ["idle", "done"] as const) for (const point of ["submit in flight", "submit resolved"] as const) {
-    it(`ends canceled exactly once and admits the next prompt (${point}, herdr ${herdrStatus})`, async () => {
+  for (const muxStatus of ["idle", "done"] as const) for (const point of ["submit in flight", "submit resolved"] as const) {
+    it(`ends canceled exactly once and admits the next prompt (${point}, herdr ${muxStatus})`, async () => {
       const { session, agent, events, hold, discards } = await setup(async () => "cleared");
       const release = point === "submit in flight" ? hold() : null;
       const pending = session.prompt(prompt("p1"));
@@ -181,7 +181,7 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
       const stop = session.interrupt("stop-1");
       release?.();
       await pending; await stop;
-      agent.agent_status = herdrStatus;
+      agent.agent_status = muxStatus;
       await observeIdle(session, [200, 600, 1000, 1500, 2200, 3000, 12_000]);
       await flush();
       expect(turnStates(events)).toEqual(["started", "canceled"]);
@@ -196,7 +196,7 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
     });
   }
 
-  it("does not cancel while Herdr still says working, or on a single idle observation", async () => {
+  it("does not cancel while the backend still says working, or on a single idle observation", async () => {
     const { session, agent, events } = await setup(async () => "cleared");
     await session.prompt(prompt("p1"));
     await session.interrupt("stop-1");
@@ -217,7 +217,7 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
     expect(turnStates(events)).toEqual(["started"]);
   });
 
-  it("does not cancel without a Stop (plain slow start with Herdr idle)", async () => {
+  it("does not cancel without a Stop (plain slow start with the backend idle)", async () => {
     const { session, agent, events } = await setup(async () => "cleared");
     await session.prompt(prompt("p1"));
     agent.agent_status = "idle";
@@ -263,7 +263,7 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
     expect(results(events)).toEqual(["p1:turn"]);
   });
 
-  it("a late Herdr working for the aborted turn does not open a phantom turn", async () => {
+  it("a late the backend working for the aborted turn does not open a phantom turn", async () => {
     const { session, agent, events } = await setup(async () => "cleared");
     await session.prompt(prompt("p1"));
     await session.interrupt("stop-1");

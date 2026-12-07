@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../herdr/schema.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { processInstanceId } from "../process-identity.js";
 import type { HarnessAdapter, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
@@ -13,6 +13,7 @@ import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, s
 import {
   MAX_PI_HEADER_BYTES,
   MAX_PI_TRANSCRIPT_BYTES,
+  isOfficialPiRef,
   normalizePiSessionPath,
   openSafePiFile,
   piAgentDir,
@@ -216,9 +217,8 @@ async function officialForkRefs(pane: PaneObservation, signal?: AbortSignal): Pr
       const entry = record(agent);
       const ref = record(entry?.agent_session);
       if (entry?.agent !== "pi" || ref?.kind !== "path" || typeof ref.value !== "string") continue;
-      if (ref.source === "herdr:pi" && ref.agent === "pi") {
-        refs.push({ kind: "path", value: ref.value, source: ref.source, agent: ref.agent });
-      }
+      const candidate: PiSessionRef = { kind: "path", value: ref.value, source: String(ref.source), agent: String(ref.agent) };
+      if (isOfficialPiRef(candidate)) refs.push(candidate);
     }
     return refs;
   } catch {
@@ -266,7 +266,7 @@ function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
   return ref;
 }
 
-/** Herdr reports a path first; an id is passed whole. Anything Pi could read as a flag or a short prefix is refused. */
+/** The backend reports a path first; an id is passed whole. Anything Pi could read as a flag or a short prefix is refused. */
 function resumeArgs(ref: AgentSessionRef): string[] {
   const value = ref.kind === "path" ? normalizePiSessionPath(ref.value) : /^[A-Za-z0-9][A-Za-z0-9._-]{7,}$/.test(ref.value) ? ref.value : undefined;
   if (!value) throw new Error("Pi's saved session reference can't be resumed safely; nothing was changed.");
@@ -320,9 +320,9 @@ export const piAdapter: PiAdapter = {
   id: "pi",
   label: "Pi",
   settingKey: "enablePi",
-  icon: "assets/pi-herdr.svg",
+  icon: "assets/pi-mux.svg",
   nativeKinds: ["pi"],
-  herdrIntegration: "pi",
+  muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
   turnEvidence: "transcript",
@@ -371,7 +371,7 @@ export const piAdapter: PiAdapter = {
         accepts: (kind: string | null | undefined) => kind === "pi",
       };
       try {
-        return classifyHerdrPrompt(
+        return classifyPromptDelivery(
           await request(
             "agent.prompt",
             { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -381,7 +381,7 @@ export const piAdapter: PiAdapter = {
           expectation,
         );
       } catch (error) {
-        return classifyHerdrPrompt(undefined, error, expectation);
+        return classifyPromptDelivery(undefined, error, expectation);
       }
     }
     if (delivery === "steer") {

@@ -386,7 +386,7 @@ describe("TurnTracker", () => {
       { type: "turn", turnId: "t1", state: "started" },
       {
         type: "turn", turnId: "t1", state: "failed",
-        error: "The observer lost Herdr and could not reconcile the in-flight turn; the agent may still be running in the terminal",
+        error: "The observer lost the terminal backend and could not reconcile the in-flight turn; the agent may still be running in the terminal",
       },
     ]);
     expect(tracker.activeTurn).toBeNull();

@@ -8,7 +8,7 @@ import { agentLabel } from "../client/helpers.js";
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const item = (extra: object = {}, id = "t1"): FlatAgent => ({
   agent: overviewAgentSchema.parse({
-    terminalId: id, paneId: "p1", name: null, title: id, kind: "pi", harness: "Pi", provider: "herdr-pi", status: "blocked", cwd: "/a",
+    terminalId: id, paneId: "p1", name: null, title: id, kind: "pi", harness: "Pi", provider: "mux-pi", status: "blocked", cwd: "/a",
     paseoAgentId: null, attachCommand: "x", attach: null, inputReady: null, canRestart: false, paneNumber: 1, ...extra,
   }),
   workspace: { id: "w1", number: 1, label: "proj", cwd: "/a" },
@@ -56,13 +56,13 @@ describe("sort details", () => {
 });
 
 describe("place line", () => {
-  it("uses the names a Herdr user knows, with no W/T/P codes, and shows a pane only when it is needed", () => {
+  it("uses the names a backend user knows, with no W/T/P codes, and shows a pane only when it is needed", () => {
     const withLongPath = item({ cwd: "/very/long/absolute/path/to/the/project" });
     const loneExpanded = rowTexts(withLongPath, "x", NOW, { compact: false, grouped: false, expanded: true });
     expect(loneExpanded.place).toBe("proj › one · …/the/project");
     expect(loneExpanded.pin).toBe(""); // the only pane in its tab: nothing to tell apart
     const loneCompact = rowTexts(withLongPath, "x", NOW, { compact: false, grouped: false });
-    expect(loneCompact.place).toBe("proj › one"); // compact keeps Herdr names only, no folder path
+    expect(loneCompact.place).toBe("proj › one"); // compact keeps the backend names only, no folder path
     expect(loneCompact.pin).toBe("");
     const shared = { ...item(), tabPanes: 2 };
     const row = rowTexts(shared, "x", NOW, { compact: false, grouped: false });
@@ -71,7 +71,7 @@ describe("place line", () => {
     expect(rowTexts({ ...shared, agent: { ...shared.agent, paneNumber: null } }, "x", NOW, { compact: true, grouped: true }).pin).toBe("");
     for (const text of [row.place, row.pin, row.speech, loneExpanded.place, loneCompact.place]) expect(text).not.toMatch(/\b[WTP]\d/);
   });
-  it("a pane the Herdr user named shows that name, even alone in its tab", () => {
+  it("a pane the backend user named shows that name, even alone in its tab", () => {
     expect(rowTexts(item({ paneLabel: "logs" }), "x", NOW, { compact: false, grouped: true }).pin).toBe("logs");
     expect(rowTexts(item({ paneLabel: "logs" }), "x", NOW, { compact: false, grouped: true }).speech).toContain("pane logs");
   });
@@ -137,7 +137,7 @@ describe("tick interval", () => {
     expect(tickIntervalMs([])).toBe(15000);
   });
   it("the default sort direction chip does not repeat the field name", () => {
-    expect(dirLabel("herdr", "asc")).toBe("Pane order");
+    expect(dirLabel("order", "asc")).toBe("Pane order");
   });
 });
 

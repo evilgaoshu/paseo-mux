@@ -112,7 +112,7 @@ function assertProcFullyVisible(mountinfo: string): void {
 
 /**
  * Pids that are members of process group `pgid`, every process of every user, root included.
- * - macOS: `ps -A -o pid=,pgid=`. Herdr's own `foreground_processes` there silently omits any process it cannot read
+ * - macOS: `ps -A -o pid=,pgid=`. The backend's own `foreground_processes` there silently omits any process it cannot read
  *   (root, setuid: `sudo`, `su`), so it cannot prove a group holds only the shell.
  * - Linux: a scan of `/proc/[0-9]*` stat files (field 5), so no `ps` binary is needed. The stat files are world-readable,
  *   but `/proc` mounted with `hidepid` (or `subset=pid`) hides other users' processes: the scan would then miss `sudo`

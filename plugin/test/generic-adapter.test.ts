@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
-import type { AgentInfo, PaneProcessInfo } from "../server/herdr/schema.js";
-import type { HarnessAdapter, HerdrRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
+import { BackendError } from "../server/backend/types.js";
+import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
+import type { HarnessAdapter, BackendRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { harnesses } from "../server/harness/registry.js";
 import { genericAdapter, isShellProcess } from "../server/harness/generic/adapter.js";
@@ -34,13 +34,13 @@ beforeEach(() => {
 
 function observationOf(screen: { text: string | Error }, terminalId = "t1"): { observation: PaneObservation; calls: Array<Record<string, unknown>> } {
   const calls: Array<Record<string, unknown>> = [];
-  const request: HerdrRequestFn = async (method, params) => {
+  const request: BackendRequestFn = async (method, params) => {
     calls.push(params ?? {});
     if (method === "agent.prompt") return { type: "agent_prompted", agent: agentOf({ terminal_id: terminalId }) };
     if (screen.text instanceof Error) throw screen.text;
     return { type: "pane_read", read: { pane_id: "pane-1", text: screen.text } };
   };
-  return { observation: { terminalId, herdrSession: null, paneId: () => "pane-1", request, signal: new AbortController().signal }, calls };
+  return { observation: { terminalId, paneId: () => "pane-1", request, signal: new AbortController().signal }, calls };
 }
 const screenItem = (snapshot: TranscriptSnapshot) => snapshot.items.find((item) => item.id.endsWith(":screen"));
 
@@ -126,7 +126,7 @@ describe("generic screen reader", () => {
 
 describe("generic adapter", () => {
   it("is the single fallback, with no native session, no companion and no launch", () => {
-    expect(genericAdapter).toMatchObject({ id: "generic", nativeKinds: "any", binding: "pane", turnEvidence: "status", herdrIntegration: null });
+    expect(genericAdapter).toMatchObject({ id: "generic", nativeKinds: "any", binding: "pane", turnEvidence: "status", muxIntegration: null });
     expect(genericAdapter.launch).toBeUndefined();
     expect(genericAdapter.resumeArgs).toBeUndefined();
     expect(genericAdapter.configure).toBeUndefined();
@@ -143,7 +143,7 @@ describe("generic adapter", () => {
   it("does not reopen a legacy OMP binding through Pi or the generic fallback", () => {
     const resolver = createResolver(harnesses);
     const legacy = persistenceOf({
-      ...bindingOf(agentOf(), genericAdapter, null),
+      ...bindingOf(agentOf(), genericAdapter),
       harness: "omp",
       sessionRef: { kind: "path", value: "/work/old.jsonl" },
     });
@@ -155,7 +155,7 @@ describe("generic adapter", () => {
   it("locates a pane-bound transcript only with a live pane", async () => {
     const { observation } = observationOf({ text: "x" }, "term-9");
     expect(await genericAdapter.resolveTranscript(null, { cwd: "/w" })).toBeNull();
-    expect(await genericAdapter.resolveTranscript(null, { cwd: "/w", pane: observation })).toMatchObject({ path: "herdr-pane:term-9", nativeSessionKey: "term-9", pane: observation });
+    expect(await genericAdapter.resolveTranscript(null, { cwd: "/w", pane: observation })).toMatchObject({ path: "mux-pane:term-9", nativeSessionKey: "term-9", pane: observation });
   });
 
   it("treats shells and multiplexers as non-occupants, by name, argv0, login-shell dash or path", () => {
@@ -201,19 +201,19 @@ describe("generic adapter", () => {
 
 /* ---------- session level ---------- */
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface WorldOptions { adapter?: HarnessAdapter; agent?: Partial<AgentInfo>; process?: PaneProcessInfo; routesNewWork?: (kind: string | null | undefined) => boolean }
 
-/** One Herdr stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
+/** One the backend stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
 async function world(options: WorldOptions = {}) {
   const agent = agentOf(options.agent);
   const adapter = options.adapter ?? genericAdapter;
   const state = { process: options.process ?? procOf("grok"), screen: "initial screen" as string | Error, promptError: null as Error | null };
   const log: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const events: ProviderEvent[] = [];
-  const request: HerdrRequestFn = async (method, params) => {
+  const request: BackendRequestFn = async (method, params) => {
     log.push({ method, params });
     if (method === "pane.process_info") return { type: "pane_process_info", process_info: structuredClone(state.process) };
     if (method === "pane.read") {
@@ -226,7 +226,7 @@ async function world(options: WorldOptions = {}) {
     }
     return { type: "ok" };
   };
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)], request,
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
@@ -299,7 +299,7 @@ describe("generic adapter in a session", () => {
     expect((await session.state.reader!.snapshot()).items.filter((item) => item.type === "user_message")).toEqual(expected);
   });
 
-  it("admits a prompt only while Herdr says idle or done", async () => {
+  it("admits a prompt only while the backend says idle or done", async () => {
     for (const status of ["working", "blocked", "unknown"] as const) {
       const { session, events, count } = await world({ agent: { agent_status: status } });
       await session.prompt(prompt("p1"));
@@ -312,9 +312,9 @@ describe("generic adapter in a session", () => {
     expect(promptResults(done.events)).toEqual(["p1:turn"]);
   });
 
-  it("a definite Herdr rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
+  it("a definite the backend rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
     const { session, state, events, count } = await world();
-    state.promptError = new HerdrError("agent_not_ready", "Agent is not ready");
+    state.promptError = new BackendError("agent_not_ready", "Agent is not ready");
     await session.prompt(prompt("p1", "ignored"));
     expect(promptResults(events)).toEqual(["p1:failed"]);
     expect(turnStates(events)).toEqual([]);
@@ -388,7 +388,7 @@ describe("generic adapter in a session", () => {
     expect(count("agent.prompt")).toBe(0);
   });
 
-  it("keeps driving an already-bound pane that Herdr later detects as another kind", async () => {
+  it("keeps driving an already-bound pane that backend later detects as another kind", async () => {
     const resolver = createResolver(harnesses);
     const { session, agent, events } = await world({ routesNewWork: (kind) => resolver.select(kind) === genericAdapter });
     agent.agent = "pi";
@@ -398,7 +398,7 @@ describe("generic adapter in a session", () => {
     expect(promptResults(events)).toEqual(["p1:turn"]);
   });
 
-  it("ends the turn on Herdr's status alone: working, then idle held past the settle", async () => {
+  it("ends the turn on the backend's status alone: working, then idle held past the settle", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     try {
       const { session, agent, events } = await world();

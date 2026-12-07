@@ -231,7 +231,7 @@ describe("Pi transcript reader", () => {
       path,
       nativeSessionKey: path,
       ref: { kind: "path", value: path },
-      pane: { terminalId: "term-1", herdrSession: null, paneId: () => "pane-1", signal: controller.signal, request },
+      pane: { terminalId: "term-1", paneId: () => "pane-1", signal: controller.signal, request },
     });
     try {
       await reader.snapshot();

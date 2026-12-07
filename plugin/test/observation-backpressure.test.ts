@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { HerdrHarnessSession, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession, type SessionDeps } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrClient, type HerdrSubscription, type SubscriptionEventEnvelope } from "../server/herdr/client.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import { SocketBackendClient } from "./support/socket-backend-client.js";
+import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 function makeAgent(): AgentInfo {
@@ -15,9 +16,9 @@ function makeAgent(): AgentInfo {
     state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 };
 }
 
-const sessions: HerdrHarnessSession[] = [];
-const subscriptions = new Set<HerdrSubscription>();
-let fake: FakeHerdr | undefined;
+const sessions: MuxHarnessSession[] = [];
+const subscriptions = new Set<BackendSubscription>();
+let fake: FakeBackend | undefined;
 afterEach(async () => {
   for (const session of sessions.splice(0)) session.close();
   for (const sub of subscriptions) sub.close();
@@ -42,7 +43,7 @@ async function setup() {
   const queue: SubscriptionEventEnvelope[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
-  const session = new HerdrHarnessSession("local", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter,
     listAgents: async () => { calls.push(pushed); if (block) await gate; return [agent]; },
     request: async (method) => {
@@ -128,8 +129,8 @@ const customEvent = (n: number) => ({ event: "custom", data: { n } });
 const nOf = (envelope: SubscriptionEventEnvelope) => (envelope.data as { n: number }).n;
 
 async function openStream() {
-  fake = await FakeHerdr.create();
-  const sub = new HerdrClient(fake.socketPath).subscribe([{ type: "pane.updated" }], { reconnect: { baseDelayMs: 5, maxDelayMs: 5 } });
+  fake = await FakeBackend.create();
+  const sub = new SocketBackendClient(fake.socketPath).subscribe([{ type: "pane.updated" }], { reconnect: { baseDelayMs: 5, maxDelayMs: 5 } });
   subscriptions.add(sub);
   const iterator = sub[Symbol.asyncIterator]();
   await expect(iterator.next()).resolves.toMatchObject({ value: { event: "observer.connected" } });
@@ -137,10 +138,10 @@ async function openStream() {
 }
 
 it("drops the oldest queued notifications on overflow and reports them once as a resync", async () => {
-  const { fake: herdr, iterator } = await openStream();
+  const { fake: mux, iterator } = await openStream();
   const total = 5000;
   // The consumer is not pulling: everything lands in the client's queue.
-  for (let i = 0; i < total; i++) herdr.pushEvent(customEvent(i));
+  for (let i = 0; i < total; i++) mux.pushEvent(customEvent(i));
   // Real socket I/O, so fake timers cannot help: give the socket time to deliver the burst while nothing consumes it.
   await new Promise((resolve) => setTimeout(resolve, 300));
   const seen: SubscriptionEventEnvelope[] = [];
@@ -159,10 +160,10 @@ it("drops the oldest queued notifications on overflow and reports them once as a
 });
 
 it("also bounds the queue by total queued characters: a few large lines evict the oldest, reported once", async () => {
-  const { fake: herdr, iterator } = await openStream();
+  const { fake: mux, iterator } = await openStream();
   const total = 200; // far below the line-count cap
   const pad = "x".repeat(200 * 1024); // under the line size cap; 200 of them is ~40 MiB against a 16 MiB budget
-  for (let i = 0; i < total; i++) herdr.pushEvent({ event: "custom", data: { n: i, pad } });
+  for (let i = 0; i < total; i++) mux.pushEvent({ event: "custom", data: { n: i, pad } });
   await new Promise((resolve) => setTimeout(resolve, 1000));
   const seen: SubscriptionEventEnvelope[] = [];
   for (;;) {
@@ -180,8 +181,8 @@ it("also bounds the queue by total queued characters: a few large lines evict th
 });
 
 it("does not buffer an oversized line: it is dropped, reported once, and the stream carries on", async () => {
-  const { fake: herdr, iterator } = await openStream();
-  const stream = herdr.openSubscriptions[0];
+  const { fake: mux, iterator } = await openStream();
+  const stream = mux.openSubscriptions[0];
   // 3 MiB with no newline: the buffer must not keep it.
   const first = iterator.next();
   stream.write("x".repeat(3 * 1024 * 1024));

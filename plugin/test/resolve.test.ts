@@ -32,7 +32,7 @@ describe("createResolver", () => {
   it("throws on overlapping specific kinds", () => {
     const first = makeFakeAdapter(undefined, { id: "a", nativeKinds: ["claude", "fake"] });
     const second = makeFakeAdapter(undefined, { id: "b", nativeKinds: ["fake"] });
-    expect(() => createResolver([first, second])).toThrow(/claim Herdr agent kind "fake"/);
+    expect(() => createResolver([first, second])).toThrow(/claim agent kind "fake"/);
   });
 
   it("finds adapters by persistence id", () => {

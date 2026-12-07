@@ -1,39 +1,36 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
-import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./herdr/schema.js";
+import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./backend/protocol.js";
 import { checkedShellForeground, type ShellForeground } from "./shell.js";
 import type { ShellGate } from "../shared/settings.js";
 import { chatTitle } from "../shared/labels.js";
-import type { HerdrSubscription, SubscriptionDescriptor } from "./herdr/client.js";
+import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
 import type { LaunchResult } from "./launch.js";
-import { attachCommand } from "./herdr-commands.js";
+import { attachHint, fillAttachPlaceholder } from "./backend/attach.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
 import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
 import type { PermissionResponder } from "./host.js";
 
-export interface HerdrRequest {
-  (method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
-}
 export interface SessionDeps {
   adapter: HarnessAdapter;
   /** `includeShells` also lists plain shell panes; only a binding that opted into shell input asks for it. */
   listAgents(signal?: AbortSignal, options?: { includeShells?: boolean }): Promise<AgentInfo[]>;
-  request: HerdrRequest;
-  subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<HerdrSubscription>;
+  request: BackendRequestFn;
+  subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
   emit(event: ProviderEvent): void;
-  getHerdrSession?: () => string | null;
   /** Claim a validated terminal, releasing the previous terminal after a move. */
   claimPane?: (terminalId: string) => boolean;
   /**
-   * New-work routing: whether Herdr `agent` kind `kind` routes to this session's adapter (`resolver.select(kind) === adapter`).
+   * New-work routing: whether the backend `agent` kind `kind` routes to this session's adapter (`resolver.select(kind) === adapter`).
    * Checked on the first validation of a binding (no occupant yet), so a pane detected as a specific kind
    * after it was listed is not driven by the fallback adapter. Absent = not checked.
    */
@@ -69,14 +66,14 @@ export interface SessionDeps {
 }
 /**
  * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
- * (plugin-provider.ts:1116, agent-manager.ts:1320). The client calls `herdr.chat.ready` once its create
+ * (plugin-provider.ts:1116, agent-manager.ts:1320). The client calls `mux.chat.ready` once its create
  * resolves (so Paseo is listening), which flushes; this fallback covers a client that never does.
  */
 export const BIND_HISTORY_FALLBACK_MS = 5000;
 
 /** Placeholder binding for a session whose agent is still being launched. */
-export function pendingBinding(adapter: HarnessAdapter, herdrSession: string | null, cwd: string): Binding {
-  return { harness: adapter.id, herdrSession, terminalId: "", agentName: null, sessionRef: null, cwd, submittedMessages: {} };
+export function pendingBinding(adapter: HarnessAdapter, cwd: string): Binding {
+  return { harness: adapter.id, terminalId: "", agentName: null, sessionRef: null, cwd, submittedMessages: {} };
 }
 
 
@@ -98,11 +95,11 @@ export interface SessionState {
   /** Accepted mid-turn steers awaiting transcript echo correlation to prevent duplicate user bubbles. */
   pendingSteers: Array<{ clientMessageId: string; text: string; previousUserIds: Set<string> }>;
   turnBaselineEndId: string | null;
-  /** Herdr reported `working`/`blocked` while the current Paseo turn was open. */
+  /** The backend reported `working`/`blocked` while the current Paseo turn was open. */
   workingSeen: boolean;
   /**
-   * Set when the transcript ended a Paseo turn before Herdr ever reported it working (a Stop that aborts the turn
-   * within milliseconds). Herdr's late `working` for that finished turn must not open a new turn: its end is already
+   * Set when the transcript ended a Paseo turn before the backend ever reported it working (a Stop that aborts the turn
+   * within milliseconds). The backend's late `working` for that finished turn must not open a new turn: its end is already
    * consumed, so a phantom turn could never end.
    */
   staleWorking: { endId: string | undefined; echoed: boolean } | null;
@@ -139,14 +136,8 @@ function formatTokenCount(tokens: number): string {
 
 type SessionMetric = { label: string; value: string; tone?: "default" | "ok" | "warning" | "danger" };
 
-function attachHintFor(terminalId: string, herdrSession: string | null, agentName: string): string {
-  if (terminalId.startsWith("hc:")) return `herdr-core attach ${terminalId.slice(3)}`;
-  if (terminalId.startsWith("tmux:")) return `tmux attach-session ; select-pane -t ${terminalId.slice(5)}`;
-  if (terminalId.startsWith("rex:")) return `rex --autostart=false block focus ${terminalId.slice(4)}`;
-  return attachCommand(herdrSession, agentName);
-}
 
-export class HerdrHarnessSession {
+export class MuxHarnessSession {
   readonly state: SessionState;
   readonly controller = new AbortController();
   private readonly prompts: PromptController;
@@ -171,9 +162,9 @@ export class HerdrHarnessSession {
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
   paseoAgentId: string | null = null;
   /**
-   * A shell binding has no Herdr agent status: its status and counters are derived from the foreground process.
+   * A shell binding has no backend agent status: its status and counters are derived from the foreground process.
    * `seq` moves on every working/idle change and `completion` on every return to the shell, so the turn tracker reads
-   * them like Herdr's own counters.
+   * them like the backend's own counters.
    */
   private shellTrack: { status: "idle" | "working" | null; seq: number; completion: number } = { status: null, seq: 0, completion: 0 };
   /**
@@ -203,7 +194,6 @@ export class HerdrHarnessSession {
     const state = this.state;
     this.observation = {
       get terminalId() { return state.binding.terminalId; },
-      get herdrSession() { return state.binding.herdrSession; },
       paneId: () => state.paneId,
       request: deps.request,
       signal: this.controller.signal,
@@ -214,7 +204,7 @@ export class HerdrHarnessSession {
     this.approvals = new ApprovalController(this);
   }
   get adapter(): HarnessAdapter { return this.deps.adapter; }
-  /** True for native-ref adapters whose Herdr `agent_session` may arrive lazily after launch (e.g. on turn 1). */
+  /** True for native-ref adapters whose backend `agent_session` may arrive lazily after launch (e.g. on turn 1). */
   get lazySessionRef(): boolean { return this.adapter.binding === "native-ref" && this.adapter.sessionRefTiming === "lazy"; }
   get signal(): AbortSignal { return this.controller.signal; }
   get isAborted(): boolean { return this.signal.aborted; }
@@ -384,7 +374,6 @@ export class HerdrHarnessSession {
     this.launchedHere = true;
     this.state.binding = {
       harness: this.adapter.id,
-      herdrSession: this.deps.getHerdrSession?.() ?? null,
       terminalId: launched.terminalId,
       agentName: launched.agentName,
       sessionRef: launched.sessionRef ? { kind: launched.sessionRef.kind, value: launched.sessionRef.value } : null,
@@ -396,17 +385,17 @@ export class HerdrHarnessSession {
     } catch (error) {
       // The launch succeeded, so the agent is running; the request fails but must say where it is.
       if (this.isAborted) throw error;
-      const { herdrSession, agentName, terminalId } = this.state.binding;
-      if (!agentName) throw error;
+      const attach = attachHint(this.state.binding.terminalId);
+      if (!this.state.binding.agentName || !attach) throw error;
       const text = messageOf(error);
-      throw new Error(`${/[.!?]$/.test(text) ? text : `${text}.`} The agent keeps running in Herdr; attach with: ${attachHintFor(terminalId, herdrSession, agentName)}`);
+      throw new Error(`${/[.!?]$/.test(text) ? text : `${text}.`} The agent keeps running in its terminal; attach with: ${attach}`);
     }
     if (this.isAborted) return;
     const readonly = this.state.outcome === "readonly";
-    const attach = attachHintFor(launched.terminalId, this.state.binding.herdrSession, launched.agentName);
+    const attach = attachHint(launched.terminalId);
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
-      id: "attach", severity: "info", title: `${this.adapter.label} agent running in Herdr`,
-      description: `The agent ${launched.agentName} is running in Herdr and keeps running if you close this conversation. Attach from a terminal with: ${attach}`
+      id: "attach", severity: "info", title: `${this.adapter.label} agent running in its terminal`,
+      description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation.${attach ? ` Attach from a terminal with: ${attach}` : ""}`
         + (readonly ? ". This conversation is read-only." : ""),
     } });
   }
@@ -418,12 +407,12 @@ export class HerdrHarnessSession {
   async bind(config: ProviderSessionConfig, requestId?: string): Promise<void> {
     await this.open(config, "replay-live", requestId);
     if (this.isAborted) return;
-    const { herdrSession, agentName } = this.state.binding;
+    const attach = attachHint(this.state.binding.terminalId);
     const readonly = this.state.outcome === "readonly";
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "attach", severity: "info", title: `Opened a running ${this.adapter.label} agent`,
-      description: `This conversation is attached to an agent that keeps running in Herdr if you close it. Earlier messages are shown with the time this conversation was opened.`
-        + (agentName ? ` Attach from a terminal with: ${attachCommand(herdrSession, agentName)}` : "")
+      description: `This conversation is attached to an agent that keeps running in its terminal if you close it. Earlier messages are shown with the time this conversation was opened.`
+        + (attach ? ` Attach from a terminal with: ${attach}` : "")
         + (readonly ? ". This conversation is read-only." : ""),
     } });
   }
@@ -541,8 +530,8 @@ export class HerdrHarnessSession {
       harnessLabel: this.adapter.label,
       paneId: agent?.pane_id,
     });
-    return { type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-import-title:${terminalId}`, type: "user_message",
-      text: `${title}\n(Title added by the Herdr plugin on import. Nothing was sent to the pane.)` } };
+    return { type: "timeline.item", sessionId: this.sessionId, item: { id: `mux-import-title:${terminalId}`, type: "user_message",
+      text: `${title}\n(Title added by the Mux plugin on import. Nothing was sent to the pane.)` } };
   }
 
   /**
@@ -551,7 +540,7 @@ export class HerdrHarnessSession {
    */
   refusePrompt(clientMessageId: string, message: string): void {
     this.flushHistory();
-    this.emit({ type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-refused:${clientMessageId}`, type: "error", message } });
+    this.emit({ type: "timeline.item", sessionId: this.sessionId, item: { id: `mux-refused:${clientMessageId}`, type: "error", message } });
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "completed" } });
   }
 
@@ -608,7 +597,7 @@ export class HerdrHarnessSession {
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "restored-prompt", severity: "info",
       title: kept ? `${label} kept text in its input box` : `${label} may have kept your message in its input box`,
-      description: `${kept ? "The input box was not cleared, and the text in it may not be your message." : "If the message was not sent, it may still be in the input box."} To remove it, clear the input box in the terminal (Herdr screen, then ⋯, then Open in terminal).`,
+      description: `${kept ? "The input box was not cleared, and the text in it may not be your message." : "If the message was not sent, it may still be in the input box."} To remove it, clear the input box in the terminal (Mux screen, then ⋯, then Open in terminal).`,
     } });
   }
 
@@ -695,7 +684,7 @@ export class HerdrHarnessSession {
   /** True while the last validation could not read the plugin setting: shell input is refused, but it was not turned off and no opt-in was forgotten. */
   shellSettingUnreadable = false;
 
-  /** True when this chat's flag was turned off through `herdr.chat.allow-shell` while it was closed (the plugin setting may still be on). */
+  /** True when this chat's flag was turned off through `mux.chat.allow-shell` while it was closed (the plugin setting may still be on). */
   private chatShellRevoked(): boolean {
     const agentId = this.paseoAgentId;
     return Boolean(agentId && this.deps.shellRevoked?.(agentId));
@@ -712,7 +701,7 @@ export class HerdrHarnessSession {
       delete binding.allowShellEpoch;
       this.persist();
     }
-    if (binding.occupant?.shell) this.freeze("Shell input is turned off", `Shell input is turned off ${cause === "chat" ? "for this conversation" : "in the Herdr plugin settings"}; no input will be sent to the shell.`);
+    if (binding.occupant?.shell) this.freeze("Shell input is turned off", `Shell input is turned off ${cause === "chat" ? "for this conversation" : "in the Mux plugin settings"}; no input will be sent to the shell.`);
   }
 
   /** The conversation is the one that admitted the prompt and its flag is still on. The kill switch and every revocation clear the flag and bump the generation synchronously, so this sees them. */
@@ -772,14 +761,14 @@ export class HerdrHarnessSession {
     if (agent && (!adapterAcceptsKind(this.adapter, agent.agent) || (nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef)))) {
       const changedSession = adapterAcceptsKind(this.adapter, agent.agent) && nativeRef && !sameRef(reportedRef, binding.sessionRef);
       this.freeze(changedSession ? "The native session changed" : "The bound agent was replaced",
-        changedSession ? "The old conversation is frozen. Open Import session, choose the Herdr provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process." : "The bound foreground agent changed; no input will be sent to its replacement.");
+        changedSession ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process." : "The bound foreground agent changed; no input will be sent to its replacement.");
       return null;
     }
     // First validation of a binding (an import or bind never validated): new-work routing decides the adapter.
     // An existing occupant binding keeps `adapterAcceptsKind`, so a saved fallback chat survives a later detection.
     if (agent && !binding.occupant && this.deps.routesNewWork && !this.deps.routesNewWork(agent.agent)) {
       this.freeze(`This pane is handled by another provider`,
-        `Herdr detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${this.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`);
+        `The terminal backend detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${this.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`);
       return null;
     }
     if (!agent) {
@@ -810,7 +799,7 @@ export class HerdrHarnessSession {
     const process = result.process_info;
     const pid = process.foreground_process_group_id;
     if (process.pane_id !== agent.pane_id) {
-      // Herdr resolves an old pane id to its new location after a move. The move
+      // The backend resolves an old pane id to its new location after a move. The move
       // can happen between agent.list and process_info; re-read both identities
       // instead of treating an alias response as a replaced process.
       if (!moveRetry) return this.validateAgent(true, seq);
@@ -863,7 +852,7 @@ export class HerdrHarnessSession {
   }
 
   /**
-   * Validation of a shell binding. The occupant is the shell itself (pid = Herdr's `shell_pid`, start time from `ps`):
+   * Validation of a shell binding. The occupant is the shell itself (pid = the backend's `shell_pid`, start time from `ps`):
    * the shell exiting, being replaced by another program or by another process freezes it. Idle = the shell owns the foreground;
    * working = a child owns it. Anything unreadable is `unknown`, which rejects prompts and ends nothing.
    */
@@ -873,12 +862,12 @@ export class HerdrHarnessSession {
     const previous = binding.occupant;
     const shellPid = process.shell_pid ?? null;
     const replaced = (description: string) => { this.freeze("The bound shell was replaced", description); return null; };
-    if (agent.agent) return replaced(`Herdr now detects ${agent.agent} in this pane, so it is no longer a plain shell; no input will be sent.`);
+    if (agent.agent) return replaced(`The terminal backend now detects ${agent.agent} in this pane, so it is no longer a plain shell; no input will be sent.`);
     if (!shellPid) return replaced("The bound shell has exited; no input will be sent.");
     if (previous && (previous.pid !== shellPid || previous.tty !== (process.tty ?? null))) {
       return replaced("The pane's shell process changed; no input will be sent to the replacement.");
     }
-    // `idle` needs `ps` to agree that the shell is alone in its group; it also sees the root processes Herdr hides.
+    // `idle` needs `ps` to agree that the shell is alone in its group; it also sees the root processes the backend hides.
     const foreground = known ?? await checkedShellForeground(shell, process);
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     if (foreground === "exec") return replaced("The shell's process now runs another program; no input will be sent to it.");
@@ -982,21 +971,8 @@ export class HerdrHarnessSession {
 
   /** Resolve backend-aware attach instructions for the fallback blocked-approval notice. */
   private blockedDescription(): string {
-    const hint = this.adapter.blockedHint;
-    if (!hint.includes("herdr agent attach <target>")) return hint;
-    const { terminalId, herdrSession, agentName } = this.state.binding;
-    let cmd: string | null = null;
-    if (terminalId.startsWith("hc:") && terminalId.length > 3) {
-      cmd = `herdr-core attach ${terminalId.slice(3)}`;
-    } else if (terminalId.startsWith("tmux:") && terminalId.length > 5) {
-      cmd = `tmux select-pane -t ${terminalId.slice(5)}`;
-    } else if (terminalId.startsWith("rex:") && terminalId.length > 4) {
-      cmd = `rex --autostart=false block focus ${terminalId.slice(4)}`;
-    } else {
-      const target = agentName ?? this.state.paneId ?? (terminalId || null);
-      if (target) cmd = attachCommand(herdrSession, target);
-    }
-    return cmd ? hint.replace("herdr agent attach <target>", cmd) : hint;
+    return fillAttachPlaceholder(this.adapter.blockedHint, this.state.binding.terminalId);
   }
+
 }
 export function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }

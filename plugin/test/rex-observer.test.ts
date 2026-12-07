@@ -1,8 +1,8 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
-import type { SubscriptionEventEnvelope } from "../server/herdr/client.js";
-import type { AgentInfo, PaneInfo } from "../server/herdr/schema.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import type { AgentInfo, PaneInfo } from "../server/backend/protocol.js";
 import { createRexObserver, isRelevantRexEvent, type RexChildProcess } from "../server/rex/observer.js";
 
 class FakeRexChild extends EventEmitter implements RexChildProcess {

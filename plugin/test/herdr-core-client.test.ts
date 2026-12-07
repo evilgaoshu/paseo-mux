@@ -3,7 +3,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { SubscriptionEventEnvelope } from "../server/herdr/client.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
@@ -17,7 +17,7 @@ import {
   TabListResultSchema,
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
-} from "../server/herdr/schema.js";
+} from "../server/backend/protocol.js";
 import { createHerdrCoreClient, encodeHcFrame, HC_FRAME_KIND } from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -198,7 +198,7 @@ afterEach(async () => {
 });
 
 describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
-  it("maps ping, workspaces/tabs from herdr-app doc, panes, agents (agy/claude/pi/codex/shell), process_info, and session refs", async () => {
+  it("maps ping, workspaces/tabs from mux-app doc, panes, agents (agy/claude/pi/codex/shell), process_info, and session refs", async () => {
     const hookStateDir = join(tempDir, "hc-hooks");
     const stateDir = join(tempDir, "hc-state");
     await mkdir(stateDir, { recursive: true });
@@ -315,7 +315,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     });
 
     const pong = PingResultSchema.parse(await client.ping());
-    expect(pong.version).toBe("0.9.5+hc.0.1.23");
+    expect(pong.version).toBe("0.1.23");
 
     const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
     expect(workspaces.workspaces).toHaveLength(1);
@@ -451,7 +451,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     });
   });
 
-  it("streams live JSON-RPC 2.0 events.subscribe notifications into HerdrEvent envelopes and tears down cleanly", async () => {
+  it("streams live JSON-RPC 2.0 events.subscribe notifications into MuxEvent envelopes and tears down cleanly", async () => {
     fake.on("events.subscribe", (params) => {
       // Simulate real herdr-core: naming `docs` alone narrows away all terminal events.
       const hasDocsOnly = Array.isArray(params.docs) && params.docs.length > 0 && !params.terminal;

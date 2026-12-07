@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { supportedThinkingLevels } from "../harness-extension/pi.js";
 import { isPiProcess, openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
 import { configurePi, readPiConfig, submitPiInput } from "../server/harness/pi/input.js";
-import type { PaneProcessInfo } from "../server/herdr/schema.js";
+import type { PaneProcessInfo } from "../server/backend/protocol.js";
 import { cleanupPi, MODELS, REF, startPi, waitFor } from "./pi-fake.js";
 
 afterEach(cleanupPi);

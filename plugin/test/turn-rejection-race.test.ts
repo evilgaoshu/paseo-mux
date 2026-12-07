@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import type { RestoredPromptOutcome } from "../server/harness/types.js";
-import type { AgentInfo, AgentStatus } from "../server/herdr/schema.js";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
@@ -19,7 +19,7 @@ const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", 
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 async function setup(options: { discard?: (text: string) => Promise<RestoredPromptOutcome> } = {}) {
@@ -31,7 +31,7 @@ async function setup(options: { discard?: (text: string) => Promise<RestoredProm
   const events: ProviderEvent[] = [];
   let gate: Promise<void> | null = null;
   let rejection: string | null = null;
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -41,7 +41,7 @@ async function setup(options: { discard?: (text: string) => Promise<RestoredProm
         gate = null;
         rejection = null;
         await held;
-        if (reject) throw new HerdrError("agent_not_ready", reject);
+        if (reject) throw new BackendError("agent_not_ready", reject);
       }
       return { type: "agent_prompted", agent };
     },
@@ -195,7 +195,7 @@ describe("rejection racing a status observation", () => {
 
   it("a working echo right after a rejected send starts no terminal turn (F2)", async () => {
     const { session, agent, events, hold } = await setup();
-    // The previous Paseo turn was stopped fast: its native end is consumed, so Herdr's late `working` is an echo.
+    // The previous Paseo turn was stopped fast: its native end is consumed, so the backend's late `working` is an echo.
     session.state.staleWorking = { endId: "old-end", echoed: false };
     const release = hold("Agent is busy");
     const pending = session.prompt(prompt("p1"));
@@ -221,7 +221,7 @@ describe("restored-prompt notice (F10)", () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); });
   afterEach(() => { vi.useRealTimers(); });
   const advance = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
-  /** Stop right after a prompt, then Herdr idles with no user entry: the early-abort path cancels and asks the adapter. */
+  /** Stop right after a prompt, then the backend idles with no user entry: the early-abort path cancels and asks the adapter. */
   async function abortEarly(discard?: (text: string) => Promise<RestoredPromptOutcome>) {
     const rig = await setup({ discard });
     await rig.session.prompt(prompt("p1"));

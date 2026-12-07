@@ -1,15 +1,15 @@
 import type { HarnessAdapter } from "./types.js";
 
 /**
- * Adapter routing (F3): the adapter id (persistence owner) is kept apart from the Herdr
- * `agent` kind and the Herdr integration. `select` is for NEW work (discovery, herdrBind,
+ * Adapter routing (F3): the adapter id (persistence owner) is kept apart from the backend
+ * `agent` kind and the backend integration. `select` is for NEW work (discovery, muxBind,
  * overview rows without a chat, restart): a specific kind match wins over the fallback.
  * `adapterAcceptsKind` is for validating an EXISTING binding, so a saved generic chat keeps
  * its adapter after the pane later gets detected as a specific agent; process identity
  * still guards against replacement.
  */
 export interface AdapterResolver {
-  /** Adapter for new work on a pane of Herdr `agent` kind `kind`: a specific match first, then the single fallback. */
+  /** Adapter for new work on a pane of the backend `agent` kind `kind`: a specific match first, then the single fallback. */
   select(kind: string | null | undefined): HarnessAdapter | null;
   byId(id: string): HarnessAdapter | undefined;
 }
@@ -28,7 +28,7 @@ export function createResolver(adapters: readonly HarnessAdapter[]): AdapterReso
     }
     for (const kind of adapter.nativeKinds) {
       const owner = byKind.get(kind);
-      if (owner) throw new Error(`Two harness adapters claim Herdr agent kind "${kind}": ${owner.id} and ${adapter.id}.`);
+      if (owner) throw new Error(`Two harness adapters claim agent kind "${kind}": ${owner.id} and ${adapter.id}.`);
       byKind.set(kind, adapter);
     }
   }

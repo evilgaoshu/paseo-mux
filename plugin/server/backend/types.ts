@@ -1,0 +1,81 @@
+/**
+ * Transport-neutral types shared by every pane backend (`herdr-core`, Rex, tmux) and the code that drives them.
+ */
+
+export interface RequestOptions {
+  /** Abort the in-flight request; rejects with `BackendError` code `aborted`. */
+  signal?: AbortSignal;
+}
+
+export interface SubscriptionDescriptor {
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface SubscriptionEventEnvelope {
+  /** Native event name, or synthetic observer.connected / observer.disconnected / observer.resync (local drop). */
+  event: string;
+  data: unknown;
+  /** Set when events were dropped (see `ReconnectOptions.onEventsLost`). */
+  eventsLost?: boolean;
+}
+
+export interface BackendSubscription {
+  [Symbol.asyncIterator](): AsyncIterator<SubscriptionEventEnvelope>;
+  close(): void;
+}
+
+export interface ReconnectOptions {
+  /** Delay between attempts; defaults to `baseDelayMs * 2^attempt`, capped at `maxDelayMs`. */
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  /** Bound on the number of reconnect attempts before the stream errors out. */
+  maxAttempts?: number;
+  /** Called once when the backend reports `events_lost` (history fell behind). */
+  onEventsLost?: (info: { message: string }) => void;
+}
+
+/** A backend refused or failed a request; `code` is a stable machine-readable reason (`agent_blocked`, `aborted`, …). */
+export class BackendError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BackendError";
+    this.code = code;
+  }
+}
+
+/** `agent.prompt` wait options. */
+export interface AgentPromptWaitOptions {
+  until?: Array<"idle" | "working" | "blocked" | "done" | "unknown">;
+  timeout_ms?: number;
+}
+
+/** `agent.prompt` params. */
+export interface AgentPromptParams {
+  target: string;
+  text: string;
+  wait?: AgentPromptWaitOptions;
+}
+
+/**
+ * Parse a `x.y.z` version into `[major, minor, patch]` when it is a plain
+ * dotted triple (an optional build suffix `-…`/`+…` is accepted and ignored).
+ * Returns `null` for anything else, so callers never mis-classify.
+ */
+export function parseVersion(version: string): [number, number, number] | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:$|[-+])/.exec(version);
+  if (!match) return null;
+  const parts = match.slice(1).map((part) => Number(part));
+  if (parts.some((part) => !Number.isSafeInteger(part))) return null;
+  return [parts[0]!, parts[1]!, parts[2]!];
+}
+
+/** `a >= b` for dotted version triples. */
+export function versionAtLeast(a: [number, number, number], b: [number, number, number]): boolean {
+  for (let i = 0; i < 3; i++) {
+    if (a[i]! > b[i]!) return true;
+    if (a[i]! < b[i]!) return false;
+  }
+  return true;
+}

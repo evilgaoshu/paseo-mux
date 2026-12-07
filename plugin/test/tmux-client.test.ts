@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { HerdrError } from "../server/herdr/client.js";
+import { BackendError } from "../server/backend/types.js";
 import {
   AgentListResultSchema,
   AgentPromptedResultSchema,
@@ -14,7 +14,7 @@ import {
   TabListResultSchema,
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
-} from "../server/herdr/schema.js";
+} from "../server/backend/protocol.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { launchAgent } from "../server/launch.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -46,7 +46,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       },
     });
     const ping = PingResultSchema.parse(await running.ping());
-    expect(ping.version).toBe("0.9.5+tmux.3.4");
+    expect(ping.version).toBe("3.4");
     expect(await running.tmuxStatus()).toEqual({ installed: true, running: true, version: "3.4", sessions: 1 });
 
     const noServer = createTmuxClient({
@@ -156,7 +156,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
           };
         }
         if (args[0] === "capture-pane") return { stdout: screen, stderr: "" };
-        if (args[0] === "send-keys") {
+        if (args[0] === "send-keys" || args[0] === "set-buffer" || args[0] === "paste-buffer") {
           sent.push([...args]);
           return { stdout: "", stderr: "" };
         }
@@ -185,6 +185,15 @@ describe("TmuxClient (mocked tmux runner)", () => {
       ["send-keys", "-t", "%5", "Enter"],
     ]);
 
+    // 1b. Multi-line prompt -> one bracketed paste (no embedded Enter keystrokes), then a single Enter
+    sent.length = 0;
+    await client.request("agent.prompt", { target: "tmux:%5", text: "Fix tests\nthen run lint" });
+    expect(sent.filter((args) => args[0] !== "set-buffer")).toEqual([
+      ["paste-buffer", "-p", "-d", "-b", expect.stringMatching(/^p4h-/), "-t", "%5"],
+      ["send-keys", "-t", "%5", "Enter"],
+    ]);
+    expect(sent.find((args) => args[0] === "set-buffer")?.at(-1)).toBe("Fix tests\nthen run lint");
+
     // 2. Working agent with allowWorking: true -> delivers steering text + Enter
     sent.length = 0;
     screen = "Thinking...\nWorking on tests\n";
@@ -210,7 +219,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
     // 4. Foreground dropped back to shell -> refuses with agent_not_found / agent_not_ready and sends nothing
     screen = "Ready\n";
     isAgent = false;
-    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf /" })).rejects.toBeInstanceOf(HerdrError);
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf /" })).rejects.toBeInstanceOf(BackendError);
     expect(sent).toEqual([]);
   });
 
@@ -271,7 +280,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       args: ["resume", "sess'id"],
     });
     const launchCmdCall = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
-    expect(launchCmdCall?.[5]).toBe("PASEO4HERDR_TMUX_PANE='%2' 'codex' 'resume' 'sess'\\''id'");
+    expect(launchCmdCall?.[5]).toBe("PASEO_MUX_TMUX_PANE='%2' 'codex' 'resume' 'sess'\\''id'");
 
     // Read pane strips ANSI by default
     const read = PaneReadResultSchema.parse(
@@ -317,7 +326,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(afterInstall.integrations.every((i) => i.state === "current")).toBe(true);
 
     // Verify HERDR_ENV=1 guard & TMUX_PANE guard in installed script
-    const claudeScript = await readFile(join(fakeHome, ".claude", "hooks", "paseo4herdr-tmux-session.sh"), "utf8");
+    const claudeScript = await readFile(join(fakeHome, ".claude", "hooks", "paseo-mux-tmux-session.sh"), "utf8");
     expect(claudeScript).toContain('HERDR_ENV:-}" != "1"');
     expect(claudeScript).toContain("TMUX_PANE");
 
@@ -532,6 +541,6 @@ describe("TmuxClient (mocked tmux runner)", () => {
       workspaceId: "tmux:ws:$9",
       cwd: "/repo",
     });
-    expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO4HERDR_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
+    expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO_MUX_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
   });
 });

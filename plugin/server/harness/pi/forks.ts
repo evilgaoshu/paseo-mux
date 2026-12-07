@@ -15,7 +15,7 @@ import {
 } from "./session-path.js";
 
 export interface PiForkContext extends PiPathContext {
-  /** Session references from the same pinned Herdr daemon, if available. */
+  /** Session references from the same pinned backend daemon, if available. */
   officialRefs?: readonly PiSessionRef[];
 }
 

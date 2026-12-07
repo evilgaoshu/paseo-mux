@@ -1,3 +1,4 @@
+import { createSocketProvider } from "./support/socket-backend.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,14 +11,13 @@ import {
   savePromptImages,
 } from "../server/attachments.js";
 import { bindingOf } from "../server/binding.js";
-import type { AgentInfo } from "../server/herdr/schema.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { createHerdrProvider } from "../server/provider.js";
-import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
+import { FakeBackend } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const TINY_PNG_B64 =
@@ -127,9 +127,9 @@ describe("prompt.image session integration & shell rejection", () => {
     expect(capabilitiesFor(adapter)).toContain("prompt.image");
 
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
+    const binding = bindingOf(agent, adapter);
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s1", binding, {
+    const session = new MuxHarnessSession("s1", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({
@@ -152,7 +152,7 @@ describe("prompt.image session integration & shell rejection", () => {
         },
       });
       expect(submitted).toHaveLength(1);
-      expect(submitted[0]).toMatch(/^\[Attached image: .*\/paseo4herdr\/attachments\/[0-9a-f-]+\.png\]$/);
+      expect(submitted[0]).toMatch(/^\[Attached image: .*\/paseo-mux\/attachments\/[0-9a-f-]+\.png\]$/);
       const match = /\[Attached image: (.+)\]/.exec(submitted[0]!);
       expect(match).not.toBeNull();
       expect((await fs.lstat(match![1]!)).mode & 0o777).toBe(0o600);
@@ -167,9 +167,9 @@ describe("prompt.image session integration & shell rejection", () => {
 
     const adapter = makeFakeAdapter(undefined, { binding: "pane", turnEvidence: "status" });
     const agent = fakeAgent({ agent: null, agent_session: null });
-    const binding = { ...bindingOf(agent, adapter, null), allowShell: true, allowShellEpoch: 1, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true as const } };
+    const binding = { ...bindingOf(agent, adapter), allowShell: true, allowShellEpoch: 1, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true as const } };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s-shell", binding, {
+    const session = new MuxHarnessSession("s-shell", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({ type: "pane_process_info", process_info: { pane_id: agent.pane_id, shell_pid: 100, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "bash" }] } }),
@@ -185,7 +185,7 @@ describe("prompt.image session integration & shell rejection", () => {
     });
     const failed = events.find((e) => e.type === "session.prompt_result");
     expect(failed).toMatchObject({ result: { type: "failed", error: { message: expect.stringMatching(/not supported for shell/i) } } });
-    await expect(fs.lstat(path.join(stateDir, "paseo4herdr", "attachments"))).rejects.toThrow();
+    await expect(fs.lstat(path.join(stateDir, "paseo-mux", "attachments"))).rejects.toThrow();
     session.close();
   });
 });
@@ -195,10 +195,10 @@ describe("transcript-mode idle-settle safety valve", () => {
     const transcript = new FakeTranscript();
     const adapter = makeFakeAdapter(transcript);
     let currentAgent = fakeAgent({ agent_status: "idle", completion_seq: 1 });
-    const binding = bindingOf(currentAgent, adapter, null);
+    const binding = bindingOf(currentAgent, adapter);
     const events: ProviderEvent[] = [];
 
-    const session = new HerdrHarnessSession("s-settle", binding, {
+    const session = new MuxHarnessSession("s-settle", binding, {
       adapter,
       transcriptIdleSettleMs: 40,
       listAgents: async () => [currentAgent],
@@ -234,14 +234,14 @@ describe("transcript-mode idle-settle safety valve", () => {
 
 describe("Paseo listDraftControls probe guard", () => {
   it("answers session.open without PASEO_AGENT_ID as an empty probe session without invoking launch()", async () => {
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     const launch = vi.fn(async () => {
       throw new Error("launch must NOT be called for draft-controls probe");
     });
     const adapter = makeFakeAdapter(undefined, {
       launch: { kind: FAKE_HARNESS_ID, args: () => [] },
     });
-    const provider = createHerdrProvider(adapter, async () => fake.socketPath, {
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, {
       ignoreDraftControlsProbe: true,
       launch,
     });
@@ -299,8 +299,8 @@ describe("native two-step bracketed-paste image delivery", () => {
       },
     };
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("s-bline", binding, {
+    const binding = bindingOf(agent, adapter);
+    const session = new MuxHarnessSession("s-bline", binding, {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
@@ -389,8 +389,8 @@ describe("native two-step bracketed-paste image delivery", () => {
       },
     };
     const agent = fakeAgent();
-    const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("s-beach", binding, {
+    const binding = bindingOf(agent, adapter);
+    const session = new MuxHarnessSession("s-beach", binding, {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
