@@ -2,6 +2,7 @@
   "id": "paseo-mux",
   "name": "Mux",
   "description": "Chat with Claude Code, Codex, Antigravity, and Pi running in herdr-core, Rex, and tmux panes from Paseo",
+  "icon": "assets/icon.png",
   "requirements": {
     "paseo": ">=0.11.1"
   },
