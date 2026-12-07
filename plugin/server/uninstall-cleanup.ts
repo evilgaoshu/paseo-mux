@@ -1,16 +1,10 @@
+import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, LEGACY_HOOKS_KEY, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_PLUGIN_ID = "paseo-mux";
-const TMUX_HOOK_MARKER = "paseo4herdr tmux session hook";
-const CLAUDE_STATUSLINE_MARKER = "paseo4herdr claude statusline hook";
-const PI_COMPANION_MARKER = "// paseo4herdr Pi input companion.";
-const HOOK_SCRIPT_NAME = "paseo4herdr-tmux-session.sh";
-const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo4herdr-claude-statusline.sh";
-const PI_HOOK_EXT_NAME = "paseo4herdr-tmux-session.ts";
-const PI_COMPANION_NAME = "paseo4herdr-pi-input.ts";
 
 export interface UninstallCheckOptions {
   /** Override `$PASEO_HOME` (default `env.PASEO_HOME || path.join(home, ".paseo")`). */
@@ -181,9 +175,9 @@ function removeAgyHookConfig(configPath: string): boolean {
   } catch {
     return false;
   }
-  if (!isPlainObject(raw) || !Object.hasOwn(raw, "paseo4herdr-tmux")) return false;
+  if (!isPlainObject(raw) || !Object.hasOwn(raw, LEGACY_HOOKS_KEY)) return false;
   const next: Record<string, unknown> = { ...raw };
-  delete next["paseo4herdr-tmux"];
+  delete next[LEGACY_HOOKS_KEY];
   if (Object.keys(next).length === 0) {
     fs.rmSync(configPath, { force: true });
   } else {
@@ -286,7 +280,7 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
 
     // 3. Remove real (non-symlink) paseo4herdr state files & directories.
     const xdgState = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
-    const stateBase = path.join(xdgState, "paseo4herdr");
+    const stateBase = path.join(xdgState, STATE_DIR_NAME);
     for (const cacheName of ["claude-quota.json", "agy-quota.json"] as const) {
       const cachePath = path.join(stateBase, cacheName);
       try {

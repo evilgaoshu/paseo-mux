@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { bindingOf, persistenceOf } from "../server/binding.js";
-import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
+import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { ModelCache } from "../server/config.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, TranscriptSnapshot, TranscriptUsage } from "../server/harness/types.js";
@@ -228,7 +228,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
     const events: ProviderEvent[] = [];
     const adapter = withUsage(makeFakeAdapter(transcript), () => usage);
     const agent = makeAgent();
-    const session = new HerdrHarnessSession("s-cache", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s-cache", bindingOf(agent, adapter, null), {
       adapter,
       listAgents: async () => [agent],
       request: async (method) => {

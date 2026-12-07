@@ -20,13 +20,11 @@ import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
 import type { PermissionResponder } from "./host.js";
 
-/** Type-checked backend request runner (see `BackendParams`). */
-export type HerdrRequest = BackendRequestFn;
 export interface SessionDeps {
   adapter: HarnessAdapter;
   /** `includeShells` also lists plain shell panes; only a binding that opted into shell input asks for it. */
   listAgents(signal?: AbortSignal, options?: { includeShells?: boolean }): Promise<AgentInfo[]>;
-  request: HerdrRequest;
+  request: BackendRequestFn;
   subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
   emit(event: ProviderEvent): void;
   getHerdrSession?: () => string | null;
@@ -146,7 +144,7 @@ function attachHintFor(terminalId: string, herdrSession: string | null, agentNam
   return attachCommand(herdrSession, agentName);
 }
 
-export class HerdrHarnessSession {
+export class MuxHarnessSession {
   readonly state: SessionState;
   readonly controller = new AbortController();
   private readonly prompts: PromptController;
@@ -399,14 +397,14 @@ export class HerdrHarnessSession {
       const { herdrSession, agentName, terminalId } = this.state.binding;
       if (!agentName) throw error;
       const text = messageOf(error);
-      throw new Error(`${/[.!?]$/.test(text) ? text : `${text}.`} The agent keeps running in Herdr; attach with: ${attachHintFor(terminalId, herdrSession, agentName)}`);
+      throw new Error(`${/[.!?]$/.test(text) ? text : `${text}.`} The agent keeps running in its terminal; attach with: ${attachHintFor(terminalId, herdrSession, agentName)}`);
     }
     if (this.isAborted) return;
     const readonly = this.state.outcome === "readonly";
     const attach = attachHintFor(launched.terminalId, this.state.binding.herdrSession, launched.agentName);
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
-      id: "attach", severity: "info", title: `${this.adapter.label} agent running in Herdr`,
-      description: `The agent ${launched.agentName} is running in Herdr and keeps running if you close this conversation. Attach from a terminal with: ${attach}`
+      id: "attach", severity: "info", title: `${this.adapter.label} agent running in its terminal`,
+      description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation. Attach from a terminal with: ${attach}`
         + (readonly ? ". This conversation is read-only." : ""),
     } });
   }
@@ -422,7 +420,7 @@ export class HerdrHarnessSession {
     const readonly = this.state.outcome === "readonly";
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "attach", severity: "info", title: `Opened a running ${this.adapter.label} agent`,
-      description: `This conversation is attached to an agent that keeps running in Herdr if you close it. Earlier messages are shown with the time this conversation was opened.`
+      description: `This conversation is attached to an agent that keeps running in its terminal if you close it. Earlier messages are shown with the time this conversation was opened.`
         + (agentName ? ` Attach from a terminal with: ${attachCommand(herdrSession, agentName)}` : "")
         + (readonly ? ". This conversation is read-only." : ""),
     } });
@@ -542,7 +540,7 @@ export class HerdrHarnessSession {
       paneId: agent?.pane_id,
     });
     return { type: "timeline.item", sessionId: this.sessionId, item: { id: `herdr-import-title:${terminalId}`, type: "user_message",
-      text: `${title}\n(Title added by the Herdr plugin on import. Nothing was sent to the pane.)` } };
+      text: `${title}\n(Title added by the Mux plugin on import. Nothing was sent to the pane.)` } };
   }
 
   /**
@@ -608,7 +606,7 @@ export class HerdrHarnessSession {
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "restored-prompt", severity: "info",
       title: kept ? `${label} kept text in its input box` : `${label} may have kept your message in its input box`,
-      description: `${kept ? "The input box was not cleared, and the text in it may not be your message." : "If the message was not sent, it may still be in the input box."} To remove it, clear the input box in the terminal (Herdr screen, then ⋯, then Open in terminal).`,
+      description: `${kept ? "The input box was not cleared, and the text in it may not be your message." : "If the message was not sent, it may still be in the input box."} To remove it, clear the input box in the terminal (Mux screen, then ⋯, then Open in terminal).`,
     } });
   }
 
@@ -712,7 +710,7 @@ export class HerdrHarnessSession {
       delete binding.allowShellEpoch;
       this.persist();
     }
-    if (binding.occupant?.shell) this.freeze("Shell input is turned off", `Shell input is turned off ${cause === "chat" ? "for this conversation" : "in the Herdr plugin settings"}; no input will be sent to the shell.`);
+    if (binding.occupant?.shell) this.freeze("Shell input is turned off", `Shell input is turned off ${cause === "chat" ? "for this conversation" : "in the Mux plugin settings"}; no input will be sent to the shell.`);
   }
 
   /** The conversation is the one that admitted the prompt and its flag is still on. The kill switch and every revocation clear the flag and bump the generation synchronously, so this sees them. */
@@ -772,14 +770,14 @@ export class HerdrHarnessSession {
     if (agent && (!adapterAcceptsKind(this.adapter, agent.agent) || (nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef)))) {
       const changedSession = adapterAcceptsKind(this.adapter, agent.agent) && nativeRef && !sameRef(reportedRef, binding.sessionRef);
       this.freeze(changedSession ? "The native session changed" : "The bound agent was replaced",
-        changedSession ? "The old conversation is frozen. Open Import session, choose the Herdr provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process." : "The bound foreground agent changed; no input will be sent to its replacement.");
+        changedSession ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process." : "The bound foreground agent changed; no input will be sent to its replacement.");
       return null;
     }
     // First validation of a binding (an import or bind never validated): new-work routing decides the adapter.
     // An existing occupant binding keeps `adapterAcceptsKind`, so a saved fallback chat survives a later detection.
     if (agent && !binding.occupant && this.deps.routesNewWork && !this.deps.routesNewWork(agent.agent)) {
       this.freeze(`This pane is handled by another provider`,
-        `Herdr detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${this.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`);
+        `The terminal backend detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${this.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`);
       return null;
     }
     if (!agent) {
@@ -873,7 +871,7 @@ export class HerdrHarnessSession {
     const previous = binding.occupant;
     const shellPid = process.shell_pid ?? null;
     const replaced = (description: string) => { this.freeze("The bound shell was replaced", description); return null; };
-    if (agent.agent) return replaced(`Herdr now detects ${agent.agent} in this pane, so it is no longer a plain shell; no input will be sent.`);
+    if (agent.agent) return replaced(`The terminal backend now detects ${agent.agent} in this pane, so it is no longer a plain shell; no input will be sent.`);
     if (!shellPid) return replaced("The bound shell has exited; no input will be sent.");
     if (previous && (previous.pid !== shellPid || previous.tty !== (process.tty ?? null))) {
       return replaced("The pane's shell process changed; no input will be sent to the replacement.");

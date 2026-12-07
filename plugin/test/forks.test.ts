@@ -6,7 +6,7 @@ import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server
 import { findPiForks } from "../server/harness/pi/forks.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FORK_SCAN_INTERVAL_MS } from "../server/forks.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { NativeFork } from "../server/harness/types.js";
@@ -61,7 +61,7 @@ describe("Pi findForks", () => {
 });
 
 describe("ForkWatcher", () => {
-  const sessions: HerdrHarnessSession[] = [];
+  const sessions: MuxHarnessSession[] = [];
   afterEach(() => { for (const session of sessions.splice(0)) session.close(); vi.useRealTimers(); });
 
   function makeAgent(value = "fake-session-1"): AgentInfo {
@@ -79,7 +79,7 @@ describe("ForkWatcher", () => {
     store.set([{ id: "u", kind: "user", text: "q" }, { id: "a", kind: "assistant", text: "r" }]);
     const adapter = { ...makeFakeAdapter(store), findForks: async () => { state.calls++; return state.forks; } };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("local", bindingOf(state.agent, adapter, null), {
+    const session = new MuxHarnessSession("local", bindingOf(state.agent, adapter, null), {
       adapter, listAgents: async () => [state.agent],
       request: async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane", foreground_process_group_id: 100, tty: "/dev/pts/fake",

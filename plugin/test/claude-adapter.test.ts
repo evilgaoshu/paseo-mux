@@ -8,7 +8,7 @@ import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { HerdrClient } from "./support/herdr-socket-client.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
 const BASE_CONFIG: ProviderSessionConfig = {
@@ -261,7 +261,7 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     fake.reply("pane.send_keys", { type: "ok" });
 
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "paseo-sess-1",
       {
         harness: "claude",

@@ -1,5 +1,5 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -134,7 +134,7 @@ export const agyAdapter: HarnessAdapter = {
       accepts: (kind: string | null | undefined) => kind === "agy",
     };
     try {
-      return classifyHerdrPrompt(
+      return classifyPromptDelivery(
         await request(
           "agent.prompt",
           { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -144,7 +144,7 @@ export const agyAdapter: HarnessAdapter = {
         expectation,
       );
     } catch (error) {
-      return classifyHerdrPrompt(undefined, error, expectation);
+      return classifyPromptDelivery(undefined, error, expectation);
     }
   },
   interruptKeys: ["esc"],

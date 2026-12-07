@@ -88,7 +88,7 @@ export function persistenceOf(binding: Binding): ProviderPersistence {
 }
 
 export function parseBinding(persistence: ProviderPersistence, adapter: HarnessAdapter): Binding {
-  if (persistence.version !== PERSISTENCE_VERSION) throw new Error("Invalid Herdr session persistence version");
+  if (persistence.version !== PERSISTENCE_VERSION) throw new Error("Invalid Mux session persistence version");
   const parsed = z.object({
     harness: z.string(),
     herdrSession: z.string().nullable().default(null),
@@ -104,7 +104,7 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
     decisions: z.array(z.unknown()).optional(),
     importTitled: z.literal(true).optional(),
   }).parse(persistence.data);
-  if (parsed.harness !== adapter.id) throw new Error("Herdr session belongs to another harness");
+  if (parsed.harness !== adapter.id) throw new Error("Mux session belongs to another harness");
   return {
     harness: parsed.harness,
     herdrSession: parsed.herdrSession,

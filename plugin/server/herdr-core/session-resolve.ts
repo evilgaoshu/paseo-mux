@@ -1,3 +1,4 @@
+import { STATE_DIR_NAME } from "../../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -43,7 +44,7 @@ export function hcHookStateDir(opts: HcSessionResolveOptions = {}): string {
   if (override) return resolve(home, expandTilde(override, home));
   const xdgState = env.XDG_STATE_HOME?.trim();
   const stateRoot = xdgState ? resolve(home, expandTilde(xdgState, home)) : join(home, ".local", "state");
-  return join(stateRoot, "paseo4herdr", "hc-sessions");
+  return join(stateRoot, STATE_DIR_NAME, "hc-sessions");
 }
 
 /** Path of the JSON hook record for one `herdr-core` terminal address (`t6` -> `.../addr-t6.json`). */

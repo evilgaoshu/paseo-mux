@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
-import { createHerdrProvider } from "./server/provider.js";
+import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
 import { resolveTarget } from "./server/herdr/target.js";
@@ -95,7 +95,7 @@ export default function contribute(server: PluginServerContext) {
     server.on(name, (_event, context) => { host.capture(context.paseo); });
   }
   for (const adapter of harnesses) {
-    server.registerProvider(createHerdrProvider(adapter, socketPath, {
+    server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,
       ignoreDraftControlsProbe: true,
       getHerdrSession: () => null,

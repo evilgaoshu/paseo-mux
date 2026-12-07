@@ -63,7 +63,7 @@ export function herdrCoreClientAttachSpec(terminalId: string): AttachSpec | null
  * Open a Herdr, herdr-core, or tmux pane as a Paseo terminal in the workspace for `cwd`: a terminal running the attach
  * command without a shell. Returns the Paseo workspace to navigate to.
  */
-export async function openHerdrTerminal(
+export async function openMuxTerminal(
   paseo: Paseo,
   target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string; terminalId?: string; workspaceId?: string },
 ): Promise<string> {
@@ -123,7 +123,7 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
     if (cwd && (pane.attach || isHc || isTmux)) {
       const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Herdr";
       try {
-        return { agentId: null, workspaceId: await openHerdrTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
+        return { agentId: null, workspaceId: await openMuxTerminal(paseo, { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId }), note: null };
       } catch (error) {
         throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
       }
@@ -146,7 +146,7 @@ export async function bindNewPane(paseo: Paseo, ready: Ready, pane: NewPane, fal
  * through Paseo's native `agents.create` launch path, so the daemon spawns the agent on the active
  * backend (`herdr-core` / Rex / `tmux`) and binds a live chat to it.
  */
-export async function launchHerdrAgent(
+export async function launchMuxAgent(
   paseo: Paseo,
   folder: string,
   provider: string,

@@ -1,6 +1,6 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
-import { classifyHerdrPrompt } from "../../prompt.js";
+import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -213,7 +213,7 @@ export const claudeAdapter: ClaudeAdapter = {
       accepts: (kind: string | null | undefined) => kind === "claude",
     };
     try {
-      return classifyHerdrPrompt(
+      return classifyPromptDelivery(
         await request(
           "agent.prompt",
           { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
@@ -223,7 +223,7 @@ export const claudeAdapter: ClaudeAdapter = {
         expectation,
       );
     } catch (error) {
-      return classifyHerdrPrompt(undefined, error, expectation);
+      return classifyPromptDelivery(undefined, error, expectation);
     }
   },
   interruptKeys: ["esc"],

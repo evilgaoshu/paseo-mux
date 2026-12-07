@@ -5,10 +5,10 @@ import { AgentPromptedResultSchema, type AgentSessionRef } from "./backend/proto
 import { BackendError } from "./backend/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import { formatPromptWithAttachments, savePromptImages, type ImageAttachmentInput } from "./attachments.js";
-import type { HerdrHarnessSession } from "./session.js";
+import type { MuxHarnessSession } from "./session.js";
 import { shellTextProblem } from "./shell.js";
 
-const DEFINITE_HERDR_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
+const DEFINITE_PROMPT_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
 
@@ -34,9 +34,9 @@ export interface PromptExpectation {
 }
 
 /** Only server errors proven to occur before input submission are definite rejection. */
-export function classifyHerdrPrompt(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
+export function classifyPromptDelivery(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
   if (error !== undefined) {
-    return error instanceof BackendError && DEFINITE_HERDR_REJECTIONS.has(error.code)
+    return error instanceof BackendError && DEFINITE_PROMPT_REJECTIONS.has(error.code)
       ? { type: "rejected", message: error.message }
       : { type: "uncertain", message: error instanceof Error ? error.message : String(error) };
   }
@@ -52,7 +52,7 @@ export class PromptController {
   /** The submission being admitted/delivered; a Stop that arrives meanwhile waits for it (see `interrupt`). */
   private inFlight: Promise<void> | null = null;
 
-  constructor(private readonly session: HerdrHarnessSession) {}
+  constructor(private readonly session: MuxHarnessSession) {}
 
   async prompt(prompt: ProviderPrompt): Promise<void> {
     const run = this.admit(prompt);
@@ -70,12 +70,12 @@ export class PromptController {
     if (state.outcome !== "active") {
       const shell = state.binding.occupant?.shell || state.binding.allowShell;
       return fail(shell
-        ? "This shell conversation is read-only. Check the pane in the terminal, then open a new shell chat from the Herdr screen with shell input enabled."
+        ? "This shell conversation is read-only. Check the pane in the terminal, then open a new shell chat from the Mux screen with shell input enabled."
         : session.adapter.binding === "pane"
-          ? "This pane conversation is read-only. Open the current agent from the Herdr screen to continue in a new chat."
+          ? "This pane conversation is read-only. Open the current agent from the Mux screen to continue in a new chat."
           : "This conversation is read-only; import the current native session separately to continue");
     }
-    if (!state.connected) return fail("Input is suspended until Herdr and the bound native session are reconciled");
+    if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled");
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
       return fail("Only auto and steer delivery prompts are supported");
     }
@@ -142,7 +142,7 @@ export class PromptController {
         return;
       }
       if (state.binding.allowShell && session.shellSettingUnreadable) {
-        fail("Shell input is unavailable right now: the Herdr plugin settings could not be read. It was not turned off. Nothing was typed; try again.");
+        fail("Shell input is unavailable right now: the Mux plugin settings could not be read. It was not turned off. Nothing was typed; try again.");
         return;
       }
       // Text a shell can never take is the sender's to fix, not a broken conversation. The adapter checks it again at the write.

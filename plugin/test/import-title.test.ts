@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { discoverSessions } from "../server/discovery.js";
 import { createResolver } from "../server/harness/resolve.js";
@@ -18,7 +18,7 @@ const pane = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: true, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0, ...overrides });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) session.close();
@@ -37,7 +37,7 @@ const request: BackendRequestFn = async (method) => {
 /** Open `binding` the way Paseo does and return the events up to the open. */
 async function open(adapter: HarnessAdapter, binding: Binding, agents: AgentInfo[], history: "replay" | "skip" | "replay-live" = "replay") {
   const events: ProviderEvent[] = [];
-  const session = new HerdrHarnessSession("s", parseBinding(persistenceOf(binding), adapter), {
+  const session = new MuxHarnessSession("s", parseBinding(persistenceOf(binding), adapter), {
     adapter,
     listAgents: async () => agents,
     request,
@@ -54,7 +54,7 @@ async function open(adapter: HarnessAdapter, binding: Binding, agents: AgentInfo
 const userRows = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "timeline.item" && e.item.type === "user_message" ? [e.item.text] : []);
 /** What Paseo shows on the tab: the first line of the first user message in the replayed history. */
 const tabTitle = (events: ProviderEvent[]) => userRows(events)[0]?.split("\n")[0];
-const NOTE = "(Title added by the Herdr plugin on import. Nothing was sent to the pane.)";
+const NOTE = "(Title added by the Mux plugin on import. Nothing was sent to the pane.)";
 
 describe("herdr-generic import title", () => {
   it("names an agent pane after its terminal title, after session.opened", async () => {
@@ -97,7 +97,7 @@ describe("herdr-generic import title", () => {
     // Resuming with the persisted binding must not re-emit the synthetic title row or query listAgents for it.
     let listCalls = 0;
     const resumeEvents: ProviderEvent[] = [];
-    const resumed = new HerdrHarnessSession("s2", persisted, {
+    const resumed = new MuxHarnessSession("s2", persisted, {
       adapter: genericAdapter,
       listAgents: async () => { listCalls += 1; return []; },
       request,

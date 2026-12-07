@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
@@ -16,7 +16,7 @@ const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", 
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 const turns = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.turn" ? [e.state] : []);
@@ -31,7 +31,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
   const events: ProviderEvent[] = [];
   let release!: () => void;
   let gate: Promise<void> | null = null;
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -104,7 +104,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     const adapter = makeFakeAdapter(store);
     const events: ProviderEvent[] = [];
     let stall = true;
-    const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+    const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
       adapter, listAgents: async () => [structuredClone(agent)],
       request: async (method) => {
         if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",

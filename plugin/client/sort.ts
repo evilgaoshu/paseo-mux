@@ -1,9 +1,9 @@
 import { agentLabel } from "./helpers.js";
-import type { HerdrAgentStatus, OverviewAgent, OverviewWorkspace } from "../shared/rpc.js";
+import type { PaneAgentStatus, OverviewAgent, OverviewWorkspace } from "../shared/rpc.js";
 import { cacheColdAtMs } from "./time.js";
 
 /**
- * Sorting and grouping for the Herdr screen. Pure: comparators read only the data they are given (never the clock), so rows
+ * Sorting and grouping for the Mux screen. Pure: comparators read only the data they are given (never the clock), so rows
  * move when new data arrives and not on a timer tick.
  */
 
@@ -41,7 +41,7 @@ export function isSortField(value: unknown): value is SortField {
 }
 
 /** Most urgent first on ascending: blocked needs a person, then working, done, idle, unknown. */
-export const STATUS_RANK: Record<HerdrAgentStatus, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 4 };
+export const STATUS_RANK: Record<PaneAgentStatus, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 4 };
 
 /** The direction a field starts in when picked: times newest first, cache soonest cold first, status most urgent first. */
 export function defaultDir(field: SortField): SortDir {
@@ -99,7 +99,7 @@ export function flattenOverview(workspaces: readonly OverviewWorkspace[]): FlatA
 }
 
 /** Herdr's own order: workspace, tab, pane number (unknown pane numbers last), then terminal id for a stable tie. */
-export function compareHerdrOrder(a: FlatAgent, b: FlatAgent): number {
+export function compareMuxOrder(a: FlatAgent, b: FlatAgent): number {
   return a.workspace.number - b.workspace.number
     || a.tab.number - b.tab.number
     || (a.agent.paneNumber ?? Number.MAX_SAFE_INTEGER) - (b.agent.paneNumber ?? Number.MAX_SAFE_INTEGER)
@@ -141,7 +141,7 @@ export function sortValue(field: SortField, item: FlatAgent): number | string | 
 /** Comparator for a field and direction. Unknown values sort last whichever way it points; ties fall back to Herdr order. */
 export function comparator(field: SortField, dir: SortDir): (a: FlatAgent, b: FlatAgent) => number {
   const sign = dir === "asc" ? 1 : -1;
-  if (field === "herdr") return (a, b) => sign * compareHerdrOrder(a, b);
+  if (field === "herdr") return (a, b) => sign * compareMuxOrder(a, b);
   return (a, b) => {
     const x = sortValue(field, a);
     const y = sortValue(field, b);
@@ -151,7 +151,7 @@ export function comparator(field: SortField, dir: SortDir): (a: FlatAgent, b: Fl
       const order = typeof x === "string" && typeof y === "string" ? x.localeCompare(y) : (x as number) - (y as number);
       if (order !== 0) return sign * order;
     }
-    return compareHerdrOrder(a, b);
+    return compareMuxOrder(a, b);
   };
 }
 

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import { attachCommand, paneReadCommand } from "../server/herdr-commands.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -21,7 +21,7 @@ function makeAgent(sessionRef: { kind: "id" | "path"; value: string } | null = {
 const prompt = (id: string): ProviderPrompt => ({ clientMessageId: id, delivery: "auto",
   input: { type: "message", content: [{ type: "text", text: "hello" }] } });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo; herdrSession?: string | null } = {}) {
@@ -30,7 +30,7 @@ function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo; her
   const events: ProviderEvent[] = [];
   const delivered: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const herdrSession = options.herdrSession ?? null;
-  const session = new HerdrHarnessSession("created", pendingBinding(adapter, herdrSession, config.cwd), {
+  const session = new MuxHarnessSession("created", pendingBinding(adapter, herdrSession, config.cwd), {
     adapter, listAgents: async () => [agent],
     request: async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
@@ -91,7 +91,7 @@ it("an open failure after a successful launch fails the request but says where t
   const { session, events } = setup();
   vi.spyOn(session.adapter, "resolveTranscript").mockRejectedValue(new Error("transcript index unreadable"));
   await expect(session.create(config, "replay", "req")).rejects.toThrow(
-    "transcript index unreadable. The agent keeps running in Herdr; attach with: herdr agent attach paseo-abc123");
+    "transcript index unreadable. The agent keeps running in its terminal; attach with: herdr agent attach paseo-abc123");
   expect(notices(events)).toEqual([]);
 });
 
@@ -127,7 +127,7 @@ it("close during launch with a launcher that rejects on abort stays quiet", asyn
 
 it("refuses to create when no launcher is wired", async () => {
   const { session } = setup();
-  const bare = new HerdrHarnessSession("x", pendingBinding(session.adapter, null, "/work"), { ...session.deps, launch: undefined });
+  const bare = new MuxHarnessSession("x", pendingBinding(session.adapter, null, "/work"), { ...session.deps, launch: undefined });
   await expect(bare.create(config, "skip")).rejects.toThrow(/not supported/);
 });
 
@@ -140,6 +140,6 @@ it("builds attach and pane-read commands with the session flag only for named se
 });
 
 it("surfaces an unreachable launch failure as the create error message", async () => {
-  const { session } = setup({ launch: async () => { throw new LaunchError("Herdr became unreachable during launch; the agent was probably stopped with it", "unreachable"); } });
-  await expect(session.create(config, "replay", "req")).rejects.toThrow("Herdr became unreachable during launch");
+  const { session } = setup({ launch: async () => { throw new LaunchError("The terminal backend became unreachable during launch; the agent was probably stopped with it", "unreachable"); } });
+  await expect(session.create(config, "replay", "req")).rejects.toThrow("The terminal backend became unreachable during launch");
 });

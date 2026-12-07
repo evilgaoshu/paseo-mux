@@ -119,9 +119,9 @@ it("drops the pending history re-send when the chat is closed first", async () =
 it("refuses an agent that is gone, one of another kind, and a malformed option, never launching", async () => {
   const { events, launches, open, failure } = await rig({ agents: [liveAgent(), liveAgent({ terminal_id: "term-other", agent: "other" })] });
   await open("a", "gone", bound("term-missing"));
-  expect(await failure("gone")).toBe("The Herdr agent in terminal term-missing is no longer running");
+  expect(await failure("gone")).toBe("The agent in terminal term-missing is no longer running");
   await open("b", "kind", bound("term-other"));
-  expect(await failure("kind")).toBe("The Herdr agent in terminal term-other is not a Fake agent");
+  expect(await failure("kind")).toBe("The agent in terminal term-other is not a Fake agent");
   await open("c", "bad", { ...config, providerOptions: { [HERDR_BIND_OPTION]: { paneId: "p" } } });
   expect(await failure("bad")).toBe("Invalid herdrBind option: expected { terminalId, paneId? }");
   expect(launches).toEqual([]);
@@ -152,7 +152,7 @@ it("a double tap opens exactly one session", async () => {
 it("respects the harness toggle exactly as launch does", async () => {
   const { events, launches, open, failure } = await rig({ isEnabled: async () => false });
   await open("a", "off");
-  expect(await failure("off")).toBe("Fake is turned off in the Herdr plugin settings");
+  expect(await failure("off")).toBe("Fake is turned off in the Mux plugin settings");
   expect(launches).toEqual([]);
   expect(events.some((event) => event.type === "session.opened")).toBe(false);
 });

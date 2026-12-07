@@ -42,7 +42,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   const foreground = async () => PaneProcessInfoResultSchema.parse(await deps.request("pane.process_info", { pane_id: target.paneId })).process_info;
 
   const agent = (await agents()).find((candidate) => candidate.terminal_id === target.terminalId);
-  if (!agent) throw new RestartError("The agent is no longer running in Herdr.");
+  if (!agent) throw new RestartError("The agent is no longer running in its terminal.");
   if (agent.agent !== kind) throw new RestartError(`This pane no longer runs ${adapter.label}.`);
   if (agent.pane_id !== target.paneId) throw new RestartError("The agent moved to another pane; refresh and try again.");
   if (agent.agent_status !== "idle" && agent.agent_status !== "done") {

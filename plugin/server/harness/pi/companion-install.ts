@@ -1,3 +1,4 @@
+import { PI_COMPANION_MARKER } from "../../../shared/persisted-names.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -7,7 +8,7 @@ import { COMPANION_SHA256 } from "./companion-hash.js";
 import { piAgentDir } from "./session-path.js";
 
 // Mirrors the ownership marker in scripts/install-pi-companion.mjs.
-export const PI_COMPANION_MARKER = "// paseo4herdr Pi input companion.";
+export { PI_COMPANION_MARKER };
 
 export interface PiCompanionStatus { state: "current" | "outdated" | "missing" | "foreign"; path: string; }
 
@@ -36,7 +37,7 @@ export async function piCompanionInstallStatus(env: NodeJS.ProcessEnv = process.
 export async function piCompanionDiagnostic(env?: NodeJS.ProcessEnv, home?: string): Promise<{ ok: boolean; diagnostic?: string }> {
   const status = await piCompanionInstallStatus(env, home);
   if (status.state === "current") return { ok: true };
-  if (status.state === "missing") return { ok: false, diagnostic: `Pi input companion is not installed at ${status.path}; imported agents are read-only. To install it, set up Pi once, ${COMPANION_INSTALL_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Herdr screen.` };
-  if (status.state === "outdated") return { ok: false, diagnostic: `Pi input companion is outdated. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Herdr screen.` };
+  if (status.state === "missing") return { ok: false, diagnostic: `Pi input companion is not installed at ${status.path}; imported agents are read-only. To install it, set up Pi once, ${COMPANION_INSTALL_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Mux screen.` };
+  if (status.state === "outdated") return { ok: false, diagnostic: `Pi input companion is outdated. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Mux screen.` };
   return { ok: false, diagnostic: `A different file exists at ${status.path}; it was left untouched. To replace it, run \`node scripts/install-pi-companion.mjs --force\` from the installed plugin directory.` };
 }

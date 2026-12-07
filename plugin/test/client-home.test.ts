@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { bindHerdrChat, bindNewPane, createHerdrChat, launchHerdrAgent, openHerdrTerminal } from "../client/actions.js";
+import { bindHerdrChat, bindNewPane, createHerdrChat, launchMuxAgent, openMuxTerminal } from "../client/actions.js";
 import { availableLaunchAgents } from "../client/helpers.js";
-import { registerHerdrHome } from "../client/home.js";
+import { registerMuxHome } from "../client/home.js";
 import { createPaseoApi } from "@getpaseo/client";
 
 describe("createHerdrChat", () => {
@@ -76,18 +76,18 @@ describe("createHerdrChat", () => {
   });
 });
 
-describe("openHerdrTerminal", () => {
+describe("openMuxTerminal", () => {
   it("opens the folder's workspace and runs the attach command in a terminal without a shell", async () => {
     const create = vi.fn(async () => ({}));
     const open = vi.fn(async () => ({ id: "ws-1", terminals: { create } }));
-    const id = await openHerdrTerminal({ workspaces: { open } } as never, { cwd: "/repo", attach: { command: "/bin/herdr", args: ["agent", "attach", "x"] }, name: "Herdr: x" });
+    const id = await openMuxTerminal({ workspaces: { open } } as never, { cwd: "/repo", attach: { command: "/bin/herdr", args: ["agent", "attach", "x"] }, name: "Herdr: x" });
     expect(id).toBe("ws-1");
     expect(create).toHaveBeenCalledExactlyOnceWith({ name: "Herdr: x", command: "/bin/herdr", args: ["agent", "attach", "x"] });
   });
   it("refuses a pane with no attach command or no folder before touching Paseo", async () => {
     const open = vi.fn();
-    await expect(openHerdrTerminal({ workspaces: { open } } as never, { cwd: "/repo", attach: null, name: "x" })).rejects.toThrow(/can't be opened as a terminal/);
-    await expect(openHerdrTerminal({ workspaces: { open } } as never, { cwd: null, attach: { command: "h", args: [] }, name: "x" })).rejects.toThrow(/can't be opened as a terminal/);
+    await expect(openMuxTerminal({ workspaces: { open } } as never, { cwd: "/repo", attach: null, name: "x" })).rejects.toThrow(/can't be opened as a terminal/);
+    await expect(openMuxTerminal({ workspaces: { open } } as never, { cwd: null, attach: { command: "h", args: [] }, name: "x" })).rejects.toThrow(/can't be opened as a terminal/);
     expect(open).not.toHaveBeenCalled();
   });
 });
@@ -106,7 +106,7 @@ describe("bindNewPane", () => {
   });
 });
 
-describe("launchHerdrAgent & availableLaunchAgents", () => {
+describe("launchMuxAgent & availableLaunchAgents", () => {
   it("filters launchable agents according to enabledHarnesses and piEnabled", () => {
     expect(availableLaunchAgents(undefined, true).map((a) => a.provider)).toEqual([
       "herdr-agy",
@@ -130,7 +130,7 @@ describe("launchHerdrAgent & availableLaunchAgents", () => {
     const openProject = vi.fn(async (cwd: string) => ({ workspace: { id: "ws-launch", workspaceDirectory: cwd } }));
     const paseo = createPaseoApi({ openProject, createAgent } as never);
     try {
-      const res = await launchHerdrAgent(paseo, " ~/repo ", "herdr-claude", {
+      const res = await launchMuxAgent(paseo, " ~/repo ", "herdr-claude", {
         resolve: async (q) => (q === "~/repo" ? "/home/alice/repo" : null),
       });
       expect(res).toEqual({ agentId: "chat-launched-1", note: null });
@@ -148,8 +148,8 @@ describe("launchHerdrAgent & availableLaunchAgents", () => {
       const callArg = (createAgent.mock.calls as unknown[][])[0]?.[0] as { config?: { providerOptions?: unknown } } | undefined;
       expect(callArg?.config?.providerOptions).toBeUndefined();
 
-      await expect(launchHerdrAgent(paseo, "   ", "herdr-agy")).rejects.toThrow("Enter a folder path");
-      await expect(launchHerdrAgent(paseo, "~/missing", "herdr-codex", { resolve: async () => null })).rejects.toThrow(/absolute/);
+      await expect(launchMuxAgent(paseo, "   ", "herdr-agy")).rejects.toThrow("Enter a folder path");
+      await expect(launchMuxAgent(paseo, "~/missing", "herdr-codex", { resolve: async () => null })).rejects.toThrow(/absolute/);
     } finally {
       await paseo.dispose();
     }
@@ -209,7 +209,7 @@ function home() {
     return { update: vi.fn(), remove };
   });
   const openScreen = vi.fn();
-  const cleanup = registerHerdrHome({ paseo: { agents: { list } }, addComposerPill, openScreen } as never);
+  const cleanup = registerMuxHome({ paseo: { agents: { list } }, addComposerPill, openScreen } as never);
   return { list, subscribe, buttons, addComposerPill, openScreen, cleanup,
     snapshot: (agents: object[], pageInfo = { hasMore: false, nextCursor: null as string | null }) => observer.snapshot({ entries: agents.map((agent) => ({ agent })), pageInfo }),
     update: (payload: object) => observer.update({ type: "agent_update", payload }),
@@ -280,7 +280,7 @@ describe("Herdr home buttons", () => {
       buttons.push({ input, remove });
       return { update: vi.fn(), remove };
     });
-    const cleanup = registerHerdrHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
+    const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
     await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
 
     observer.snapshot({
@@ -359,7 +359,7 @@ describe("Herdr home buttons", () => {
       buttons.push({ input, remove, update });
       return { update, remove };
     });
-    const cleanup = registerHerdrHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
+    const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
     await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
 
     observer.snapshot({
@@ -414,7 +414,7 @@ describe("Herdr home buttons", () => {
       buttons.push({ input, remove, update });
       return { update, remove };
     });
-    const cleanup = registerHerdrHome({ paseo: { agents: { list } }, addComposerPill, openScreen: vi.fn() } as never);
+    const cleanup = registerMuxHome({ paseo: { agents: { list } }, addComposerPill, openScreen: vi.fn() } as never);
     await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
 
     observer.snapshot({

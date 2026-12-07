@@ -1,7 +1,7 @@
 import { registerSocketRpcs } from "./support/socket-backend.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import { listPaneTargets } from "../server/backend/targets.js";
@@ -39,7 +39,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
 });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); vi.useRealTimers(); });
 
 /** One Herdr stand-in: a plain shell pane that only `listAgents({includeShells})` can see, a mutable foreground and a request log. */
@@ -70,7 +70,7 @@ async function world(options: { allowShell?: boolean; setting?: boolean; unreada
     return { type: "ok" };
   };
   const binding = bindingOf(shellPane(), genericAdapter, null, options.allowShell ? { allowShell: true, ...(options.bindingEpoch === null ? {} : { allowShellEpoch: options.bindingEpoch ?? EPOCH }) } : {});
-  const session = new HerdrHarnessSession("s", binding, {
+  const session = new MuxHarnessSession("s", binding, {
     adapter: genericAdapter,
     listAgents: async (_signal, listOptions) => { listCalls.push(listOptions); return listOptions?.includeShells ? [shellPane()] : []; },
     request,
@@ -111,7 +111,7 @@ describe("shell opt-in: the flag", () => {
     await session.prompt(prompt("frozen", "echo never"));
     const result = events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "frozen");
     expect(result).toMatchObject({ result: { type: "failed", error: {
-      message: "This shell conversation is read-only. Check the pane in the terminal, then open a new shell chat from the Herdr screen with shell input enabled.",
+      message: "This shell conversation is read-only. Check the pane in the terminal, then open a new shell chat from the Mux screen with shell input enabled.",
     } } });
     expect(writes().length).toBe(before);
     expect(session.state.outcome).toBe("readonly");
@@ -155,7 +155,7 @@ describe("shell opt-in: the flag", () => {
   it("refuses to turn shell input on for a conversation bound to an agent", async () => {
     const agent = shellPane({ agent: "grok", agent_status: "idle" });
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s", bindingOf(agent, genericAdapter, null), {
+    const session = new MuxHarnessSession("s", bindingOf(agent, genericAdapter, null), {
       adapter: genericAdapter, listAgents: async () => [agent],
       request: async (method) => method === "pane.process_info"
         ? { type: "pane_process_info", process_info: process_(300, "grok", { shell_pid: SHELL_PID }) }
@@ -625,7 +625,7 @@ describe("review fix P2-3: the plugin setting is the global gate", () => {
     state.setting = false;
     await session.live.reconcile();
     expect(session.state.outcome).toBe("readonly");
-    expect(noticeDescriptions(events)).toEqual(["Shell input is turned off in the Herdr plugin settings; no input will be sent to the shell."]);
+    expect(noticeDescriptions(events)).toEqual(["Shell input is turned off in the Mux plugin settings; no input will be sent to the shell."]);
   });
 
   it("the freeze notice says 'for this conversation', not 'plugin settings', when only this chat's flag was turned off and the setting is still on", async () => {
@@ -647,7 +647,7 @@ describe("review fix P2-3: the plugin setting is the global gate", () => {
 
   it("herdr.chat.allow-shell enabled:true is refused while the setting is off", async () => {
     const { call } = await rpcOf(false);
-    await expect(call(herdrChatAllowShellRpc.name, { agentId: "a", enabled: true })).rejects.toThrow(/turned off in the Herdr plugin settings/);
+    await expect(call(herdrChatAllowShellRpc.name, { agentId: "a", enabled: true })).rejects.toThrow(/turned off in the Mux plugin settings/);
   });
 
   it("enabled:false for a chat that is not reachable records a revocation and says nothing was stopped, never applied:false", async () => {

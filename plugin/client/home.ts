@@ -18,7 +18,7 @@ function formatRuntimeModelBadge(runtimeInfo: { model?: string | null; thinkingO
 }
 
 /** Keep a way home in every Herdr chat, including chats restored after reconnect. */
-export function registerHerdrHome(client: PluginClientContext): () => void {
+export function registerMuxHome(client: PluginClientContext): () => void {
   const lifetime = new AbortController();
   let generation = 0;
   let touched = new Set<string>();

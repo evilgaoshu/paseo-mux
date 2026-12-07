@@ -28,7 +28,7 @@ export function createResolver(adapters: readonly HarnessAdapter[]): AdapterReso
     }
     for (const kind of adapter.nativeKinds) {
       const owner = byKind.get(kind);
-      if (owner) throw new Error(`Two harness adapters claim Herdr agent kind "${kind}": ${owner.id} and ${adapter.id}.`);
+      if (owner) throw new Error(`Two harness adapters claim agent kind "${kind}": ${owner.id} and ${adapter.id}.`);
       byKind.set(kind, adapter);
     }
   }

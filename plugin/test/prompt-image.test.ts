@@ -16,7 +16,7 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
+import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { FakeHerdr } from "./fake-herdr.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -129,7 +129,7 @@ describe("prompt.image session integration & shell rejection", () => {
     const agent = fakeAgent();
     const binding = bindingOf(agent, adapter, null);
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s1", binding, {
+    const session = new MuxHarnessSession("s1", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({
@@ -169,7 +169,7 @@ describe("prompt.image session integration & shell rejection", () => {
     const agent = fakeAgent({ agent: null, agent_session: null });
     const binding = { ...bindingOf(agent, adapter, null), allowShell: true, allowShellEpoch: 1, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true as const } };
     const events: ProviderEvent[] = [];
-    const session = new HerdrHarnessSession("s-shell", binding, {
+    const session = new MuxHarnessSession("s-shell", binding, {
       adapter,
       listAgents: async () => [agent],
       request: async () => ({ type: "pane_process_info", process_info: { pane_id: agent.pane_id, shell_pid: 100, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "bash" }] } }),
@@ -198,7 +198,7 @@ describe("transcript-mode idle-settle safety valve", () => {
     const binding = bindingOf(currentAgent, adapter, null);
     const events: ProviderEvent[] = [];
 
-    const session = new HerdrHarnessSession("s-settle", binding, {
+    const session = new MuxHarnessSession("s-settle", binding, {
       adapter,
       transcriptIdleSettleMs: 40,
       listAgents: async () => [currentAgent],
@@ -300,7 +300,7 @@ describe("native two-step bracketed-paste image delivery", () => {
     };
     const agent = fakeAgent();
     const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("s-bline", binding, {
+    const session = new MuxHarnessSession("s-bline", binding, {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
@@ -390,7 +390,7 @@ describe("native two-step bracketed-paste image delivery", () => {
     };
     const agent = fakeAgent();
     const binding = bindingOf(agent, adapter, null);
-    const session = new HerdrHarnessSession("s-beach", binding, {
+    const session = new MuxHarnessSession("s-beach", binding, {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],

@@ -9,7 +9,7 @@ import { HerdrClient } from "./support/herdr-socket-client.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { launchAgent } from "../server/launch.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
 let tempDir: string;
@@ -257,7 +257,7 @@ describe("agyAdapter contract & process identity", () => {
     fake.reply("pane.send_keys", { type: "keys_sent" });
 
     const client = new HerdrClient(fake.socketPath);
-    const session = new HerdrHarnessSession(
+    const session = new MuxHarnessSession(
       "sess-agy-1",
       {
         harness: "agy",

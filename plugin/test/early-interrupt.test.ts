@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { RestoredPromptOutcome } from "../server/harness/types.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
@@ -18,7 +18,7 @@ const agentOf = (status: AgentStatus): AgentInfo => ({ terminal_id: "terminal", 
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 const prompt = (id: string, text = "hello"): ProviderPrompt => ({ clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } });
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 async function setup(discard?: (text: string) => Promise<RestoredPromptOutcome>) {
@@ -31,7 +31,7 @@ async function setup(discard?: (text: string) => Promise<RestoredPromptOutcome>)
   const events: ProviderEvent[] = [];
   const sent: string[] = [];
   let gate: Promise<void> | null = null;
-  const session = new HerdrHarnessSession("s", bindingOf(agent, adapter, null), {
+  const session = new MuxHarnessSession("s", bindingOf(agent, adapter, null), {
     adapter, listAgents: async () => [structuredClone(agent)],
     request: async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
@@ -167,7 +167,7 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
   const noticeIds = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "session.notice" ? [e.notice.id] : []);
   const flush = () => new Promise((r) => setTimeout(r, 5));
   /** Herdr idles with no user entry ever written; observe at the given offsets after the interrupt. */
-  async function observeIdle(session: HerdrHarnessSession, offsets: number[]) {
+  async function observeIdle(session: MuxHarnessSession, offsets: number[]) {
     let elapsed = 0;
     for (const at of offsets) { advance(at - elapsed); elapsed = at; await session.live.reconcile(); }
   }

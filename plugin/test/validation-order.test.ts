@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { paneClaims } from "../server/pane-claims.js";
 import type { Binding } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -17,7 +17,7 @@ const agentAt = (terminal: string, pane: string): AgentInfo => ({
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: false, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0 });
 
-const sessions: HerdrHarnessSession[] = [];
+const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 /** An opened-before native-ref binding on a terminal that is gone from every listing, so each validation recovers by ref and may move it. */
@@ -27,7 +27,7 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
     occupant: { pid: 100, tty: "/dev/pts/x", instanceId: "fake-instance" } };
   const lists: Array<PromiseWithResolvers<AgentInfo[]>> = [];
   let infoCalls = 0;
-  const session: HerdrHarnessSession = new HerdrHarnessSession("s1", binding, {
+  const session: MuxHarnessSession = new MuxHarnessSession("s1", binding, {
     adapter,
     listAgents: () => { const gate = Promise.withResolvers<AgentInfo[]>(); lists.push(gate); return gate.promise; },
     request: async (method: string, params?: Record<string, unknown>) => {
@@ -48,7 +48,7 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
 }
 /** Whether a different session is refused the terminal, i.e. `session` holds its claim. */
 const claimHeld = (terminalId: string): boolean => {
-  const intruder = new HerdrHarnessSession("probe", { harness: adapter.id, herdrSession: null, terminalId, agentName: null, sessionRef: null, cwd: "/", submittedMessages: {} }, {
+  const intruder = new MuxHarnessSession("probe", { harness: adapter.id, herdrSession: null, terminalId, agentName: null, sessionRef: null, cwd: "/", submittedMessages: {} }, {
     adapter, listAgents: async () => [], request: async () => ({}), subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }), emit: () => {} });
   sessions.push(intruder);
   const release = paneClaims.claim(SOCKET, null, terminalId, intruder);

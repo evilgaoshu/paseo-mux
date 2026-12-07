@@ -6,7 +6,7 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { bindingOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
-import { HerdrHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { codexAdapter, isCodexProcess } from "../server/harness/codex/adapter.js";
 import { CODEX_BUILTIN_COMMANDS } from "../server/harness/codex/commands.js";
 
@@ -137,7 +137,7 @@ describe("codexAdapter", () => {
     expect(lazyAccepted).toEqual({ type: "accepted" });
   });
 
-  it("sends Esc via pane.send_keys on interrupt through HerdrHarnessSession with mock Herdr", async () => {
+  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock Herdr", async () => {
     const events: ProviderEvent[] = [];
     const sent: { method: string; params?: Record<string, unknown> }[] = [];
     let currentAgent = sampleAgent({ agent_status: "idle", agent_session: null });
@@ -147,7 +147,7 @@ describe("codexAdapter", () => {
     };
 
     const binding = bindingOf(currentAgent, adapterWithFakePid, null);
-    const session = new HerdrHarnessSession("sess-codex-int", binding, {
+    const session = new MuxHarnessSession("sess-codex-int", binding, {
       adapter: adapterWithFakePid,
       listAgents: async () => [currentAgent],
       request: async (method, params) => {
