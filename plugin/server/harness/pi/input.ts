@@ -25,7 +25,16 @@ export interface PiInputDeps {
   processIdentity(pid: number): Promise<string>;
   timeoutMs?: number;
 }
-const defaultDeps = (): PiInputDeps => ({ socketBases: [...new Set(["/tmp", os.tmpdir()])], processIdentity: processInstanceId });
+/** Candidate base directories for `pi-input-<pid>/sock`, synchronized with `harness-extension/pi.ts`. */
+export function defaultSocketBases(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
+  const xdg = env.XDG_RUNTIME_DIR?.trim();
+  return [...new Set([
+    ...(xdg && path.isAbsolute(xdg) ? [xdg] : []),
+    "/tmp",
+    os.tmpdir(),
+  ])];
+}
+const defaultDeps = (): PiInputDeps => ({ socketBases: defaultSocketBases(), processIdentity: processInstanceId });
 
 export interface PiLiveState {
   pid: number;

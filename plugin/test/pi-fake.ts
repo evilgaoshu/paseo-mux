@@ -35,6 +35,7 @@ export class FakePi {
   authed = new Set(["anthropic", "openrouter", "openai"]);
   found: [string, string][] = [];
   setModelCalls = 0;
+  notifications: { message: string; type?: "info" | "warning" | "error" }[] = [];
   /** What Pi does after the handoff; by default it records the user message on the next tick. */
   onSend: (text: string) => void = (text) => setImmediate(() => {
     this.emit("agent_start", { type: "agent_start" });
@@ -52,7 +53,7 @@ export class FakePi {
     return {
       get mode() { return self.mode; },
       get model() { return self.model; },
-      ui: { getEditorText: () => self.draft, notify: () => {} },
+      ui: { getEditorText: () => self.draft, notify: (message, type) => { self.notifications.push({ message, type }); } },
       sessionManager: { getSessionFile: () => self.sessionFile, getSessionId: () => self.sessionId, getLeafId: () => self.leafId },
       modelRegistry: {
         getAvailable: () => MODELS.filter((model) => self.authed.has(model.provider)),
@@ -104,7 +105,7 @@ export async function startPi(options: PiCompanionOptions = {}, prepare?: (pi: F
   const pi = new FakePi();
   prepare?.(pi);
   createPiInputCompanion({
-    socketBases: [base], env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" }, evidenceMs: 120, holdMs: 500, settleMs: 200, ...options,
+    socketBases: [base], env: { HC_TERMINAL_ID: "t1" }, evidenceMs: 120, holdMs: 500, settleMs: 200, ...options,
   })(pi.api);
   cleanups.push(() => pi.emit("session_shutdown", { reason: "quit" }));
   const deps: PiInputDeps = { socketBases: options.socketBases ?? [base], processIdentity: async (pid) => `${pid}@fixture` };
