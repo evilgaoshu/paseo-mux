@@ -61,7 +61,8 @@ export interface TranscriptRead {
 export type TranscriptLineFolder = (previous: TranscriptSummary, lines: Iterable<string>) => TranscriptSummary;
 
 /** One Herdr request on a pinned connection/daemon (the session deps' `request`). */
-export type HerdrRequestFn = (method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown>;
+export type { BackendRequestFn } from "../backend/pane-backend.js";
+import type { BackendRequestFn } from "../backend/pane-backend.js";
 
 /**
  * Per-session pinned view of one Herdr pane. Never another daemon's: `request` is the connection the session
@@ -73,7 +74,7 @@ export interface PaneObservation {
   /** Current pane id; follows pane moves. */
   paneId(): string | null;
   /** The session's pinned Herdr request. */
-  request: HerdrRequestFn;
+  request: BackendRequestFn;
   /** Session lifetime (or a discovery-scoped one). */
   readonly signal: AbortSignal;
 }
@@ -273,7 +274,7 @@ export interface ShellSupport {
     /** Correlates an accepted prompt echo with the Paseo optimistic user row. */
     clientMessageId?: string;
     signal: AbortSignal;
-    request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
+    request: BackendRequestFn;
     /** Async check: shell input is still allowed (kill switch, a fresh read of the plugin setting and its enable epoch, session generation). */
     stillAllowed(): Promise<boolean>;
     /** Synchronous: same session and generation, flag still on, not revoked. No I/O, so nothing can change between it and the next write. */
@@ -295,7 +296,7 @@ export interface PromptDeliveryContext {
   /** `"auto"` (default) starts a new turn while idle; `"steer"` sends mid-turn guidance while working. */
   delivery?: "auto" | "steer";
   signal: AbortSignal;
-  request(method: string, params?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
+  request: BackendRequestFn;
 }
 
 /** How to start a new agent of this harness; absent = the harness is import/bind only. */

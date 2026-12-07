@@ -134,7 +134,7 @@ class Sim {
 
   deps(over: Partial<LaunchDeps> = {}): LaunchDeps {
     return {
-      request: async (method, params = {}, options) => {
+      request: async (method: string, params: Record<string, unknown> = {}, options?: { signal?: AbortSignal }) => {
         if (options?.signal?.aborted) throw new BackendError("aborted", "aborted");
         this.calls.push({ method, params, at: this.t });
         this.t += 50;

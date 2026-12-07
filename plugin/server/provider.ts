@@ -129,7 +129,7 @@ export function createHerdrProvider(
         const socketPath = await getSocketPath();
         const herdr = await client();
         const herdrSession = hooks.getHerdrSession?.() ?? null;
-        const request: SessionDeps["request"] = (method, params = {}, options) => herdr.request(method, params, options);
+        const request: SessionDeps["request"] = (method, params, options) => herdr.request(method, params, options);
         return {
           socketPath,
           adapter,
@@ -220,7 +220,7 @@ export function createHerdrProvider(
             }
             const herdr = await client();
             const agents = await listPaneTargets(
-              (method, params = {}, options) => herdr.request(method, params, options),
+              (method, params, options) => herdr.request(method, params, options),
               { signal: controller.signal },
             );
             if (closed) return;
@@ -235,7 +235,7 @@ export function createHerdrProvider(
                       herdrSession: hooks.getHerdrSession?.() ?? null,
                       paneId: () => agent.pane_id,
                       // The discovery scope must still abort a read whose adapter passed its own, longer-lived signal.
-                      request: (method, params = {}, options) => herdr.request(method, params, { ...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal }),
+                      request: (method, params, options) => herdr.request(method, params, { ...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal }),
                       signal,
                     }),
                   }

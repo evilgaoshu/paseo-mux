@@ -6,7 +6,7 @@ import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import { listPaneTargets } from "../server/backend/targets.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
-import type { HerdrRequestFn } from "../server/harness/types.js";
+import type { BackendRequestFn } from "../server/harness/types.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { processGroupMembers, processInstanceId } from "../server/harness/process-identity.js";
 import { OpenSessions } from "../server/bound-sessions.js";
@@ -49,7 +49,7 @@ async function world(options: { allowShell?: boolean; setting?: boolean; unreada
   const log: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const listCalls: Array<{ includeShells?: boolean } | undefined> = [];
   const events: ProviderEvent[] = [];
-  const request: HerdrRequestFn = async (method, params) => {
+  const request: BackendRequestFn = async (method: string, params?: Record<string, unknown>) => {
     log.push({ method, params });
     if (method === "pane.process_info") {
       if (state.processInfo) throw state.processInfo;
@@ -357,7 +357,7 @@ describe("shell opt-in: Stop", () => {
 
 describe("shell panes in the listing", () => {
   const paneRow = (id: string, agent: string | null) => ({ pane_id: id, terminal_id: `t-${id}`, workspace_id: "w", tab_id: "t", focused: false, agent, agent_status: "unknown", revision: 1, cwd: "/work" });
-  const request = (log: string[]): HerdrRequestFn => async (method) => {
+  const request = (log: string[]): BackendRequestFn => async (method) => {
     log.push(method);
     if (method === "agent.list") return { type: "agent_list", agents: [shellPane({ terminal_id: "t-a", pane_id: "a", agent: "grok", agent_status: "idle" })] };
     return { type: "pane_list", panes: [paneRow("a", "grok"), paneRow("s", null)] };

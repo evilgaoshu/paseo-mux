@@ -315,7 +315,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     });
 
     const pong = PingResultSchema.parse(await client.ping());
-    expect(pong.version).toBe("0.9.5+hc.0.1.23");
+    expect(pong.version).toBe("0.1.23");
 
     const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
     expect(workspaces.workspaces).toHaveLength(1);

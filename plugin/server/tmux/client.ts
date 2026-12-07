@@ -1,3 +1,4 @@
+import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
@@ -267,7 +268,7 @@ function isShellForeground(proc: PaneProcessInfo): boolean {
  * Implements the exact JSON-RPC `request(method, params, options)` + `subscribe(...)` + typed
  * helper surface of `HerdrClient` so `CompositeBackend` can compose Herdr and tmux side by side.
  */
-export class TmuxClient {
+export class TmuxClient implements PaneBackend {
   private readonly execTmux: TmuxExecFn;
   private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
   private readonly hookStore: TmuxHookStoreOptions;
@@ -351,7 +352,7 @@ export class TmuxClient {
     }
   }
 
-  /** Herdr-compatible version/protocol probe. Throws if `tmux` is not installed. */
+  /** Version/protocol probe. Throws if `tmux` is not installed. */
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.tmuxStatus(options);
     if (!status.installed) {
@@ -360,8 +361,7 @@ export class TmuxClient {
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {
       type: "pong",
-      // Compatible with `parseVersion` (>= 0.9.3) while explicitly identifying the tmux backend.
-      version: `0.9.5+tmux.${cleanVer}`,
+      version: cleanVer,
       protocol: 1,
       capabilities: {
         backend: "tmux",
@@ -372,100 +372,9 @@ export class TmuxClient {
     };
   }
 
-  /** Unified JSON-RPC dispatch matching `HerdrClient.request`. */
+  /** Route a `BackendParams` request to the typed operations below. */
   async request(method: string, params: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<unknown> {
-    switch (method) {
-      case "ping":
-        return this.ping(options);
-      case "integration.list":
-        return this.integrationList(options);
-      case "workspace.list":
-        return this.listWorkspaces(options);
-      case "workspace.create":
-        return this.createWorkspace(
-          {
-            cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-            label: typeof params.label === "string" ? params.label : undefined,
-          },
-          options,
-        );
-      case "workspace.close":
-        return this.closeWorkspace(String(params.workspace_id ?? ""), options);
-      case "tab.list":
-        return this.listTabs(options);
-      case "tab.create":
-        return this.createTab(
-          {
-            workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : undefined,
-            cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-            label: typeof params.label === "string" ? params.label : undefined,
-          },
-          options,
-        );
-      case "tab.close":
-        return this.closeTab(String(params.tab_id ?? ""), options);
-      case "pane.list":
-        return this.listPanes(options);
-      case "pane.process_info":
-        return this.paneProcessInfo(String(params.pane_id ?? ""), options);
-      case "pane.read":
-        return this.readPane(
-          String(params.pane_id ?? ""),
-          {
-            source: typeof params.source === "string" ? params.source : undefined,
-            lines: typeof params.lines === "number" ? params.lines : undefined,
-            stripAnsi: typeof params.strip_ansi === "boolean" ? params.strip_ansi : true,
-          },
-          options,
-        );
-      case "pane.send_keys":
-        return this.paneSendKeys(
-          String(params.pane_id ?? ""),
-          Array.isArray(params.keys) ? params.keys.map(String) : [],
-          options,
-        );
-      case "pane.send_text":
-        return this.sendText(
-          String(params.pane_id ?? ""),
-          String(params.text ?? ""),
-          options,
-          params.bracketed === true,
-        );
-      case "agent.list":
-        return this.agentList(options);
-      case "agent.get":
-        return this.agentGet(String(params.target ?? ""), options);
-      case "agent.rename":
-        return this.renameAgent(
-          String(params.target ?? ""),
-          typeof params.name === "string" ? params.name : null,
-          options,
-        );
-      case "agent.start":
-        return this.startAgent(
-          {
-            name: typeof params.name === "string" ? params.name : undefined,
-            kind: String(params.kind ?? ""),
-            paneId: typeof params.pane_id === "string" ? params.pane_id : undefined,
-            workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : undefined,
-            tabId: typeof params.tab_id === "string" ? params.tab_id : undefined,
-            cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-            args: Array.isArray(params.args) ? params.args.map(String) : [],
-          },
-          options,
-        );
-      case "agent.prompt":
-        return this.agentPrompt(
-          {
-            target: String(params.target ?? ""),
-            text: String(params.text ?? ""),
-            ...(params.allowWorking === true ? { allowWorking: true } : {}),
-          },
-          options,
-        );
-      default:
-        throw new BackendError("unknown_method", `tmux backend does not implement method: ${method}`);
-    }
+    return dispatchBackendRequest(this, "tmux", method, params, options);
   }
 
   /** Subscribe to polling-based tmux pane/agent lifecycle events. */

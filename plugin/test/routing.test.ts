@@ -180,7 +180,7 @@ it("aborting the discovery scope aborts a pane read that passed its own long-liv
   const paneGeneric = makeFakeAdapter(undefined, {
     id: "pgeneric", nativeKinds: "any", binding: "pane", turnEvidence: "status", launch: null, herdrIntegration: null,
     paneReader: (observation) => {
-      const read = observation.request("pane.read", { pane_id: observation.paneId() }, { signal: longLived.signal });
+      const read = observation.request("pane.read", { pane_id: observation.paneId() ?? "" }, { signal: longLived.signal });
       read.catch(() => {});
       reads.push(read);
       return "";

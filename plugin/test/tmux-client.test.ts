@@ -46,7 +46,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       },
     });
     const ping = PingResultSchema.parse(await running.ping());
-    expect(ping.version).toBe("0.9.5+tmux.3.4");
+    expect(ping.version).toBe("3.4");
     expect(await running.tmuxStatus()).toEqual({ installed: true, running: true, version: "3.4", sessions: 1 });
 
     const noServer = createTmuxClient({

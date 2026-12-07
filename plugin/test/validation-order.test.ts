@@ -30,7 +30,7 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
   const session: HerdrHarnessSession = new HerdrHarnessSession("s1", binding, {
     adapter,
     listAgents: () => { const gate = Promise.withResolvers<AgentInfo[]>(); lists.push(gate); return gate.promise; },
-    request: async (method, params) => {
+    request: async (method: string, params?: Record<string, unknown>) => {
       if (method !== "pane.process_info") throw new Error(`unexpected ${method}`);
       const paneId = String(params?.pane_id);
       return { type: "pane_process_info", process_info: { pane_id: processInfoFor(paneId, ++infoCalls), foreground_process_group_id: 100, tty: "/dev/pts/x",

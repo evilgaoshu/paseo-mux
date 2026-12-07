@@ -1,6 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { PaneReadResultSchema } from "../../backend/protocol.js";
-import type { HerdrRequestFn, PaneObservation, TranscriptReader, TranscriptSnapshot } from "../types.js";
+import type { BackendRequestFn, PaneObservation, TranscriptReader, TranscriptSnapshot } from "../types.js";
 
 /**
  * A pane screen is a sample, not an append-only transcript. Initial replay may show one sample; the live loop
@@ -33,9 +33,9 @@ class PromptLedger {
  * `request` are the same function for one session), then by terminal: a session on another Herdr socket never sees
  * these prompts, and the ledger dies with its session. It is deliberately not persisted (a reopened chat shows only the screen).
  */
-const ledgers = new WeakMap<HerdrRequestFn, Map<string, PromptLedger>>();
+const ledgers = new WeakMap<BackendRequestFn, Map<string, PromptLedger>>();
 
-function ledgerFor(request: HerdrRequestFn, terminalId: string): PromptLedger {
+function ledgerFor(request: BackendRequestFn, terminalId: string): PromptLedger {
   let byTerminal = ledgers.get(request);
   if (!byTerminal) { byTerminal = new Map(); ledgers.set(request, byTerminal); }
   let ledger = byTerminal.get(terminalId);
@@ -44,7 +44,7 @@ function ledgerFor(request: HerdrRequestFn, terminalId: string): PromptLedger {
 }
 
 /** Remember a prompt Paseo delivered to `terminalId`; shown as a `user_message` row before the screen row. */
-export function recordSubmittedPrompt(request: HerdrRequestFn, terminalId: string, text: string, now: Date = new Date(), clientMessageId?: string): void {
+export function recordSubmittedPrompt(request: BackendRequestFn, terminalId: string, text: string, now: Date = new Date(), clientMessageId?: string): void {
   ledgerFor(request, terminalId).record(text, now.toISOString(), clientMessageId);
 }
 

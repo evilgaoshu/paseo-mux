@@ -4,7 +4,7 @@ import { HerdrHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
-import type { HarnessAdapter, HerdrRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
+import type { HarnessAdapter, BackendRequestFn, PaneObservation, TranscriptSnapshot } from "../server/harness/types.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { harnesses } from "../server/harness/registry.js";
 import { genericAdapter, isShellProcess } from "../server/harness/generic/adapter.js";
@@ -34,7 +34,7 @@ beforeEach(() => {
 
 function observationOf(screen: { text: string | Error }, terminalId = "t1"): { observation: PaneObservation; calls: Array<Record<string, unknown>> } {
   const calls: Array<Record<string, unknown>> = [];
-  const request: HerdrRequestFn = async (method, params) => {
+  const request: BackendRequestFn = async (method, params) => {
     calls.push(params ?? {});
     if (method === "agent.prompt") return { type: "agent_prompted", agent: agentOf({ terminal_id: terminalId }) };
     if (screen.text instanceof Error) throw screen.text;
@@ -213,7 +213,7 @@ async function world(options: WorldOptions = {}) {
   const state = { process: options.process ?? procOf("grok"), screen: "initial screen" as string | Error, promptError: null as Error | null };
   const log: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const events: ProviderEvent[] = [];
-  const request: HerdrRequestFn = async (method, params) => {
+  const request: BackendRequestFn = async (method, params) => {
     log.push({ method, params });
     if (method === "pane.process_info") return { type: "pane_process_info", process_info: structuredClone(state.process) };
     if (method === "pane.read") {

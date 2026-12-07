@@ -1,3 +1,4 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { BackendError } from "./backend/types.js";
 import { access, constants, stat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -218,7 +219,7 @@ async function paneProcesses(
   agents: ReadonlyMap<string, AgentInfo>,
   target: HerdrTarget,
   resolver: AdapterResolver,
-  read: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+  read: BackendRequestFn,
 ): Promise<PaneProcesses> {
   const panes = new Map<string, AgentInfo>();
   for (const chat of chats) {
@@ -359,7 +360,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const check = deps.checkDirectory ?? checkDirectory;
   const home = () => (deps.homedir ?? homedir)();
   const resolver = deps.resolver ?? createResolver(deps.harnesses);
-  const targets = (socketPath: string) => (method: string, params?: Record<string, unknown>) => request(socketPath, method, params);
+  const targets = (socketPath: string): BackendRequestFn => (method, params) => request(socketPath, method, params);
   const now = deps.now ?? Date.now;
   const reconnectCooldownMs = deps.reconnectCooldownMs ?? 20_000;
   const reconnectInFlight = new Set<string>();
@@ -392,7 +393,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     mode: BackendMode | undefined,
     opts: { allowAutoStart: boolean },
   ): Promise<{
-    req: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+    req: BackendRequestFn;
     version: string;
     autoStarted: boolean;
     backends?: BackendsHealth;
@@ -437,7 +438,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       backends.tmux.available ? `tmux ${backends.tmux.version ?? "available"}` : null,
     ].filter(Boolean);
     return {
-      req: (method, params = {}) => composite.request(method, params),
+      req: (method, params) => composite.request(method, params),
       version: versionParts.join(" · ") || "available",
       autoStarted: false,
       backends,
@@ -578,7 +579,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
 
   /** Read-only detection: does each harness process have its input endpoint? (one process_info per agent) */
   const readInputReady = async (
-    req: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+    req: BackendRequestFn,
     agents: readonly AgentInfo[],
     reconciled: Map<string, ReconciledTerminal>,
     target: HerdrTarget,
@@ -601,7 +602,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
    * that answers too slowly, has no entry: the row then says "Terminal" instead of a program name.
    */
   const readPrograms = async (
-    req: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+    req: BackendRequestFn,
     plain: readonly AgentInfo[],
   ): Promise<Map<string, { name: string; isShell: boolean }>> => {
     const isShell = deps.harnesses.find((adapter) => adapter.shell)?.shell?.isShell;
@@ -703,7 +704,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       const programs = await readPrograms(active.req, agents.filter(isPlain));
       const shellInput = await shellGateOpen();
       const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
-      const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, (method, params) => active.req(method, params)));
+      const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, active.req));
       if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
         const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
         void reconnectCandidates(paseo, ownerIds).catch(() => undefined);
@@ -851,7 +852,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       const listed = await listPaneTargets(active.req);
       const chats = await herdrChats(paseo, deps.harnesses).catch((): HerdrChat[] => []);
       const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
-      const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, (method, params) => active.req(method, params)));
+      const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, active.req));
       const inputReady = await readInputReady(active.req, listed, reconciled, target, enabled);
       agents = listed.map((agent) => ({ paneId: agent.pane_id, inputReady: inputReady.get(agent.terminal_id) ?? null }));
     } catch (error) {
@@ -883,7 +884,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     try { chats = await herdrChats(paseo, deps.harnesses); }
     catch (error) { throw new Error(`Paseo's chat list is unavailable (${errorMessage(error)}), so the chats can't be checked.`); }
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
-    const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, (method, params) => active.req(method, params)));
+    const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, active.req));
     if (live.get(terminalId)?.pane_id !== paneId) return { skip: "agent-gone" as const, archived: [], failures: [] };
     const bound = reconciled.get(chatKey(target.herdrSession, terminalId));
     if (bound?.owner.agentId !== ownerId) return { skip: "owner-changed" as const, archived: [], failures: [] };
@@ -913,13 +914,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     try { chats = await herdrChats(paseo, deps.harnesses); }
     catch (error) { throw new Error(`Can't restart this agent: Paseo's chat list is unavailable (${errorMessage(error)}), so the adapter that owns it is unknown. Try again.`); }
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
-    const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, (method, params) => active.req(method, params)));
+    const reconciled = reconcileChats(chats, live, target, resolver, await paneProcesses(chats, live, target, resolver, active.req));
     const adapter = ownerAdapter(reconciled, agent, target, resolver);
     if (!adapter) throw new Error("The agent is no longer running in Herdr.");
     // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
     if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Herdr plugin settings`);
     // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
-    return (deps.restart ?? restartAgent)({ request: (method, params) => active.req(method, params) }, adapter, { terminalId, paneId });
+    return (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
   });
 
   const reloadPaseoAgent = async (paseo: PaseoApi, agentId: string): Promise<boolean> => {
@@ -987,7 +988,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       herdrChats(paseo, deps.harnesses),
     ]);
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
-    const processes = await paneProcesses(chats, live, target, resolver, (method, params) => active.req(method, params));
+    const processes = await paneProcesses(chats, live, target, resolver, active.req);
     const reconciled = reconcileChats(chats, live, target, resolver, processes);
     if (agentId) {
       // `herdrChats` excludes archived (`archivedAt`) and non-`herdr-*` chats; never unarchive.

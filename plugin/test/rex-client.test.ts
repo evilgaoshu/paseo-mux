@@ -309,7 +309,7 @@ describe("RexClient (mocked execRex runner)", () => {
     });
 
     const pong = PingResultSchema.parse(await client.ping());
-    expect(pong.version).toBe("0.9.5+rex.1.0.1");
+    expect(pong.version).toBe("1.0.1");
 
     const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
     expect(workspaces.workspaces).toHaveLength(1);
