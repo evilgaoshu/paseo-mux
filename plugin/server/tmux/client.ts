@@ -43,7 +43,7 @@ import {
   toTmuxWorkspaceId,
 } from "./ids.js";
 import { createTmuxObserver, DEFAULT_TMUX_POLL_MS, type TmuxObserverSnapshot } from "./observer.js";
-import { inspectTmuxPaneProcess, type ProcessInspectDeps, type TmuxPaneSeed } from "./process.js";
+import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxPaneSeed } from "./process.js";
 
 export {
   isTmuxId,
@@ -305,7 +305,7 @@ export class TmuxClient {
         }
       });
     this.inspectProcess =
-      options.inspectProcess ?? ((seed) => inspectTmuxPaneProcess(seed, options.processDeps));
+      options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
     this.hookStore = options.hookStore ?? {};
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.observerPollMs = options.observerPollMs ?? DEFAULT_TMUX_POLL_MS;
