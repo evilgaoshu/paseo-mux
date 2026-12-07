@@ -1,4 +1,4 @@
-import { registerSocketRpcs } from "./support/socket-backend.js";
+import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +10,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { type ManagementDeps } from "../server/rpc.js";
-import { diagnosticsSchema, herdrDiagnosticsRpc, herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
+import { diagnosticsSchema, herdrDiagnosticsRpc, herdrOverviewRpc } from "../shared/rpc.js";
 import { herdrSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { FakeHerdr } from "./fake-herdr.js";
@@ -189,14 +188,13 @@ describe("multi-agent overview & diagnostics integration", () => {
     return { env };
   }
 
-  function setupRpcs(overrides: Partial<ManagementDeps> = {}) {
+  function setupRpcs(overrides: Partial<SocketRpcDeps> = {}) {
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-    const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
     const stop = registerSocketRpcs(
       { handle: ((contract: { name: string }, handler: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); }) as never },
       {
-        readTarget: async () => ({ target, piEnabled: true }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
+        socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.5" }),
         harnesses,
         homedir: () => dir,
         companionStatus: async () => ({ state: "current", path: join(dir, "pi-agent", "extensions", "paseo4herdr-pi-input.ts") }),
@@ -244,13 +242,11 @@ describe("multi-agent overview & diagnostics integration", () => {
     await writeFile(join(env.PASEO_HOME, "config.json"), JSON.stringify({ daemon: { usage: { enabled: false } } }));
 
     const settings = herdrSettings.schema.parse({ enableClaude: false, enableAgy: false });
-    const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
     const resolver = createResolver(harnesses);
     const { overview, diagnostics } = setupRpcs({
       env,
       resolver,
-      readTarget: async () => ({
-        target,
+      readSettings: async () => ({
         piEnabled: settings.enablePi,
         enabled: (adapterId: string) => isHarnessEnabled(settings, resolver.byId(adapterId)?.settingKey),
       }),

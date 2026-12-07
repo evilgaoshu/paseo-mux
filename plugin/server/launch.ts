@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
 import { BackendError } from "./backend/types.js";
-import { attachCommand, paneReadCommand } from "./herdr-commands.js";
+import { attachHint, readHint } from "./backend/attach.js";
 import { supportsApprovals } from "./approvals.js";
 import {
   AgentInfoResultSchema,
@@ -37,8 +37,6 @@ export interface LaunchDeps {
   checkDirectory?: (path: string) => Promise<void>;
   /** Injected for tests; default fs.promises.realpath. Used only when reported and requested paths differ as strings. */
   realpath?: (path: string) => Promise<string>;
-  /** Herdr session name (null/absent = default session); only used to build recovery commands in error messages. */
-  herdrSession?: string | null;
 }
 
 /** Everything known about a launched agent; enough to persist a Binding. */
@@ -144,25 +142,14 @@ export async function launchAgent(
   const call: <M extends BackendMethod>(method: M, params?: BackendParams[M]) => Promise<unknown> = (method, params) =>
     deps.request(method, params, { signal });
   const resources = (): Resources | undefined => (created ? { ...created, ...(agentName ? { agentName } : {}) } : undefined);
-  const herdrSession = deps.herdrSession ?? null;
-  const backendAttach = (paneId: string, name: string): string => {
-    if (paneId.startsWith("hc:")) return `herdr-core attach ${paneId.slice(3)}`;
-    if (paneId.startsWith("tmux:")) return `tmux attach-session ; select-pane -t ${paneId.slice(5)}`;
-    if (paneId.startsWith("rex:")) return `rex --autostart=false block focus ${paneId.slice(4)}`;
-    return attachCommand(herdrSession, name);
-  };
-  const backendRead = (paneId: string): string => {
-    if (paneId.startsWith("hc:")) return `herdr-core read ${paneId.slice(3)}`;
-    if (paneId.startsWith("tmux:")) return `tmux capture-pane -p -t ${paneId.slice(5)}`;
-    if (paneId.startsWith("rex:")) return `rex --autostart=false capture -b ${paneId.slice(4)}`;
-    return paneReadCommand(herdrSession, paneId);
-  };
   const where = (code?: LaunchError["code"]): string => {
     if (!created) return "";
     const base = `workspace ${created.workspaceId}, tab ${created.tabId}, pane ${created.paneId}`;
     // After an exit (or a dead Herdr) the named agent is gone, so only the pane can still be inspected.
-    if (code === "exited" || code === "unreachable") return `${base}; inspect the pane with: ${backendRead(created.paneId)}`;
-    return agentName ? `${base}; attach with: ${backendAttach(created.paneId, agentName)}` : base;
+    const read = readHint(created.paneId);
+    const attach = attachHint(created.paneId);
+    if (code === "exited" || code === "unreachable") return read ? `${base}; inspect the pane with: ${read}` : base;
+    return agentName && attach ? `${base}; attach with: ${attach}` : base;
   };
   const fail = (code: LaunchError["code"], message: string): LaunchError => {
     const place = where(code);

@@ -1,11 +1,10 @@
-import { registerSocketRpcs } from "./support/socket-backend.js";
+import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type ManagementDeps } from "../server/rpc.js";
 import { expandHome, resolveQuery, splitParent, TYPED_LIMIT } from "../server/folders.js";
-import { herdrFoldersSuggestRpc, herdrWorkspaceCreateRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrFoldersSuggestRpc, herdrWorkspaceCreateRpc } from "../shared/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
@@ -20,12 +19,11 @@ beforeEach(async () => {
 afterEach(async () => { await fake.close(); await rm(home, { recursive: true, force: true }); });
 
 type Handler = (input: any, ctx: any) => Promise<any>;
-function setup(overrides: Partial<ManagementDeps> = {}) {
+function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
-  const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: false, autoStartDisabledReason: null };
   registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
-    readTarget: async () => ({ target, piEnabled: true }),
-    ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
+    socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+    connect: async () => ({ version: "0.9.3" }),
     harnesses: [piAdapter],
     companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     homedir: () => home,
@@ -113,7 +111,7 @@ describe("herdr.folders.suggest", () => {
     fake.replyError("pane.list", "down");
     const r = await setup()("", { workspaces: { list: async () => { throw new Error("no"); } } });
     expect(r).toEqual({ resolved: null, folders: [] });
-    expect((await setup({ readTarget: async () => { throw new Error("no target"); } })(`${home}/doc`)).folders).toEqual([{ path: `${home}/docs`, source: "filesystem" }]);
+    expect((await setup({ readSettings: async () => { throw new Error("no settings"); } })(`${home}/doc`)).folders).toEqual([{ path: `${home}/docs`, source: "filesystem" }]);
   });
 });
 
@@ -122,8 +120,8 @@ describe("herdr.workspace.create with ~", () => {
     fake.handle("workspace.create", (req, s) => s.end(JSON.stringify({ id: req.id, result: { type: "workspace_created", workspace: { workspace_id: "w9" }, tab: { tab_id: "t9" }, root_pane: { pane_id: "p", terminal_id: "tt", workspace_id: "w9", tab_id: "t9" } } }) + "\n"));
     const handlers = new Map<string, Handler>();
     registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
-      readTarget: async () => ({ target: { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null }, piEnabled: true }),
-      ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
+      socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+      connect: async () => ({ version: "0.9.3" }),
       harnesses: [piAdapter], homedir: () => home,
       companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     });

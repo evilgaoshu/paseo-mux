@@ -1,14 +1,13 @@
 import { homedir } from "node:os";
-import { diagnosticsSchema, type BackendsHealth, type CompanionStatus, type Diagnostics, type HerdrTarget, type PaseoUsageGuard } from "../shared/rpc.js";
+import { diagnosticsSchema, type BackendsHealth, type CompanionStatus, type Diagnostics, type PaseoUsageGuard } from "../shared/rpc.js";
 
 const MAX_ERROR_CHARS = 300;
 
 export interface DiagnosticsInput {
   pluginVersion: string;
-  target: HerdrTarget;
   piEnabled: boolean;
   enabledHarnesses?: Readonly<Record<string, boolean>>;
-  herdr: { connected: boolean; version: string | null; autoStarted: boolean; error: string | null };
+  herdr: { connected: boolean; version: string | null; error: string | null };
   companion: CompanionStatus;
   companions?: Readonly<Record<string, CompanionStatus>>;
   paseoUsageGuard?: PaseoUsageGuard;
@@ -60,17 +59,6 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
   const backends = input.backends
     ? {
         mode: input.backends.mode,
-        ...(input.backends.herdr
-          ? {
-              herdr: {
-                enabled: input.backends.herdr.enabled,
-                available: input.backends.herdr.available,
-                version: input.backends.herdr.version,
-                autoStarted: input.backends.herdr.autoStarted,
-                error: input.backends.herdr.error === null ? null : short(input.backends.herdr.error).slice(0, MAX_ERROR_CHARS),
-              },
-            }
-          : {}),
         ...(input.backends.herdrCore
           ? {
               herdrCore: {
@@ -104,18 +92,11 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     : undefined;
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
-    target: {
-      socketPath: short(input.target.socketPath),
-      herdrSession: input.target.herdrSession,
-      source: input.target.source,
-      autoStart: input.target.autoStart,
-    },
     piEnabled: input.piEnabled,
     ...(enabledHarnesses ? { enabledHarnesses } : {}),
     herdr: {
       connected: input.herdr.connected,
       version: input.herdr.version,
-      autoStarted: input.herdr.autoStarted,
       error: input.herdr.error === null ? null : short(input.herdr.error).slice(0, MAX_ERROR_CHARS),
     },
     companion: shortCompanion(input.companion),

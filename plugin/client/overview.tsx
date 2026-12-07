@@ -25,7 +25,6 @@ import {
   DEFAULT_EXPANDED,
   densityToggleA11y,
   describeBackends,
-  describeTarget,
   duplicateArchiveSkippedMessage,
   duplicateChatsToArchive,
   errorMessage,
@@ -308,10 +307,12 @@ function RowDetails({ lines, attachCommand, compact, styles }: { lines: DetailLi
           <Text style={styles.text}>{line.value}</Text>
         </Text>
       ))}
-      <View style={styles.row}>
-        <Text selectable style={[styles.muted, styles.detailPair]}>Attach from any terminal on this computer: <Text style={styles.text}>{attachCommand}</Text></Text>
-        <Button label="Copy" secondary onPress={copy} styles={styles} />
-      </View>
+      {attachCommand ? (
+        <View style={styles.row}>
+          <Text selectable style={[styles.muted, styles.detailPair]}>Attach from any terminal on this computer: <Text style={styles.text}>{attachCommand}</Text></Text>
+          <Button label="Copy" secondary onPress={copy} styles={styles} />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -1392,11 +1393,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
                     {line}
                   </Text>
                 ))
-              : describeTarget(data.target).map((line) => (
-                  <Text key={line} selectable style={styles.muted}>
-                    {line}
-                  </Text>
-                ))}
+              : null}
             {data.connection.status === "connected" ? (
               <Text style={styles.text}>
                 Connected · {data.connection.version}

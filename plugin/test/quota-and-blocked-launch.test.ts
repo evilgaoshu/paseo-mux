@@ -233,12 +233,12 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
-        readTarget: async () => ({
-          target: { socketPath: "/tmp/unused", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null },
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({
           piEnabled: true,
         }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
-        request: async (_sock, method) => {
+        connect: async () => ({ version: "0.9.5" }),
+        request: async (method) => {
           if (method === "agent.list") return { type: "agent_list", agents: [liveAgent] };
           if (method === "pane.list") return { type: "pane_list", panes: [] };
           if (method === "pane.process_info") {
@@ -768,11 +768,11 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const stop = registerSocketRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
-        readTarget: async () => ({
-          target: { socketPath: "/tmp/unused", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null },
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({
           piEnabled: true,
         }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.5", autoStarted: false }),
+        connect: async () => ({ version: "0.9.5" }),
         harnesses: [agyTestAdapter],
         openSessions,
         now: () => clockMs,

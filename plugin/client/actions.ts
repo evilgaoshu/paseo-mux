@@ -19,7 +19,7 @@ export interface NewPane {
   cwd: string | null;
   /** The plugin setting that lets a chat type into a plain shell is on. */
   shellInput: boolean;
-  /** `herdr terminal attach <terminal id>` for the pane; absent or null when the daemon can't offer it. */
+  /** The backend's attach argv for the pane (`herdr-core attach`, `tmux attach-session`); absent or null when the daemon can't offer it. */
   attach?: AttachSpec | null;
 }
 

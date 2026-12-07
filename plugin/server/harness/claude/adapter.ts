@@ -234,5 +234,5 @@ export const claudeAdapter: ClaudeAdapter = {
   readQuota: ({ host }) => readClaudeQuotaCache(host),
   ...createTuiApprovalSupport({ label: "Claude Code" }),
   isOccupant: isClaudeProcess,
-  blockedHint: "Claude Code needs approval in the terminal — run: herdr agent attach <target>",
+  blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
 };

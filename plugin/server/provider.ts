@@ -149,7 +149,7 @@ export function createMuxProvider(
           ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
           // An adapter without a launch spec is import/bind only; `session.open` refuses to create.
           ...(adapter.launch
-            ? { launch: hooks.launch ?? ((config, signal) => launchAgent({ request, herdrSession }, adapter, config, signal)) }
+            ? { launch: hooks.launch ?? ((config, signal) => launchAgent({ request }, adapter, config, signal)) }
             : {}),
         };
       };
@@ -373,8 +373,8 @@ export function createMuxProvider(
             if (closed) return;
             const target = deps.getHerdrSession?.() ?? null;
             if (binding.herdrSession !== target) {
-              const name = (session: string | null) => (session ? `Herdr session "${session}"` : "the default Herdr session");
-              throw new Error(`This conversation belongs to ${name(binding.herdrSession)}, but the Mux plugin now targets ${name(target)}. Change the plugin's Herdr settings back to reopen it.`);
+              const name = (session: string | null) => (session ? `the Herdr session "${session}"` : "the current terminal backends");
+              throw new Error(`This conversation is bound to a terminal in ${name(binding.herdrSession)}, which the Mux plugin no longer reaches (it now uses ${name(target)}). Its history stays readable; start a new chat to continue.`);
             }
             if (sessions.has(input.sessionId)) throw new Error("Session already open");
             const session = register(input.sessionId, binding, deps, false);

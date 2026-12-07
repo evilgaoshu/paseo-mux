@@ -211,7 +211,7 @@ it("creates an agent without persistence, announces how to attach, and admits a 
   const notices = events.filter((event) => event.type === "session.notice");
   expect(notices).toHaveLength(1);
   expect(notices[0]).toMatchObject({ notice: { id: "attach", severity: "info",
-    description: expect.stringContaining("herdr --session work agent attach paseo-abc123") } });
+    description: expect.not.stringContaining("herdr agent attach") } });
   await connection.send({ type: "session.prompt", sessionId: "new", prompt: {
     clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Go" }] } } });
   await vi.waitFor(() => expect(sent.some((request) => request.method === "agent.prompt")).toBe(true));
@@ -276,7 +276,7 @@ it("refuses to reopen a conversation from another Herdr session instead of redir
   await connection.send({ type: "session.open", requestId: "reopen", sessionId: "again", config, persistence: opened.persistence, history: "replay" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "reopen")).toBe(true));
   expect(events.find((event) => event.type === "request.failed" && event.requestId === "reopen")).toMatchObject({
-    error: { message: expect.stringContaining('belongs to Herdr session "work", but the Mux plugin now targets the default Herdr session') } });
+    error: { message: expect.stringContaining('bound to a terminal in the Herdr session "work", which the Mux plugin no longer reaches (it now uses the current terminal backends)') } });
 });
 
 it("fails the request on LaunchError and does not leave the session registered", async () => {

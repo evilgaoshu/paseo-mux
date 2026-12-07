@@ -7,7 +7,7 @@ import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 import { FakeHerdr } from "./fake-herdr.js";
 import { HERDR_BIND_OPTION } from "../shared/model.js";
-import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrOverviewRpc } from "../shared/rpc.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderPersistence, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
 /**
@@ -121,15 +121,13 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
   const harnesses = [piAdapter, genericAdapter];
   let piEnabled = false;
   const handlers = new Map<string, (input: any, ctx: any) => Promise<any>>();
-  const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
   registerSocketRpcs({ handle: ((contract: { name: string }, handler: (input: any, ctx: any) => Promise<any>) => { handlers.set(contract.name, handler); }) as never }, {
-    readTarget: async () => ({ target, piEnabled, enabled: (adapterId: string) => piEnabled || adapterId !== "pi" }),
-    ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
+    socketPath: fake.socketPath, readSettings: async () => ({ piEnabled, enabled: (adapterId: string) => piEnabled || adapterId !== "pi" }),
+    connect: async () => ({ version: "0.9.3" }),
     harnesses,
     companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     resolver: createResolver(harnesses),
     env: { PATH: "/nonexistent" },
-    findHerdr: async () => null,
   });
   const overview = () => handlers.get(herdrOverviewRpc.name)!({}, {
     paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },

@@ -383,7 +383,7 @@ describe("herdr.chat.allow-shell", () => {
     const openSessions = new OpenSessions();
     const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
     registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
-      { readTarget: async () => { throw new Error("unused"); }, shellEpoch: async () => EPOCH, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions,
+      { socketPath: "/unused.sock", readSettings: async () => { throw new Error("unused"); }, shellEpoch: async () => EPOCH, connect: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions,
         companionStatus: async () => ({ state: "current", path: "/x" }) });
     const w = await world({ allowShell: true, env: { PASEO_AGENT_ID: "agent-9" } });
     openSessions.add(w.session);
@@ -640,7 +640,7 @@ describe("review fix P2-3: the plugin setting is the global gate", () => {
     const openSessions = new OpenSessions();
     const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
     registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
-      { readTarget: async () => { throw new Error("unused"); }, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions, shellEpoch: async () => setting ? EPOCH : null,
+      { socketPath: "/unused.sock", readSettings: async () => { throw new Error("unused"); }, connect: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions, shellEpoch: async () => setting ? EPOCH : null,
         companionStatus: async () => ({ state: "current", path: "/x" }) });
     return { openSessions, call: (name: string, input: Record<string, unknown>) => handlers.get(name)!(input as never, {} as never) };
   }
@@ -893,7 +893,7 @@ describe("round 3: process group, argv, epoch, ordering", () => {
       const openSessions = new OpenSessions();
       const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
       registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
-        { readTarget: async () => { throw new Error("unused"); }, shellEpoch: async () => 41, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions,
+        { socketPath: "/unused.sock", readSettings: async () => { throw new Error("unused"); }, shellEpoch: async () => 41, connect: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions,
           companionStatus: async () => ({ state: "current", path: "/x" }) });
       const w = await world({ allowShell: true, env: { PASEO_AGENT_ID: "agent-e" } });
       openSessions.add(w.session);
@@ -1000,7 +1000,7 @@ describe("round 3: process group, argv, epoch, ordering", () => {
     it("herdr.chat.allow-shell enabled:true says the setting could not be read, not that it is off", async () => {
       const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
       registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
-        { readTarget: async () => { throw new Error("unused"); }, shellEpoch: async () => { throw new Error("EIO"); }, ensureReady: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions: new OpenSessions(),
+        { socketPath: "/unused.sock", readSettings: async () => { throw new Error("unused"); }, shellEpoch: async () => { throw new Error("EIO"); }, connect: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions: new OpenSessions(),
           companionStatus: async () => ({ state: "current", path: "/x" }) });
       const call = handlers.get(herdrChatAllowShellRpc.name)!({ agentId: "a", enabled: true } as never, {} as never);
       await expect(call).rejects.toThrow(/could not be read/);
