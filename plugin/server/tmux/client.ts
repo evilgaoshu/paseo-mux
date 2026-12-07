@@ -876,7 +876,8 @@ export class TmuxClient {
    * - Rejects blocked dialog (`agent_blocked`) BEFORE sending any keystrokes (both cached and live screen check)
    * - Rejects pane whose foreground process is a shell or non-agent (`agent_not_ready`)
    * - Accepts `allowWorking: true` for mid-turn steering while `agent_status === "working"` (still refusing `blocked` and shells)
-   * - Sends literal text via `send-keys -l -- <text>`, waits settle delay, then presses `Enter`.
+   * - Sends single-line text via `send-keys -l -- <text>` and multi-line text as one bracketed paste
+   *   (`paste-buffer -p`), waits settle delay, then presses `Enter` once.
    */
   async agentPrompt(
     params: AgentPromptParams & { allowWorking?: boolean },
@@ -919,7 +920,13 @@ export class TmuxClient {
       }
     }
 
-    await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", params.text], { signal: options.signal });
+    // A literal newline typed into a TUI is Enter, which would submit the first line on its own:
+    // multi-line prompts go in as one bracketed paste, then a single Enter submits them.
+    if (/[\r\n]/.test(params.text)) {
+      await this.sendText(agent.pane_id, params.text, options, true);
+    } else {
+      await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", params.text], { signal: options.signal });
+    }
     if (this.promptEnterDelayMs > 0) {
       await this.sleep(this.promptEnterDelayMs, options.signal);
     }

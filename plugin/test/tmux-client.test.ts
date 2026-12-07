@@ -156,7 +156,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
           };
         }
         if (args[0] === "capture-pane") return { stdout: screen, stderr: "" };
-        if (args[0] === "send-keys") {
+        if (args[0] === "send-keys" || args[0] === "set-buffer" || args[0] === "paste-buffer") {
           sent.push([...args]);
           return { stdout: "", stderr: "" };
         }
@@ -184,6 +184,15 @@ describe("TmuxClient (mocked tmux runner)", () => {
       ["send-keys", "-l", "-t", "%5", "--", "Fix tests"],
       ["send-keys", "-t", "%5", "Enter"],
     ]);
+
+    // 1b. Multi-line prompt -> one bracketed paste (no embedded Enter keystrokes), then a single Enter
+    sent.length = 0;
+    await client.request("agent.prompt", { target: "tmux:%5", text: "Fix tests\nthen run lint" });
+    expect(sent.filter((args) => args[0] !== "set-buffer")).toEqual([
+      ["paste-buffer", "-p", "-d", "-b", expect.stringMatching(/^p4h-/), "-t", "%5"],
+      ["send-keys", "-t", "%5", "Enter"],
+    ]);
+    expect(sent.find((args) => args[0] === "set-buffer")?.at(-1)).toBe("Fix tests\nthen run lint");
 
     // 2. Working agent with allowWorking: true -> delivers steering text + Enter
     sent.length = 0;
