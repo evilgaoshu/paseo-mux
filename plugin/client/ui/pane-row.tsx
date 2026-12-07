@@ -7,13 +7,13 @@ import { agentLabel, errorMessage, harnessBadgeSpec, herdrCoreMachine, isLocalPi
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
-import { Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
-import type { Navigation, Styles, Theme } from "./styles.js";
+import { Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
+import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 /**
  * One backend pane. Tapping it does the obvious thing (an agent: open its chat, attaching one if needed; a terminal: open
  * it), and "⋯" opens the pane's sheet with everything else. The open actions also sit in the row as small buttons: wide
- * rows show each available one (the tap's own outlined in accent), compact rows only the one the tap doesn't do, so the
+ * rows show each available one (the tap's own tinted in accent), compact rows only the one the tap doesn't do, so the
  * row stays one line. Memoised on plain strings: the screen's clock re-renders every row, and only one whose text changed
  * repaints.
  */
@@ -128,14 +128,14 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
             <View style={styles.row}>
               <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
               {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
-              {showRowHost && remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{remoteMachine}</Text> : null}
+              {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} /> : null}
             </View>
             {line2 || line2Tail ? (
               <Text style={styles.muted} numberOfLines={1}>
                 {line2}
                 {line2 && line2Tail ? " · " : ""}
                 {line2Tail ? (
-                  <Text style={!pending && alert ? { color: theme.colors.statusWarning } : undefined}>{line2Tail}</Text>
+                  <Text style={!pending && alert ? { color: toneColor(theme, "warning") } : undefined}>{line2Tail}</Text>
                 ) : null}
               </Text>
             ) : null}

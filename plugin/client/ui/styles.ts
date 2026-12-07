@@ -1,52 +1,76 @@
 import { useMemo } from "react";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { StatusTone } from "../helpers.js";
+import { derivePalette, type DerivedPalette } from "./theme-colors.js";
 
 export type Theme = PluginScreenProps["theme"];
 export type Navigation = PluginScreenProps["navigation"];
 
-/** Spacing scale and radii. Everything on the screen uses these, so density changes in one place. */
+/** Spacing scale and radii aligned with Paseo's native geometry (full-pill buttons, chips, and badges). */
 export const SPACE = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 } as const;
-const RADIUS = { sm: 6, md: 10, pill: 999 } as const;
+const RADIUS = { sm: 6, md: 8, lg: 12, pill: 9999 } as const;
 /** Smallest comfortable touch target. */
 export const HIT = 44;
 /** Wide layouts center a readable column instead of stretching rows across the window. */
 const MAX_WIDTH = 880;
 
+const paletteCache = new WeakMap<Theme["colors"], DerivedPalette>();
+
+export function paletteFor(theme: Theme): DerivedPalette {
+  const cached = paletteCache.get(theme.colors);
+  if (cached) return cached;
+  const derived = derivePalette(theme.colors);
+  paletteCache.set(theme.colors, derived);
+  return derived;
+}
+
 export function toneColor(theme: Theme, tone: StatusTone): string {
-  const c = theme.colors;
+  const p = paletteFor(theme);
   switch (tone) {
-    case "success": return c.statusSuccess;
-    case "warning": return c.statusWarning;
-    case "danger": return c.statusDanger;
-    case "accent": return c.accent;
-    case "muted": return c.foregroundMuted;
+    case "success": return p.statusSuccess;
+    case "warning": return p.statusWarning;
+    case "danger": return p.statusDanger;
+    case "accent": return p.readableAccent;
+    case "muted": return theme.colors.foregroundMuted;
   }
 }
 
 export function useStyles(theme: Theme, compact: boolean) {
   return useMemo(() => {
     const c = theme.colors;
+    const p = paletteFor(theme);
     const gutter = compact ? SPACE.md : SPACE.xl;
     const pill = {
       borderRadius: RADIUS.pill,
       borderWidth: 1,
       paddingHorizontal: SPACE.md,
-      minHeight: 32,
+      minHeight: compact ? 32 : 30,
       justifyContent: "center" as const,
       alignItems: "center" as const,
       flexDirection: "row" as const,
       gap: 6,
     };
     const button = {
-      borderRadius: RADIUS.sm,
-      paddingHorizontal: SPACE.lg,
-      minHeight: compact ? HIT : 36,
+      borderRadius: RADIUS.pill,
+      borderWidth: 1,
+      paddingHorizontal: compact ? 20 : SPACE.lg,
+      minHeight: compact ? HIT : 32,
       alignItems: "center" as const,
       justifyContent: "center" as const,
       flexDirection: "row" as const,
       gap: 6,
     };
+    const rowButtonBase = {
+      paddingHorizontal: SPACE.md,
+      minHeight: compact ? 32 : 28,
+      borderRadius: RADIUS.pill,
+      borderWidth: 1,
+      alignItems: "center" as const,
+      justifyContent: "center" as const,
+      flexDirection: "row" as const,
+      gap: 5,
+    };
+    const iconSize = compact ? HIT : 32;
     return {
       screen: { flex: 1, backgroundColor: c.surface0 },
       content: { padding: gutter, paddingBottom: SPACE.xl * 2, gap: SPACE.lg, width: "100%" as const, maxWidth: MAX_WIDTH, alignSelf: "center" as const },
@@ -59,22 +83,22 @@ export function useStyles(theme: Theme, compact: boolean) {
       muted: { color: c.foregroundMuted, fontSize: 13 },
       small: { color: c.foregroundMuted, fontSize: 12 },
       mono: { color: c.foreground, fontSize: 12, fontFamily: "monospace" },
-      danger: { color: c.statusDanger, fontSize: 13 },
-      warning: { color: c.statusWarning, fontSize: 13 },
+      danger: { color: p.statusDanger, fontSize: 13 },
+      warning: { color: p.statusWarning, fontSize: 13 },
 
       // Layout
       row: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
       wrap: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "wrap" as const },
       grow: { flex: 1, minWidth: 0 },
       stack: { gap: SPACE.sm },
-      stackTight: { gap: 2 },
+      stackTight: { gap: 4 },
 
       // Header
       header: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
-      backendsLink: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, minHeight: 28, alignSelf: "flex-start" as const },
+      backendsLink: { alignSelf: "flex-start" as const, justifyContent: "center" as const, minHeight: compact ? HIT : 28, borderRadius: RADIUS.pill },
       search: {
         backgroundColor: c.surface1,
-        borderColor: c.border,
+        borderColor: p.borderControl,
         borderWidth: 1,
         borderRadius: RADIUS.md,
         paddingHorizontal: SPACE.md,
@@ -83,42 +107,87 @@ export function useStyles(theme: Theme, compact: boolean) {
         fontSize: 14,
       },
 
-      // Chips
+      // Filter chips (unified full-pill geometry across Status, Host, Backend, and sheet pickers)
       filterRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "wrap" as const },
       filterLabel: { color: c.foregroundMuted, fontSize: 12, width: 56, flexShrink: 0 },
-      chip: { ...pill, backgroundColor: c.surface1, borderColor: c.border },
-      chipOn: { ...pill, backgroundColor: c.accent, borderColor: c.accent },
-      hostChip: { ...pill, borderRadius: RADIUS.sm, paddingHorizontal: SPACE.sm, minHeight: 30, backgroundColor: c.surface1, borderColor: c.border },
-      hostChipOn: { ...pill, borderRadius: RADIUS.sm, paddingHorizontal: SPACE.sm, minHeight: 30, backgroundColor: c.accent, borderColor: c.accent },
-      chipText: { color: c.foreground, fontSize: 13 },
-      chipTextOn: { color: c.accentForeground, fontSize: 13, fontWeight: "600" as const },
+      chip: { ...pill, backgroundColor: c.surface1, borderColor: p.borderControl },
+      chipOn: { ...pill, backgroundColor: p.accentTint, borderColor: "transparent" },
+      chipText: { color: c.foregroundMuted, fontSize: 13, fontWeight: "400" as const },
+      chipTextOn: { color: p.readableAccent, fontSize: 13, fontWeight: "600" as const },
       chipCount: { color: c.foregroundMuted, fontSize: 12 },
-      chipCountOn: { color: c.accentForeground, fontSize: 12, opacity: 0.85 },
+      chipCountOn: { color: p.readableAccent, fontSize: 12, fontWeight: "400" as const },
 
-      // Buttons
-      primary: { ...button, backgroundColor: c.accent },
-      primaryText: { color: c.accentForeground, fontSize: 14, fontWeight: "600" as const },
-      secondary: { ...button, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1 },
-      secondaryText: { color: c.foreground, fontSize: 14 },
-      // Small buttons inside a pane row; `rowButtonOn` marks the one a tap on the row also does.
-      rowButton: { paddingHorizontal: SPACE.sm, minHeight: 28, borderRadius: RADIUS.sm, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1 },
-      rowButtonOn: { paddingHorizontal: SPACE.sm, minHeight: 28, borderRadius: RADIUS.sm, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: c.surface2, borderColor: c.accent, borderWidth: 1 },
-      rowButtonWarn: { paddingHorizontal: SPACE.sm, minHeight: 28, borderRadius: RADIUS.sm, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: c.surface2, borderColor: c.statusWarning, borderWidth: 1 },
-      rowButtonText: { color: c.foreground, fontSize: 12 },
-      rowButtonTextOn: { color: c.accent, fontSize: 12, fontWeight: "600" as const },
-      rowButtonTextWarn: { color: c.statusWarning, fontSize: 12, fontWeight: "600" as const },
-      destructive: { ...button, backgroundColor: c.statusDanger },
+      // Buttons (Paseo native full-pill buttons)
+      primary: { ...button, backgroundColor: c.accent, borderColor: c.accent },
+      primaryText: { color: c.accentForeground, fontSize: 14, fontWeight: "500" as const },
+      secondary: { ...button, backgroundColor: p.surface3, borderColor: p.pillBorder },
+      secondaryText: { color: c.foreground, fontSize: 14, fontWeight: "500" as const },
+      outline: { ...button, backgroundColor: "transparent", borderColor: p.borderControl },
+      destructive: { ...button, backgroundColor: c.statusDanger, borderColor: c.statusDanger },
+      destructiveText: { color: p.dangerForeground, fontSize: 14, fontWeight: "500" as const },
+
+      // Small pill buttons inside a pane row; `rowButtonOn` uses Paseo's low-saturation accent tint.
+      rowButton: { ...rowButtonBase, backgroundColor: p.surface3, borderColor: p.pillBorder },
+      rowButtonOn: { ...rowButtonBase, backgroundColor: p.accentTint, borderColor: "transparent" },
+      rowButtonWarn: { ...rowButtonBase, backgroundColor: p.warningTint, borderColor: "transparent" },
+      rowButtonText: { color: c.foreground, fontSize: 12, fontWeight: "500" as const },
+      rowButtonTextOn: { color: p.readableAccent, fontSize: 12, fontWeight: "600" as const },
+      rowButtonTextWarn: { color: p.statusWarning, fontSize: 12, fontWeight: "600" as const },
+
+      pressed: { opacity: 0.85 },
       disabled: { opacity: 0.5 },
-      iconButton: { width: HIT, height: HIT, alignItems: "center" as const, justifyContent: "center" as const, borderRadius: RADIUS.sm },
-      iconText: { color: c.foregroundMuted, fontSize: 18, lineHeight: 20 },
+      iconButton: {
+        width: iconSize,
+        height: iconSize,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        borderRadius: RADIUS.pill,
+      },
+      iconButtonPressed: { backgroundColor: c.surface2, opacity: 0.85 },
+      iconText: { color: c.foregroundMuted, fontSize: 16, lineHeight: 18 },
+
+      // Badges (Paseo native StatusBadge pill family)
+      badge: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        borderRadius: RADIUS.pill,
+        borderWidth: 1,
+        paddingHorizontal: SPACE.sm,
+        paddingVertical: 3,
+        flexShrink: 0,
+      },
+      badgeXs: {
+        gap: 4,
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+      },
+      badgeMuted: { backgroundColor: p.surface3, borderColor: p.pillBorder },
+      badgeAccent: { backgroundColor: p.accentTint, borderColor: "transparent" },
+      badgeSuccess: { backgroundColor: p.successTint, borderColor: "transparent" },
+      badgeWarning: { backgroundColor: p.warningTint, borderColor: "transparent" },
+      badgeDanger: { backgroundColor: p.dangerTint, borderColor: "transparent" },
+      badgeDot: { width: 6, height: 6, borderRadius: RADIUS.pill },
+      badgeDotMuted: { backgroundColor: c.foregroundMuted },
+      badgeDotAccent: { backgroundColor: p.readableAccent },
+      badgeDotSuccess: { backgroundColor: p.statusSuccess },
+      badgeDotWarning: { backgroundColor: p.statusWarning },
+      badgeDotDanger: { backgroundColor: p.statusDanger },
+      badgeText: { fontSize: 12, fontWeight: "500" as const },
+      badgeTextXs: { fontSize: 11, fontWeight: "500" as const },
+      badgeTextMuted: { color: c.foregroundMuted },
+      badgeTextAccent: { color: p.readableAccent },
+      badgeTextSuccess: { color: p.statusSuccess },
+      badgeTextWarning: { color: p.statusWarning },
+      badgeTextDanger: { color: p.statusDanger },
 
       // Banners
       banner: {
         backgroundColor: c.surface1,
         borderColor: c.border,
         borderWidth: 1,
-        borderLeftWidth: 4,
-        borderRadius: RADIUS.sm,
+        borderLeftWidth: 3,
+        borderRadius: RADIUS.md,
         padding: SPACE.md,
         gap: SPACE.xs,
       },
@@ -127,34 +196,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       section: { gap: SPACE.sm },
       sectionHeader: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, minHeight: 32 },
       headerTitleRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, flex: 1, minWidth: 0 },
-      hostBadge: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 5,
-        paddingHorizontal: SPACE.sm,
-        minHeight: 24,
-        borderRadius: RADIUS.sm,
-        borderWidth: 1,
-        backgroundColor: c.surface1,
-        borderColor: c.border,
-        flexShrink: 0,
-      },
-      hostBadgeRemote: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 5,
-        paddingHorizontal: SPACE.sm,
-        minHeight: 24,
-        borderRadius: RADIUS.sm,
-        borderWidth: 1,
-        backgroundColor: c.surface1,
-        borderColor: c.accent,
-        flexShrink: 0,
-      },
-      hostBadgeText: { color: c.foreground, fontSize: 12, fontWeight: "600" as const },
-      hostBadgeTextRemote: { color: c.accent, fontSize: 12, fontWeight: "600" as const },
       hostSlash: { color: c.foregroundMuted, fontSize: 12, flexShrink: 0 },
-      card: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, overflow: "hidden" as const },
+      card: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.lg, overflow: "hidden" as const },
       paneRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.md, paddingLeft: SPACE.md, paddingRight: SPACE.xs, minHeight: 56 },
       paneRowDivider: { borderTopColor: c.border, borderTopWidth: 1 },
       paneMain: { flex: 1, minWidth: 0, paddingVertical: SPACE.sm, gap: 2 },
@@ -171,10 +214,6 @@ export function useStyles(theme: Theme, compact: boolean) {
         flexShrink: 0,
       },
       harnessGlyph: { fontSize: 14, fontWeight: "700" as const, lineHeight: 16 },
-      meta: { color: c.foregroundMuted, fontSize: 12, flexShrink: 0 },
-      badge: { color: c.foregroundMuted, fontSize: 11, borderColor: c.border, borderWidth: 1, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1, flexShrink: 0 },
-      // Remote is a fact, not a problem: accent, like the sheet's banner, rather than a warning colour.
-      remoteBadge: { color: c.accent, fontSize: 11, borderColor: c.accent, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4, flexShrink: 0 },
       rowNote: { paddingHorizontal: SPACE.md, paddingBottom: SPACE.sm, gap: SPACE.xs },
       footnote: { paddingHorizontal: SPACE.md, paddingVertical: SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
       empty: { padding: SPACE.lg, alignItems: "center" as const, gap: SPACE.sm },
@@ -186,21 +225,21 @@ export function useStyles(theme: Theme, compact: boolean) {
       detail: { flexDirection: "row" as const, gap: SPACE.md, alignItems: "flex-start" as const },
       detailLabel: { color: c.foregroundMuted, fontSize: 13, width: compact ? 96 : 120, flexShrink: 0 },
       detailValue: { color: c.foreground, fontSize: 13, flex: 1, minWidth: 0 },
-      codeBox: { backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.sm, padding: SPACE.sm, flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
+      codeBox: { backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, padding: SPACE.sm, flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
 
       // Form fields (FolderField's shape included)
       input: {
         backgroundColor: c.surface2,
-        borderColor: c.border,
+        borderColor: p.borderControl,
         borderWidth: 1,
-        borderRadius: RADIUS.sm,
+        borderRadius: RADIUS.md,
         paddingHorizontal: SPACE.md,
         minHeight: compact ? HIT : 38,
         color: c.foreground,
         fontSize: 14,
         alignSelf: "stretch" as const,
       },
-      list: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.sm, marginTop: SPACE.xs, maxHeight: compact ? 220 : 280, overflow: "hidden" as const },
+      list: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, marginTop: SPACE.xs, maxHeight: compact ? 220 : 280, overflow: "hidden" as const },
       option: { paddingHorizontal: SPACE.md, paddingVertical: compact ? SPACE.md : SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
       optionLine: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "space-between" as const, gap: SPACE.sm },
     };
