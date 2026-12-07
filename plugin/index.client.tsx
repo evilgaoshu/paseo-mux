@@ -6,6 +6,7 @@ import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
 import { DecisionRow } from "./client/decision-row";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
+import { muxQuotaRefreshAgyRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -34,6 +35,14 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["mux", "herdr-core", "rex", "tmux", "socket", "session", "backends"],
       context: "global",
       onSelect: ({ openSettings }) => openSettings("mux"),
+    }),
+    client.addCommandCenterItem({
+      id: "mux-refresh-agy-quota",
+      title: "Refresh Antigravity quota",
+      icon: "Gauge",
+      keywords: ["mux", "quota", "usage", "antigravity", "agy", "limit", "refresh"],
+      context: "global",
+      onSelect: async ({ rpc }) => { await rpc(muxQuotaRefreshAgyRpc, {}); },
     }),
   ];
   return () => {

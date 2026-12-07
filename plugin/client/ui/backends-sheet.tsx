@@ -33,15 +33,30 @@ export function BackendsSheet({ open, onClose, connection, backends, agyEnabled,
   );
 }
 
+function leftPct(usedPercent: number): number {
+  return Math.max(0, Math.min(100, 100 - Math.round(usedPercent)));
+}
+
 /** Antigravity's quota is never polled: it refreshes only when someone asks. */
 function AgyQuota({ styles }: { styles: Styles }) {
   const refreshQuota = useRpc(muxQuotaRefreshAgyRpc);
   const { isPending, error, data, mutate } = useMutation({ mutationFn: () => refreshQuota({}) });
   const summary = data
-    ? [
-        data.fiveHour ? `5h: ${Math.round(data.fiveHour.usedPercent)}% used` : null,
-        data.weekly ? `Weekly: ${Math.round(data.weekly.usedPercent)}% used` : null,
-      ].filter(Boolean).join(" · ") || "Quota refreshed"
+    ? (data.groups && data.groups.length > 1
+        ? data.groups
+            .map((group) => {
+              const parts = [
+                group.weekly ? `Weekly ${leftPct(group.weekly.usedPercent)}% left` : null,
+                group.fiveHour ? `5h ${leftPct(group.fiveHour.usedPercent)}% left` : null,
+              ].filter(Boolean);
+              return parts.length > 0 ? `${group.label}: ${parts.join(", ")}` : null;
+            })
+            .filter(Boolean)
+            .join(" · ")
+        : [
+            data.fiveHour ? `5h: ${leftPct(data.fiveHour.usedPercent)}% left` : null,
+            data.weekly ? `Weekly: ${leftPct(data.weekly.usedPercent)}% left` : null,
+          ].filter(Boolean).join(" · ")) || "Quota refreshed"
     : null;
   return (
     <SheetSection label="Antigravity quota" styles={styles}>

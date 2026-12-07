@@ -304,24 +304,22 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
   it("formats 5h & weekly quota rows with warning/danger tones and prunes expired windows", () => {
     const now = Date.UTC(2026, 11, 6, 10, 0, 0);
     const future5h = now + 2 * 3600_000;
-    const future7d = now + 3 * 86400_000;
+    const future7d = now + (3 * 24 + 5) * 3600_000;
 
     const normal = formatQuotaMetrics(
       { fiveHour: { usedPercent: 28, resetsAt: future5h }, weekly: { usedPercent: 78, resetsAt: future7d } },
       now,
     );
     expect(normal).toHaveLength(2);
-    expect(normal[0]).toMatchObject({ label: "5h Quota", tone: "default" });
-    expect(normal[0]!.value).toContain("28% used · resets ");
-    expect(normal[1]).toMatchObject({ label: "Weekly Quota", tone: "warning" });
-    expect(normal[1]!.value).toContain("78% used · resets ");
+    expect(normal[0]).toEqual({ label: "5h Quota", value: "72% left · resets in 2h", tone: "default" });
+    expect(normal[1]).toEqual({ label: "Weekly Quota", value: "22% left · resets in 3d 5h", tone: "warning" });
 
     const critical = formatQuotaMetrics(
-      { fiveHour: { usedPercent: 92, resetsAt: future5h }, weekly: { usedPercent: 50, resetsAt: now - 1000 } },
+      { fiveHour: { usedPercent: 92, resetsAt: now + 45 * 60_000 }, weekly: { usedPercent: 50, resetsAt: now - 1000 } },
       now,
     );
     expect(critical).toHaveLength(1);
-    expect(critical[0]).toMatchObject({ label: "5h Quota", tone: "danger" });
+    expect(critical[0]).toEqual({ label: "5h Quota", value: "8% left · resets in 45m", tone: "danger" });
   });
 
   it("reads Claude quota cache symlink-safely and drops expired windows", async () => {
@@ -508,7 +506,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const adapter = {
       ...makeFakeAdapter(),
       readQuota: async () => currentQuota,
-      quotaEmptyHint: "Tap Quota pill to refresh",
+      quotaEmptyHint: "Refresh in Mux → Backends",
     };
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession(
@@ -548,7 +546,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       await vi.waitFor(() => {
         const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
         const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string }> } | undefined;
-        expect(last?.metrics).toContainEqual({ label: "Quota", value: "Tap Quota pill to refresh" });
+        expect(last?.metrics).toContainEqual({ label: "Quota", value: "Refresh in Mux → Backends" });
       });
 
       // 2. After manual refresh -> refreshQuotaMetrics() immediately pushes 5h & Weekly Quota rows
@@ -570,7 +568,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     }
   });
 
-  it("matches Paseo antigravity-provider exact agy /usage JSON shape (past/epoch reset_time, multi-group, API-key/ERROR status, leading warning line)", () => {
+  it("matches Paseo antigravity-provider exact agy /usage JSON shape (past/epoch reset_time, multi-group, API-key/ERROR status, leading warning line)", async () => {
     const now = Date.parse("2026-12-06T08:25:00Z");
     // Exact shape captured from agy 1.5.21 in Paseo's antigravity-provider/server/usage.test.ts
     const realAgyJson = JSON.stringify({
@@ -627,18 +625,45 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       },
     });
 
-    // Must NOT drop gemini-5h despite past reset_time; must hide past/epoch resetsAt and preserve future resetsAt
+    // Must NOT drop gemini-5h despite past reset_time; must hide past/epoch resetsAt and preserve ALL model groups
     const parsed = parseAgyUsageOutput(`Warning: telemetry disabled\n${realAgyJson}\n`, now);
     expect(parsed).toEqual({
       fiveHour: { usedPercent: 23, label: "Gemini" },
       weekly: { usedPercent: 7, resetsAt: Date.parse("2026-12-08T06:03:55Z"), label: "Gemini" },
+      groups: [
+        {
+          label: "Gemini",
+          weekly: { usedPercent: 7, resetsAt: Date.parse("2026-12-08T06:03:55Z") },
+          fiveHour: { usedPercent: 23 },
+        },
+        {
+          label: "Claude & GPT",
+          weekly: { usedPercent: 0 },
+          fiveHour: { usedPercent: 0 },
+        },
+      ],
       updatedAt: new Date(now).toISOString(),
     });
     const rows = formatQuotaMetrics(parsed, now);
-    expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ label: "5h Quota", value: "23% used · Gemini" });
-    expect(rows[1]?.label).toBe("Weekly Quota");
-    expect(rows[1]?.value).toContain("7% used · resets ");
+    expect(rows).toEqual([
+      { label: "Gemini Weekly", value: "93% left · resets in 1d 21h", tone: "default" },
+      { label: "Gemini 5h", value: "77% left", tone: "default" },
+      { label: "Claude & GPT Weekly", value: "100% left", tone: "default" },
+      { label: "Claude & GPT 5h", value: "100% left", tone: "default" },
+    ]);
+
+    // Multi-group cache round-trip and expiry pruning
+    const host = { home: dir, env: { XDG_STATE_HOME: join(dir, "state-multi") } };
+    await refreshAgyQuotaManual({ host, execAgy: async () => ({ stdout: realAgyJson, stderr: "" }), nowMs: now });
+    const cachedMulti = await readAgyQuotaCache(host, now);
+    expect(cachedMulti?.groups).toEqual(parsed.groups);
+    // Once Gemini's weekly resetsAt passes, it is pruned while untouched/non-expiring windows stay intact
+    const afterWeeklyReset = Date.parse("2026-12-08T06:04:00Z");
+    const cachedAfter = await readAgyQuotaCache(host, afterWeeklyReset);
+    expect(cachedAfter?.groups).toEqual([
+      { label: "Gemini", fiveHour: { usedPercent: 23 } },
+      { label: "Claude & GPT", weekly: { usedPercent: 0 }, fiveHour: { usedPercent: 0 } },
+    ]);
 
     // API key sign-in error normalized cleanly
     expect(() =>
@@ -716,7 +741,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const agyTestAdapter = {
       ...makeFakeAdapter(),
       readQuota: async () => null,
-      quotaEmptyHint: "Tap Quota pill to refresh",
+      quotaEmptyHint: "Refresh in Mux → Backends",
     };
     const passiveAdapter = {
       ...makeFakeAdapter(),
@@ -801,21 +826,40 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       await expect(invoke({}, {})).rejects.toThrow(/wait 45s/i);
       expect(refreshAgyQuota).toHaveBeenCalledTimes(1);
 
-      // 3. After 60s elapses, next tap succeeds and immediately replaces error row with 5h & Weekly Quota
+      // 3. After 60s elapses, next tap succeeds and immediately replaces error row with per-group Context Window quota rows
       clockMs += 45_000;
+      const realNow = Date.now();
       refreshAgyQuota.mockResolvedValueOnce({
         fiveHour: { usedPercent: 23, label: "Gemini" },
-        weekly: { usedPercent: 7, resetsAt: clockMs + 86400_000, label: "Gemini" },
-        updatedAt: new Date(clockMs).toISOString(),
+        weekly: { usedPercent: 100, resetsAt: realNow + (18 * 60 + 4) * 60_000, label: "Claude & GPT" },
+        groups: [
+          {
+            label: "Gemini",
+            weekly: { usedPercent: 8, resetsAt: realNow + (5 * 24 + 9) * 3600_000 },
+            fiveHour: { usedPercent: 12, resetsAt: realNow + 3600_000 },
+          },
+          {
+            label: "Claude & GPT",
+            weekly: { usedPercent: 100, resetsAt: realNow + (18 * 60 + 4) * 60_000 },
+            fiveHour: { usedPercent: 0 },
+          },
+        ],
+        updatedAt: new Date(realNow).toISOString(),
       });
       const result = await invoke({}, {});
-      expect(result).toMatchObject({ fiveHour: { usedPercent: 23 }, weekly: { usedPercent: 7 } });
+      expect(result).toMatchObject({ fiveHour: { usedPercent: 23 }, weekly: { usedPercent: 100 } });
       expect(refreshAgyQuota).toHaveBeenCalledTimes(2);
       const lastOkMetrics = agyEvents.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
-        metrics: Array<{ label: string; value: string }>;
+        metrics: Array<{ label: string; value: string; tone?: string }>;
       };
-      expect(lastOkMetrics.metrics.some((m) => m.label === "5h Quota" && m.value === "23% used · Gemini")).toBe(true);
-      expect(lastOkMetrics.metrics.some((m) => m.label === "Weekly Quota")).toBe(true);
+      expect(lastOkMetrics.metrics).toEqual(
+        expect.arrayContaining([
+          { label: "Gemini Weekly", value: "92% left · resets in 5d 9h", tone: "default" },
+          { label: "Gemini 5h", value: "88% left · resets in 1h", tone: "default" },
+          { label: "Claude & GPT Weekly", value: "0% left · resets in 18h 4m", tone: "danger" },
+          { label: "Claude & GPT 5h", value: "100% left", tone: "default" },
+        ]),
+      );
       expect(lastOkMetrics.metrics.some((m) => m.label === "Quota")).toBe(false);
 
       // 4. Cooldown blocks another tap right after success without overwriting the valid quota rows
@@ -825,7 +869,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       const afterCooldownMetrics = agyEvents.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
         metrics: Array<{ label: string; value: string }>;
       };
-      expect(afterCooldownMetrics.metrics.some((m) => m.label === "5h Quota")).toBe(true);
+      expect(afterCooldownMetrics.metrics.some((m) => m.label === "Gemini Weekly")).toBe(true);
       expect(afterCooldownMetrics.metrics.some((m) => m.label === "Quota")).toBe(false);
     } finally {
       errSpy.mockRestore();
