@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { overviewAgentSchema, type BackendsHealth, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import {
+  availableBackends,
   availableHosts,
+  BACKEND_FILTERS,
+  backendCounts,
   backendSummary,
   blockedAgents,
   bucketOf,
@@ -10,9 +13,13 @@ import {
   flattenOverview,
   hostCounts,
   LOCAL_HOST,
+  matchesBackend,
+  matchesHost,
   matchesQuery,
+  paneBackend,
   paneHost,
   paneSections,
+  workspaceBackends,
 } from "../client/view.js";
 
 function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
@@ -154,5 +161,182 @@ describe("order and call-out", () => {
 describe("older daemon", () => {
   it("an agent row without any of the new fields still parses, with no invented values", () => {
     expect(agent("o")).toMatchObject({ paneNumber: null, lastActivityAt: null, lastActivitySource: null, stateChangedAt: null, stateChangedExact: false, stateChangeSeq: 0, sessionStartedAt: null, lastAssistantAt: null, model: null, cache: null });
+  });
+});
+
+describe("backend filter", () => {
+  const wsWith = (
+    workspaceId: string,
+    number: number,
+    label: string,
+    tabs: ReturnType<typeof tab>[],
+    extra: Partial<OverviewWorkspace> = {},
+  ): OverviewWorkspace => ({
+    workspaceId,
+    number,
+    label,
+    focused: false,
+    cwd: `/ws${number}`,
+    status: "idle",
+    tabs,
+    ...extra,
+  });
+
+  const multiBackendWorkspaces: OverviewWorkspace[] = [
+    wsWith("hc:ws:remote", 1, "remote-hc", [
+      tab(1, "t", [
+        agent("hc:lacc/t1", { backend: "herdr-core", status: "working" }),
+        plain("hc:lacc/t2", { backend: "herdr-core" }),
+      ]),
+    ], { backend: "herdr-core" }),
+    wsWith("hc:ws:local", 2, "local-hc", [
+      tab(1, "t", [
+        agent("hc:t3", { backend: "herdr-core", status: "blocked" }),
+      ]),
+    ], { backend: "herdr-core" }),
+    wsWith("rex:session:s1", 3, "rex-dev", [
+      tab(1, "t", [
+        agent("rex:block:b1", { backend: "rex", status: "idle" }),
+        plain("rex:block:b2", { backend: "rex" }),
+      ]),
+    ], { backend: "rex" }),
+    wsWith("tmux:ws:$0", 4, "tmux-shells", [
+      tab(1, "t", [
+        plain("tmux:%1", { backend: "tmux" }),
+        plain("tmux:%2", { backend: "tmux" }),
+      ]),
+    ], { backend: "tmux" }),
+    wsWith("tmux:ws:$1", 5, "tmux-empty", [], { backend: "tmux" }),
+  ];
+
+  it("resolves pane and workspace backends from explicit fields, ID prefixes (including remote herdr-core), and workspace fallback", () => {
+    expect(BACKEND_FILTERS.map((entry) => entry.id)).toEqual(["herdr-core", "rex", "tmux"]);
+    expect(paneBackend(agent("hc:lacc/t1"))).toBe("herdr-core");
+    expect(paneHost(agent("hc:lacc/t1"))).toBe("lacc");
+    expect(paneBackend(agent("hc:t3"))).toBe("herdr-core");
+    expect(paneBackend(agent("rex:block:b1"))).toBe("rex");
+    expect(paneBackend(agent("tmux:%1"))).toBe("tmux");
+    expect(paneBackend(agent("unprefixed", { backend: "rex" }))).toBe("rex");
+    expect(paneBackend(agent("unprefixed"), { id: "tmux:ws:$0" })).toBe("tmux");
+    expect(paneBackend(agent("unprefixed"), { id: "w1", backend: "herdr-core" })).toBe("herdr-core");
+    expect(paneBackend(agent("unprefixed"))).toBeNull();
+    expect(matchesBackend(agent("unprefixed"), "all")).toBe(true);
+    expect(matchesBackend(agent("unprefixed"), "tmux")).toBe(false);
+    expect(workspaceBackends(wsWith("tmux:ws:$1", 1, "empty", []))).toEqual(["tmux"]);
+    expect(workspaceBackends(wsWith("w1", 1, "explicit", [], { backend: "rex" }))).toEqual(["rex"]);
+  });
+
+  it("lists available backends in canonical order from daemon health and present workspaces", () => {
+    const autoHealth: BackendsHealth = {
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "1.0.0", terminals: 2, error: null },
+      rex: { enabled: true, available: false, version: null, sessions: 0, error: "not running" },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    };
+    const tmuxOnlyHealth: BackendsHealth = {
+      mode: "tmux",
+      herdrCore: { enabled: false, available: false, version: null, terminals: 0, error: null },
+      rex: { enabled: false, available: false, version: null, sessions: 0, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    };
+    expect(availableBackends([], undefined)).toEqual(["herdr-core", "rex", "tmux"]);
+    expect(availableBackends([], autoHealth)).toEqual(["herdr-core", "rex", "tmux"]);
+    expect(availableBackends([multiBackendWorkspaces[3]!], tmuxOnlyHealth)).toEqual(["tmux"]);
+    expect(availableBackends([multiBackendWorkspaces[2]!, multiBackendWorkspaces[3]!], tmuxOnlyHealth)).toEqual(["rex", "tmux"]);
+  });
+
+  it("filters sections by backend, including remote herdr-core, fallback terminals, and empty workspaces", () => {
+    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "herdr-core").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([
+      ["local-hc", ["hc:t3"], 0],
+      ["remote-hc", ["hc:lacc/t1"], 1],
+    ]);
+    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "rex").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([
+      ["rex-dev", ["rex:block:b1"], 1],
+    ]);
+    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "tmux").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([
+      ["tmux-shells", ["tmux:%1", "tmux:%2"], 0],
+      ["tmux-empty", [], 0],
+    ]);
+    // Combining remote host + non-herdr-core backend produces empty state.
+    expect(paneSections(multiBackendWorkspaces, "all", "", "lacc", "rex")).toEqual([]);
+    expect(paneSections(multiBackendWorkspaces, "all", "", "lacc", "tmux")).toEqual([]);
+    expect(paneSections(multiBackendWorkspaces, "all", "", "lacc", "herdr-core").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
+      ["remote-hc", ["hc:lacc/t1"]],
+    ]);
+  });
+
+  it("does not emit an empty card for a mixed workspace when host and backend filters intersect to zero panes", () => {
+    const mixedWs = [
+      ws(1, "mixed", [tab(1, "t", [agent("hc:lacc/t1", { status: "working" }), agent("tmux:%1", { status: "idle" })])]),
+    ];
+    expect(paneSections(mixedWs, "all", "", "lacc", "tmux")).toEqual([]);
+    expect(paneSections(mixedWs, "all", "", "lacc", "herdr-core").map((s) => ids(s.items))).toEqual([["hc:lacc/t1"]]);
+    expect(paneSections(mixedWs, "all", "", LOCAL_HOST, "tmux").map((s) => ids(s.items))).toEqual([["tmux:%1"]]);
+  });
+
+  it("cross-filters status, host, and backend counts consistently with rendered rows", () => {
+    const hosts = availableHosts(multiBackendWorkspaces);
+    const backends = availableBackends(multiBackendWorkspaces);
+
+    // Backend counts under All (includes tmux fallback plain terminals) and Terminals
+    expect(backendCounts(multiBackendWorkspaces, backends, "all", "all")).toEqual({
+      all: 5,
+      "herdr-core": 2,
+      rex: 1,
+      tmux: 2,
+    });
+    expect(backendCounts(multiBackendWorkspaces, backends, "terminals", "all")).toEqual({
+      all: 4,
+      "herdr-core": 1,
+      rex: 1,
+      tmux: 2,
+    });
+    expect(backendCounts(multiBackendWorkspaces, backends, "all", "lacc")).toEqual({
+      all: 1,
+      "herdr-core": 1,
+      rex: 0,
+      tmux: 0,
+    });
+    expect(backendCounts(multiBackendWorkspaces, backends, "all", LOCAL_HOST)).toEqual({
+      all: 4,
+      "herdr-core": 1,
+      rex: 1,
+      tmux: 2,
+    });
+
+    // Host counts scoped by backend filter
+    expect(hostCounts(multiBackendWorkspaces, hosts, "all", "herdr-core")).toEqual({
+      all: 2,
+      [LOCAL_HOST]: 1,
+      lacc: 1,
+    });
+    expect(hostCounts(multiBackendWorkspaces, hosts, "all", "rex")).toEqual({
+      all: 1,
+      [LOCAL_HOST]: 1,
+      lacc: 0,
+    });
+    expect(hostCounts(multiBackendWorkspaces, hosts, "all", "tmux")).toEqual({
+      all: 2,
+      [LOCAL_HOST]: 2,
+      lacc: 0,
+    });
+
+    // Status counts scoped by both host and backend filters
+    const allItems = flattenOverview(multiBackendWorkspaces);
+    const hcLocal = allItems.filter((item) => matchesHost(item.agent, LOCAL_HOST) && matchesBackend(item.agent, "herdr-core", item.workspace));
+    expect(filterCounts(hcLocal)).toEqual({ all: 1, blocked: 1, working: 0, idle: 0, terminals: 0 });
+    const hcRemote = allItems.filter((item) => matchesHost(item.agent, "lacc") && matchesBackend(item.agent, "herdr-core", item.workspace));
+    expect(filterCounts(hcRemote)).toEqual({ all: 1, blocked: 0, working: 1, idle: 0, terminals: 1 });
+    const tmuxLocal = allItems.filter((item) => matchesHost(item.agent, LOCAL_HOST) && matchesBackend(item.agent, "tmux", item.workspace));
+    expect(filterCounts(tmuxLocal)).toEqual({ all: 0, blocked: 0, working: 0, idle: 0, terminals: 2 });
+  });
+
+  it("matches backend names in search queries", () => {
+    const items = flattenOverview(multiBackendWorkspaces);
+    const byId = (id: string) => items.find((item) => item.agent.terminalId === id)!;
+    expect(matchesQuery(byId("hc:lacc/t1"), "herdr-core")).toBe(true);
+    expect(matchesQuery(byId("rex:block:b1"), "REX")).toBe(true);
+    expect(matchesQuery(byId("tmux:%1"), "tmux")).toBe(true);
+    expect(matchesQuery(byId("tmux:%1"), "rex")).toBe(false);
   });
 });
