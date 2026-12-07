@@ -250,3 +250,18 @@ describe("compact vs expanded row view", () => {
     expect(expandedPhone.times).toBe("active 3m · cache 3m est.");
   });
 });
+
+describe("names that only repeat the row", () => {
+  it("drop a tab named after the program and a pane titled like the row", () => {
+    const pi = { ...item({ kind: "pi", harness: "Pi", title: "π - tmp", paneLabel: "π - tmp" }), tab: { id: "tab1", number: 1, label: "pi" }, tabPanes: 2 };
+    const texts = rowTexts(pi, "π - tmp", NOW, { compact: false, grouped: true });
+    expect(texts.place).toBe("");
+    expect(texts.pin).toBe("");
+  });
+  it("keep names that add something", () => {
+    const named = { ...item({ paneLabel: "logs" }), tab: { id: "tab1", number: 1, label: "tests" }, tabPanes: 2 };
+    const texts = rowTexts(named, "Fix tests", NOW, { compact: false, grouped: true });
+    expect(texts.place).toBe("tests");
+    expect(texts.pin).toBe("logs");
+  });
+});

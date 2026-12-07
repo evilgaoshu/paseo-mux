@@ -394,6 +394,17 @@ export const quotaWindowSchema = z.object({
 export type QuotaWindowWire = z.infer<typeof quotaWindowSchema>;
 
 /**
+ * The input companion (today only Pi's): read its status, or install it. Installing writes one file (this plugin's
+ * bundled companion) into the agent's extensions directory and runs only on an explicit user action; nothing installs
+ * it automatically. `replace` also overwrites a file at that path that isn't this plugin's companion (never a directory).
+ */
+export const muxCompanionRpc = defineRpc({
+  name: "mux.companion",
+  input: z.object({ action: z.enum(["status", "install", "replace"]) }),
+  output: companionStatusSchema,
+});
+
+/**
  * Manual-only Antigravity quota refresh: executes `agy -p "/usage" --output-format json` strictly on explicit user tap
  * (never called on timers or startup) and caches the result locally for `session.metrics`.
  */
