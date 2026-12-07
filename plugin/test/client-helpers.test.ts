@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, degradedInputNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -54,12 +54,13 @@ describe("client helpers", () => {
     expect(isLocalPiAgent({ ...pi, terminalId: "hc:pi4/t1" })).toBe(false);
     expect(isLocalPiAgent({ terminalId: "hc:t2", provider: "mux-claude", kind: "claude" })).toBe(false);
   });
-  it("offers Enable input only on read-only local Pi rows while the companion notice has an action", () => {
+  it("offers Enable input only on read-only or degraded local Pi rows while the companion notice has an action", () => {
     const install = { title: "t", text: "x", action: "install" as const, actionLabel: "Install companion" };
     const unknown = { title: "t", text: "x", action: null, actionLabel: null };
     const pi = { terminalId: "hc:t1", provider: "mux-pi", kind: "pi", inputReady: false };
     expect(offersPiInputEnable(pi, install)).toBe(true);
-    expect(offersPiInputEnable({ ...pi, inputReady: true }, install)).toBe(false);
+    expect(offersPiInputEnable({ ...pi, inputReady: false, inputMode: "degraded" }, install)).toBe(true);
+    expect(offersPiInputEnable({ ...pi, inputReady: true, inputMode: "companion" }, install)).toBe(false);
     expect(offersPiInputEnable({ ...pi, inputReady: null }, install)).toBe(false);
     expect(offersPiInputEnable({ ...pi, terminalId: "hc:pi4/t1" }, install)).toBe(false);
     expect(offersPiInputEnable(pi, unknown)).toBe(false);
@@ -275,11 +276,32 @@ describe("primary row action", () => {
     expect(primaryRowAction(rowActions(flat({ paseoAgentId: "chat" }).agent, { ...go, canNavigate: false }))).toBeNull();
   });
 
-  it("announces read-only input state in agentSpeech only when inputReady is false", () => {
+  it("announces degraded fallback and read-only input state distinctly in agentSpeech", () => {
     const hidden = { kind: "hidden" } as const;
     const now = Date.parse("2026-11-28T12:00:00Z");
+    expect(agentSpeech(flat({ inputReady: false, inputMode: "degraded" }), "Fallback Pi", hidden, now)).toContain("degraded, backend fallback without companion");
+    expect(agentSpeech(flat({ inputReady: false, inputMode: "readonly" }), "Old Pi", hidden, now)).toContain("read-only, input unavailable");
     expect(agentSpeech(flat({ inputReady: false }), "Old Pi", hidden, now)).toContain("read-only, input unavailable");
-    expect(agentSpeech(flat({ inputReady: true }), "Live Pi", hidden, now)).not.toContain("read-only");
-    expect(agentSpeech(flat({ inputReady: null }), "Shell", hidden, now)).not.toContain("read-only");
+    expect(agentSpeech(flat({ inputReady: true, inputMode: "companion" }), "Live Pi", hidden, now)).not.toMatch(/read-only|degraded/);
+    expect(agentSpeech(flat({ inputReady: null }), "Shell", hidden, now)).not.toMatch(/read-only|degraded/);
+  });
+
+  it("builds a degradedInputNotice banner when any Pi agent is running in degraded fallback mode", () => {
+    expect(degradedInputNotice([flat({ inputReady: true, inputMode: "companion" })], { state: "current" })).toBeNull();
+    const one = degradedInputNotice([flat({ title: "Pi alpha", inputReady: false, inputMode: "degraded" })], { state: "current" })!;
+    expect(one.title).toBe("1 Pi agent is using degraded input");
+    expect(one.text).toContain("Pi alpha");
+    expect(one.text).toContain("/reload");
+    expect(one.text).not.toContain("Install or update");
+
+    const two = degradedInputNotice(
+      [
+        flat({ title: "Pi alpha", inputReady: false, inputMode: "degraded" }, "hc:t1"),
+        flat({ title: "Pi beta", inputReady: false, inputMode: "degraded" }, "hc:t2"),
+      ],
+      { state: "missing" },
+    )!;
+    expect(two.title).toBe("2 Pi agents are using degraded input");
+    expect(two.text).toContain("Install or update");
   });
 });

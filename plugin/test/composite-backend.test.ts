@@ -1,5 +1,5 @@
 import { registerManagementRpcs } from "../server/rpc.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,8 @@ import { mergeSubscriptions } from "../server/backend/observer.js";
 import { checkBackendStatus } from "../server/backend/status.js";
 import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createHerdrCoreClient, hcAttachArgs } from "../server/herdr-core/client.js";
-import { piAdapter } from "../server/harness/pi/adapter.js";
+import { detectPiScreenDraft, piAdapter } from "../server/harness/pi/adapter.js";
+import { installPiCompanion } from "../server/harness/pi/companion-install.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP, tmuxAttachArgs } from "../server/tmux/client.js";
 import { type ManagementDeps } from "../server/rpc.js";
@@ -803,15 +804,29 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       foreground_processes: [{ pid, ppid: 1, pgid: pid, name: "pi", command: "pi", argv: ["pi"] }],
     };
 
-    // On herdr-core (hc:t7) without any /tmp/pi-input-<pid>/sock:
-    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:t7", terminalId: "hc:t7" })).toBe(true);
+    // On herdr-core (hc:t7) without any /tmp/pi-input-<pid>/sock: reported as degraded (not ready)
+    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:t7", terminalId: "hc:t7" })).toBe("degraded");
     const hcIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "hc:t7", terminalId: "hc:t7", process: procInfo } });
     expect(hcIdentity.pid).toBe(pid);
     expect(hcIdentity.instanceId.startsWith("backend:")).toBe(true);
+    expect(hcIdentity.degraded).toMatchObject({
+      title: expect.stringMatching(/degraded/i),
+      description: expect.stringMatching(/draft/i),
+    });
 
+    const emptyPiScreen = [
+      "Assistant: Done.",
+      "────────────────────────────────────────",
+      "",
+      "────────────────────────────────────────",
+      "~/repo (main)",
+    ].join("\n");
     const reqCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
     const fakeReq = async (method: string, params?: Record<string, unknown>) => {
       reqCalls.push({ method, params });
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: String(params?.pane_id ?? "hc:t7"), text: emptyPiScreen } };
+      }
       if (method === "agent.prompt") {
         return {
           type: "agent_prompted",
@@ -831,7 +846,10 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       { signal: new AbortController().signal, request: fakeReq },
     );
     expect(delivery).toEqual({ type: "accepted" });
-    expect(reqCalls[0]).toEqual({ method: "agent.prompt", params: { target: "hc:t7", text: "hello pi" } });
+    expect(reqCalls.find((call) => call.method === "agent.prompt")).toEqual({
+      method: "agent.prompt",
+      params: { target: "hc:t7", text: "hello pi" },
+    });
 
     const interruptRes = await piAdapter.interrupt!(
       { pid, ref, instanceId: hcIdentity.instanceId },
@@ -841,22 +859,99 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     await expect(piAdapter.readConfig!({ pid, ref, instanceId: hcIdentity.instanceId })).rejects.toThrow(/companion/i);
     const cfgRes = await piAdapter.configure!({ pid, ref, instanceId: hcIdentity.instanceId }, { model: "x" });
-    expect(cfgRes).toMatchObject({ type: "rejected", code: "companion_unavailable" });
+    expect(cfgRes).toMatchObject({
+      type: "rejected",
+      code: "companion_unavailable",
+      message: expect.stringMatching(/HC_TERMINAL_ID.*REX_BLOCK.*TMUX_PANE/),
+    });
 
-    // On Rex (rex:b7) and tmux (tmux:%7) without companion: also fall back cleanly
-    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:b7", terminalId: "rex:b7" })).toBe(true);
+    // On Rex (rex:b7) and tmux (tmux:%7) without companion: also reported as degraded and fall back cleanly
+    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:b7", terminalId: "rex:b7" })).toBe("degraded");
     const rexIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "rex:b7", terminalId: "rex:b7", process: { ...procInfo, pane_id: "rex:b7" } } });
     expect(rexIdentity.instanceId.startsWith("backend:")).toBe(true);
+    expect(rexIdentity.degraded).toBeDefined();
 
-    expect(await piAdapter.inputReachable!(pid, { paneId: "tmux:%7", terminalId: "tmux:%7" })).toBe(true);
+    expect(await piAdapter.inputReachable!(pid, { paneId: "tmux:%7", terminalId: "tmux:%7" })).toBe("degraded");
     const tmuxIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "tmux:%7", terminalId: "tmux:%7", process: { ...procInfo, pane_id: "tmux:%7" } } });
     expect(tmuxIdentity.instanceId.startsWith("backend:")).toBe(true);
+    expect(tmuxIdentity.degraded).toBeDefined();
 
-    // On unprefixed pane without companion: remains strict (refuses without companion socket)
-    expect(await piAdapter.inputReachable!(pid, { paneId: "pane-1", terminalId: "term-1" })).toBe(false);
+    // On unprefixed pane without companion: remains strict read-only (refuses without companion socket)
+    expect(await piAdapter.inputReachable!(pid, { paneId: "pane-1", terminalId: "term-1" })).toBe("readonly");
     await expect(
       piAdapter.inspectInput({ pid, ref, pane: { paneId: "pane-1", terminalId: "term-1", process: { ...procInfo, pane_id: "pane-1" } } }),
     ).rejects.toThrow(/No private Pi input socket/i);
+  });
+
+  it("refuses degraded Pi fallback submit when a terminal draft is visible and tailors configure() hint to install state", async () => {
+    const emptyBox = [
+      "────────────────────────────────────────",
+      "█",
+      "────────────────────────────────────────",
+      "~/repo",
+    ].join("\n");
+    const draftBox = [
+      "────────────────────────────────────────",
+      "half-typed user prompt in terminal",
+      "────────────────────────────────────────",
+      "~/repo",
+    ].join("\n");
+    const scrollDraftBox = [
+      "──── ↑ 2 more ──────────────────────────",
+      "\u001b[36mcontinued draft line\u001b[0m",
+      "────────────────────────────────────────",
+      "~/repo",
+    ].join("\n");
+
+    expect(detectPiScreenDraft(emptyBox)).toBe("empty");
+    expect(detectPiScreenDraft(draftBox)).toBe("draft");
+    expect(detectPiScreenDraft(scrollDraftBox)).toBe("draft");
+    expect(detectPiScreenDraft("pi> unfinished text")).toBe("draft");
+    expect(detectPiScreenDraft("pi> ")).toBe("empty");
+    expect(detectPiScreenDraft("> markdown blockquote")).toBe("unknown");
+
+    const ref = { kind: "id" as const, value: "01a236fc-c5d8-7246-b655-79ae266be8ec" };
+    const calls: string[] = [];
+    const draftReq = async (method: string) => {
+      calls.push(method);
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t7", text: draftBox } };
+      throw new Error(`unexpected ${method}`);
+    };
+    const rejected = await piAdapter.submitPrompt(
+      { pid: process.pid, ref, instanceId: "backend:test", paneId: "hc:t7", terminalId: "hc:t7" },
+      "remote prompt",
+      { signal: new AbortController().signal, request: draftReq },
+    );
+    expect(rejected).toMatchObject({ type: "rejected", message: expect.stringMatching(/unsent draft/i) });
+    expect(calls).toEqual(["pane.read"]);
+
+    // configure() distinguishes missing vs already-installed companion in degraded fallback mode.
+    const prevDir = process.env.PI_CODING_AGENT_DIR;
+    const tmp = await mkdtemp(join(tmpdir(), "pi-cfg-hint-"));
+    try {
+      process.env.PI_CODING_AGENT_DIR = join(tmp, "missing-profile");
+      const missingRes = await piAdapter.configure!({ pid: process.pid, ref, instanceId: "backend:test" }, { model: "x" });
+      expect(missingRes).toMatchObject({
+        type: "rejected",
+        code: "companion_unavailable",
+        message: expect.stringMatching(/Install or update.*HC_TERMINAL_ID.*REX_BLOCK.*TMUX_PANE/i),
+      });
+
+      const profile = join(tmp, "installed-profile");
+      await mkdir(profile, { recursive: true });
+      await installPiCompanion({ env: { PI_CODING_AGENT_DIR: profile }, home: tmp });
+      process.env.PI_CODING_AGENT_DIR = profile;
+      const installedRes = await piAdapter.configure!({ pid: process.pid, ref, instanceId: "backend:test" }, { model: "x" });
+      expect(installedRes).toMatchObject({
+        type: "rejected",
+        code: "companion_unavailable",
+        message: expect.stringMatching(/installed but not active.*\/reload.*reopen/i),
+      });
+    } finally {
+      if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevDir;
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 
   it("passes pane.send_text bracketed:true through to herdr-core, Rex, and tmux", async () => {
