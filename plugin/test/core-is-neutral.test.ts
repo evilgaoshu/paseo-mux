@@ -465,6 +465,54 @@ describe("neutral core", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("emits a single degraded-input warning notice when adapter inspectInput reports degraded mode", async () => {
+    const store = new FakeTranscript();
+    store.set([{ id: "u1", kind: "user", text: "hi" }]);
+    const adapter = {
+      ...makeFakeAdapter(store),
+      inspectInput: async ({ pid }: { pid: number }) => ({
+        pid,
+        instanceId: `backend:${pid}`,
+        degraded: {
+          title: "Fallback mode active",
+          description: "Companion is absent; terminal drafts are not protected.",
+        },
+      }),
+    };
+    const agent = fakeAgent();
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("degraded-1", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      await session.open(config, "replay");
+      await session.live.reconcile();
+      const degradedNotices = events.filter(
+        (event) => event.type === "session.notice" && event.notice.id === "degraded-input",
+      );
+      expect(degradedNotices).toHaveLength(1);
+      expect(degradedNotices[0]).toMatchObject({
+        type: "session.notice",
+        notice: {
+          id: "degraded-input",
+          severity: "warning",
+          title: "Fallback mode active",
+          description: expect.stringMatching(/drafts are not protected/),
+        },
+      });
+      for (const event of events) expect(() => ProviderEventSchema.parse(event)).not.toThrow();
+    } finally {
+      session.close();
+    }
+  });
 });
 
 

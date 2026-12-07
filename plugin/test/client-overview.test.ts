@@ -207,9 +207,36 @@ describe("MuxOverviewScreen banners", () => {
     expect(titles).toContain("No terminal backend is reachable");
     expect(titles).toContain("1 agent needs you");
     expect(titles).not.toContain("Pi agents are read-only");
+    expect(titles).not.toContain("Pi input companion not installed");
     expect(children).toContain("Disable usage polling (/home/u/.paseo/config.json)");
     expect(children).toContain("Couldn't check which agents already have a Paseo chat: agents.list failed");
     expect(banners).toHaveLength(5);
+  });
+
+  it("shows a warning banner on the overview when a Pi agent is running in degraded fallback mode", async () => {
+    const degradedTree = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      companion: { state: "current", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t1", { title: "Pi fallback", inputReady: false, inputMode: "degraded" })]),
+    });
+    const degradedBanners = collectElements(degradedTree, (el) => el.type === Banner);
+    expect(degradedBanners).toHaveLength(1);
+    expect(degradedBanners[0]!.props).toMatchObject({
+      tone: "warning",
+      title: "1 Pi agent is using degraded input",
+    });
+    expect(String(degradedBanners[0]!.props?.children)).toContain("Pi fallback");
+
+    const healthyTree = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      companion: { state: "current", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t1", { title: "Pi healthy", inputReady: true, inputMode: "companion" })]),
+    });
+    expect(collectElements(healthyTree, (el) => el.type === Banner)).toEqual([]);
   });
 
   it("renders backend status as a dot Badge and unified pill filter chips across Status and Host", async () => {

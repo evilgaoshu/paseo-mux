@@ -1,6 +1,6 @@
 import { cleanTitle } from "../shared/labels.js";
 import { herdrCoreMachine } from "../shared/remote.js";
-import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
@@ -118,7 +118,8 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
   const parts = [label, state];
   const harness = harnessBadgeSpec(agent)?.label;
   if (harness && harness.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(harness);
-  if (agent.inputReady === false) parts.push("read-only, input unavailable");
+  if (agent.inputMode === "degraded") parts.push("degraded, backend fallback without companion");
+  else if (agent.inputReady === false) parts.push("read-only, input unavailable");
   const tab = tabText(item.tab);
   const pane = paneText(agent, item.tabPanes);
   parts.push(`workspace ${workspaceText(item.workspace)}`, tab.startsWith("tab ") ? tab : `tab ${tab}`);
@@ -388,7 +389,7 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
   switch (companion.state) {
     case "missing":
       return hasPiAgents
-        ? { title: "Pi agents are read-only", text: `Sending to Pi needs the Pi input companion, a small extension Pi loads. Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
+        ? { title: "Pi input companion not installed", text: `Without the Pi input companion, Pi panes fall back to degraded backend input (no terminal draft/dialog protection or live model switching) or stay read-only. Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
         : null;
     case "outdated":
       return { title: "The Pi input companion is outdated", text: `Update replaces the file${where} with this plugin's version. ${after}`, action: "install", actionLabel: "Update companion" };
@@ -399,14 +400,35 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
   }
 }
 
+/**
+ * Warning banner shown on the Mux overview when one or more agents are running in degraded backend
+ * fallback mode (without an active Pi input companion, so terminal drafts are not protected).
+ */
+export function degradedInputNotice(
+  items: readonly FlatAgent[],
+  companion?: CompanionStatus,
+): { title: string; text: string } | null {
+  const degraded = items.filter(({ agent }) => !agent.plain && agent.inputMode === "degraded");
+  if (degraded.length === 0) return null;
+  const names = degraded.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (degraded.length > 3 ? ", …" : "");
+  const countLabel = degraded.length === 1 ? "1 Pi agent is using degraded input" : `${degraded.length} Pi agents are using degraded input`;
+  const nextStep = companion?.state === "current"
+    ? "Run /reload in Pi (or restart it from ⋯) so the installed companion activates."
+    : "Install or update the Pi input companion (from ⋯ or Settings → Plugins → Mux), then run /reload in Pi (or restart it from ⋯).";
+  return {
+    title: countLabel,
+    text: `${names}: backend fallback is active without the Pi input companion, so terminal draft/dialog protection and live model switching are disabled. ${nextStep}`,
+  };
+}
+
 /** A Pi agent on this machine: the only kind the local Pi input companion can serve. */
 export function isLocalPiAgent(agent: { terminalId: string; provider?: string | null; kind?: string | null }): boolean {
   return !herdrCoreMachine(agent.terminalId) && (agent.provider === "mux-pi" || agent.kind === "pi");
 }
 
 /** Whether a row offers "Enable input", which opens the pane's sheet where the companion notice and its action live. */
-export function offersPiInputEnable(agent: { terminalId: string; provider?: string | null; kind?: string | null; inputReady?: boolean | null }, notice: CompanionNotice | null): boolean {
-  return Boolean(notice?.action) && agent.inputReady === false && isLocalPiAgent(agent);
+export function offersPiInputEnable(agent: { terminalId: string; provider?: string | null; kind?: string | null; inputReady?: boolean | null; inputMode?: InputMode | null }, notice: CompanionNotice | null): boolean {
+  return Boolean(notice?.action) && (agent.inputMode === "degraded" || agent.inputReady === false) && isLocalPiAgent(agent);
 }
 
 /**
