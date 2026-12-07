@@ -52,7 +52,7 @@ Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `requ
 
 Optional adapter members (`launch`, `resumeArgs`, `readConfig`, `configure`, `snapshotApprovals`, `findForks`, `listCommands`, `readQuota`, …) switch features on per adapter.
 
-**Client (`client/`)** — `overview.tsx` is the Mux screen; pure, tested helpers live in `helpers.ts`, `row.ts`, `sort.ts`, `time.ts`; `actions.ts` creates and binds chats and terminals.
+**Client (`client/`)** — `overview.tsx` composes the Mux screen from `ui/` (rows, workspace sections, the pane, New and Backends sheets, shared styles and primitives); pure, tested helpers live in `view.ts` (filters, search, sections), `helpers.ts`, `row.ts`, `time.ts`; `actions.ts` creates and binds chats and terminals.
 
 **Shared (`shared/`)** — RPC contracts, settings, labels and `persisted-names.ts` (every name written to users' machines).
 

@@ -20,11 +20,14 @@ Every agent keeps running in its herdr-core, Rex or tmux pane. Paseo and the ter
 
 Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any Mux chat's composer. It refreshes every 4 seconds.
 
-- **Workspaces** come from the backends. Each card lists its panes; agent rows show status (Idle, Working, Blocked, Done, Unknown), where the pane is, and the last activity.
-- **Tap an agent** to open its chat. If it has none yet, Mux attaches a chat to the running process (nothing new is started) and loads its earlier conversation.
-- **Panes with no agent** (a shell, an editor, a build) are hidden unless **Show shells** is on. Tapping one opens it as a Paseo terminal. Mux never types into a plain shell.
-- **New agent** (on a workspace card, or **Start a chat** with a folder) starts Claude Code, Codex, Antigravity or Pi in a new pane and opens its chat. Picking **Terminal** opens an empty pane as a Paseo terminal instead.
-- **Expanded** view adds exact times, ids, the attach command with **Copy**, **Restart**, and **Archive duplicate chats**.
+- **Header**: refresh, **+ New**, and a one-line backend status (which backends answered, how many are down). Tap the status for details and, with Antigravity enabled, a manual quota refresh.
+- **Needs you**: when an agent is blocked on a dialog or approval, a call-out names it; **Show** filters to those agents.
+- **Search and filters**: search matches names, workspace/tab/pane, program and folder. The chips (All, Needs you, Working, Idle, Terminals) show counts; empty ones are hidden.
+- **Workspaces** come from the backends, in their own order. Each section lists its agents with status glyph and word, where the pane is, and the last activity or cache countdown (in warning colour when it needs attention). When more than one backend is active, the section shows a backend badge.
+- **Tap a row** to open the agent's chat. If it has none yet, Mux attaches a chat to the running process (nothing new is started) and loads its earlier conversation.
+- **Panes with no agent** (a shell, an editor, a build) are counted under each workspace and listed under the **Terminals** chip. Tapping one opens it as a Paseo terminal. Mux never types into a plain shell.
+- **⋯** on a row opens its details: exact times and ids, the attach command with **Copy**, **Open in terminal**, **Restart** (asks first), and **Archive duplicate chats**.
+- **+ New** (header, or **+** on a workspace) picks what to run (Claude Code, Codex, Antigravity, Pi, or a plain **Terminal**) and where (an existing workspace, or a folder, which gets a new workspace). An agent opens in its chat; a terminal opens as a Paseo terminal.
 
 Only backend workspaces and panes are listed. Paseo's own workspaces and chats that aren't bound to a pane never appear here.
 
@@ -56,7 +59,7 @@ A chat goes read-only when Mux can no longer be sure who it would be typing to. 
 | This pane is handled by another provider | The backend now detects a different agent kind | Open it again from the Mux screen |
 | Input companion unavailable (Pi) | Pi hasn't loaded the current companion | See [Agent is read-only](TROUBLESHOOTING.md#agent-is-read-only) |
 
-**Restart to enable input** (Expanded view, idle agents only) sends SIGTERM, waits up to 5 s, starts the agent again in the same pane resuming the same session, opens a fresh chat and archives the old one. Archived chats can be restored from Paseo's archive.
+**Restart to enable input** (a row's **⋯**, idle agents only) sends SIGTERM, waits up to 5 s, starts the agent again in the same pane resuming the same session, opens a fresh chat and archives the old one. Archived chats can be restored from Paseo's archive.
 
 If the backend connection drops, input is suspended ("Lost connection to the terminal backend") and resumes on its own. A turn that stays disconnected for 60 s is marked failed; the agent may still be running in the terminal.
 

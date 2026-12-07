@@ -9,7 +9,7 @@ import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./ser
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
 import { createTmuxClient, tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost } from "./server/host.js";
-import { muxDensitySettings, muxSettings, muxViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
+import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 
 /** How often the plugin samples backends to stamp agent state changes. */
@@ -19,8 +19,6 @@ const MULTI_BACKEND_SCOPE = "multi-backend";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(muxSettings);
-  server.registerSettings(muxViewSettings);
-  server.registerSettings(muxDensitySettings);
   const env = process.env;
   // Adapter routing (F3): one resolver over every registered adapter, shared by providers and RPCs.
   const resolver = createResolver(harnesses);

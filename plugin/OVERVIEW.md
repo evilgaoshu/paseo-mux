@@ -13,7 +13,7 @@ The optional preparation step copies the bundled Pi input companion into Pi's pr
 - **Claude Code (Mux)**, **Codex (Mux)**, and **Antigravity (Mux)** tail local JSONL session transcripts, deliver prompts, images, and mid-turn steers through `herdr-core`, Rex, or tmux, send `Esc` for Stop, surface context window and quota telemetry (passive local files/hooks for Claude & Codex; manual-only `Quota` pill for Antigravity), and show native Paseo `[Allow]`/`[Deny]` cards for blocked TUI confirmations (Allow only confirms a one-time yes, and only for the exact dialog the card shows).
 - **Pi (Mux)** reads Pi's local session transcript and uses the Pi input companion for prompts, model/thinking controls, and Stop (falling back to the active backend when needed).
 - **Generic (Mux)** shows sampled visible output for other detected agents.
-- The **Mux** screen shows live agents across all active backends with `[herdr-core]`, `[Rex]`, and `[tmux]` badges. Compact view shows one main action per row; Expanded view adds session details and secondary actions.
+- The **Mux** screen shows live agents across all active backends grouped by workspace, with search, status filters and a call-out for agents that need you. Tapping a row opens its chat or terminal; **⋯** holds details and secondary actions.
 - Panes with no detected agent are listed and open as Paseo terminals; Mux never types into a plain shell.
 
 ## Data and limits

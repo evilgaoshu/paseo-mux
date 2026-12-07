@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { muxDensitySettings } from "../shared/settings.js";
-import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -22,9 +21,6 @@ describe("client helpers", () => {
   it("picked folders get one trailing slash", () => {
     expect(folderFieldValue("/a/b")).toBe("/a/b/");
     expect(folderFieldValue("/a/b/")).toBe("/a/b/");
-  });
-  it("pathTail", () => {
-    expect(pathTail("/a/b/")).toBe("b");
   });
 });
 
@@ -133,9 +129,6 @@ describe("The backend names", () => {
     expect(paneText({ paneLabel: null, paneNumber: 2 }, 1)).toBe("");
     expect(paneText({ paneLabel: null, paneNumber: 2 }, 3)).toBe("pane 2");
     expect(paneText({ paneLabel: null, paneNumber: null }, 3)).toBe("");
-    const item = { workspace: { number: 26, label: "codexbar" }, tab: { number: 1, label: "src" }, tabPanes: 2, agent: { paneLabel: null, paneNumber: 1 } };
-    expect(placeText(item, false)).toBe("codexbar › src › pane 1");
-    expect(placeText(item, true)).toBe("src › pane 1");
   });
   it("plainRowTitle names a plain row once", () => {
     expect(plainRowTitle({ isShell: false, program: "vim" }, "vim")).toEqual({ state: "vim", name: null });
@@ -151,7 +144,7 @@ describe("The backend names", () => {
 });
 
 import { overviewAgentSchema } from "../shared/rpc.js";
-import type { FlatAgent } from "../client/sort.js";
+import type { FlatAgent } from "../client/view.js";
 
 const flat = (extra: object = {}, id = "t1", where: Partial<Pick<FlatAgent, "workspace" | "tab" | "tabPanes">> = {}): FlatAgent => ({
   agent: overviewAgentSchema.parse({
@@ -165,37 +158,6 @@ const flat = (extra: object = {}, id = "t1", where: Partial<Pick<FlatAgent, "wor
 });
 const plainPane = (extra: object = {}, id = "sh1", where: Partial<Pick<FlatAgent, "workspace" | "tab" | "tabPanes">> = {}) =>
   flat({ kind: null, harness: null, provider: "mux-generic", status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra }, id, where);
-
-describe("pickerItems", () => {
-  const items = [
-    flat({ title: "Fix tests" }, "a1"),
-    flat({ title: "Refactor" }, "a2", { workspace: { id: "w2", number: 2, label: "gamma-ops", cwd: "/ops" }, tab: { id: "tab2", number: 2, label: "deploy" } }),
-    plainPane({ program: "vim", isShell: false }, "p1"),
-    plainPane({ paneLabel: "dev shell" }, "p2", { tabPanes: 2 }),
-  ];
-  it("lists only panes with a detected agent for the agent picker, and only panes with none for the terminal picker", () => {
-    expect(pickerItems(items, "agent", "").map((i) => i.agent.terminalId)).toEqual(["a1", "a2"]);
-    expect(pickerItems(items, "terminal", "").map((i) => i.agent.terminalId)).toEqual(["p1", "p2"]);
-  });
-  it("filters on workspace, tab and pane names as well as title, program and folder, ignoring case and padding", () => {
-    expect(pickerItems(items, "agent", " GAMMA ").map((i) => i.agent.terminalId)).toEqual(["a2"]);
-    expect(pickerItems(items, "agent", "deploy").map((i) => i.agent.terminalId)).toEqual(["a2"]);
-    expect(pickerItems(items, "agent", "fix").map((i) => i.agent.terminalId)).toEqual(["a1"]);
-    expect(pickerItems(items, "terminal", "dev shell").map((i) => i.agent.terminalId)).toEqual(["p2"]);
-    expect(pickerItems(items, "terminal", "vim").map((i) => i.agent.terminalId)).toEqual(["p1"]);
-    expect(pickerItems(items, "terminal", "/repo")).toHaveLength(2);
-    expect(pickerItems(items, "terminal", "nothing like it")).toEqual([]);
-  });
-  it("never lists anything that is not in the backend overview it is given, and cuts the list to the limit", () => {
-    expect(pickerItems([], "agent", "")).toEqual([]);
-    const many = Array.from({ length: PICKER_LIMIT + 5 }, (_, i) => flat({}, `m${i}`));
-    expect(pickerItems(many, "agent", "")).toHaveLength(PICKER_LIMIT);
-  });
-  it("names the place with the backend's own workspace, tab and pane names", () => {
-    expect(pickerPlace(items[3]!)).toBe("alpha-api › tests › dev shell");
-    expect(pickerPlace(items[0]!)).toBe("alpha-api › tests");
-  });
-});
 
 describe("rowActions", () => {
   const go = { canNavigate: true };
@@ -213,9 +175,9 @@ describe("rowActions", () => {
   });
 });
 
-describe("compact/expanded view helpers and setting", () => {
+describe("primary row action", () => {
   const go = { canNavigate: true };
-  it("picks one main button for compact view: chat first, else terminal", () => {
+  it("a row tap does one thing: chat first, else terminal", () => {
     expect(primaryRowAction(rowActions(flat({ paseoAgentId: "chat", canRestart: true }).agent, go))).toBe("openAgent");
     expect(primaryRowAction(rowActions(flat({ canRestart: true }).agent, go))).toBe("openAgent");
     expect(primaryRowAction(rowActions(flat({ provider: null }).agent, go))).toBe("openTerminal");
@@ -223,44 +185,6 @@ describe("compact/expanded view helpers and setting", () => {
     expect(primaryRowAction(rowActions(plainPane().agent, go))).toBe("openTerminal");
     expect(primaryRowAction(rowActions(plainPane({ attach: null }).agent, go))).toBeNull();
     expect(primaryRowAction(rowActions(flat({ paseoAgentId: "chat" }).agent, { ...go, canNavigate: false }))).toBeNull();
-  });
-
-  it("normalizes density setting with compact as the default", () => {
-    expect(DEFAULT_EXPANDED).toBe(false);
-    expect(normalizeExpanded(undefined)).toBe(false);
-    expect(normalizeExpanded(null)).toBe(false);
-    expect(normalizeExpanded({})).toBe(false);
-    expect(normalizeExpanded({ expanded: "yes" })).toBe(false);
-    expect(normalizeExpanded({ expanded: true })).toBe(true);
-    expect(normalizeExpanded({ expanded: false })).toBe(false);
-  });
-
-  it("defines host-scoped mux-overview-density setting defaulting to compact", () => {
-    expect(muxDensitySettings.id).toBe("mux-overview-density");
-    expect(muxDensitySettings.id).toMatch(/^[a-z][a-z0-9-]*$/);
-    expect(muxDensitySettings.scope).toBe("host");
-    expect(muxDensitySettings.version).toBe(1);
-    expect(muxDensitySettings.schema.parse({})).toEqual({ expanded: false });
-    expect(muxDensitySettings.schema.parse({ expanded: true })).toEqual({ expanded: true });
-    expect(() => muxDensitySettings.schema.parse({ expanded: "true" })).toThrow();
-  });
-
-  it("exposes Compact/Expanded toggle state via aria-expanded (web + native) with a stable label and no accessibilityState", () => {
-    const compactProps = densityToggleA11y(false);
-    expect(compactProps).toEqual({
-      accessibilityRole: "button",
-      "aria-expanded": false,
-      accessibilityLabel: "Expanded rows",
-    });
-    expect("accessibilityState" in compactProps).toBe(false);
-
-    const expandedProps = densityToggleA11y(true);
-    expect(expandedProps).toEqual({
-      accessibilityRole: "button",
-      "aria-expanded": true,
-      accessibilityLabel: "Expanded rows",
-    });
-    expect("accessibilityState" in expandedProps).toBe(false);
   });
 
   it("announces read-only input state in agentSpeech only when inputReady is false", () => {

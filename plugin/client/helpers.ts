@@ -1,7 +1,7 @@
 import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
-import type { FlatAgent } from "./sort.js";
+import type { FlatAgent } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
 /** Pure helpers for the Mux client UI (no React, no React Native). */
@@ -83,14 +83,6 @@ export function paneText(agent: { paneLabel: string | null; paneNumber: number |
   return tabPanes > 1 && agent.paneNumber !== null ? `pane ${agent.paneNumber}` : "";
 }
 
-/** The place line: `api-server › tests › pane 2`. In a grouped card the workspace is the card header, so it drops. */
-export function placeText(
-  item: { workspace: { number: number; label: string }; tab: { number: number; label: string }; tabPanes: number; agent: { paneLabel: string | null; paneNumber: number | null } },
-  grouped: boolean,
-): string {
-  return [grouped ? "" : workspaceText(item.workspace), tabText(item.tab), paneText(item.agent, item.tabPanes)].filter(Boolean).join(" › ");
-}
-
 /** What a pane with no agent is doing, in the backend's terms: `Shell`, or the program in the foreground. */
 export function plainState(agent: { isShell: boolean; program: string | null }): string {
   return agent.isShell ? "Shell" : agent.program ?? "Terminal";
@@ -165,55 +157,9 @@ export function validateFolder(path: string): string | null {
   return path.trim() ? null : "Enter a folder path";
 }
 
-/** Short label for a path: its last segment. */
-export function pathTail(path: string): string {
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  return parts[parts.length - 1] ?? path;
-}
-
 /** Readable agent label, the same one Paseo's Import session sheet shows (see shared/labels.ts). */
 export function agentLabel(agent: { title: string | null; name: string | null; kind: string | null; terminalId: string; program?: string | null }): string {
   return cleanTitle(agent.title) ?? agent.name ?? agent.kind ?? agent.program ?? agent.terminalId;
-}
-
-/** The backend screen's two pickers: panes with a detected agent, and panes with none. */
-export type PickerKind = "agent" | "terminal";
-
-/** Most rows a picker lists at once; the filter narrows further. */
-export const PICKER_LIMIT = 50;
-
-/**
- * Panes for the "Open existing agent" / "Open existing terminal" pickers. The source is the backend's own overview, so nothing that
- * isn't a backend pane can appear: an agent picker lists panes with a detected agent (`plain` false), a terminal picker lists
- * panes with none. `query` is a case-insensitive match against workspace, tab, pane, title, harness, program and folder names.
- * Order is the backend's: workspace, tab, pane.
- */
-export function pickerItems(items: readonly FlatAgent[], kind: PickerKind, query: string): FlatAgent[] {
-  const needle = query.trim().toLowerCase();
-  return items
-    .filter(({ agent }) => agent.plain === (kind === "terminal"))
-    .filter((item) => !needle || pickerHaystack(item).some((field) => field.toLowerCase().includes(needle)))
-    .slice(0, PICKER_LIMIT);
-}
-
-function pickerHaystack(item: FlatAgent): string[] {
-  const { agent } = item;
-  return [
-    workspaceText(item.workspace),
-    tabText(item.tab),
-    paneText(agent, item.tabPanes),
-    agentLabel(agent),
-    agent.harness ?? "",
-    agent.kind ?? "",
-    agent.program ?? "",
-    agent.cwd ?? "",
-    agent.paneId,
-  ];
-}
-
-/** Text under a picker option's name: where the pane is, in the backend's own names. */
-export function pickerPlace(item: FlatAgent): string {
-  return placeText(item, false);
 }
 
 
@@ -236,32 +182,6 @@ export function rowActions(
     openAgent: !canNavigate ? null : agent.paseoAgentId ? "open" : !agent.plain && agent.provider && hasCwd ? "bind" : null,
     openTerminal: Boolean(canNavigate && agent.attach && hasCwd),
     restart: agent.canRestart,
-  };
-}
-
-/** Compact view is the default for the backend overview screen. */
-export const DEFAULT_EXPANDED = false;
-
-/** Normalizes a stored or partial density setting, falling back to compact (`false`). */
-export function normalizeExpanded(raw: { expanded?: unknown } | null | undefined): boolean {
-  return typeof raw?.expanded === "boolean" ? raw.expanded : DEFAULT_EXPANDED;
-}
-
-/**
- * Accessibility props for the screen-level Compact/Expanded toggle. Uses `aria-expanded` rather than
- * `accessibilityState` (react-native-web renders `aria-expanded` directly and ignores `accessibilityState`;
- * native React Native maps `aria-expanded` onto `accessibilityState.expanded`) with a stable accessible name
- * so screen readers announce the toggle name plus its expanded/collapsed state without repeating state text.
- */
-export function densityToggleA11y(expanded: boolean): {
-  accessibilityRole: "button";
-  "aria-expanded": boolean;
-  accessibilityLabel: string;
-} {
-  return {
-    accessibilityRole: "button",
-    "aria-expanded": expanded,
-    accessibilityLabel: "Expanded rows",
   };
 }
 
