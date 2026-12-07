@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { copyText, Modal, useToast } from "@getpaseo/plugin/client/react-native";
+import { Modal, useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation } from "@tanstack/react-query";
 import { muxAgentRestartRpc, muxChatReadyRpc, muxDuplicatesArchiveRpc, muxOverviewRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
@@ -23,7 +23,7 @@ import {
 } from "../helpers.js";
 import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useOpenAgent, useOpenTerminal } from "./hooks.js";
+import { useCopyText, useOpenAgent, useOpenTerminal } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
@@ -111,23 +111,7 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
     onError: (error) => toast.error(`Couldn't check the chats before archiving: ${errorMessage(error)}`),
   });
 
-  const copy = useCallback(async () => {
-    try {
-      await copyText(agent.attachCommand);
-      toast.show("Copied", { variant: "success" });
-    } catch {
-      toast.error("Couldn't copy. Select the text instead.");
-    }
-  }, [agent.attachCommand, toast]);
-
-  const copyInstall = useCallback(async () => {
-    try {
-      await copyText(PASEO_MUX_INSTALL_COMMAND);
-      toast.show("Copied install command", { variant: "success" });
-    } catch {
-      toast.error("Couldn't copy. Select the text instead.");
-    }
-  }, [toast]);
+  const copyText = useCopyText();
 
   const remoteMachine = herdrCoreMachine(agent.terminalId);
   const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending;
@@ -135,7 +119,7 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
     agent.plain ? plainState(agent) : statusLabel(agent.status),
     agent.harness,
     backendLabel(backendOf(agent)),
-    remoteMachine ? `remote: ${remoteMachine}` : null,
+    remoteMachine ? `on ${remoteMachine}` : null,
     agent.model,
   ].filter(Boolean).join(" · ");
   const openChatLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
@@ -146,20 +130,20 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
       <Text style={styles.muted}>{summary}</Text>
 
       {remoteMachine ? (
-        <Banner
-          tone="accent"
-          title={`Remote machine (${remoteMachine})`}
-          styles={styles}
-          theme={theme}
-          action={<Button label="Copy install command" onPress={copyInstall} styles={styles} />}
-        >
-          {`This pane runs on ${remoteMachine}, so local chat is disabled. Attach to its terminal below, or run Paseo daemon with paseo-mux on ${remoteMachine} and connect to it directly.`}
+        <Banner tone="accent" title={`Runs on ${remoteMachine}`} styles={styles} theme={theme}>
+          <Text style={styles.muted}>
+            {`Here you can open its terminal${actions.openAgent ? " and its chat" : ""}. Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`}
+          </Text>
+          <View style={styles.codeBox}>
+            <Text style={[styles.mono, styles.grow]} selectable numberOfLines={2}>{PASEO_MUX_INSTALL_COMMAND}</Text>
+            <Button label="Copy" accessibilityLabel="Copy setup command" onPress={() => copyText(PASEO_MUX_INSTALL_COMMAND)} styles={styles} />
+          </View>
         </Banner>
       ) : null}
 
       {readOnly ? (
         <Banner tone="warning" title="Read-only" styles={styles} theme={theme}>
-          {agent.canRestart ? (idle ? "Paseo can't verify live input for this agent. Restart it to enable input." : "Paseo can't verify live input for this agent. Restart becomes available once it's idle.") : "Paseo can't verify live input for this agent."}
+          {actions.restart ? (idle ? "Paseo can't verify live input for this agent. Restart it to enable input." : "Paseo can't verify live input for this agent. Restart becomes available once it's idle.") : "Paseo can't verify live input for this agent."}
         </Banner>
       ) : null}
       {!agent.plain && !agent.provider ? <Text style={styles.muted}>No Mux provider handles this agent kind; you can still open its terminal.</Text> : null}
@@ -199,7 +183,7 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
         <SheetSection label="Attach from any terminal" styles={styles}>
           <View style={styles.codeBox}>
             <Text style={[styles.mono, styles.grow]} selectable numberOfLines={2}>{agent.attachCommand}</Text>
-            <Button label="Copy" onPress={copy} styles={styles} />
+            <Button label="Copy" accessibilityLabel="Copy attach command" onPress={() => copyText(agent.attachCommand)} styles={styles} />
           </View>
         </SheetSection>
       ) : null}

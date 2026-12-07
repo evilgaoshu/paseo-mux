@@ -3,11 +3,12 @@ import { Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation } from "@tanstack/react-query";
-import { muxFoldersSuggestRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../../shared/rpc.js";
+import { muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { FolderField } from "../folder-field.js";
 import { errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
+import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
@@ -64,7 +65,6 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
 }) {
   const paseo = usePaseo();
   const toast = useToast();
-  const suggest = useRpc(muxFoldersSuggestRpc);
   const createWorkspace = useRpc(muxWorkspaceCreateRpc);
   const createPane = useRpc(muxPaneCreateRpc);
   const [what, setWhat] = useState<string>(() => launchAgents[0]?.provider ?? TERMINAL_LAUNCH_ID);
@@ -80,14 +80,14 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const workspace = where.kind === "workspace" ? workspaces.find((candidate) => candidate.id === where.id) ?? null : null;
   // An agent needs a folder to start in; a workspace the backend reports without one can only take a terminal.
   const agentBlocked = Boolean(agent && workspace && !workspace.cwd);
-  const resolveHome = useCallback(async (path: string) => (await suggest({ query: path })).resolved, [suggest]);
+  const resolveHome = useResolveHome();
 
   const mutation = useMutation({
     mutationFn: async (): Promise<NewAgentResult> => {
       const title = name.trim() || undefined;
       if (workspace) {
         if (agent) return launchMuxAgent(paseo, workspace.cwd!, agent.provider, { title: title ?? workspaceText(workspace) });
-        return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace));
+        return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace), resolveHome);
       }
       if (agent) return launchMuxAgent(paseo, folder, agent.provider, { resolve: resolveHome, ...(title ? { title } : {}) });
       return createMuxTerminal(paseo, folder, async (cwd) => {

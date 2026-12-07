@@ -1,4 +1,4 @@
-import { agentLabel, paneText, tabText, workspaceText } from "./helpers.js";
+import { agentLabel, herdrCoreMachine, paneText, tabText, workspaceText } from "./helpers.js";
 import type { BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
 /**
@@ -86,6 +86,8 @@ export interface PaneSection {
   items: FlatAgent[];
   /** Plain panes in this workspace that the `all` filter hides; shown as a count so an all-terminal workspace isn't blank. */
   hiddenTerminals: number;
+  /** Machines that this workspace's remote `herdr-core` panes run on, including panes the filter hides. */
+  remoteMachines: string[];
 }
 
 /**
@@ -105,6 +107,7 @@ export function paneSections(workspaces: readonly OverviewWorkspace[], filter: P
       workspace: { id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd },
       items: shown,
       hiddenTerminals: filter === "all" ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
+      remoteMachines: [...new Set(own.flatMap((item) => herdrCoreMachine(item.agent.terminalId) ?? []))],
     });
   }
   return sections;

@@ -7,13 +7,15 @@ import { agentLabel, errorMessage, herdrCoreMachine, plainRowTitle, primaryRowAc
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
-import { Button, ErrorText, IconButton, StatusGlyph } from "./primitives.js";
+import { Button, ErrorText, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
 /**
  * One backend pane. Tapping it does the obvious thing (an agent: open its chat, attaching one if needed; a terminal: open
- * it), and "⋯" opens the pane's sheet with everything else. Memoised on plain strings: the screen's clock re-renders every
- * row, and only one whose text changed repaints.
+ * it), and "⋯" opens the pane's sheet with everything else. The open actions also sit in the row as small buttons: wide
+ * rows show each available one (the tap's own outlined in accent), compact rows only the one the tap doesn't do, so the
+ * row stays one line. Memoised on plain strings: the screen's clock re-renders every row, and only one whose text changed
+ * repaints.
  */
 export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, speech, first, compact, theme, styles, navigation, onChanged, onMore }: {
   item: FlatAgent;
@@ -57,35 +59,31 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
   };
   const remoteMachine = herdrCoreMachine(agent.terminalId);
-  const showOpenChat = !agent.plain;
-  const openChatLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat";
-  const openTerminalLabel = terminal.isPending ? "Opening…" : "Open terminal";
-  const actionButtons = (
-    <>
-      {showOpenChat ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={remoteMachine ? `Open chat unavailable on ${remoteMachine}` : openChatLabel}
-          accessibilityState={{ disabled: busy || !actions.openAgent }}
-          disabled={busy || !actions.openAgent}
-          onPress={() => open(agent, label)}
-          style={busy || !actions.openAgent ? [styles.rowButton, styles.disabled] : styles.rowButton}
-        >
-          <Text style={styles.rowButtonText} numberOfLines={1}>{openChatLabel}</Text>
-        </Pressable>
-      ) : null}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={openTerminalLabel}
-        accessibilityState={{ disabled: busy || !actions.openTerminal }}
-        disabled={busy || !actions.openTerminal}
-        onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })}
-        style={busy || !actions.openTerminal ? [styles.rowButton, styles.disabled] : styles.rowButton}
-      >
-        <Text style={styles.rowButtonText} numberOfLines={1}>{openTerminalLabel}</Text>
-      </Pressable>
-    </>
-  );
+  const chatButton = actions.openAgent ? (
+    <RowButton
+      key="chat"
+      label={link.isPending ? "Opening…" : compact ? "Chat" : actions.openAgent === "bind" ? "Attach chat" : "Open chat"}
+      accessibilityLabel={`${actions.openAgent === "bind" ? "Attach a chat to" : "Open chat for"} ${label}`}
+      on={primary === "openAgent"}
+      disabled={busy}
+      onPress={() => open(agent, label)}
+      styles={styles}
+    />
+  ) : null;
+  const terminalButton = actions.openTerminal ? (
+    <RowButton
+      key="terminal"
+      label={terminal.isPending ? "Opening…" : compact ? "Terminal" : "Open terminal"}
+      accessibilityLabel={`Open ${label} in a terminal`}
+      on={primary === "openTerminal"}
+      disabled={busy}
+      onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })}
+      styles={styles}
+    />
+  ) : null;
+  const inline = compact
+    ? [primary === "openAgent" ? null : chatButton, primary === "openTerminal" ? null : terminalButton]
+    : [chatButton, terminalButton];
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
@@ -102,7 +100,7 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
       <View style={styles.paneRow}>
         <Pressable
           accessibilityRole={primary ? "button" : "text"}
-          accessibilityLabel={speech}
+          accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
           accessibilityHint={actionHint}
           disabled={!primary || busy}
           onPress={press}
@@ -113,17 +111,16 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
             <View style={styles.row}>
               <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
               {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
-              {remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{`remote: ${remoteMachine}`}</Text> : null}
+              {remoteMachine ? <Text style={styles.remoteBadge} numberOfLines={1}>{`on ${remoteMachine}`}</Text> : null}
             </View>
             {line2 ? <Text style={styles.muted} numberOfLines={1}>{line2}</Text> : null}
             {compact && (pending || times) ? <Text style={pending ? styles.small : timeStyle} numberOfLines={1}>{pending ?? times}</Text> : null}
           </View>
           {!compact && (pending || times) ? <Text style={pending ? styles.meta : timeStyle} numberOfLines={1}>{pending ?? times}</Text> : null}
         </Pressable>
-        {!compact ? <View style={styles.row}>{actionButtons}</View> : null}
+        {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
         <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>
-      {compact ? <View style={[styles.wrap, { paddingHorizontal: 12, paddingBottom: 10 }]}>{actionButtons}</View> : null}
       {linkError || terminal.error || importInstead.error ? (
         <View style={styles.rowNote}>
           {linkError ? <ErrorText error={linkError} styles={styles} /> : null}

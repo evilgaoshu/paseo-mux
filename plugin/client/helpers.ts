@@ -166,11 +166,14 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 }
 
 
-/** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
-/** Command to install Paseo CLI and the paseo-mux plugin on a remote machine. */
+/** Command that sets up Paseo and the paseo-mux plugin on another machine, so its own daemon can serve its panes. */
 export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
 
-/** Machine prefix for remote `herdr-core` panes (`hc:<machine>/<addr>` -> `<machine>`), or null for local/other backends. */
+/**
+ * The machine a remote `herdr-core` pane runs on (`hc:<machine>/<addr>` -> `<machine>`), or null for a local pane or another
+ * backend. herdr-core addresses its own terminals bare (`t6`) and only a peer's with a machine prefix (`box/t7`); see
+ * `server/herdr-core/ids.ts`.
+ */
 export function herdrCoreMachine(terminalId: string): string | null {
   if (!terminalId.startsWith("hc:")) return null;
   const raw = terminalId.slice(3);
@@ -179,11 +182,16 @@ export function herdrCoreMachine(terminalId: string): string | null {
   return raw.slice(0, slash);
 }
 
+/** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
 export interface RowActions {
-  /** Open the pane's Paseo chat (or bind one); never offered for a pane with no agent or a remote `herdr-core` pane. */
+  /**
+   * Open the pane's Paseo chat (or bind one); never offered for a pane with no agent. A remote `herdr-core` pane only opens a
+   * chat it already has: binding runs in the agent's folder, which is on the other machine.
+   */
   openAgent: "open" | "bind" | null;
   /** Open the pane as a Paseo terminal. Agent panes call it "Open in terminal"; plain panes "Open existing terminal". */
   openTerminal: boolean;
+  /** Restart the agent in place; never offered for a remote `herdr-core` pane (its process is on the other machine). */
   restart: boolean;
 }
 
@@ -195,7 +203,7 @@ export function rowActions(
   const remote = agent.terminalId ? herdrCoreMachine(agent.terminalId) !== null : false;
   const hasCwd = Boolean(agent.cwd);
   return {
-    openAgent: !canNavigate || remote ? null : agent.paseoAgentId ? "open" : !agent.plain && agent.provider && hasCwd ? "bind" : null,
+    openAgent: !canNavigate ? null : agent.paseoAgentId ? "open" : !remote && !agent.plain && agent.provider && hasCwd ? "bind" : null,
     openTerminal: Boolean(canNavigate && agent.attach && (hasCwd || remote)),
     restart: remote ? false : agent.canRestart,
   };
