@@ -15,8 +15,102 @@ const MAX_DIALOG_LINES = 15;
 const MAX_DIALOG_CHARS = 1200;
 const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETAINED_OUTCOMES = 32;
+/** How far above / below the prompt question the dialog identity extends. */
+const MAX_CONTEXT_LINES = 12;
 const BOX_BORDER_RE = /^[\s─━═\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
-const PROMPT_TITLE_RE = /(?:do you want to [^?\n]+\?|allow [^?\n]+\?|requesting permission[^\n]*|(?:do you )?trust [^?\n]+\?)/i;
+const PROMPT_TITLE_RE =
+  /(?:do you want to [^?\n]+\?|would you like to [^?\n]+\?|allow [^?\n]+\?|requesting permission[^\n]*|(?:do you )?trust [^?\n]+\?)/i;
+/** Selection cursor drawn in front of the highlighted option by Claude Code (❯), Codex (›) and Antigravity (>). */
+const CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
+const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
+const OPTION_NUMBER_RE = /^\d+[.)]\s+/;
+const BRAILLE_SPINNER_RE = /[\u2800-\u28FF]/g;
+/** A highlighted option Allow may confirm: a one-time yes. */
+const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|trust|ok)\b/i;
+/** Wording that makes a "yes" persistent; Allow never confirms these. */
+const PERSISTENT_ALLOW_RE =
+  /\b(?:always|don'?t ask|do not ask|never ask|session|conversation|remember|permanent(?:ly)?|auto[- ]?(?:approve|accept|run)|all|every|from now on)\b/i;
+
+export interface ParsedDialog {
+  /** Card title: `<label>: <question>` or the generic fallback. */
+  title: string;
+  /** Bottom of the visible dialog, shown as the card's reason. */
+  preview: string;
+  /** Hash of `preview`; changes on every redraw (spinner, footer). */
+  fingerprint: string;
+  /**
+   * Stable identity of the decision being asked: the question plus the context the TUI draws next to it
+   * (the command / file above it, or below it until the first option), with cursors and spinners removed.
+   * `null` when no recognisable question is visible.
+   */
+  key: string | null;
+  /** Label of the option the selection cursor is on (numbering stripped), or `null` when none is visible. */
+  highlighted: string | null;
+}
+
+function normalizeKeyLine(line: string): string {
+  return line.replace(BRAILLE_SPINNER_RE, "").replace(CURSOR_MARKER_RE, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function isBoundary(line: string): boolean {
+  return line.trim().length > 0 && BOX_BORDER_RE.test(line);
+}
+
+export function parseDialog(screenText: string, label: string): ParsedDialog {
+  const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
+  const meaningful = lines.filter((line) => line.trim().length > 0 && !BOX_BORDER_RE.test(line));
+  const tail = meaningful.slice(-MAX_DIALOG_LINES);
+  let preview = tail.join("\n").trim();
+  if (preview.length > MAX_DIALOG_CHARS) {
+    preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
+  }
+  const fingerprint = createHash("sha256")
+    .update(preview || label)
+    .digest("hex")
+    .slice(0, 16);
+
+  let titleIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (PROMPT_TITLE_RE.test(lines[i]!)) {
+      titleIdx = i;
+      break;
+    }
+  }
+  if (titleIdx < 0) {
+    return { title: `${label} needs approval`, preview, fingerprint, key: null, highlighted: null };
+  }
+
+  const question = lines[titleIdx]!.match(PROMPT_TITLE_RE)![0].trim().slice(0, 100);
+  const above: string[] = [];
+  for (let i = titleIdx - 1; i >= 0 && above.length < MAX_CONTEXT_LINES; i--) {
+    const line = lines[i]!;
+    if (isBoundary(line)) break;
+    if (line.trim()) above.unshift(line);
+  }
+  const below: string[] = [];
+  let highlighted: string | null = null;
+  let inOptions = false;
+  for (let i = titleIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (isBoundary(line)) break;
+    if (!line.trim()) continue;
+    const isCursor = CURSOR_MARKER_RE.test(line);
+    if (isCursor || NUMBERED_OPTION_RE.test(line)) inOptions = true;
+    if (isCursor && highlighted === null) {
+      highlighted = line.replace(CURSOR_MARKER_RE, "").replace(OPTION_NUMBER_RE, "").trim() || null;
+    }
+    if (!inOptions && below.length < MAX_CONTEXT_LINES) below.push(line);
+  }
+  const key = [...above, lines[titleIdx]!, ...below].map(normalizeKeyLine).filter(Boolean).join("\n");
+  return { title: `${label}: ${question}`, preview, fingerprint, key, highlighted };
+}
+
+/** True when `option` is a one-time approval (never "always" / "don't ask again" / "for this session"). */
+export function isOneTimeAllowOption(option: string | null): boolean {
+  if (!option) return false;
+  const text = option.trim();
+  return ONE_TIME_ALLOW_RE.test(text) && !PERSISTENT_ALLOW_RE.test(text);
+}
 
 export interface TuiApprovalOptions {
   /** Human-readable harness label shown as the permission card's tool name/title prefix. */
@@ -28,7 +122,8 @@ export interface TuiApprovalOptions {
 }
 
 interface ActiveTuiApproval {
-  fingerprint: string;
+  /** Identity of the dialog the card describes (`null` while only an unrecognised frame was seen). */
+  key: string | null;
   pending: PendingApproval;
 }
 
@@ -36,29 +131,9 @@ interface SessionApprovalState {
   nextId: number;
   seq: number;
   active: ActiveTuiApproval | null;
+  lastResolvedKey: string | null;
   lastResolvedFingerprint: string | null;
-  lastResolvedTitle: string | null;
   outcomes: DecisionRecord[];
-}
-
-function extractDialog(screenText: string, label: string): { title: string; preview: string; fingerprint: string } {
-  const meaningful = screenText
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0 && !BOX_BORDER_RE.test(line));
-  const tail = meaningful.slice(-MAX_DIALOG_LINES);
-  let preview = tail.join("\n").trim();
-  if (preview.length > MAX_DIALOG_CHARS) {
-    preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
-  }
-  const titleMatch = preview.match(PROMPT_TITLE_RE);
-  const title = titleMatch ? `${label}: ${titleMatch[0].trim().slice(0, 100)}` : `${label} needs approval`;
-  const fingerprint = createHash("sha256")
-    .update(preview || label)
-    .digest("hex")
-    .slice(0, 16);
-  return { title, preview, fingerprint };
 }
 
 function parseAgentInfo(raw: unknown) {
@@ -68,10 +143,20 @@ function parseAgentInfo(raw: unknown) {
   return parsed.success ? parsed.data : null;
 }
 
+async function readVisibleScreen(ctx: ApprovalContext, paneId: string, signal?: AbortSignal): Promise<string> {
+  const raw = await ctx.pane!.request("pane.read", { pane_id: paneId, source: "visible", strip_ansi: true }, { signal });
+  const parsed = PaneReadResultSchema.safeParse(raw);
+  if (!parsed.success) throw new Error("unexpected pane.read reply");
+  return parsed.data.read.text;
+}
+
 /**
  * Shared backend-driven TUI approval bridge for harnesses that display an interactive confirmation
- * prompt in the terminal (defaulting to Allow = Enter, Deny = Esc). Strictly re-verifies live
- * `agent_status === "blocked"` and foreground PID match before sending any key.
+ * prompt in the terminal (Allow = Enter on a one-time "yes", Deny = Esc).
+ *
+ * Before any key is written it re-verifies, live: the agent is still `blocked`, the foreground PID is
+ * unchanged, the visible dialog is the very one the card showed (same question and context), and — for
+ * Allow — the selection cursor sits on a one-time approval, never on "always" / "don't ask again".
  */
 export function createTuiApprovalSupport(
   options: TuiApprovalOptions,
@@ -79,9 +164,6 @@ export function createTuiApprovalSupport(
   const approveKeys = [...(options.approveKeys ?? ["enter"])];
   const denyKeys = [...(options.denyKeys ?? ["esc"])];
   const sessions = new Map<string, SessionApprovalState>();
-
-  const fallbackTitle = `${options.label} needs approval`;
-  const isSpecificTitle = (title: string): boolean => title !== fallbackTitle;
 
   const stateFor = (target: ConfigTarget, ctx: ApprovalContext): SessionApprovalState => {
     const key = `${ctx.pane.terminalId}\0${target.instanceId}`;
@@ -91,7 +173,7 @@ export function createTuiApprovalSupport(
         const oldest = sessions.keys().next().value;
         if (oldest !== undefined) sessions.delete(oldest);
       }
-      state = { nextId: 0, seq: 0, active: null, lastResolvedFingerprint: null, lastResolvedTitle: null, outcomes: [] };
+      state = { nextId: 0, seq: 0, active: null, lastResolvedKey: null, lastResolvedFingerprint: null, outcomes: [] };
       sessions.set(key, state);
     }
     return state;
@@ -109,75 +191,62 @@ export function createTuiApprovalSupport(
     ): Promise<ApprovalSnapshot | "unsupported"> {
       if (!ctx?.pane) return "unsupported";
       const state = stateFor(target, ctx);
-      if (ctx.status !== "blocked") {
-        state.active = null;
-        state.lastResolvedFingerprint = null;
-        state.lastResolvedTitle = null;
-        return { pending: [], outcomes: outcomesAfter(state, cursor), cursor: state.seq, lost: false };
-      }
-      const paneId = ctx.pane.paneId();
-      if (!paneId) {
-        return { pending: [], outcomes: outcomesAfter(state, cursor), cursor: state.seq, lost: false };
-      }
-      let screenText = "";
-      try {
-        const raw = await ctx.pane.request(
-          "pane.read",
-          { pane_id: paneId, source: "visible", strip_ansi: true },
-          { signal },
-        );
-        const parsed = PaneReadResultSchema.safeParse(raw);
-        if (parsed.success) screenText = parsed.data.read.text;
-      } catch {
-        // Screen preview is best-effort; still show a card while the pane is genuinely blocked.
-      }
-      const { title, preview, fingerprint } = extractDialog(screenText, options.label);
-      if (
-        state.lastResolvedFingerprint === fingerprint ||
-        (state.lastResolvedTitle !== null && isSpecificTitle(title) && state.lastResolvedTitle === title)
-      ) {
-        return { pending: [], outcomes: outcomesAfter(state, cursor), cursor: state.seq, lost: false };
-      }
-      if (state.active) {
-        const prevTitle = state.active.pending.title ?? fallbackTitle;
-        const distinctSpecificDialog =
-          isSpecificTitle(prevTitle) && isSpecificTitle(title) && prevTitle !== title;
-        if (!distinctSpecificDialog) {
-          // Same blocked dialog episode (spinner / status bar / initial frame redraw):
-          // preserve `pending.id` so ApprovalController never withdraws and duplicates cards.
-          state.active = {
-            fingerprint,
-            pending: {
-              ...state.active.pending,
-              title: isSpecificTitle(title) ? title : prevTitle,
-              ...(preview ? { reason: preview } : {}),
-            },
-          };
-          return {
-            pending: [state.active.pending],
-            outcomes: outcomesAfter(state, cursor),
-            cursor: state.seq,
-            lost: false,
-          };
-        }
-      }
-      state.active = {
-        fingerprint,
-        pending: {
-          id: `tui-approval:${++state.nextId}:${fingerprint.slice(0, 8)}`,
-          kind: "tool",
-          toolName: options.label,
-          title,
-          ...(preview ? { reason: preview } : {}),
-          createdAt: new Date().toISOString(),
-        },
-      };
-      return {
-        pending: [state.active.pending],
+      const snapshot = (): ApprovalSnapshot => ({
+        pending: state.active ? [state.active.pending] : [],
         outcomes: outcomesAfter(state, cursor),
         cursor: state.seq,
         lost: false,
+      });
+      if (ctx.status !== "blocked") {
+        state.active = null;
+        state.lastResolvedKey = null;
+        state.lastResolvedFingerprint = null;
+        return snapshot();
+      }
+      const paneId = ctx.pane.paneId();
+      if (!paneId) return { ...snapshot(), pending: [] };
+      let screenText = "";
+      try {
+        screenText = await readVisibleScreen(ctx, paneId, signal);
+      } catch {
+        // Screen preview is best-effort; still show a card while the pane is genuinely blocked.
+      }
+      const dialog = parseDialog(screenText, options.label);
+      // The dialog we just answered may still be on screen until the TUI redraws.
+      if (
+        (dialog.key !== null && dialog.key === state.lastResolvedKey) ||
+        (dialog.key === null && dialog.fingerprint === state.lastResolvedFingerprint)
+      ) {
+        return { ...snapshot(), pending: [] };
+      }
+      const active = state.active;
+      // Paseo never re-renders a card it already shows, so a different decision must get a different id.
+      const sameDecision = active !== null && (active.key === null || dialog.key === null || active.key === dialog.key);
+      if (active && sameDecision) {
+        // Same blocked dialog episode (loading frame, spinner, status bar redraw): keep `pending.id` stable.
+        const keepTitle = active.key !== null && dialog.key === null;
+        state.active = {
+          key: dialog.key ?? active.key,
+          pending: {
+            ...active.pending,
+            title: keepTitle ? active.pending.title : dialog.title,
+            ...(dialog.preview && !keepTitle ? { reason: dialog.preview } : {}),
+          },
+        };
+        return snapshot();
+      }
+      state.active = {
+        key: dialog.key,
+        pending: {
+          id: `tui-approval:${++state.nextId}:${dialog.fingerprint.slice(0, 8)}`,
+          kind: "tool",
+          toolName: options.label,
+          title: dialog.title,
+          ...(dialog.preview ? { reason: dialog.preview } : {}),
+          createdAt: new Date().toISOString(),
+        },
       };
+      return snapshot();
     },
 
     async resolveApproval(
@@ -191,7 +260,8 @@ export function createTuiApprovalSupport(
         return { type: "rejected", code: "unavailable", message: "Terminal observation is unavailable." };
       }
       const state = stateFor(target, ctx);
-      if (!state.active || state.active.pending.id !== id) {
+      const active = state.active;
+      if (!active || active.pending.id !== id) {
         return { type: "rejected", code: "not_pending", message: "This approval request is no longer active." };
       }
       if (decision.type !== "allow" && decision.type !== "deny") {
@@ -247,6 +317,38 @@ export function createTuiApprovalSupport(
         };
       }
 
+      // Live pre-write safety check #3: the dialog on screen must be the one the card showed.
+      let live: ParsedDialog;
+      try {
+        live = parseDialog(await readVisibleScreen(ctx, paneId, signal), options.label);
+      } catch (error) {
+        return {
+          type: "rejected",
+          code: "unavailable",
+          message: `Could not read the terminal before sending key: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      const sameDialog = active.key !== null ? live.key === active.key : live.key === null;
+      if (!sameDialog || (decision.type === "allow" && active.key === null)) {
+        state.active = null;
+        return {
+          type: "rejected",
+          code: "dialog_changed",
+          message: "The terminal now shows a different request; review the new card or decide in the terminal.",
+        };
+      }
+
+      // Live pre-write safety check #4: Allow presses Enter, so the cursor must be on a one-time "yes".
+      if (decision.type === "allow" && !isOneTimeAllowOption(live.highlighted)) {
+        return {
+          type: "rejected",
+          code: "unsafe_selection",
+          message: live.highlighted
+            ? `The terminal has "${live.highlighted.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`
+            : "Could not see which option is selected in the terminal; decide in the terminal.",
+        };
+      }
+
       const keys = decision.type === "allow" ? approveKeys : denyKeys;
       try {
         await ctx.pane.request("pane.send_keys", { pane_id: paneId, keys }, { signal });
@@ -269,8 +371,8 @@ export function createTuiApprovalSupport(
       if (state.outcomes.length > MAX_RETAINED_OUTCOMES) {
         state.outcomes.splice(0, state.outcomes.length - MAX_RETAINED_OUTCOMES);
       }
-      state.lastResolvedFingerprint = state.active.fingerprint;
-      state.lastResolvedTitle = state.active.pending.title ?? null;
+      state.lastResolvedKey = live.key;
+      state.lastResolvedFingerprint = live.fingerprint;
       state.active = null;
       return { type: "resolved", outcome };
     },

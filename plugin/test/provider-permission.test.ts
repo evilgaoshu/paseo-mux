@@ -360,6 +360,22 @@ it("withdraws a card whose request the agent no longer knows and asks the live l
   expect(permissions(rig.events)).toHaveLength(1);
 });
 
+it("withdraws a card whose terminal dialog changed under it and shows the replacement request as a new card", async () => {
+  const rig = await setup();
+  rig.approvals.add(tool("t1"));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+  rig.approvals.resolveOverride = { type: "rejected", code: "dialog_changed", message: "different request" };
+  await rig.session.approvals.respond("t1", { behavior: "allow" });
+  expect(rows(rig.events).map((row) => row.data.outcome)).toEqual(["withdrawn"]);
+  expect(resolvedIds(rig.events)).toEqual(["t1"]);
+  expect(notices(rig.events).some((notice) => notice.id === "approval-dialog-changed")).toBe(true);
+  rig.approvals.resolveOverride = null;
+  rig.approvals.add(tool("t2"));
+  rig.session.approvals.connectivityRestored();
+  await vi.waitFor(() => expect(permissions(rig.events).map((request) => request.id)).toContain("t2"));
+});
+
 it("asks the live loop to re-check the agent when a snapshot is refused with an identity code", async () => {
   const rig = await setup();
   const reconcile = vi.spyOn(rig.session.live, "reconcile");
