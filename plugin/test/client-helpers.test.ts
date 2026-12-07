@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, offersPiInputEnable, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, herdrCoreMachine, isLocalPiAgent, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -47,18 +47,12 @@ describe("client helpers", () => {
     expect(opencode?.label).toBe("opencode");
     expect(omp?.label).toBe("omp");
   });
-  it("offers Enable input only on read-only local Pi rows while the companion notice has an action", () => {
-    const install = { title: "t", text: "x", action: "install" as const, actionLabel: "Install companion" };
-    const unknown = { title: "t", text: "x", action: null, actionLabel: null };
-    const pi = { terminalId: "hc:t1", provider: "mux-pi", kind: "pi", inputReady: false };
+  it("identifies local Pi agents vs remote or non-Pi agents", () => {
+    const pi = { terminalId: "hc:t1", provider: "mux-pi", kind: "pi" };
     expect(isLocalPiAgent(pi)).toBe(true);
+    expect(isLocalPiAgent({ terminalId: "tmux:%1", provider: null, kind: "pi" })).toBe(true);
     expect(isLocalPiAgent({ ...pi, terminalId: "hc:pi4/t1" })).toBe(false);
-    expect(offersPiInputEnable(pi, install)).toBe(true);
-    expect(offersPiInputEnable({ ...pi, inputReady: true }, install)).toBe(false);
-    expect(offersPiInputEnable({ ...pi, inputReady: null }, install)).toBe(false);
-    expect(offersPiInputEnable({ ...pi, terminalId: "hc:pi4/t1" }, install)).toBe(false);
-    expect(offersPiInputEnable(pi, unknown)).toBe(false);
-    expect(offersPiInputEnable(pi, null)).toBe(false);
+    expect(isLocalPiAgent({ terminalId: "hc:t2", provider: "mux-claude", kind: "claude" })).toBe(false);
   });
   it("validates folder", () => {
     expect(validateFolder("  ")).toBe("Enter a folder path");

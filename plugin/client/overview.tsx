@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
 import {
   availableHosts,
@@ -22,10 +22,10 @@ import {
   type PaneFilter,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { useInstallCompanion, useOverview, useTick } from "./ui/hooks.js";
+import { useOverview, useTick } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
-import { Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
+import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
 import { toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
@@ -79,18 +79,9 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const status = backendSummary(data?.connection, data?.backends);
-  const statusDot = useMemo(() => ({ color: toneColor(theme, status.tone), fontSize: 10 }), [theme, status.tone]);
   const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
-  // A read-only local Pi row offers "Enable input", which opens the notice in its sheet. Any other notice (outdated or
-  // foreign file with every Pi agent able to take input, no Pi pane on screen, or a state with no action) stays on the
-  // overview, or nothing would show it.
-  const companionOnRows = useMemo(
-    () => sections.some((section) => section.items.some(({ agent }) => offersPiInputEnable(agent, companion))),
-    [sections, companion],
-  );
-  const installCompanion = useInstallCompanion();
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setSearch(""); }, []);
@@ -103,9 +94,13 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
           <IconButton glyph={refreshing ? "…" : "↻"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refresh} styles={styles} />
           {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
         </View>
-        <Pressable accessibilityRole="button" accessibilityLabel={`Backends: ${status.text}`} onPress={() => setSheet({ kind: "backends" })} style={styles.backendsLink}>
-          <Text style={statusDot}>●</Text>
-          <Text style={styles.small}>{status.text}</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Backends: ${status.text}`}
+          onPress={() => setSheet({ kind: "backends" })}
+          style={({ pressed }) => [styles.backendsLink, pressed && styles.pressed]}
+        >
+          <Badge label={status.text} tone={status.tone} dot styles={styles} />
         </Pressable>
       </View>
 
@@ -114,20 +109,6 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
         <Banner tone="danger" title="No terminal backend is reachable" styles={styles} theme={theme}
           action={<Button label="Backends" onPress={() => setSheet({ kind: "backends" })} styles={styles} />}>
           {data.connection.error}
-        </Banner>
-      ) : null}
-      {companion && !companionOnRows ? (
-        <Banner tone="warning" title={companion.title} styles={styles} theme={theme}
-          action={companion.action && companion.actionLabel ? (
-            <Button
-              kind={companion.action === "replace" ? "destructive" : "primary"}
-              label={installCompanion.isPending ? "Installing…" : companion.actionLabel}
-              disabled={installCompanion.isPending}
-              onPress={() => installCompanion.mutate(companion.action!)}
-              styles={styles}
-            />
-          ) : undefined}>
-          {companion.text}
         </Banner>
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
@@ -166,7 +147,6 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
                 label="All"
                 count={perHostCounts.all ?? 0}
                 selected={activeHost === "all"}
-                shape="rect"
                 onPress={() => setHostFilter("all")}
                 styles={styles}
                 theme={theme}
@@ -174,14 +154,13 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
               {hosts.map((host) => {
                 const remote = host !== LOCAL_HOST;
                 const selected = activeHost === host;
-                const iconColor = selected ? theme.colors.accentForeground : remote ? theme.colors.accent : theme.colors.foreground;
+                const iconColor = selected ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
                 return (
                   <Chip
                     key={host}
                     label={host}
                     count={perHostCounts[host] ?? 0}
                     selected={selected}
-                    shape="rect"
                     icon={<HostIcon remote={remote} color={iconColor} size={12} />}
                     onPress={() => setHostFilter(host)}
                     styles={styles}

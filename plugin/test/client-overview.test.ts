@@ -1,0 +1,226 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { overviewAgentSchema, type CompanionStatus, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+
+let mockOverviewState: {
+  query: { data?: Record<string, unknown>; error?: unknown; dataUpdatedAt: number };
+  refresh: () => void;
+  refreshing: boolean;
+};
+
+vi.mock("react", async () => {
+  const actual = await vi.importActual<typeof import("react")>("react");
+  return {
+    ...actual,
+    useState: <T,>(init: T | (() => T)) => [typeof init === "function" ? (init as () => T)() : init, () => {}] as const,
+    useMemo: <T,>(fn: () => T) => fn(),
+    useCallback: <T,>(fn: T) => fn,
+  };
+});
+
+vi.mock("react-native", () => ({
+  Pressable: "Pressable",
+  Text: "Text",
+  View: "View",
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  ScrollView: "ScrollView",
+  TextInput: "TextInput",
+}));
+
+vi.mock("../client/ui/hooks.js", () => ({
+  useOverview: () => mockOverviewState,
+  useTick: () => 0,
+}));
+
+vi.mock("../client/ui/styles.js", () => ({
+  toneColor: (_theme: unknown, tone: string) => tone,
+  useStyles: () => new Proxy({}, { get: () => ({}) }),
+}));
+
+const Badge = () => null;
+const Banner = () => null;
+const Button = () => null;
+const Chip = () => null;
+const HostIcon = () => null;
+const IconButton = () => null;
+const WorkspaceSection = () => null;
+const PaneSheet = () => null;
+const NewSheet = () => null;
+const BackendsSheet = () => null;
+
+vi.mock("../client/ui/primitives.js", () => ({ Badge, Banner, Button, Chip, HostIcon, IconButton }));
+vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
+vi.mock("../client/ui/pane-sheet.js", () => ({ PaneSheet }));
+vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
+vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
+
+interface ElementNode {
+  type: unknown;
+  props?: Record<string, unknown>;
+}
+
+function collectElements(node: unknown, predicate: (el: ElementNode) => boolean, out: ElementNode[] = []): ElementNode[] {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, out);
+    return out;
+  }
+  const el = node as ElementNode;
+  if ("type" in el) {
+    if (predicate(el)) out.push(el);
+    if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+  }
+  return out;
+}
+
+function piAgent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
+  return overviewAgentSchema.parse({
+    terminalId: id,
+    paneId: id,
+    name: null,
+    title: "Pi session",
+    kind: "pi",
+    harness: "Pi",
+    provider: "mux-pi",
+    status: "idle",
+    cwd: "/repo",
+    paseoAgentId: null,
+    attachCommand: "hc attach t1",
+    attach: null,
+    inputReady: true,
+    canRestart: true,
+    paneNumber: 1,
+    ...extra,
+  });
+}
+
+function workspaceWith(agents: OverviewAgent[]): OverviewWorkspace[] {
+  return [
+    {
+      workspaceId: "hc:ws:1",
+      number: 1,
+      label: "main",
+      focused: true,
+      cwd: "/repo",
+      status: "idle",
+      tabs: [{ tabId: "hc:tab:1", number: 1, label: "t1", focused: true, status: "idle", agents }],
+    },
+  ];
+}
+
+const theme = {
+  colors: {
+    foreground: "#fff",
+    foregroundMuted: "#999",
+    accent: "#09f",
+    accentForeground: "#fff",
+    statusWarning: "#fa0",
+    statusDanger: "#f33",
+    statusSuccess: "#0c6",
+  },
+};
+
+async function renderOverview(data: Record<string, unknown> | undefined, error?: unknown) {
+  mockOverviewState = {
+    query: { data, error, dataUpdatedAt: Date.now() },
+    refresh: () => {},
+    refreshing: false,
+  };
+  // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves overview.tsx at runtime.
+  const modPath = "../client/overview.js";
+  const { MuxOverviewScreen } = (await import(modPath)) as {
+    MuxOverviewScreen: (props: Record<string, unknown>) => unknown;
+  };
+  return MuxOverviewScreen({ theme, layout: { compact: false }, navigation: {} });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("MuxOverviewScreen banners", () => {
+  it("never renders a top Pi companion banner for any companion state, while keeping companion props for PaneSheet and rows", async () => {
+    const states: CompanionStatus[] = [
+      { state: "missing", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+      { state: "outdated", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+      { state: "foreign", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+      { state: "unknown" },
+    ];
+
+    for (const companion of states) {
+      for (const inputReady of [true, false]) {
+        const tree = await renderOverview({
+          connection: { status: "connected", version: "0.1.0", autoStarted: false },
+          piEnabled: true,
+          companion,
+          chatError: null,
+          workspaces: workspaceWith([piAgent("hc:t1", { inputReady })]),
+        });
+
+        const banners = collectElements(tree, (el) => el.type === Banner);
+        expect(banners).toEqual([]);
+
+        const sheets = collectElements(tree, (el) => el.type === PaneSheet);
+        expect(sheets).toHaveLength(1);
+        expect(sheets[0]!.props?.companion).toBeTruthy();
+
+        const sections = collectElements(tree, (el) => el.type === WorkspaceSection);
+        expect(sections).toHaveLength(1);
+        expect(sections[0]!.props?.canEnablePiInput).toBe(companion.state !== "unknown");
+      }
+    }
+  });
+
+  it("still renders legitimate alert and warning banners on the overview", async () => {
+    const tree = await renderOverview(
+      {
+        connection: { status: "unavailable", error: "backend offline" },
+        piEnabled: true,
+        companion: { state: "missing", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+        paseoUsageGuard: { safe: false, configPath: "/home/u/.paseo/config.json", warning: "Disable usage polling" },
+        chatError: "agents.list failed",
+        workspaces: workspaceWith([piAgent("hc:t1", { status: "blocked", title: "Needs approval" })]),
+      },
+      new Error("network down"),
+    );
+
+    const banners = collectElements(tree, (el) => el.type === Banner);
+    const titles = banners.map((b) => b.props?.title);
+    const children = banners.map((b) => b.props?.children);
+
+    expect(titles).toContain("Couldn't load Mux");
+    expect(titles).toContain("No terminal backend is reachable");
+    expect(titles).toContain("1 agent needs you");
+    expect(titles).not.toContain("Pi agents are read-only");
+    expect(children).toContain("Disable usage polling (/home/u/.paseo/config.json)");
+    expect(children).toContain("Couldn't check which agents already have a Paseo chat: agents.list failed");
+    expect(banners).toHaveLength(5);
+  });
+
+  it("renders backend status as a dot Badge and unified pill filter chips across Status and Host", async () => {
+    const tree = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", { status: "idle" }),
+        piAgent("hc:homelab/t2", { status: "working" }),
+      ]),
+    });
+
+    const badges = collectElements(tree, (el) => el.type === Badge);
+    expect(badges).toHaveLength(1);
+    expect(badges[0]!.props).toMatchObject({ dot: true, tone: "success", label: "Connected" });
+
+    const chips = collectElements(tree, (el) => el.type === Chip);
+    expect(chips.length).toBeGreaterThanOrEqual(5);
+    for (const chip of chips) {
+      expect(chip.props?.shape).toBeUndefined();
+      const icon = chip.props?.icon as ElementNode | undefined;
+      if (icon && !chip.props?.selected) {
+        expect(icon.props?.color).toBe(theme.colors.foregroundMuted);
+      }
+    }
+  });
+});
