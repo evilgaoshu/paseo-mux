@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useState } from "react";
 import { Text } from "react-native";
-import { copyText } from "@getpaseo/plugin/client/react-native";
 import { useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
 import {
+  copyText,
   SettingsAction,
   SettingsCard,
   SettingsInput,

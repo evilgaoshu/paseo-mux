@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
+import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
