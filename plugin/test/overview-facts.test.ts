@@ -1,13 +1,12 @@
-import { registerSocketRpcs } from "./support/socket-backend.js";
+import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
-import { type ManagementDeps } from "../server/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrOverviewRpc } from "../shared/rpc.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
 let fake: FakeHerdr;
@@ -17,12 +16,11 @@ beforeEach(async () => { fake = await FakeHerdr.create(); dir = await mkdtemp(jo
 afterEach(async () => { for (const stop of stops.splice(0)) stop(); await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
 type Handler = (input: unknown, ctx: unknown) => Promise<unknown> | unknown;
-function setup(overrides: Partial<ManagementDeps> = {}) {
+function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
-  const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: "work", source: "settingSession", autoStart: false, autoStartDisabledReason: null };
   const stop = registerSocketRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
-    readTarget: async () => ({ target, piEnabled: true }),
-    ensureReady: async (x) => ({ target: x, version: "0.9.3", autoStarted: false }),
+    socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+    connect: async () => ({ version: "0.9.3" }),
     harnesses: [piAdapter],
     sessionRoots: () => [dir],
     companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
@@ -69,7 +67,7 @@ describe("panes with no agent", () => {
     const transcripts = new TranscriptSummaryCache();
     const readWithin = transcripts.readWithin.bind(transcripts);
     transcripts.readWithin = (path, ...rest) => { reads.push(path); return readWithin(path, ...rest); };
-    const { overview } = setup({ harnesses: [piAdapter, genericAdapter], transcripts, findHerdr: async () => "/usr/bin/herdr", env: { HOME: "/home/u", PATH: "/bin" } });
+    const { overview } = setup({ harnesses: [piAdapter, genericAdapter], transcripts, env: { HOME: "/home/u", PATH: "/bin" } });
     const rows = agents(await overview());
     expect(rows.map((row) => row.paneId)).toEqual(["p1", "p2"]);
     const [first, shell] = rows;
@@ -78,7 +76,8 @@ describe("panes with no agent", () => {
       plain: true, status: "unknown", kind: null, harness: null, program: "zsh", isShell: true, canRestart: false, inputReady: null,
       lastActivityAt: null, lastActivitySource: null, stateChangedAt: null, sessionStartedAt: null, model: null, cache: null, paseoAgentId: null,
     });
-    expect(shell!.attachCommand).toBe("herdr --session work terminal attach t-p2");
+    // The fake backend's ids belong to no current backend CLI.
+    expect(shell!.attachCommand).toBe("");
     expect(reads).toEqual([]);
   });
 

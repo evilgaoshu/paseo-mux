@@ -141,5 +141,5 @@ export const genericAdapter: HarnessAdapter = {
     const leader = pgid ? proc.foreground_processes.find((candidate) => candidate.pid === pgid) : undefined;
     return !!leader && !isNotAgent(leader);
   },
-  blockedHint: "The agent needs approval in the terminal — run: herdr agent attach <target>",
+  blockedHint: "The agent needs approval in the terminal — run: <attach command>",
 };

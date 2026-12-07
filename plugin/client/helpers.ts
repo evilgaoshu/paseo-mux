@@ -1,6 +1,6 @@
 import { COMPANION_INSTALL_STEP } from "../shared/companion.js";
 import { cleanTitle } from "../shared/labels.js";
-import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, HerdrTarget, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./sort.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
@@ -168,13 +168,6 @@ export function statusTone(status: PaneAgentStatus): StatusTone {
     case "unknown":
       return "muted";
   }
-}
-
-export function describeTarget(target: HerdrTarget): string[] {
-  const lines = [`Socket: ${target.socketPath}`];
-  lines.push(target.herdrSession ? `Session: ${target.herdrSession}` : "Session: default");
-  lines.push(target.autoStart ? "Auto-start: on" : "Auto-start: off");
-  return lines;
 }
 
 export function errorMessage(error: unknown): string {

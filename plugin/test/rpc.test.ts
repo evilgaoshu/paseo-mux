@@ -1,36 +1,33 @@
-import { registerSocketRpcs } from "./support/socket-backend.js";
+import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { decodePluginPersistence, herdrChats, type ManagementDeps } from "../server/rpc.js";
+import { decodePluginPersistence, herdrChats } from "../server/rpc.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
-import { herdrAgentRestartRpc, herdrDiagnosticsRpc, herdrDuplicatesArchiveRpc, herdrOverviewRpc, herdrPaneCreateRpc, herdrTargetRpc, herdrWorkspaceCreateRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrAgentRestartRpc, herdrDiagnosticsRpc, herdrDuplicatesArchiveRpc, herdrOverviewRpc, herdrPaneCreateRpc, herdrTargetRpc, herdrWorkspaceCreateRpc } from "../shared/rpc.js";
 import { FakeHerdr } from "./fake-herdr.js";
-import { HerdrClient } from "./support/herdr-socket-client.js";
 
 let fake: FakeHerdr;
 let dir: string;
 beforeEach(async () => { fake = await FakeHerdr.create(); dir = await mkdtemp(join(tmpdir(), "rpc-test-")); });
 afterEach(async () => { await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
-const target = (socketPath: string, herdrSession: string | null = "work"): HerdrTarget => ({ socketPath, herdrSession, source: "settingSession", autoStart: false, autoStartDisabledReason: null });
-
 type Handler = (input: any, ctx: any) => Promise<any> | any;
-function setup(overrides: Partial<ManagementDeps> = {}) {
+function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
-  const t = target(fake.socketPath);
   registerSocketRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
-    readTarget: async () => ({ target: t, piEnabled: true }),
-    ensureReady: async (x) => ({ target: x, version: "0.9.3", autoStarted: false }),
+    socketPath: fake.socketPath,
+    readSettings: async () => ({ piEnabled: true }),
+    connect: async () => ({ version: "0.9.3" }),
     harnesses: [piAdapter],
     companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
     ...overrides,
   });
-  return { t, call: (rpc: { name: string }, input: unknown, paseo: unknown = {}) => handlers.get(rpc.name)!(input, { paseo }) };
+  return { call: (rpc: { name: string }, input: unknown, paseo: unknown = {}) => handlers.get(rpc.name)!(input, { paseo }) };
 }
 
 const pane = (id: string, tab: string, cwd: string) => ({ pane_id: id, terminal_id: `t-${id}`, workspace_id: "w1", tab_id: tab, focused: false, cwd, agent_status: "idle", revision: 1 });
@@ -58,26 +55,28 @@ const list = (entries: unknown[], pages?: unknown[][]) => {
   return { agents: { list: async () => { const e = all[i++]; return { entries: e.map((agent) => ({ agent })), pageInfo: { hasMore: i < all.length, nextCursor: i < all.length ? `c${i}` : null, prevCursor: null } }; } } };
 };
 
-it("herdr.target returns readTarget", async () => {
-  const { call, t } = setup();
-  expect(await call(herdrTargetRpc, {})).toEqual({ target: t, piEnabled: true, enabledHarnesses: { pi: true } });
+it("herdr.target returns the plugin settings", async () => {
+  const { call } = setup();
+  expect(await call(herdrTargetRpc, {})).toEqual({ piEnabled: true, enabledHarnesses: { pi: true } });
 });
 
 it("overview builds workspaces/tabs/agents with provider, cwd and paseo binding", async () => {
   seed();
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([
-    paseoAgent("pa1", "herdr-pi", "t-p1", "work"),
+    paseoAgent("pa1", "herdr-pi", "t-p1", null),
+    // Bound under a retired named Herdr session: history, never the live pane's chat.
     paseoAgent("pa2", "herdr-pi", "t-p2", "other"),
   ]));
-  expect(result.connection).toEqual({ status: "connected", version: "0.9.3", autoStarted: false });
+  expect(result.connection).toEqual({ status: "connected", version: "0.9.3" });
   const [ws] = result.workspaces;
   expect(ws.cwd).toBe("/first");
   expect(ws.tabs.map((x: any) => x.tabId)).toEqual(["tab1", "tab2"]);
   const [a1] = ws.tabs[0].agents;
   expect(a1).toMatchObject({ terminalId: "t-p1", name: "paseo-abc", kind: "pi", provider: "herdr-pi", paseoAgentId: "pa1", status: "working" });
-  expect(a1.attachCommand).toContain("agent attach");
-  expect(a1.attachCommand).toContain("paseo-abc");
+  // The fake backend's ids belong to no current backend CLI, so there is nothing to attach with.
+  expect(a1.attachCommand).toBe("");
+  expect(a1.attach).toBeNull();
   expect(ws.tabs[1].agents[0]).toMatchObject({ kind: "claude", provider: null, paseoAgentId: null });
 });
 
@@ -90,7 +89,7 @@ it("overview survives paseo.agents.list failure", async () => {
 });
 
 it("overview reports unavailable instead of throwing", async () => {
-  const { call } = setup({ ensureReady: async () => { throw new Error("Herdr is not running"); } });
+  const { call } = setup({ connect: async () => { throw new Error("Herdr is not running"); } });
   const result = await call(herdrOverviewRpc, {});
   expect(result.connection).toEqual({ status: "unavailable", error: "Herdr is not running" });
   expect(result.workspaces).toEqual([]);
@@ -141,7 +140,7 @@ describe("herdr.pane.create", () => {
   const reply = () => fake.handle("tab.create", (req, s) => s.end(JSON.stringify({ id: req.id, result: { type: "tab_created", tab: { tab_id: "tab7", workspace_id: "w1" }, root_pane: { pane_id: "w1:p7", terminal_id: "t-7", workspace_id: "w1", tab_id: "tab7", cwd: "/proj" } } }) + "\n"));
   it("opens one new tab in the workspace, starts no program in it, and reports whether a chat may type into the shell", async () => {
     reply();
-    const open = setup({ shellEpoch: async () => 9, findHerdr: async () => null });
+    const open = setup({ shellEpoch: async () => 9 });
     expect(await open.call(herdrPaneCreateRpc, { workspaceId: "w1" })).toEqual({ workspaceId: "w1", tabId: "tab7", paneId: "w1:p7", terminalId: "t-7", cwd: "/proj", shellInput: true, attach: null });
     const [req] = fake.requestsFor("tab.create");
     expect(req!.params).toEqual({ workspace_id: "w1", focus: false });
@@ -149,15 +148,8 @@ describe("herdr.pane.create", () => {
     expect((await setup().call(herdrPaneCreateRpc, { workspaceId: "w1" })).shellInput).toBe(false);
     expect((await setup({ shellEpoch: async () => { throw new Error("unreadable"); } }).call(herdrPaneCreateRpc, { workspaceId: "w1" })).shellInput).toBe(false);
   });
-  it("offers a shell-free `herdr terminal attach` for the new pane, so the client can open it as a Paseo terminal", async () => {
-    reply();
-    const env = { HOME: "/home/u", XDG_CONFIG_HOME: undefined, PATH: "/bin" };
-    const named = { readTarget: async () => ({ target: target("/home/u/.config/herdr/sessions/work/herdr.sock"), piEnabled: true }), env, findHerdr: async () => "/usr/bin/herdr" };
-    const { call } = setup({ ...named, request: (_socket, method, params) => new HerdrClient(fake.socketPath).request(method, params ?? {}) });
-    expect((await call(herdrPaneCreateRpc, { workspaceId: "w1" })).attach).toEqual({ command: "/usr/bin/herdr", args: ["--session", "work", "terminal", "attach", "t-7"] });
-  });
   it("propagates a readiness failure without asking Herdr, and does not retry a Herdr error", async () => {
-    await expect(setup({ ensureReady: async () => { throw new Error("target down"); } }).call(herdrPaneCreateRpc, { workspaceId: "w1" })).rejects.toThrow("target down");
+    await expect(setup({ connect: async () => { throw new Error("target down"); } }).call(herdrPaneCreateRpc, { workspaceId: "w1" })).rejects.toThrow("target down");
     expect(fake.requests).toHaveLength(0);
     fake.replyError("tab.create", "workspace_not_found");
     await expect(setup().call(herdrPaneCreateRpc, { workspaceId: "nope" })).rejects.toThrow();
@@ -166,7 +158,7 @@ describe("herdr.pane.create", () => {
 });
 
 it("workspace.create propagates readiness failure and does not retry a Herdr error", async () => {
-  const { call } = setup({ ensureReady: async () => { throw new Error("target down"); }, checkDirectory: async (p) => p });
+  const { call } = setup({ connect: async () => { throw new Error("target down"); }, checkDirectory: async (p) => p });
   await expect(call(herdrWorkspaceCreateRpc, { cwd: "/x" })).rejects.toThrow("target down");
   expect(fake.requests).toHaveLength(0);
   fake.replyError("workspace.create", "boom");
@@ -175,49 +167,13 @@ it("workspace.create propagates readiness failure and does not retry a Herdr err
   expect(fake.requestsFor("workspace.create")).toHaveLength(1);
 });
 
-it("overview offers a shell-free attach only when `herdr --session` reaches the target socket", async () => {
-  const env = { HOME: "/home/u", XDG_CONFIG_HOME: undefined, PATH: "/bin" };
-  const named = "/home/u/.config/herdr/sessions/work/herdr.sock";
-  const overview = async (socketPath: string, findHerdr: () => Promise<string | null>) => {
-    seed();
-    const { call } = setup({ readTarget: async () => ({ target: target(socketPath), piEnabled: true }), env, findHerdr,
-      request: (_socket, method, params) => new HerdrClient(fake.socketPath).request(method, params ?? {}) });
-    return (await call(herdrOverviewRpc, {}, list([]))).workspaces[0].tabs[0].agents[0];
-  };
-  expect((await overview(named, async () => "/usr/bin/herdr")).attach).toEqual({ command: "/usr/bin/herdr", args: ["--session", "work", "agent", "attach", "paseo-abc"] });
-  expect((await overview("/tmp/isolated/herdr.sock", async () => "/usr/bin/herdr")).attach).toBeNull();
-  expect((await overview(named, async () => null)).attach).toBeNull();
-});
-
-it("attaches an unnamed agent by pane id, since herdr agent attach can't resolve terminal ids", async () => {
-  seed();
-  const { call } = setup({ env: { HOME: "/home/u", PATH: "/bin" }, findHerdr: async () => "/usr/bin/herdr",
-    readTarget: async () => ({ target: target("/home/u/.config/herdr/sessions/work/herdr.sock"), piEnabled: true }),
-    request: (_socket, method, params) => new HerdrClient(fake.socketPath).request(method, params ?? {}) });
-  const unnamed = (await call(herdrOverviewRpc, {}, list([]))).workspaces[0].tabs[1].agents[0];
-  expect(unnamed.attachCommand).toBe("herdr --session work agent attach p2");
-  expect(unnamed.attach.args).toEqual(["--session", "work", "agent", "attach", "p2"]);
-});
-
 it("reports Herdr unavailable without failing the overview", async () => {
-  const { call } = setup({ ensureReady: async () => { throw new Error("Herdr is not running"); } });
-  const result = herdrOverviewRpc.output.parse(await call(herdrOverviewRpc, {}, list([paseoAgent("pa1", "herdr-pi", "t-p1", "work")])));
+  const { call } = setup({ connect: async () => { throw new Error("Herdr is not running"); } });
+  const result = herdrOverviewRpc.output.parse(await call(herdrOverviewRpc, {}, list([paseoAgent("pa1", "herdr-pi", "t-p1", null)])));
   expect(result).toMatchObject({ connection: { status: "unavailable", error: "Herdr is not running" }, workspaces: [], chatError: null });
 });
 
-it("an overview asked not to auto-start hands ensureReady a connect-only target, and a normal one keeps the target's auto-start", async () => {
-  seed();
-  const seen: boolean[] = [];
-  const { call } = setup({
-    readTarget: async () => ({ target: { ...target(fake.socketPath), autoStart: true }, piEnabled: true }),
-    ensureReady: async (x) => { seen.push(x.autoStart); return { target: x, version: "0.9.3", autoStarted: false }; },
-  });
-  await call(herdrOverviewRpc, {}, list([]));
-  await call(herdrOverviewRpc, { noAutoStart: true }, list([]));
-  expect(seen).toEqual([true, false]);
-});
-
-it("parses an overview row and a diagnostics report from a daemon that lacks duplicateChatIds / autoStarted, filling safe defaults", () => {
+it("parses an overview row from a daemon that lacks duplicateChatIds, and reports from an older daemon that still sends target / autoStarted", () => {
   const { duplicateChatIds: _dupes, ...oldRow } = {
     terminalId: "t", paneId: "p", name: null, title: null, kind: null, harness: null, provider: null, status: "idle", cwd: null,
     paseoAgentId: "a", duplicateChatIds: ["x"], attachCommand: "herdr", attach: null, inputReady: null, canRestart: false,
@@ -230,9 +186,10 @@ it("parses an overview row and a diagnostics report from a daemon that lacks dup
   expect(overview.workspaces[0]!.tabs[0]!.agents[0]!.duplicateChatIds).toEqual([]);
   const diagnostics = herdrDiagnosticsRpc.output.parse({
     pluginVersion: "1", target: { socketPath: "/s", herdrSession: null, source: "default", autoStart: false }, piEnabled: true,
-    herdr: { connected: true, version: "0.9.3", error: null }, companion: { state: "current" }, agents: [], counts: { agents: 0, inputReady: 0, readOnly: 0, unknown: 0 },
+    herdr: { connected: true, version: "0.9.3", autoStarted: false, error: null }, companion: { state: "current" }, agents: [], counts: { agents: 0, inputReady: 0, readOnly: 0, unknown: 0 },
   });
-  expect(diagnostics.herdr.autoStarted).toBe(false);
+  expect(diagnostics).not.toHaveProperty("target");
+  expect(diagnostics.herdr).not.toHaveProperty("autoStarted");
 });
 
 it("reports Herdr unavailable if it disconnects after readiness", async () => {
@@ -248,8 +205,8 @@ it("offers Open chat for the current native conversation when older chats share 
   seed();
   const nativeRef = { kind: "path", value: "/sessions/new.jsonl" };
   fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { ...nativeRef, source: "herdr:pi", agent: "pi" } }] });
-  const withRef = (id: string, value: string) => paseoAgent(id, "herdr-pi", "t-p1", "work", {
-    persistence: { sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", herdrSession: "work", terminalId: "t-p1", agentName: null, cwd: "/a", sessionRef: { kind: "path", value }, submittedMessages: {} }) } },
+  const withRef = (id: string, value: string) => paseoAgent(id, "herdr-pi", "t-p1", null, {
+    persistence: { sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: "pi", herdrSession: null, terminalId: "t-p1", agentName: null, cwd: "/a", sessionRef: { kind: "path", value }, submittedMessages: {} }) } },
   });
   const { call } = setup();
   const result = await call(herdrOverviewRpc, {}, list([withRef("current", nativeRef.value), withRef("old", "/sessions/old.jsonl")]));
@@ -284,7 +241,7 @@ it("restarts through the injected routine and refuses an agent that is gone", as
 const chatWith = (id: string, harnessId: string, terminalId: string, extra: object = {}) => ({
   id, provider: `herdr-${harnessId}`, archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
-  persistence: { provider: `herdr-${harnessId}`, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: harnessId, herdrSession: "work", terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
+  persistence: { provider: `herdr-${harnessId}`, sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({ harness: harnessId, herdrSession: null, terminalId, agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {} }) } },
   ...extra,
 });
 
@@ -389,19 +346,14 @@ describe("herdr.duplicates.archive (server compare-and-archive)", () => {
     expect(paseo.archived).toEqual([]);
   });
 
-  it("fails closed with the real reason when Paseo's chat list is unavailable or Herdr isn't ready, and never lets Herdr be started", async () => {
+  it("fails closed with the real reason when Paseo's chat list is unavailable or the backend isn't reachable", async () => {
     seed();
-    const seen: boolean[] = [];
-    const { call } = setup({
-      readTarget: async () => ({ target: { ...target(fake.socketPath), autoStart: true }, piEnabled: true }),
-      ensureReady: async (x) => { seen.push(x.autoStart); return { target: x, version: "0.9.3", autoStarted: false }; },
-    });
+    const { call } = setup();
     const paseo = paseoWith(chats());
     const noList = { agents: { ...paseo.api.agents, list: async () => { throw new Error("boom"); } } };
     await expect(call(herdrDuplicatesArchiveRpc, input(), noList)).rejects.toThrow(/Paseo's chat list is unavailable \(boom\)/);
-    const down = setup({ ensureReady: async () => { throw new Error("Herdr is not running"); } });
+    const down = setup({ connect: async () => { throw new Error("Herdr is not running"); } });
     await expect(down.call(herdrDuplicatesArchiveRpc, input(), paseo.api)).rejects.toThrow("Herdr is not running");
-    expect(seen).toEqual([false]);
     expect(paseo.archived).toEqual([]);
   });
 });
@@ -439,7 +391,7 @@ it("the restart RPC refuses a disabled adapter before restarting anything", asyn
   seed();
   let restarted = false;
   const { call } = setup({
-    readTarget: async () => ({ target: target(fake.socketPath), piEnabled: false, enabled: (adapterId: string) => adapterId !== "pi" }),
+    readSettings: async () => ({ piEnabled: false, enabled: (adapterId: string) => adapterId !== "pi" }),
     restart: async () => { restarted = true; return { pid: 1 }; },
   });
   await expect(call(herdrAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).rejects.toThrow(/turned off in the Mux plugin settings/);
@@ -460,7 +412,7 @@ const paneChat = (id: string, occupant: { pid: number; tty: string | null } | nu
   id, provider: "herdr-panefake", archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
   persistence: { provider: "herdr-panefake", sessionId: "x", metadata: { pluginProviderPersistence: persistenceOf({
-    harness: "panefake", herdrSession: "work", terminalId: "t-p1", agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {},
+    harness: "panefake", herdrSession: null, terminalId: "t-p1", agentName: null, sessionRef: null, cwd: "/a", submittedMessages: {},
     ...(occupant ? { occupant: { ...occupant, instanceId: "fake-instance" } } : {}),
   }) } },
   ...extra,
@@ -524,12 +476,12 @@ it("overview reports the companion state, including when the check fails or Herd
   const broken = herdrOverviewRpc.output.parse(await failing.call(herdrOverviewRpc, {}, list([])));
   expect(broken.companion).toEqual({ state: "unknown" });
   expect(broken.workspaces).toHaveLength(1);
-  const offline = setup({ ensureReady: async () => { throw new Error("Herdr is not running"); }, companionStatus: async () => states[0] });
+  const offline = setup({ connect: async () => { throw new Error("Herdr is not running"); }, companionStatus: async () => states[0] });
   expect(herdrOverviewRpc.output.parse(await offline.call(herdrOverviewRpc, {}, list([]))).companion).toEqual(states[0]);
 });
 
 it("overview schema requires a known companion state when one is sent, and accepts a response from a daemon that sends none", () => {
-  const base = { target: target("/s"), piEnabled: true, connection: { status: "unavailable", error: "x" }, workspaces: [], chatError: null };
+  const base = { piEnabled: true, connection: { status: "unavailable", error: "x" }, workspaces: [], chatError: null };
   expect(herdrOverviewRpc.output.safeParse({ ...base, companion: { state: "current" } }).success).toBe(true);
   expect(herdrOverviewRpc.output.safeParse({ ...base, companion: { state: "broken" } }).success).toBe(false);
   expect(herdrOverviewRpc.output.safeParse(base).success).toBe(true);

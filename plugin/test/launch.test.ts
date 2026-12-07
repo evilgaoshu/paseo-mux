@@ -476,7 +476,7 @@ describe("launchAgent", () => {
       expect(error.code).toBe("unreachable");
       expect(error.message).toContain("The terminal backend became unreachable during launch");
       expect(error.message).toContain("ECONNREFUSED");
-      expect(error.message).toContain("inspect the pane with: herdr pane read p1");
+      expect(error.message).toContain("workspace w1, tab t1, pane p1");
       expect(error.message).not.toContain("attach");
       expect(error.resources).toMatchObject({ paneId: "p1", agentName: "paseo-aaaaaa" });
       const elapsed = sim.t - sim.startedAt!;
@@ -538,114 +538,16 @@ describe("launchAgent", () => {
         throw new BackendError("agent_not_found", "gone");
       });
 
-    it("attach hint carries --session only for a named session", async () => {
-      const unnamed = await failure(run(neverReady()));
-      expect(unnamed.message).toContain("attach with: herdr agent attach paseo-aaaaaa");
-      expect(unnamed.message).not.toContain("--session");
-      const named = await failure(run(neverReady(), undefined, CWD, { herdrSession: "paseo-spike-e" }));
-      expect(named.message).toContain("attach with: herdr --session paseo-spike-e agent attach paseo-aaaaaa");
-      const explicitNull = await failure(run(neverReady(), undefined, CWD, { herdrSession: null }));
-      expect(explicitNull.message).not.toContain("--session");
+    // Command builders per backend are covered in backend-attach.test.ts; the simulated backend's ids belong to none.
+    it("names the pane but offers no command for a pane no current backend owns", async () => {
+      const timedOut = await failure(run(neverReady()));
+      expect(timedOut.message).toContain("workspace w1, tab t1, pane p1");
+      expect(timedOut.message).not.toMatch(/attach with|herdr agent attach/);
+      const gone = await failure(run(exited()));
+      expect(gone.code).toBe("exited");
+      expect(gone.message).toContain("workspace w1, tab t1, pane p1");
+      expect(gone.message).not.toMatch(/inspect the pane with|attach/);
     });
-
-    it("quotes unusual session names", async () => {
-      const error = await failure(run(neverReady(), undefined, CWD, { herdrSession: "my session" }));
-      expect(error.message).toContain("herdr --session 'my session' agent attach paseo-aaaaaa");
-    });
-
-    it("exited suggests reading the pane, never attaching", async () => {
-      const plain = await failure(run(exited()));
-      expect(plain.code).toBe("exited");
-      expect(plain.message).toContain("inspect the pane with: herdr pane read p1");
-      expect(plain.message).not.toContain("attach");
-      const named = await failure(run(exited(), undefined, CWD, { herdrSession: "paseo-spike-e" }));
-      expect(named.message).toContain("inspect the pane with: herdr --session paseo-spike-e pane read p1");
-      expect(named.message).not.toContain("attach");
-    });
-  });
-
-  it("detects the agent exiting after it was seen (EXIT) and includes pane output", async () => {
-    const sim = new Sim();
-    sim.on("agent.get", (p, s) => {
-      const since = s.t - s.startedAt!;
-      if (since < 800) return s.defaultGet(String(p.target), s);
-      throw new BackendError("agent_not_found", "gone");
-    });
-    const error = await failure(run(sim));
-    expect(error.code).toBe("exited");
-    expect(error.message).toContain("error: bad flag");
-    expect(error.message).toContain("pane p1");
-    expect(error.resources).toMatchObject({ paneId: "p1", agentName: "paseo-aaaaaa" });
-    expect(sim.of("agent.get").some((c) => c.params.target === "p1")).toBe(true);
-    expect(sim.of("pane.read")[0].params).toMatchObject({ pane_id: "p1" });
-    expect(sim.methods).not.toContain("workspace.close");
-    expect(sim.methods).not.toContain("tab.close");
-  });
-
-  it("still reports EXIT when the diagnostic pane.read fails", async () => {
-    const sim = new Sim().on("pane.read", () => {
-      throw new BackendError("pane_not_found", "x");
-    });
-    sim.on("agent.get", (p, s) => {
-      if (s.t - s.startedAt! < 800) return s.defaultGet(String(p.target), s);
-      throw new BackendError("agent_not_found", "gone");
-    });
-    const error = await failure(run(sim));
-    expect(error.code).toBe("exited");
-  });
-
-  it("detects a GHOST (process gone before Herdr noticed it) after 1.5 s of an idle shell", async () => {
-    const sim = new Sim();
-    sim.on("agent.get", (p, s) => ({ type: "agent_info", agent: agent({ name: String(p.target), launch_pending: true }) }));
-    sim.on("pane.process_info", () => ({
-      type: "pane_process_info",
-      process_info: { pane_id: "p1", shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [] },
-    }));
-    const error = await failure(run(sim));
-    expect(error.code).toBe("exited");
-    expect(error.message).toContain("error: bad flag");
-    const elapsed = sim.t - sim.startedAt!;
-    expect(elapsed).toBeGreaterThanOrEqual(1500);
-    expect(elapsed).toBeLessThan(3000);
-    expect(sim.methods).not.toContain("workspace.close");
-  });
-
-  it("does not call a pending launch a ghost while the foreground process differs from the shell", async () => {
-    const sim = new Sim();
-    sim.on("agent.get", (p, s) => {
-      const since = s.t - s.startedAt!;
-      if (since < 2500) return { type: "agent_info", agent: agent({ name: String(p.target), launch_pending: true }) };
-      return { type: "agent_info", agent: agent({ name: String(p.target), ...READY }) };
-    });
-    const result = await run(sim);
-    expect(result.agentName).toBe("paseo-aaaaaa");
-    expect(sim.of("pane.process_info").length).toBeGreaterThan(0);
-  });
-
-  it("adopts a TIMEOUT ORPHAN via agent.rename and treats it as ready", async () => {
-    let renamed = false;
-    const sim = new Sim();
-    sim.on("agent.rename", () => {
-      renamed = true;
-      return { type: "agent_info" };
-    });
-    sim.on("agent.get", (p, s) => {
-      const since = s.t - s.startedAt!;
-      const detected = agent({ name: "paseo-aaaaaa", agent: KIND, launch_pending: true });
-      if (since < 31_000 || (p.target === "paseo-aaaaaa" && !renamed && since >= 31_000)) {
-        if (p.target === "paseo-aaaaaa" && since >= 30_000 && !renamed) throw new BackendError("agent_not_found", "cleared");
-        if (p.target === "p1" && since >= 30_000) return { type: "agent_info", agent: agent({ name: null, ...READY }) };
-        return { type: "agent_info", agent: detected };
-      }
-      return { type: "agent_info", agent: agent({ name: "paseo-aaaaaa", ...READY }) };
-    });
-    const result = await run(sim);
-    expect(result.agentName).toBe("paseo-aaaaaa");
-    expect(result.sessionRef).toEqual({ kind: "id", value: "sess-1" });
-    expect(sim.of("agent.rename")).toHaveLength(1);
-    expect(sim.of("agent.rename")[0].params).toEqual({ target: "p1", name: "paseo-aaaaaa" });
-    expect(sim.of("agent.start")).toHaveLength(1);
-    expect(sim.t - sim.startedAt!).toBeGreaterThanOrEqual(30_000);
   });
 
   it("times out when the agent never becomes ready", async () => {
@@ -654,7 +556,7 @@ describe("launchAgent", () => {
     const error = await failure(run(sim));
     expect(error.code).toBe("timeout");
     expect(error.resources).toMatchObject({ agentName: "paseo-aaaaaa", paneId: "p1" });
-    expect(error.message).toContain("herdr agent attach paseo-aaaaaa");
+    expect(error.message).not.toContain("herdr agent attach");
     expect(sim.t - sim.startedAt!).toBeGreaterThanOrEqual(31_000);
     expect(sim.methods).not.toContain("workspace.close");
   });

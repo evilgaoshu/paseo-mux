@@ -156,5 +156,5 @@ export const agyAdapter: HarnessAdapter = {
   quotaEmptyHint: "Tap Quota pill to refresh",
   ...createTuiApprovalSupport({ label: "Antigravity" }),
   isOccupant: isAgyProcess,
-  blockedHint: "Antigravity needs attention in its terminal — run: herdr agent attach <target>",
+  blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
 };

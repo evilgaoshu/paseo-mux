@@ -10,7 +10,7 @@ import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "..
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrOverviewRpc } from "../shared/rpc.js";
 import { herdrSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
@@ -442,10 +442,9 @@ describe("neutral core", () => {
       })] });
 
       const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-      const target: HerdrTarget = { socketPath: fake.socketPath, herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
       stop = registerSocketRpcs({ handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never }, {
-        readTarget: async () => ({ target, piEnabled: true }),
-        ensureReady: async (t) => ({ target: t, version: "0.9.3", autoStarted: false }),
+        socketPath: fake.socketPath, readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.3" }),
         harnesses: [customAdapter],
         paseoUsageGuard: async () => ({ configPath: join(dir, "config.json"), usageEnabled: false, safe: true, warning: null }),
       });

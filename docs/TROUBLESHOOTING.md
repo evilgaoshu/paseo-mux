@@ -152,7 +152,7 @@ The Mux screen's **New agent** buttons never launch a process: they bind a chat 
 | The terminal backend became unreachable during launch … | The backend stopped answering. | Check the terminal backend and the pane. |
 | Pi is turned off in the Mux plugin settings | Settings. | Turn **Enable Pi agents** on. |
 
-A failed launch tells you what it created and gives `herdr agent attach` or `herdr pane read` commands to inspect it.
+A failed launch tells you what it created and gives the backend's own command to attach to or read the pane (`herdr-core attach`/`read`, `tmux attach-session`/`capture-pane`, `rex block focus`/`capture`).
 
 ## Couldn't open a chat
 

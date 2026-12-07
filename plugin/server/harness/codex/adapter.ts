@@ -162,5 +162,5 @@ export const codexAdapter: HarnessAdapter = {
   imagePasteMode: "bracketed-each",
   ...createTuiApprovalSupport({ label: "Codex" }),
   isOccupant: isCodexProcess,
-  blockedHint: "Codex needs approval in the terminal — run: herdr agent attach <target>",
+  blockedHint: "Codex needs approval in the terminal — run: <attach command>",
 };

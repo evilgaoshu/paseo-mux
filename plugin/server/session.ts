@@ -14,7 +14,7 @@ import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
 import type { LaunchResult } from "./launch.js";
-import { attachCommand } from "./herdr-commands.js";
+import { attachHint, fillAttachPlaceholder } from "./backend/attach.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
 import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
@@ -137,12 +137,6 @@ function formatTokenCount(tokens: number): string {
 
 type SessionMetric = { label: string; value: string; tone?: "default" | "ok" | "warning" | "danger" };
 
-function attachHintFor(terminalId: string, herdrSession: string | null, agentName: string): string {
-  if (terminalId.startsWith("hc:")) return `herdr-core attach ${terminalId.slice(3)}`;
-  if (terminalId.startsWith("tmux:")) return `tmux attach-session ; select-pane -t ${terminalId.slice(5)}`;
-  if (terminalId.startsWith("rex:")) return `rex --autostart=false block focus ${terminalId.slice(4)}`;
-  return attachCommand(herdrSession, agentName);
-}
 
 export class MuxHarnessSession {
   readonly state: SessionState;
@@ -394,17 +388,17 @@ export class MuxHarnessSession {
     } catch (error) {
       // The launch succeeded, so the agent is running; the request fails but must say where it is.
       if (this.isAborted) throw error;
-      const { herdrSession, agentName, terminalId } = this.state.binding;
-      if (!agentName) throw error;
+      const attach = attachHint(this.state.binding.terminalId);
+      if (!this.state.binding.agentName || !attach) throw error;
       const text = messageOf(error);
-      throw new Error(`${/[.!?]$/.test(text) ? text : `${text}.`} The agent keeps running in its terminal; attach with: ${attachHintFor(terminalId, herdrSession, agentName)}`);
+      throw new Error(`${/[.!?]$/.test(text) ? text : `${text}.`} The agent keeps running in its terminal; attach with: ${attach}`);
     }
     if (this.isAborted) return;
     const readonly = this.state.outcome === "readonly";
-    const attach = attachHintFor(launched.terminalId, this.state.binding.herdrSession, launched.agentName);
+    const attach = attachHint(launched.terminalId);
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "attach", severity: "info", title: `${this.adapter.label} agent running in its terminal`,
-      description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation. Attach from a terminal with: ${attach}`
+      description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation.${attach ? ` Attach from a terminal with: ${attach}` : ""}`
         + (readonly ? ". This conversation is read-only." : ""),
     } });
   }
@@ -416,12 +410,12 @@ export class MuxHarnessSession {
   async bind(config: ProviderSessionConfig, requestId?: string): Promise<void> {
     await this.open(config, "replay-live", requestId);
     if (this.isAborted) return;
-    const { herdrSession, agentName } = this.state.binding;
+    const attach = attachHint(this.state.binding.terminalId);
     const readonly = this.state.outcome === "readonly";
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "attach", severity: "info", title: `Opened a running ${this.adapter.label} agent`,
       description: `This conversation is attached to an agent that keeps running in its terminal if you close it. Earlier messages are shown with the time this conversation was opened.`
-        + (agentName ? ` Attach from a terminal with: ${attachCommand(herdrSession, agentName)}` : "")
+        + (attach ? ` Attach from a terminal with: ${attach}` : "")
         + (readonly ? ". This conversation is read-only." : ""),
     } });
   }
@@ -980,21 +974,8 @@ export class MuxHarnessSession {
 
   /** Resolve backend-aware attach instructions for the fallback blocked-approval notice. */
   private blockedDescription(): string {
-    const hint = this.adapter.blockedHint;
-    if (!hint.includes("herdr agent attach <target>")) return hint;
-    const { terminalId, herdrSession, agentName } = this.state.binding;
-    let cmd: string | null = null;
-    if (terminalId.startsWith("hc:") && terminalId.length > 3) {
-      cmd = `herdr-core attach ${terminalId.slice(3)}`;
-    } else if (terminalId.startsWith("tmux:") && terminalId.length > 5) {
-      cmd = `tmux select-pane -t ${terminalId.slice(5)}`;
-    } else if (terminalId.startsWith("rex:") && terminalId.length > 4) {
-      cmd = `rex --autostart=false block focus ${terminalId.slice(4)}`;
-    } else {
-      const target = agentName ?? this.state.paneId ?? (terminalId || null);
-      if (target) cmd = attachCommand(herdrSession, target);
-    }
-    return cmd ? hint.replace("herdr agent attach <target>", cmd) : hint;
+    return fillAttachPlaceholder(this.adapter.blockedHint, this.state.binding.terminalId);
   }
+
 }
 export function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }

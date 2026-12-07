@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { herdrDensitySettings, shellGateEpoch } from "../shared/settings.js";
-import { withShellSwitch, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, describeTarget, NOTICE_TOAST_MS, DEFAULT_TOAST_MS, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, plainPaneBindable, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { withShellSwitch, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, NOTICE_TOAST_MS, DEFAULT_TOAST_MS, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, plainPaneBindable, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("withShellSwitch", () => {
   const base = { herdrSession: "s", allowShell: false, allowShellEpoch: 0 };
@@ -39,12 +39,6 @@ describe("client helpers", () => {
   it("validates folder", () => {
     expect(validateFolder("  ")).toBe("Enter a folder path");
     expect(validateFolder("/tmp")).toBeNull();
-  });
-  it("describes target", () => {
-    const lines = describeTarget({
-      socketPath: "/s", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: "x",
-    });
-    expect(lines).toEqual(["Socket: /s", "Session: default", "Auto-start: off"]);
   });
   it("accepts ~ folders and detects when the daemon must expand them", () => {
     expect(validateFolder("~/code")).toBeNull();

@@ -91,7 +91,7 @@ it("binds an existing agent without launching and carries the same persistence d
   expect(launches).toEqual([]);
   expect(sent.some((request) => request.method === "agent.start" || request.method === "workspace.create")).toBe(false);
   expect(events.filter((event) => event.type === "session.notice")).toMatchObject([{ notice: { id: "attach", severity: "info",
-    description: expect.stringContaining("herdr --session work agent attach demo") } }]);
+    description: expect.not.stringContaining("herdr agent attach") } }]);
 });
 
 it("re-sends earlier messages as live rows after ready, not before, and keeps later rows behind them", async () => {

@@ -3,7 +3,7 @@ import { z } from "zod";
 
 /**
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).
- * The client never sends a socket path: the server resolves the Herdr target from the host settings.
+ * The client never sends a socket path or backend address: the server resolves backends from the host settings.
  *
  * There is no `herdr.agent.start`, and the Mux screen never launches a process: every "New agent" binds a Paseo chat
  * (`agents.create` with the `herdrBind` option) to a terminal pane that already exists, or to one `herdr.pane.create` or
@@ -22,13 +22,6 @@ export type BackendModeWire = z.infer<typeof backendModeSchema>;
 
 export const backendsHealthSchema = z.object({
   mode: z.enum(["auto", "herdr", "herdr-core", "tmux", "rex"]).transform((m): BackendModeWire => (m === "herdr" ? "auto" : m)),
-  herdr: z.object({
-    enabled: z.boolean(),
-    available: z.boolean(),
-    version: z.string().nullable().default(null),
-    autoStarted: z.boolean().default(false),
-    error: z.string().nullable().default(null),
-  }).optional(),
   herdrCore: z.object({
     enabled: z.boolean(),
     available: z.boolean(),
@@ -53,28 +46,10 @@ export const backendsHealthSchema = z.object({
 });
 export type BackendsHealth = z.infer<typeof backendsHealthSchema>;
 
-/** Where the effective Herdr socket came from, highest priority first. */
-export const targetSourceSchema = z.enum(["settingPath", "envPath", "settingSession", "envSession", "default"]);
-export type TargetSource = z.infer<typeof targetSourceSchema>;
-
-export const herdrTargetSchema = z.object({
-  socketPath: z.string(),
-  /** Named Herdr session, or null for the default session. */
-  herdrSession: z.string().nullable(),
-  source: targetSourceSchema,
-  /** True only for an explicitly configured, non-default `herdrSession` setting with no socket override. */
-  autoStart: z.boolean(),
-  /** Why auto-start is off, for the settings screen; null when `autoStart` is true. */
-  autoStartDisabledReason: z.string().nullable(),
-});
-export type HerdrTarget = z.infer<typeof herdrTargetSchema>;
-
 export const connectionSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("connected"),
     version: z.string(),
-    /** True when this plugin process started the Herdr server for this target. */
-    autoStarted: z.boolean(),
   }),
   z.object({ status: z.literal("unavailable"), error: z.string() }),
 ]);
@@ -106,9 +81,8 @@ export const overviewAgentSchema = z.object({
   duplicateChatIds: z.array(z.string()).default([]),
   attachCommand: z.string(),
   /**
-   * Runs the attach without a shell (absolute `herdr` path + args), for a Paseo terminal. Null when the
-   * daemon can't find `herdr` on PATH, or when the target is a socket path the Herdr CLI wouldn't reach
-   * by session name.
+   * Runs the attach without a shell (absolute backend CLI path + args), for a Paseo terminal. Null when the
+   * daemon can't find the backend's CLI on PATH, or the backend has no attach command (Rex).
    */
   attach: z.object({ command: z.string(), args: z.array(z.string()) }).nullable(),
   /** Whether the process has its input endpoint (companion); false = read-only until restarted; null = not known. */
@@ -210,7 +184,6 @@ export const herdrTargetRpc = defineRpc({
   name: "herdr.target",
   input: z.object({}),
   output: z.object({
-    target: herdrTargetSchema,
     piEnabled: z.boolean(),
     enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
     backendMode: backendModeSchema.optional(),
@@ -221,13 +194,12 @@ export const herdrOverviewRpc = defineRpc({
   name: "herdr.overview",
   input: z.object({
     /**
-     * Check readiness without ever starting Herdr, whatever the target's auto-start says. The archive re-check
-     * sets it, so tapping a button can't spawn a server. A daemon that predates it ignores it and may start Herdr.
+     * A read-only check: don't start the state poll and don't reconnect bound chats. The archive re-check sets it,
+     * so tapping a button has no side effects. (Named for the retired Herdr auto-start; kept for wire compatibility.)
      */
     noAutoStart: z.boolean().optional(),
   }),
   output: z.object({
-    target: herdrTargetSchema,
     piEnabled: z.boolean(),
     connection: connectionSchema,
     /**
@@ -235,8 +207,8 @@ export const herdrOverviewRpc = defineRpc({
      * The server always sends it. The client parses every overview against this schema, so a field the running daemon
      * lacks fails the whole call unless it is optional or defaulted. Only `companion`, `serverNow`, `statePollMs`, each
      * agent's `duplicateChatIds` and each agent's time, pane, model and cache fields are tolerant here (a daemon without
-     * them still shows the overview, without a banner, duplicate cleanup or times), and `herdr.autoStarted` in the
-     * diagnostics; any other newer required field still breaks a client against an older daemon.
+     * them still shows the overview, without a banner, duplicate cleanup or times);
+     * any other newer required field still breaks a client against an older daemon.
      */
     companion: companionStatusSchema.optional(),
     /** Per-adapter companion install states, keyed by adapter id (for adapters that use a companion). */
@@ -268,23 +240,14 @@ export const herdrOverviewRpc = defineRpc({
 export const diagnosticsSchema = z.object({
   /** `version` in the plugin's package.json. */
   pluginVersion: z.string(),
-  /** The resolved Herdr target, as the settings screen shows it. */
-  target: z.object({
-    socketPath: z.string(),
-    herdrSession: z.string().nullable(),
-    source: targetSourceSchema,
-    autoStart: z.boolean(),
-  }),
   piEnabled: z.boolean(),
   /** Per-adapter enable flags keyed by adapter id. */
   enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
   herdr: z.object({
     connected: z.boolean(),
-    /** Herdr's version from its ping; null when it couldn't be reached. */
+    /** The answering backends and their versions; null when none could be reached. */
     version: z.string().nullable(),
-    /** True when this plugin started Herdr (this report may be what started it, so `connected` is the state after that start); false when Herdr was already running or couldn't be reached. */
-    autoStarted: z.boolean().default(false),
-    /** Why Herdr was unreachable or couldn't be listed (cut to 300 characters); null when fine. */
+    /** Why no backend was reachable or the panes couldn't be listed (cut to 300 characters); null when fine. */
     error: z.string().nullable(),
   }),
   companion: companionStatusSchema,
@@ -406,7 +369,7 @@ export const herdrWorkspaceCreateRpc = defineRpc({
     paneId: z.string().optional(),
     terminalId: z.string().optional(),
     shellInput: z.boolean().optional(),
-    /** `herdr terminal attach <terminal id>` for the first pane, to open it as a Paseo terminal; null when the daemon can't run `herdr` that way. */
+    /** The backend's attach argv for the first pane, to open it as a Paseo terminal; null when the backend has none or its CLI isn't on PATH. */
     attach: attachSpecSchema.nullable().optional(),
   }),
 });
@@ -429,7 +392,7 @@ export const herdrPaneCreateRpc = defineRpc({
     /** The new pane's folder as Herdr reports it; null when it doesn't. */
     cwd: z.string().nullable(),
     shellInput: z.boolean(),
-    /** `herdr terminal attach <terminal id>` for the new pane, so the client can open it as a Paseo terminal; null when unavailable. */
+    /** The backend's attach argv for the new pane, so the client can open it as a Paseo terminal; null when unavailable. */
     attach: attachSpecSchema.nullable().optional(),
   }),
 });

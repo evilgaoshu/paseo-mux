@@ -5,7 +5,7 @@ import { bindingOf, persistenceOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { capabilitiesFor } from "../server/session.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
-import { herdrChatReconnectRpc, herdrOverviewRpc, type HerdrTarget } from "../shared/rpc.js";
+import { herdrChatReconnectRpc, herdrOverviewRpc } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import { FakeHerdr } from "./fake-herdr.js";
 
@@ -166,13 +166,6 @@ describe("session.can_stop_runtime", () => {
 });
 
 describe("herdr.chat.reconnect", () => {
-  const target: HerdrTarget = {
-    socketPath: "/tmp/herdr-test.sock",
-    herdrSession: null,
-    source: "default",
-    autoStart: false,
-    autoStartDisabledReason: null,
-  };
 
   function setupRpcHarness(options: {
     liveAgents: AgentInfo[];
@@ -210,9 +203,10 @@ describe("herdr.chat.reconnect", () => {
         }) as never,
       },
       {
-        readTarget: async () => ({ target, piEnabled: true }),
-        ensureReady: async () => ({ target, version: "0.9.5", autoStarted: false }),
-        request: async (_socketPath, method) => {
+        socketPath: "/tmp/herdr-test.sock",
+        readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.5" }),
+        request: async (method) => {
           if (method === "ping") return { type: "pong", version: "0.9.5", protocol: 1 };
           if (method === "agent.list") return { type: "agent_list", agents: options.liveAgents };
           if (method === "pane.list") return { type: "pane_list", panes: [] };

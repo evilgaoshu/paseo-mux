@@ -1,4 +1,4 @@
-import { registerSocketRpcs } from "./support/socket-backend.js";
+import { registerManagementRpcs } from "../server/rpc.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -27,7 +27,6 @@ import {
   herdrPaneCreateRpc,
   herdrTargetRpc,
   herdrWorkspaceCreateRpc,
-  type HerdrTarget,
 } from "../shared/rpc.js";
 import { herdrSettings } from "../shared/settings.js";
 import { herdrCoreClientAttachSpec, openMuxTerminal, tmuxClientAttachSpec } from "../client/actions.js";
@@ -334,12 +333,10 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     });
 
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-    const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-    const stop = registerSocketRpcs(
+    const stop = registerManagementRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
-        readTarget: async () => ({ target, piEnabled: true, backendMode: "auto" }),
-        ensureReady: async () => { throw new Error("should not call legacy ensureReady"); },
+        readSettings: async () => ({ piEnabled: true, backendMode: "auto" }),
         harnesses,
         herdrCoreClient,
         rexClient,
@@ -363,7 +360,6 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       rex: { enabled: true, available: false },
       tmux: { enabled: true, available: true, version: "3.4", sessions: 1 },
     });
-    expect(overview.backends?.herdr).toBeUndefined();
     expect(overview.workspaces[0]).toMatchObject({ backend: "tmux", workspaceId: "tmux:ws:$0" });
     const row = overview.workspaces[0]!.tabs[0]!.agents[0]!;
     expect(row).toMatchObject({
@@ -533,12 +529,10 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     // Overview RPC + openMuxTerminal with herdr-core
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-    const target: HerdrTarget = { socketPath: "/tmp/unused.sock", herdrSession: null, source: "default", autoStart: false, autoStartDisabledReason: null };
-    const stop = registerSocketRpcs(
+    const stop = registerManagementRpcs(
       { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
       {
-        readTarget: async () => ({ target, piEnabled: true, backendMode: "herdr-core" }),
-        ensureReady: async () => { throw new Error("should not call legacy ensureReady"); },
+        readSettings: async () => ({ piEnabled: true, backendMode: "herdr-core" }),
         harnesses,
         herdrCoreClient: herdrCore,
         findHerdrCore: async () => "/home/u/.local/bin/herdr-core",

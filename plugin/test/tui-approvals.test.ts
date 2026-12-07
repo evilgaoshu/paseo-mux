@@ -321,7 +321,7 @@ describe("createTuiApprovalSupport", () => {
     const baseAdapter = makeFakeAdapter(transcript);
     const adapter = {
       ...baseAdapter,
-      blockedHint: "Claude Code needs approval in the terminal — run: herdr agent attach <target>",
+      blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
     };
     const agent = makeAgent({ terminal_id: "hc:t6", pane_id: "hc:t6", agent_status: "blocked" });
     const events: ProviderEvent[] = [];
