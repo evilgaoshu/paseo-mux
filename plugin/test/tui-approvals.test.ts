@@ -285,6 +285,85 @@ describe("createTuiApprovalSupport", () => {
       expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
       expect(h.sentKeys).toEqual([]);
     });
+
+    it("fails closed on Allow when command body below the question contains '> run.log' while real cursor is on a persistent option", async () => {
+      const screen = [
+        "Would you like to run the following command?",
+        "  $ ./build.sh \\",
+        "  > run.log",
+        "  1. Yes, proceed (y)",
+        "› 2. Yes, and don't ask again for `./build.sh`",
+        "  3. No",
+      ].join("\n");
+      const h = harness(screen);
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+      // Deny (Esc) remains permitted as the fail-safe direction.
+      expect(await h.resolve(card!.id, "deny")).toMatchObject({ type: "resolved" });
+      expect(h.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("fails closed on Allow when command body contains '> Yes' or '> 2. Yes, and don't ask again' alongside a real cursor", async () => {
+      for (const screen of [
+        [
+          "Would you like to run the following command?",
+          "  $ cat <<EOF",
+          "  > 2. Yes, and don't ask again",
+          "  EOF",
+          "› 1. Yes, proceed (y)",
+          "  2. No",
+        ].join("\n"),
+        [
+          "Do you want to proceed?",
+          "  > Yes",
+          "  1. Yes",
+          "❯ 2. Yes, and don't ask again for this directory",
+          "  3. No",
+        ].join("\n"),
+        [
+          "Do you trust the contents of this project?",
+          "  > Yes",
+          "  Yes, I trust this folder",
+          "> No, exit",
+        ].join("\n"),
+      ]) {
+        const h = harness(screen);
+        const [card] = await h.snap();
+        expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        expect(h.sentKeys).toEqual([]);
+      }
+    });
+
+    it("refuses Allow when '> run.log' is the only '>' line and options have no cursor glyph", async () => {
+      const screen = [
+        "Would you like to run the following command?",
+        "  $ ./build.sh \\",
+        "  > run.log",
+        "  1. Yes, proceed (y)",
+        "  2. Yes, and don't ask again",
+        "  3. No",
+      ].join("\n");
+      const h = harness(screen);
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+    });
+
+    it("still permits Allow on Antigravity bare '>' unnumbered options when uniquely highlighted", async () => {
+      const screen = [
+        "Accessing workspace:",
+        "/home/alice",
+        "Do you trust the contents of this project?",
+        "> Yes, I trust this folder",
+        "  No, exit",
+        "  ↑/↓ Navigate · enter Confirm",
+      ].join("\n");
+      const h = harness(screen);
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+      expect(h.sentKeys).toEqual([["enter"]]);
+    });
   });
 
   describe("parseDialog", () => {
@@ -299,16 +378,238 @@ describe("createTuiApprovalSupport", () => {
       expect(parsed.highlighted).toBe("Yes, proceed (y)");
     });
 
-    it("classifies one-time vs persistent approvals", () => {
-      for (const ok of ["Yes", "Yes, proceed (y)", "Yes, I trust this folder", "Allow once", "Allow"]) expect(isOneTimeAllowOption(ok)).toBe(true);
+    it("classifies one-time vs persistent approvals and rejects filenames like run.log", () => {
+      for (const ok of ["Yes", "Yes.", "Yes, proceed (y)", "Yes, I trust this folder", "Allow once", "Allow", "Run once"]) {
+        expect(isOneTimeAllowOption(ok)).toBe(true);
+      }
       for (const bad of [
         "Yes, and don't ask again for this command",
         "Yes, allow all edits during this session (shift+tab)",
         "Allow always",
         "No",
         "No, exit",
+        "run.log",
+        "run.sh",
+        "ok.txt",
+        "yes-man",
         null,
-      ]) expect(isOneTimeAllowOption(bad)).toBe(false);
+      ]) {
+        expect(isOneTimeAllowOption(bad)).toBe(false);
+      }
+    });
+
+    describe("adversarial multi-cursor fail-closed", () => {
+      it("returns highlighted: null when command body contains '> run.log' alongside a real cursor", () => {
+        const parsed = parseDialog(
+          [
+            "Would you like to run the following command?",
+            "  $ ./deploy.sh \\",
+            "  > run.log",
+            "  1. Yes, proceed (y)",
+            "› 2. Yes, and don't ask again for `./deploy.sh`",
+            "  3. No",
+          ].join("\n"),
+          "Codex",
+        );
+        expect(parsed.highlighted).toBeNull();
+      });
+
+      it("returns highlighted: null when command body contains '> 2. Yes, and don't ask again' alongside a real cursor", () => {
+        const parsed = parseDialog(
+          [
+            "Would you like to run the following command?",
+            "  $ printf '%s\\n' \\",
+            "  > 2. Yes, and don't ask again",
+            "› 1. Yes, proceed (y)",
+            "  2. No",
+          ].join("\n"),
+          "Codex",
+        );
+        expect(parsed.highlighted).toBeNull();
+      });
+
+      it("returns highlighted: null when a bare '>' line appears alongside a real cursor", () => {
+        const parsed = parseDialog(
+          [
+            "Would you like to run the following command?",
+            "  >",
+            "› 1. Yes, proceed (y)",
+            "  2. No",
+          ].join("\n"),
+          "Codex",
+        );
+        expect(parsed.highlighted).toBeNull();
+      });
+
+      it("keeps Antigravity bare '>' detection working when only one cursor line exists", () => {
+        const parsed = parseDialog(
+          [
+            "Accessing workspace:",
+            "/home/alice",
+            "Do you trust the contents of this project?",
+            "> Yes, I trust this folder",
+            "  No, exit",
+            "  ↑/↓ Navigate · enter Confirm",
+          ].join("\n"),
+          "Antigravity",
+        );
+        expect(parsed.highlighted).toBe("Yes, I trust this folder");
+      });
+
+      it("ignores '>' lines above the question line (Claude Code command above prompt)", () => {
+        const oneTime = parseDialog(
+          [
+            "────────────────────────────",
+            "Bash command",
+            "  ./build.sh \\",
+            "  > run.log",
+            "  > 2. Yes, and don't ask again",
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+          ].join("\n"),
+          "Claude Code",
+        );
+        expect(oneTime.highlighted).toBe("Yes");
+
+        const persistent = parseDialog(
+          [
+            "────────────────────────────",
+            "Bash command",
+            "  ./build.sh \\",
+            "  > run.log",
+            "Do you want to proceed?",
+            "  1. Yes",
+            "❯ 2. Yes, and don't ask again",
+            "  3. No",
+          ].join("\n"),
+          "Claude Code",
+        );
+        expect(persistent.highlighted).toBe("Yes, and don't ask again");
+        expect(isOneTimeAllowOption(persistent.highlighted)).toBe(false);
+      });
+    });
+
+    describe("question-line anchored preview", () => {
+      it("anchors on titleIdx to preserve command/diff lines above even with >15 lines and a status footer below", () => {
+        const diffLines = Array.from({ length: 18 }, (_, i) => `  ${i + 1} + change line ${i + 1}`);
+        const statusFooter = Array.from({ length: 12 }, (_, i) => `status footer line ${i + 1}`);
+        const screen = [
+          "────────────────────────────",
+          "Bash command",
+          "  rm -rf ./dist && npm run deploy",
+          ...diffLines,
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. Yes, and don't ask again",
+          "  3. No",
+          "Esc to cancel · Tab to amend",
+          "────────────────────────────",
+          ...statusFooter,
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code");
+        expect(parsed.preview.length).toBeLessThanOrEqual(1200);
+        expect(parsed.preview).toContain("Bash command");
+        expect(parsed.preview).toContain("rm -rf ./dist && npm run deploy");
+        expect(parsed.preview).toContain("1 + change line 1");
+        expect(parsed.preview).toContain("18 + change line 18");
+        expect(parsed.preview).toContain("Do you want to proceed?");
+        expect(parsed.preview).toContain("❯ 1. Yes");
+        expect(parsed.preview).not.toContain("status footer line 1");
+      });
+
+      it("preserves Claude Code Edit diff inside nested box borders above the question line", () => {
+        const screen = [
+          "────────────────────────────────────",
+          "Edit file",
+          "╭──────────────────────────────────╮",
+          "│ src/auth.ts                      │",
+          "│  10 - const allow = false;       │",
+          "│  11 + const allow = true;        │",
+          "╰──────────────────────────────────╯",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code");
+        expect(parsed.preview).toContain("Edit file");
+        expect(parsed.preview).toContain("src/auth.ts");
+        expect(parsed.preview).toContain("10 - const allow = false;");
+        expect(parsed.preview).toContain("11 + const allow = true;");
+        expect(parsed.preview).toContain("Do you want to proceed?");
+        expect(parsed.preview).toContain("❯ 1. Yes");
+      });
+
+      it("retains command context above the question even when an unbordered footer is very large", () => {
+        const footer = Array.from({ length: 30 }, (_, i) => `footer status detail line ${i + 1} ${"x".repeat(40)}`);
+        const screen = [
+          "Bash command",
+          "  curl -X DELETE https://api.example.com/prod",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+          ...footer,
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code");
+        expect(parsed.preview.length).toBeLessThanOrEqual(1200);
+        expect(parsed.preview).toContain("Bash command");
+        expect(parsed.preview).toContain("curl -X DELETE https://api.example.com/prod");
+        expect(parsed.preview).toContain("Do you want to proceed?");
+        expect(parsed.preview).toContain("❯ 1. Yes");
+      });
+
+      it("preserves the head of an oversized single-line command above the question within the char budget", () => {
+        const longCmd = `  curl -X POST https://api.example.com/deploy --data '${"a".repeat(1500)}'`;
+        const screen = [
+          "Bash command",
+          longCmd,
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code");
+        expect(parsed.preview.length).toBeLessThanOrEqual(1200);
+        expect(parsed.preview).toContain("curl -X POST https://api.example.com/deploy");
+        expect(parsed.preview).toContain("Do you want to proceed?");
+        expect(parsed.preview).toContain("❯ 1. Yes");
+      });
+
+      it("preserves question, command head, and options for an oversized Codex command below the question", () => {
+        const longBody = Array.from({ length: 40 }, (_, i) => `  step_${i + 1} ${"z".repeat(45)}`);
+        const screen = [
+          "Would you like to run the following command?",
+          "  $ rm -rf /srv/data && \\",
+          ...longBody,
+          "› 1. Yes, proceed (y)",
+          "  2. No, and tell Codex what to do differently (esc)",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Codex");
+        expect(parsed.preview.length).toBeLessThanOrEqual(1200);
+        expect(parsed.preview).toContain("Would you like to run the following command?");
+        expect(parsed.preview).toContain("$ rm -rf /srv/data");
+        expect(parsed.preview).toContain("› 1. Yes, proceed (y)");
+      });
+
+      it("caps multi-line context above titleIdx cleanly at MAX_DIALOG_CHARS while keeping nearest context and options", () => {
+        const manyLines = Array.from({ length: 40 }, (_, i) => `  line_${String(i + 1).padStart(2, "0")}: ${"q".repeat(45)}`);
+        const screen = [
+          ...manyLines,
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code");
+        expect(parsed.preview.length).toBeLessThanOrEqual(1200);
+        expect(parsed.preview).toContain("line_40:");
+        expect(parsed.preview).toContain("Do you want to proceed?");
+        expect(parsed.preview).toContain("❯ 1. Yes");
+      });
     });
   });
 
