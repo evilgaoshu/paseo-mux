@@ -71,7 +71,7 @@ If the backend connection drops, input is suspended ("Lost connection to the ter
 |---|---|
 | **Backend mode** | `Auto` (default) lists every backend that answers. A process seen by two backends is listed once, preferring herdr-core, then Rex, then tmux. `herdr-core only`, `Rex only` and `tmux only` restrict discovery and launch. |
 | **Enable Pi / Claude Code / Codex / Antigravity** | Off: no new import or launch for that agent. Open chats keep working. |
-| **herdr-core socket path** | Empty uses `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`. |
+| **herdr-core socket path** | Empty uses `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`, else `${XDG_STATE_HOME:-~/.local/state}/herdr-core/${HC_SESSION:-default}/${HC_SESSION:-default}.sock` (macOS / unset `XDG_RUNTIME_DIR`). |
 | **Rex binary path** | Empty uses `rex` on the daemon's `PATH`. Rex is only probed with `--autostart=false`. |
 | **Diagnostics** | Copies a redacted report for bug reports. |
 

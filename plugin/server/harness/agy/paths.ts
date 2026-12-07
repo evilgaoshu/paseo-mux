@@ -1,8 +1,14 @@
+import { execFile } from "node:child_process";
 import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import type { HarnessHostContext } from "../types.js";
+
+const execFileAsync = promisify(execFile);
+const LSOF_PATH = "/usr/sbin/lsof";
+const LSOF_TIMEOUT_MS = 2000;
 
 /** Maximum transcript path length accepted from an external source. */
 const MAX_PATH_LENGTH = 4096;
@@ -132,17 +138,68 @@ export async function resolveAgyTranscriptPath(
   return options.requireExists ? null : candidates.full;
 }
 
+/** Extract open file paths from `lsof -nP -Fn -p <pid>` output (`n<path>` lines). */
+export function parseLsofNameLines(stdout: string): string[] {
+  const paths: string[] = [];
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.length > 1 && line.startsWith("n")) {
+      paths.push(line.slice(1));
+    }
+  }
+  return paths;
+}
+
+async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string[] | null> {
+  const fdDir = join(procRoot, String(pid), "fd");
+  let entries: string[];
+  try {
+    entries = await readdir(fdDir);
+  } catch {
+    return null;
+  }
+  const targets: string[] = [];
+  for (const entry of entries) {
+    try {
+      targets.push(await readlink(join(fdDir, entry)));
+    } catch {
+      continue;
+    }
+  }
+  return targets;
+}
+
+async function listOpenFilesDarwin(pid: number): Promise<string[] | null> {
+  try {
+    const { stdout } = await execFileAsync(LSOF_PATH, ["-nP", "-Fn", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: LSOF_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    return parseLsofNameLines(stdout);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolve an active Antigravity CLI conversation ID directly from a live process's open
- * lock file descriptors under `/proc/<pid>/fd/*` -> `<agyDataDir>/presence/<id>.lock`.
+ * lock file descriptors (`<agyDataDir>/presence/<id>.lock`):
+ * - Linux (or explicit `procRoot`): reads `/proc/<pid>/fd/*` symlinks
+ * - macOS (`darwin`): queries `/usr/sbin/lsof -nP -Fn -p <pid>`
  *
- * Zero-hook, PID-exact fallback on Linux: works on turn 1 even for plain-text turns with
- * zero tool invocations (where `PreInvocation` hooks never fire). Silently returns `null`
- * on non-Linux hosts or when `/proc/<pid>/fd` is unreadable.
+ * Zero-hook, PID-exact fallback: works on turn 1 even for plain-text turns with zero tool
+ * invocations (where `PreInvocation` hooks never fire). Silently returns `null` when
+ * open-file inspection is unsupported or unreadable.
  */
 export async function readAgyPidSessionId(
   pid: number,
-  ctx: AgyPathContext & { procRoot?: string } = {},
+  ctx: AgyPathContext & {
+    procRoot?: string;
+    platform?: NodeJS.Platform;
+    listOpenFiles?: (pid: number) => Promise<string[] | null>;
+  } = {},
 ): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
 
@@ -153,23 +210,18 @@ export async function readAgyPidSessionId(
     prefixes.push(realPresenceDir.endsWith(sep) ? realPresenceDir : realPresenceDir + sep);
   }
 
-  const procRoot = ctx.procRoot ?? "/proc";
-  const fdDir = join(procRoot, String(pid), "fd");
-  let entries: string[];
-  try {
-    entries = await readdir(fdDir);
-  } catch {
-    return null;
-  }
+  const platform = ctx.platform ?? process.platform;
+  const targets = ctx.listOpenFiles
+    ? await ctx.listOpenFiles(pid)
+    : ctx.procRoot
+      ? await listOpenFilesLinux(pid, ctx.procRoot)
+      : platform === "darwin"
+        ? await listOpenFilesDarwin(pid)
+        : await listOpenFilesLinux(pid, "/proc");
+  if (!targets) return null;
 
   const found = new Map<string, string>();
-  for (const entry of entries) {
-    let target: string;
-    try {
-      target = await readlink(join(fdDir, entry));
-    } catch {
-      continue;
-    }
+  for (const target of targets) {
     if (!target || target.endsWith(" (deleted)")) continue;
     const normTarget = normalize(target);
     const matchedPrefix = prefixes.find((prefix) => normTarget.startsWith(prefix));

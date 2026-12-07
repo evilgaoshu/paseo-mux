@@ -8,6 +8,7 @@ import {
   agyTranscriptCandidates,
   extractAgyConversationIdFromPath,
   normalizeAgyTranscriptPath,
+  parseLsofNameLines,
   readAgyPidSessionId,
   resolveAgyTranscriptPath,
   sanitizeAgySessionId,
@@ -177,5 +178,36 @@ describe("agy path helpers", () => {
 
     const ctx = { home: tempDir, env: { AGY_DATA_DIR: dataDir }, procRoot };
     expect(await readAgyPidSessionId(424242, ctx)).toBe(newerId);
+  });
+
+  it("parses lsof -Fn output and resolves presence locks on macOS via listOpenFiles", async () => {
+    const dataDir = join(tempDir, "agy-macos");
+    const presenceDir = join(dataDir, "presence");
+    await mkdir(presenceDir, { recursive: true });
+    const liveId = "5465ff8e-d099-4fda-83be-1e3f762a2a66";
+    const lockPath = join(presenceDir, `${liveId}.lock`);
+    await writeFile(lockPath, "");
+
+    const lsofOut = [
+      "p54703",
+      "fcwd",
+      "n/Users/alice/repo",
+      "f42",
+      `n${presenceDir}`,
+      "f142",
+      `n${lockPath}`,
+      "",
+    ].join("\n");
+    const parsed = parseLsofNameLines(lsofOut);
+    expect(parsed).toEqual(["/Users/alice/repo", presenceDir, lockPath]);
+
+    expect(
+      await readAgyPidSessionId(54703, {
+        home: tempDir,
+        env: { AGY_DATA_DIR: dataDir },
+        platform: "darwin",
+        listOpenFiles: async () => parsed,
+      }),
+    ).toBe(liveId);
   });
 });
