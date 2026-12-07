@@ -561,6 +561,48 @@ describe("launchAgent", () => {
     expect(sim.methods).not.toContain("workspace.close");
   });
 
+  describe("ghost detection during slow shell init", () => {
+    it("survives an interactive shell that takes 3 s to finish rc init before execing the agent", async () => {
+      const sim = new Sim()
+        .on("pane.process_info", (_p, s) => {
+          const since = s.t - (s.startedAt ?? s.t);
+          // Shell stays foreground (pgid === shell_pid) for 3 s while .zshrc initializes, then execs the agent.
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: "p1", shell_pid: 100, foreground_process_group_id: since < 3_000 ? 100 : 200, foreground_processes: [] },
+          };
+        })
+        .on("agent.get", (p, s) => {
+          const since = s.t - (s.startedAt ?? s.t);
+          const name = String(p.target);
+          if (since < 3_200) return { type: "agent_info", agent: agent({ name, launch_pending: true }) };
+          return { type: "agent_info", agent: agent({ name, ...READY }) };
+        });
+      const result = await run(sim);
+      expect(result.agentName).toBe("paseo-aaaaaa");
+      expect(result.sessionRef).toEqual({ kind: "id", value: "sess-1" });
+    });
+
+    it("still reports exited with pane output when the shell stays idle past the init grace window", async () => {
+      const sim = new Sim()
+        .on("pane.process_info", () => ({
+          type: "pane_process_info",
+          process_info: { pane_id: "p1", shell_pid: 100, foreground_process_group_id: 100, foreground_processes: [] },
+        }))
+        .on("agent.get", (p) => ({
+          type: "agent_info",
+          agent: agent({ name: String(p.target), launch_pending: true }),
+        }));
+      const error = await failure(run(sim));
+      expect(error.code).toBe("exited");
+      expect(error.message).toContain(`${KIND} exited right after starting`);
+      expect(error.message).toContain("error: bad flag");
+      const elapsed = sim.t - sim.startedAt!;
+      expect(elapsed).toBeGreaterThanOrEqual(7_500);
+      expect(elapsed).toBeLessThan(10_000);
+    });
+  });
+
   it("fails fast when the agent is blocked", async () => {
     const sim = new Sim();
     sim.on("agent.get", (p) => ({ type: "agent_info", agent: agent({ name: String(p.target), agent: KIND, agent_status: "blocked", launch_pending: true }) }));

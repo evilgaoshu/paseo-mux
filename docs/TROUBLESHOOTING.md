@@ -8,7 +8,7 @@ The Mux screen or a provider status lists each enabled backend with its error, f
 
 | Backend | Check, as the daemon's user |
 |---|---|
-| herdr-core | `hc` is running and its socket exists (setting, else `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`) |
+| herdr-core | `hc` is running and its socket exists (setting, else `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`, else `${XDG_STATE_HOME:-~/.local/state}/herdr-core/${HC_SESSION:-default}/${HC_SESSION:-default}.sock`) |
 | Rex | `rex --autostart=false status` succeeds. Mux never starts Rex. |
 | tmux | `tmux ls` works and `tmux` is on the daemon's `PATH` |
 
