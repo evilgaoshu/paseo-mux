@@ -152,8 +152,9 @@ function buildAnchoredPreview(
         upperLines.unshift(line);
         remaining -= cost;
       } else {
-        if (upperLines.length === 0) {
-          upperLines.unshift(truncateHead(line, remaining));
+        const avail = upperLines.length === 0 ? remaining : remaining - 1;
+        if (upperLines.length === 0 || avail > 1) {
+          upperLines.unshift(truncateHead(line, avail));
         }
         break;
       }
