@@ -17,13 +17,15 @@ import {
   freshDuplicatesToArchive,
   herdrCoreMachine,
   PASEO_MUX_INSTALL_COMMAND,
+  isLocalPiAgent,
   plainState,
   rowActions,
   statusLabel,
+  type CompanionNotice,
 } from "../helpers.js";
 import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useCopyText, useOpenAgent, useOpenTerminal } from "./hooks.js";
+import { useCopyText, useInstallCompanion, useOpenAgent, useOpenTerminal } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
@@ -31,10 +33,11 @@ import type { Navigation, Styles, Theme } from "./styles.js";
  * Everything about one pane that the row doesn't show: its facts, the attach command, and the less common actions
  * (open in terminal, restart, archive duplicate chats). Restart is the one destructive step, so it asks first, in place.
  */
-export function PaneSheet({ item, onClose, nowMs, theme, styles, navigation, onChanged }: {
+export function PaneSheet({ item, onClose, nowMs, companion, theme, styles, navigation, onChanged }: {
   item: FlatAgent | null;
   onClose(): void;
   nowMs: number;
+  companion?: CompanionNotice | null;
   theme: Theme;
   styles: Styles;
   navigation: Navigation;
@@ -45,15 +48,15 @@ export function PaneSheet({ item, onClose, nowMs, theme, styles, navigation, onC
     <Modal title={item ? agentLabel(item.agent) : ""} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
         {item ? (
-          <PaneSheetBody key={item.agent.terminalId} item={item} nowMs={nowMs} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
+          <PaneSheetBody key={item.agent.terminalId} item={item} nowMs={nowMs} companion={companion ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
         ) : null}
       </Modal.Content>
     </Modal>
   );
 }
 
-function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onClose }: {
-  item: FlatAgent; nowMs: number; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
+function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onChanged, onClose }: {
+  item: FlatAgent; nowMs: number; companion: CompanionNotice | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -112,9 +115,11 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
   });
 
   const copyText = useCopyText();
+  const installCompanion = useInstallCompanion();
 
   const remoteMachine = herdrCoreMachine(agent.terminalId);
-  const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending;
+  const piCompanion = isLocalPiAgent(agent) ? companion : null;
+  const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending || installCompanion.isPending;
   const summary = [
     agent.plain ? plainState(agent) : statusLabel(agent.status),
     agent.harness,
@@ -141,6 +146,25 @@ function PaneSheetBody({ item, nowMs, theme, styles, navigation, onChanged, onCl
         </Banner>
       ) : null}
 
+      {piCompanion ? (
+        <Banner
+          tone="warning"
+          title={piCompanion.title}
+          styles={styles}
+          theme={theme}
+          action={piCompanion.action && piCompanion.actionLabel ? (
+            <Button
+              kind={piCompanion.action === "replace" ? "destructive" : "primary"}
+              label={installCompanion.isPending ? "Installing…" : piCompanion.actionLabel}
+              disabled={busy}
+              onPress={() => installCompanion.mutate(piCompanion.action!)}
+              styles={styles}
+            />
+          ) : undefined}
+        >
+          {piCompanion.text}
+        </Banner>
+      ) : null}
       {readOnly ? (
         <Banner tone="warning" title="Read-only" styles={styles} theme={theme}>
           {actions.restart ? (idle ? "Paseo can't verify live input for this agent. Restart it to enable input." : "Paseo can't verify live input for this agent. Restart becomes available once it's idle.") : "Paseo can't verify live input for this agent."}

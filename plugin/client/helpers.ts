@@ -116,7 +116,8 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
     ? plainState(agent).toLowerCase()
     : [statusLabel(agent.status).toLowerCase(), stateDurationSpeech(agent.stateChangedAt, agent.stateChangedExact, nowMs)].filter(Boolean).join(" ");
   const parts = [label, state];
-  if (agent.harness) parts.push(agent.harness);
+  const harness = harnessBadgeSpec(agent)?.label;
+  if (harness && harness.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(harness);
   if (agent.inputReady === false) parts.push("read-only, input unavailable");
   const tab = tabText(item.tab);
   const pane = paneText(agent, item.tabPanes);
@@ -135,6 +136,48 @@ function spokenAgo(iso: string | null, nowMs: number): string {
 }
 
 export type StatusTone = "success" | "warning" | "danger" | "muted" | "accent";
+
+export interface HarnessBadgeSpec {
+  id: "claude" | "codex" | "agy" | "pi" | "generic";
+  label: string;
+  color: string | null;
+  icon?: string;
+  glyph?: string;
+}
+
+type HarnessId = HarnessBadgeSpec["id"];
+
+const HARNESS_BADGES: Record<Exclude<HarnessId, "generic">, HarnessBadgeSpec> = {
+  claude: { id: "claude", label: "Claude Code", color: "#D97757", icon: "Sparkles" },
+  codex: { id: "codex", label: "Codex", color: "#10A37F", icon: "CodeXml" },
+  agy: { id: "agy", label: "Antigravity", color: "#60A5FA", icon: "Triangle" },
+  pi: { id: "pi", label: "Pi", color: "#C084FC", glyph: "π" },
+};
+
+function knownHarness(id: string): Exclude<HarnessId, "generic"> | null {
+  return Object.hasOwn(HARNESS_BADGES, id) ? (id as Exclude<HarnessId, "generic">) : null;
+}
+
+/**
+ * Visual badge metadata for an agent harness (null for plain non-agent terminal panes).
+ *
+ * The badge follows the adapter that owns the chat (`provider`, always `mux-<adapter id>`), not the program the backend
+ * detects in the pane (`kind`): a chat bound under the generic adapter stays generic even after the pane is later
+ * detected as Claude, and its badge must say so. `kind` decides only when there is no owning adapter, and names the
+ * program on a generic badge so opencode, omp, gemini… can be told apart.
+ */
+export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null }): HarnessBadgeSpec | null {
+  if (agent.plain) return null;
+  const kind = agent.kind?.trim() || null;
+  const provider = agent.provider?.trim().toLowerCase() ?? "";
+  const adapter = provider.startsWith("mux-") ? provider.slice(4) : null;
+  const id = adapter !== null ? knownHarness(adapter) : knownHarness(kind?.toLowerCase() ?? "");
+  if (id) {
+    const badge = HARNESS_BADGES[id];
+    return { ...badge, label: (adapter !== null ? agent.harness?.trim() : null) || badge.label };
+  }
+  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), color: null, icon: "Bot" };
+}
 
 export function statusTone(status: PaneAgentStatus): StatusTone {
   switch (status) {
@@ -346,6 +389,16 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
     case "unknown":
       return { title: "Couldn't check the Pi input companion", text: "See Troubleshooting for help.", action: null, actionLabel: null };
   }
+}
+
+/** A Pi agent on this machine: the only kind the local Pi input companion can serve. */
+export function isLocalPiAgent(agent: { terminalId: string; provider?: string | null; kind?: string | null }): boolean {
+  return !herdrCoreMachine(agent.terminalId) && (agent.provider === "mux-pi" || agent.kind === "pi");
+}
+
+/** Whether a row offers "Enable input", which opens the pane's sheet where the companion notice and its action live. */
+export function offersPiInputEnable(agent: { terminalId: string; provider?: string | null; kind?: string | null; inputReady?: boolean | null }, notice: CompanionNotice | null): boolean {
+  return Boolean(notice?.action) && agent.inputReady === false && isLocalPiAgent(agent);
 }
 
 /** Resolve which backend owns a workspace or agent row (falls back to ID prefix for older daemons). */

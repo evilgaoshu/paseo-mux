@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { overviewAgentSchema, type BackendsHealth, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import {
+  availableHosts,
   backendSummary,
   blockedAgents,
   bucketOf,
   compareMuxOrder,
   filterCounts,
   flattenOverview,
+  hostCounts,
+  LOCAL_HOST,
   matchesQuery,
+  paneHost,
   paneSections,
 } from "../client/view.js";
 
@@ -49,13 +53,14 @@ describe("filter buckets", () => {
 });
 
 describe("sections", () => {
-  it("lists every workspace in number order with its agents in tab and pane order, and counts hidden terminals", () => {
+  it("lists every workspace in number order with its agents in tab and pane order, showing plain terminals when a workspace has no agents", () => {
     const sections = paneSections(sample, "all", "");
     expect(sections.map((s) => s.workspace.label)).toEqual(["alpha", "beta", "gamma", "empty"]);
     expect(ids(sections[0]!.items)).toEqual(["a1", "a2", "a3"]);
     expect(sections[1]!).toMatchObject({ hiddenTerminals: 1 });
     expect(ids(sections[1]!.items)).toEqual(["b1"]);
-    expect(sections[2]!).toMatchObject({ items: [], hiddenTerminals: 1 });
+    expect(sections[2]!).toMatchObject({ hiddenTerminals: 0 });
+    expect(ids(sections[2]!.items)).toEqual(["g-sh"]);
     expect(sections[3]!).toMatchObject({ items: [], hiddenTerminals: 0 });
   });
   it("a chip or a search leaves out workspaces with nothing to show, and hides no terminal count", () => {
@@ -64,13 +69,56 @@ describe("sections", () => {
     expect(paneSections(sample, "all", "deploy").map((s) => ids(s.items))).toEqual([["b1"]]);
     expect(paneSections(sample, "idle", "nothing like it")).toEqual([]);
   });
-  it("names the machines a workspace's remote herdr-core panes run on, hidden terminals included", () => {
+  it("names remote machines, hidden terminals included, and keeps a workspace with a local pane in backend order", () => {
     const remote = [
       ws(1, "lab", [tab(1, "t", [agent("hc:homelab/t1"), plain("hc:homelab/t2"), plain("hc:pi4/t3"), agent("hc:t4")])]),
       ws(2, "local", [tab(1, "t", [agent("hc:t5")])]),
     ];
-    expect(paneSections(remote, "all", "").map((s) => s.remoteMachines)).toEqual([["homelab", "pi4"], []]);
+    expect(paneSections(remote, "all", "").map((s) => [s.workspace.label, s.remoteMachines, s.hosts])).toEqual([
+      ["lab", ["homelab", "pi4"], [LOCAL_HOST, "homelab", "pi4"]],
+      ["local", [], [LOCAL_HOST]],
+    ]);
     expect(paneSections(remote, "blocked", "")).toEqual([]);
+  });
+  it("counts the plain terminals a host lists when its workspaces have no agents", () => {
+    const shells = [
+      ws(1, "local-ws", [tab(1, "t", [agent("hc:t1", { status: "working" })])]),
+      ws(2, "lacc-shells", [tab(1, "t", [plain("hc:lacc/t2"), plain("hc:lacc/t3")])]),
+    ];
+    const counts = hostCounts(shells, availableHosts(shells), "all");
+    const listed = paneSections(shells, "all", "", "lacc").reduce((sum, s) => sum + s.items.length, 0);
+    expect(listed).toBe(2);
+    expect(counts).toEqual({ all: 3, [LOCAL_HOST]: 1, lacc: 2 });
+  });
+  it("lists a workspace with a local pane with the local ones, even when it also has remote panes", () => {
+    const both = [
+      ws(1, "remote-only", [tab(1, "t", [agent("hc:pi4/t1")])]),
+      ws(2, "lab", [tab(1, "t", [agent("hc:homelab/t2"), agent("hc:t4")])]),
+    ];
+    const sections = paneSections(both, "all", "");
+    expect(sections.map((s) => [s.workspace.label, s.hosts])).toEqual([
+      ["lab", [LOCAL_HOST, "homelab"]],
+      ["remote-only", ["pi4"]],
+    ]);
+  });
+  it("lists available hosts with local first and filters sections and counts by host", () => {
+    const mixed = [
+      ws(1, "remote-only", [tab(1, "t", [agent("hc:lacc/t1", { status: "done" }), plain("hc:lacc/t2")])]),
+      ws(2, "local-ws", [tab(1, "t", [agent("hc:t3", { status: "working" }), agent("rex:t4", { status: "blocked" })])]),
+      ws(3, "empty-local", []),
+    ];
+    expect(availableHosts(mixed)).toEqual([LOCAL_HOST, "lacc"]);
+    expect(paneHost(agent("hc:lacc/t1"))).toBe("lacc");
+    expect(paneHost(agent("hc:t3"))).toBe(LOCAL_HOST);
+    expect(hostCounts(mixed, availableHosts(mixed), "all")).toEqual({ all: 3, [LOCAL_HOST]: 2, lacc: 1 });
+    expect(hostCounts(mixed, availableHosts(mixed), "terminals")).toEqual({ all: 1, [LOCAL_HOST]: 0, lacc: 1 });
+    expect(paneSections(mixed, "all", "", "lacc").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
+      ["remote-only", ["hc:lacc/t1"]],
+    ]);
+    expect(paneSections(mixed, "all", "", LOCAL_HOST).map((s) => [s.workspace.label, ids(s.items)])).toEqual([
+      ["local-ws", ["hc:t3", "rex:t4"]],
+      ["empty-local", []],
+    ]);
   });
   it("with a search under All, only matching terminals are counted as hidden", () => {
     expect(paneSections(sample, "all", "gamma")).toEqual([]);
