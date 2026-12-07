@@ -17,7 +17,7 @@ const STEADY_DELAY_MS = 1000;
 /** After an uncertain write the harness is polled this many times before the card is shown again. */
 const UNCERTAIN_POLLS = 2;
 const MAX_DESCRIPTION_CHARS = 2048;
-const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision"]);
+const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection"]);
 const GONE_REFUSALS = new Set(["unknown_request", "not_pending", "ref_mismatch", "identity_mismatch", "no_session"]);
 
 type CardState = "open" | "resolving" | "resolved" | "withdrawn";
@@ -491,6 +491,12 @@ export class ApprovalController {
         this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
           "The conversation lists what was decided, but Paseo's own record of this permission may show your click.");
       }
+    } else if (result.type === "rejected" && result.code === "dialog_changed") {
+      // Nothing was written; the next poll shows a fresh card for the request now on screen.
+      const note = "Card withdrawn: the terminal now shows a different request";
+      await this.withdraw(card, note, note, { inHandler: true });
+      this.notice("approval-dialog-changed", "warning", "The request changed", result.message);
+      this.startLoop();
     } else if (result.type === "rejected" && (GONE_REFUSALS.has(result.code) || result.code === "already_resolved")) {
       const note = "Card withdrawn: the agent changed; decide in the terminal";
       await this.withdraw(card, note, note, { inHandler: true });

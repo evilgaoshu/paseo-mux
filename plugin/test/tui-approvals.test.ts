@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
+import { createTuiApprovalSupport, isOneTimeAllowOption, parseDialog } from "../server/harness/tui-approvals.js";
 import { capabilitiesFor, HerdrHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -194,6 +194,125 @@ describe("createTuiApprovalSupport", () => {
     }
     expect(new Set(ids).size).toBe(1);
     expect(lastTitle).toBe("Antigravity: Do you trust the contents of this project?");
+  });
+
+  describe("review regressions", () => {
+    const PID = 4242;
+    function harness(initial: string) {
+      const sentKeys: string[][] = [];
+      const state = { screen: initial, status: "blocked" as AgentStatus };
+      const controller = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: "hc:t9",
+        herdrSession: null,
+        paneId: () => "hc:t9",
+        request: async (method: string, params: Record<string, unknown> = {}) => {
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
+          if (method === "agent.get") return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9", agent_status: state.status }) };
+          if (method === "pane.process_info") {
+            return { type: "pane_process_info", process_info: { pane_id: "hc:t9", foreground_process_group_id: PID, tty: "/dev/pts/9", foreground_processes: [{ pid: PID, name: "claude" }] } };
+          }
+          if (method === "pane.send_keys") {
+            sentKeys.push(params.keys as string[]);
+            return { ok: true };
+          }
+          return {};
+        },
+        signal: controller.signal,
+      };
+      const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };
+      const support = createTuiApprovalSupport({ label: "Claude Code" });
+      const ctx = (): ApprovalContext => ({ pane, status: state.status });
+      const snap = async () => {
+        const result = await support.snapshotApprovals!(target, null, controller.signal, ctx());
+        if (result === "unsupported") throw new Error("unsupported");
+        return result.pending;
+      };
+      const resolve = (id: string, type: "allow" | "deny") =>
+        support.resolveApproval!(target, id, { type }, controller.signal, ctx());
+      return { state, sentKeys, snap, resolve };
+    }
+    const dialog = (command: string, options = ["❯ 1. Yes", "  2. No"]) =>
+      ["────────────────", "Bash command", `  ${command}`, "Do you want to proceed?", ...options, "Esc to cancel"].join("\n");
+
+    it("refuses Allow when a different dialog replaced the one on the card, without writing a key", async () => {
+      const h = harness(dialog("ls"));
+      const [card] = await h.snap();
+      h.state.screen = dialog("rm -rf build/");
+      const res = await h.resolve(card!.id, "allow");
+      expect(res).toMatchObject({ type: "rejected", code: "dialog_changed" });
+      expect(h.sentKeys).toEqual([]);
+      const [next] = await h.snap();
+      expect(next!.id).not.toBe(card!.id);
+      expect(next!.kind === "tool" && next!.reason).toContain("rm -rf build/");
+    });
+
+    it("gives same-question dialogs about different commands distinct card ids", async () => {
+      const h = harness(dialog("ls"));
+      const [first] = await h.snap();
+      h.state.screen = dialog("git push --force");
+      const [second] = await h.snap();
+      expect(second!.id).not.toBe(first!.id);
+    });
+
+    it("keeps the card id across cursor moves and spinner redraws of the same dialog", async () => {
+      const h = harness(dialog("ls"));
+      const [first] = await h.snap();
+      h.state.screen = dialog("ls", ["  1. Yes", "❯ 2. No"]) + "\n⠋ working";
+      const [second] = await h.snap();
+      expect(second!.id).toBe(first!.id);
+    });
+
+    it("refuses Allow when the cursor is on a persistent option", async () => {
+      const screen = dialog("npm test", ["  1. Yes", "❯ 2. Yes, and don't ask again for npm commands", "  3. No"]);
+      const h = harness(screen);
+      const [card] = await h.snap();
+      const res = await h.resolve(card!.id, "allow");
+      expect(res).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+      // Deny (Esc) is still allowed on the same dialog.
+      expect(await h.resolve(card!.id, "deny")).toMatchObject({ type: "resolved" });
+      expect(h.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("refuses Allow when no selected option is visible", async () => {
+      const h = harness(dialog("npm test", ["1. Yes", "2. No"]));
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+    });
+
+    it("refuses Allow on a card that never showed a recognisable question", async () => {
+      const h = harness("Loading…");
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+      expect(h.sentKeys).toEqual([]);
+    });
+  });
+
+  describe("parseDialog", () => {
+    it("captures Codex context below the question up to the options", () => {
+      const parsed = parseDialog(
+        ["Would you like to run the following command?", "  $ cargo test", "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)"].join("\n"),
+        "Codex",
+      );
+      expect(parsed.title).toBe("Codex: Would you like to run the following command?");
+      expect(parsed.key).toContain("$ cargo test");
+      expect(parsed.key).not.toContain("proceed");
+      expect(parsed.highlighted).toBe("Yes, proceed (y)");
+    });
+
+    it("classifies one-time vs persistent approvals", () => {
+      for (const ok of ["Yes", "Yes, proceed (y)", "Yes, I trust this folder", "Allow once", "Allow"]) expect(isOneTimeAllowOption(ok)).toBe(true);
+      for (const bad of [
+        "Yes, and don't ask again for this command",
+        "Yes, allow all edits during this session (shift+tab)",
+        "Allow always",
+        "No",
+        "No, exit",
+        null,
+      ]) expect(isOneTimeAllowOption(bad)).toBe(false);
+    });
   });
 
   it("formats backend-aware attach command in fallback blocked notice for herdr-core and tmux panes", async () => {
