@@ -23,18 +23,9 @@ export class BoundSessions {
   }
 }
 
-/** Every open session, so a management RPC can reach a live conversation by its Paseo agent id (`mux.chat.allow-shell`). */
+/** Every open session, so a management RPC can reach a live conversation by its Paseo agent id. */
 export class OpenSessions {
   private readonly sessions = new Set<MuxHarnessSession>();
-  /**
-   * Paseo agents whose shell input was turned off while their conversation was closed. Paseo owns the stored persistence
-   * and the plugin has no write access to it, so the next open clears the flag instead. In memory only: the plugin
-   * setting is the durable global switch.
-   */
-  private readonly revoked = new Set<string>();
-  revokeShell(agentId: string): void { this.revoked.add(agentId); }
-  clearRevoked(agentId: string): void { this.revoked.delete(agentId); }
-  isRevoked(agentId: string): boolean { return this.revoked.has(agentId); }
   add(session: MuxHarnessSession): void { this.sessions.add(session); }
   delete(session: MuxHarnessSession): void { this.sessions.delete(session); }
   /** The open, not yet closed sessions of Paseo agent `agentId` (a reopened chat may briefly have two). */

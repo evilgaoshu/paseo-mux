@@ -160,34 +160,6 @@ describe("prompt.image session integration & shell rejection", () => {
       session.close();
     }
   });
-
-  it("refuses image attachments on opted-in plain-shell bindings without writing files", async () => {
-    const stateDir = await makeTempDir("paseo-xdg-shell-");
-    process.env.XDG_STATE_HOME = stateDir;
-
-    const adapter = makeFakeAdapter(undefined, { binding: "pane", turnEvidence: "status" });
-    const agent = fakeAgent({ agent: null, agent_session: null });
-    const binding = { ...bindingOf(agent, adapter), allowShell: true, allowShellEpoch: 1, occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1", shell: true as const } };
-    const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession("s-shell", binding, {
-      adapter,
-      listAgents: async () => [agent],
-      request: async () => ({ type: "pane_process_info", process_info: { pane_id: agent.pane_id, shell_pid: 100, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "bash" }] } }),
-      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
-      emit: (event) => events.push(event),
-    });
-    session.state.connected = true;
-
-    await session.prompt({
-      clientMessageId: "img-shell",
-      delivery: "auto",
-      input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
-    });
-    const failed = events.find((e) => e.type === "session.prompt_result");
-    expect(failed).toMatchObject({ result: { type: "failed", error: { message: expect.stringMatching(/not supported for shell/i) } } });
-    await expect(fs.lstat(path.join(stateDir, "paseo-mux", "attachments"))).rejects.toThrow();
-    session.close();
-  });
 });
 
 describe("transcript-mode idle-settle safety valve", () => {

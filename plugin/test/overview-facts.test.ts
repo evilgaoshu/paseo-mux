@@ -91,13 +91,6 @@ describe("panes with no agent", () => {
     expect(rows[0]).toMatchObject({ plain: true, program: "vim", isShell: false });
     expect(rows[1]).toMatchObject({ plain: true, program: null, isShell: false });
   });
-
-  it("only ask for a new chat when shell input is open", async () => {
-    seed([pane("p1")], []);
-    expect((await setup({ harnesses: [piAdapter, genericAdapter] }).overview()).shellInput).toBe(false);
-    expect((await setup({ harnesses: [piAdapter, genericAdapter], shellEpoch: async () => 12 }).overview()).shellInput).toBe(true);
-    expect((await setup({ harnesses: [piAdapter, genericAdapter], shellEpoch: async () => { throw new Error("unreadable"); } }).overview()).shellInput).toBe(false);
-  });
 });
 
 describe("overview facts", () => {

@@ -13,7 +13,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { muxDiagnosticsRpc, type PaseoUsageGuard } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
-import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner, withShellSwitch } from "./helpers.js";
+import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner } from "./helpers.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
@@ -119,12 +119,6 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
     },
     [settings, afterSave],
   );
-  const toggleShell = useCallback(
-    async (allowShell: boolean) => {
-      if (await settings.save(withShellSwitch(settings.values, allowShell, Date.now()), settings.revision)) afterSave();
-    },
-    [settings, afterSave],
-  );
   const changeHerdrCoreSocket = useCallback((herdrCoreSocket: string) => setDraft((d) => ({ ...d, herdrCoreSocket })), []);
   const changeRexBin = useCallback((rexBin: string) => setDraft((d) => ({ ...d, rexBin })), []);
   const save = useCallback(async () => {
@@ -158,13 +152,6 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
               onValueChange={(enabled) => void toggleHarness(toggle.key, enabled)}
             />
           ))}
-          <SettingsSwitch
-            label="Allow shell input"
-            hint="Off (default): no conversation can type into a plain shell pane, whatever its own setting says; open shell conversations freeze. On: a conversation that opted in (muxBind allowShell) runs its prompts as shell commands. Turning this off disarms every conversation that opted in, closed ones included; turning it on again does not re-arm them."
-            value={settings.values.allowShell}
-            disabled={settings.saving}
-            onValueChange={toggleShell}
-          />
           <SettingsInput
             label="herdr-core socket path"
             hint="Optional Unix socket for herdr-core (hc). Empty uses HC_SOCKET or the default runtime socket."

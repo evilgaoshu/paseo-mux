@@ -1,34 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { muxDensitySettings, shellGateEpoch } from "../shared/settings.js";
-import { withShellSwitch, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, NOTICE_TOAST_MS, DEFAULT_TOAST_MS, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, plainPaneBindable, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
-
-describe("withShellSwitch", () => {
-  const base = { allowShell: false, allowShellEpoch: 0 };
-  it("turning the switch on stores a new epoch, and a second enable never reuses one", () => {
-    const first = withShellSwitch(base, true, 1000);
-    expect(first).toEqual({ allowShell: true, allowShellEpoch: 1000 });
-    const off = withShellSwitch(first, false, 2000);
-    expect(off.allowShell).toBe(false);
-    expect(withShellSwitch(off, true, 3000).allowShellEpoch).toBe(3000);
-    expect(withShellSwitch(off, true, 1000).allowShellEpoch).toBe(2001); // same clock reading: still a different epoch
-  });
-
-  it("the off-save stores a new epoch too, so a later write that only flips the boolean to true matches no binding's epoch", () => {
-    const on = withShellSwitch(base, true, 1000);
-    const bindingEpoch = shellGateEpoch(on); // a chat opts in under this epoch, then is closed
-    const off = withShellSwitch(on, false, 2000);
-    expect(off.allowShellEpoch).toBe(2000);
-    expect(shellGateEpoch(off)).toBeNull();
-    const flipped = { ...off, allowShell: true }; // e.g. a generic plugin-settings write that changes only the boolean
-    expect(shellGateEpoch(flipped)).not.toBeNull();
-    expect(shellGateEpoch(flipped)).not.toBe(bindingEpoch);
-  });
-
-  it("a repeated clock reading on the off move still advances the epoch", () => {
-    const on = withShellSwitch(base, true, 1000);
-    expect(withShellSwitch(on, false, 1000).allowShellEpoch).toBe(1001);
-  });
-});
+import { muxDensitySettings } from "../shared/settings.js";
+import { agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionBanner, DEFAULT_EXPANDED, densityToggleA11y, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, needsHomeExpansion, normalizeExpanded, agentLabel, PICKER_LIMIT, pickerItems, pickerPlace, primaryRowAction, rowActions, paneText, pathTail, placeText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels and tones statuses", () => {
@@ -165,12 +137,6 @@ describe("The backend names", () => {
     expect(placeText(item, false)).toBe("codexbar › src › pane 1");
     expect(placeText(item, true)).toBe("src › pane 1");
   });
-  it("plainPaneBindable offers a new agent only on agent panes and real shells", () => {
-    expect(plainPaneBindable({ plain: false, isShell: false }, false)).toBe(true);
-    expect(plainPaneBindable({ plain: true, isShell: true }, true)).toBe(true);
-    expect(plainPaneBindable({ plain: true, isShell: true }, false)).toBe(false);
-    expect(plainPaneBindable({ plain: true, isShell: false }, true)).toBe(false);
-  });
   it("plainRowTitle names a plain row once", () => {
     expect(plainRowTitle({ isShell: false, program: "vim" }, "vim")).toEqual({ state: "vim", name: null });
     expect(plainRowTitle({ isShell: true, program: "zsh" }, "zsh")).toEqual({ state: "zsh", name: null });
@@ -232,18 +198,13 @@ describe("pickerItems", () => {
 });
 
 describe("rowActions", () => {
-  const go = { shellInput: false, canNavigate: true };
+  const go = { canNavigate: true };
   it("gives an agent with a chat Open existing agent, and one without a chat Open agent (bind), plus Open in terminal", () => {
-    expect(rowActions(flat({ paseoAgentId: "chat" }).agent, go)).toEqual({ openAgent: "open", openTerminal: true, newAgentHere: false, restart: false, turnOnShell: false });
-    expect(rowActions(flat().agent, go)).toMatchObject({ openAgent: "bind", newAgentHere: false, turnOnShell: false });
+    expect(rowActions(flat({ paseoAgentId: "chat" }).agent, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false });
+    expect(rowActions(flat().agent, go)).toMatchObject({ openAgent: "bind" });
   });
   it("gives a plain terminal Open existing terminal and no chat button", () => {
-    expect(rowActions(plainPane({ program: "vim", isShell: false }).agent, go)).toEqual({ openAgent: null, openTerminal: true, newAgentHere: false, restart: false, turnOnShell: false });
-  });
-  it("offers a shell the switch while shell input is off, and New agent in this pane once it is on", () => {
-    expect(rowActions(plainPane().agent, go)).toMatchObject({ newAgentHere: false, turnOnShell: true, openTerminal: true });
-    expect(rowActions(plainPane().agent, { ...go, shellInput: true })).toMatchObject({ newAgentHere: true, turnOnShell: false });
-    expect(rowActions(plainPane({ program: "vim", isShell: false }).agent, { ...go, shellInput: true }).newAgentHere).toBe(false);
+    expect(rowActions(plainPane({ program: "vim", isShell: false }).agent, go)).toEqual({ openAgent: null, openTerminal: true, restart: false });
   });
   it("offers nothing that needs navigation without it, nor a terminal without an attach command, and shows restart when possible", () => {
     expect(rowActions(flat({ paseoAgentId: "c" }).agent, { ...go, canNavigate: false })).toMatchObject({ openAgent: null, openTerminal: false });
@@ -252,23 +213,14 @@ describe("rowActions", () => {
   });
 });
 
-describe("shell notice toast", () => {
-  it("is three times the default toast length once the dialog is turned off", () => {
-    expect(NOTICE_TOAST_MS).toBe(DEFAULT_TOAST_MS * 3);
-    expect(NOTICE_TOAST_MS).toBe(6600);
-  });
-});
-
 describe("compact/expanded view helpers and setting", () => {
-  const go = { shellInput: false, canNavigate: true };
-  it("picks one main button for compact view: chat first, else terminal, else new agent in shell", () => {
+  const go = { canNavigate: true };
+  it("picks one main button for compact view: chat first, else terminal", () => {
     expect(primaryRowAction(rowActions(flat({ paseoAgentId: "chat", canRestart: true }).agent, go))).toBe("openAgent");
     expect(primaryRowAction(rowActions(flat({ canRestart: true }).agent, go))).toBe("openAgent");
     expect(primaryRowAction(rowActions(flat({ provider: null }).agent, go))).toBe("openTerminal");
     expect(primaryRowAction(rowActions(plainPane({ paseoAgentId: "chat" }).agent, go))).toBe("openAgent");
     expect(primaryRowAction(rowActions(plainPane().agent, go))).toBe("openTerminal");
-    expect(primaryRowAction(rowActions(plainPane().agent, { ...go, shellInput: true }))).toBe("openTerminal");
-    expect(primaryRowAction(rowActions(plainPane({ attach: null }).agent, { ...go, shellInput: true }))).toBe("newAgentHere");
     expect(primaryRowAction(rowActions(plainPane({ attach: null }).agent, go))).toBeNull();
     expect(primaryRowAction(rowActions(flat({ paseoAgentId: "chat" }).agent, { ...go, canNavigate: false }))).toBeNull();
   });

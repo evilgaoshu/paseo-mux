@@ -31,21 +31,6 @@ export const muxSettings = defineSettings({
     enableCodex: z.boolean().default(true),
     /** Off: no new Antigravity (agy) discovery, import or launch. Open chats stay observable and can finish or stop. */
     enableAgy: z.boolean().default(true),
-    /**
-     * Global gate for shell input (default off). Off: every binding is treated as flag-off, persisted ones included, and an
-     * open shell conversation freezes. The plugin's own RPCs and bind option never write it; Paseo's generic settings API can,
-     * so it guards against accidental opt-in, not against a hostile Paseo client. A setting that cannot be read right now is
-     * not "off": input is refused and no opt-in is forgotten.
-     */
-    allowShell: z.boolean().default(false),
-    /**
-     * Enable epoch (ms timestamp), stored by the settings UI in the same save as every move of the `allowShell` switch, on or
-     * off, so each move stores an epoch no binding holds. A binding records the epoch it opted in under and counts only while
-     * the setting still holds it: a chat that opted in before the setting was turned off stays disarmed when it is turned on
-     * again, also by a write that only flips `allowShell` back to true (that keeps the off-save's fresh epoch). 0 (never set,
-     * or an `allowShell` written without the UI switch) keeps the gate closed.
-     */
-    allowShellEpoch: z.number().int().nonnegative().default(0),
   }).transform(({ enablePi, enableOmp, ...values }) => ({
     ...values,
     enablePi: enablePi ?? (enableOmp !== false),
@@ -59,28 +44,6 @@ export function isHarnessEnabled(
 ): boolean {
   return settingKey ? values[settingKey] !== false : true;
 }
-
-/** The enable epoch while the shell gate is open (setting on with a nonzero epoch), else null. On with epoch 0 is closed: the UI switch did not write it. */
-export function shellGateEpoch(values: { allowShell: boolean; allowShellEpoch: number }): number | null {
-  return values.allowShell && values.allowShellEpoch > 0 ? values.allowShellEpoch : null;
-}
-
-/** The shell gate as last read: an open epoch, `null` (read, and closed), or `"unknown"` (not read yet, or the read failed). */
-export type ShellGate = number | null | "unknown";
-
-/**
- * Notices the Mux screen can stop showing as a dialog. Host-scoped like the view setting, so every device on this host
- * shares the choice. `hideShellNotice`: the "new terminal opened, shell input is off" dialog was dismissed with "Don't show
- * this again"; the screen then shows the same text as a longer toast.
- */
-export const muxNoticeSettings = defineSettings({
-  id: "mux-overview-notices",
-  scope: "host",
-  version: 1,
-  schema: z.object({
-    hideShellNotice: z.boolean().default(false),
-  }),
-});
 
 /**
  * How the Mux screen orders its agents. Host-scoped (the SDK has no per-device store), so every device that opens this

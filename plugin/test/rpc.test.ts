@@ -128,23 +128,21 @@ it("workspace.create validates the path and creates once", async () => {
   expect(await call(muxWorkspaceCreateRpc, { cwd: join(dir, "proj"), label: "Custom" })).toMatchObject({ label: "Custom" });
 });
 
-it("workspace.create also returns the first pane, for binding a chat to it", async () => {
+it("workspace.create also returns the first pane, to open it as a terminal", async () => {
   fake.handle("workspace.create", (req, s) => s.end(JSON.stringify({ id: req.id, result: { type: "workspace_created", workspace: { workspace_id: "w9" }, tab: { tab_id: "t9" }, root_pane: { pane_id: "w9:p1", terminal_id: "tt", workspace_id: "w9", tab_id: "t9" } } }) + "\n"));
-  const { call } = setup({ checkDirectory: async (p) => p, shellEpoch: async () => 4 });
-  expect(await call(muxWorkspaceCreateRpc, { cwd: "/x" })).toMatchObject({ workspaceId: "w9", paneId: "w9:p1", terminalId: "tt", shellInput: true });
+  const { call } = setup({ checkDirectory: async (p) => p });
+  expect(await call(muxWorkspaceCreateRpc, { cwd: "/x" })).toMatchObject({ workspaceId: "w9", paneId: "w9:p1", terminalId: "tt" });
 });
 
 describe("mux.pane.create", () => {
   const reply = () => fake.handle("tab.create", (req, s) => s.end(JSON.stringify({ id: req.id, result: { type: "tab_created", tab: { tab_id: "tab7", workspace_id: "w1" }, root_pane: { pane_id: "w1:p7", terminal_id: "t-7", workspace_id: "w1", tab_id: "tab7", cwd: "/proj" } } }) + "\n"));
-  it("opens one new tab in the workspace, starts no program in it, and reports whether a chat may type into the shell", async () => {
+  it("opens one new tab in the workspace and starts no program in it", async () => {
     reply();
-    const open = setup({ shellEpoch: async () => 9 });
-    expect(await open.call(muxPaneCreateRpc, { workspaceId: "w1" })).toEqual({ workspaceId: "w1", tabId: "tab7", paneId: "w1:p7", terminalId: "t-7", cwd: "/proj", shellInput: true, attach: null });
+    const open = setup();
+    expect(await open.call(muxPaneCreateRpc, { workspaceId: "w1" })).toEqual({ workspaceId: "w1", tabId: "tab7", paneId: "w1:p7", terminalId: "t-7", cwd: "/proj", attach: null });
     const [req] = fake.requestsFor("tab.create");
     expect(req!.params).toEqual({ workspace_id: "w1", focus: false });
     for (const method of ["agent.start", "pane.run", "pane.send_text", "pane.split"]) expect(fake.requestsFor(method)).toHaveLength(0);
-    expect((await setup().call(muxPaneCreateRpc, { workspaceId: "w1" })).shellInput).toBe(false);
-    expect((await setup({ shellEpoch: async () => { throw new Error("unreadable"); } }).call(muxPaneCreateRpc, { workspaceId: "w1" })).shellInput).toBe(false);
   });
   it("propagates a readiness failure without asking the backend, and does not retry a backend error", async () => {
     await expect(setup({ connect: async () => { throw new Error("target down"); } }).call(muxPaneCreateRpc, { workspaceId: "w1" })).rejects.toThrow("target down");

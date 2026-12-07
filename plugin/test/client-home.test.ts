@@ -1,78 +1,47 @@
 import { describe, expect, it, vi } from "vitest";
-import { bindMuxChat, bindNewPane, createMuxChat, launchMuxAgent, openMuxTerminal } from "../client/actions.js";
+import { bindMuxChat, createMuxTerminal, launchMuxAgent, openMuxTerminal, openNewPane } from "../client/actions.js";
 import { availableLaunchAgents } from "../client/helpers.js";
 import { registerMuxHome } from "../client/home.js";
 import { createPaseoApi } from "@getpaseo/client";
 
-describe("createMuxChat", () => {
-  const pane = { label: "proj", paneId: "w9:p1", terminalId: "t-9", cwd: "/repo", shellInput: true };
-  it("opens a backend workspace and binds a chat to its pane; it never asks Paseo to launch the Pi provider", async () => {
-    // Exercise the real SDK: mocking workspace.agents.create hid its provider/model validation.
-    const createAgent = vi.fn(async () => ({ id: "chat-1" }));
-    const openProject = vi.fn(async () => ({ workspace: { id: "folder-workspace", workspaceDirectory: "/repo" } }));
-    const createWorkspace = vi.fn(async () => pane);
-    const ready = vi.fn(async () => ({ flushed: 0 }));
-    const paseo = createPaseoApi({ openProject, createAgent } as never);
-    try {
-      expect(await createMuxChat(paseo, ready, " /repo ", createWorkspace)).toEqual({ agentId: "chat-1", note: null });
-      expect(createWorkspace).toHaveBeenCalledExactlyOnceWith("/repo");
-      expect(createAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        config: expect.objectContaining({ provider: "mux-generic", providerOptions: { muxBind: { terminalId: "t-9", paneId: "w9:p1", allowShell: true } } }),
-      }));
-      expect(JSON.stringify(createAgent.mock.calls)).not.toContain("mux-pi");
-      expect(ready).toHaveBeenCalledExactlyOnceWith({ terminalId: "t-9" });
-    } finally { await paseo.dispose(); }
-  });
-  it("opens the pane but binds nothing while shell input is off, and says so", async () => {
-    const open = vi.fn();
-    const result = await createMuxChat({ workspaces: { open } } as never, async () => ({}), "/repo", async () => ({ ...pane, shellInput: false }));
-    expect(result.agentId).toBeNull();
-    expect(result.note).toMatch(/Opened a new terminal in proj/);
-    expect(open).not.toHaveBeenCalled();
-  });
-  it("opens the new pane as a Paseo terminal when shell input is off and the pane can be attached", async () => {
+describe("createMuxTerminal", () => {
+  const pane = { label: "proj", paneId: "w9:p1", terminalId: "t-9", cwd: "/repo" };
+  it("opens the new pane as a Paseo terminal and never creates a chat", async () => {
     const create = vi.fn(async () => ({}));
     const open = vi.fn(async () => ({ id: "paseo-ws", terminals: { create } }));
+    const createAgent = vi.fn();
     const attach = { command: "/bin/herdr", args: ["terminal", "attach", "t-9"] };
-    const result = await createMuxChat({ workspaces: { open } } as never, async () => ({}), "/repo", async () => ({ ...pane, shellInput: false, attach }));
+    const createWorkspace = vi.fn(async () => ({ ...pane, attach }));
+    const result = await createMuxTerminal({ workspaces: { open }, agents: { create: createAgent } } as never, " /repo ", createWorkspace);
     expect(result).toEqual({ agentId: null, workspaceId: "paseo-ws", note: null });
+    expect(createWorkspace).toHaveBeenCalledExactlyOnceWith("/repo");
     expect(open).toHaveBeenCalledExactlyOnceWith("/repo");
     expect(create).toHaveBeenCalledExactlyOnceWith({ name: "Terminal: proj", command: "/bin/herdr", args: ["terminal", "attach", "t-9"] });
+    expect(createAgent).not.toHaveBeenCalled();
   });
-  it("still prefers a bound chat when shell input is on, whatever the pane can attach", async () => {
-    const createAgent = vi.fn(async () => ({ id: "chat-5" }));
-    const openProject = vi.fn(async () => ({ workspace: { id: "w", workspaceDirectory: "/repo" } }));
-    const paseo = createPaseoApi({ openProject, createAgent } as never);
-    try {
-      const attach = { command: "/bin/herdr", args: ["terminal", "attach", "t-9"] };
-      expect(await createMuxChat(paseo, async () => ({}), "/repo", async () => ({ ...pane, attach }))).toEqual({ agentId: "chat-5", note: null });
-    } finally { await paseo.dispose(); }
-  });
-  it("names the settings path in the note when the pane can't be opened as a terminal either", async () => {
-    const result = await createMuxChat({} as never, async () => ({}), "/repo", async () => ({ ...pane, shellInput: false, attach: null }));
+  it("says where to find the pane when it can't be opened as a terminal", async () => {
+    const result = await createMuxTerminal({} as never, "/repo", async () => ({ ...pane, attach: null }));
     expect(result.agentId).toBeNull();
-    expect(result.note).toContain("Settings > Plugins > paseo-mux > Allow shell input");
+    expect(result.note).toMatch(/Opened a new terminal in proj/);
   });
   it("says so when the terminal can't be opened after the pane exists", async () => {
     const open = vi.fn(async () => { throw new Error("Folder unavailable"); });
     const attach = { command: "/bin/herdr", args: [] };
-    await expect(createMuxChat({ workspaces: { open } } as never, async () => ({}), "/repo", async () => ({ ...pane, shellInput: false, attach }))).rejects.toThrow(/Opened a new terminal in proj, but couldn't open it here: Folder unavailable/);
+    await expect(createMuxTerminal({ workspaces: { open } } as never, "/repo", async () => ({ ...pane, attach }))).rejects.toThrow(/Opened a new terminal in proj, but couldn't open it here: Folder unavailable/);
   });
   it("resolves a ~ folder through the daemon and passes the absolute path on", async () => {
     const resolve = vi.fn(async () => "/home/me/proj");
-    const createWorkspace = vi.fn(async () => ({ ...pane, shellInput: false }));
-    await createMuxChat({} as never, async () => ({}), " ~/proj ", createWorkspace, resolve);
+    const createWorkspace = vi.fn(async () => ({ ...pane, attach: null }));
+    await createMuxTerminal({} as never, " ~/proj ", createWorkspace, resolve);
     expect(resolve).toHaveBeenCalledWith("~/proj");
     expect(createWorkspace).toHaveBeenCalledExactlyOnceWith("/home/me/proj");
-    await expect(createMuxChat({} as never, async () => ({}), "~/x", createWorkspace, async () => null)).rejects.toThrow("absolute");
+    await expect(createMuxTerminal({} as never, "~/x", createWorkspace, async () => null)).rejects.toThrow("absolute");
     expect(createWorkspace).toHaveBeenCalledTimes(1);
   });
-  it("refuses an empty folder before creating anything, and explains a failed attach after the pane exists", async () => {
+  it("refuses an empty folder before creating anything", async () => {
     const createWorkspace = vi.fn(async () => pane);
-    await expect(createMuxChat({} as never, async () => ({}), "  ", createWorkspace)).rejects.toThrow("Enter a folder path");
+    await expect(createMuxTerminal({} as never, "  ", createWorkspace)).rejects.toThrow("Enter a folder path");
     expect(createWorkspace).not.toHaveBeenCalled();
-    const open = vi.fn(async () => { throw new Error("Folder unavailable"); });
-    await expect(createMuxChat({ workspaces: { open } } as never, async () => ({}), "/gone", createWorkspace)).rejects.toThrow(/Opened a new terminal in proj, but couldn't attach a chat to it: Folder unavailable/);
   });
 });
 
@@ -92,17 +61,14 @@ describe("openMuxTerminal", () => {
   });
 });
 
-describe("bindNewPane", () => {
-  it("falls back to the workspace folder when the backend reports none for the pane, and binds nothing without any folder", async () => {
-    const createAgent = vi.fn(async () => ({ id: "chat-7" }));
-    const openProject = vi.fn(async () => ({ workspace: { id: "ws", workspaceDirectory: "/ws" } }));
-    const paseo = createPaseoApi({ openProject, createAgent } as never);
-    try {
-      const fresh = { terminalId: "t", paneId: "p", cwd: null, shellInput: true };
-      expect(await bindNewPane(paseo, async () => ({}), fresh, "/ws", "api")).toEqual({ agentId: "chat-7", note: null });
-      expect(openProject).toHaveBeenCalledExactlyOnceWith("/ws", undefined);
-      expect((await bindNewPane(paseo, async () => ({}), fresh, null, "api")).agentId).toBeNull();
-    } finally { await paseo.dispose(); }
+describe("openNewPane", () => {
+  it("falls back to the workspace folder when the backend reports none for the pane, and opens nothing without any folder", async () => {
+    const create = vi.fn(async () => ({}));
+    const open = vi.fn(async () => ({ id: "ws", terminals: { create } }));
+    const fresh = { terminalId: "tmux:%3", paneId: "p", cwd: null };
+    expect(await openNewPane({ workspaces: { open } } as never, fresh, "/ws", "api")).toEqual({ agentId: null, workspaceId: "ws", note: null });
+    expect(open).toHaveBeenCalledExactlyOnceWith("/ws");
+    expect((await openNewPane({ workspaces: { open } } as never, fresh, null, "api")).note).toMatch(/Opened a new terminal in api/);
   });
 });
 
@@ -172,17 +138,6 @@ describe("bindMuxChat", () => {
       }));
       expect(ready).toHaveBeenCalledExactlyOnceWith({ terminalId: "term-1" });
       expect(ready.mock.invocationCallOrder[0]).toBeGreaterThan(createAgent.mock.invocationCallOrder[0]);
-    } finally { await paseo.dispose(); }
-  });
-
-  it("binds a pane with no agent as shell input", async () => {
-    const createAgent = vi.fn(async () => ({ id: "chat-4" }));
-    const paseo = createPaseoApi({ openProject: async () => ({ workspace: { id: "w", workspaceDirectory: "/repo" } }), createAgent } as never);
-    try {
-      await bindMuxChat(paseo, async () => ({}), { ...agent, provider: "mux-generic", plain: true }, "zsh");
-      expect(createAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        config: expect.objectContaining({ providerOptions: { muxBind: { terminalId: "term-1", paneId: "w1:p2", allowShell: true } } }),
-      }));
     } finally { await paseo.dispose(); }
   });
 
