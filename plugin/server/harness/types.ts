@@ -5,7 +5,7 @@ import type { HarnessSettingKey } from "../../shared/settings.js";
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
 
 /**
- * How a session learns that a native turn ended: by reading the transcript, from Herdr's agent status alone, or
+ * How a session learns that a native turn ended: by reading the transcript, from the backend's agent status alone, or
  * (a shell binding only) from the pane's foreground process: working while a child holds the foreground, ended
  * when the foreground returns to the shell. "process" is never an adapter's own `turnEvidence`; a session switches to it
  * for a binding whose occupant is an opted-in shell.
@@ -19,10 +19,10 @@ export type ImagePasteMode = "bracketed-line" | "bracketed-each" | "text";
 export type BindingMode = "native-ref" | "pane";
 
 /**
- * When Herdr populates `agent_session` for a `native-ref` adapter:
+ * When the backend populates `agent_session` for a `native-ref` adapter:
  * - `"immediate"` (default): `agent_session` is expected at open; a missing ref freezes the chat.
  * - `"lazy"`: `agent_session` may initially be `null` (e.g. a hook that fires on the first prompt turn). The session
- *   stays active using Herdr status evidence until the first non-null `agent_session` arrives on the bound terminal,
+ *   stays active using the backend status evidence until the first non-null `agent_session` arrives on the bound terminal,
  *   adopts and persists it once, attaches the transcript reader, and freezes on any later session change.
  */
 export type SessionRefTiming = "immediate" | "lazy";
@@ -60,19 +60,19 @@ export interface TranscriptRead {
 /** Pure line folder used by `TranscriptSummaryCache` to summarize a harness's JSONL format. */
 export type TranscriptLineFolder = (previous: TranscriptSummary, lines: Iterable<string>) => TranscriptSummary;
 
-/** One Herdr request on a pinned connection/daemon (the session deps' `request`). */
+/** One the backend request on a pinned connection/daemon (the session deps' `request`). */
 export type { BackendRequestFn } from "../backend/pane-backend.js";
 import type { BackendRequestFn } from "../backend/pane-backend.js";
 
 /**
- * Per-session pinned view of one Herdr pane. Never another daemon's: `request` is the connection the session
+ * Per-session pinned view of one backend pane. Never another daemon's: `request` is the connection the session
  * opened, and `signal` covers the session lifetime (or a discovery-scoped snapshot).
  */
 export interface PaneObservation {
   readonly terminalId: string;
   /** Current pane id; follows pane moves. */
   paneId(): string | null;
-  /** The session's pinned Herdr request. */
+  /** The session's pinned backend request. */
   request: BackendRequestFn;
   /** Session lifetime (or a discovery-scoped one). */
   readonly signal: AbortSignal;
@@ -257,7 +257,7 @@ export interface ShellSupport {
    */
   isShell(process: { name: string }): boolean;
   /**
-   * Every pid in process group `pgid`, from a source that sees what Herdr's foreground list can hide (macOS omits root and
+   * Every pid in process group `pgid`, from a source that sees what the backend's foreground list can hide (macOS omits root and
    * setuid processes). Rejects when it cannot tell; the caller then treats the shell as not idle.
    */
   groupMembers(pgid: number): Promise<number[]>;
@@ -284,7 +284,7 @@ export interface InputTarget {
   pid: number;
   /** Null only when the adapter's binding mode is "pane". */
   ref: AgentSessionRef | null;
-  /** Herdr's `agent` kind for the bound pane as last validated (null = none detected). */
+  /** The backend's `agent` kind for the bound pane as last validated (null = none detected). */
   agentKind?: string | null;
   /** Present for pane-bound sessions; process info as last validated. */
   pane?: { paneId: string; terminalId: string; process: PaneProcessInfo };
@@ -300,22 +300,22 @@ export interface PromptDeliveryContext {
 
 /** How to start a new agent of this harness; absent = the harness is import/bind only. */
 export interface LaunchSpec {
-  /** Herdr `agent.start` kind; distinct from the adapter id, which owns persistence. */
+  /** The backend `agent.start` kind; distinct from the adapter id, which owns persistence. */
   readonly kind: string;
   args(config: ProviderSessionConfig): string[];
 }
 export interface HarnessAdapter {
-  /** Persistence owner and `herdr-<id>` provider prefix (unchanged). */
+  /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;
   /** Plugin setting key that enables/disables new work for this adapter; absent = always enabled. */
   readonly settingKey?: HarnessSettingKey;
   /** Plugin-directory-relative path to a self-contained SVG; Paseo shows it beside this harness's chats and import rows. */
   readonly icon?: string;
-  /** Herdr `agent` values this adapter claims for new work; "any" = the fallback adapter. */
+  /** The backend `agent` values this adapter claims for new work; "any" = the fallback adapter. */
   readonly nativeKinds: readonly string[] | "any";
-  /** Herdr integration this adapter requires; null = no integration required. */
-  readonly herdrIntegration: string | null;
+  /** The backend integration this adapter requires; null = no integration required. */
+  readonly muxIntegration: string | null;
   /** Launch description; absent = import/bind only. */
   readonly launch?: LaunchSpec;
   /** How sessions bind to their agent: a native session ref, or the pane itself. */
@@ -340,7 +340,7 @@ export interface HarnessAdapter {
   submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: PromptDeliveryContext): Promise<PromptDelivery>;
   readonly interruptKeys: readonly string[];
   /**
-   * Optional: keys that stop a turn of a pane whose Herdr `agent` kind is `kind`, for an adapter that serves several
+   * Optional: keys that stop a turn of a pane whose backend `agent` kind is `kind`, for an adapter that serves several
    * kinds. Absent = `interruptKeys`. An empty list means Stop is refused for that kind (no key is sent).
    */
   interruptKeysFor?(kind: string | null | undefined): readonly string[];

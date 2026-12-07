@@ -56,7 +56,7 @@ describe("codexAdapter", () => {
     expect(codexAdapter.label).toBe("Codex");
     expect(codexAdapter.settingKey).toBe("enableCodex");
     expect(codexAdapter.nativeKinds).toEqual(["codex"]);
-    expect(codexAdapter.herdrIntegration).toBe("codex");
+    expect(codexAdapter.muxIntegration).toBe("codex");
     expect(codexAdapter.binding).toBe("native-ref");
     expect(codexAdapter.sessionRefTiming).toBe("lazy");
     expect(codexAdapter.turnEvidence).toBe("transcript");
@@ -91,7 +91,7 @@ describe("codexAdapter", () => {
     expect(isCodexProcess(proc([{ pid: 999, name: "codex", argv0: "codex", argv: ["codex"] }]))).toBe(false);
   });
 
-  it("submits prompts via Herdr agent.prompt and classifies accepted, rejected, and uncertain replies", async () => {
+  it("submits prompts via the backend agent.prompt and classifies accepted, rejected, and uncertain replies", async () => {
     const ref = { kind: "id" as const, value: "01a236f5-d757-7942-b0d8-da27ca53d755" };
     const target = {
       pid: 200,
@@ -113,7 +113,7 @@ describe("codexAdapter", () => {
     expect(accepted).toEqual({ type: "accepted" });
     expect(calls).toEqual([{ method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } }]);
 
-    // Definite Herdr pre-write rejection (e.g. blocked on approval)
+    // Definite the backend pre-write rejection (e.g. blocked on approval)
     const rejected = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
       request: async () => {
@@ -137,7 +137,7 @@ describe("codexAdapter", () => {
     expect(lazyAccepted).toEqual({ type: "accepted" });
   });
 
-  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock Herdr", async () => {
+  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock the backend", async () => {
     const events: ProviderEvent[] = [];
     const sent: { method: string; params?: Record<string, unknown> }[] = [];
     let currentAgent = sampleAgent({ agent_status: "idle", agent_session: null });
@@ -202,7 +202,7 @@ describe("codexAdapter", () => {
   });
 
   it("discovers built-in Codex commands plus local prompts and skills while rejecting symlinks", async () => {
-    const root = await mkdtemp(join(tmpdir(), "paseo4herdr-codex-cmds-"));
+    const root = await mkdtemp(join(tmpdir(), "paseo-mux-codex-cmds-"));
     tempDirs.push(root);
     const codexDir = join(root, "codex-home");
     const repoDir = join(root, "repo");

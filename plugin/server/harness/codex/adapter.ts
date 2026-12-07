@@ -118,7 +118,7 @@ export const codexAdapter: HarnessAdapter = {
   label: "Codex",
   settingKey: "enableCodex",
   nativeKinds: ["codex"],
-  herdrIntegration: "codex",
+  muxIntegration: "codex",
   binding: "native-ref",
   sessionRefTiming: "lazy",
   turnEvidence: "transcript",

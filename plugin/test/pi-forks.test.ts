@@ -33,7 +33,7 @@ async function session(path: string, id: string, parentSession?: string) {
   return path;
 }
 function official(path: string) {
-  return { kind: "path" as const, source: "herdr:pi", agent: "pi", value: path };
+  return { kind: "path" as const, source: "tmux:pi", agent: "pi", value: path };
 }
 
 describe("Pi profile and session resolution", () => {
@@ -67,7 +67,7 @@ describe("Pi profile and session resolution", () => {
     const path = await session(join(otherRoot, "mismatched-name.jsonl"), parentId);
     expect(await resolvePiSession(official(path), context)).toEqual({ path, nativeSessionKey: path });
     expect(await resolvePiSession(official(`${otherRoot}/./mismatched-name.jsonl`), context)).toMatchObject({ path });
-    expect(await resolvePiSession({ ...official(path), source: "herdr:other" }, context)).toBeNull();
+    expect(await resolvePiSession({ ...official(path), source: "tmux:other" }, context)).toBeNull();
     expect(await resolvePiSession({ ...official(path), agent: "other" }, context)).toBeNull();
     expect(await resolvePiSession(official(`${otherRoot}/../externally-configured/mismatched-name.jsonl`), context)).toBeNull();
     expect(await resolvePiSession(official("mismatched-name.jsonl"), context)).toBeNull();
@@ -92,7 +92,7 @@ describe("Pi profile and session resolution", () => {
     await session(join(configured, `timestamp_${parentId}.jsonl`), childId);
     await symlink(join(profile, "sessions"), join(otherCwd, "--cycle--"));
     await symlink(path, join(configured, "linked.jsonl"));
-    const ref = { kind: "id" as const, value: parentId, source: "herdr:pi", agent: "pi" };
+    const ref = { kind: "id" as const, value: parentId, source: "tmux:pi", agent: "pi" };
     expect(await resolvePiSession(ref, context)).toEqual({ path, nativeSessionKey: parentId, expectedSessionId: parentId });
     expect(await resolvePiSession({ ...ref, value: parentId.slice(0, 8) }, context)).toBeNull();
     expect(await resolvePiSession(ref, { ...context, signal: AbortSignal.abort() })).toBeNull();
@@ -160,7 +160,7 @@ describe("Pi fork detection", () => {
       agents: [
         { agent: "pi", agent_session: official(child) },
         { agent: "pi", agent_session: official(arbitrary) },
-        { agent: "pi", agent_session: { ...official(spoofed), source: "herdr:other" } },
+        { agent: "pi", agent_session: { ...official(spoofed), source: "tmux:other" } },
       ],
     }));
     const locator = await piAdapter.resolveTranscript(official(parent), {
@@ -173,7 +173,7 @@ describe("Pi fork detection", () => {
   });
 
   it("advertises configuration but no approvals, and refuses input without a companion", async () => {
-    vi.stubEnv("PI_CODING_AGENT_DIR", "/nonexistent/paseo4herdr-pi");
+    vi.stubEnv("PI_CODING_AGENT_DIR", "/nonexistent/paseo-mux-pi");
     expect(piAdapter).toMatchObject({ id: "pi", label: "Pi", nativeKinds: ["pi"], interruptKeys: [] });
     expect(piAdapter.matches({ agent: "pi" })).toBe(true);
     expect(piAdapter.matches({ agent: "other" })).toBe(false);

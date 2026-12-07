@@ -8,7 +8,7 @@ import { cacheColdAtMs } from "./time.js";
  */
 
 export type SortField =
-  | "herdr" | "lastActivity" | "stateChanged" | "cacheCold" | "sessionStarted" | "status" | "title" | "harness" | "model"
+  | "order" | "lastActivity" | "stateChanged" | "cacheCold" | "sessionStarted" | "status" | "title" | "harness" | "model"
   | "workspace" | "tab" | "pane" | "folder" | "hasChat" | "inputReady" | "duplicates";
 export type SortDir = "asc" | "desc";
 type FieldKind = "order" | "time" | "cache" | "status" | "text" | "number" | "flag";
@@ -16,7 +16,7 @@ type FieldKind = "order" | "time" | "cache" | "status" | "text" | "number" | "fl
 interface FieldInfo { label: string; kind: FieldKind }
 
 export const SORT_FIELDS: Record<SortField, FieldInfo> = {
-  herdr: { label: "Herdr order", kind: "order" },
+  order: { label: "Backend order", kind: "order" },
   lastActivity: { label: "Last activity", kind: "time" },
   stateChanged: { label: "State changed", kind: "time" },
   cacheCold: { label: "Cache cold at", kind: "cache" },
@@ -64,9 +64,9 @@ export function dirLabel(field: SortField, dir: SortDir): string {
 }
 
 export interface SortView { field: SortField; dir: SortDir; grouped: boolean }
-export const DEFAULT_VIEW: SortView = { field: "herdr", dir: "asc", grouped: true };
+export const DEFAULT_VIEW: SortView = { field: "order", dir: "asc", grouped: true };
 
-/** A stored or partial view made whole: an unknown field falls back to Herdr order, a missing direction to the field's default. */
+/** A stored or partial view made whole: an unknown field falls back to the backend order, a missing direction to the field's default. */
 export function normalizeView(raw: { field?: unknown; dir?: unknown; grouped?: unknown } | null | undefined): SortView {
   const field = isSortField(raw?.field) ? raw.field : DEFAULT_VIEW.field;
   const dir = raw?.dir === "asc" || raw?.dir === "desc" ? raw.dir : defaultDir(field);
@@ -98,7 +98,7 @@ export function flattenOverview(workspaces: readonly OverviewWorkspace[]): FlatA
   }))));
 }
 
-/** Herdr's own order: workspace, tab, pane number (unknown pane numbers last), then terminal id for a stable tie. */
+/** The backend's own order: workspace, tab, pane number (unknown pane numbers last), then terminal id for a stable tie. */
 export function compareMuxOrder(a: FlatAgent, b: FlatAgent): number {
   return a.workspace.number - b.workspace.number
     || a.tab.number - b.tab.number
@@ -113,11 +113,11 @@ const time = (iso: string | null): number | null => {
 };
 const text = (value: string | null | undefined): string | null => (value ? value.toLowerCase() : null);
 
-/** The value a field sorts on; null = unknown, which sorts last in both directions. `herdr` has no value. */
+/** The value a field sorts on; null = unknown, which sorts last in both directions. `order` has no value. */
 export function sortValue(field: SortField, item: FlatAgent): number | string | null {
   const { agent } = item;
   switch (field) {
-    case "herdr": return null;
+    case "order": return null;
     case "lastActivity": return time(agent.lastActivityAt);
     case "stateChanged": return time(agent.stateChangedAt);
     // A working agent is using its cache (the row says so), so it has no cold-at to rank.
@@ -138,10 +138,10 @@ export function sortValue(field: SortField, item: FlatAgent): number | string | 
   }
 }
 
-/** Comparator for a field and direction. Unknown values sort last whichever way it points; ties fall back to Herdr order. */
+/** Comparator for a field and direction. Unknown values sort last whichever way it points; ties fall back to the backend order. */
 export function comparator(field: SortField, dir: SortDir): (a: FlatAgent, b: FlatAgent) => number {
   const sign = dir === "asc" ? 1 : -1;
-  if (field === "herdr") return (a, b) => sign * compareMuxOrder(a, b);
+  if (field === "order") return (a, b) => sign * compareMuxOrder(a, b);
   return (a, b) => {
     const x = sortValue(field, a);
     const y = sortValue(field, b);

@@ -4,14 +4,14 @@ import { usePaseo, useRpc, useSettings, type PluginScreenProps } from "@getpaseo
 import { Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  herdrAgentRestartRpc,
-  herdrChatReadyRpc,
-  herdrDuplicatesArchiveRpc,
-  herdrFoldersSuggestRpc,
-  herdrOverviewRpc,
-  herdrPaneCreateRpc,
-  herdrQuotaRefreshAgyRpc,
-  herdrWorkspaceCreateRpc,
+  muxAgentRestartRpc,
+  muxChatReadyRpc,
+  muxDuplicatesArchiveRpc,
+  muxFoldersSuggestRpc,
+  muxOverviewRpc,
+  muxPaneCreateRpc,
+  muxQuotaRefreshAgyRpc,
+  muxWorkspaceCreateRpc,
   type OverviewAgent,
 } from "../shared/rpc.js";
 import {
@@ -55,7 +55,7 @@ import {
   type PickerKind,
 } from "./helpers.js";
 import { agentPlace } from "../shared/labels.js";
-import { herdrDensitySettings, herdrNoticeSettings, herdrSettings, herdrViewSettings } from "../shared/settings.js";
+import { muxDensitySettings, muxNoticeSettings, muxSettings, muxViewSettings } from "../shared/settings.js";
 import {
   DEFAULT_VIEW,
   SORT_FIELD_IDS,
@@ -73,7 +73,7 @@ import {
 } from "./sort.js";
 import { clockSkewMs, classifyCache, tickIntervalMs } from "./time.js";
 import { detailLines, rowTexts, type DetailLine } from "./row.js";
-import { bindHerdrChat, bindNewPane, createHerdrChat, launchMuxAgent, openMuxTerminal, type NewAgentResult, type NewPane } from "./actions.js";
+import { bindMuxChat, bindNewPane, createMuxChat, launchMuxAgent, openMuxTerminal, type NewAgentResult, type NewPane } from "./actions.js";
 import { FolderField } from "./folder-field.js";
 
 type Theme = PluginScreenProps["theme"];
@@ -230,7 +230,7 @@ function StatusBadge({ agent, compact, theme, plainText }: { agent: OverviewAgen
 function RestartSheet({ agent, label, open, onOpenChange, onRestarted, styles }: {
   agent: OverviewAgent; label: string; open: boolean; onOpenChange(open: boolean): void; onRestarted(): void | Promise<void>; styles: Styles;
 }) {
-  const restart = useRpc(herdrAgentRestartRpc);
+  const restart = useRpc(muxAgentRestartRpc);
   const toast = useToast();
   const mutation = useMutation({
     mutationFn: () => restart({ terminalId: agent.terminalId, paneId: agent.paneId }),
@@ -249,7 +249,7 @@ function RestartSheet({ agent, label, open, onOpenChange, onRestarted, styles }:
     <Modal title={`Restart ${label}?`} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
         <Text style={styles.text}>
-          {agent.harness ?? "The agent"} quits and resumes this same conversation in the same Herdr pane, which takes a few seconds. It then loads the input companion, so you can type here.
+          {agent.harness ?? "The agent"} quits and resumes this same conversation in the same backend pane, which takes a few seconds. It then loads the input companion, so you can type here.
         </Text>
         <Text style={styles.muted}>Anything typed in its terminal but not sent is lost.</Text>
         <View style={styles.row}>
@@ -273,7 +273,7 @@ interface ShellControl {
 
 /**
  * One line saying what shell input is, the action that turns it on, and the plain-text route to the same switch. The action
- * writes the same `Allow shell input` plugin setting as Settings > Plugins > herdr-harness; nothing flips it silently.
+ * writes the same `Allow shell input` plugin setting as Settings > Plugins > mux-harness; nothing flips it silently.
  */
 function ShellInputAction({ shell, styles }: { shell: ShellControl; styles: Styles }) {
   return (
@@ -317,7 +317,7 @@ function RowDetails({ lines, attachCommand, compact, styles }: { lines: DetailLi
   );
 }
 
-/** Opens a Herdr or tmux pane as a Paseo terminal and goes there. Shared by the row buttons, the terminal picker and the agent rows' "Open in terminal". */
+/** Opens a backend pane as a Paseo terminal and goes there. Shared by the row buttons, the terminal picker and the agent rows' "Open in terminal". */
 function useOpenTerminal(navigation: Navigation) {
   const paseo = usePaseo();
   return useMutation({
@@ -330,14 +330,14 @@ function useOpenTerminal(navigation: Navigation) {
 }
 
 /**
- * Opens a Herdr agent's Paseo chat; an agent with none gets a chat bound to the running process (no new process) and then
+ * Opens a backend agent's Paseo chat; an agent with none gets a chat bound to the running process (no new process) and then
  * opens it. Shared by the row button and the agent picker.
  */
 function useOpenAgent(navigation: Navigation, onChanged: () => void) {
   const paseo = usePaseo();
-  const ready = useRpc(herdrChatReadyRpc);
+  const ready = useRpc(muxChatReadyRpc);
   const link = useMutation({
-    mutationFn: ({ agent, label }: { agent: OverviewAgent; label: string }) => bindHerdrChat(paseo, ready, agent, label),
+    mutationFn: ({ agent, label }: { agent: OverviewAgent; label: string }) => bindMuxChat(paseo, ready, agent, label),
     onSuccess: (agentId) => {
       onChanged();
       navigation?.openAgent({ agentId });
@@ -352,7 +352,7 @@ function useOpenAgent(navigation: Navigation, onChanged: () => void) {
 }
 
 /**
- * One live Herdr pane: an agent or a plain terminal. Compact view (the default) keeps each row short: status badge, names,
+ * One live backend pane: an agent or a plain terminal. Compact view (the default) keeps each row short: status badge, names,
  * one time fact and the main button. Expanded view adds all facts, raw ids, the attach command, secondary buttons, restart
  * and duplicate archiving. Tapping the text of an agent row opens its chat. Memoised: the screen's clock tick re-renders
  * every row, and a row repaints only when the text it shows changed (`place`, `times`, `alert`, `speech` are plain values).
@@ -370,8 +370,8 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
   const place = agentPlace(agent.harness ?? agent.kind, agent.paneId);
   const readOnly = agent.inputReady === false;
   const idle = agent.status === "idle" || agent.status === "done";
-  const fetchOverview = useRpc(herdrOverviewRpc);
-  const ready = useRpc(herdrChatReadyRpc);
+  const fetchOverview = useRpc(muxOverviewRpc);
+  const ready = useRpc(muxChatReadyRpc);
   const { link, open } = useOpenAgent(navigation, onChanged);
   const terminal = useOpenTerminal(navigation);
   // Built from the clock when expanded: the facts and their absolute times don't tick.
@@ -394,7 +394,7 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
     onChanged();
     if (!paseoAgentId || !navigation) return;
     try {
-      const fresh = await bindHerdrChat(paseo, ready, agent, label);
+      const fresh = await bindMuxChat(paseo, ready, agent, label);
       await paseo.agents.ref(paseoAgentId).archive().catch(() => undefined);
       navigation.openAgent({ agentId: fresh });
     } catch (error) {
@@ -403,10 +403,10 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
   }, [onChanged, paseoAgentId, navigation, paseo, ready, agent, label, toast]);
   // Extra chats bound to this terminal make "tap an agent" ambiguous; the row's own chat is never archived.
   const duplicates = duplicateChatsToArchive(agent);
-  const archiveOnServer = useRpc(herdrDuplicatesArchiveRpc);
+  const archiveOnServer = useRpc(muxDuplicatesArchiveRpc);
   const archiveDuplicates = useMutation({
     // The row is up to one refetch old: archive only what a fresh overview still lists as duplicates of the same owner.
-    // The fresh check never starts Herdr, and a degraded answer (Herdr down, chat list unavailable) archives nothing.
+    // The fresh check never starts the backend, and a degraded answer (the backend down, chat list unavailable) archives nothing.
     // The server then re-reads the owner just before archiving (compare-and-archive), which closes most of the
     // window between this check and the archive calls; a daemon without that RPC fails the tap and archives nothing.
     mutationFn: async () => {
@@ -448,7 +448,7 @@ const AgentRow = memo(function AgentRow({ item, place: placeLine, pin, times, al
         <StatusBadge agent={agent} compact={compact && titleName !== null} theme={theme} plainText={plainTitle?.state} />
         {titleName !== null ? <Text style={styles.text} numberOfLines={1}>{titleName}</Text> : null}
         {showHarnessBadge ? <Text style={styles.muted}>{agent.harness}</Text> : null}
-        {backendOf(agent) !== "herdr" ? <Text style={styles.muted}>{`[${backendLabel(backendOf(agent))}]`}</Text> : null}
+        {backendOf(agent) ? <Text style={styles.muted}>{`[${backendLabel(backendOf(agent))}]`}</Text> : null}
       </View>
       {/* react-native-web turns middle truncation into end truncation, so the pane number sits outside the shortened text. */}
       <View style={styles.placeLine}>
@@ -545,9 +545,9 @@ function NewChatForm({
   onNotice(note: string): void;
 }) {
   const paseo = usePaseo();
-  const suggest = useRpc(herdrFoldersSuggestRpc);
-  const ready = useRpc(herdrChatReadyRpc);
-  const createWorkspace = useRpc(herdrWorkspaceCreateRpc);
+  const suggest = useRpc(muxFoldersSuggestRpc);
+  const ready = useRpc(muxChatReadyRpc);
+  const createWorkspace = useRpc(muxWorkspaceCreateRpc);
   const [cwd, setCwd] = useState("");
   const [selected, setSelected] = useState<string>(() => launchAgents[0]?.provider ?? TERMINAL_LAUNCH_ID);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -563,13 +563,13 @@ function NewChatForm({
       if (!isTerminal && activeChoice) {
         return launchMuxAgent(paseo, cwd, activeChoice.provider, { resolve: resolveHome });
       }
-      return createHerdrChat(
+      return createMuxChat(
         paseo,
         ready,
         cwd,
         async (folder) => {
           const created = await createWorkspace({ cwd: folder });
-          if (!created.paneId || !created.terminalId) throw new Error("This Paseo daemon runs an older Herdr plugin; update it to start a chat from a folder.");
+          if (!created.paneId || !created.terminalId) throw new Error("This Paseo daemon runs an older Mux plugin; update it to start a chat from a folder.");
           return { label: created.label, paneId: created.paneId, terminalId: created.terminalId, cwd: created.cwd, shellInput: created.shellInput ?? false, attach: created.attach ?? null };
         },
         resolveHome,
@@ -741,7 +741,7 @@ function WorkspaceCard({
 
 /**
  * "New agent in this workspace": offers a picker of enabled AI agents (launched in the workspace folder via Paseo's
- * native create path) as well as a plain shell tab (`herdr.pane.create`).
+ * native create path) as well as a plain shell tab (`mux.pane.create`).
  */
 function NewAgentInWorkspaceButton({
   workspace,
@@ -759,8 +759,8 @@ function NewAgentInWorkspaceButton({
   onNotice(note: string): void;
 }) {
   const paseo = usePaseo();
-  const createPane = useRpc(herdrPaneCreateRpc);
-  const ready = useRpc(herdrChatReadyRpc);
+  const createPane = useRpc(muxPaneCreateRpc);
+  const ready = useRpc(muxChatReadyRpc);
   const title = workspaceText(workspace);
   const [open, setOpen] = useState(false);
   const mutation = useMutation({
@@ -821,7 +821,7 @@ function useView(): {
   showShells: boolean;
   setShowShells: (next: boolean) => void;
 } {
-  const settings = useSettings(herdrViewSettings);
+  const settings = useSettings(muxViewSettings);
   const [local, setLocal] = useState<(SortView & { showShells: boolean }) | null>(null);
   const { status, save, reload } = settings;
   const ready = status === "ready" ? settings : null;
@@ -880,7 +880,7 @@ function useView(): {
  * written, else in memory for this session. Serialises saves against the setting's revision, like {@link useView}.
  */
 function useExpanded(): [boolean, (next: boolean) => void] {
-  const settings = useSettings(herdrDensitySettings);
+  const settings = useSettings(muxDensitySettings);
   const toast = useToast();
   const [local, setLocal] = useState<boolean | null>(null);
   const { status, save, reload } = settings;
@@ -965,7 +965,7 @@ function useTick(intervalMs: number): number {
 }
 
 /**
- * The "Open existing agent" and "Open existing terminal" pickers. Both list Herdr's own panes (from the overview), never Paseo's
+ * The "Open existing agent" and "Open existing terminal" pickers. Both list the backend's own panes (from the overview), never Paseo's
  * chats or workspaces: the agent picker only panes with a detected agent, the terminal picker only panes with none. Both filter
  * on the workspace, tab and pane names as well as the title, program and folder.
  */
@@ -1019,7 +1019,7 @@ function MuxPicker({ kind, items, open, onOpenChange, navigation, onChanged, the
             >
               <Text style={styles.text} numberOfLines={1}>{label}</Text>
               <Text style={styles.muted} numberOfLines={1}>{pickerPlace(item)}</Text>
-              <Text style={styles.muted} numberOfLines={1}>{unavailable ? `Can't be opened from here (${isAgent ? "no Paseo provider or folder" : "herdr command or folder not found"})` : sub}</Text>
+              <Text style={styles.muted} numberOfLines={1}>{unavailable ? `Can't be opened from here (${isAgent ? "no Paseo provider or folder" : "attach command or folder not found"})` : sub}</Text>
             </Pressable>
           );
         })}
@@ -1031,7 +1031,7 @@ function MuxPicker({ kind, items, open, onOpenChange, navigation, onChanged, the
 }
 
 /**
- * Said when a new Herdr pane was opened but could not be shown as a terminal or a chat. A dialog with OK and "Don't show this
+ * Said when a new backend pane was opened but could not be shown as a terminal or a chat. A dialog with OK and "Don't show this
  * again"; once the latter is chosen the screen shows the same text as a toast three times as long.
  */
 function ShellNoticeModal({ note, onClose, onNever, shell, styles }: {
@@ -1120,7 +1120,7 @@ function SortBar({ view, onChange, expanded, onToggleExpanded, showShells, shell
 }
 
 function NewWorkspaceForm({ styles, theme, onCreated }: { styles: Styles; theme: Theme; onCreated(): void }) {
-  const create = useRpc(herdrWorkspaceCreateRpc);
+  const create = useRpc(muxWorkspaceCreateRpc);
   const [cwd, setCwd] = useState("");
   const [label, setLabel] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
@@ -1175,10 +1175,10 @@ function NewWorkspaceForm({ styles, theme, onCreated }: { styles: Styles; theme:
 
 /**
  * "Turn on shell input" for the rows and the new-terminal dialog. It writes the same plugin setting as Settings > Plugins >
- * herdr-harness > Allow shell input (through the same helper, so the enable epoch moves too); it is only ever called by a tap.
+ * mux-harness > Allow shell input (through the same helper, so the enable epoch moves too); it is only ever called by a tap.
  */
 function useShellControl(onChanged: () => void): ShellControl {
-  const settings = useSettings(herdrSettings);
+  const settings = useSettings(muxSettings);
   const latest = useRef(settings);
   latest.current = settings;
   const [state, setState] = useState<{ pending: boolean; error: string | null }>({ pending: false, error: null });
@@ -1199,7 +1199,7 @@ function useShellControl(onChanged: () => void): ShellControl {
 }
 
 function RefreshAgyQuotaButton({ styles }: { styles: Styles }) {
-  const refreshQuota = useRpc(herdrQuotaRefreshAgyRpc);
+  const refreshQuota = useRpc(muxQuotaRefreshAgyRpc);
   const mutation = useMutation({
     mutationFn: () => refreshQuota({}),
   });
@@ -1229,7 +1229,7 @@ function RefreshAgyQuotaButton({ styles }: { styles: Styles }) {
 
 export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenProps) {
   const styles = useStyles(theme, layout.compact);
-  const fetchOverview = useRpc(herdrOverviewRpc);
+  const fetchOverview = useRpc(muxOverviewRpc);
   const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: OVERVIEW_QUERY_KEY,
@@ -1254,7 +1254,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
   const toast = useToast();
   const shell = useShellControl(refresh);
   const [notice, setNotice] = useState<string | null>(null);
-  const notices = useSettings(herdrNoticeSettings);
+  const notices = useSettings(muxNoticeSettings);
   const hideShellNotice = notices.status === "ready" && notices.values.hideShellNotice;
   const showNotice = useCallback((note: string) => {
     if (hideShellNotice) toast.show(note, { variant: "info", durationMs: NOTICE_TOAST_MS });
@@ -1265,7 +1265,7 @@ export function MuxOverviewScreen({ theme, layout, navigation }: PluginScreenPro
     setNotice(null);
     if (notices.status === "ready") void notices.save({ ...notices.values, hideShellNotice: true }, notices.revision);
   }, [notices]);
-  // Only Herdr's own panes feed the pickers, so nothing from Paseo's workspaces or chats can appear in them.
+  // Only the backend's own panes feed the pickers, so nothing from Paseo's workspaces or chats can appear in them.
   const paneItems = useMemo(() => (data?.workspaces ? flattenOverview(data.workspaces) : []), [data?.workspaces]);
   const shellCount = useMemo(() => paneItems.filter((item) => item.agent.plain).length, [paneItems]);
   // Re-sorted only when new data arrives or the choice changes, never on a clock tick, so rows don't jump.

@@ -59,7 +59,7 @@ export class ForkWatcher {
       for (const path of this.pending) if (!present.has(path)) this.pending.delete(path);
       const fresh = found.filter((fork) => !this.seen.has(fork.path));
       if (fresh.length === 0) return;
-      // Herdr's reported ref can lag a pane-run /fork by a few seconds, so a fork is only
+      // The backend's reported ref can lag a pane-run /fork by a few seconds, so a fork is only
       // reported once it survives two consecutive scans while still not the pane's own ref.
       const own = await this.paneNativeRef();
       if (!own || !usable()) { this.pending.clear(); return; }
@@ -83,7 +83,7 @@ export class ForkWatcher {
   }
 
   /**
-   * Values Herdr reports for our pane's native session, or null when the pane's
+   * Values the backend reports for our pane's native session, or null when the pane's
    * state is unknown or has already diverged from the binding (the freeze path
    * owns that case, so no warning is due).
    */

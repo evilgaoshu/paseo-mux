@@ -13,7 +13,7 @@ import { main as runUninstallHooks } from "../scripts/uninstall-hooks.mjs";
 
 let dir: string;
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), "paseo4herdr-uninstall-test-"));
+  dir = await mkdtemp(join(tmpdir(), "paseo-mux-uninstall-test-"));
 });
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -47,22 +47,22 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
 
     // Verify 0600 mode preserved after install
     expect((await stat(claudeSettingsPath)).mode & 0o777).toBe(0o600);
-    expect(existsSync(join(claudeDir, "hooks", "paseo4herdr-tmux-session.sh"))).toBe(true);
-    const claudeStatusLinePath = join(claudeDir, "hooks", "paseo4herdr-claude-statusline.sh");
+    expect(existsSync(join(claudeDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(true);
+    const claudeStatusLinePath = join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh");
     expect(existsSync(claudeStatusLinePath)).toBe(true);
     expect(JSON.parse(await readFile(claudeSettingsPath, "utf8")).statusLine).toEqual({
       type: "command",
       command: claudeStatusLinePath,
     });
-    expect(existsSync(join(codexDir, "hooks", "paseo4herdr-tmux-session.sh"))).toBe(true);
+    expect(existsSync(join(codexDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(true);
     expect(existsSync(join(codexDir, "hooks.json"))).toBe(true);
-    expect(existsSync(join(agyDir, "hooks", "paseo4herdr-tmux-session.sh"))).toBe(true);
+    expect(existsSync(join(agyDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(true);
     expect(existsSync(join(agyDir, "hooks.json"))).toBe(true);
-    expect(existsSync(join(piDir, "extensions", "paseo4herdr-tmux-session.ts"))).toBe(true);
-    expect(existsSync(join(piDir, "extensions", "paseo4herdr-pi-input.ts"))).toBe(true);
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-tmux-session.ts"))).toBe(true);
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-pi-input.ts"))).toBe(true);
 
     // Execute the installed Claude statusLine hook with stdin JSON and verify atomic 0600 cache write
-    const stateBase = join(fakeHome, ".local", "state", "paseo4herdr");
+    const stateBase = join(fakeHome, ".local", "state", "paseo-mux");
     const statusLineOut = execFileSync(claudeStatusLinePath, [], {
       env: { ...process.env, HOME: fakeHome, XDG_STATE_HOME: join(fakeHome, ".local", "state") },
       input: JSON.stringify({
@@ -83,7 +83,7 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect(parsedQuota.weekly).toEqual({ usedPercent: 41.5, resetsAt: 1797100000 * 1000 });
     expect(typeof parsedQuota.updatedAt).toBe("string");
 
-    // Populate runtime state dirs under ~/.local/state/paseo4herdr/*
+    // Populate runtime state dirs under ~/.local/state/paseo-mux/*
     for (const sub of ["hc-sessions", "tmux-sessions", "rex-sessions", "hooks"]) {
       await mkdir(join(stateBase, sub), { recursive: true });
       await writeFile(join(stateBase, sub, "sample.json"), '{"ok":true}\n');
@@ -91,10 +91,10 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
 
     // Dry-run uninstall touches NOTHING
     expect(runUninstallHooks(["--dry-run"], {}, fakeHome)).toBe(0);
-    expect(existsSync(join(claudeDir, "hooks", "paseo4herdr-tmux-session.sh"))).toBe(true);
+    expect(existsSync(join(claudeDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(true);
     expect(existsSync(claudeStatusLinePath)).toBe(true);
     expect(existsSync(claudeQuotaPath)).toBe(true);
-    expect(existsSync(join(piDir, "extensions", "paseo4herdr-pi-input.ts"))).toBe(true);
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-pi-input.ts"))).toBe(true);
     expect(existsSync(join(stateBase, "hc-sessions", "sample.json"))).toBe(true);
 
     // Real unified uninstall
@@ -151,9 +151,9 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
 
     // Foreign extension + foreign companion without our marker
     const userExt = join(piDir, "extensions", "user-custom.ts");
-    const foreignCompanion = join(piDir, "extensions", "paseo4herdr-pi-input.ts");
+    const foreignCompanion = join(piDir, "extensions", "paseo-mux-pi-input.ts");
     await writeFile(userExt, "// user extension\n");
-    await writeFile(foreignCompanion, "// NOT paseo4herdr companion\n");
+    await writeFile(foreignCompanion, "// NOT paseo-mux companion\n");
 
     // Install tmux/hc hooks
     expect(runInstallTmuxHooks(["--optional"], {}, fakeHome)).toBe(0);
@@ -162,7 +162,7 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     const outsideDir = join(dir, "outside-precious");
     await mkdir(outsideDir, { recursive: true });
     await writeFile(join(outsideDir, "keep.txt"), "precious");
-    const stateBase = join(fakeHome, ".local", "state", "paseo4herdr");
+    const stateBase = join(fakeHome, ".local", "state", "paseo-mux");
     await mkdir(stateBase, { recursive: true });
     await symlink(outsideDir, join(stateBase, "hc-sessions"));
 
@@ -175,9 +175,9 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect(JSON.parse(await readFile(join(agyDir, "hooks.json"), "utf8"))).toEqual(preAgy);
 
     // Our Pi tmux extension removed, foreign files untouched
-    expect(existsSync(join(piDir, "extensions", "paseo4herdr-tmux-session.ts"))).toBe(false);
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-tmux-session.ts"))).toBe(false);
     expect(await readFile(userExt, "utf8")).toBe("// user extension\n");
-    expect(await readFile(foreignCompanion, "utf8")).toBe("// NOT paseo4herdr companion\n");
+    expect(await readFile(foreignCompanion, "utf8")).toBe("// NOT paseo-mux companion\n");
 
     // Symlinked state dir was skipped and outside directory untouched
     expect((await lstat(join(stateBase, "hc-sessions"))).isSymbolicLink()).toBe(true);
@@ -202,13 +202,13 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect(runInstallTmuxHooks(["--optional"], {}, fakeHome)).toBe(0);
     const afterInstall = JSON.parse(await readFile(settingsPath, "utf8"));
     expect(afterInstall.statusLine).toEqual(customStatusLine);
-    expect(existsSync(join(claudeDir, "hooks", "paseo4herdr-claude-statusline.sh"))).toBe(false);
+    expect(existsSync(join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh"))).toBe(false);
     expect((await stat(settingsPath)).mode & 0o777).toBe(0o600);
 
     // Symlinked claude-quota.json must be skipped on uninstall
     const outsideFile = join(dir, "outside-quota.json");
     await writeFile(outsideFile, '{"precious":true}\n');
-    const stateBase = join(fakeHome, ".local", "state", "paseo4herdr");
+    const stateBase = join(fakeHome, ".local", "state", "paseo-mux");
     await mkdir(stateBase, { recursive: true });
     await symlink(outsideFile, join(stateBase, "claude-quota.json"));
 

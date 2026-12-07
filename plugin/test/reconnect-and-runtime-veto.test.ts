@@ -5,9 +5,9 @@ import { bindingOf, persistenceOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { capabilitiesFor } from "../server/session.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
-import { herdrChatReconnectRpc, herdrOverviewRpc } from "../shared/rpc.js";
+import { muxChatReconnectRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const baseConfig: ProviderSessionConfig = {
   cwd: "/work",
@@ -18,7 +18,7 @@ const baseConfig: ProviderSessionConfig = {
 };
 
 const connections: ProviderConnection[] = [];
-const servers: FakeHerdr[] = [];
+const servers: FakeBackend[] = [];
 
 afterEach(async () => {
   for (const connection of connections.splice(0)) await connection.close();
@@ -57,7 +57,7 @@ function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
 
 describe("session.can_stop_runtime", () => {
   it("advertises session.can_stop_runtime and negotiates it only when offered", async () => {
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     servers.push(fake);
     const adapter = makeFakeAdapter(new FakeTranscript());
     expect(capabilitiesFor(adapter)).toContain("session.can_stop_runtime");
@@ -80,7 +80,7 @@ describe("session.can_stop_runtime", () => {
   });
 
   it("returns canStop: false for active tailing sessions and canStop: true for frozen/readonly or unknown sessions", async () => {
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     servers.push(fake);
     const liveAgent = makeAgent({ terminal_id: "term-live", pane_id: "pane-live" });
     const deadAgent = makeAgent({
@@ -165,7 +165,7 @@ describe("session.can_stop_runtime", () => {
   });
 });
 
-describe("herdr.chat.reconnect", () => {
+describe("mux.chat.reconnect", () => {
 
   function setupRpcHarness(options: {
     liveAgents: AgentInfo[];
@@ -203,7 +203,7 @@ describe("herdr.chat.reconnect", () => {
         }) as never,
       },
       {
-        socketPath: "/tmp/herdr-test.sock",
+        socketPath: "/tmp/mux-test.sock",
         readSettings: async () => ({ piEnabled: true }),
         connect: async () => ({ version: "0.9.5" }),
         request: async (method) => {
@@ -229,7 +229,7 @@ describe("herdr.chat.reconnect", () => {
     return {
       agent: {
         id,
-        provider: `herdr-${adapter.id}`,
+        provider: `mux-${adapter.id}`,
         title: `Chat ${id}`,
         cwd: agent.cwd ?? "/work",
         archivedAt: null,
@@ -262,17 +262,17 @@ describe("herdr.chat.reconnect", () => {
       ],
     });
     try {
-      const bulk = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, {});
+      const bulk = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, {});
       expect(bulk.reconnected).toEqual(["chat-stale"]);
       expect(bulk.skipped).toEqual(expect.arrayContaining(["chat-open", "chat-dead"]));
       expect(harness.reloadCalls).toEqual(["chat-stale"]);
 
       // Targeted call for archived chat MUST skip (never unarchive!)
-      const arch = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, { agentId: "chat-archived" });
+      const arch = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-archived" });
       expect(arch).toEqual({ reconnected: [], skipped: ["chat-archived"] });
 
       // Targeted call for dead pane MUST skip
-      const dead = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, { agentId: "chat-dead" });
+      const dead = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-dead" });
       expect(dead).toEqual({ reconnected: [], skipped: ["chat-dead"] });
 
       expect(harness.reloadCalls).toEqual(["chat-stale"]);
@@ -307,29 +307,29 @@ describe("herdr.chat.reconnect", () => {
     });
     try {
       // Single-flight: second concurrent call for chat-a skips while first is in-flight
-      const first = harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, { agentId: "chat-a" });
+      const first = harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
       await vi.waitFor(() => expect(harness.reloadCalls).toEqual(["chat-a"]));
-      const concurrent = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, { agentId: "chat-a" });
+      const concurrent = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
       expect(concurrent).toEqual({ reconnected: [], skipped: ["chat-a"] });
       releaseA();
       expect(await first).toEqual({ reconnected: ["chat-a"], skipped: [] });
 
       // Cooldown: immediate retry within 20s skips chat-a
       clock += 10_000;
-      const withinCooldown = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, { agentId: "chat-a" });
+      const withinCooldown = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
       expect(withinCooldown).toEqual({ reconnected: [], skipped: ["chat-a"] });
 
       // After 20s cooldown: retries chat-a; failure on chat-a is isolated so chat-b still reconnects
       blockA = false;
       failA = true;
       clock += 15_000;
-      const afterCooldown = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, {});
+      const afterCooldown = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, {});
       expect(afterCooldown).toEqual({ reconnected: ["chat-b"], skipped: ["chat-a"] });
 
       // Manual force: true bypasses the 20s cooldown AND reconnects a frozen (outcome: "readonly") session!
       failA = false;
       harness.openSessions.add({ isAborted: false, paseoAgentId: "chat-a", state: { outcome: "readonly" } } as never);
-      const forced = await harness.call<{ reconnected: string[]; skipped: string[] }>(herdrChatReconnectRpc.name, {
+      const forced = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, {
         agentId: "chat-a",
         force: true,
       });
@@ -339,7 +339,7 @@ describe("herdr.chat.reconnect", () => {
     }
   });
 
-  it("triggers best-effort auto-reconnect from herdr.overview when noAutoStart is false, and skips when noAutoStart is true", async () => {
+  it("triggers best-effort auto-reconnect from mux.overview when noAutoStart is false, and skips when noAutoStart is true", async () => {
     const adapter = makeFakeAdapter(new FakeTranscript());
     const liveStale = makeAgent({ terminal_id: "t-ov", pane_id: "p-ov", agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-ov" } });
     const harness = setupRpcHarness({
@@ -347,11 +347,11 @@ describe("herdr.chat.reconnect", () => {
       paseoEntries: [makePaseoEntry("chat-ov", adapter, liveStale)],
     });
     try {
-      await harness.call(herdrOverviewRpc.name, { noAutoStart: true });
+      await harness.call(muxOverviewRpc.name, { noAutoStart: true });
       await new Promise((r) => setTimeout(r, 20));
       expect(harness.reloadCalls).toEqual([]);
 
-      await harness.call(herdrOverviewRpc.name, {});
+      await harness.call(muxOverviewRpc.name, {});
       await vi.waitFor(() => expect(harness.reloadCalls).toEqual(["chat-ov"]));
     } finally {
       harness.stop();

@@ -8,7 +8,7 @@ import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
- * Stop while `agent.prompt` came back uncertain: Paseo does not know whether the agent took the prompt. Herdr's status
+ * Stop while `agent.prompt` came back uncertain: Paseo does not know whether the agent took the prompt. The backend's status
  * decides. Working: send the interrupt keys (the work may be ours). Idle/done: send nothing (a bare ctrl+c can exit
  * some harnesses), cancel the reservation, never resubmit.
  */
@@ -115,7 +115,7 @@ it("transcript mode: Stop on an uncertain delivery while working interrupts; wit
   expect(session.state.tracker.activeTurn).toBeNull();
 });
 
-it("Stop on an uncertain delivery while Herdr status is unknown sends nothing and keeps the reservation", async () => {
+it("Stop on an uncertain delivery while the backend status is unknown sends nothing and keeps the reservation", async () => {
   const { session, agent, events, keys, stallNext } = await setup("status");
   stallNext();
   await session.prompt(prompt("p1"));
@@ -142,9 +142,9 @@ it("a Stop that cancels an uncertain delivery drops a stale working flag", async
 
 it("the uncertain-delivery notice carries the adapter's message", async () => {
   const { session, events, stallNext } = await setup("transcript");
-  stallNext("Herdr timed out waiting for the agent to take the prompt");
+  stallNext("The backend timed out waiting for the agent to take the prompt");
   await session.prompt(prompt("p1"));
   const notice = events.flatMap((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain" ? [e.notice] : []);
   expect(notice).toHaveLength(1);
-  expect(notice[0]!.description).toBe("Herdr timed out waiting for the agent to take the prompt. The prompt may still reach the agent; it was not resubmitted. Check the attached terminal.");
+  expect(notice[0]!.description).toBe("The backend timed out waiting for the agent to take the prompt. The prompt may still reach the agent; it was not resubmitted. Check the attached terminal.");
 });

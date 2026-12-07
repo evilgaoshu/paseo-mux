@@ -198,7 +198,7 @@ afterEach(async () => {
 });
 
 describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
-  it("maps ping, workspaces/tabs from herdr-app doc, panes, agents (agy/claude/pi/codex/shell), process_info, and session refs", async () => {
+  it("maps ping, workspaces/tabs from mux-app doc, panes, agents (agy/claude/pi/codex/shell), process_info, and session refs", async () => {
     const hookStateDir = join(tempDir, "hc-hooks");
     const stateDir = join(tempDir, "hc-state");
     await mkdir(stateDir, { recursive: true });
@@ -451,7 +451,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     });
   });
 
-  it("streams live JSON-RPC 2.0 events.subscribe notifications into HerdrEvent envelopes and tears down cleanly", async () => {
+  it("streams live JSON-RPC 2.0 events.subscribe notifications into MuxEvent envelopes and tears down cleanly", async () => {
     fake.on("events.subscribe", (params) => {
       // Simulate real herdr-core: naming `docs` alone narrows away all terminal events.
       const hasDocsOnly = Array.isArray(params.docs) && params.docs.length > 0 && !params.terminal;

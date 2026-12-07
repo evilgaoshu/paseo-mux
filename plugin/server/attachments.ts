@@ -38,7 +38,7 @@ function expandTilde(value: string, home: string): string {
   return value;
 }
 
-/** Resolve `~/.local/state/paseo4herdr/attachments` (respecting `XDG_STATE_HOME`). */
+/** Resolve `~/.local/state/paseo-mux/attachments` (respecting `XDG_STATE_HOME`). */
 export function attachmentsDir(options: AttachmentStoreOptions = {}): string {
   if (options.dir) return options.dir;
   const env = options.env ?? process.env;

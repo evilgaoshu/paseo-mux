@@ -56,7 +56,7 @@ const userRows = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "
 const tabTitle = (events: ProviderEvent[]) => userRows(events)[0]?.split("\n")[0];
 const NOTE = "(Title added by the Mux plugin on import. Nothing was sent to the pane.)";
 
-describe("herdr-generic import title", () => {
+describe("mux-generic import title", () => {
   it("names an agent pane after its terminal title, after session.opened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
     const events = await open(genericAdapter, bindingOf(agent, genericAdapter), [agent]);
@@ -124,12 +124,12 @@ describe("herdr-generic import title", () => {
   });
 });
 
-describe("herdr-pi import title", () => {
+describe("mux-pi import title", () => {
   const timestamp = "2026-11-01T00:00:00.000Z";
   const title = { type: "session_info", id: "title", parentId: null, timestamp, name: "Fix the tests" };
 
   async function piWith(entries: object[]) {
-    const dir = await mkdtemp(join(tmpdir(), "herdr-title-"));
+    const dir = await mkdtemp(join(tmpdir(), "mux-title-"));
     dirs.push(dir);
     const path = join(await realpath(dir), "session.jsonl");
     const rows = [{ type: "session", version: 3, id: "pi-session", cwd: "/work", timestamp }, ...entries];

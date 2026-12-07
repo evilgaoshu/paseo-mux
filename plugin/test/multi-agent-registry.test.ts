@@ -10,17 +10,17 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { diagnosticsSchema, herdrDiagnosticsRpc, herdrOverviewRpc } from "../shared/rpc.js";
-import { herdrSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
+import { diagnosticsSchema, muxDiagnosticsRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
-let fake: FakeHerdr;
+let fake: FakeBackend;
 let dir: string;
 const stops: (() => void)[] = [];
 
 beforeEach(async () => {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   dir = await mkdtemp(join(tmpdir(), "multi-agent-test-"));
 });
 afterEach(async () => {
@@ -93,7 +93,7 @@ describe("multi-agent registry & routing", () => {
     ["enableCodex", "codex", codexAdapter],
     ["enableAgy", "agy", agyAdapter],
   ] as const)("falls back to genericAdapter when %s is false in a filtered resolver", (key: HarnessSettingKey, kind, dedicated) => {
-    const settings = herdrSettings.schema.parse({ [key]: false });
+    const settings = muxSettings.schema.parse({ [key]: false });
     const enabled = harnesses.filter((adapter) => isHarnessEnabled(settings, adapter.settingKey));
     const resolver = createResolver(enabled);
     expect(resolver.select(kind)).toBe(genericAdapter);
@@ -197,14 +197,14 @@ describe("multi-agent overview & diagnostics integration", () => {
         connect: async () => ({ version: "0.9.5" }),
         harnesses,
         homedir: () => dir,
-        companionStatus: async () => ({ state: "current", path: join(dir, "pi-agent", "extensions", "paseo4herdr-pi-input.ts") }),
+        companionStatus: async () => ({ state: "current", path: join(dir, "pi-agent", "extensions", "paseo-mux-pi-input.ts") }),
         ...overrides,
       },
     );
     stops.push(stop);
     return {
-      overview: async () => herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, { paseo: noChats })),
-      diagnostics: async () => diagnosticsSchema.parse(await handlers.get("herdr.diagnostics")!({}, { paseo: noChats })),
+      overview: async () => muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats })),
+      diagnostics: async () => diagnosticsSchema.parse(await handlers.get("mux.diagnostics")!({}, { paseo: noChats })),
     };
   }
 
@@ -216,11 +216,11 @@ describe("multi-agent overview & diagnostics integration", () => {
     const rows = ov.workspaces[0]!.tabs[0]!.agents;
     const byPane = new Map(rows.map((r) => [r.paneId, r]));
 
-    expect(byPane.get("p-pi")).toMatchObject({ kind: "pi", harness: "Pi", provider: "herdr-pi", canRestart: true, model: "anthropic/claude-sonnet-4" });
-    expect(byPane.get("p-claude")).toMatchObject({ kind: "claude", harness: "Claude Code", provider: "herdr-claude", canRestart: true, model: "claude-opus-4-6" });
-    expect(byPane.get("p-codex")).toMatchObject({ kind: "codex", harness: "Codex", provider: "herdr-codex", canRestart: true, model: "gpt-5.3-codex" });
-    expect(byPane.get("p-agy")).toMatchObject({ kind: "agy", harness: "Antigravity", provider: "herdr-agy", canRestart: true, model: "gemini-2.5-pro" });
-    expect(byPane.get("p-unknown")).toMatchObject({ kind: "opencode", harness: "Generic", provider: "herdr-generic", canRestart: false, model: null });
+    expect(byPane.get("p-pi")).toMatchObject({ kind: "pi", harness: "Pi", provider: "mux-pi", canRestart: true, model: "anthropic/claude-sonnet-4" });
+    expect(byPane.get("p-claude")).toMatchObject({ kind: "claude", harness: "Claude Code", provider: "mux-claude", canRestart: true, model: "claude-opus-4-6" });
+    expect(byPane.get("p-codex")).toMatchObject({ kind: "codex", harness: "Codex", provider: "mux-codex", canRestart: true, model: "gpt-5.3-codex" });
+    expect(byPane.get("p-agy")).toMatchObject({ kind: "agy", harness: "Antigravity", provider: "mux-agy", canRestart: true, model: "gemini-2.5-pro" });
+    expect(byPane.get("p-unknown")).toMatchObject({ kind: "opencode", harness: "Generic", provider: "mux-generic", canRestart: false, model: null });
 
     expect(ov.enabledHarnesses).toEqual({ pi: true, claude: true, codex: true, agy: true, generic: true });
     expect(ov.paseoUsageGuard).toMatchObject({ usageEnabled: "default", safe: false });
@@ -241,7 +241,7 @@ describe("multi-agent overview & diagnostics integration", () => {
     await mkdir(env.PASEO_HOME, { recursive: true });
     await writeFile(join(env.PASEO_HOME, "config.json"), JSON.stringify({ daemon: { usage: { enabled: false } } }));
 
-    const settings = herdrSettings.schema.parse({ enableClaude: false, enableAgy: false });
+    const settings = muxSettings.schema.parse({ enableClaude: false, enableAgy: false });
     const resolver = createResolver(harnesses);
     const { overview, diagnostics } = setupRpcs({
       env,
@@ -254,11 +254,11 @@ describe("multi-agent overview & diagnostics integration", () => {
 
     const ov = await overview();
     const byPane = new Map(ov.workspaces[0]!.tabs[0]!.agents.map((r) => [r.paneId, r]));
-    expect(byPane.get("p-pi")).toMatchObject({ provider: "herdr-pi", harness: "Pi" });
+    expect(byPane.get("p-pi")).toMatchObject({ provider: "mux-pi", harness: "Pi" });
     expect(byPane.get("p-claude")).toMatchObject({ provider: null, harness: null, canRestart: false });
-    expect(byPane.get("p-codex")).toMatchObject({ provider: "herdr-codex", harness: "Codex" });
+    expect(byPane.get("p-codex")).toMatchObject({ provider: "mux-codex", harness: "Codex" });
     expect(byPane.get("p-agy")).toMatchObject({ provider: null, harness: null, canRestart: false });
-    expect(byPane.get("p-unknown")).toMatchObject({ provider: "herdr-generic", harness: "Generic" });
+    expect(byPane.get("p-unknown")).toMatchObject({ provider: "mux-generic", harness: "Generic" });
 
     expect(ov.enabledHarnesses).toEqual({ pi: true, claude: false, codex: true, agy: false, generic: true });
     expect(ov.paseoUsageGuard).toEqual({ configPath: join(env.PASEO_HOME, "config.json"), usageEnabled: false, safe: true, warning: null });

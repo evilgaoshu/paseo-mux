@@ -2,9 +2,9 @@ import type { NativeTurnEnd, TurnEvidence } from "./harness/types.js";
 import type { AgentStatus } from "./backend/protocol.js";
 
 /**
- * TurnTracker: pure turn-lifecycle state machine for one Herdr session.
+ * TurnTracker: pure turn-lifecycle state machine for one backend session.
  *
- * Inputs are Herdr `agent_status` observations, the adapter's `NativeTurnEnd`
+ * Inputs are the backend `agent_status` observations, the adapter's `NativeTurnEnd`
  * for a completed transcript re-read, and reservation calls from the prompt
  * path. It emits effects (turn events, notices, prompt results) through the
  * injected `onEffect` callback; it performs no I/O and no native parsing, so it
@@ -22,7 +22,7 @@ import type { AgentStatus } from "./backend/protocol.js";
  * - How a turn ends is the adapter's `turnEvidence` (the mode pinned at
  *   construction). "transcript": only a known `NativeTurnEnd` from a final
  *   transcript re-read following `idle`/`done` ends a turn (an interrupt can
- *   race natural completion). "status": Herdr's counters are the evidence — a
+ *   race natural completion). "status": The backend's counters are the evidence — a
  *   `completion_seq` advance ends at once, and otherwise `idle`/`done` held
  *   past a settle window ends the turn (with an info notice when no activity
  *   was ever observed).
@@ -50,7 +50,7 @@ export interface TurnTrackerThresholds {
   processNoActivitySettleMs: number;
   /**
    * Early-abort detection (a Stop that lands before the harness recorded the prompt): only observations at least this
-   * long after the interrupt count. Normal startup lag (R17) keeps Herdr on `idle` for seconds, but there the user
+   * long after the interrupt count. Normal startup lag (R17) keeps the backend on `idle` for seconds, but there the user
    * entry is already in the transcript; this margin covers the remaining window where the key and the entry race.
    */
   earlyAbortMinAfterInterruptMs: number;
@@ -77,13 +77,13 @@ export type TurnEffect =
   | { type: "prompt_uncertain"; clientMessageId: string; turnId: string; message?: string }
   | { type: "notice"; id: string; severity: "info" | "warning" | "error"; title: string; description?: string; dismissed?: boolean };
 
-/** Reservation baseline: the counters Herdr reported when the prompt was admitted (status-evidence mode). */
+/** Reservation baseline: the counters the backend reported when the prompt was admitted (status-evidence mode). */
 export interface TurnBaseline {
   stateChangeSeq: number;
   completionSeq: number | null;
 }
 
-/** One status-evidence observation: Herdr's status plus the counters that prove pane activity. */
+/** One status-evidence observation: The backend's status plus the counters that prove pane activity. */
 export interface StatusEvidence {
   status: AgentStatus;
   /** Per-pane state-change counter; any advance is activity. */
@@ -154,7 +154,7 @@ export class TurnTracker {
 
   /**
    * Switch the evidence mode of a tracker with no turn in flight. The session uses it to move a binding between
-   * Herdr status evidence and shell process evidence; an open turn keeps the mode it began under.
+   * The backend status evidence and shell process evidence; an open turn keeps the mode it began under.
    */
   setEvidenceMode(mode: TurnEvidence): void {
     if (this.phase.kind === "idle") this.mode = mode;
@@ -225,7 +225,7 @@ export class TurnTracker {
   }
 
   /**
-   * A definite rejection reports failure, or ends the turn if uncertainty was already reported. Work Herdr showed
+   * A definite rejection reports failure, or ends the turn if uncertainty was already reported. Work the backend showed
    * while the delivery was in flight was not ours (the agent refused our input), so it continues as a terminal turn —
    * unless the caller passes `{ startTerminalTurn: false }` and reconciles instead (it owns the stale-`working` echo
    * guard, which the tracker cannot see).
@@ -305,7 +305,7 @@ export class TurnTracker {
     this.emit({ type: "turn", turnId, state: "failed", error: UNCERTAIN_FAILURE });
   }
 
-  /** A fresh Herdr status observation. */
+  /** A fresh the backend status observation. */
   observeStatus(status: AgentStatus): void {
     const now = this.now();
     this.lastStatus = status;
@@ -360,7 +360,7 @@ export class TurnTracker {
   }
 
   /**
-   * Status-evidence mode (`turnEvidence: "status"`): one Herdr observation with its activity counters replaces
+   * Status-evidence mode (`turnEvidence: "status"`): one backend observation with its activity counters replaces
    * {@link observeStatus}. Turn ownership still comes from reservations, but turn *ends* come from the counters:
    * a `completion_seq` advance ends at once (a fast turn that finished between polls), otherwise `idle`/`done`
    * held past `idleSettleMs` (after observed activity) or `noActivitySettleMs` (with an info notice) ends the
@@ -518,7 +518,7 @@ export class TurnTracker {
     }
   }
 
-  /** The observer lost its connection to Herdr (not a native failure). */
+  /** The observer lost its connection to the backend (not a native failure). */
   observeConnectivityLost(): void {
     if (this.disconnectedSince !== null) return;
     this.disconnectedSince = this.now();
@@ -563,7 +563,7 @@ export class TurnTracker {
   }
 
   /**
-   * A Stop was sent for an accepted Paseo turn whose user entry never reached the transcript, and Herdr reports the
+   * A Stop was sent for an accepted Paseo turn whose user entry never reached the transcript, and the backend reports the
    * agent not working: the harness aborted the turn before recording it, so no native end will ever arrive. After the
    * interrupt has had `earlyAbortMinAfterInterruptMs` to take effect and two consecutive such observations span
    * `earlyAbortSettleMs`, cancel the turn exactly once. Returns "canceled" when it ended the turn, "watching" while the

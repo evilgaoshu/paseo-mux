@@ -264,9 +264,9 @@ function isShellForeground(proc: PaneProcessInfo): boolean {
 }
 
 /**
- * Herdr-compatible client backed by local `tmux`.
+ * The backend-compatible client backed by local `tmux`.
  * Implements the exact JSON-RPC `request(method, params, options)` + `subscribe(...)` + typed
- * helper surface of `HerdrClient` so `CompositeBackend` can compose Herdr and tmux side by side.
+ * helper surface of `SocketBackendClient` so `CompositeBackend` can compose herdr-core, Rex and tmux side by side.
  */
 export class TmuxClient implements PaneBackend {
   private readonly execTmux: TmuxExecFn;
@@ -732,7 +732,7 @@ export class TmuxClient implements PaneBackend {
 
     const executable = AGENT_EXECUTABLE[params.kind];
     const argv = [executable, ...extraArgs];
-    const commandLine = `PASEO4HERDR_TMUX_PANE=${posixQuote(rawPane)} ${argv.map(posixQuote).join(" ")}`;
+    const commandLine = `PASEO_MUX_TMUX_PANE=${posixQuote(rawPane)} ${argv.map(posixQuote).join(" ")}`;
     const agentName = params.name ?? `${params.kind}-${rawPane.slice(1)}`;
     const nsPaneId = toTmuxPaneId(rawPane);
 
@@ -773,7 +773,7 @@ export class TmuxClient implements PaneBackend {
   }
 
   /**
-   * Safe prompt delivery matching Herdr's `agent.prompt` pre-write validation contract:
+   * Safe prompt delivery matching the backend's `agent.prompt` pre-write validation contract:
    * - Rejects empty prompt (`empty_agent_prompt`)
    * - Rejects missing target (`agent_not_found`)
    * - Rejects blocked dialog (`agent_blocked`) BEFORE sending any keystrokes (both cached and live screen check)
@@ -1081,7 +1081,7 @@ export class TmuxClient implements PaneBackend {
   }
 }
 
-/** Factory creating a `TmuxClient` implementing the Herdr JSON-RPC + subscription surface over local `tmux`. */
+/** Factory creating a `TmuxClient` implementing the backend JSON-RPC + subscription surface over local `tmux`. */
 export function createTmuxClient(options: TmuxClientOptions = {}): TmuxClient {
   return new TmuxClient(options);
 }

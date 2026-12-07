@@ -5,14 +5,14 @@ import { persistenceOf } from "../server/binding.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
-import { HERDR_BIND_OPTION } from "../shared/model.js";
-import { herdrOverviewRpc } from "../shared/rpc.js";
+import { FakeBackend } from "./fake-backend.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
+import { muxOverviewRpc } from "../shared/rpc.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderPersistence, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
 /**
- * F3 routing with two providers over one FakeHerdr: a specific adapter claiming kind "fake"
- * and a fallback ("any") adapter that cannot launch and needs no Herdr integration.
+ * F3 routing with two providers over one FakeBackend: a specific adapter claiming kind "fake"
+ * and a fallback ("any") adapter that cannot launch and needs no backend integration.
  */
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 
@@ -24,10 +24,10 @@ const paneAgent = (terminalId: string, paneId: string, kind: string | null, agen
   state_change_seq: 0, completion_seq: null, revision: 0,
 });
 
-let fake: FakeHerdr;
+let fake: FakeBackend;
 const connections: ProviderConnection[] = [];
 beforeEach(async () => {
-  fake = await FakeHerdr.create();
+  fake = await FakeBackend.create();
   const agents = [
     paneAgent("term-fake", "pane-fake", "fake", { kind: "id", value: "fake-session-1" }),
     paneAgent("term-other", "pane-other", "other", { kind: "id", value: "other-session-1" }),
@@ -48,7 +48,7 @@ afterEach(async () => {
 });
 
 const specific = makeFakeAdapter(undefined, { id: "fake", nativeKinds: ["fake"] });
-const generic: typeof specific = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any", launch: null, herdrIntegration: null });
+const generic: typeof specific = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any", launch: null, muxIntegration: null });
 const resolver = createResolver([specific, generic]);
 
 async function connect(adapter: typeof specific): Promise<{ connection: ProviderConnection; events: ProviderEvent[] }> {
@@ -79,17 +79,17 @@ it("two providers list disjoint panes: the specific kind beats the fallback for 
   expect(specificTerminals.filter((terminalId) => genericTerminals.includes(terminalId))).toEqual([]);
 });
 
-it("herdrBind of a specifically-claimed pane through the fallback provider is rejected", async () => {
+it("muxBind of a specifically-claimed pane through the fallback provider is rejected", async () => {
   const { connection, events } = await connect(generic);
   await connection.send({ type: "session.open", requestId: "bind", sessionId: "s1", history: "skip",
-    config: { ...config, providerOptions: { [HERDR_BIND_OPTION]: { terminalId: "term-fake" } } } });
+    config: { ...config, providerOptions: { [MUX_BIND_OPTION]: { terminalId: "term-fake" } } } });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "bind")).toBe(true));
   expect(events.find((event) => event.type === "request.failed" && event.requestId === "bind")).toMatchObject({
     error: { message: "The agent in terminal term-fake is not a Fake agent" },
   });
 });
 
-it("a provider whose adapter has no launch spec refuses to create, with no Herdr I/O", async () => {
+it("a provider whose adapter has no launch spec refuses to create, with no backend I/O", async () => {
   const { connection, events } = await connect(generic);
   await connection.send({ type: "session.open", requestId: "create", sessionId: "s1", config, history: "replay" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed" && event.requestId === "create")).toBe(true));
@@ -125,30 +125,30 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
     socketPath: fake.socketPath, readSettings: async () => ({ piEnabled, enabled: (adapterId: string) => piEnabled || adapterId !== "pi" }),
     connect: async () => ({ version: "0.9.3" }),
     harnesses,
-    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo4herdr-pi-input.ts" }),
+    companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
     resolver: createResolver(harnesses),
     env: { PATH: "/nonexistent" },
   });
-  const overview = () => handlers.get(herdrOverviewRpc.name)!({}, {
+  const overview = () => handlers.get(muxOverviewRpc.name)!({}, {
     paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
   });
   const disabled = await overview();
   expect(disabled.piEnabled).toBe(false);
   const [piRow, genericRow] = disabled.workspaces[0].tabs[0].agents;
   expect(piRow).toMatchObject({ kind: "pi", harness: null, provider: null, canRestart: false, duplicateChatIds: [] });
-  expect(genericRow).toMatchObject({ kind: "claude", provider: "herdr-generic" });
+  expect(genericRow).toMatchObject({ kind: "claude", provider: "mux-generic" });
   expect(fake.requestsFor("pane.process_info").filter((request) => request.params.pane_id === "pane-pi")).toHaveLength(0);
 
   piEnabled = true;
   const enabled = await overview();
   expect(enabled.piEnabled).toBe(true);
   expect(enabled.workspaces[0].tabs[0].agents).toMatchObject([
-    { kind: "pi", harness: "Pi", provider: "herdr-pi" },
-    { kind: "claude", provider: "herdr-generic" },
+    { kind: "pi", harness: "Pi", provider: "mux-pi" },
+    { kind: "claude", provider: "mux-generic" },
   ]);
 });
 
-// A fallback chat imported while Herdr listed its pane without a kind: the pane is detected as "fake" before the import opens.
+// A fallback chat imported while the backend listed its pane without a kind: the pane is detected as "fake" before the import opens.
 const importedGeneric = (occupant?: { pid: number; tty: string | null; instanceId: string }) => persistenceOf({
   harness: "generic", terminalId: "term-fake", agentName: null,
   sessionRef: { kind: "id", value: "fake-session-1" }, cwd: "/work", submittedMessages: {}, ...(occupant ? { occupant } : {}),
@@ -176,7 +176,7 @@ it("aborting the discovery scope aborts a pane read that passed its own long-liv
   const longLived = new AbortController();
   const reads: Array<Promise<unknown>> = [];
   const paneGeneric = makeFakeAdapter(undefined, {
-    id: "pgeneric", nativeKinds: "any", binding: "pane", turnEvidence: "status", launch: null, herdrIntegration: null,
+    id: "pgeneric", nativeKinds: "any", binding: "pane", turnEvidence: "status", launch: null, muxIntegration: null,
     paneReader: (observation) => {
       const read = observation.request("pane.read", { pane_id: observation.paneId() ?? "" }, { signal: longLived.signal });
       read.catch(() => {});

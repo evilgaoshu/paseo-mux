@@ -7,7 +7,7 @@ import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 /**
  * F3: concurrent `validateAgent` calls can resolve their `agent.list` in reverse order. The call that started last
- * holds the newest view of Herdr, so an earlier one finishing late must not move the pane claim or state back.
+ * holds the newest view of the backend, so an earlier one finishing late must not move the pane claim or state back.
  */
 const SOCKET = "/tmp/validation-order.sock";
 const adapter = makeFakeAdapter(new FakeTranscript(), { nativeKinds: ["fake"] });
@@ -61,7 +61,7 @@ it("a validation that started earlier but resolves later does not commit, and re
   const earlier = session.validateAgent();
   const later = session.validateAgent();
   expect(lists).toHaveLength(2);
-  // Herdr moved the agent between the two listings; the later call saw the newer position.
+  // The backend moved the agent between the two listings; the later call saw the newer position.
   lists[1]!.resolve([agentAt("t-new", "p-new")]);
   expect((await later)?.terminal_id).toBe("t-new");
   lists[0]!.resolve([agentAt("t-old", "p-old")]);
@@ -139,7 +139,7 @@ it("validations resolving in start order still commit in order", async () => {
 });
 
 it("a move retry keeps its call's sequence, so it still commits when nothing newer did", async () => {
-  // The first process_info answers with an alias pane id (Herdr resolved a moved pane): the call re-reads once.
+  // The first process_info answers with an alias pane id (the backend resolved a moved pane): the call re-reads once.
   const { session, lists } = rig((paneId, call) => (call === 1 ? "p-alias" : paneId));
   const validating = session.validateAgent();
   lists[0]!.resolve([agentAt("t-new", "p-new")]);

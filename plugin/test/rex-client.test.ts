@@ -139,13 +139,13 @@ describe("Rex ids, helpers, and $REX_BLOCK hook store", () => {
     const fakeHome = join(dir, "home");
     await mkdir(join(fakeHome, ".claude"), { recursive: true });
     expect(runInstallHooks(["--optional"], {}, fakeHome)).toBe(0);
-    const scriptPath = join(fakeHome, ".claude", "hooks", "paseo4herdr-tmux-session.sh");
+    const scriptPath = join(fakeHome, ".claude", "hooks", "paseo-mux-tmux-session.sh");
     const payload = JSON.stringify({ session_id: "12345678-1234-1234-1234-1234567890ab" });
 
     // HERDR_ENV=1 stays strictly no-op
     await runHookScript(
       scriptPath,
-      { PATH: process.env.PATH, HOME: fakeHome, HERDR_ENV: "1", REX_BLOCK: "block:b-99", PASEO4HERDR_REX_STATE_DIR: hookStateDir },
+      { PATH: process.env.PATH, HOME: fakeHome, HERDR_ENV: "1", REX_BLOCK: "block:b-99", PASEO_MUX_REX_STATE_DIR: hookStateDir },
       payload,
     );
     expect(await readRexSessionHook("block:b-99", "claude", { hookStateDir })).toBeNull();
@@ -153,7 +153,7 @@ describe("Rex ids, helpers, and $REX_BLOCK hook store", () => {
     // REX_BLOCK writes block-b-99.json
     await runHookScript(
       scriptPath,
-      { PATH: process.env.PATH, HOME: fakeHome, REX_BLOCK: "block:b-99", PASEO4HERDR_REX_STATE_DIR: hookStateDir },
+      { PATH: process.env.PATH, HOME: fakeHome, REX_BLOCK: "block:b-99", PASEO_MUX_REX_STATE_DIR: hookStateDir },
       payload,
     );
     expect(await readRexSessionHook("block:b-99", "claude", { hookStateDir })).toEqual({

@@ -1,4 +1,4 @@
-// paseo4herdr Pi input companion. Installed into Pi's extensions directory by paseo4herdr/plugin (scripts/install-pi-companion.mjs); do not edit the installed copy.
+// paseo-mux Pi input companion. Installed into Pi's extensions directory by paseo-mux/plugin (scripts/install-pi-companion.mjs); do not edit the installed copy.
 // Identity, readiness and draft checks run inside the TUI process; draft bytes never leave it. Extension dialogs stay
 // terminal-only: this only observes that one is open. Node built-ins only: no runtime package imports.
 import net from "node:net";
@@ -51,7 +51,7 @@ const MAX_MODELS = 4096;
 const REQUEST_READ_MS = 3000;
 const LEVELS: readonly PiThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** One endpoint per process: a newer instance (reload, double load) closes the older one first. */
-const ENDPOINT_KEY = Symbol.for("paseo4herdr.pi-input.endpoint");
+const ENDPOINT_KEY = Symbol.for("paseo-mux.pi-input.endpoint");
 
 export interface PiCompanionOptions {
   /** Where `pi-input-<pid>/sock` may be created, in order. Not TMPDIR first: the daemon's TMPDIR can differ from the pane's. */

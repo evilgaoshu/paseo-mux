@@ -10,11 +10,11 @@ import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "..
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { herdrOverviewRpc } from "../shared/rpc.js";
-import { herdrSettings, isHarnessEnabled } from "../shared/settings.js";
+import { muxOverviewRpc } from "../shared/rpc.js";
+import { muxSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const config: ProviderSessionConfig = {
   cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true,
@@ -248,8 +248,8 @@ describe("neutral core", () => {
     }
   });
 
-  it("herdrSettings exposes per-adapter toggles defaulting to true and isHarnessEnabled evaluates settingKey", () => {
-    const defaults = herdrSettings.schema.parse({});
+  it("muxSettings exposes per-adapter toggles defaulting to true and isHarnessEnabled evaluates settingKey", () => {
+    const defaults = muxSettings.schema.parse({});
     expect(defaults).toMatchObject({ enablePi: true, enableClaude: true, enableCodex: true, enableAgy: true });
     expect(isHarnessEnabled(defaults, "enablePi")).toBe(true);
     expect(isHarnessEnabled(defaults, "enableClaude")).toBe(true);
@@ -257,7 +257,7 @@ describe("neutral core", () => {
     expect(isHarnessEnabled(defaults, "enableAgy")).toBe(true);
     expect(isHarnessEnabled(defaults, undefined)).toBe(true);
 
-    const custom = herdrSettings.schema.parse({ enableClaude: false, enableAgy: false });
+    const custom = muxSettings.schema.parse({ enableClaude: false, enableAgy: false });
     expect(isHarnessEnabled(custom, "enablePi")).toBe(true);
     expect(isHarnessEnabled(custom, "enableClaude")).toBe(false);
     expect(isHarnessEnabled(custom, "enableCodex")).toBe(true);
@@ -403,7 +403,7 @@ describe("neutral core", () => {
 
   it("rpc overview summarizes kind:'id' transcripts via adapter sessionRoots, resolveSessionFile, foldTranscriptLines, and companionStatus", async () => {
     const dir = await mkdtemp(join(tmpdir(), "neutral-rpc-"));
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     let stop: (() => void) | undefined;
     try {
       const file = join(dir, "id-session-99.jsonl");
@@ -449,7 +449,7 @@ describe("neutral core", () => {
         paseoUsageGuard: async () => ({ configPath: join(dir, "config.json"), usageEnabled: false, safe: true, warning: null }),
       });
 
-      const overview = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, {
+      const overview = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, {
         paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
       }));
       expect(overview.companions).toEqual({ [FAKE_HARNESS_ID]: { state: "current", path: join(dir, "ext.ts") } });

@@ -126,7 +126,7 @@ describe("generic screen reader", () => {
 
 describe("generic adapter", () => {
   it("is the single fallback, with no native session, no companion and no launch", () => {
-    expect(genericAdapter).toMatchObject({ id: "generic", nativeKinds: "any", binding: "pane", turnEvidence: "status", herdrIntegration: null });
+    expect(genericAdapter).toMatchObject({ id: "generic", nativeKinds: "any", binding: "pane", turnEvidence: "status", muxIntegration: null });
     expect(genericAdapter.launch).toBeUndefined();
     expect(genericAdapter.resumeArgs).toBeUndefined();
     expect(genericAdapter.configure).toBeUndefined();
@@ -155,7 +155,7 @@ describe("generic adapter", () => {
   it("locates a pane-bound transcript only with a live pane", async () => {
     const { observation } = observationOf({ text: "x" }, "term-9");
     expect(await genericAdapter.resolveTranscript(null, { cwd: "/w" })).toBeNull();
-    expect(await genericAdapter.resolveTranscript(null, { cwd: "/w", pane: observation })).toMatchObject({ path: "herdr-pane:term-9", nativeSessionKey: "term-9", pane: observation });
+    expect(await genericAdapter.resolveTranscript(null, { cwd: "/w", pane: observation })).toMatchObject({ path: "mux-pane:term-9", nativeSessionKey: "term-9", pane: observation });
   });
 
   it("treats shells and multiplexers as non-occupants, by name, argv0, login-shell dash or path", () => {
@@ -206,7 +206,7 @@ afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface WorldOptions { adapter?: HarnessAdapter; agent?: Partial<AgentInfo>; process?: PaneProcessInfo; routesNewWork?: (kind: string | null | undefined) => boolean }
 
-/** One Herdr stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
+/** One the backend stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
 async function world(options: WorldOptions = {}) {
   const agent = agentOf(options.agent);
   const adapter = options.adapter ?? genericAdapter;
@@ -299,7 +299,7 @@ describe("generic adapter in a session", () => {
     expect((await session.state.reader!.snapshot()).items.filter((item) => item.type === "user_message")).toEqual(expected);
   });
 
-  it("admits a prompt only while Herdr says idle or done", async () => {
+  it("admits a prompt only while the backend says idle or done", async () => {
     for (const status of ["working", "blocked", "unknown"] as const) {
       const { session, events, count } = await world({ agent: { agent_status: status } });
       await session.prompt(prompt("p1"));
@@ -312,7 +312,7 @@ describe("generic adapter in a session", () => {
     expect(promptResults(done.events)).toEqual(["p1:turn"]);
   });
 
-  it("a definite Herdr rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
+  it("a definite the backend rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
     const { session, state, events, count } = await world();
     state.promptError = new BackendError("agent_not_ready", "Agent is not ready");
     await session.prompt(prompt("p1", "ignored"));
@@ -388,7 +388,7 @@ describe("generic adapter in a session", () => {
     expect(count("agent.prompt")).toBe(0);
   });
 
-  it("keeps driving an already-bound pane that Herdr later detects as another kind", async () => {
+  it("keeps driving an already-bound pane that backend later detects as another kind", async () => {
     const resolver = createResolver(harnesses);
     const { session, agent, events } = await world({ routesNewWork: (kind) => resolver.select(kind) === genericAdapter });
     agent.agent = "pi";
@@ -398,7 +398,7 @@ describe("generic adapter in a session", () => {
     expect(promptResults(events)).toEqual(["p1:turn"]);
   });
 
-  it("ends the turn on Herdr's status alone: working, then idle held past the settle", async () => {
+  it("ends the turn on the backend's status alone: working, then idle held past the settle", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     try {
       const { session, agent, events } = await world();

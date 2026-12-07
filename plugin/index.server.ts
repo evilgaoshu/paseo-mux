@@ -9,7 +9,7 @@ import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./ser
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
 import { createTmuxClient, tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost } from "./server/host.js";
-import { herdrDensitySettings, herdrNoticeSettings, herdrSettings, herdrViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
+import { muxDensitySettings, muxNoticeSettings, muxSettings, muxViewSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { createShellEpochCache } from "./server/shell-epoch-cache.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 
@@ -19,10 +19,10 @@ const STATE_POLL_MS = 5000;
 const MULTI_BACKEND_SCOPE = "multi-backend";
 
 export default function contribute(server: PluginServerContext) {
-  const settings = server.registerSettings(herdrSettings);
-  server.registerSettings(herdrViewSettings);
-  server.registerSettings(herdrDensitySettings);
-  server.registerSettings(herdrNoticeSettings);
+  const settings = server.registerSettings(muxSettings);
+  server.registerSettings(muxViewSettings);
+  server.registerSettings(muxDensitySettings);
+  server.registerSettings(muxNoticeSettings);
   const env = process.env;
   // Adapter routing (F3): one resolver over every registered adapter, shared by providers and RPCs.
   const resolver = createResolver(harnesses);

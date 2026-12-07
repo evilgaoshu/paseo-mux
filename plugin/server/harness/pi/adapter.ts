@@ -13,6 +13,7 @@ import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, s
 import {
   MAX_PI_HEADER_BYTES,
   MAX_PI_TRANSCRIPT_BYTES,
+  isOfficialPiRef,
   normalizePiSessionPath,
   openSafePiFile,
   piAgentDir,
@@ -216,9 +217,8 @@ async function officialForkRefs(pane: PaneObservation, signal?: AbortSignal): Pr
       const entry = record(agent);
       const ref = record(entry?.agent_session);
       if (entry?.agent !== "pi" || ref?.kind !== "path" || typeof ref.value !== "string") continue;
-      if (ref.source === "herdr:pi" && ref.agent === "pi") {
-        refs.push({ kind: "path", value: ref.value, source: ref.source, agent: ref.agent });
-      }
+      const candidate: PiSessionRef = { kind: "path", value: ref.value, source: String(ref.source), agent: String(ref.agent) };
+      if (isOfficialPiRef(candidate)) refs.push(candidate);
     }
     return refs;
   } catch {
@@ -266,7 +266,7 @@ function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
   return ref;
 }
 
-/** Herdr reports a path first; an id is passed whole. Anything Pi could read as a flag or a short prefix is refused. */
+/** The backend reports a path first; an id is passed whole. Anything Pi could read as a flag or a short prefix is refused. */
 function resumeArgs(ref: AgentSessionRef): string[] {
   const value = ref.kind === "path" ? normalizePiSessionPath(ref.value) : /^[A-Za-z0-9][A-Za-z0-9._-]{7,}$/.test(ref.value) ? ref.value : undefined;
   if (!value) throw new Error("Pi's saved session reference can't be resumed safely; nothing was changed.");
@@ -320,9 +320,9 @@ export const piAdapter: PiAdapter = {
   id: "pi",
   label: "Pi",
   settingKey: "enablePi",
-  icon: "assets/pi-herdr.svg",
+  icon: "assets/pi-mux.svg",
   nativeKinds: ["pi"],
-  herdrIntegration: "pi",
+  muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
   turnEvidence: "transcript",

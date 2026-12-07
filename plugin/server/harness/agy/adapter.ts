@@ -38,7 +38,7 @@ export function isAgyProcess(proc: PaneProcessInfo): boolean {
   if (!leader) return false;
   const names = [programName(leader.name), programName(leader.argv0), programName(leader.argv?.[0])];
   if (!names.some((name) => AGY_BINARY_NAMES.has(name))) return false;
-  // Exclude headless ACP mode from being treated as an interactive Herdr TUI pane.
+  // Exclude headless ACP mode from being treated as an interactive the backend TUI pane.
   const firstSubcommand = leader.argv?.slice(1).find((arg) => !arg.startsWith("-"));
   if (firstSubcommand === "acp") return false;
   return true;
@@ -95,7 +95,7 @@ export const agyAdapter: HarnessAdapter = {
   label: "Antigravity",
   settingKey: "enableAgy",
   nativeKinds: ["agy"],
-  herdrIntegration: "antigravity-cli",
+  muxIntegration: "antigravity-cli",
   binding: "native-ref",
   sessionRefTiming: "lazy",
   turnEvidence: "transcript",

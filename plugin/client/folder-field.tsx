@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { herdrFoldersSuggestRpc } from "../shared/rpc.js";
+import { muxFoldersSuggestRpc } from "../shared/rpc.js";
 import { FOLDER_SOURCE_LABELS, FOLDER_SUGGEST_DEBOUNCE_MS, folderFieldValue, folderSuggestKey } from "./helpers.js";
 
 /** Subset of the overview's styles the field needs (kept structural so overview.tsx owns the theme). */
@@ -34,7 +34,7 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
   onSubmitEditing?(): void;
   styles: FolderFieldStyles;
 }) {
-  const suggest = useRpc(herdrFoldersSuggestRpc);
+  const suggest = useRpc(muxFoldersSuggestRpc);
   const [focused, setFocused] = useState(false);
   const query = useDebounced(value, FOLDER_SUGGEST_DEBOUNCE_MS);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);

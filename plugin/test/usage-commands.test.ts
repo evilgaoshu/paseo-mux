@@ -13,7 +13,7 @@ import { observePiBranch, parsePiTranscript, piModelContextWindow } from "../ser
 import { listPiCommands } from "../server/harness/pi/commands.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 
 const baseConfig: ProviderSessionConfig = {
   cwd: "/work",
@@ -24,7 +24,7 @@ const baseConfig: ProviderSessionConfig = {
 };
 
 const connections: ProviderConnection[] = [];
-const servers: FakeHerdr[] = [];
+const servers: FakeBackend[] = [];
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -82,7 +82,7 @@ function withUsage(adapter: HarnessAdapter, getUsage: () => TranscriptUsage | un
 
 describe("session.usage, session.metrics, read-only session.config, and prompt.command", () => {
   it("emits deduped session.usage, negotiated session.metrics, read-only session.config, and session.commands on open and updates", async () => {
-    const fake = await FakeHerdr.create();
+    const fake = await FakeBackend.create();
     servers.push(fake);
     const agent = makeAgent();
     fake.reply("agent.list", { type: "agent_list", agents: [agent] });

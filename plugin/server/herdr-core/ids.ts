@@ -34,7 +34,7 @@ export function parseHcPaneId(terminalId: string): string | null {
   return isValidHcAddress(raw) ? raw : null;
 }
 
-/** Convert a `herdr-app` space ID to a namespaced workspace ID (`hc:ws:<spaceId>`). */
+/** Convert a `mux-app` space ID to a namespaced workspace ID (`hc:ws:<spaceId>`). */
 export function toHcWorkspaceId(spaceId: string): string {
   if (spaceId.startsWith(HC_WORKSPACE_PREFIX)) return spaceId;
   return `${HC_WORKSPACE_PREFIX}${spaceId}`;

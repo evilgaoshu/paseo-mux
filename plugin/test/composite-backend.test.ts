@@ -22,13 +22,13 @@ import { type ManagementDeps } from "../server/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import {
   diagnosticsSchema,
-  herdrDiagnosticsRpc,
-  herdrOverviewRpc,
-  herdrPaneCreateRpc,
-  herdrTargetRpc,
-  herdrWorkspaceCreateRpc,
+  muxDiagnosticsRpc,
+  muxOverviewRpc,
+  muxPaneCreateRpc,
+  muxTargetRpc,
+  muxWorkspaceCreateRpc,
 } from "../shared/rpc.js";
-import { herdrSettings } from "../shared/settings.js";
+import { muxSettings } from "../shared/settings.js";
 import { herdrCoreClientAttachSpec, openMuxTerminal, tmuxClientAttachSpec } from "../client/actions.js";
 import { backendLabel, backendOf, describeBackends } from "../client/helpers.js";
 
@@ -258,7 +258,7 @@ describe("CompositeBackendClient", () => {
     expect(isTmuxBackendId("rex:b2")).toBe(false);
   });
 
-  it("respects herdr-core, rex, and tmux single-backend mode overrides and coerces persisted legacy 'herdr' setting to 'auto'", async () => {
+  it("respects herdr-core, rex, and tmux single-backend mode overrides and defaults to auto", async () => {
     const hcHit = vi.fn(async () => ({ type: "agent_list", agents: [] }));
     const rexHit = vi.fn(async () => ({ type: "agent_list", agents: [] }));
     const tmuxHit = vi.fn(async () => ({ type: "agent_list", agents: [] }));
@@ -298,10 +298,9 @@ describe("CompositeBackendClient", () => {
     expect(hcHit).toHaveBeenCalledTimes(1);
     expect(rexHit).toHaveBeenCalledTimes(1);
 
-    // Legacy persisted "herdr" value coerces cleanly to "auto"
-    expect(herdrSettings.schema.parse({ backendMode: "herdr" }).backendMode).toBe("auto");
-    expect(herdrSettings.schema.parse({}).backendMode).toBe("auto");
-    expect(herdrSettings.schema.parse({}).rexBin).toBe("");
+    expect(() => muxSettings.schema.parse({ backendMode: "herdr" })).toThrow();
+    expect(muxSettings.schema.parse({}).backendMode).toBe("auto");
+    expect(muxSettings.schema.parse({}).rexBin).toBe("");
   });
 });
 
@@ -309,7 +308,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
   const stops: (() => void)[] = [];
   afterEach(() => { for (const stop of stops.splice(0)) stop(); });
 
-  it("herdr.overview and herdr.diagnostics succeed with tmux when herdr-core and Rex are offline in auto mode", async () => {
+  it("mux.overview and mux.diagnostics succeed with tmux when herdr-core and Rex are offline in auto mode", async () => {
     const herdrCoreClient = mockBackend({
       ping: async () => { throw new Error("herdr-core offline"); },
       request: async () => { throw new Error("herdr-core offline"); },
@@ -349,10 +348,10 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     stops.push(stop);
 
     const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
-    const targetRes = herdrTargetRpc.output.parse(await handlers.get("herdr.target")!({}, { paseo: noChats }));
+    const targetRes = muxTargetRpc.output.parse(await handlers.get("mux.target")!({}, { paseo: noChats }));
     expect(targetRes.backendMode).toBe("auto");
 
-    const overview = herdrOverviewRpc.output.parse(await handlers.get("herdr.overview")!({}, { paseo: noChats }));
+    const overview = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats }));
     expect(overview.connection.status).toBe("connected");
     expect(overview.backends).toMatchObject({
       mode: "auto",
@@ -365,11 +364,11 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(row).toMatchObject({
       backend: "tmux",
       terminalId: "tmux:%1",
-      provider: "herdr-claude",
+      provider: "mux-claude",
       attach: { command: "/usr/bin/tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] },
     });
 
-    const diag = diagnosticsSchema.parse(await handlers.get("herdr.diagnostics")!({}, { paseo: noChats }));
+    const diag = diagnosticsSchema.parse(await handlers.get("mux.diagnostics")!({}, { paseo: noChats }));
     expect(diag.backends).toMatchObject({
       mode: "auto",
       herdrCore: { enabled: true, available: false },
@@ -377,11 +376,11 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       tmux: { enabled: true, available: true, version: "3.4", sessions: 1 },
     });
 
-    const paneCreated = herdrPaneCreateRpc.output.parse(await handlers.get("herdr.pane.create")!({ workspaceId: "tmux:ws:$0" }, { paseo: noChats }));
+    const paneCreated = muxPaneCreateRpc.output.parse(await handlers.get("mux.pane.create")!({ workspaceId: "tmux:ws:$0" }, { paseo: noChats }));
     expect(paneCreated.terminalId).toBe("tmux:%2");
     expect(paneCreated.attach).toEqual({ command: "/usr/bin/tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%2"] });
 
-    const wsCreated = herdrWorkspaceCreateRpc.output.parse(await handlers.get("herdr.workspace.create")!({ cwd: "/tmp" }, { paseo: noChats }));
+    const wsCreated = muxWorkspaceCreateRpc.output.parse(await handlers.get("mux.workspace.create")!({ cwd: "/tmp" }, { paseo: noChats }));
     expect(wsCreated.terminalId).toBe("tmux:%3");
     expect(wsCreated.attach?.command).toBe("/usr/bin/tmux");
 
@@ -543,7 +542,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     stops.push(stop);
 
     const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
-    const hcDiag = diagnosticsSchema.parse(await handlers.get("herdr.diagnostics")!({}, { paseo: noChats }));
+    const hcDiag = diagnosticsSchema.parse(await handlers.get("mux.diagnostics")!({}, { paseo: noChats }));
     expect(hcDiag.backends?.herdrCore).toEqual({ enabled: true, available: true, version: "0.1.23", terminals: 1, error: null });
 
     const createTerminal = vi.fn(async () => ({}));

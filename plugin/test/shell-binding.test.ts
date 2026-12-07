@@ -10,7 +10,7 @@ import type { BackendRequestFn } from "../server/harness/types.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { processGroupMembers, processInstanceId } from "../server/harness/process-identity.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { herdrChatAllowShellRpc, herdrChatShellAcknowledgeRpc } from "../shared/rpc.js";
+import { muxChatAllowShellRpc, muxChatShellAcknowledgeRpc } from "../shared/rpc.js";
 
 vi.mock("../server/harness/process-identity.js", () => ({ processInstanceId: vi.fn(), processGroupMembers: vi.fn() }));
 const psId = vi.mocked(processInstanceId);
@@ -42,7 +42,7 @@ beforeEach(() => {
 const sessions: MuxHarnessSession[] = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.close(); vi.useRealTimers(); });
 
-/** One Herdr stand-in: a plain shell pane that only `listAgents({includeShells})` can see, a mutable foreground and a request log. */
+/** One the backend stand-in: a plain shell pane that only `listAgents({includeShells})` can see, a mutable foreground and a request log. */
 /** `bindingEpoch`: the epoch the persisted flag opted in under (null = none stored); `settingEpoch`: the epoch the plugin setting holds now. */
 async function world(options: { allowShell?: boolean; setting?: boolean; unreadable?: boolean; revoked?: boolean; process?: PaneProcessInfo; env?: Record<string, string>; bindingEpoch?: number | null; settingEpoch?: number } = {}) {
   const state = { revoked: options.revoked === true, setting: options.setting ?? true, unreadable: options.unreadable ?? false, epoch: options.settingEpoch ?? EPOCH, holdText: null as Promise<void> | null, onClear: null as (() => void) | null, holdRead: null as Promise<void> | null, holdInfo: null as { nth: number; promise: Promise<void>; seen: number } | null, process: options.process ?? idle(), sendText: null as Error | null, sendKeys: null as Error | null, clearKeys: null as Error | null, processInfo: null as Error | null };
@@ -315,7 +315,7 @@ describe("shell opt-in: submission", () => {
     expect(count("pane.send_keys")).toBe(2); // clear line, then the Enter that failed
   });
 
-  it("an error typing the text is uncertain too, unless Herdr proved nothing was written", async () => {
+  it("an error typing the text is uncertain too, unless the backend proved nothing was written", async () => {
     const unknown = await world({ allowShell: true });
     unknown.state.sendText = new Error("socket closed");
     await unknown.session.prompt(prompt("p1"));
@@ -378,7 +378,7 @@ describe("shell panes in the listing", () => {
   });
 });
 
-describe("herdr.chat.allow-shell", () => {
+describe("mux.chat.allow-shell", () => {
   async function rpcWorld() {
     const openSessions = new OpenSessions();
     const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
@@ -387,7 +387,7 @@ describe("herdr.chat.allow-shell", () => {
         companionStatus: async () => ({ state: "current", path: "/x" }) });
     const w = await world({ allowShell: true, env: { PASEO_AGENT_ID: "agent-9" } });
     openSessions.add(w.session);
-    const call = (input: { agentId: string; enabled: boolean }) => handlers.get(herdrChatAllowShellRpc.name)!(input as never, {} as never);
+    const call = (input: { agentId: string; enabled: boolean }) => handlers.get(muxChatAllowShellRpc.name)!(input as never, {} as never);
     return { ...w, call };
   }
 
@@ -645,25 +645,25 @@ describe("review fix P2-3: the plugin setting is the global gate", () => {
     return { openSessions, call: (name: string, input: Record<string, unknown>) => handlers.get(name)!(input as never, {} as never) };
   }
 
-  it("herdr.chat.allow-shell enabled:true is refused while the setting is off", async () => {
+  it("mux.chat.allow-shell enabled:true is refused while the setting is off", async () => {
     const { call } = await rpcOf(false);
-    await expect(call(herdrChatAllowShellRpc.name, { agentId: "a", enabled: true })).rejects.toThrow(/turned off in the Mux plugin settings/);
+    await expect(call(muxChatAllowShellRpc.name, { agentId: "a", enabled: true })).rejects.toThrow(/turned off in the Mux plugin settings/);
   });
 
   it("enabled:false for a chat that is not reachable records a revocation and says nothing was stopped, never applied:false", async () => {
     const { call, openSessions } = await rpcOf(true);
-    await expect(call(herdrChatAllowShellRpc.name, { agentId: "closed-1", enabled: false })).rejects.toThrow(/nothing was stopped now/);
+    await expect(call(muxChatAllowShellRpc.name, { agentId: "closed-1", enabled: false })).rejects.toThrow(/nothing was stopped now/);
     expect(openSessions.isRevoked("closed-1")).toBe(true);
   });
 
-  it("herdr.chat.shell-acknowledge releases an unconfirmed delivery on the open conversation", async () => {
+  it("mux.chat.shell-acknowledge releases an unconfirmed delivery on the open conversation", async () => {
     const { call, openSessions } = await rpcOf(true);
     const w = await world({ allowShell: true, env: { PASEO_AGENT_ID: "agent-7" } });
     openSessions.add(w.session);
     w.session.markShellUncertain();
-    await expect(call(herdrChatShellAcknowledgeRpc.name, { agentId: "agent-7" })).resolves.toEqual({ acknowledged: true });
+    await expect(call(muxChatShellAcknowledgeRpc.name, { agentId: "agent-7" })).resolves.toEqual({ acknowledged: true });
     expect(w.session.shellUncertain).toBe(false);
-    await expect(call(herdrChatShellAcknowledgeRpc.name, { agentId: "nobody" })).rejects.toThrow(/not open/);
+    await expect(call(muxChatShellAcknowledgeRpc.name, { agentId: "nobody" })).rejects.toThrow(/not open/);
   });
 });
 
@@ -784,9 +784,9 @@ describe("round 3: process group, argv, epoch, ordering", () => {
   const sentKeys = (writes: Array<{ method: string; params?: Record<string, unknown> }>) => writes.map((w) => w.method === "pane.send_text" ? `text:${String(w.params?.text)}` : `keys:${(w.params?.keys as string[]).join("+")}`);
 
   describe("P2-1: ps cross-checks the foreground group", () => {
-    it("Herdr's real macOS report ([shell] only) while ps shows a second member is not idle: the prompt is refused and nothing is written", async () => {
+    it("The backend's real macOS report ([shell] only) while ps shows a second member is not idle: the prompt is refused and nothing is written", async () => {
       const { session, writes, events } = await world({ allowShell: true });
-      psGroup.mockImplementation(async (pgid) => [pgid, 4321]); // `sudo vim`: root, invisible to Herdr's foreground list
+      psGroup.mockImplementation(async (pgid) => [pgid, 4321]); // `sudo vim`: root, invisible to the backend's foreground list
       await session.live.reconcile();
       expect(session.state.status).toBe("working");
       await session.prompt(prompt("p1", "rm -rf nothing"));
@@ -889,7 +889,7 @@ describe("round 3: process group, argv, epoch, ordering", () => {
       expect(() => second.session.setAllowShell(true)).toThrow(/enable epoch/);
     });
 
-    it("herdr.chat.allow-shell enabled:true hands the setting's epoch to the conversation", async () => {
+    it("mux.chat.allow-shell enabled:true hands the setting's epoch to the conversation", async () => {
       const openSessions = new OpenSessions();
       const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
       registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
@@ -900,7 +900,7 @@ describe("round 3: process group, argv, epoch, ordering", () => {
       w.session.setAllowShell(false);
       const blocked = await world({ allowShell: false, env: { PASEO_AGENT_ID: "agent-f" } });
       openSessions.add(blocked.session);
-      await handlers.get(herdrChatAllowShellRpc.name)!({ agentId: "agent-f", enabled: true } as never, {} as never);
+      await handlers.get(muxChatAllowShellRpc.name)!({ agentId: "agent-f", enabled: true } as never, {} as never);
       expect(blocked.session.state.binding.allowShellEpoch).toBe(41);
     });
   });
@@ -997,14 +997,14 @@ describe("round 3: process group, argv, epoch, ordering", () => {
       expect(session.state.outcome).toBe("active");
     });
 
-    it("herdr.chat.allow-shell enabled:true says the setting could not be read, not that it is off", async () => {
+    it("mux.chat.allow-shell enabled:true says the setting could not be read, not that it is off", async () => {
       const handlers = new Map<string, (input: never, context: never) => Promise<unknown>>();
       registerSocketRpcs({ handle: ((rpc: { name: string }, fn: never) => { handlers.set(rpc.name, fn); }) as never },
         { socketPath: "/unused.sock", readSettings: async () => { throw new Error("unused"); }, shellEpoch: async () => { throw new Error("EIO"); }, connect: async () => { throw new Error("unused"); }, harnesses: [genericAdapter], openSessions: new OpenSessions(),
           companionStatus: async () => ({ state: "current", path: "/x" }) });
-      const call = handlers.get(herdrChatAllowShellRpc.name)!({ agentId: "a", enabled: true } as never, {} as never);
+      const call = handlers.get(muxChatAllowShellRpc.name)!({ agentId: "a", enabled: true } as never, {} as never);
       await expect(call).rejects.toThrow(/could not be read/);
-      await expect(handlers.get(herdrChatAllowShellRpc.name)!({ agentId: "a", enabled: true } as never, {} as never)).rejects.not.toThrow(/turned off/);
+      await expect(handlers.get(muxChatAllowShellRpc.name)!({ agentId: "a", enabled: true } as never, {} as never)).rejects.not.toThrow(/turned off/);
     });
   });
 

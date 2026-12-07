@@ -7,7 +7,7 @@ export interface DiagnosticsInput {
   pluginVersion: string;
   piEnabled: boolean;
   enabledHarnesses?: Readonly<Record<string, boolean>>;
-  herdr: { connected: boolean; version: string | null; error: string | null };
+  backend: { connected: boolean; version: string | null; error: string | null };
   companion: CompanionStatus;
   companions?: Readonly<Record<string, CompanionStatus>>;
   paseoUsageGuard?: PaseoUsageGuard;
@@ -94,10 +94,10 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     pluginVersion: input.pluginVersion,
     piEnabled: input.piEnabled,
     ...(enabledHarnesses ? { enabledHarnesses } : {}),
-    herdr: {
-      connected: input.herdr.connected,
-      version: input.herdr.version,
-      error: input.herdr.error === null ? null : short(input.herdr.error).slice(0, MAX_ERROR_CHARS),
+    backend: {
+      connected: input.backend.connected,
+      version: input.backend.version,
+      error: input.backend.error === null ? null : short(input.backend.error).slice(0, MAX_ERROR_CHARS),
     },
     companion: shortCompanion(input.companion),
     ...(companions ? { companions } : {}),

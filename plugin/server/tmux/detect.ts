@@ -55,7 +55,7 @@ const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cance
 
 /**
  * Lightweight screen-state classifier over `tmux capture-pane -p` output.
- * Mirrors Herdr's conservative blocked-first priority:
+ * Mirrors the backend's conservative blocked-first priority:
  * 1. Explicit visible permission/question/trust prompts, or any cursor-driven numbered menu -> `"blocked"`
  * 2. Active spinner / cancel footer / live output change -> `"working"`
  * 3. Idle prompt chrome or quiet settled screen -> `"idle"`
@@ -142,7 +142,7 @@ export interface TrackedPaneState {
 
 /**
  * Maintains monotonic per-pane counters (`state_change_seq`, `completion_seq`, `revision`)
- * across tmux polls so `TurnTracker` and `LiveSession` see the exact counter semantics Herdr provides.
+ * across tmux polls so `TurnTracker` and `LiveSession` see the exact counter semantics the backend provides.
  */
 export class TmuxStateTracker {
   private readonly states = new Map<string, TrackedPaneState>();

@@ -21,7 +21,7 @@ afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface Seen { terminalId: string; paneId: string | null; observation: PaneObservation }
 
-/** One Herdr stand-in shared by every session of a test: a mutable agent list, a pid per pane, and a screen per pane id. */
+/** One the backend stand-in shared by every session of a test: a mutable agent list, a pid per pane, and a screen per pane id. */
 function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] | "any"; binding?: "pane" | "native-ref" } = {}) {
   const screens = new Map<string, string>();
   const seen: Seen[] = [];
@@ -116,7 +116,7 @@ it("a pane whose terminal is gone at open time opens read-only with one notice, 
 it("submits the prompt with a null ref and the validated pane, and ignores the screen's turn state", async () => {
   const agents = [agentOf("t1", "pane-1")];
   const rig = world(agents);
-  // A one-line screen reads as an unfinished native turn in transcript mode; status mode gates on Herdr alone.
+  // A one-line screen reads as an unfinished native turn in transcript mode; status mode gates on the backend alone.
   rig.screens.set("pane-1", "a single line");
   const { session, events } = await rig.open(agents[0]!);
   expect(session.state.snapshot?.turnState).toBe("working");

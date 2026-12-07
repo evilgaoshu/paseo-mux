@@ -9,7 +9,7 @@ const agentInfo = (over: object = {}) => ({ terminal_id: "t1", name: null, agent
   workspace_id: "w1", tab_id: "w1:t1", pane_id: "w1:p1", focused: false, interactive_ready: true, revision: 1, ...over });
 const proc = (pid: number, name: string, argv0?: string) => ({ type: "pane_process_info", process_info: { pane_id: "w1:p1", foreground_process_group_id: pid, foreground_processes: [{ pid, name, argv0 }] } });
 
-/** Scripted Herdr: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
+/** Scripted the backend: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
 function rig(options: { name?: string; status?: string; exits?: boolean; startErrors?: Error[]; restartedRef?: typeof SESSION | null; ready?: boolean; kind?: string } = {}) {
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const signals: number[] = [];
@@ -56,7 +56,7 @@ it("preserves the existing agent name on restart", async () => {
   expect(calls.find((call) => call.method === "agent.start")?.params?.name).toBe("reviewer");
 });
 
-it("reconciles an uncertain start with the companion even when Herdr readiness lags, without starting twice", async () => {
+it("reconciles an uncertain start with the companion even when the backend readiness lags, without starting twice", async () => {
   const { deps, calls } = rig({ startErrors: [new Error("socket timed out")], ready: false });
   await expect(restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
   expect(calls.filter(c => c.method === "agent.start")).toHaveLength(1);
@@ -83,7 +83,7 @@ it("never starts a second process when the old one doesn't exit", async () => {
   expect(calls.some((call) => call.method === "agent.start")).toBe(false);
 });
 
-it("retries only while Herdr still reports the pane busy", async () => {
+it("retries only while the backend still reports the pane busy", async () => {
   const busy = rig({ startErrors: [new BackendError("agent_pane_busy", "busy"), new BackendError("agent_pane_busy", "busy")] });
   await expect(restartAgent(busy.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
   expect(busy.calls.filter((call) => call.method === "agent.start")).toHaveLength(3);

@@ -5,23 +5,23 @@ import { z } from "zod";
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).
  * The client never sends a socket path or backend address: the server resolves backends from the host settings.
  *
- * There is no `herdr.agent.start`, and the Mux screen never launches a process: every "New agent" binds a Paseo chat
- * (`agents.create` with the `herdrBind` option) to a terminal pane that already exists, or to one `herdr.pane.create` or
- * `herdr.workspace.create` just opened. A plugin RPC can't create the chat itself, because the plugin SDK has no
+ * There is no `mux.agent.start`, and the Mux screen never launches a process: every "New agent" binds a Paseo chat
+ * (`agents.create` with the `muxBind` option) to a terminal pane that already exists, or to one `mux.pane.create` or
+ * `mux.workspace.create` just opened. A plugin RPC can't create the chat itself, because the plugin SDK has no
  * agent-import call.
  */
 
 export const agentStatusSchema = z.enum(["idle", "working", "blocked", "done", "unknown"]);
 export type PaneAgentStatus = z.infer<typeof agentStatusSchema>;
 
-export const backendKindSchema = z.enum(["herdr", "herdr-core", "tmux", "rex"]);
+export const backendKindSchema = z.enum(["herdr-core", "tmux", "rex"]);
 export type BackendKind = z.infer<typeof backendKindSchema>;
 
 export const backendModeSchema = z.enum(["auto", "herdr-core", "tmux", "rex"]);
 export type BackendModeWire = z.infer<typeof backendModeSchema>;
 
 export const backendsHealthSchema = z.object({
-  mode: z.enum(["auto", "herdr", "herdr-core", "tmux", "rex"]).transform((m): BackendModeWire => (m === "herdr" ? "auto" : m)),
+  mode: backendModeSchema,
   herdrCore: z.object({
     enabled: z.boolean(),
     available: z.boolean(),
@@ -53,22 +53,22 @@ export const connectionSchema = z.discriminatedUnion("status", [
   }),
   z.object({ status: z.literal("unavailable"), error: z.string() }),
 ]);
-export type HerdrConnection = z.infer<typeof connectionSchema>;
+export type MuxConnection = z.infer<typeof connectionSchema>;
 
 export const overviewAgentSchema = z.object({
-  /** Which backend owns this pane (`herdr` or `tmux`); optional for older daemons. */
+  /** Which backend owns this pane; absent when the id belongs to none (tests). */
   backend: backendKindSchema.optional(),
   terminalId: z.string(),
   paneId: z.string(),
-  /** Herdr agent name (`paseo-xxxxxx` for agents launched from Paseo), if any. */
+  /** The backend agent name (`paseo-xxxxxx` for agents launched from Paseo), if any. */
   name: z.string().nullable(),
-  /** Terminal title as reported by Herdr (often the harness prompt plus the conversation title), if any. */
+  /** Terminal title as reported by the backend (often the harness prompt plus the conversation title), if any. */
   title: z.string().nullable(),
-  /** Herdr agent kind, e.g. `pi`. */
+  /** The backend agent kind, e.g. `pi`. */
   kind: z.string().nullable(),
   /** Harness label when a registered harness owns this kind, e.g. `Pi`; else null. */
   harness: z.string().nullable(),
-  /** Paseo provider id when a registered harness owns this kind, e.g. `herdr-pi`; else null. */
+  /** Paseo provider id when a registered harness owns this kind, e.g. `mux-pi`; else null. */
   provider: z.string().nullable(),
   status: agentStatusSchema,
   cwd: z.string().nullable(),
@@ -93,16 +93,16 @@ export const overviewAgentSchema = z.object({
    * Everything below is defaulted: a daemon that predates it omits it, and the overview still parses (the client then
    * shows no time or pane number for that agent; it never invents one).
    */
-  /** Herdr's 1-based pane number within its tab (position in `pane.list` when Herdr sends no number); null when unknown. */
+  /** The backend's 1-based pane number within its tab (position in `pane.list` when the backend sends no number); null when unknown. */
   paneNumber: z.number().int().nullable().default(null),
-  /** The pane's own name when the Herdr user gave it one (`herdr pane rename`); null otherwise. */
+  /** The pane's own name when the user gave it one in the backend; null otherwise. */
   paneLabel: z.string().max(200).nullable().default(null),
   /**
    * True for a pane with no detected agent: a plain shell or any other program. Such a row has no agent status (its `status`
    * is `unknown` and the client does not show it), no transcript facts and no restart; it can be opened in a terminal.
    */
   plain: z.boolean().default(false),
-  /** Plain panes only: the foreground program's name (`zsh`, `vim`); null when Herdr didn't say, and for an agent. */
+  /** Plain panes only: the foreground program's name (`zsh`, `vim`); null when the backend didn't say, and for an agent. */
   program: z.string().max(80).nullable().default(null),
   /** Plain panes only: the foreground program is an interactive command shell. */
   isShell: z.boolean().default(false),
@@ -145,13 +145,13 @@ export const overviewTabSchema = z.object({
 export type OverviewTab = z.infer<typeof overviewTabSchema>;
 
 export const overviewWorkspaceSchema = z.object({
-  /** Which backend owns this workspace (`herdr` or `tmux`); optional for older daemons. */
+  /** Which backend owns this workspace; absent when the id belongs to none (tests). */
   backend: backendKindSchema.optional(),
   workspaceId: z.string(),
   number: z.number().int(),
   label: z.string(),
   focused: z.boolean(),
-  /** cwd of the workspace's first pane; null when Herdr reports none. */
+  /** cwd of the workspace's first pane; null when the backend reports none. */
   cwd: z.string().nullable(),
   status: agentStatusSchema,
   tabs: z.array(overviewTabSchema),
@@ -180,8 +180,8 @@ export const paseoUsageGuardSchema = z.object({
 });
 export type PaseoUsageGuard = z.infer<typeof paseoUsageGuardSchema>;
 
-export const herdrTargetRpc = defineRpc({
-  name: "herdr.target",
+export const muxTargetRpc = defineRpc({
+  name: "mux.target",
   input: z.object({}),
   output: z.object({
     piEnabled: z.boolean(),
@@ -190,12 +190,12 @@ export const herdrTargetRpc = defineRpc({
   }),
 });
 
-export const herdrOverviewRpc = defineRpc({
-  name: "herdr.overview",
+export const muxOverviewRpc = defineRpc({
+  name: "mux.overview",
   input: z.object({
     /**
      * A read-only check: don't start the state poll and don't reconnect bound chats. The archive re-check sets it,
-     * so tapping a button has no side effects. (Named for the retired Herdr auto-start; kept for wire compatibility.)
+     * so tapping a button has no side effects. (Named for the retired the backend auto-start; kept for wire compatibility.)
      */
     noAutoStart: z.boolean().optional(),
   }),
@@ -217,17 +217,17 @@ export const herdrOverviewRpc = defineRpc({
     enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
     /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
     paseoUsageGuard: paseoUsageGuardSchema.optional(),
-    /** Per-backend health (Herdr + tmux) under the configured `backendMode`. */
+    /** Per-backend health (the backend + tmux) under the configured `backendMode`. */
     backends: backendsHealthSchema.optional(),
     /** ISO, the daemon's clock when it built this answer; the client corrects its own clock skew with it. */
     serverNow: z.string().optional(),
-    /** How often the plugin samples Herdr for state changes; state times are only accurate to about this. */
+    /** How often the plugin samples the backend for state changes; state times are only accurate to about this. */
     statePollMs: z.number().int().optional(),
     /** Shell input is allowed in the plugin settings now; a new agent in a plain shell pane can only chat then. */
     shellInput: z.boolean().default(false),
     /** Empty when the connection is unavailable. */
     workspaces: z.array(overviewWorkspaceSchema),
-    /** Linking Herdr agents to Paseo chats failed; agents still show, but "Open chat" may be missing. */
+    /** Linking the backend agents to Paseo chats failed; agents still show, but "Open chat" may be missing. */
     chatError: z.string().nullable(),
   }),
 });
@@ -243,7 +243,7 @@ export const diagnosticsSchema = z.object({
   piEnabled: z.boolean(),
   /** Per-adapter enable flags keyed by adapter id. */
   enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
-  herdr: z.object({
+  backend: z.object({
     connected: z.boolean(),
     /** The answering backends and their versions; null when none could be reached. */
     version: z.string().nullable(),
@@ -255,7 +255,7 @@ export const diagnosticsSchema = z.object({
   companions: z.record(z.string(), companionStatusSchema).optional(),
   /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
   paseoUsageGuard: paseoUsageGuardSchema.optional(),
-  /** Per-backend health (Herdr + tmux). */
+  /** Per-backend health (the backend + tmux). */
   backends: backendsHealthSchema.optional(),
   agents: z.array(z.object({ paneId: z.string(), inputReady: z.boolean().nullable() })),
   counts: z.object({
@@ -268,36 +268,36 @@ export const diagnosticsSchema = z.object({
 });
 export type Diagnostics = z.infer<typeof diagnosticsSchema>;
 
-export const herdrDiagnosticsRpc = defineRpc({
-  name: "herdr.diagnostics",
+export const muxDiagnosticsRpc = defineRpc({
+  name: "mux.diagnostics",
   input: z.object({}),
   output: diagnosticsSchema,
 });
 
 /** Restart an idle agent in place (same pane and session) so it loads its input companion (R35). */
-export const herdrAgentRestartRpc = defineRpc({
-  name: "herdr.agent.restart",
+export const muxAgentRestartRpc = defineRpc({
+  name: "mux.agent.restart",
   input: z.object({ terminalId: z.string(), paneId: z.string() }),
   output: z.object({ pid: z.number().int() }),
 });
 
 /**
- * The client created a chat bound to an existing agent (`herdrBind`) and Paseo is now listening: send its
+ * The client created a chat bound to an existing agent (`muxBind`) and Paseo is now listening: send its
  * earlier conversation. Paseo drops rows a provider sends before it subscribes to a created chat.
  */
-export const herdrChatReadyRpc = defineRpc({
-  name: "herdr.chat.ready",
+export const muxChatReadyRpc = defineRpc({
+  name: "mux.chat.ready",
   input: z.object({ terminalId: z.string() }),
   output: z.object({ flushed: z.number().int() }),
 });
 
 /**
- * Reconnect stale non-archived `herdr-*` Paseo chats whose backing terminal/agent is still live,
+ * Reconnect stale non-archived `mux-*` Paseo chats whose backing terminal/agent is still live,
  * using `paseo.agents.ref(id).reload()` so Paseo reopens `session.open("replay")`, reconciles
  * missed transcript rows, and resumes live tailing with zero user prompt.
  */
-export const herdrChatReconnectRpc = defineRpc({
-  name: "herdr.chat.reconnect",
+export const muxChatReconnectRpc = defineRpc({
+  name: "mux.chat.reconnect",
   input: z.object({
     agentId: z.string().min(1).optional(),
     /** Explicit user click: bypasses per-agent cooldown while still enforcing archived/live/active/single-flight guards. */
@@ -317,8 +317,8 @@ export const herdrChatReconnectRpc = defineRpc({
  * kept for when it is reopened. Errors when the plugin setting is off, when no open conversation in this plugin has `agentId`
  * (for off: nothing was stopped now; a closed conversation loses the flag when it is next opened), or when it is bound to an agent.
  */
-export const herdrChatAllowShellRpc = defineRpc({
-  name: "herdr.chat.allow-shell",
+export const muxChatAllowShellRpc = defineRpc({
+  name: "mux.chat.allow-shell",
   input: z.object({ agentId: z.string().min(1), enabled: z.boolean() }),
   output: z.object({ enabled: z.boolean(), applied: z.boolean() }),
 });
@@ -328,8 +328,8 @@ export const herdrChatAllowShellRpc = defineRpc({
  * for that conversation: text may sit on the command line, or the command may have run. The user checks the terminal and
  * calls this (or reopens the conversation) to continue. `acknowledged` is false when nothing was blocked.
  */
-export const herdrChatShellAcknowledgeRpc = defineRpc({
-  name: "herdr.chat.shell-acknowledge",
+export const muxChatShellAcknowledgeRpc = defineRpc({
+  name: "mux.chat.shell-acknowledge",
   input: z.object({ agentId: z.string().min(1) }),
   output: z.object({ acknowledged: z.boolean() }),
 });
@@ -337,11 +337,11 @@ export const herdrChatShellAcknowledgeRpc = defineRpc({
 /**
  * Archive the duplicate chats the user was shown for one terminal, after the server re-reads the owner chat
  * (compare-and-archive): nothing is archived unless `ownerId` is still the terminal's owner, and only ids that are
- * still its live duplicates are. Never starts Herdr. Archived chats stay restorable from Paseo's archive.
+ * still its live duplicates are. Never starts the backend. Archived chats stay restorable from Paseo's archive.
  * The server's check and its archive calls are separate steps, so a reply that lands between them still wins.
  */
-export const herdrDuplicatesArchiveRpc = defineRpc({
-  name: "herdr.duplicates.archive",
+export const muxDuplicatesArchiveRpc = defineRpc({
+  name: "mux.duplicates.archive",
   input: z.object({ terminalId: z.string(), paneId: z.string(), ownerId: z.string(), ids: z.array(z.string()) }),
   output: z.object({
     /** Why nothing was archived; null when the check passed (individual archives may still have failed). */
@@ -355,8 +355,8 @@ export const herdrDuplicatesArchiveRpc = defineRpc({
 /** A command a Paseo terminal can run without a shell. */
 export const attachSpecSchema = z.object({ command: z.string(), args: z.array(z.string()) });
 
-export const herdrWorkspaceCreateRpc = defineRpc({
-  name: "herdr.workspace.create",
+export const muxWorkspaceCreateRpc = defineRpc({
+  name: "mux.workspace.create",
   input: z.object({
     cwd: z.string().trim().min(1, "Enter a folder path"),
     label: z.string().trim().max(80).optional(),
@@ -375,21 +375,21 @@ export const herdrWorkspaceCreateRpc = defineRpc({
 });
 
 /**
- * "New agent in this workspace": open a new Herdr tab (one empty shell pane) in an existing workspace. It never starts a
+ * "New agent in this workspace": open a new backend tab (one empty shell pane) in an existing workspace. It never starts a
  * program in the pane. The client then binds a chat to the pane when `shellInput` is true; the plugin setting that lets a
  * chat type into a plain shell is off by default, and then the pane just appears in the list.
  */
-export const herdrPaneCreateRpc = defineRpc({
-  name: "herdr.pane.create",
+export const muxPaneCreateRpc = defineRpc({
+  name: "mux.pane.create",
   input: z.object({ workspaceId: z.string().min(1) }),
   output: z.object({
     workspaceId: z.string(),
     tabId: z.string(),
     paneId: z.string(),
-    /** Which backend owns this pane (`herdr` or `tmux`); optional for older daemons. */
+    /** Which backend owns this pane; absent when the id belongs to none (tests). */
   backend: backendKindSchema.optional(),
   terminalId: z.string(),
-    /** The new pane's folder as Herdr reports it; null when it doesn't. */
+    /** The new pane's folder as the backend reports it; null when it doesn't. */
     cwd: z.string().nullable(),
     shellInput: z.boolean(),
     /** The backend's attach argv for the new pane, so the client can open it as a Paseo terminal; null when unavailable. */
@@ -397,7 +397,7 @@ export const herdrPaneCreateRpc = defineRpc({
   }),
 });
 
-export const folderSourceSchema = z.enum(["herdr", "paseo", "filesystem"]);
+export const folderSourceSchema = z.enum(["backend", "paseo", "filesystem"]);
 export type FolderSource = z.infer<typeof folderSourceSchema>;
 export const folderSuggestionSchema = z.object({ path: z.string(), source: folderSourceSchema });
 export type FolderSuggestion = z.infer<typeof folderSuggestionSchema>;
@@ -406,8 +406,8 @@ export type FolderSuggestion = z.infer<typeof folderSuggestionSchema>;
  * Folder autocomplete for the Mux screen's folder fields. The daemon host owns the filesystem and the
  * home directory, so the client asks here (it also uses `resolved` to turn `~/x` into an absolute path).
  */
-export const herdrFoldersSuggestRpc = defineRpc({
-  name: "herdr.folders.suggest",
+export const muxFoldersSuggestRpc = defineRpc({
+  name: "mux.folders.suggest",
   input: z.object({ query: z.string().max(4096) }),
   output: z.object({
     /** Absolute, normalised form of the query (`~` expanded); null when it isn't an absolute path. */
@@ -427,8 +427,8 @@ export type QuotaWindowWire = z.infer<typeof quotaWindowSchema>;
  * Manual-only Antigravity quota refresh: executes `agy -p "/usage" --output-format json` strictly on explicit user tap
  * (never called on timers or startup) and caches the result locally for `session.metrics`.
  */
-export const herdrQuotaRefreshAgyRpc = defineRpc({
-  name: "herdr.quota.refresh-agy",
+export const muxQuotaRefreshAgyRpc = defineRpc({
+  name: "mux.quota.refresh-agy",
   input: z.object({}),
   output: z.object({
     fiveHour: quotaWindowSchema.optional(),

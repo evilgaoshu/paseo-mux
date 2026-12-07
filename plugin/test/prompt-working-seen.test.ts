@@ -71,7 +71,7 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
   expect(session.state.tracker.activeTurn).toBeNull();
   expect(session.state.workingSeen).toBe(false);
 
-  // The next Paseo turn ends in the transcript before Herdr reports working; Herdr's late `working` is then an echo.
+  // The next Paseo turn ends in the transcript before the backend reports working; the backend's late `working` is then an echo.
   await session.prompt(prompt("p2", "again"));
   store.append({ id: "u2", kind: "user", text: "again" });
   store.append({ id: "a2", kind: "assistant", text: "done fast" });
@@ -92,8 +92,8 @@ it("a rejection that starts no terminal turn does not leak workingSeen into the 
 
 /**
  * F1: an uncertain delivery that saw `working`, then settled idle ("did not reach the agent"), leaves `workingSeen`
- * set. The next Paseo turn is reserved with that stale flag, so a fast Stop (native end before Herdr's `working`)
- * does not arm the late-`working` guard and Herdr's echo opens a phantom turn that never ends.
+ * set. The next Paseo turn is reserved with that stale flag, so a fast Stop (native end before the backend's `working`)
+ * does not arm the late-`working` guard and the backend's echo opens a phantom turn that never ends.
  */
 it("a working flag left by an uncertain delivery that settled idle does not leak into the next fast Paseo turn (F1)", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -124,7 +124,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     agent.agent_status = "working";
     await session.live.reconcile();
     expect(session.state.workingSeen).toBe(true);
-    // Herdr goes idle with no transcript entry for our text: after the idle hold the reservation settles as failed.
+    // The backend goes idle with no transcript entry for our text: after the idle hold the reservation settles as failed.
     agent.agent_status = "idle";
     await session.live.reconcile();
     vi.setSystemTime(Date.now() + 16_000);
@@ -136,7 +136,7 @@ it("a working flag left by an uncertain delivery that settled idle does not leak
     await session.prompt(prompt("p2", "again"));
     expect(results(events)).toEqual(["p1:turn", "p2:turn"]);
     expect(session.state.workingSeen).toBe(false);
-    // That turn ends fast in the transcript; Herdr's late `working` is an echo, not a new turn.
+    // That turn ends fast in the transcript; the backend's late `working` is an echo, not a new turn.
     store.append({ id: "u2", kind: "user", text: "again" });
     store.append({ id: "a2", kind: "assistant", text: "done fast" });
     await session.live.reconcile();

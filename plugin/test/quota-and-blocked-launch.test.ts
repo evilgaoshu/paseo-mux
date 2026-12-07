@@ -189,7 +189,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     }
   });
 
-  it("herdr.overview and herdr.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
+  it("mux.overview and mux.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
     const binding = {
       harness: agyAdapter.id,
       terminalId: "hc:t11",
@@ -264,7 +264,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
           entries: [{
             agent: {
               id: "44444444-5555-4666-8777-888888888888",
-              provider: "herdr-agy",
+              provider: "mux-agy",
               title: "home",
               cwd: "/home/alice",
               updatedAt: "2026-12-06T07:57:00.000Z",
@@ -280,7 +280,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     };
 
     try {
-      const okRes = await handlers.get("herdr.chat.reconnect")!(
+      const okRes = await handlers.get("mux.chat.reconnect")!(
         { agentId: "44444444-5555-4666-8777-888888888888", force: true },
         { paseo },
       );
@@ -289,7 +289,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
 
       // If the occupant PID was replaced in the pane, lazy-null-ref chat must NOT match!
       livePid = 999999;
-      const replacedRes = await handlers.get("herdr.chat.reconnect")!(
+      const replacedRes = await handlers.get("mux.chat.reconnect")!(
         { agentId: "44444444-5555-4666-8777-888888888888", force: true },
         { paseo },
       );
@@ -329,7 +329,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const cachePath = claudeQuotaCachePath(host);
     const now = Date.UTC(2026, 11, 6, 10, 0, 0);
 
-    await mkdir(join(dir, "state", "paseo4herdr"), { recursive: true });
+    await mkdir(join(dir, "state", "paseo-mux"), { recursive: true });
     await writeFile(
       cachePath,
       JSON.stringify({
@@ -427,9 +427,9 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
 
     // Uninstall cleanup removes claude-quota.json, agy-quota.json, managed statusLine script, and statusLine key
     const claudeDir = join(dir, ".claude");
-    const statusLinePath = join(claudeDir, "hooks", "paseo4herdr-claude-statusline.sh");
+    const statusLinePath = join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh");
     await mkdir(join(claudeDir, "hooks"), { recursive: true });
-    await writeFile(statusLinePath, "#!/bin/sh\n# paseo4herdr claude statusline hook\n");
+    await writeFile(statusLinePath, "#!/bin/sh\n# paseo-mux claude statusline hook\n");
     await writeFile(
       join(claudeDir, "settings.json"),
       JSON.stringify({ model: "opus", statusLine: { type: "command", command: statusLinePath } }, null, 2),
@@ -705,7 +705,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     expect(cleanEnv.PATH).toContain(localBin);
   });
 
-  it("herdr.quota.refresh-agy surfaces failures in session.metrics, enforces 60s server-side cooldown, and pushes quota immediately on success", async () => {
+  it("mux.quota.refresh-agy surfaces failures in session.metrics, enforces 60s server-side cooldown, and pushes quota immediately on success", async () => {
     let clockMs = Date.UTC(2026, 11, 6, 10, 0, 0);
     const openSessions = new OpenSessions();
     const agyEvents: ProviderEvent[] = [];
@@ -777,7 +777,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     );
 
     try {
-      const invoke = handlers.get("herdr.quota.refresh-agy")!;
+      const invoke = handlers.get("mux.quota.refresh-agy")!;
 
       // 1. Failure surfaces concise warning row in session.metrics AND rejects RPC
       refreshAgyQuota.mockRejectedValueOnce(new Error("Authentication required"));

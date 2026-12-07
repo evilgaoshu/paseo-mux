@@ -11,15 +11,15 @@ import {
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { herdrDiagnosticsRpc, type PaseoUsageGuard } from "../shared/rpc.js";
-import { herdrSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
+import { muxDiagnosticsRpc, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
 import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner, withShellSwitch } from "./helpers.js";
 
-type Ready = Extract<SettingsState<typeof herdrSettings.schema>, { status: "ready" }>;
+type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
 /** Bug-report data in one tap: fetched from the daemon on press, never polled. */
 function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
-  const fetchDiagnostics = useRpc(herdrDiagnosticsRpc);
+  const fetchDiagnostics = useRpc(muxDiagnosticsRpc);
   const [state, setState] = useState<{ status: "idle" | "busy" | "copied" } | { status: "failed"; error: string; text?: string }>({ status: "idle" });
   const [usageGuard, setUsageGuard] = useState<PaseoUsageGuard | undefined>(undefined);
   const muted = useMemo(() => ({ color: theme.colors.foregroundMuted }), [theme]);
@@ -160,7 +160,7 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
           ))}
           <SettingsSwitch
             label="Allow shell input"
-            hint="Off (default): no conversation can type into a plain shell pane, whatever its own setting says; open shell conversations freeze. On: a conversation that opted in (herdrBind allowShell) runs its prompts as shell commands. Turning this off disarms every conversation that opted in, closed ones included; turning it on again does not re-arm them."
+            hint="Off (default): no conversation can type into a plain shell pane, whatever its own setting says; open shell conversations freeze. On: a conversation that opted in (muxBind allowShell) runs its prompts as shell commands. Turning this off disarms every conversation that opted in, closed ones included; turning it on again does not re-arm them."
             value={settings.values.allowShell}
             disabled={settings.saving}
             onValueChange={toggleShell}
@@ -199,8 +199,8 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
   );
 }
 
-export function HerdrSettings({ theme }: PluginSurfaceProps) {
-  const settings = useSettings(herdrSettings);
+export function MuxSettings({ theme }: PluginSurfaceProps) {
+  const settings = useSettings(muxSettings);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   if (settings.status === "loading") return <Text style={fg}>Loading settings…</Text>;
   if (settings.status !== "ready")

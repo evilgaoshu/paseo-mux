@@ -7,11 +7,11 @@ import { processGroupMembers, processInstanceId } from "../process-identity.js";
 import { openScreenReader, recordSubmittedPrompt } from "./screen.js";
 
 /**
- * Generic adapter: any Herdr-detected agent kind that has no dedicated adapter, bound by pane (no native session ref).
- * Timeline = the pane's screen (see screen.ts); turns end on Herdr's status counters (`turnEvidence: "status"`);
- * prompts go through Herdr's `agent.prompt`, which refuses an unknown agent, a blocked agent or a pane whose
+ * Generic adapter: any backend-detected agent kind that has no dedicated adapter, bound by pane (no native session ref).
+ * Timeline = the pane's screen (see screen.ts); turns end on the backend's status counters (`turnEvidence: "status"`);
+ * prompts go through the backend's `agent.prompt`, which refuses an unknown agent, a blocked agent or a pane whose
  * foreground process is not the agent before writing anything. No launch, restart, model, fork or approval support.
- * Approvals stay in the terminal: Herdr `blocked` raises the core's "needs approval in the terminal" notice.
+ * Approvals stay in the terminal: the backend `blocked` raises the core's "needs approval in the terminal" notice.
  */
 /** Foreground leaders that execute whatever is typed at them as commands: the only processes typed into. */
 const COMMAND_SHELLS: Record<string, true> = Object.fromEntries(
@@ -32,7 +32,7 @@ const isNotAgent = (process: { name: string; argv0?: string | null }): boolean =
 /** What clears the shell's command line before a prompt is typed: end of line, then kill-line (emacs keymaps; canonical-mode shells kill the line with Ctrl+U). Vi-mode shells in command mode may keep text. */
 const CLEAR_LINE_KEYS = ["ctrl+e", "ctrl+u"];
 
-/** Errors Herdr raises before it writes anything to the pane. */
+/** Errors the backend raises before it writes anything to the pane. */
 const BEFORE_WRITE: Record<string, true> = { pane_not_found: true, invalid_params: true };
 
 /**
@@ -52,7 +52,7 @@ const shellSupport: ShellSupport = {
     // The one async settings read comes first. From the foreground check to the last write only `allowedNow` (no I/O) is used,
     // so the window in which the pane can change under us is as short as the requests themselves.
     if (!(await stillAllowed())) return refused;
-    /** Null when the shell is at an idle prompt right now: Herdr's own report and `ps` (which sees the root processes Herdr hides) agree. */
+    /** Null when the shell is at an idle prompt right now: The backend's own report and `ps` (which sees the root processes the backend hides) agree. */
     const notIdle = async (): Promise<PromptDelivery | null> => {
       try {
         const process = PaneProcessInfoResultSchema.parse(await request("pane.process_info", { pane_id: target.paneId }, { signal })).process_info;
@@ -100,14 +100,14 @@ export const genericAdapter: HarnessAdapter = {
   id: "generic",
   label: "Generic",
   nativeKinds: "any",
-  herdrIntegration: null,
+  muxIntegration: null,
   binding: "pane",
   turnEvidence: "status",
   shell: shellSupport,
   // No `launch`, `resumeArgs`, `readConfig`, `configure`, approvals or forks: import/bind only.
   /** Pane-bound: the locator needs the live pane. Without one the pane can't be read and the chat opens read-only. */
   resolveTranscript: async (_ref, ctx) => ctx.pane
-    ? { path: `herdr-pane:${ctx.pane.terminalId}`, nativeSessionKey: ctx.pane.terminalId, pane: ctx.pane }
+    ? { path: `mux-pane:${ctx.pane.terminalId}`, nativeSessionKey: ctx.pane.terminalId, pane: ctx.pane }
     : null,
   nativeSessionKey: (ref) => ref.value,
   openTranscript: (locator: TranscriptLocator): TranscriptReader => {

@@ -98,7 +98,7 @@ const resolvedIds = (events: ProviderEvent[]) => events.flatMap((event) => event
 const notices = (events: ProviderEvent[]) => events.flatMap((event) => event.type === "session.notice" ? [event.notice] : []);
 const rows = (events: ProviderEvent[]) => events.flatMap((event) => event.type === "timeline.item" && event.item.type === "plugin"
   ? [{ id: event.item.id, kind: event.item.kind, version: event.item.version, pluginId: event.item.pluginId, data: DecisionRowSchema.parse(event.item.data) }] : []);
-/** Herdr reports `blocked`; the live loop observes it and polls. */
+/** The backend reports `blocked`; the live loop observes it and polls. */
 async function block(rig: Rig): Promise<void> {
   rig.agent.agent_status = "blocked";
   await rig.session.live.reconcile();
@@ -130,7 +130,7 @@ it("polls on open and emits a native tool card on entering blocked, on the 250/5
     description: expect.stringContaining("writes a file"),
     input: { command: "touch x" },
     actions: [{ id: "allow", label: "Allow", behavior: "allow", variant: "primary" }, { id: "deny", label: "Deny", behavior: "deny", variant: "danger" }],
-    metadata: { herdr: { kind: "tool", approvalMode: "always-ask" } },
+    metadata: { mux: { kind: "tool", approvalMode: "always-ask" } },
   });
   expect(permissions(rig.events)[0].description).toContain("touch x");
   await rig.release(3);
@@ -182,7 +182,7 @@ it("maps a Paseo Allow and a Paseo Deny to the harness and records the decision"
   expect(rig.approvals.resolveCalls).toEqual([{ id: "t1", decision: { type: "allow" } }, { id: "t2", decision: { type: "deny" } }]);
   expect(resolvedIds(rig.events)).toEqual(["t1", "t2"]);
   expect(rows(rig.events).map((row) => [row.id, row.data.outcome, row.data.source])).toEqual([["t1", "approved", "paseo"], ["t2", "denied", "paseo"]]);
-  expect(rows(rig.events)[0]).toMatchObject({ pluginId: "paseo-mux", kind: "herdr-decision", version: 1 });
+  expect(rows(rig.events)[0]).toMatchObject({ pluginId: "paseo-mux", kind: "mux-decision", version: 1 });
   expect(describeDecision(rows(rig.events)[0].data)).toBe("Approved in Paseo");
   const persisted = rig.events.filter((event) => event.type === "session.persistence").at(-1);
   expect(persisted && persisted.type === "session.persistence" ? (persisted.persistence.data as { decisions: unknown[] }).decisions : []).toHaveLength(2);
@@ -217,7 +217,7 @@ it("builds a question card with unique headers and maps answers back: commas ins
     { question: "Which size?", header: "Which size?", options: [{ label: "S" }, { label: "M" }], multiSelect: false, allowOther: true, allowEmpty: false, dismissLabel: "Chat instead" },
     { question: "Which size?", header: "Which size? (2)", options: [{ label: "S" }], multiSelect: false, allowOther: true, allowEmpty: false, dismissLabel: "Chat instead" },
   ] });
-  expect(card.metadata).toEqual({ herdr: { kind: "question", questionIds: ["a", "b", "c"], headers: ["Colour", "Which size?", "Which size? (2)"] } });
+  expect(card.metadata).toEqual({ mux: { kind: "question", questionIds: ["a", "b", "c"], headers: ["Colour", "Which size?", "Which size? (2)"] } });
   await rig.session.approvals.respond("q1", { behavior: "allow", updatedInput: { ...card.input, answers: {
     Colour: "Red, dark, Blue, mauve", "Which size?": "M", "Which size? (2)": "something else" } } });
   expect(rig.approvals.resolveCalls).toEqual([{ id: "q1", decision: { type: "answer", answers: [
@@ -281,9 +281,9 @@ it("records a terminal decision, then answers Paseo with the true response, then
   expect(byId.t1).toEqual({ behavior: "allow", selectedActionId: "allow" });
   expect(byId.t2).toEqual({ behavior: "deny", selectedActionId: "deny", message: "Denied in the terminal" });
   expect(byId.t3).toEqual({ behavior: "deny", message: "Cancelled in the terminal", interrupt: true });
-  expect(byId.q1).toMatchObject({ behavior: "allow", updatedInput: { answers: { Colour: "Red, dark, Blue, mauve" }, herdr: { outcome: "answered", source: "terminal" } } });
-  expect(byId.q2).toMatchObject({ behavior: "allow", updatedInput: { answers: { Pick: "One" }, herdr: { outcome: "timed_out", source: "system" } } });
-  expect(byId.q3).toMatchObject({ behavior: "allow", updatedInput: { answers: {}, herdr: { outcome: "chat", source: "terminal" } } });
+  expect(byId.q1).toMatchObject({ behavior: "allow", updatedInput: { answers: { Colour: "Red, dark, Blue, mauve" }, mux: { outcome: "answered", source: "terminal" } } });
+  expect(byId.q2).toMatchObject({ behavior: "allow", updatedInput: { answers: { Pick: "One" }, mux: { outcome: "timed_out", source: "system" } } });
+  expect(byId.q3).toMatchObject({ behavior: "allow", updatedInput: { answers: {}, mux: { outcome: "chat", source: "terminal" } } });
   expect(byId.q4).toEqual({ behavior: "deny", message: "Cancelled in the terminal", interrupt: true });
   // The harness was never asked to decide anything: Paseo's forward only acknowledged.
   expect(rig.approvals.resolveCalls).toEqual([]);
@@ -472,7 +472,7 @@ it("treats pending as authoritative: a card the harness stops listing is withdra
 it("replays persisted decision rows on open and never shows a decided card again", async () => {
   const stored = { id: "t1", data: { kind: "tool" as const, outcome: "approved" as const, source: "terminal" as const, title: "Allow tool: bash", at: AT } };
   const rig = await setup({ history: "replay", binding: (binding) => { binding.decisions = [stored]; } });
-  expect(rows(rig.events)).toEqual([{ id: "t1", kind: "herdr-decision", version: 1, pluginId: "paseo-mux", data: stored.data }]);
+  expect(rows(rig.events)).toEqual([{ id: "t1", kind: "mux-decision", version: 1, pluginId: "paseo-mux", data: stored.data }]);
   const replayed = rig.events.findIndex((event) => event.type === "timeline.item" && event.item.type === "plugin");
   expect(replayed).toBeGreaterThan(rig.events.findIndex((event) => event.type === "session.opened"));
   expect(replayed).toBeLessThan(rig.events.findIndex((event) => event.type === "session.ready"));
@@ -505,7 +505,7 @@ it("uses the session's Paseo agent id and the provider routes session.permission
   let server: Server | undefined;
   let connection: ProviderConnection | undefined;
   try {
-    directory = await mkdtemp(join(tmpdir(), "herdr-perm-"));
+    directory = await mkdtemp(join(tmpdir(), "mux-perm-"));
     const socket = join(directory, "herdr.sock");
     const agent = { ...makeAgent("blocked") };
     server = createServer((stream) => {

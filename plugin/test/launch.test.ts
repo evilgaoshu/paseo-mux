@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { FakeHerdr } from "./fake-herdr.js";
+import { FakeBackend } from "./fake-backend.js";
 import { makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
-import { HerdrClient } from "./support/herdr-socket-client.js";
+import { SocketBackendClient } from "./support/socket-backend-client.js";
 import { BackendError } from "../server/backend/types.js";
 import { LaunchError, launchAgent, type LaunchDeps } from "../server/launch.js";
 
@@ -65,7 +65,7 @@ interface Call {
 
 type Handler = (params: Record<string, unknown>, sim: Sim) => unknown;
 
-/** Scripted Herdr with a virtual clock: sleep advances time, each request costs 50 ms. */
+/** Scripted the backend with a virtual clock: sleep advances time, each request costs 50 ms. */
 class Sim {
   t = 0;
   startedAt: number | undefined;
@@ -206,7 +206,7 @@ describe("launchAgent", () => {
     expect(sim.of("pane.process_info").every((c) => c.at < detectedAt + 100)).toBe(true);
   });
 
-  it("refuses an adapter that cannot launch before any Herdr request", async () => {
+  it("refuses an adapter that cannot launch before any backend request", async () => {
     const sim = new Sim();
     const bindOnly = makeFakeAdapter(undefined, { launch: null });
     const error = await failure(run(sim, undefined, undefined, {}, bindOnly));
@@ -464,7 +464,7 @@ describe("launchAgent", () => {
     expect(sim.of("agent.rename")[0].params).toEqual({ target: "p1", name: "paseo-aaaaaa" });
   });
 
-  describe("unreachable Herdr", () => {
+  describe("unreachable backend", () => {
     const refused = () => Object.assign(new Error("connect ECONNREFUSED /tmp/herdr.sock"), { code: "ECONNREFUSED" });
 
     it("fails with unreachable well before the deadline when polling gets no replies for 5 s", async () => {
@@ -513,7 +513,7 @@ describe("launchAgent", () => {
       expect(result.agentName).toBe("paseo-aaaaaa");
     });
 
-    it("also fails with unreachable when the start reply is lost and Herdr stays down", async () => {
+    it("also fails with unreachable when the start reply is lost and the backend stays down", async () => {
       const sim = new Sim()
         .on("agent.start", () => {
           throw refused();
@@ -637,15 +637,15 @@ describe("launchAgent", () => {
   });
 });
 
-describe("launchAgent against the fake Herdr socket", () => {
-  let fake: FakeHerdr | undefined;
+describe("launchAgent against the fake the backend socket", () => {
+  let fake: FakeBackend | undefined;
   afterEach(async () => {
     await fake?.close();
     fake = undefined;
   });
 
   it("creates, starts (after a name collision) and becomes ready over the real wire", async () => {
-    fake = await FakeHerdr.create();
+    fake = await FakeBackend.create();
     let started = 0;
     fake
       .reply("pane.list", { type: "pane_list", panes: [] })
@@ -666,7 +666,7 @@ describe("launchAgent against the fake Herdr socket", () => {
       .handle("agent.get", (request, stream) => {
         stream.end(JSON.stringify({ id: request.id, result: { type: "agent_info", agent: agent({ name: request.params.target, ...READY }) } }) + "\n");
       });
-    const client = new HerdrClient(fake.socketPath);
+    const client = new SocketBackendClient(fake.socketPath);
     const names = ["paseo-first", "paseo-second"];
     const result = await launchAgent(
       { request: (m, p, o) => client.request(m, p, o), makeName: () => names.shift()!, checkDirectory: async () => {} },
@@ -680,7 +680,7 @@ describe("launchAgent against the fake Herdr socket", () => {
   });
 
   it("maps agent_not_found from the real client to EXIT after the name was seen", async () => {
-    fake = await FakeHerdr.create();
+    fake = await FakeBackend.create();
     let gets = 0;
     fake
       .reply("pane.list", { type: "pane_list", panes: [] })
@@ -700,7 +700,7 @@ describe("launchAgent against the fake Herdr socket", () => {
           stream.end(JSON.stringify({ id: request.id, error: { code: "agent_not_found", message: "gone" } }) + "\n");
         }
       });
-    const client = new HerdrClient(fake.socketPath);
+    const client = new SocketBackendClient(fake.socketPath);
     const error = await failure(
       launchAgent(
         { request: (m, p, o) => client.request(m, p, o), makeName: () => "paseo-x", checkDirectory: async () => {} },

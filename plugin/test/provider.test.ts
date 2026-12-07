@@ -26,7 +26,7 @@ afterEach(async () => {
 });
 
 it("imports an active Pi chain and sends a prompt only to its bound idle pane", async () => {
-  directory = await mkdtemp(join(tmpdir(), "herdr-provider-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-provider-"));
   const transcript = join(await realpath(directory), "session.jsonl");
   const socket = join(directory, "herdr.sock");
   await writeFile(transcript, [
@@ -147,7 +147,7 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
 // --- Create path (no persistence): provider dispatch ---------------------------------------
 async function createRig(options: { companion?: { ok: boolean; diagnostic?: string }; launch: (signal: AbortSignal) => Promise<LaunchResult>; config?: FakeConfig; isEnabled?: () => Promise<boolean>;
   target?: { socket?: (rigSocket: string) => string } }) {
-  directory = await mkdtemp(join(tmpdir(), "herdr-create-"));
+  directory = await mkdtemp(join(tmpdir(), "mux-create-"));
   const socket = join(directory, "herdr.sock");
   const agent = { terminal_id: "term-new", pane_id: "pane-new", agent: "fake", name: "paseo-abc123", cwd: "/work",
     agent_status: "idle", screen_detection_skipped: false, state_labels: {}, tokens: {},
@@ -251,7 +251,7 @@ it("refuses to launch while the harness toggle is off, lists nothing, and still 
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.closed")).toBe(true));
 });
 
-it("keeps an open session on the Herdr socket it opened on after the target changes", async () => {
+it("keeps an open session on the backend socket it opened on after the target changes", async () => {
   let path: string | undefined;
   const { connection, events, sent } = await createRig({ companion: { ok: true }, launch: async () => launchedAgent(),
     target: { socket: (rigSocket) => path ?? rigSocket } });

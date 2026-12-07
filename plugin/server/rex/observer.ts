@@ -119,7 +119,7 @@ function defaultSpawnRex(rexBin: string): RexSpawnFn {
 
 /**
  * Push-based `BackendSubscription` backed by `rex --autostart=false events --all --json`.
- * Debounces bursty Rex NDJSON events, diffs coherent snapshots into Herdr event envelopes,
+ * Debounces bursty Rex NDJSON events, diffs coherent snapshots into the backend event envelopes,
  * and tears down the child process and timers cleanly on `close()` or `AbortSignal`.
  */
 export function createRexObserver(options: RexObserverOptions): BackendSubscription {
