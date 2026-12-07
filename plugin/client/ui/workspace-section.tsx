@@ -4,7 +4,7 @@ import { rowTexts } from "../row.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
 import { useCopyText } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
-import { HostBadge, IconButton, RowButton } from "./primitives.js";
+import { Badge, HostBadge, IconButton, RowButton } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
 /**
@@ -45,7 +45,7 @@ export function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput =
             </>
           ) : null}
           <Text style={[styles.h2, { flexShrink: 1 }]} numberOfLines={1} accessibilityRole="header">{name}</Text>
-          {backend ? <Text style={styles.badge}>{backendLabel(backend)}</Text> : null}
+          {backend ? <Badge label={backendLabel(backend)} size="xs" styles={styles} /> : null}
         </View>
         {navigation ? <IconButton glyph="+" label={`New in ${name}`} onPress={() => onNew(workspace.id)} styles={styles} /> : null}
       </View>
