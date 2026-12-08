@@ -672,6 +672,40 @@ it("displays read-only options and scopes in approval card description and metad
   });
 });
 
+it("keeps the whole dialog preview (question and command) on the card when the option list is long", async () => {
+  const command = `  $ ${"deploy --target production ".repeat(20).trim()}`;
+  const reason = ["Would you like to run the following command?", command, "› 1. Yes, proceed (y)"].join("\n");
+  const longLabel = `Yes, and don't ask again for commands that start with \`${"deploy --target production ".repeat(20).trim()}\``;
+  const options: ApprovalOptionDescriptor[] = [
+    { index: 1, scope: "once", label: "Yes, proceed (y)", keySequence: ["enter"], highlighted: true, readOnly: false },
+    ...Array.from({ length: 12 }, (_, i): ApprovalOptionDescriptor => (
+      { index: i + 2, scope: "persistent", label: longLabel, keySequence: null, highlighted: false, readOnly: true }
+    )),
+  ];
+
+  const formatted = formatApprovalOptions(options);
+  expect(formatted.length).toBeLessThanOrEqual(700);
+  expect(formatted).toContain("more option(s) in the terminal");
+  expect(formatted).toContain("▸ 1. Yes, proceed (y) [Allow once]");
+
+  // An oversized preview keeps both ends: the command above and the options below.
+  const huge = ["Would you like to run the following command?", "  $ head-of-command", "x".repeat(3000), "› 1. Yes, proceed (y)"].join("\n");
+  const rig = await setup();
+  rig.approvals.add(tool("t-long", { reason, args: undefined, options }));
+  rig.approvals.add(tool("t-huge", { reason: huge, args: undefined, options }));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+  const card = permissions(rig.events).find((request) => request.id === "t-long")!;
+  expect(card.description!.length).toBeLessThanOrEqual(2048);
+  expect(card.description!.startsWith(reason)).toBe(true);
+  expect(card.description).toContain("Options on terminal (read-only):");
+
+  const hugeCard = permissions(rig.events).find((request) => request.id === "t-huge")!;
+  expect(hugeCard.description!.length).toBeLessThanOrEqual(2048);
+  expect(hugeCard.description).toContain("$ head-of-command");
+  expect(hugeCard.description).toContain("› 1. Yes, proceed (y)\n\nOptions on terminal (read-only):");
+});
+
 it("persists optionLabel, optionScope, and note into DecisionRowData while keeping legacy rows backward-compatible", async () => {
   expect(formatOptionScope("once")).toBe("Allow once");
   expect(formatOptionScope("session")).toBe("Session");

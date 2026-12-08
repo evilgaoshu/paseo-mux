@@ -418,7 +418,11 @@ describe("createTuiApprovalSupport", () => {
       ].join("\n");
       const h = harness(screen, { label: "Antigravity", harness: "agy" });
       const [card] = await h.snap();
-      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "approved" } });
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({
+        type: "resolved",
+        mode: "best-effort",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
       expect(h.sentKeys).toEqual([["enter"]]);
     });
 
@@ -493,9 +497,9 @@ describe("createTuiApprovalSupport", () => {
       const [agyCard] = await agy.snap();
       expect(agyCard?.kind).toBe("tool");
       if (agyCard?.kind === "tool") {
-        expect(agyCard.options?.map((o) => [o.index, o.scope, o.highlighted, o.readOnly])).toEqual([
-          [1, "once", true, false],
-          [2, "deny", false, false],
+        expect(agyCard.options?.map((o) => [o.index, o.scope, o.workspaceTrust ?? false, o.highlighted, o.readOnly])).toEqual([
+          [1, "persistent", true, true, false],
+          [2, "deny", false, false, false],
         ]);
       }
     });
@@ -531,6 +535,85 @@ describe("createTuiApprovalSupport", () => {
           expect(res.message).toContain("read-only on mobile");
         }
         expect(h.sentKeys, tc.name).toEqual([]);
+      }
+    });
+
+    it("confirms the workspace-trust answer only on a workspace-trust dialog, and records it as persistent", async () => {
+      const trustScreen = [
+        "Accessing workspace:",
+        "/home/alice/project",
+        "Do you trust the files in this folder?",
+        "❯ 1. Yes, I trust this folder",
+        "  2. No, exit",
+      ].join("\n");
+      const h = harness(trustScreen, { label: "Claude Code", harness: "claude" });
+      const [card] = await h.snap();
+      expect(card?.kind === "tool" && card.options?.[0]).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false });
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
+
+      // The same label under any other question, and any other "trust" grant, is read-only.
+      for (const options of [
+        ["❯ 1. Yes, I trust this folder", "  2. No"],
+        ["❯ 1. Yes, trust this MCP server and its tools", "  2. No"],
+      ]) {
+        const other = harness(dialog("npm test", options), { label: "Claude Code", harness: "claude" });
+        const [otherCard] = await other.snap();
+        expect(await other.resolve(otherCard!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        expect(other.sentKeys).toEqual([]);
+      }
+    });
+
+    it("permits Allow on real one-time labels that carry extra words (plan approval, Codex 'just this once')", async () => {
+      const claude = harness(
+        dialog("plan", ["  1. Yes, and auto-accept edits", "❯ 2. Yes, and manually approve edits", "  3. No, keep planning"]),
+        { label: "Claude Code", harness: "claude" },
+      );
+      const [claudeCard] = await claude.snap();
+      expect(await claude.resolve(claudeCard!.id, "allow")).toMatchObject({ type: "resolved", outcome: { optionScope: "once" } });
+      expect(claude.sentKeys).toEqual([["enter"]]);
+
+      const codex = harness(
+        ["Would you like to run the following command?", "  $ cargo test", "› 1. Yes, just this once (y)", "  2. No (esc)"].join("\n"),
+        { label: "Codex", harness: "codex" },
+      );
+      const [codexCard] = await codex.snap();
+      expect(await codex.resolve(codexCard!.id, "allow")).toMatchObject({ type: "resolved", outcome: { optionScope: "once" } });
+      expect(codex.sentKeys).toEqual([["enter"]]);
+    });
+
+    it("refuses Allow with zero keys written when a wrapped option label widens the grant on its next line", async () => {
+      const cases: Array<{ label: string; harness: ApprovalHarnessId; screen: string }> = [
+        {
+          label: "Claude Code",
+          harness: "claude",
+          screen: dialog("npm test", ["  1. Yes", "❯ 2. Yes, allow this command", "     for the rest of this session", "  3. No"]),
+        },
+        {
+          label: "Codex",
+          harness: "codex",
+          screen: [
+            "Would you like to run the following command?",
+            "  $ cargo test",
+            "› 1. Yes, proceed and",
+            "     don't ask again for `cargo test`",
+            "  2. No (esc)",
+          ].join("\n"),
+        },
+        {
+          label: "Antigravity",
+          harness: "agy",
+          screen: ["Do you want to run this command?", "> Yes, allow this command", "  for the rest of this session", "  No, exit"].join("\n"),
+        },
+      ];
+      for (const tc of cases) {
+        const h = harness(tc.screen, { label: tc.label, harness: tc.harness });
+        const [card] = await h.snap();
+        expect(await h.resolve(card!.id, "allow"), tc.label).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        expect(h.sentKeys, tc.label).toEqual([]);
       }
     });
 
@@ -661,13 +744,28 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("classifies one-time vs persistent approvals and rejects filenames like run.log", () => {
-      for (const ok of ["Yes", "Yes.", "Yes, proceed (y)", "Yes, I trust this folder", "Allow once", "Allow", "Run once"]) {
+      for (const ok of [
+        "Yes",
+        "Yes.",
+        "Yes, proceed (y)",
+        "Yes, just this once (y)",
+        "Yes, and manually approve edits",
+        "Allow once",
+        "Allow",
+        "Run once",
+      ]) {
         expect(isOneTimeAllowOption(ok)).toBe(true);
       }
       for (const bad of [
         "Yes, and don't ask again for this command",
         "Yes, allow all edits during this session (shift+tab)",
         "Allow always",
+        "Yes, I trust this folder",
+        "Yes, trust this MCP server and its tools",
+        "Yes, and bypass permissions",
+        "Yes, and auto-accept edits",
+        "Yes, allow Codex to work in this folder without asking for approval",
+        "Yes, and allow this host for this conversation (a)",
         "No",
         "No, exit",
         "run.log",

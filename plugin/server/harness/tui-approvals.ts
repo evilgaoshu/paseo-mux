@@ -8,6 +8,7 @@ import {
   type GuardedSendKeysResult,
 } from "../backend/protocol.js";
 import {
+  grantsBeyondOnce,
   inferApprovalHarness,
   parseHarnessApprovalOptions,
   type ApprovalHarnessId,
@@ -38,11 +39,8 @@ const PROMPT_TITLE_RE =
 const CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const BRAILLE_SPINNER_RE = /[\u2800-\u28FF]/g;
-/** A highlighted option Allow may confirm: a one-time yes. */
-const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|trust|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
-/** Wording that makes a "yes" persistent; Allow never confirms these. */
-const PERSISTENT_ALLOW_RE =
-  /\b(?:always|don'?t ask|do not ask|never ask|session|conversation|remember|permanent(?:ly)?|auto[- ]?(?:approve|accept|run)|all|every|from now on)\b/i;
+/** A highlighted option Allow may confirm: a one-time yes. ("trust" is never one-time: trusting is saved.) */
+const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
 
 export interface ParsedDialog {
   /** Card title: `<label>: <question>` or the generic fallback. */
@@ -250,11 +248,11 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   };
 }
 
-/** True when `option` is a one-time approval (never "always" / "don't ask again" / "for this session"). */
+/** True when `option` is a one-time approval (never "always" / "don't ask again" / "for this session" / "trust"). */
 export function isOneTimeAllowOption(option: string | null): boolean {
   if (!option) return false;
   const text = option.trim();
-  return ONE_TIME_ALLOW_RE.test(text) && !PERSISTENT_ALLOW_RE.test(text);
+  return ONE_TIME_ALLOW_RE.test(text) && !grantsBeyondOnce(text);
 }
 
 export interface TuiApprovalOptions {
@@ -508,14 +506,17 @@ export function createTuiApprovalSupport(
             message: "Could not see which option is selected in the terminal; decide in the terminal.",
           };
         }
-        if (selected.scope === "session" || selected.scope === "persistent") {
+        // The one persistent answer mobile may confirm: "yes" on a workspace-trust dialog (an agent launched from
+        // Paseo can be stuck on it at startup). The card labels it persistent; the label must be the exact trust answer.
+        const workspaceTrust = selected.workspaceTrust === true && selected.scope === "persistent" && !selected.readOnly;
+        if (!workspaceTrust && (selected.scope === "session" || selected.scope === "persistent")) {
           return {
             type: "rejected",
             code: "unsafe_selection",
             message: `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a one-time allow; decide in the terminal.`,
           };
         }
-        if (selected.scope !== "once" || selected.readOnly || !isOneTimeAllowOption(selected.label)) {
+        if (!workspaceTrust && (selected.scope !== "once" || selected.readOnly || !isOneTimeAllowOption(selected.label))) {
           return {
             type: "rejected",
             code: "unsafe_selection",
@@ -585,7 +586,7 @@ export function createTuiApprovalSupport(
       let note: string | undefined;
       if (decision.type === "allow") {
         optionLabel = live.highlightedOption!.label;
-        optionScope = "once";
+        optionScope = live.highlightedOption!.scope ?? "once";
       } else {
         const denyOpt =
           live.highlightedOption?.scope === "deny"
