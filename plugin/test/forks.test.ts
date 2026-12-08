@@ -148,7 +148,7 @@ describe("ForkWatcher", () => {
     state.forks = [{ path: "/s/fork.jsonl", sessionId: "B" }];
     await tick();
     expect(notices()).toHaveLength(0);
-    // Scan 2: The backend's ref has caught up to the fork the pane itself created.
+    // Scan 2: the backend's ref has caught up to the fork the pane itself created.
     state.agent = makeAgent("B");
     await tick();
     await tick();

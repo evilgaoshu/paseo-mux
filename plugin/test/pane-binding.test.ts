@@ -21,7 +21,7 @@ afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface Seen { terminalId: string; paneId: string | null; observation: PaneObservation }
 
-/** One the backend stand-in shared by every session of a test: a mutable agent list, a pid per pane, and a screen per pane id. */
+/** One backend stand-in shared by every session of a test: a mutable agent list, a pid per pane, and a screen per pane id. */
 function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] | "any"; binding?: "pane" | "native-ref" } = {}) {
   const screens = new Map<string, string>();
   const seen: Seen[] = [];

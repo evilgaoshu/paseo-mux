@@ -22,6 +22,7 @@ import type {
 } from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
+import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
 import { isShellForeground } from "../shell.js";
 import { detectTmuxAgentKind, stripAnsi, TmuxStateTracker, type TmuxDetectedAgentKind } from "./detect.js";
 import { listTmuxHookIntegrations, readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
@@ -285,13 +286,16 @@ export class TmuxClient implements PaneBackend {
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly tracker = new TmuxStateTracker();
   private bufferSeq = 0;
+  private disposed = false;
+  private readonly disposeController = new AbortController();
+  private readonly activeSubscriptions = new Set<() => void>();
   private snapshotCache: TmuxCachedSnapshot | null = null;
   private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
   private snapshotGeneration = 0;
 
   constructor(options: TmuxClientOptions = {}) {
     const tmuxBin = options.tmuxBin ?? "tmux";
-    this.execTmux =
+    const baseExec: TmuxExecFn =
       options.execTmux ??
       (async (args, execOpts) => {
         if (execOpts?.signal?.aborted) {
@@ -310,6 +314,13 @@ export class TmuxClient implements PaneBackend {
           throw error;
         }
       });
+    this.execTmux = (args, execOpts) => {
+      const signal = this.effectiveSignal(execOpts?.signal);
+      if (signal.aborted) {
+        return Promise.reject(new BackendError("aborted", "tmux request aborted"));
+      }
+      return baseExec(args, { ...execOpts, signal });
+    };
     this.inspectProcess =
       options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
     this.hookStore = options.hookStore ?? {};
@@ -318,6 +329,23 @@ export class TmuxClient implements PaneBackend {
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS);
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? defaultSleep;
+  }
+
+  private effectiveSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disposeController.abort(new BackendError("aborted", "tmux client disposed"));
+    for (const close of [...this.activeSubscriptions]) {
+      close();
+    }
+    this.activeSubscriptions.clear();
+    // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
+    this.invalidateSnapshotCache();
   }
 
   private invalidateSnapshotCache(): void {
@@ -407,11 +435,28 @@ export class TmuxClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal; pollMs?: number } = {},
   ): BackendSubscription {
-    return createTmuxObserver(this, {
+    if (this.disposed) {
+      const empty = (async function* () {})();
+      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
+    }
+    const inner = createTmuxObserver(this, {
       subscriptions,
-      signal: options.signal,
+      signal: this.effectiveSignal(options.signal),
       pollMs: options.pollMs ?? this.observerPollMs,
     });
+    const close = () => {
+      this.activeSubscriptions.delete(close);
+      inner.close();
+    };
+    this.activeSubscriptions.add(close);
+    const iterator = (async function* () {
+      try {
+        yield* inner;
+      } finally {
+        close();
+      }
+    })();
+    return { [Symbol.asyncIterator]: () => iterator, close };
   }
 
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
@@ -981,8 +1026,21 @@ export class TmuxClient implements PaneBackend {
       }
 
       const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
+      // Layer 1: Lightweight tmux session hook file
       const hookSession = detectedKind !== null ? await readTmuxSessionHook(raw.id, this.hookStore) : null;
       let agentSession = hookSession && hookSession.agent === detectedKind ? hookSession : null;
+      // Layer 2: Foreground process group leader argv resume flags
+      if (!agentSession && detectedKind !== null) {
+        const leaderProc =
+          (proc.foreground_process_group_id != null
+            ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
+            : undefined) ?? proc.foreground_processes[0];
+        const fromArgv = extractSessionRefFromArgv(detectedKind, leaderProc?.argv);
+        if (fromArgv) {
+          agentSession = { source: `tmux:${detectedKind}`, agent: detectedKind, ...fromArgv };
+        }
+      }
+      // Layer 3: Native PID session records (Claude ~/.claude/sessions/<pid>.json, Antigravity /proc/<pid>/fd lock)
       if (!agentSession && detectedKind === "claude") {
         const fgPid = proc.foreground_process_group_id ?? proc.foreground_processes[0]?.pid ?? null;
         if (fgPid !== null) {

@@ -24,7 +24,6 @@ import {
   readTmuxSessionHook,
   writeTmuxSessionHook,
 } from "../server/tmux/hooks.js";
-// @ts-expect-error ESM script without .d.ts
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
 
 const SEP = TMUX_FIELD_SEP;
@@ -542,5 +541,269 @@ describe("TmuxClient (mocked tmux runner)", () => {
       cwd: "/repo",
     });
     expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO_MUX_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
+  });
+
+  it("resolves agent_session from foreground leader argv for claude, codex, agy, and pi (#25 E)", async () => {
+    const stateDir = join(dir, "argv-hooks");
+    const client = createTmuxClient({
+      hookStore: { stateDir, home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}agents${SEP}1${SEP}4\n`, stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              [`%1`, `$0`, `dev`, `@0`, `agents`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `claude`, `claude`].join(SEP),
+              [`%2`, `$0`, `dev`, `@0`, `agents`, `1`, `0`, `/repo`, `200`, `/dev/pts/2`, `codex`, `codex`].join(SEP),
+              [`%3`, `$0`, `dev`, `@0`, `agents`, `2`, `0`, `/repo`, `300`, `/dev/pts/3`, `agy`, `agy`].join(SEP),
+              [`%4`, `$0`, `dev`, `@0`, `agents`, `3`, `0`, `/repo`, `400`, `/dev/pts/4`, `pi`, `pi`].join(SEP),
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "❯ \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => {
+        switch (seed.paneId) {
+          case "tmux:%1":
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 100,
+              foreground_process_group_id: 101,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 101, name: "claude", argv0: "claude", argv: ["claude", "--resume", "11111111-2222-3333-4444-555555555555"], cmdline: "claude --resume 11111111-2222-3333-4444-555555555555", cwd: "/repo" },
+              ],
+            };
+          case "tmux:%2":
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 200,
+              foreground_process_group_id: 201,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 201, name: "codex", argv0: "codex", argv: ["codex", "resume", "codex-session-9876"], cmdline: "codex resume codex-session-9876", cwd: "/repo" },
+              ],
+            };
+          case "tmux:%3":
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 300,
+              foreground_process_group_id: 301,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 301, name: "agy", argv0: "agy", argv: ["agy", "--conversation", "aaaa1111-bbbb-cccc-dddd-eeee22223333"], cmdline: "agy --conversation aaaa1111-bbbb-cccc-dddd-eeee22223333", cwd: "/repo" },
+              ],
+            };
+          default:
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 400,
+              foreground_process_group_id: 401,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 401, name: "pi", argv0: "pi", argv: ["pi", "--session", "/home/u/.pi/agent/sessions/s1.jsonl"], cmdline: "pi --session /home/u/.pi/agent/sessions/s1.jsonl", cwd: "/repo" },
+              ],
+            };
+        }
+      },
+    });
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    const byPane = new Map(agents.agents.map((a) => [a.pane_id, a.agent_session]));
+    const paneById = new Map(panes.panes.map((p) => [p.pane_id, p.agent_session]));
+
+    expect(byPane.get("tmux:%1")).toEqual({
+      source: "tmux:claude",
+      agent: "claude",
+      kind: "id",
+      value: "11111111-2222-3333-4444-555555555555",
+    });
+    expect(paneById.get("tmux:%1")).toEqual(byPane.get("tmux:%1"));
+    expect(byPane.get("tmux:%2")).toEqual({
+      source: "tmux:codex",
+      agent: "codex",
+      kind: "id",
+      value: "codex-session-9876",
+    });
+    expect(byPane.get("tmux:%3")).toEqual({
+      source: "tmux:agy",
+      agent: "agy",
+      kind: "id",
+      value: "aaaa1111-bbbb-cccc-dddd-eeee22223333",
+    });
+    expect(byPane.get("tmux:%4")).toEqual({
+      source: "tmux:pi",
+      agent: "pi",
+      kind: "path",
+      value: "/home/u/.pi/agent/sessions/s1.jsonl",
+    });
+  });
+
+  it("enforces hook > argv > pid precedence and inspects only the foreground process group leader (#25 E)", async () => {
+    const fakeHome = join(dir, "prec-home");
+    const hookDir = join(dir, "prec-hooks");
+    await mkdir(join(fakeHome, ".claude", "sessions"), { recursive: true });
+    await writeFile(
+      join(fakeHome, ".claude", "sessions", "7001.json"),
+      JSON.stringify({ pid: 7001, sessionId: "pid-session-7001", cwd: "/repo" }),
+    );
+    await writeFile(
+      join(fakeHome, ".claude", "sessions", "7002.json"),
+      JSON.stringify({ pid: 7002, sessionId: "pid-session-7002", cwd: "/repo" }),
+    );
+    await writeFile(
+      join(fakeHome, ".claude", "sessions", "7003.json"),
+      JSON.stringify({ pid: 7003, sessionId: "pid-session-7003", cwd: "/repo" }),
+    );
+    await writeTmuxSessionHook(
+      { paneId: "%10", agent: "claude", kind: "id", value: "hook-session-10" },
+      { stateDir: hookDir },
+    );
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: hookDir, home: fakeHome, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}prec${SEP}1${SEP}4\n`, stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              [`%10`, `$0`, `dev`, `@0`, `prec`, `0`, `1`, `/repo`, `7000`, `/dev/pts/10`, `claude`, `p10`].join(SEP),
+              [`%11`, `$0`, `dev`, `@0`, `prec`, `1`, `0`, `/repo`, `7010`, `/dev/pts/11`, `claude`, `p11`].join(SEP),
+              [`%12`, `$0`, `dev`, `@0`, `prec`, `2`, `0`, `/repo`, `7020`, `/dev/pts/12`, `claude`, `p12`].join(SEP),
+              [`%13`, `$0`, `dev`, `@0`, `prec`, `3`, `0`, `/repo`, `7030`, `/dev/pts/13`, `claude`, `p13`].join(SEP),
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "❯ \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => {
+        switch (seed.paneId) {
+          case "tmux:%10":
+            // Hook present + argv present + PID file present -> Hook wins (Layer 1 > Layer 2 > Layer 3)
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 7000,
+              foreground_process_group_id: 7001,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 7001, name: "claude", argv0: "claude", argv: ["claude", "--resume", "argv-session-10"], cmdline: "claude --resume argv-session-10", cwd: "/repo" },
+              ],
+            };
+          case "tmux:%11":
+            // No hook + valid argv + PID file present -> Argv wins (Layer 2 > Layer 3), even when leader is not index 0
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 7010,
+              foreground_process_group_id: 7002,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 7099, name: "grep", argv0: "grep", argv: ["grep", "-r", "wrong-child-arg"], cmdline: "grep -r wrong-child-arg", cwd: "/repo" },
+                { pid: 7002, name: "claude", argv0: "claude", argv: ["claude", "--resume", "argv-session-11"], cmdline: "claude --resume argv-session-11", cwd: "/repo" },
+              ],
+            };
+          case "tmux:%12":
+            // No hook + unsafe argv -> rejected by sanitizer, falls through to PID file (Layer 3)
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 7020,
+              foreground_process_group_id: 7003,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 7003, name: "claude", argv0: "claude", argv: ["claude", "--resume", "../etc/passwd"], cmdline: "claude --resume ../etc/passwd", cwd: "/repo" },
+              ],
+            };
+          default:
+            // Leader has no --resume; child process has -r flag -> must NOT misread child's -r flag
+            return {
+              pane_id: seed.paneId,
+              shell_pid: 7030,
+              foreground_process_group_id: 7004,
+              tty: seed.paneTty,
+              foreground_processes: [
+                { pid: 7098, name: "grep", argv0: "grep", argv: ["grep", "-r", "some-folder"], cmdline: "grep -r some-folder", cwd: "/repo" },
+                { pid: 7004, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" },
+              ],
+            };
+        }
+      },
+    });
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    const byPane = new Map(agents.agents.map((a) => [a.pane_id, a.agent_session]));
+
+    expect(byPane.get("tmux:%10")).toEqual({
+      source: "tmux:claude",
+      agent: "claude",
+      kind: "id",
+      value: "hook-session-10",
+    });
+    expect(byPane.get("tmux:%11")).toEqual({
+      source: "tmux:claude",
+      agent: "claude",
+      kind: "id",
+      value: "argv-session-11",
+    });
+    expect(byPane.get("tmux:%12")).toEqual({
+      source: "tmux:claude-pid",
+      agent: "claude",
+      kind: "id",
+      value: "pid-session-7003",
+    });
+    expect(byPane.get("tmux:%13")).toBeNull();
+  });
+
+  it("resolves argv sessions through the macOS ps path: untruncated args, leader only, npm codex wrapper (#25 E)", async () => {
+    const psCalls: string[][] = [];
+    const psByTty: Record<string, string> = {
+      ttys001: [
+        "100 100 Ss -zsh -zsh",
+        "101 101 S+ claude claude --resume 11111111-2222-3333-4444-555555555555",
+        "102 101 S+ grep grep -r some-folder",
+      ].join("\n"),
+      ttys002: [
+        "200 200 Ss -zsh -zsh",
+        "201 201 S+ node node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js resume codex-session-9876",
+        "202 201 S+ codex /opt/homebrew/lib/node_modules/@openai/codex/vendor/codex resume codex-session-9876",
+      ].join("\n"),
+    };
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "ps-hooks"), home: dir, env: {} },
+      processDeps: {
+        platform: "darwin",
+        execFile: async (_file, args) => {
+          psCalls.push(args);
+          return { stdout: psByTty[args[args.indexOf("-t") + 1]!] ?? "" };
+        },
+      },
+      execTmux: async (args) => {
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}agents${SEP}1${SEP}2\n`, stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              [`%1`, `$0`, `dev`, `@0`, `agents`, `0`, `1`, `/repo`, `100`, `/dev/ttys001`, `claude`, `claude`].join(SEP),
+              [`%2`, `$0`, `dev`, `@0`, `agents`, `1`, `0`, `/repo`, `200`, `/dev/ttys002`, `node`, `codex`].join(SEP),
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "❯ \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    const byPane = new Map(agents.agents.map((a) => [a.pane_id, a.agent_session]));
+    expect(byPane.get("tmux:%1")).toEqual({ source: "tmux:claude", agent: "claude", kind: "id", value: "11111111-2222-3333-4444-555555555555" });
+    expect(byPane.get("tmux:%2")).toEqual({ source: "tmux:codex", agent: "codex", kind: "id", value: "codex-session-9876" });
+    // `$COLUMNS` must not be able to cut the args column (and with it a resume id) short.
+    expect(psCalls.length).toBeGreaterThan(0);
+    for (const args of psCalls) expect(args).toContain("-ww");
   });
 });
