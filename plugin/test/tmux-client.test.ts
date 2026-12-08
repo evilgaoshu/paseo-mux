@@ -24,7 +24,6 @@ import {
   readTmuxSessionHook,
   writeTmuxSessionHook,
 } from "../server/tmux/hooks.js";
-// @ts-expect-error ESM script without .d.ts
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
 
 const SEP = TMUX_FIELD_SEP;
