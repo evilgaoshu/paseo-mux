@@ -271,7 +271,7 @@ export async function readHcPersistedResumeRef(
   opts: HcSessionResolveOptions = {},
 ): Promise<AgentSessionInfo | null> {
   const parsedAddr = parseHcPaneId(address);
-  if (!parsedAddr || !VALID_AGENTS.has(agentKind)) return null;
+  if (!parsedAddr || parsedAddr.includes("/") || !VALID_AGENTS.has(agentKind)) return null;
   const terminals = await readPersistedTerminals(opts);
   if (!terminals) return null;
 
@@ -314,10 +314,10 @@ export async function readHcPersistedResumeRef(
 
 /**
  * Resolve `AgentSessionInfo | null` for a `herdr-core` terminal via ordered layers:
- *  1. Hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`)
+ *  1. Hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`) — local only
  *  2. CLI resume flags in `terminal.foreground.argv`
- *  3. Native PID session records (Claude `~/.claude/sessions/<pid>.json`, Antigravity `/proc/<pid>/fd/*` `presence/<id>.lock`)
- *  4. Read-only `herdr-core` persisted `terminals.json` OSC 7577 `resume.words`
+ *  3. Native PID session records (Claude `~/.claude/sessions/<pid>.json`, Antigravity `/proc/<pid>/fd/*` `presence/<id>.lock`) — local only
+ *  4. Read-only `herdr-core` persisted `terminals.json` OSC 7577 `resume.words` — local only
  */
 export async function resolveHcSessionRef(
   input: {
@@ -328,13 +328,20 @@ export async function resolveHcSessionRef(
   },
   opts: HcSessionResolveOptions = {},
 ): Promise<AgentSessionInfo | null> {
-  const fromHook = await readHcSessionHook(input.address, input.agentKind, opts);
-  if (fromHook) return fromHook;
+  const parsedAddr = parseHcPaneId(input.address);
+  const isLocal = parsedAddr !== null && !parsedAddr.includes("/");
+
+  if (isLocal) {
+    const fromHook = await readHcSessionHook(input.address, input.agentKind, opts);
+    if (fromHook) return fromHook;
+  }
 
   const fromArgv = extractSessionRefFromArgv(input.agentKind, input.foregroundArgv);
   if (fromArgv) {
     return { source: `hc:${input.agentKind}`, agent: input.agentKind, ...fromArgv };
   }
+
+  if (!isLocal) return null;
 
   if (input.agentKind === "claude" && typeof input.foregroundPid === "number") {
     const pidSessionId = await readClaudePidSessionId(input.foregroundPid, { home: opts.home, env: opts.env });
