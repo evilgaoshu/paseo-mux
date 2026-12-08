@@ -26,7 +26,10 @@ import { parseHcPaneId } from "./herdr-core/ids.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
 import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
-import type { PermissionResponder } from "./host.js";
+import type { PaseoSessionApi } from "./host.js";
+import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
+import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
+import { MetadataMirror } from "./metadata-mirror.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -50,10 +53,12 @@ export interface SessionDeps {
   modelCache?: ModelCache;
   /** Bind path: fallback wait before re-sending history if the client never calls `flushHistory` (default {@link BIND_HISTORY_FALLBACK_MS}). */
   bindHistoryDelayMs?: number;
-  /** P3.6: the Paseo API handle captured from a lifecycle hook, once one has fired. */
-  getPaseo?: () => PermissionResponder | null;
+  /** Paseo API handle captured from a lifecycle hook, once one has fired. */
+  getPaseo?: () => PaseoSessionApi | null;
   /** Tests: shorten the transcript-mode idle-settle safety valve (default 3000ms). */
   transcriptIdleSettleMs?: number;
+  /** Tests: first retry delay of a failed or deferred `agent.metadata.mux` write (default 1000ms, doubling). */
+  metadataRetryBaseMs?: number;
   /** Tests: override settle delay after bracketed-paste image delivery (default 150ms / 120ms). */
   imagePasteSettleMs?: number;
   /** Capabilities negotiated on the provider connection (gates optional Paseo 0.19+ events like `session.metrics`). */
@@ -138,6 +143,37 @@ function formatTokenCount(tokens: number): string {
 type SessionMetric = { label: string; value: string; tone?: "default" | "ok" | "warning" | "danger" };
 
 
+export function backendOfTerminalId(terminalId: string): MuxAgentMetadata["backend"] | null {
+  if (isHerdrCoreBackendId(terminalId)) return "herdr-core";
+  if (isRexBackendId(terminalId)) return "rex";
+  if (isTmuxBackendId(terminalId)) return "tmux";
+  return null;
+}
+
+/**
+ * Pure builder for the `agent.metadata.mux` payload mirrored onto a Paseo agent.
+ * Intentionally excludes live polled runtime state (`inputReady`, working/idle, `canSteer`, `canRestart`).
+ * Returns `null` when `binding.terminalId` does not carry a recognized backend prefix.
+ */
+export function buildMuxAgentMetadata(
+  binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
+  pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
+  outcome: MuxAgentMetadata["outcome"],
+): MuxAgentMetadata | null {
+  const backend = backendOfTerminalId(binding.terminalId);
+  if (!backend) return null;
+  return {
+    version: MUX_METADATA_VERSION,
+    backend,
+    terminalId: binding.terminalId,
+    paneId: pane?.pane_id || null,
+    workspaceId: pane?.workspace_id || null,
+    harness: binding.harness,
+    outcome,
+    sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
+  };
+}
+
 export class MuxHarnessSession {
   readonly state: SessionState;
   readonly controller = new AbortController();
@@ -167,10 +203,18 @@ export class MuxHarnessSession {
   private quotaError: string | null = null;
   private commandsEmitted = false;
   private degradedNoticeEmitted = false;
+  /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
+  private readonly metadata: MetadataMirror;
+  private metadataArmed = false;
   /** Live view of this session's pane for pane-bound adapters; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
   constructor(readonly sessionId: string, binding: Binding, readonly deps: SessionDeps) {
+    this.metadata = new MetadataMirror({
+      agentId: () => this.paseoAgentId,
+      ...(deps.getPaseo ? { getPaseo: deps.getPaseo } : {}),
+      ...(deps.metadataRetryBaseMs !== undefined ? { retryBaseMs: deps.metadataRetryBaseMs } : {}),
+    });
     const lazyNoRef = deps.adapter.binding === "native-ref" && deps.adapter.sessionRefTiming === "lazy" && binding.sessionRef === null;
     this.state = {
       binding, paneId: null, process: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
@@ -436,6 +480,8 @@ export class MuxHarnessSession {
         capabilities: this.capabilities, persistence: persistenceOf(this.state.binding),
         cwd: this.state.binding.cwd || config.cwd, title: this.state.binding.agentName ?? config.title });
       for (const event of held) this.emit(event);
+      this.metadataArmed = true;
+      this.syncAgentMetadata();
     };
     // A pane-bound session that failed validation has no pane to read.
     const locator = paneBound && this.state.outcome !== "active" ? null
@@ -587,6 +633,7 @@ export class MuxHarnessSession {
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {
     this.controller.abort();
+    this.metadata.close();
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
     this.heldRows = null;
@@ -801,6 +848,7 @@ export class MuxHarnessSession {
     if (!previous || moved || adoptedRef) this.persist();
     if (moved) this.live.paneChanged();
     this.committed = agent;
+    this.syncAgentMetadata();
     return agent;
   }
 
@@ -819,6 +867,17 @@ export class MuxHarnessSession {
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "history-or-agent-unavailable", severity: "warning", title, description,
     } });
+    this.syncAgentMetadata();
+  }
+
+  /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */
+  private syncAgentMetadata(): void {
+    if (this.isAborted || !this.metadataArmed || !this.paseoAgentId) return;
+    // "active" means a validated pane; until one is committed only a freeze has anything to report. (A native-ref
+    // session is armed at `session.opened` but validates after it.)
+    if (this.state.outcome === "active" && !this.committed) return;
+    const payload = buildMuxAgentMetadata(this.state.binding, this.committed, this.state.outcome);
+    if (payload) this.metadata.update(payload);
   }
 
   private applyEffect(effect: TurnEffect): void {

@@ -1,0 +1,130 @@
+import type { PaseoSessionApi } from "./host.js";
+import { MUX_METADATA_KEY, type MuxAgentMetadata } from "../shared/contracts.js";
+
+export const METADATA_RETRY_BASE_MS = 1_000;
+export const METADATA_RETRY_MAX_MS = 30_000;
+/** Consecutive rejections of one payload before the mirror stops retrying it (a new payload starts over). */
+export const METADATA_MAX_FAILURES = 6;
+
+export interface MetadataMirrorDeps {
+  agentId: () => string | null;
+  getPaseo?: () => PaseoSessionApi | null;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  maxFailures?: number;
+  warn?: (message: string) => void;
+}
+
+interface Pending { json: string; payload: MuxAgentMetadata }
+
+/**
+ * Best-effort, eventually-consistent mirror of one session's binding onto `agent.metadata.mux`.
+ *
+ * - Writes are serialized; the newest payload wins, so an earlier active write never lands after a readonly one.
+ * - A payload is written once: an identical update while it is pending, in flight or written is a no-op.
+ * - Without a Paseo handle yet (no hook or RPC has fired) the payload stays pending and is retried on a timer.
+ * - A rejected write (e.g. a host without entity metadata) is retried with exponential backoff, up to
+ *   {@link METADATA_MAX_FAILURES} times; it never re-sends on every reconcile.
+ * - A host whose agent handle has no `setMetadata` disables the mirror.
+ * - After `close()` a pending readonly payload still gets one final attempt, so a freeze right before the chat
+ *   closes is not lost. Nothing else is written after close.
+ */
+export class MetadataMirror {
+  private written: string | null = null;
+  private pending: Pending | null = null;
+  private inFlight: string | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private failures = 0;
+  private waits = 0;
+  private lastError: string | null = null;
+  private unsupported = false;
+  private closed = false;
+  private finalAttempted = false;
+
+  constructor(private readonly deps: MetadataMirrorDeps) {}
+
+  update(payload: MuxAgentMetadata): void {
+    if (this.closed || this.unsupported) return;
+    const json = JSON.stringify(payload);
+    if (json === (this.pending?.json ?? this.inFlight ?? this.written)) return;
+    this.clearTimer();
+    this.failures = 0;
+    this.waits = 0;
+    // Back to what is already written (and nothing newer in flight): drop the pending change.
+    this.pending = json === this.written && this.inFlight === null ? null : { json, payload };
+    this.drain();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearTimer();
+    this.drain();
+  }
+
+  private clearTimer(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private schedule(attempt: number): void {
+    if (this.closed || this.timer) return;
+    const base = this.deps.retryBaseMs ?? METADATA_RETRY_BASE_MS;
+    const max = this.deps.retryMaxMs ?? METADATA_RETRY_MAX_MS;
+    const delay = Math.min(max, base * 2 ** Math.max(0, attempt - 1));
+    this.timer = setTimeout(() => { this.timer = null; this.drain(); }, delay);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  private drain(): void {
+    if (this.inFlight !== null || this.timer || this.unsupported) return;
+    const next = this.pending;
+    if (!next) return;
+    if (this.closed) {
+      if (this.finalAttempted || next.payload.outcome !== "readonly") return;
+      this.finalAttempted = true;
+    }
+    const agentId = this.deps.agentId();
+    const paseo = this.deps.getPaseo?.() ?? null;
+    if (!agentId || !paseo) {
+      this.schedule(++this.waits);
+      return;
+    }
+    let write: Promise<void>;
+    try {
+      const ref = paseo.agents.ref(agentId);
+      if (typeof ref.setMetadata !== "function") {
+        this.unsupported = true;
+        this.pending = null;
+        return;
+      }
+      write = ref.setMetadata({ [MUX_METADATA_KEY]: next.payload });
+    } catch (error) {
+      write = Promise.reject(error);
+    }
+    this.pending = null;
+    this.inFlight = next.json;
+    void write.then(
+      () => {
+        this.written = next.json;
+        this.failures = 0;
+        this.lastError = null;
+      },
+      (error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (detail !== this.lastError) {
+          this.lastError = detail;
+          (this.deps.warn ?? console.warn)(`[paseo-mux] failed to mirror agent metadata for ${agentId}: ${detail}`);
+        }
+        // A newer payload queued meanwhile supersedes this one; otherwise retry this one.
+        if (this.pending) return;
+        this.pending = next;
+        if (++this.failures < (this.deps.maxFailures ?? METADATA_MAX_FAILURES)) this.schedule(this.failures);
+        // Out of retries: `pending` stays set so an identical update stays a no-op; a new payload resets.
+      },
+    ).finally(() => {
+      this.inFlight = null;
+      if (this.pending && this.failures === 0) this.drain();
+    });
+  }
+}
