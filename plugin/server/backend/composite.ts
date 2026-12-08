@@ -486,21 +486,31 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
   ): BackendSubscription {
     const targeted = new Set<BackendSlot>();
     for (const sub of subscriptions) {
-      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
-      if (!paneId) continue;
-      if (isHerdrCoreBackendId(paneId)) targeted.add("herdr-core");
-      else if (isRexBackendId(paneId)) targeted.add("rex");
-      else if (isTmuxBackendId(paneId)) targeted.add("tmux");
+      const targetId =
+        typeof sub.pane_id === "string"
+          ? sub.pane_id
+          : typeof sub.workspace_id === "string"
+            ? sub.workspace_id
+            : null;
+      if (!targetId) continue;
+      if (isHerdrCoreBackendId(targetId)) targeted.add("herdr-core");
+      else if (isRexBackendId(targetId)) targeted.add("rex");
+      else if (isTmuxBackendId(targetId)) targeted.add("tmux");
     }
     const hcSubs: SubscriptionDescriptor[] = [];
     const rexSubs: SubscriptionDescriptor[] = [];
     const tmuxSubs: SubscriptionDescriptor[] = [];
     for (const sub of subscriptions) {
-      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
-      if (paneId) {
-        if (isHerdrCoreBackendId(paneId)) hcSubs.push(sub);
-        else if (isRexBackendId(paneId)) rexSubs.push(sub);
-        else if (isTmuxBackendId(paneId)) tmuxSubs.push(sub);
+      const targetId =
+        typeof sub.pane_id === "string"
+          ? sub.pane_id
+          : typeof sub.workspace_id === "string"
+            ? sub.workspace_id
+            : null;
+      if (targetId) {
+        if (isHerdrCoreBackendId(targetId)) hcSubs.push(sub);
+        else if (isRexBackendId(targetId)) rexSubs.push(sub);
+        else if (isTmuxBackendId(targetId)) tmuxSubs.push(sub);
       } else {
         // When the subscription targets specific backend pane(s), scope unscoped lifecycle events
         // (`pane.updated`, `pane.moved`, `pane.agent_detected`) to those backend(s) only so an
