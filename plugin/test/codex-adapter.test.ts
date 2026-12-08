@@ -113,7 +113,7 @@ describe("codexAdapter", () => {
     expect(accepted).toEqual({ type: "accepted" });
     expect(calls).toEqual([{ method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } }]);
 
-    // Definite the backend pre-write rejection (e.g. blocked on approval)
+    // Definite backend pre-write rejection (e.g. blocked on approval)
     const rejected = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
       request: async () => {

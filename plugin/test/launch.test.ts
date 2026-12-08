@@ -65,7 +65,7 @@ interface Call {
 
 type Handler = (params: Record<string, unknown>, sim: Sim) => unknown;
 
-/** Scripted the backend with a virtual clock: sleep advances time, each request costs 50 ms. */
+/** Scripted backend with a virtual clock: sleep advances time, each request costs 50 ms. */
 class Sim {
   t = 0;
   startedAt: number | undefined;

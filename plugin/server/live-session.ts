@@ -372,7 +372,7 @@ export class LiveSession {
       state.pending = null;
       state.workingSeen = false;
       state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
-      // A late the backend `working` for the aborted turn must not open a phantom turn that can never end.
+      // A late backend `working` for the aborted turn must not open a phantom turn that can never end.
       state.staleWorking = { endId: state.snapshot?.lastTurnEndId, echoed: false };
       void session.discardRestoredPrompt(pending.text, generation);
     }
