@@ -144,7 +144,7 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
                 {line2Pin ? (
                   <>
                     {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
-                    <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>
+                    <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
                       {line2Pin}
                     </Text>
                   </>
