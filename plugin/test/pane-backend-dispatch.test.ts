@@ -4,10 +4,11 @@ import { dispatchBackendRequest, type BackendMethod, type PaneBackend } from "..
 function backend(overrides: Partial<PaneBackend> = {}): PaneBackend {
   const ok = vi.fn(async () => ({ ok: true }));
   return {
-    capabilities: () => ({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" }),
+    capabilities: vi.fn(() => ({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" as const })),
     ping: ok, integrationList: ok, listWorkspaces: ok, createWorkspace: ok, closeWorkspace: ok, listTabs: ok,
-    createTab: ok, closeTab: ok, listPanes: ok, paneProcessInfo: ok, inspectProcessIdentity: ok, readPane: ok, paneSendKeys: ok, sendText: ok,
-    agentList: ok, agentGet: ok, renameAgent: ok, startAgent: ok, agentPrompt: ok,
+    createTab: ok, closeTab: ok, listPanes: ok, paneProcessInfo: ok, inspectProcessIdentity: ok, readPane: ok, paneSendKeys: ok,
+    guardedSendKeys: vi.fn(async () => ({ type: "ok" as const, mode: "best-effort" as const })),
+    sendText: ok, agentList: ok, agentGet: ok, renameAgent: ok, startAgent: ok, agentPrompt: ok,
     ...overrides,
   } as unknown as PaneBackend;
 }
@@ -19,6 +20,19 @@ describe("dispatchBackendRequest", () => {
     expect(b.readPane).toHaveBeenCalledWith("tmux:%1", { source: "visible", lines: 40, stripAnsi: true }, {});
     await dispatchBackendRequest(b, "test", "pane.send_keys", { pane_id: "tmux:%1", keys: ["esc", 5] as unknown as string[] });
     expect(b.paneSendKeys).toHaveBeenCalledWith("tmux:%1", ["esc", "5"], {});
+    await dispatchBackendRequest(b, "test", "pane.guarded_send_keys", {
+      pane_id: "tmux:%1",
+      expected_screen_hash: "abc123",
+      keys: ["enter", 2] as unknown as string[],
+      expected_pid: 4242,
+      screen: { source: "visible", lines: 25, strip_ansi: false },
+    });
+    expect(b.guardedSendKeys).toHaveBeenCalledWith(
+      "tmux:%1",
+      "abc123",
+      ["enter", "2"],
+      { expectedPid: 4242, screen: { source: "visible", lines: 25, stripAnsi: false } },
+    );
     await dispatchBackendRequest(b, "test", "agent.prompt", { target: "t", text: "hi", allowWorking: "yes" as unknown as boolean });
     expect(b.agentPrompt).toHaveBeenCalledWith({ target: "t", text: "hi" }, {});
     await dispatchBackendRequest(b, "test", "agent.prompt", { target: "t", text: "hi", allowWorking: true });
