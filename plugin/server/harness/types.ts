@@ -354,9 +354,10 @@ export interface HarnessAdapter {
   resumeArgs?(ref: AgentSessionRef): string[];
   /**
    * Optional: cheap check (no round trip) for process `pid`'s input channel state:
-   * `"companion"` (or `true`), `"degraded"` (backend fallback without companion), or `"readonly"` (or `false`).
+   * `"companion"` (or `true`), `"degraded"` (backend fallback without companion), `"readonly"` (or `false`), or null when
+   * this host can't tell (e.g. a remote pane).
    */
-  inputReachable?(pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode | boolean>;
+  inputReachable?(pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode | boolean | null>;
   /**
    * Optional: a turn Paseo submitted was aborted before the harness recorded it, and the harness may have put the prompt
    * text back into its input box. Clear it only if the box holds exactly `text`; never touch anything else. Called at most
