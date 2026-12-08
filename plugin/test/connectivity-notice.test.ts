@@ -334,6 +334,37 @@ describe("session connectivity notice lifecycle", () => {
       { id: "connectivity", title: "Disconnected from herdr-core", dismissed: true },
     ]);
   });
+
+  it("does not fail a turn that a reconcile starts when it reconnects after an outage longer than the give-up window", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent();
+    let failBackend = false;
+    const { session, events } = await openSession({
+      agent,
+      overrides: {
+        listAgents: async () => {
+          if (failBackend) throw new Error("connect ECONNREFUSED /tmp/default.sock");
+          return [agent];
+        },
+      },
+    });
+    const turnEvents = () => events.filter((e) => e.type === "session.turn");
+
+    failBackend = true;
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(false);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(turnEvents()).toEqual([]);
+
+    // The backend comes back with the agent busy: the reconcile starts a fresh terminal turn, which is not stale.
+    failBackend = false;
+    agent.agent_status = "working";
+    await session.live.reconcile();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.state.connected).toBe(true);
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+    expect(session.state.tracker.isActive).toBe(true);
+  });
 });
 
 describe("composite backend session scoping", () => {
