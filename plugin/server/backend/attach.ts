@@ -1,6 +1,7 @@
 import { hcAttachCommand, parseHcPaneId } from "../herdr-core/ids.js";
 import { parseRexPaneTarget, rexFocusCommand } from "../rex/ids.js";
-import { parseTmuxPaneId, posixQuote, tmuxAttachCommand } from "../tmux/ids.js";
+import { parseTmuxPaneId, tmuxAttachCommand } from "../tmux/ids.js";
+import { posixSingleQuote } from "./shell-quote.js";
 
 /**
  * Copy-paste commands for notices and error messages, built from the backends' validated argv builders so a pasted
@@ -22,13 +23,13 @@ export function attachHint(terminalId: string): string | null {
 /** Print a pane's current screen, for a pane whose agent has exited. */
 export function readHint(paneId: string): string | null {
   const hc = paneId.startsWith("hc:") ? parseHcPaneId(paneId) : null;
-  if (hc) return `herdr-core read ${posixQuote(hc)}`;
+  if (hc) return `herdr-core read ${posixSingleQuote(hc)}`;
   const tmux = paneId.startsWith("tmux:") ? parseTmuxPaneId(paneId) : null;
-  if (tmux) return `tmux capture-pane -p -t ${posixQuote(tmux)}`;
+  if (tmux) return `tmux capture-pane -p -t ${posixSingleQuote(tmux)}`;
   const rex = paneId.startsWith("rex:") ? parseRexPaneTarget(paneId) : null;
   if (rex) {
-    const serverFlag = rex.host ? ` -S ${posixQuote(rex.host)}` : "";
-    return `rex --autostart=false${serverFlag} capture -b ${posixQuote(rex.id)}`;
+    const serverFlag = rex.host ? ` -S ${posixSingleQuote(rex.host)}` : "";
+    return `rex --autostart=false${serverFlag} capture -b ${posixSingleQuote(rex.id)}`;
   }
   return null;
 }
