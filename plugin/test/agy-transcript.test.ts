@@ -622,6 +622,34 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       name: "run_command",
       detail: { type: "shell", command: "echo untagged", output: "untagged-out" },
     });
+
+    // 6. No IDs anywhere, swarm_wait listed first: the turn settles once the whole batch has finished cleanly
+    //    (previously it stayed "working" because swarm_wait was not the last FIFO result).
+    const waitFirstNoIds = [
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "park" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "swarm_wait", args: { since: 1 } },
+          { name: "post_message", args: { text: "hi" } },
+        ],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", status: "DONE", content: "waiting" }),
+    ];
+    expect(observeAgyEntries(parseAgyEntries(waitFirstNoIds))).toMatchObject({ turnState: "working", lastTurnEnd: undefined });
+    expect(
+      observeAgyEntries(
+        parseAgyEntries([...waitFirstNoIds, JSON.stringify({ step_index: 4, type: "GENERIC", status: "DONE", content: "posted" })]),
+      ),
+    ).toMatchObject({ turnState: "idle", lastTurnEnd: "completed", lastTurnEndId: "4" });
+    // A failed sibling keeps the turn working until the next PLANNER_RESPONSE.
+    expect(
+      observeAgyEntries(
+        parseAgyEntries([...waitFirstNoIds, JSON.stringify({ step_index: 4, type: "GENERIC", status: "ERROR", error: "boom" })]),
+      ),
+    ).toMatchObject({ turnState: "working", lastTurnEnd: undefined });
   });
 
   it("tails lazily created transcript_full.jsonl, tolerates partial trailing lines, and tracks extendsPrevious", async () => {
