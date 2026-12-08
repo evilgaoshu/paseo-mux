@@ -25,12 +25,15 @@
     "assets/"
   ],
   "scripts": {
+    "lint": "biome lint --diagnostic-level=error .",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "vitest run",
+    "test:tmux-smoke": "vitest run -c vitest.tmux-smoke.config.ts",
     "install:pi-companion": "node scripts/install-pi-companion.mjs",
     "sync:companion-source": "node scripts/sync-companion-source.mjs"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@getpaseo/client": "^0.20.0",
     "@getpaseo/plugin": "0.20.0",
     "@getpaseo/protocol": "0.20.0",

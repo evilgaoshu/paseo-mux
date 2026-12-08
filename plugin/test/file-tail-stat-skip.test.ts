@@ -198,6 +198,10 @@ describe("FileTail stat-based skip and stat-gated polling (#18-1, #18-3)", () =>
     const listener = vi.fn();
     const unsubscribe = tail.subscribe(listener);
     try {
+      // macOS FSEvents can replay the setup writes above shortly after the directory watcher starts. Let any such
+      // replay land (only the poll interval is faked, so this is real time) before asserting the poll stays silent.
+      if (process.platform === "darwin") await new Promise((resolve) => setTimeout(resolve, 1000));
+      listener.mockClear();
       for (let i = 0; i < 10; i++) {
         await vi.advanceTimersByTimeAsync(50);
       }
