@@ -1,0 +1,163 @@
+import type { Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { BackendError } from "../backend/types.js";
+import { hcCoreStateDir } from "./session-resolve.js";
+
+export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+export const PROMPT_REQUEST_TIMEOUT_MS = 15000;
+export const DEFAULT_RECONNECT_BASE_MS = 500;
+export const DEFAULT_RECONNECT_MAX_MS = 5000;
+/** Default TTL (ms) for caching `HerdrCoreClient` snapshots and serving `pane.process_info({ cached: true })`. */
+export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
+/**
+ * Default maximum bytes buffered for a single `herdr-core` line/frame stream before disconnecting cleanly.
+ * Matches Rex's capture limit: a 2000-line `terminal.read` with JSON-escaped ANSI can exceed 4 MiB.
+ */
+export const DEFAULT_HC_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+/** Default maximum queued lines in a `herdr-core` event subscription before disconnecting to resync cleanly. */
+export const DEFAULT_HC_MAX_EVENT_QUEUE = 1024;
+export const DEFAULT_ATTACH_COLS = 200;
+export const DEFAULT_ATTACH_ROWS = 120;
+
+/** Binary frame kinds for `herdr-core` framed connections (`hello { framed: true }`). */
+export const HC_FRAME_KIND = {
+  DATA: 0,
+  CREDIT: 1,
+  CLOSE: 2,
+  RESIZE: 3,
+  FOCUS: 4,
+  FACTS: 5,
+  AUTOMATIC_INPUT: 6,
+} as const;
+
+/** Encode one `herdr-core` binary frame: `[channel u32 LE][kind u8][len u32 LE][payload]`. */
+export function encodeHcFrame(channel: number, kind: number, payload: Uint8Array = new Uint8Array(0)): Buffer {
+  const buf = Buffer.allocUnsafe(9 + payload.byteLength);
+  buf.writeUInt32LE(channel >>> 0, 0);
+  buf.writeUInt8(kind & 0xff, 4);
+  buf.writeUInt32LE(payload.byteLength >>> 0, 5);
+  if (payload.byteLength > 0) {
+    buf.set(payload, 9);
+  }
+  return buf;
+}
+
+export interface JsonRpcResponse {
+  id?: number | string | null;
+  result?: unknown;
+  error?: { code?: number; message?: string; data?: { kind?: string; hint?: string } };
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+export const IDEMPOTENT_RPC_METHODS = new Set([
+  "server.status",
+  "terminal.list",
+  "terminal.get",
+  "terminal.read",
+  "doc.get",
+]);
+
+export class RpcTransportError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "RpcTransportError";
+  }
+}
+
+interface PendingRpc {
+  id: number;
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
+  cleanup: () => void;
+}
+
+export interface PersistentRpcConn {
+  socket: Socket;
+  buffer: string;
+  /** UTF-8 byte length of the unterminated tail held in `buffer` (capped at maxBufferBytes). */
+  bufferBytes: number;
+  ready: Promise<void>;
+  isReady: boolean;
+  closed: boolean;
+  /** Set after a request timed out while others were in flight: no new requests; closed once drained. */
+  retiring: boolean;
+  nextId: number;
+  completedCount: number;
+  waiters: number;
+  pending: Map<number, PendingRpc>;
+  failAll: (err: unknown) => void;
+}
+
+function expandHomePrefix(value: string, home: string): string {
+  return value.startsWith("~/") ? join(home, value.slice(2)) : value;
+}
+
+/**
+ * Resolve the `herdr-core` Unix socket path matching `hc`'s own precedence:
+ * `opts.socketPath` > `HC_SOCKET` > `${XDG_RUNTIME_DIR}/herdr-core/${session}.sock` >
+ * `${XDG_STATE_HOME || ~/.local/state}/herdr-core/${session}/${session}.sock`
+ * (the state-dir layout used on macOS and whenever `XDG_RUNTIME_DIR` is unset).
+ */
+export function resolveHerdrCoreSocketPath(opts: {
+  socketPath?: string;
+  session?: string;
+  stateDir?: string;
+  home?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+} = {}): string {
+  const home = opts.home ?? homedir();
+  if (opts.socketPath?.trim()) return expandHomePrefix(opts.socketPath.trim(), home);
+  const env = opts.env ?? process.env;
+  if (env.HC_SOCKET?.trim()) return expandHomePrefix(env.HC_SOCKET.trim(), home);
+  const session = opts.session?.trim() || env.HC_SESSION?.trim() || "default";
+  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
+  if (runtimeDir) return join(expandHomePrefix(runtimeDir, home), "herdr-core", `${session}.sock`);
+  const stateDir = hcCoreStateDir({
+    hcStateDir: opts.stateDir,
+    home,
+    env,
+    session,
+  });
+  return join(stateDir, `${session}.sock`);
+}
+
+export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new BackendError("aborted", "herdr-core request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): BackendError {
+  const kind = err.data?.kind ?? "hc_error";
+  const message = err.message ?? kind;
+  switch (kind) {
+    case "blocked":
+      return new BackendError("agent_blocked", message);
+    case "not_found":
+      return new BackendError("agent_not_found", message);
+    case "status_mismatch":
+    case "finished":
+      return new BackendError("agent_not_ready", message);
+    case "invalid_params":
+    case "invalid_request":
+      return new BackendError("invalid_params", message);
+    default:
+      return new BackendError(kind, message);
+  }
+}

@@ -1,0 +1,355 @@
+import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
+import { BackendError, type RequestOptions } from "../backend/types.js";
+import type {
+  AgentInfo,
+  AgentSessionInfo,
+  AgentStatus,
+  PaneInfo,
+  PaneProcessIdentityResult,
+  PaneProcessInfo,
+  PaneProcessInfoResult,
+} from "../backend/protocol.js";
+import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../backend/session-ref.js";
+import { stripAnsi } from "../backend/shell-quote.js";
+import { readRexSessionHook } from "./hooks.js";
+import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
+import {
+  asRecord,
+  asString,
+  extractResumeArgvs,
+  mapRexProgramStatus,
+  parseJsonSafe,
+  parseProcessPayload,
+  parseProgramStatusPayload,
+  parseRexFileUrl,
+  type RawRexBlock,
+} from "./parse.js";
+import { RexSnapshotLayer } from "./snapshot.js";
+
+/** Block inspection, process identity and native session resolution of `RexClient`. */
+export abstract class RexInspectLayer extends RexSnapshotLayer {
+  /**
+   * Live by default: identity checks (validation, restart, launch) must not see a pid that outlived an agent restart
+   * by a cache TTL. Only overview reads (`cached`, e.g. cross-backend dedup probes) may use the snapshot cache.
+   */
+  async paneProcessInfo(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessInfoResult> {
+    const target = parseRexPaneTarget(paneId);
+    if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    if (cached) {
+      const key = target.host ?? "";
+      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
+      const cached = this.hostSnapshots.get(key);
+      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
+        const hit = cached.processByPaneId.get(paneId);
+        if (hit) {
+          return { type: "pane_process_info", process_info: hit };
+        }
+      }
+    }
+    const block = await this.resolveBlockTarget(paneId, options, !cached);
+    const [procRaw, pwd] = await Promise.all([
+      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
+      this.blockCallPwd(block.host, block.sessionId, block.id, options),
+    ]);
+    const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, pwd);
+    if (!block.host) {
+      await this.enrichProcessArgv(proc);
+    }
+    return {
+      type: "pane_process_info",
+      process_info: proc,
+    };
+  }
+
+  async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    const target = parseRexPaneTarget(paneId);
+    if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    if (target.host !== null) {
+      // Remote Rex pane: NEVER read local `/proc` or run local `/bin/ps`.
+      if (cached) {
+        const ttl = this.remoteCacheTtlMs;
+        const snap = this.hostSnapshots.get(target.host);
+        if (snap && ttl > 0 && Date.now() - snap.fetchedAt < ttl) {
+          const hit = snap.processByPaneId.get(paneId);
+          if (hit) {
+            return buildRemoteProcessIdentity({
+              host: target.host,
+              pid: hit.foreground_process_group_id ?? hit.shell_pid ?? null,
+              tty: hit.tty ?? null,
+              unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
+            });
+          }
+        }
+      }
+      const block = await this.resolveBlockTarget(paneId, options, !cached);
+      const procRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "process", options);
+      const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, null);
+      return buildRemoteProcessIdentity({
+        host: target.host,
+        pid: proc.foreground_process_group_id ?? proc.shell_pid ?? null,
+        tty: proc.tty ?? null,
+        unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
+      });
+    }
+    const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
+    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    return buildLocalProcessIdentity({
+      pid,
+      tty: proc.tty ?? null,
+      cached,
+      readProcessInstanceId: this.readProcessInstanceId,
+    });
+  }
+
+  protected async inspectBlock(
+    block: RawRexBlock,
+    options: RequestOptions,
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo }> {
+    const paneId = toRexPaneId(block.id, block.host);
+    const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
+    const tabId = toRexTabId(block.windowId, block.host);
+    const startWriteEpoch = this.blockStates.writeEpochOf(paneId);
+
+    const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
+      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
+      this.blockCallPwd(block.host, block.sessionId, block.id, options),
+      this.blockCallTitle(block.host, block.sessionId, block.id, options),
+      this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options),
+    ]);
+
+    const proc = parseProcessPayload(paneId, procRaw, pwd);
+    if (!block.host) {
+      await this.enrichProcessArgv(proc);
+    }
+    const progStatus = parseProgramStatusPayload(progStatusRaw);
+    const probes = this.getProbes();
+    const agentFromStatus = probes.mapAppHint(progStatus?.app);
+    const agentKind = agentFromStatus ?? probes.detectFromProcess(proc);
+    const status = mapRexProgramStatus(progStatus);
+
+    let agentSession: AgentSessionInfo | null = null;
+    if (agentKind) {
+      agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options);
+    }
+
+    const customName = this.customNames.get(paneId) ?? null;
+    const rawTitle = progStatus?.title?.trim() || progStatus?.msg?.trim() || titleRaw || block.label || null;
+    const cwd = pwd ?? proc.foreground_processes[0]?.cwd ?? null;
+    const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
+    const revision = this.revisionByBlock.get(paneId) ?? 1;
+
+    const pane: PaneInfo = {
+      pane_id: paneId,
+      terminal_id: paneId,
+      workspace_id: workspaceId,
+      tab_id: tabId,
+      focused: block.focused,
+      number: block.index + 1,
+      cwd,
+      foreground_cwd: fgCwd,
+      restore_error: null,
+      label: customName ?? rawTitle,
+      agent: agentKind,
+      title: rawTitle,
+      terminal_title: titleRaw,
+      terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
+      display_agent: agentKind,
+      agent_status: status,
+      state_labels: {},
+      tokens: {},
+      agent_session: agentSession,
+      scroll: null,
+      revision,
+    };
+
+    if (agentKind !== null) {
+      this.pendingLaunches.delete(paneId);
+    }
+    const rawPending = this.pendingLaunches.get(paneId);
+    const pendingLaunch =
+      rawPending && Date.now() - rawPending.startedAt < 60_000
+        ? rawPending
+        : (rawPending ? (this.pendingLaunches.delete(paneId), undefined) : undefined);
+
+    const effectiveStatus: AgentStatus = agentKind !== null ? status : "unknown";
+    const seqState = this.blockStates.observe(paneId, effectiveStatus, startWriteEpoch);
+
+    const agent: AgentInfo | null = agentKind
+      ? {
+          terminal_id: paneId,
+          name: customName,
+          agent: agentKind,
+          title: rawTitle,
+          terminal_title: titleRaw,
+          terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
+          display_agent: agentKind,
+          agent_status: status,
+          screen_detection_skipped: Boolean(progStatus?.state),
+          state_labels: {},
+          tokens: {},
+          agent_session: agentSession,
+          workspace_id: workspaceId,
+          tab_id: tabId,
+          pane_id: paneId,
+          focused: block.focused,
+          launch_pending: false,
+          interactive_ready: status === "idle" || status === "done",
+          state_change_seq: seqState.stateChangeSeq,
+          completion_seq: seqState.completionSeq,
+          cwd,
+          foreground_cwd: fgCwd,
+          revision,
+        }
+      : pendingLaunch
+        ? {
+            terminal_id: paneId,
+            name: customName ?? pendingLaunch.name,
+            agent: null,
+            title: rawTitle ?? pendingLaunch.name,
+            terminal_title: titleRaw,
+            terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
+            display_agent: pendingLaunch.kind,
+            agent_status: "unknown",
+            screen_detection_skipped: false,
+            state_labels: {},
+            tokens: {},
+            agent_session: null,
+            workspace_id: workspaceId,
+            tab_id: tabId,
+            pane_id: paneId,
+            focused: block.focused,
+            launch_pending: true,
+            interactive_ready: false,
+            state_change_seq: seqState.stateChangeSeq,
+            completion_seq: seqState.completionSeq,
+            cwd,
+            foreground_cwd: fgCwd,
+            revision,
+          }
+        : null;
+
+    return { pane, agent, proc };
+  }
+
+  private async resolveBlockSessionRef(
+    block: RawRexBlock,
+    agentKind: string,
+    proc: PaneProcessInfo,
+    options: RequestOptions,
+  ): Promise<AgentSessionInfo | null> {
+    const fgProc = proc.foreground_processes[0];
+    return resolveLayeredSessionRef({
+      agentKind,
+      argvSourcePrefix: "rex",
+      isLocal: !block.host,
+      readHook: () => readRexSessionHook(block.id, agentKind, this.hookOpts),
+      foregroundArgv: fgProc?.argv,
+      proc,
+      pidContext: { home: this.hookOpts.home, env: this.hookOpts.env },
+      probes: this.getProbes(),
+      readFallback: async () => {
+        // Layer 4: Native OSC 7577 `program_resume_records`
+        const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
+        for (const argv of extractResumeArgvs(resumeRaw)) {
+          const ref = extractSessionRefFromArgv(agentKind, argv);
+          if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
+        }
+        return null;
+      },
+      fallbackLocalOnly: false,
+    });
+  }
+
+  protected async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
+    const target = parseRexPaneTarget(paneId);
+    if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    if (!fresh) {
+      const key = target.host ?? "";
+      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
+      const cached = this.hostSnapshots.get(key);
+      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
+        const hit = cached.blocks.find((b) => b.id === target.id);
+        if (hit) return hit;
+      }
+    }
+    const blocks = await this.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
+    const match = blocks.find((b) => b.id === target.id);
+    if (!match) throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    return match;
+  }
+
+  private async blockCallJson(
+    host: string | null,
+    sessionId: string,
+    blockId: string,
+    method: string,
+    options: RequestOptions,
+  ): Promise<unknown> {
+    try {
+      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
+        signal: options.signal,
+      });
+      return parseJsonSafe(stdout);
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "aborted") throw error;
+      return null;
+    }
+  }
+
+  private async blockCallPwd(
+    host: string | null,
+    sessionId: string,
+    blockId: string,
+    options: RequestOptions,
+  ): Promise<string | null> {
+    try {
+      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
+        signal: options.signal,
+      });
+      const trimmed = stdout.trim();
+      if (!trimmed) return null;
+      const parsed = parseJsonSafe(trimmed);
+      if (typeof parsed === "string") return parseRexFileUrl(parsed);
+      const obj = asRecord(parsed);
+      if (obj) return parseRexFileUrl(asString(obj.pwd) ?? asString(obj.url) ?? asString(obj.path));
+      return parseRexFileUrl(trimmed);
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "aborted") throw error;
+      return null;
+    }
+  }
+
+  private async blockCallTitle(
+    host: string | null,
+    sessionId: string,
+    blockId: string,
+    options: RequestOptions,
+  ): Promise<string | null> {
+    try {
+      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "title"], {
+        signal: options.signal,
+      });
+      const trimmed = stdout.trim();
+      if (!trimmed) return null;
+      const parsed = parseJsonSafe(trimmed);
+      if (typeof parsed === "string") return parsed.trim() || null;
+      const obj = asRecord(parsed);
+      if (obj) return asString(obj.title)?.trim() || null;
+      return trimmed;
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "aborted") throw error;
+      return null;
+    }
+  }
+
+  private async enrichProcessArgv(proc: PaneProcessInfo): Promise<void> {
+    const fg = proc.foreground_processes[0];
+    if (!fg || (fg.argv?.length ?? 0) > 1) return;
+    const fullArgv = await this.readProcArgv(fg.pid);
+    if (fullArgv && fullArgv.length > 0) {
+      fg.argv = fullArgv;
+      fg.argv0 = fullArgv[0] ?? fg.argv0;
+      fg.cmdline = fullArgv.join(" ");
+    }
+  }
+}
