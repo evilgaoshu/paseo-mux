@@ -1,6 +1,6 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
-import { openJsonlTranscript } from "../jsonl-tail.js";
+import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { readAgyQuotaCache } from "../../quota.js";
@@ -16,8 +16,20 @@ import {
   sanitizeAgySessionId,
   type AgyPathContext,
 } from "./paths.js";
-import { mapAgyEntriesToProviderItems } from "./to-provider-items.js";
-import { observeAgyEntries, parseAgyEntries } from "./transcript.js";
+import {
+  createAgyTimelineState,
+  foldAgyTimeline,
+  mapAgyEntriesToProviderItems,
+  type AgyTimelineState,
+} from "./to-provider-items.js";
+import {
+  agyObservationFromState,
+  createAgyObservationState,
+  foldAgyObservation,
+  observeAgyEntries,
+  parseAgyEntries,
+  type AgyObservationState,
+} from "./transcript.js";
 
 export interface AgyTranscriptLocator extends TranscriptLocator {
   readonly agyRef?: AgentSessionRef;
@@ -56,6 +68,73 @@ export function agyResumeArgs(ref: AgentSessionRef): string[] {
   return ["--conversation", id];
 }
 
+export interface AgyIncrementalState {
+  readonly timeline: AgyTimelineState;
+  readonly observation: AgyObservationState;
+  readonly chainIds: string[];
+}
+
+export function parseAgySnapshot(
+  lines: readonly string[],
+  namespace: string,
+  updatedAt?: string,
+): ParsedJsonlSnapshot {
+  const entries = parseAgyEntries(lines);
+  const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
+  const observed = observeAgyEntries(entries);
+  const chainIds = entries.map((entry) => `${entry.stepIndex}:${entry.type}`);
+  return {
+    items,
+    timestamps,
+    updatedAt,
+    chainHead: chainIds.at(-1) ?? null,
+    chainIds,
+    turnState: observed.turnState,
+    lastTurnEnd: observed.lastTurnEnd,
+    lastTurnEndId: observed.lastTurnEndId,
+    ...(observed.model ? { model: observed.model } : {}),
+    ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
+    ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
+  };
+}
+
+export function createAgyIncrementalParser(namespace: string): IncrementalJsonlParser<AgyIncrementalState> {
+  return {
+    createState: () => ({
+      timeline: createAgyTimelineState(namespace),
+      observation: createAgyObservationState(),
+      chainIds: [],
+    }),
+    fold(state, newLines, startLineIndex) {
+      const entries = parseAgyEntries(newLines, startLineIndex);
+      if (!entries.length) return;
+      foldAgyTimeline(state.timeline, entries);
+      foldAgyObservation(state.observation, entries);
+      for (const entry of entries) {
+        state.chainIds.push(`${entry.stepIndex}:${entry.type}`);
+      }
+    },
+    chainGeneration: () => 0,
+    toSnapshot(state, { updatedAt }) {
+      const observed = agyObservationFromState(state.observation);
+      const chainIds = [...state.chainIds];
+      return {
+        items: [...state.timeline.items],
+        timestamps: { ...state.timeline.timestamps },
+        updatedAt,
+        chainHead: chainIds.at(-1) ?? null,
+        chainIds,
+        turnState: observed.turnState,
+        lastTurnEnd: observed.lastTurnEnd,
+        lastTurnEndId: observed.lastTurnEndId,
+        ...(observed.model ? { model: observed.model } : {}),
+        ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
+        ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
+      };
+    },
+  };
+}
+
 /** Open a live JSONL transcript reader for an Antigravity conversation (supports lazy creation & full/compact fallback). */
 export function openAgyTranscript(
   locator: AgyTranscriptLocator,
@@ -68,25 +147,8 @@ export function openAgyTranscript(
   return openJsonlTranscript({
     resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
     pollMs: options.pollMs,
-    parseSnapshot(lines, { updatedAt }) {
-      const entries = parseAgyEntries(lines);
-      const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
-      const observed = observeAgyEntries(entries);
-      const chainIds = entries.map((entry) => `${entry.stepIndex}:${entry.type}`);
-      return {
-        items,
-        timestamps,
-        updatedAt,
-        chainHead: chainIds.at(-1) ?? null,
-        chainIds,
-        turnState: observed.turnState,
-        lastTurnEnd: observed.lastTurnEnd,
-        lastTurnEndId: observed.lastTurnEndId,
-        ...(observed.model ? { model: observed.model } : {}),
-        ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
-        ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
-      };
-    },
+    parseSnapshot: (lines, { updatedAt }) => parseAgySnapshot(lines, namespace, updatedAt),
+    incremental: createAgyIncrementalParser(namespace),
   });
 }
 
