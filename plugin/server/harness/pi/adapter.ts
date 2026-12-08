@@ -504,10 +504,32 @@ export const piAdapter: PiAdapter = {
     return findPiForks(locator, effectiveSignal, context ? { ...context, officialRefs } : undefined);
   },
   isOccupant: isPiProcess,
-  inspectInput: async ({ pid, ref, pane }, signal) => {
+  inspectInput: async ({ pid, ref, pane, processIdentity }, signal) => {
     const paneId = pane?.paneId ?? pane?.terminalId;
-    if (isBackendFallbackPane(paneId) && isRemotePane(pane)) {
-      // Never read local /proc (or ps) with a remote pid: it names an unrelated local process, if any (#16).
+    const isRemote = processIdentity?.remote === true || isRemotePane(pane);
+    if (isRemote) {
+      // Never read local /proc, ps, or local companion socket with a remote pid (#16).
+      if (processIdentity) {
+        if (!processIdentity.supported || !processIdentity.instanceId || processIdentity.pid !== pid) {
+          throw new Error(processIdentity.reason ?? "Remote Pi pane cannot be validated without remote process identity");
+        }
+        if (!isBackendFallbackPane(paneId)) {
+          throw new Error("Remote Pi pane requires a local input companion, which is unavailable on remote hosts");
+        }
+        return {
+          pid,
+          instanceId: `${BACKEND_INSTANCE_PREFIX}${processIdentity.instanceId}`,
+          degraded: {
+            title: "Remote Pi uses backend input",
+            description:
+              "This Pi runs on another machine, so Paseo delivers prompts through the backend instead of the Pi input companion. " +
+              "Terminal draft and dialog guards, exact Stop, and live model switching are unavailable — unsent text in Pi's terminal could be combined with prompts from Paseo.",
+          },
+        };
+      }
+      if (!isBackendFallbackPane(paneId)) {
+        throw new Error("Remote Pi pane requires a local input companion, which is unavailable on remote hosts");
+      }
       const host = remoteHostOf(pane?.terminalId ?? "") ?? remoteHostOf(pane?.paneId ?? "");
       return {
         pid,
@@ -521,9 +543,13 @@ export const piAdapter: PiAdapter = {
       };
     }
     if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
+      const localInstanceId =
+        processIdentity?.supported && !processIdentity.remote && processIdentity.instanceId && processIdentity.pid === pid
+          ? processIdentity.instanceId
+          : await processInstanceId(pid);
       return {
         pid,
-        instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}`,
+        instanceId: `${BACKEND_INSTANCE_PREFIX}${localInstanceId}`,
         degraded: {
           title: "Pi input companion is not active (degraded fallback)",
           description:

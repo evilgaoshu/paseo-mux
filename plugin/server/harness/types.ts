@@ -1,5 +1,5 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
+import type { AgentSessionRef, AgentStatus, PaneProcessIdentityResult, PaneProcessInfo } from "../backend/protocol.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 
@@ -261,6 +261,8 @@ export interface InputTarget {
   agentKind?: string | null;
   /** Present for pane-bound sessions; process info as last validated. */
   pane?: { paneId: string; terminalId: string; process: PaneProcessInfo };
+  /** Backend-supplied process identity from `pane.process_identity` when available (avoids local `/proc` reads). */
+  processIdentity?: PaneProcessIdentityResult;
 }
 export interface PromptDeliveryContext {
   /** Correlates an accepted prompt echo with the Paseo optimistic user row. */

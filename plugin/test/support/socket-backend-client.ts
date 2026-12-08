@@ -1,16 +1,19 @@
 import { connect, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
+import type { BackendCapabilities } from "../../server/backend/pane-backend.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
   AgentPromptedResultSchema,
   IntegrationListResultSchema,
+  PaneProcessIdentityResultSchema,
   PingResultSchema,
   subscriptionEventSchema,
   type AgentListResult,
   type AgentInfoResult,
   type AgentPromptedResult,
   type IntegrationListResult,
+  type PaneProcessIdentityResult,
   type PingResult,
 } from "../../server/backend/protocol.js";
 import {
@@ -59,8 +62,29 @@ function isAbortError(error: unknown): boolean {
 /** Minimum legacy the backend version this test client accepts. */
 export const MIN_HERDR_VERSION: [number, number, number] = [0, 9, 3];
 
+const DEFAULT_SOCKET_CAPABILITIES: BackendCapabilities = {
+  closePane: false,
+  processIdentity: { local: false, remote: false },
+  guardedWrite: "none",
+};
+
 export class SocketBackendClient {
-  constructor(private readonly socketPath: string) {}
+  private readonly capabilitiesFor: (paneId?: string) => BackendCapabilities;
+
+  constructor(
+    private readonly socketPath: string,
+    options: { capabilities?: BackendCapabilities | ((paneId?: string) => BackendCapabilities) } = {},
+  ) {
+    const caps = options.capabilities;
+    this.capabilitiesFor =
+      typeof caps === "function"
+        ? caps
+        : () => caps ?? DEFAULT_SOCKET_CAPABILITIES;
+  }
+
+  capabilities(paneId?: string): BackendCapabilities {
+    return this.capabilitiesFor(paneId);
+  }
 
   /**
    * Send one request over a fresh connection and resolve with the `result`
@@ -100,6 +124,15 @@ export class SocketBackendClient {
   /** Fetch process info for a pane (`pane.process_info`). */
   paneProcessInfo(paneId: string, options?: RequestOptions): Promise<unknown> {
     return this.request("pane.process_info", { pane_id: paneId }, options);
+  }
+
+  /** Fetch process identity for a pane (`pane.process_identity`). */
+  inspectProcessIdentity(paneId: string, options?: RequestOptions, cached = false): Promise<PaneProcessIdentityResult> {
+    return this.request(
+      "pane.process_identity",
+      { pane_id: paneId, ...(cached ? { cached: true } : {}) },
+      options,
+    ).then((result) => PaneProcessIdentityResultSchema.parse(result));
   }
 
   /** Send keys to a pane (`pane.send_keys`; used for the interrupt key). */
