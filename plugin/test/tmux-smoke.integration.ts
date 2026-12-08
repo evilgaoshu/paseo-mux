@@ -42,7 +42,9 @@ describe("TmuxClient real tmux integration smoke", () => {
 
   beforeAll(async () => {
     smokeRoot = await realpath(await mkdtemp(join(tmpdir(), "paseo-tmux-smoke-")));
-    tmuxTmpDir = await realpath(await mkdtemp(join(smokeRoot, "sock-")));
+    // tmux puts its socket at $TMUX_TMPDIR/tmux-<uid>/default, and Unix socket paths are capped at 104 bytes on
+    // macOS. os.tmpdir() there is a long /var/folders/... path, so keep the socket directory short under /tmp.
+    tmuxTmpDir = await realpath(await mkdtemp("/tmp/pmx-"));
     workDir = await realpath(await mkdtemp(join(smokeRoot, "work-")));
 
     prevTmuxTmpDir = process.env.TMUX_TMPDIR;
@@ -71,6 +73,9 @@ describe("TmuxClient real tmux integration smoke", () => {
 
     if (smokeRoot) {
       await rm(smokeRoot, { recursive: true, force: true });
+    }
+    if (tmuxTmpDir) {
+      await rm(tmuxTmpDir, { recursive: true, force: true });
     }
   });
 

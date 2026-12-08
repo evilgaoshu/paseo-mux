@@ -95,6 +95,20 @@ function parseSimpleJsonl(lines: readonly string[], ctx: { updatedAt?: string })
   };
 }
 
+// Captured before any test installs fake timers.
+const realSetTimeout = globalThis.setTimeout;
+
+/**
+ * macOS FSEvents can replay the transcript writes made just before the reader's directory watcher started, which
+ * triggers one extra reconcile after the test has baselined its counters. Let any replay land (in real time) and its
+ * reconcile finish first. Linux inotify never replays past writes, so this is a no-op there.
+ */
+async function settleWatcherReplay(session: InstanceType<typeof MuxHarnessSession>): Promise<void> {
+  if (process.platform !== "darwin") return;
+  await new Promise<void>((resolve) => { realSetTimeout(resolve, 1000); });
+  await session.live.reconcile();
+}
+
 async function openIdleSession(adapter: HarnessAdapter, agent: AgentInfo) {
   const events: ProviderEvent[] = [];
   const listAgents = vi.fn(async () => [agent]);
@@ -188,6 +202,8 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     expect(readQuota).toHaveBeenCalledTimes(1);
     expect(events.some((e) => e.type === "session.usage")).toBe(true);
     expect(events.some((e) => (e as { type: string }).type === "session.metrics")).toBe(true);
+    await settleWatcherReplay(session);
+    await waitDrained();
 
     // Reset counters after initial open + reconcile settle.
     validateSpy.mockClear();
@@ -271,7 +287,9 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     };
 
     const agent = makeAgent();
-    const { validateSpy, onSnapshotSpy } = await openIdleSession(adapter, agent);
+    const { session, validateSpy, onSnapshotSpy } = await openIdleSession(adapter, agent);
+    await settleWatcherReplay(session);
+    await waitDrained();
 
     validateSpy.mockClear();
     onSnapshotSpy.mockClear();
