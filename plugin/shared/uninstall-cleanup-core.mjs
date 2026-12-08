@@ -23,6 +23,8 @@ const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
   /^claude-quota\.json$/,
   /^agy-quota\.json$/,
   /^\.claude-quota-[A-Za-z0-9._-]+\.tmp$/,
+  // Orphaned atomic-write temp files from the server's quota cache writer (`server/quota.ts`).
+  /^(?:claude|agy)-quota\.json\.\d+\.[0-9a-f]+\.tmp$/,
 ]);
 
 const TMUX_SESSION_PATTERNS = Object.freeze([
@@ -41,6 +43,8 @@ const REX_SESSION_PATTERNS = Object.freeze([
   /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/,
   /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
   /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
+  // Orphaned atomic-write temp files from the server's Rex hook writer (`server/rex/hooks.ts`).
+  /^\.rex-\d+-[0-9a-f]+\.tmp$/,
 ]);
 
 const LEGACY_HOOK_STATE_PATTERNS = Object.freeze([
