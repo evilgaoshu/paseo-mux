@@ -331,14 +331,14 @@ it("settles an uncertain prompt on a foreign terminal entry and starts an autono
   expect(events.filter((event) => event.type === "session.prompt_result")).toMatchObject([{ clientMessageId: "paseo", result: { type: "turn" } }]);
 });
 
-it("classifies definite the backend rejection separately from potentially delivered errors and mismatched replies", () => {
+it("classifies a definite backend rejection separately from potentially delivered errors and mismatched replies", () => {
   const expectation: PromptExpectation = { terminalId: "terminal", sessionRef: { kind: "id", value: "fake-session-1" }, accepts: (kind) => kind === "fake" };
   expect(classifyPromptDelivery(undefined, new BackendError("agent_blocked", "blocked"), expectation)).toEqual({ type: "rejected", message: "blocked" });
   expect(classifyPromptDelivery(undefined, new BackendError("agent_prompt_stalled", "stall"), expectation)).toEqual({ type: "uncertain", message: "stall" });
   expect(classifyPromptDelivery(undefined, new BackendError("agent_prompt_failed", "write may be partial"), expectation)).toEqual({ type: "uncertain", message: "write may be partial" });
   expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), terminal_id: "other" } }, undefined, expectation).type).toBe("uncertain");
   expect(classifyPromptDelivery({ type: "agent_prompted", agent: makeAgent() }, undefined, expectation)).toEqual({ type: "accepted" });
-  // The adapter decides which the backend kinds are its own; a reply naming another kind is not confirmation.
+  // The adapter decides which backend kinds are its own; a reply naming another kind is not confirmation.
   expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), agent: "other" } }, undefined, expectation).type).toBe("uncertain");
   expect(classifyPromptDelivery({ type: "agent_prompted", agent: { ...makeAgent(), agent: null } }, undefined, { ...expectation, accepts: () => true })).toEqual({ type: "accepted" });
   // A native-ref binding requires the same ref; a pane binding (null ref) takes whatever ref the agent reports.

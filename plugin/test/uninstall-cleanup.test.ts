@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-// @ts-expect-error ESM script without .d.ts
 import { main as runTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
 import {
   cleanupHooksIfPluginRemoved,

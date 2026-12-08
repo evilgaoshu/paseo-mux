@@ -9,7 +9,7 @@ const agentInfo = (over: object = {}) => ({ terminal_id: "t1", name: null, agent
   workspace_id: "w1", tab_id: "w1:t1", pane_id: "w1:p1", focused: false, interactive_ready: true, revision: 1, ...over });
 const proc = (pid: number, name: string, argv0?: string) => ({ type: "pane_process_info", process_info: { pane_id: "w1:p1", foreground_process_group_id: pid, foreground_processes: [{ pid, name, argv0 }] } });
 
-/** Scripted the backend: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
+/** Scripted backend: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
 function rig(options: { name?: string; status?: string; exits?: boolean; startErrors?: Error[]; restartedRef?: typeof SESSION | null; ready?: boolean; kind?: string } = {}) {
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const signals: number[] = [];

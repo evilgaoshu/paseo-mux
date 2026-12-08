@@ -197,7 +197,7 @@ async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps, cache:
   };
 }
 
-/** Parse `ps -t <tty> -o pid=,pgid=,stat=,comm=,args=` output into foreground processes (stat containing `+`). */
+/** Parse `ps -ww -t <tty> -o pid=,pgid=,stat=,comm=,args=` output into foreground processes (stat containing `+`). */
 export function parsePsTtyOutput(stdout: string): { pgid: number | null; processes: PaneProcessInfoProcess[] } {
   const processes: PaneProcessInfoProcess[] = [];
   let pgid: number | null = null;
@@ -237,7 +237,9 @@ async function inspectViaPs(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
   try {
     const { stdout } = await deps.execFile(
       PS_PATH,
-      ["-t", ttyArg, "-o", "pid=,pgid=,stat=,comm=,args="],
+      // `-ww`: never truncate `args` to `$COLUMNS` (procps and BSD ps both honor it even when piped); a cut-off
+      // `--resume <id>` would otherwise still pass the session-id sanitizer and resolve the wrong session.
+      ["-ww", "-t", ttyArg, "-o", "pid=,pgid=,stat=,comm=,args="],
       { timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C" } },
     );
     const parsed = parsePsTtyOutput(stdout);

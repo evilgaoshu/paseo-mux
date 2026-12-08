@@ -479,6 +479,9 @@ export class HerdrCoreClient implements PaneBackend {
   private readonly reconnectMaxDelayMs: number;
   private readonly revisionByAddr = new Map<string, number>();
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
+  private disposed = false;
+  private readonly disposeController = new AbortController();
+  private readonly activeSubscriptions = new Set<() => void>();
   private readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
   private snapshotCache: HerdrCoreSnapshot | null = null;
   private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
@@ -509,6 +512,24 @@ export class HerdrCoreClient implements PaneBackend {
     this.now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+  }
+
+  private effectiveSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  /** Close all active subscriptions and abort any in-flight socket requests. Idempotent. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disposeController.abort(new BackendError("aborted", "herdr-core client disposed"));
+    for (const close of [...this.activeSubscriptions]) {
+      close();
+    }
+    this.activeSubscriptions.clear();
+    // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
+    this.invalidateSnapshotCache();
+    this.lastTtyByAddr.clear();
   }
 
   private invalidateSnapshotCache(): void {
@@ -928,14 +949,15 @@ export class HerdrCoreClient implements PaneBackend {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
+    const effective = this.effectiveSignal(signal);
     const safeText = sanitizeBracketedPasteText(text);
     if (!safeText) return;
-    const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, signal)) as HcTerminal;
+    const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
     const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
     const rows = typeof term?.rows === "number" && term.rows > 0 ? term.rows : DEFAULT_ATTACH_ROWS;
 
     await new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) {
+      if (effective.aborted) {
         reject(new BackendError("aborted", "herdr-core request aborted"));
         return;
       }
@@ -949,7 +971,7 @@ export class HerdrCoreClient implements PaneBackend {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
+        effective.removeEventListener("abort", onAbort);
         if (err) {
           sock.destroy();
           reject(err);
@@ -959,7 +981,7 @@ export class HerdrCoreClient implements PaneBackend {
       };
 
       const onAbort = () => finish(new BackendError("aborted", "herdr-core request aborted"));
-      signal?.addEventListener("abort", onAbort, { once: true });
+      effective.addEventListener("abort", onAbort, { once: true });
 
       const timer = setTimeout(() => {
         finish(new BackendError("hc_timeout", `herdr-core framed paste timed out after ${timeoutMs}ms`));
@@ -1307,12 +1329,17 @@ export class HerdrCoreClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
+    if (this.disposed) {
+      const empty = (async function* (): AsyncGenerator<SubscriptionEventEnvelope> {})();
+      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
+    }
     const signal = options.signal;
     const self = this;
     let closed = false;
     let activeSocket: Socket | null = null;
     let retryTimer: NodeJS.Timeout | undefined;
     let wakeRetry: (() => void) | undefined;
+    let wakeQueue: (() => void) | null = null;
 
     const destroySocket = () => {
       if (activeSocket) {
@@ -1324,6 +1351,7 @@ export class HerdrCoreClient implements PaneBackend {
     const close = () => {
       if (closed) return;
       closed = true;
+      self.activeSubscriptions.delete(close);
       signal?.removeEventListener("abort", close);
       destroySocket();
       if (retryTimer) {
@@ -1332,8 +1360,11 @@ export class HerdrCoreClient implements PaneBackend {
       }
       wakeRetry?.();
       wakeRetry = undefined;
+      wakeQueue?.();
+      wakeQueue = null;
     };
 
+    this.activeSubscriptions.add(close);
     if (signal) {
       if (signal.aborted) close();
       else signal.addEventListener("abort", close, { once: true });
@@ -1361,7 +1392,7 @@ export class HerdrCoreClient implements PaneBackend {
       try {
         while (!closed) {
           const queue: Array<{ line?: string; error?: Error }> = [];
-          let wakeQueue: (() => void) | null = null;
+          wakeQueue = null;
           const pushItem = (item: { line?: string; error?: Error }) => {
             queue.push(item);
             wakeQueue?.();
@@ -1858,7 +1889,8 @@ export class HerdrCoreClient implements PaneBackend {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (signal?.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
+    const effective = this.effectiveSignal(signal);
+    if (effective.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
     return new Promise<unknown>((resolve, reject) => {
       const sock = connect({ path: this.socketPath });
       let buffer = "";
@@ -1867,7 +1899,7 @@ export class HerdrCoreClient implements PaneBackend {
 
       const cleanup = () => {
         clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
+        effective.removeEventListener("abort", onAbort);
       };
       const fail = (err: unknown) => {
         if (settled) return;
@@ -1882,7 +1914,7 @@ export class HerdrCoreClient implements PaneBackend {
         fail(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`));
       }, timeoutMs);
       timer.unref?.();
-      signal?.addEventListener("abort", onAbort, { once: true });
+      effective.addEventListener("abort", onAbort, { once: true });
 
       sock.setEncoding("utf8");
       sock.on("error", fail);

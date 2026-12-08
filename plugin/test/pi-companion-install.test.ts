@@ -6,7 +6,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-// @ts-expect-error -- plain .mjs installer without declarations
 import { COMPANION_NAME, main } from "../scripts/install-pi-companion.mjs";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { COMPANION_INSTALL_NAME } from "../shared/companion.js";

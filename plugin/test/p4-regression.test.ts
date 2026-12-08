@@ -18,7 +18,7 @@ import { FakeTranscript, makeFakeAdapter, type FakeTranscriptEntry } from "./fak
  * P4 release regression: the P2.5 move / reconnect / reload / changed-session contracts, proven for all three ways
  * a session starts: import (persistence), create (launch) and bind (attach to a running agent).
  * Session-level tests (4A, 4B, /new) drive one MuxHarnessSession over a scripted world; provider-level tests (4C)
- * go through createMuxProvider and a real fake the backend socket, the way Paseo reopens a chat after a reload.
+ * go through createMuxProvider and a real fake backend socket, the way Paseo reopens a chat after a reload.
  */
 type Entry = "import" | "create" | "bind";
 const ALL: Entry[] = ["import", "create", "bind"];

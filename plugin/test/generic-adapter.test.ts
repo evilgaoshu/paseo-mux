@@ -218,7 +218,7 @@ afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface WorldOptions { adapter?: HarnessAdapter; agent?: Partial<AgentInfo>; process?: PaneProcessInfo; routesNewWork?: (kind: string | null | undefined) => boolean }
 
-/** One the backend stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
+/** One backend stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
 async function world(options: WorldOptions = {}) {
   const agent = agentOf(options.agent);
   const adapter = options.adapter ?? genericAdapter;
@@ -324,7 +324,7 @@ describe("generic adapter in a session", () => {
     expect(promptResults(done.events)).toEqual(["p1:turn"]);
   });
 
-  it("a definite the backend rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
+  it("a definite backend rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
     const { session, state, events, count } = await world();
     state.promptError = new BackendError("agent_not_ready", "Agent is not ready");
     await session.prompt(prompt("p1", "ignored"));

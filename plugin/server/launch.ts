@@ -7,7 +7,7 @@ import { basename, isAbsolute, normalize, sep } from "node:path";
 import { BackendError } from "./backend/types.js";
 import { attachHint, readHint } from "./backend/attach.js";
 import { supportsApprovals } from "./approvals.js";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import {
   AgentInfoResultSchema,
   AgentStartedResultSchema,
@@ -244,7 +244,7 @@ export async function launchAgent(
       const panes = PaneListResultSchema.parse(await call("pane.list")).panes;
       let host: (typeof panes)[number] | undefined;
       for (const pane of panes) {
-        if (herdrCoreMachine(pane.terminal_id) !== null) continue;
+        if (remoteHostOf(pane.terminal_id) !== null) continue;
         if (pane.cwd != null && (await sameDirectory(pane.cwd))) {
           host = pane;
           break;

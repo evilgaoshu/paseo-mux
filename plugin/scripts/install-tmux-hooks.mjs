@@ -26,21 +26,91 @@ export { HOOK_SCRIPT_NAME, CLAUDE_STATUSLINE_SCRIPT_NAME };
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 
+/**
+ * @typedef {{
+ *   id: "claude";
+ *   dir: string;
+ *   hookFile: string;
+ *   statusLineFile: string;
+ *   statusLineScript: string;
+ *   configFile: string;
+ *   kind: "claude-settings";
+ *   eventKey: string;
+ *   matcher: string;
+ *   script: string;
+ * }} ClaudeTarget
+ *
+ * @typedef {{
+ *   id: "codex";
+ *   dir: string;
+ *   hookFile: string;
+ *   statusLineFile?: undefined;
+ *   statusLineScript?: undefined;
+ *   configFile: string;
+ *   kind: "codex-hooks";
+ *   eventKey: string;
+ *   matcher: string | undefined;
+ *   script: string;
+ * }} CodexTarget
+ *
+ * @typedef {{
+ *   id: "antigravity-cli";
+ *   dir: string;
+ *   hookFile: string;
+ *   statusLineFile?: undefined;
+ *   statusLineScript?: undefined;
+ *   configFile: string;
+ *   kind: "agy-hooks";
+ *   script: string;
+ * }} AgyTarget
+ *
+ * @typedef {{
+ *   id: "pi";
+ *   dir: string;
+ *   hookFile: string;
+ *   statusLineFile?: undefined;
+ *   statusLineScript?: undefined;
+ *   configFile: null;
+ *   kind: "pi-extension";
+ *   script: string;
+ * }} PiTarget
+ *
+ * @typedef {ClaudeTarget | CodexTarget | AgyTarget | PiTarget} HookTarget
+ */
+
+/**
+ * @param {unknown} error
+ * @returns {string | undefined}
+ */
+function errorCode(error) {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+/**
+ * @param {string} filePath
+ * @returns {boolean}
+ */
 function isNonRegularPath(filePath) {
   try {
     return !fs.lstatSync(filePath).isFile();
   } catch (error) {
-    if (error?.code === "ENOENT") return false;
+    if (errorCode(error) === "ENOENT") return false;
     throw error;
   }
 }
 
+/**
+ * @param {string} filePath
+ * @returns {Record<string, unknown>}
+ */
 function readJsonSafe(filePath) {
   let stat;
   try {
     stat = fs.lstatSync(filePath);
   } catch (error) {
-    if (error?.code === "ENOENT") return {};
+    if (errorCode(error) === "ENOENT") return {};
     throw error;
   }
   if (!stat.isFile()) {
@@ -50,10 +120,14 @@ function readJsonSafe(filePath) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Expected JSON object in ${filePath}`);
   }
-  return parsed;
+  return /** @type {Record<string, unknown>} */ (parsed);
 }
 
-/** Build a POSIX shell hook script guarded by `HERDR_ENV != 1` and `TMUX_PANE` / `HC_TERMINAL_ID` / `REX_BLOCK` presence. */
+/**
+ * Build a POSIX shell hook script guarded by `HERDR_ENV != 1` and `TMUX_PANE` / `HC_TERMINAL_ID` / `REX_BLOCK` presence.
+ * @param {{ agent: string; idFields: readonly string[]; pathFields?: readonly string[]; emitEmptyJson?: boolean }} options
+ * @returns {string}
+ */
 export function buildShellHookScript({ agent, idFields, pathFields = [], emitEmptyJson = false }) {
   const exitHelper = emitEmptyJson ? "printf '{}\\n'\n  exit 0" : "exit 0";
   const idList = JSON.stringify(idFields);
@@ -356,10 +430,20 @@ exit 0
 `;
 }
 
+/**
+ * @param {string} filePath
+ * @param {string} [marker]
+ * @returns {boolean}
+ */
 function isOurs(filePath, marker = TMUX_HOOK_MARKER) {
   return isManagedFile(filePath, marker);
 }
 
+/**
+ * @param {string} configPath
+ * @param {string} scriptPath
+ * @returns {boolean}
+ */
 function hasForeignClaudeStatusLine(configPath, scriptPath) {
   if (isNonRegularPath(configPath)) return true;
   if (!fs.existsSync(configPath)) return false;
@@ -368,12 +452,24 @@ function hasForeignClaudeStatusLine(configPath, scriptPath) {
   return !isManagedClaudeStatusLine(cfg.statusLine, scriptPath);
 }
 
+/**
+ * @param {string} configPath
+ * @param {string} scriptPath
+ * @param {boolean} dryRun
+ * @returns {"skipped-symlink" | "preserved-custom" | "unchanged" | "updated"}
+ */
 function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   if (cfg.statusLine !== undefined && cfg.statusLine !== null) {
     if (!isManagedClaudeStatusLine(cfg.statusLine, scriptPath)) return "preserved-custom";
-    if (cfg.statusLine.command === scriptPath) return "unchanged";
+    if (
+      typeof cfg.statusLine === "object" &&
+      "command" in cfg.statusLine &&
+      cfg.statusLine.command === scriptPath
+    ) {
+      return "unchanged";
+    }
   }
   const next = {
     ...cfg,
@@ -383,10 +479,22 @@ function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
   return "updated";
 }
 
+/**
+ * @param {string} configPath
+ * @param {string} hookCommand
+ * @param {string} eventKey
+ * @param {string | undefined} matcher
+ * @param {boolean} dryRun
+ * @returns {"skipped-symlink" | "unchanged" | "updated"}
+ */
 function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
-  const hooks = cfg.hooks && typeof cfg.hooks === "object" && !Array.isArray(cfg.hooks) ? { ...cfg.hooks } : {};
+  /** @type {Record<string, unknown>} */
+  const hooks =
+    cfg.hooks && typeof cfg.hooks === "object" && !Array.isArray(cfg.hooks)
+      ? { .../** @type {Record<string, unknown>} */ (cfg.hooks) }
+      : {};
   const list = Array.isArray(hooks[eventKey]) ? [...hooks[eventKey]] : [];
 
   const alreadyPresent = list.some(
@@ -394,7 +502,10 @@ function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, 
       entry &&
       typeof entry === "object" &&
       Array.isArray(entry.hooks) &&
-      entry.hooks.some((h) => h && typeof h === "object" && h.command === hookCommand),
+      entry.hooks.some(
+        (/** @type {unknown} */ h) =>
+          Boolean(h) && typeof h === "object" && /** @type {{ command?: unknown }} */ (h).command === hookCommand,
+      ),
   );
   if (alreadyPresent) return "unchanged";
 
@@ -408,6 +519,12 @@ function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, 
   return "updated";
 }
 
+/**
+ * @param {string} configPath
+ * @param {string} hookCommand
+ * @param {boolean} dryRun
+ * @returns {"skipped-symlink" | "unchanged" | "updated"}
+ */
 function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
@@ -416,7 +533,14 @@ function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
     event: "PreInvocation",
     command: hookCommand,
   };
-  if (existing && typeof existing === "object" && existing.command === desired.command && existing.event === desired.event) {
+  if (
+    existing &&
+    typeof existing === "object" &&
+    "command" in existing &&
+    "event" in existing &&
+    existing.command === desired.command &&
+    existing.event === desired.event
+  ) {
     return "unchanged";
   }
   const next = { ...cfg, "paseo-mux-tmux": desired };
@@ -424,6 +548,11 @@ function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   return "updated";
 }
 
+/**
+ * @param {Readonly<Record<string, string | undefined>>} env
+ * @param {string} home
+ * @returns {HookTarget[]}
+ */
 export function planTargets(env, home) {
   const claudeDir = resolveDir(env.CLAUDE_CONFIG_DIR, path.join(home, ".claude"), home);
   const codexDir = resolveDir(env.CODEX_HOME, path.join(home, ".codex"), home);
@@ -476,6 +605,12 @@ export function planTargets(env, home) {
   ];
 }
 
+/**
+ * @param {readonly string[]} argv
+ * @param {Readonly<Record<string, string | undefined>>} [env]
+ * @param {string} [home]
+ * @returns {number}
+ */
 export function main(argv, env = process.env, home = os.homedir()) {
   const known = new Set(["--optional", "--dry-run", "--uninstall", "--status", "--force"]);
   const unknown = argv.find((arg) => !known.has(arg));
@@ -527,6 +662,11 @@ export function main(argv, env = process.env, home = os.homedir()) {
             }
           }
         }
+        /**
+         * @param {string} filePath
+         * @param {string} marker
+         * @returns {void}
+         */
         const removeHookArtifact = (filePath, marker) => {
           let stat;
           try {
