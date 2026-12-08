@@ -150,21 +150,36 @@ interface PendingAgyTool {
   call: AgyToolCall;
 }
 
-/**
- * Convert parsed Antigravity entries into Paseo `ProviderTimelineItem`s.
- *
- * Pairing rule (verified against real Antigravity JSONL):
- * `PLANNER_RESPONSE` emits `N` `tool_calls` with no `tool_call_id`; the subsequent `N` `GENERIC`
- * entries carry their execution results in strict positional FIFO order (with any intervening
- * `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
- */
-export function mapAgyEntriesToProviderItems(
-  entries: readonly AgyEntry[],
-  namespace: string,
-): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
-  const items: ProviderTimelineItem[] = [];
-  const timestamps: Record<string, string> = {};
-  const pendingQueue: PendingAgyTool[] = [];
+export interface AgyTimelineState {
+  readonly namespace: string;
+  items: ProviderTimelineItem[];
+  timestamps: Record<string, string>;
+  pendingQueue: PendingAgyTool[];
+  pendingHead: number;
+}
+
+export function createAgyTimelineState(namespace: string): AgyTimelineState {
+  return {
+    namespace,
+    items: [],
+    timestamps: {},
+    pendingQueue: [],
+    pendingHead: 0,
+  };
+}
+
+export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEntry[]): void {
+  const { namespace, items, timestamps } = state;
+
+  const shiftPending = (): PendingAgyTool | undefined => {
+    if (state.pendingHead >= state.pendingQueue.length) return undefined;
+    const item = state.pendingQueue[state.pendingHead++];
+    if (state.pendingHead > 64 && state.pendingHead * 2 >= state.pendingQueue.length) {
+      state.pendingQueue = state.pendingQueue.slice(state.pendingHead);
+      state.pendingHead = 0;
+    }
+    return item;
+  };
 
   for (const entry of entries) {
     const id = (kind: string, index?: number) =>
@@ -216,7 +231,7 @@ export function mapAgyEntriesToProviderItems(
         entry.toolCalls.forEach((call, idx) => {
           const itemId = id("tool", idx);
           const position = items.length;
-          pendingQueue.push({ position, itemId, call });
+          state.pendingQueue.push({ position, itemId, call });
           emit({
             type: "tool_call",
             id: itemId,
@@ -234,7 +249,7 @@ export function mapAgyEntriesToProviderItems(
         break;
       }
       case "GENERIC": {
-        const pending = pendingQueue.shift();
+        const pending = shiftPending();
         const isFailed = entry.status === "ERROR" || Boolean(entry.error);
         const isRunning = !isFailed && entry.status === "RUNNING";
         const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;
@@ -279,6 +294,21 @@ export function mapAgyEntriesToProviderItems(
       }
     }
   }
+}
 
-  return { items, timestamps };
+/**
+ * Convert parsed Antigravity entries into Paseo `ProviderTimelineItem`s.
+ *
+ * Pairing rule (verified against real Antigravity JSONL):
+ * `PLANNER_RESPONSE` emits `N` `tool_calls` with no `tool_call_id`; the subsequent `N` `GENERIC`
+ * entries carry their execution results in strict positional FIFO order (with any intervening
+ * `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
+ */
+export function mapAgyEntriesToProviderItems(
+  entries: readonly AgyEntry[],
+  namespace: string,
+): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
+  const state = createAgyTimelineState(namespace);
+  foldAgyTimeline(state, entries);
+  return { items: state.items, timestamps: state.timestamps };
 }

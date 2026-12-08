@@ -1,7 +1,7 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
-import { openJsonlTranscript, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { readClaudeQuotaCache } from "../../quota.js";
@@ -24,8 +24,24 @@ import {
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
-import { mapClaudeBranchToProviderItems } from "./to-provider-items.js";
-import { observeClaudeBranch, parseClaudeTranscript, type ClaudeUsageSummary } from "./transcript.js";
+import {
+  createClaudeTimelineState,
+  foldClaudeTimeline,
+  mapClaudeBranchToProviderItems,
+  type ClaudeTimelineState,
+} from "./to-provider-items.js";
+import {
+  claudeObservationFromState,
+  createClaudeObservationState,
+  createClaudeTranscriptState,
+  foldClaudeObservation,
+  foldClaudeTranscriptLinesIncremental,
+  observeClaudeBranch,
+  parseClaudeTranscript,
+  type ClaudeObservationState,
+  type ClaudeTranscriptState,
+  type ClaudeUsageSummary,
+} from "./transcript.js";
 
 export interface ClaudeTranscriptLocator extends TranscriptLocator {
   readonly ref?: AgentSessionRef;
@@ -116,10 +132,78 @@ export function parseClaudeSnapshot(
   };
 }
 
+export interface ClaudeIncrementalState {
+  readonly namespace: string;
+  readonly transcript: ClaudeTranscriptState;
+  timeline: ClaudeTimelineState;
+  observation: ClaudeObservationState;
+  chainIds: string[];
+  chainGeneration: number;
+}
+
+export function createClaudeIncrementalParser(namespace: string): IncrementalJsonlParser<ClaudeIncrementalState> {
+  return {
+    createState: () => ({
+      namespace,
+      transcript: createClaudeTranscriptState(),
+      timeline: createClaudeTimelineState(namespace),
+      observation: createClaudeObservationState(),
+      chainIds: [],
+      chainGeneration: 0,
+    }),
+    fold(state, newLines, startLineIndex) {
+      const result = foldClaudeTranscriptLinesIncremental(state.transcript, newLines, startLineIndex);
+      if (result.kind === "noop") return;
+      if (result.kind === "append") {
+        foldClaudeTimeline(state.timeline, result.entries);
+        foldClaudeObservation(state.observation, result.entries);
+        for (const entry of result.entries) {
+          state.chainIds.push(entry.id);
+        }
+        return;
+      }
+      // Tree branch changed (e.g. first tree link, `/rewind`, or parallel tool DAG):
+      // re-fold the active branch from in-memory nodes without re-running JSON.parse.
+      state.timeline = createClaudeTimelineState(state.namespace);
+      state.observation = createClaudeObservationState();
+      state.chainIds = [];
+      foldClaudeTimeline(state.timeline, result.branch);
+      foldClaudeObservation(state.observation, result.branch);
+      for (const entry of result.branch) {
+        state.chainIds.push(entry.id);
+      }
+      state.chainGeneration++;
+    },
+    chainGeneration: (state) => state.chainGeneration,
+    toSnapshot(state, { updatedAt }) {
+      const observation = claudeObservationFromState(state.observation, {
+        fallbackModel: state.transcript.fallbackModel,
+        totalCostUsd: state.transcript.totalCostUsd,
+      });
+      const chainIds = [...state.chainIds];
+      return {
+        items: [...state.timeline.items],
+        timestamps: { ...state.timeline.timestamps },
+        ...(state.transcript.title ? { title: state.transcript.title } : {}),
+        ...(updatedAt ? { updatedAt } : {}),
+        chainHead: chainIds.at(-1) ?? null,
+        chainIds,
+        turnState: observation.turnState,
+        ...(observation.lastTurnEnd ? { lastTurnEnd: observation.lastTurnEnd } : {}),
+        ...(observation.lastTurnEndId ? { lastTurnEndId: observation.lastTurnEndId } : {}),
+        ...(observation.model ? { model: observation.model } : {}),
+        ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
+        ...(observation.usage ? { usage: observation.usage } : {}),
+      };
+    },
+  };
+}
+
 export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: { pollMs?: number } = {}): TranscriptReader {
   const namespace = `claude:${locator.nativeSessionKey}`;
   const parseSnapshot = (lines: readonly string[], ctx: { updatedAt?: string }) =>
     parseClaudeSnapshot(lines, namespace, ctx.updatedAt);
+  const incremental = createClaudeIncrementalParser(namespace);
 
   if (locator.ref?.kind === "id" && !locator.resolved) {
     const ref = locator.ref;
@@ -128,6 +212,7 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
     return openJsonlTranscript({
       resolvePath: (signal) => resolveClaudeSessionFile(ref, { ...pathContext, cwd, signal }),
       parseSnapshot,
+      incremental,
       pollMs: options.pollMs,
     });
   }
@@ -135,6 +220,7 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
   return openJsonlTranscript({
     path: locator.path,
     parseSnapshot,
+    incremental,
     pollMs: options.pollMs,
   });
 }
