@@ -285,6 +285,48 @@ describe("HerdrCoreClient persistent UDS connection reuse (#17-4)", () => {
     expect(srv.getConnectionCount()).toBe(4);
     expect(keysCalls()).toBe(1);
   });
+
+  it("routes new requests to a fresh socket after a timeout on a busy connection, closing the old one once drained", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const srv = await startMockHcServer((method, params) => {
+        if (method === "server.status") return { version: "0.1.23", live: srv.getConnectionCount() };
+        if (method === "terminal.read" && String(params.terminal).startsWith("stuck")) return new Promise(() => {});
+        return { text: "ok" };
+      });
+      const client = createHerdrCoreClient({ socketPath: srv.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => client.dispose());
+
+      expect((await client.hcStatus()).liveTerminals).toBe(1);
+      const firstClosed = new Promise<void>((resolve) => srv.sockets[0]!.once("close", () => resolve()));
+      let firstOpen = true;
+      void firstClosed.then(() => { firstOpen = false; });
+
+      const stuck1 = client.readPane("hc:stuck1");
+      const stuck1Error = stuck1.then(() => null, (err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(2_000);
+      const stuck2 = client.readPane("hc:stuck2");
+      const stuck2Error = stuck2.then(() => null, (err: unknown) => err);
+      await vi.waitFor(() => expect(srv.calls.filter((c) => c.method === "terminal.read")).toHaveLength(2));
+
+      // stuck1 times out while stuck2 is still in flight: the old socket stays open for stuck2, new work goes elsewhere.
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(String(await stuck1Error)).toMatch(/timed out/);
+      expect((await client.hcStatus()).liveTerminals).toBe(2);
+      expect((await client.readPane("hc:t1")).read.text).toBe("ok");
+      expect(srv.getConnectionCount()).toBe(2);
+      expect(firstOpen).toBe(true);
+
+      // Once stuck2 times out too, the retired socket is drained and closed; the fresh one keeps serving.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(String(await stuck2Error)).toMatch(/timed out/);
+      await firstClosed;
+      expect((await client.hcStatus()).liveTerminals).toBe(2);
+      expect(srv.getConnectionCount()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("TTL and mtime/size caches (#17-5)", () => {
