@@ -2,6 +2,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import type { AgentSessionRef } from "../../backend/protocol.js";
+import { confinedRegularSessionPath } from "../../activity.js";
 import type { HarnessHostContext } from "../types.js";
 
 const SAFE_CODEX_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
@@ -27,10 +28,20 @@ export function codexHome(ctx?: CodexPathContext): string {
   return join(home, ".codex");
 }
 
-/** Directories under which Codex rollout JSONL files may reside. */
+/**
+ * Directories under which Codex rollout JSONL files may reside.
+ * Includes both `$CODEX_HOME` (when set) and the default `~/.codex` roots so a daemon/pane env
+ * mismatch does not falsely reject default-location sessions.
+ */
 export function codexSessionRoots(ctx?: CodexPathContext): string[] {
   const base = codexHome(ctx);
-  return [join(base, "sessions"), join(base, "archived_sessions")];
+  const home = ctx?.home ?? homedir();
+  const defaultBase = join(home, ".codex");
+  const roots = [join(base, "sessions"), join(base, "archived_sessions")];
+  if (base !== defaultBase) {
+    roots.push(join(defaultBase, "sessions"), join(defaultBase, "archived_sessions"));
+  }
+  return roots;
 }
 
 /** Reject empty IDs, leading flags, control chars, path separators, and traversal segments. */
@@ -143,7 +154,7 @@ export async function resolveCodexSessionFile(
   if (ref.kind === "path") {
     const normalized = normalizeCodexPath(ref.value);
     if (!normalized) return null;
-    return (await isRegularFile(normalized)) ? normalized : null;
+    return confinedRegularSessionPath(normalized, codexSessionRoots(ctx));
   }
   return findCodexRolloutFile(ref.value, ctx, ctx?.signal);
 }

@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -108,6 +108,53 @@ describe("parseJsonlRecords & openJsonlTranscript", () => {
       await rename(replacement, file);
       const s2 = await reader.snapshot();
       expect(s2.extendsPrevious(s1)).toBe(false);
+    } finally {
+      reader.close();
+    }
+  });
+
+  it("returns cached unknown snapshots when FileTail hits byte/line caps or encounters a symlink, and recovers once replaced", async () => {
+    const file = join(dir, "bounded.jsonl");
+    const reader = openJsonlTranscript({
+      path: file,
+      parseSnapshot: parseSimple,
+      pollMs: 50,
+      maxBytes: 256,
+      maxLineBytes: 80,
+      maxLines: 5,
+    });
+    try {
+      // Oversized single line -> turnState: "unknown", cached across repeated snapshots
+      const longLine = JSON.stringify({ id: "u1", role: "user", text: "x".repeat(90) }) + "\n";
+      await writeFile(file, longLine);
+      const past = new Date(Date.now() - 60_000);
+      await utimes(file, past, past);
+      const u1 = await reader.snapshot();
+      const u2 = await reader.snapshot();
+      expect(u1.turnState).toBe("unknown");
+      expect(u1.items).toEqual([]);
+      expect(u2).toBe(u1);
+
+      // Oversized total file bytes -> turnState: "unknown"
+      const manyValid = Array.from({ length: 10 }, (_, i) => JSON.stringify({ id: `m${i}`, role: "user", text: "ok" })).join("\n") + "\n";
+      await writeFile(file, manyValid);
+      const uBytes = await reader.snapshot();
+      expect(uBytes.turnState).toBe("unknown");
+
+      // Symlink -> turnState: "unknown"
+      const target = join(dir, "target.jsonl");
+      await writeFile(target, '{"id":"u1","role":"user","text":"secret"}\n');
+      await rm(file);
+      await symlink(target, file);
+      const uSym = await reader.snapshot();
+      expect(uSym.turnState).toBe("unknown");
+
+      // Replace with a valid regular file -> recovers cleanly
+      await rm(file);
+      await writeFile(file, '{"id":"u1","role":"user","text":"recovered"}\n');
+      const ok = await reader.snapshot();
+      expect(ok.turnState).toBe("working");
+      expect(ok.items).toEqual([{ id: "t:u1", type: "user_message", text: "recovered" }]);
     } finally {
       reader.close();
     }

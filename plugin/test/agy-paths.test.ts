@@ -13,7 +13,7 @@ import {
   resolveAgyTranscriptPath,
   sanitizeAgySessionId,
 } from "../server/harness/agy/paths.js";
-import { agyResumeArgs } from "../server/harness/agy/adapter.js";
+import { agyAdapter, agyResumeArgs } from "../server/harness/agy/adapter.js";
 
 let tempDir: string;
 
@@ -63,17 +63,49 @@ describe("agy path helpers", () => {
     expect(await resolveAgyTranscriptPath({ kind: "id", value: id }, ctx, { requireExists: true })).toBe(fullPath);
   });
 
-  it("handles kind: path refs and upgrades transcript.jsonl to sibling transcript_full.jsonl when present", async () => {
+  it("handles kind: path refs inside session roots, upgrades transcript.jsonl to sibling transcript_full.jsonl, and rejects outside paths", async () => {
     const id = "22222222-3333-4444-5555-666666666666";
+    const ctx = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
     const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
     const fullPath = join(logsDir, "transcript_full.jsonl");
     const compactPath = join(logsDir, "transcript.jsonl");
     await mkdir(logsDir, { recursive: true });
     await writeFile(compactPath, "{}\n");
 
-    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, {}, { requireExists: true })).toBe(compactPath);
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, ctx, { requireExists: true })).toBe(compactPath);
+    expect(await agyAdapter.resolveTranscript({ kind: "path", value: compactPath }, ctx)).toMatchObject({
+      path: compactPath,
+      nativeSessionKey: compactPath,
+    });
     await writeFile(fullPath, "{}\n");
-    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, {}, { requireExists: true })).toBe(fullPath);
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, ctx, { requireExists: true })).toBe(fullPath);
+    expect(await agyAdapter.resolveTranscript({ kind: "path", value: compactPath }, ctx)).toMatchObject({
+      path: fullPath,
+      nativeSessionKey: fullPath,
+    });
+
+    // Rejects files outside session roots (including when ctx doesn't authorize tempDir).
+    const outsidePath = join(tempDir, "outside.jsonl");
+    await writeFile(outsidePath, "{}\n");
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: outsidePath }, ctx, { requireExists: true })).toBeNull();
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: outsidePath }, ctx, { requireExists: false })).toBeNull();
+    expect(await agyAdapter.resolveTranscript({ kind: "path", value: outsidePath }, ctx)).toBeNull();
+    expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, { home: tempDir, env: {} }, { requireExists: true })).toBeNull();
+
+    // Rejects symlinked ancestor directory escaping brain root (both requireExists true and false).
+    const escapeDir = join(tempDir, "escape");
+    await mkdir(escapeDir, { recursive: true });
+    await writeFile(join(escapeDir, "stolen.jsonl"), "{}\n");
+    await symlink(escapeDir, join(tempDir, "brain", "link-out"));
+    expect(
+      await resolveAgyTranscriptPath({ kind: "path", value: join(tempDir, "brain", "link-out", "stolen.jsonl") }, ctx, { requireExists: true }),
+    ).toBeNull();
+    expect(
+      await resolveAgyTranscriptPath({ kind: "path", value: join(tempDir, "brain", "link-out", "future.jsonl") }, ctx, { requireExists: false }),
+    ).toBeNull();
+    expect(
+      await agyAdapter.resolveTranscript({ kind: "path", value: join(tempDir, "brain", "link-out", "stolen.jsonl") }, ctx),
+    ).toBeNull();
 
     // Rejects relative or non-jsonl paths.
     expect(normalizeAgyTranscriptPath("relative/transcript.jsonl")).toBeNull();

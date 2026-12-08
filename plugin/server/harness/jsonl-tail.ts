@@ -50,6 +50,10 @@ export interface OpenJsonlTranscriptOptions {
   pollMs?: number;
   /** Upper bound on lines retained before returning an `"unknown"` snapshot (default 50,000). */
   maxLines?: number;
+  /** Upper bound on total file size in bytes before returning `"unknown"` (default 64 MiB). */
+  maxBytes?: number;
+  /** Upper bound on a single line in bytes before returning `"unknown"` (default 4 MiB). */
+  maxLineBytes?: number;
 }
 
 interface DefaultRevision {
@@ -92,13 +96,19 @@ function digestChain(chainIds: readonly string[]): string {
 export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): TranscriptReader {
   const pollMs = options.pollMs ?? 2000;
   const maxLines = options.maxLines ?? DEFAULT_MAX_JSONL_LINES;
+  const tailOptions = {
+    pollMs,
+    maxLines,
+    ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    ...(options.maxLineBytes !== undefined ? { maxLineBytes: options.maxLineBytes } : {}),
+  };
   if (!options.path && !options.resolvePath) {
     throw new Error("openJsonlTranscript requires either path or resolvePath");
   }
 
   let closed = false;
   let resolvedPath: string | null = options.path ?? null;
-  let tail: FileTail | null = resolvedPath ? new FileTail(resolvedPath, { pollMs }) : null;
+  let tail: FileTail | null = resolvedPath ? new FileTail(resolvedPath, tailOptions) : null;
   let tailUnsubscribe: (() => void) | null = null;
   let discoverTimer: NodeJS.Timeout | undefined;
   let discovering = false;
@@ -112,7 +122,7 @@ export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): Transc
   const attachTail = (path: string) => {
     if (closed || tail) return;
     resolvedPath = path;
-    tail = new FileTail(path, { pollMs });
+    tail = new FileTail(path, tailOptions);
     if (listeners.size > 0) {
       clearInterval(discoverTimer);
       discoverTimer = undefined;
@@ -150,9 +160,13 @@ export function openJsonlTranscript(options: OpenJsonlTranscriptOptions): Transc
       cached = undefined;
       return EMPTY_IDLE_SNAPSHOT;
     }
-    if (read.lines.length > maxLines) {
-      cached = undefined;
-      return emptySnapshot("unknown", read.updatedAt);
+    if (read.unusable || read.lines.length > maxLines) {
+      if (cached && cached.path === resolvedPath && cached.read === read) {
+        return cached.snapshot;
+      }
+      const unknown = emptySnapshot("unknown", read.updatedAt);
+      cached = { path: resolvedPath, read, snapshot: unknown };
+      return unknown;
     }
     if (cached && cached.path === resolvedPath && cached.read === read) {
       return cached.snapshot;
