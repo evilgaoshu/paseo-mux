@@ -69,35 +69,39 @@ export function registerMuxHome(client: PluginClientContext): () => void {
     } catch (error) {
       pending = Promise.reject(error);
     }
-    if (!pending) {
-      if (pill) {
-        console.warn(`[mux] Reconnect failed${agentId ? ` for ${agentId}` : ""}: reconnect is unavailable`);
+    const reportFailure = (reason: string) => {
+      console.warn(`[mux] Reconnect failed${agentId ? ` for ${agentId}` : ""}: ${reason}`);
+      if (pill && agentId && reconnectPills.get(agentId)?.button === pill) {
         pill.update({
           label: "Reconnect failed",
-          title: "Reconnect failed: reconnect is unavailable. Tap to retry.",
+          title: `Reconnect failed: ${reason}. Tap to retry.`,
           disabled: false,
         });
       }
+    };
+    if (!pending) {
+      if (pill) reportFailure("reconnect is unavailable");
       return;
     }
     void Promise.resolve(pending).then(
-      () => {
+      (result) => {
         if (lifetime.signal.aborted || !pill) return;
+        const payload = result && typeof result === "object"
+          ? (result as { reconnected?: unknown; skipped?: unknown })
+          : null;
+        const reconnected = Boolean(agentId && Array.isArray(payload?.reconnected) && payload.reconnected.includes(agentId));
+        const skipped = Boolean(agentId && Array.isArray(payload?.skipped) && payload.skipped.includes(agentId));
+        if (skipped && !reconnected) {
+          reportFailure("backend or pane is unavailable");
+          return;
+        }
         if (agentId && reconnectPills.get(agentId)?.button === pill) {
           pill.update({ label: "Reconnect", title: "Reconnect Mux chat", disabled: false });
         }
       },
       (error) => {
         if (lifetime.signal.aborted) return;
-        const reason = errorMessage(error);
-        console.warn(`[mux] Reconnect failed${agentId ? ` for ${agentId}` : ""}: ${reason}`);
-        if (pill && agentId && reconnectPills.get(agentId)?.button === pill) {
-          pill.update({
-            label: "Reconnect failed",
-            title: `Reconnect failed: ${reason}. Tap to retry.`,
-            disabled: false,
-          });
-        }
+        reportFailure(errorMessage(error));
       },
     );
   };
