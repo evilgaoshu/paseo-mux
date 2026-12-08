@@ -1298,4 +1298,114 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     expect(sentCalls.some((c) => c[0] === "send")).toBe(true);
     expect(sentCalls.some((c) => c[0] === "send-key" && c.includes("enter"))).toBe(true);
   });
+
+  it("delivers >100 KiB block.event JSON via stdin (not argv) and inserts -- before keys starting with - (#23 A1)", async () => {
+    const recorded: Array<{ args: string[]; stdin?: string }> = [];
+    let failStdinBlockEvent = false;
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "hardening-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      promptEnterDelayMs: 0,
+      readProcArgv: async () => null,
+      execRex: async (args, opts) => {
+        recorded.push({ args: [...args], stdin: opts?.stdin });
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (failStdinBlockEvent && rest.includes("block.event") && rest.at(-1) === "-") {
+          throw Object.assign(new Error("Command failed: rex api call"), { stderr: "invalid JSON params: -" });
+        }
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+        }
+        if (rest[0] === "window") {
+          return {
+            stdout: JSON.stringify({
+              windows: [{
+                window_id: "window:w-1",
+                label: "W",
+                focused_block_id: "block:b-1",
+                layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }],
+              }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 6000 },
+                foreground: { pid: 6001, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("Claude"), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ state: "done" }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // 1. Large (>100 KiB) prompt delivered via stdin, never argv
+    const largePayload = "x".repeat(150 * 1024);
+    await client.request("agent.prompt", { target: "rex:block:b-1", text: largePayload });
+    const promptApiCall = recorded.find((c) => c.args.includes("block.event"));
+    expect(promptApiCall).toBeDefined();
+    expect(promptApiCall?.args).toEqual(["--autostart=false", "api", "call", "-s", "session:s-1", "block.event", "-"]);
+    expect(promptApiCall?.args.every((arg) => arg.length < 1024)).toBe(true);
+    expect(promptApiCall?.stdin).toBe(
+      JSON.stringify({ block_id: "block:b-1", event: { type: "paste", payload: { text: largePayload } } }),
+    );
+    expect(Buffer.byteLength(promptApiCall?.stdin ?? "", "utf8")).toBeGreaterThan(150 * 1024);
+
+    // 2. Large (>100 KiB) bracketed send_text delivered via stdin, never argv
+    recorded.length = 0;
+    await client.request("pane.send_text", { pane_id: "rex:block:b-1", text: largePayload, bracketed: true });
+    const pasteApiCall = recorded.find((c) => c.args.includes("block.event"));
+    expect(pasteApiCall).toBeDefined();
+    expect(pasteApiCall?.args).toEqual(["--autostart=false", "api", "call", "-s", "session:s-1", "block.event", "-"]);
+    expect(pasteApiCall?.args.every((arg) => arg.length < 1024)).toBe(true);
+    expect(pasteApiCall?.stdin).toBe(
+      JSON.stringify({ block_id: "block:b-1", event: { type: "paste", payload: { text: largePayload } } }),
+    );
+
+    // 3. Small payloads keep the positional argv JSON that every Rex CLI accepts
+    recorded.length = 0;
+    await client.request("pane.send_text", { pane_id: "rex:block:b-1", text: "small", bracketed: true });
+    const smallCall = recorded.find((c) => c.args.includes("block.event"));
+    expect(smallCall?.args.at(-1)).toBe(
+      JSON.stringify({ block_id: "block:b-1", event: { type: "paste", payload: { text: "small" } } }),
+    );
+    expect(smallCall?.stdin).toBeUndefined();
+
+    // 4. A Rex CLI that cannot read params from stdin fails the large call with an explicit error, not E2BIG
+    failStdinBlockEvent = true;
+    await expect(
+      client.request("pane.send_text", { pane_id: "rex:block:b-1", text: largePayload, bracketed: true }),
+    ).rejects.toMatchObject({ code: "payload_too_large" });
+    failStdinBlockEvent = false;
+
+    // 5. Keys starting with `-` (e.g. `-l`, `-x`) must be preceded by `--` so they are not parsed as flags
+    recorded.length = 0;
+    await client.request("pane.send_keys", { pane_id: "rex:block:b-1", keys: ["-l", "-x"] });
+    const sendKeyCall = recorded.at(-1);
+    expect(sendKeyCall?.args).toEqual([
+      "--autostart=false",
+      "send-key",
+      "-s",
+      "session:s-1",
+      "-b",
+      "block:b-1",
+      "--",
+      "-l",
+      "-x",
+    ]);
+    // Ordinary key lists keep the original argv (no `--`)
+    await client.request("pane.send_keys", { pane_id: "rex:block:b-1", keys: ["enter"] });
+    expect(recorded.at(-1)?.args).toEqual(["--autostart=false", "send-key", "-s", "session:s-1", "-b", "block:b-1", "enter"]);
+  });
 });
