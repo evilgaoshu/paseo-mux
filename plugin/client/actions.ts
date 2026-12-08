@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { errorMessage, herdrCoreMachine, needsHomeExpansion, validateFolder } from "./helpers.js";
+import { errorMessage, remoteHostOf, needsHomeExpansion, validateFolder } from "./helpers.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { OverviewAgent } from "../shared/rpc.js";
 
@@ -74,7 +74,7 @@ export async function openMuxTerminal(
     throw new Error("Rex panes don't support interactive CLI terminal attach; open the pane in your Rex app or chat with the agent directly here.");
   }
   const isHc = Boolean(target.terminalId?.startsWith("hc:"));
-  const isRemoteHc = Boolean(target.terminalId && herdrCoreMachine(target.terminalId));
+  const isRemoteHc = Boolean(target.terminalId && remoteHostOf(target.terminalId));
   const isTmux = Boolean(target.terminalId?.startsWith("tmux:"));
   const attach =
     target.attach ??
@@ -130,7 +130,7 @@ export async function openNewPane(
   const isHc = pane.terminalId.startsWith("hc:");
   const isTmux = pane.terminalId.startsWith("tmux:");
   // A remote herdr-core pane opens in this daemon's home folder (see openMuxTerminal), so it needs no folder of its own.
-  const remote = herdrCoreMachine(pane.terminalId) !== null;
+  const remote = remoteHostOf(pane.terminalId) !== null;
   if ((cwd || remote) && (pane.attach || isHc || isTmux)) {
     const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Terminal";
     try {

@@ -79,6 +79,9 @@ function sanitizePath(value: string | undefined): string | null {
   return normalize(trimmed);
 }
 
+const NODE_ARGV0 = new Set(["node", "nodejs"]);
+const argvBaseName = (value: string) => value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
+
 function flagValue(argv: readonly string[], names: readonly string[]): string | undefined {
   for (let i = 1; i < argv.length; i++) {
     const token = argv[i]!;
@@ -117,9 +120,15 @@ export function extractSessionRefFromArgv(
     case "codex": {
       const flagVal = sanitizeId(flagValue(argv, ["--resume", "--session"]));
       if (flagVal) return { kind: "id", value: flagVal };
+      // `node .../codex.js resume <id>` (npm install): the first positional is the script, not the subcommand.
+      let skipScript = NODE_ARGV0.has(argvBaseName(argv[0] ?? ""));
       for (let i = 1; i < argv.length - 1; i++) {
         const token = argv[i]!;
         if (token.startsWith("-")) continue;
+        if (skipScript) {
+          skipScript = false;
+          continue;
+        }
         if (token === "resume") {
           const id = sanitizeId(argv[i + 1]);
           return id ? { kind: "id", value: id } : null;
