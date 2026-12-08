@@ -61,7 +61,7 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
   };
   const remoteMachine = herdrCoreMachine(agent.terminalId);
-  const showEnableInput = canEnablePiInput && agent.inputReady === false && isLocalPiAgent(agent);
+  const showEnableInput = canEnablePiInput && (agent.inputMode === "degraded" || agent.inputReady === false) && isLocalPiAgent(agent);
   const enableInputButton = showEnableInput ? (
     <RowButton
       key="enable-input"
