@@ -22,6 +22,7 @@ import type {
 } from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
+import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
 import { isShellForeground } from "../shell.js";
 import { detectTmuxAgentKind, stripAnsi, TmuxStateTracker, type TmuxDetectedAgentKind } from "./detect.js";
 import { listTmuxHookIntegrations, readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
@@ -1025,8 +1026,21 @@ export class TmuxClient implements PaneBackend {
       }
 
       const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
+      // Layer 1: Lightweight tmux session hook file
       const hookSession = detectedKind !== null ? await readTmuxSessionHook(raw.id, this.hookStore) : null;
       let agentSession = hookSession && hookSession.agent === detectedKind ? hookSession : null;
+      // Layer 2: Foreground process group leader argv resume flags
+      if (!agentSession && detectedKind !== null) {
+        const leaderProc =
+          (proc.foreground_process_group_id != null
+            ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
+            : undefined) ?? proc.foreground_processes[0];
+        const fromArgv = extractSessionRefFromArgv(detectedKind, leaderProc?.argv);
+        if (fromArgv) {
+          agentSession = { source: `tmux:${detectedKind}`, agent: detectedKind, ...fromArgv };
+        }
+      }
+      // Layer 3: Native PID session records (Claude ~/.claude/sessions/<pid>.json, Antigravity /proc/<pid>/fd lock)
       if (!agentSession && detectedKind === "claude") {
         const fgPid = proc.foreground_process_group_id ?? proc.foreground_processes[0]?.pid ?? null;
         if (fgPid !== null) {
