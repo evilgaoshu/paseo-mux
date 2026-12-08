@@ -1,15 +1,85 @@
-import { Text, View } from "react-native";
+import { useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { describeDecision, type DecisionRowData } from "../shared/decision.js";
+import {
+  COLLAPSED_TITLE_LINES,
+  decisionColors,
+  decisionPresentation,
+  formatDecisionTime,
+  isLongDecisionTitle,
+} from "./decision.js";
+import { paletteFor } from "./ui/styles.js";
 
-/** Timeline row for a decided approval or question: what was decided, where, and what the card asked. */
-export function DecisionRow({ item, theme }: PluginTimelineItemProps<DecisionRowData>) {
+/** Timeline row for a decided approval or question: outcome tone/glyph, decision time, and expandable request title. */
+export function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<DecisionRowData>) {
+  const [expanded, setExpanded] = useState(false);
   const c = theme.colors;
   const data = item.data;
+  const palette = paletteFor(theme);
+  const presentation = decisionPresentation(data.outcome);
+  const colors = decisionColors(c, palette, presentation.tone);
+  const summary = describeDecision(data);
+  const timeText = useMemo(() => formatDecisionTime(data.at, timestamp, Date.now()), [data.at, timestamp]);
+  const mayTruncate = isLongDecisionTitle(data.title);
+  const accessibilityLabel = [summary, timeText, data.title].filter(Boolean).join(", ");
+
   return (
-    <View style={{ paddingVertical: 6, paddingHorizontal: 12, gap: 2, borderLeftWidth: 2, borderLeftColor: c.border }}>
-      <Text style={{ color: c.foreground, fontSize: 13 }}>{describeDecision(data)}</Text>
-      <Text numberOfLines={2} style={{ color: c.foregroundMuted, fontSize: 12 }}>{data.title}</Text>
-    </View>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={expanded ? "Collapse approval details" : "Expand full approval details"}
+      accessibilityState={{ expanded }}
+      onPress={() => setExpanded((prev) => !prev)}
+      style={({ pressed }) => [
+        {
+          paddingVertical: 6,
+          paddingHorizontal: 12,
+          gap: 3,
+          borderLeftWidth: 3,
+          borderLeftColor: colors.border,
+        },
+        pressed && { opacity: 0.8 },
+      ]}
+    >
+      <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, flex: 1, minWidth: 0 }}>
+          <Text
+            style={{ color: colors.glyph, fontSize: 13, fontWeight: "700", lineHeight: 18 }}
+            accessibilityElementsHidden
+            importantForAccessibility="no"
+          >
+            {presentation.glyph}
+          </Text>
+          <Text style={{ color: colors.text, fontSize: 13, fontWeight: "500", lineHeight: 18, flex: 1, flexShrink: 1 }}>
+            {summary}
+          </Text>
+        </View>
+        {timeText ? (
+          <Text style={{ color: c.foregroundMuted, fontSize: 11, lineHeight: 18, flexShrink: 0 }}>
+            {timeText}
+          </Text>
+        ) : null}
+      </View>
+      {data.title ? (
+        <Text
+          numberOfLines={expanded ? undefined : COLLAPSED_TITLE_LINES}
+          selectable={expanded}
+          style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}
+        >
+          {data.title}
+        </Text>
+      ) : null}
+      {data.note && data.outcome !== "withdrawn" ? (
+        <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+          {data.note}
+        </Text>
+      ) : null}
+      {mayTruncate ? (
+        <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+          {expanded ? "Show less" : "Show more"}
+        </Text>
+      ) : null}
+    </Pressable>
   );
 }

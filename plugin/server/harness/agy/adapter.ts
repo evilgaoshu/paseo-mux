@@ -8,7 +8,7 @@ import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReade
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
 import {
-  agyBrainRoot,
+  agySessionRoots,
   agyTranscriptCandidates,
   extractAgyConversationIdFromPath,
   normalizeAgyTranscriptPath,
@@ -90,7 +90,14 @@ export function openAgyTranscript(
   });
 }
 
-export const agyAdapter: HarnessAdapter = {
+type AgyAdapter = HarnessAdapter & {
+  resolveTranscript(
+    ref: AgentSessionRef | null,
+    ctx?: AgyPathContext & { cwd?: string },
+  ): Promise<AgyTranscriptLocator | null>;
+};
+
+export const agyAdapter: AgyAdapter = {
   id: "agy",
   label: "Antigravity",
   settingKey: "enableAgy",
@@ -104,7 +111,7 @@ export const agyAdapter: HarnessAdapter = {
     args: () => [],
   },
   resumeArgs: agyResumeArgs,
-  sessionRoots: (ctx) => [agyBrainRoot(ctx)],
+  sessionRoots: (ctx) => agySessionRoots(ctx),
   resolveSessionFile: (ref, ctx) =>
     resolveAgyTranscriptPath(ref, { home: ctx.home, env: ctx.env }, { requireExists: true, signal: ctx.signal }),
   foldTranscriptLines: foldAgyTranscriptLines,
@@ -112,18 +119,36 @@ export const agyAdapter: HarnessAdapter = {
     if (ref.kind === "path") return normalizeAgyTranscriptPath(ref.value) ?? ref.value;
     return sanitizeAgySessionId(ref.value) ?? ref.value;
   },
-  async resolveTranscript(ref: AgentSessionRef | null): Promise<AgyTranscriptLocator | null> {
+  async resolveTranscript(
+    ref: AgentSessionRef | null,
+    ctx?: AgyPathContext & { cwd?: string },
+  ): Promise<AgyTranscriptLocator | null> {
     if (!ref) return null;
+    const hostCtx: AgyPathContext | undefined =
+      ctx && (ctx.home !== undefined || ctx.env !== undefined) ? { home: ctx.home, env: ctx.env } : undefined;
     if (ref.kind === "path") {
       const normalized = normalizeAgyTranscriptPath(ref.value);
       if (!normalized) return null;
-      const resolved = (await resolveAgyTranscriptPath(ref, undefined, { requireExists: false })) ?? normalized;
-      return { path: resolved, nativeSessionKey: normalized, agyRef: { kind: "path", value: normalized } };
+      const resolved = await resolveAgyTranscriptPath(ref, hostCtx, { requireExists: true });
+      if (!resolved) return null;
+      return {
+        path: resolved,
+        // Keep the reported path as the key and re-resolution ref: `resolved` may be a real path outside the
+        // (unresolved) roots, or the full sibling of a compact transcript, which would change item ids.
+        nativeSessionKey: normalized,
+        agyRef: { kind: "path", value: normalized },
+        ...(hostCtx ? { agyHost: hostCtx } : {}),
+      };
     }
-    const candidates = agyTranscriptCandidates(ref.value);
+    const candidates = agyTranscriptCandidates(ref.value, hostCtx);
     if (!candidates) return null;
-    const resolved = (await resolveAgyTranscriptPath(ref, undefined, { requireExists: false })) ?? candidates.full;
-    return { path: resolved, nativeSessionKey: candidates.id, agyRef: { kind: "id", value: candidates.id } };
+    const resolved = (await resolveAgyTranscriptPath(ref, hostCtx, { requireExists: false })) ?? candidates.full;
+    return {
+      path: resolved,
+      nativeSessionKey: candidates.id,
+      agyRef: { kind: "id", value: candidates.id },
+      ...(hostCtx ? { agyHost: hostCtx } : {}),
+    };
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
   inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),

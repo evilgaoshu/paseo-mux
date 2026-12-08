@@ -2,6 +2,7 @@ import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, normalize, resolve } from "node:path";
 import type { AgentSessionRef } from "../../backend/protocol.js";
+import { confinedRegularSessionPath } from "../../activity.js";
 
 const MAX_PROJECT_SCAN = 2048;
 const MAX_PID_SESSION_BYTES = 64 * 1024;
@@ -30,6 +31,18 @@ export function claudeConfigDir(ctx: ClaudePathContext = {}): string {
 /** Root directory holding per-project Claude Code JSONL transcripts (`<configDir>/projects`). */
 export function claudeProjectsDir(ctx: ClaudePathContext = {}): string {
   return join(claudeConfigDir(ctx), "projects");
+}
+
+/**
+ * Directories under which Claude Code JSONL transcripts may reside.
+ * Includes both the configured `CLAUDE_CONFIG_DIR` (when set) and the default `~/.claude/projects`
+ * so a daemon/pane env mismatch does not falsely reject default-location sessions.
+ */
+export function claudeSessionRoots(ctx: ClaudePathContext = {}): string[] {
+  const primary = claudeProjectsDir(ctx);
+  const home = ctx.home ?? homedir();
+  const fallback = join(home, ".claude", "projects");
+  return primary === fallback ? [primary] : [primary, fallback];
 }
 
 /**
@@ -118,7 +131,7 @@ export async function resolveClaudeSessionFile(
   if (ref.kind === "path") {
     const normalized = normalizeClaudeSessionPath(ref.value);
     if (!normalized) return null;
-    return (await isRegularFile(normalized)) ? normalized : null;
+    return confinedRegularSessionPath(normalized, claudeSessionRoots(ctx));
   }
   if (!isValidClaudeSessionId(ref.value)) return null;
 

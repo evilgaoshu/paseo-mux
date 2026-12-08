@@ -343,9 +343,6 @@ export class TurnTracker {
     // The blocked notice: raised once per entry into blocked, dismissed once on leaving it.
     this.noteBlocked(status);
 
-    if (status === "idle" || status === "done") {
-      this.tickInterrupt(now);
-    }
     // Re-check an in-flight interrupt on every observation, not only idle/done.
     this.tickInterrupt(now);
   }
