@@ -16,6 +16,7 @@ import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../sha
 import { muxSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
 import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner } from "./helpers.js";
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
+import { paletteFor } from "./ui/styles.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
@@ -24,10 +25,11 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
   const fetchDiagnostics = useRpc(muxDiagnosticsRpc);
   const [state, setState] = useState<{ status: "idle" | "busy" | "copied" } | { status: "failed"; error: string; text?: string }>({ status: "idle" });
   const [usageGuard, setUsageGuard] = useState<PaseoUsageGuard | undefined>(undefined);
+  const palette = paletteFor(theme);
   const muted = useMemo(() => ({ color: theme.colors.foregroundMuted }), [theme]);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
-  const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
-  const warning = useMemo(() => ({ color: theme.colors.statusWarning }), [theme]);
+  const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
+  const warning = useMemo(() => ({ color: palette.statusWarning }), [palette.statusWarning]);
   const copy = useCallback(async () => {
     setState({ status: "busy" });
     let text: string;
@@ -89,7 +91,8 @@ function PiCompanion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
   const fetchStatus = useRpc(muxCompanionRpc);
   const status = useQuery({ queryKey: PI_COMPANION_QUERY_KEY, queryFn: () => fetchStatus({ action: "status" }) });
   const install = useInstallCompanion();
-  const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
+  const palette = paletteFor(theme);
+  const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
   const where = status.data?.path ? ` (${status.data.path})` : "";
   const reload = "Afterwards, run /reload in Pi agents or restart them.";
   const busy = install.isPending ? "Installing…" : null;
@@ -143,7 +146,8 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
     rexBin: settings.values.rexBin,
     revision: settings.revision,
   }));
-  const danger = useMemo(() => ({ color: theme.colors.statusDanger }), [theme]);
+  const palette = paletteFor(theme);
+  const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
 
   const afterSave = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: TARGET_QUERY_KEY });

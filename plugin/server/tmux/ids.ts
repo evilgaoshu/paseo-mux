@@ -1,3 +1,5 @@
+import { posixSingleQuote } from "../backend/shell-quote.js";
+
 export const TMUX_ID_PREFIX = "tmux:";
 const TMUX_WORKSPACE_PREFIX = "tmux:ws:";
 const TMUX_TAB_PREFIX = "tmux:tab:";
@@ -68,9 +70,7 @@ export function sanitizePaneFilename(rawPaneId: string): string | null {
 }
 
 /** POSIX single-quote helper for safe display or shell command assembly. */
-export function posixQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
+export const posixQuote = posixSingleQuote;
 
 /**
  * Build safe `tmux` argv (no shell interpolation) to attach to the session and focus the target pane.

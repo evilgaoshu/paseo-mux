@@ -13,6 +13,22 @@ export { PI_COMPANION_MARKER };
 
 export interface PiCompanionStatus { state: "current" | "outdated" | "missing" | "foreign"; path: string; }
 
+interface CompanionStatusCacheEntry {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+  state: PiCompanionStatus["state"];
+}
+
+const COMPANION_STATUS_CACHE_MAX_ENTRIES = 64;
+const companionStatusCache = new Map<string, CompanionStatusCacheEntry>();
+
+/** Clear the process-wide Pi companion SHA-256 status cache (for test isolation). */
+export function clearPiCompanionStatusCache(): void {
+  companionStatusCache.clear();
+}
+
 /** `$PI_CODING_AGENT_DIR/extensions`, else `~/.pi/agent/extensions`. */
 export function piExtensionDir(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
   return path.join(piAgentDir({ cwd: home, env, home }), "extensions");
@@ -21,17 +37,49 @@ export function piExtensionDir(env: NodeJS.ProcessEnv = process.env, home: strin
 export async function piCompanionInstallStatus(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): Promise<PiCompanionStatus> {
   const target = path.join(piExtensionDir(env, home), COMPANION_INSTALL_NAME);
   let content: string;
+  let st: Awaited<ReturnType<typeof fs.lstat>>;
   try {
     // A link is never ours, whatever it points at.
-    if (!(await fs.lstat(target)).isFile()) return { state: "foreign", path: target };
+    st = await fs.lstat(target);
+    if (!st.isFile()) {
+      companionStatusCache.delete(target);
+      return { state: "foreign", path: target };
+    }
+    const cached = companionStatusCache.get(target);
+    if (
+      cached &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.size === st.size &&
+      cached.ino === st.ino &&
+      cached.ctimeMs === st.ctimeMs
+    ) {
+      return { state: cached.state, path: target };
+    }
     content = await fs.readFile(target, "utf8");
   } catch (error) {
+    companionStatusCache.delete(target);
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return { state: "missing", path: target };
     throw error;
   }
-  if (createHash("sha256").update(content).digest("hex") === COMPANION_SHA256) return { state: "current", path: target };
-  return { state: content.startsWith(PI_COMPANION_MARKER) ? "outdated" : "foreign", path: target };
+  const state: PiCompanionStatus["state"] =
+    createHash("sha256").update(content).digest("hex") === COMPANION_SHA256
+      ? "current"
+      : content.startsWith(PI_COMPANION_MARKER)
+        ? "outdated"
+        : "foreign";
+  if (companionStatusCache.size >= COMPANION_STATUS_CACHE_MAX_ENTRIES && !companionStatusCache.has(target)) {
+    const oldest = companionStatusCache.keys().next().value;
+    if (oldest !== undefined) companionStatusCache.delete(oldest);
+  }
+  companionStatusCache.set(target, {
+    mtimeMs: st.mtimeMs,
+    ctimeMs: st.ctimeMs,
+    size: st.size,
+    ino: st.ino,
+    state,
+  });
+  return { state, path: target };
 }
 
 /** The real location of `file`, following links in the part of the path that exists. */
