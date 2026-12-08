@@ -10,25 +10,29 @@ const execFileAsync = promisify(execFile);
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import {
+  agyQuotaCachePath,
+  buildAgyUsageEnv,
+  parseAgyUsageOutput,
+  readAgyQuotaCache,
+  refreshAgyQuotaManual,
+  resolveAgyBinary,
+} from "../server/harness/agy/quota.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { claudeQuotaCachePath, readClaudeQuotaCache } from "../server/harness/claude/quota.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import {
+  clearCodexQuotaCacheForTests,
+  MAX_ROLLOUT_TAIL_BYTES,
+  readCodexLatestQuota,
+} from "../server/harness/codex/quota.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { launchAgent } from "../server/launch.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { MuxHarnessSession } from "../server/session.js";
-import {
-  agyQuotaCachePath,
-  buildAgyUsageEnv,
-  claudeQuotaCachePath,
-  clearQuotaCachesForTests,
-  formatQuotaMetrics,
-  MAX_ROLLOUT_TAIL_BYTES,
-  parseAgyUsageOutput,
-  readAgyQuotaCache,
-  readClaudeQuotaCache,
-  readCodexLatestQuota,
-  refreshAgyQuotaManual,
-  resolveAgyBinary,
-} from "../server/quota.js";
+import { formatQuotaMetrics } from "../server/quota.js";
 import { cleanupHooksIfPluginRemoved } from "../server/uninstall-cleanup.js";
+import { mockBackendRequest } from "./fake-backend.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 
 const sessionConfig: ProviderSessionConfig = {
@@ -42,10 +46,10 @@ const sessionConfig: ProviderSessionConfig = {
 let dir: string;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "p4h-quota-blocked-"));
-  clearQuotaCachesForTests();
+  clearCodexQuotaCacheForTests();
 });
 afterEach(async () => {
-  clearQuotaCachesForTests();
+  clearCodexQuotaCacheForTests();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -81,7 +85,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
       revision: 1,
     });
 
-    const request = async (method: string, params?: Record<string, unknown>) => {
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       if (method === "pane.list") return { type: "pane_list", panes: [] };
       if (method === "workspace.create") {
         return {
@@ -131,7 +135,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
         return { type: "ok", mode: "best-effort" };
       }
       throw new Error(`unexpected ${method}`);
-    };
+    });
 
     // 1. launchAgent must NOT throw LaunchError when agy starts blocked on a startup trust dialog
     const launched = await launchAgent(
@@ -247,7 +251,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
           piEnabled: true,
         }),
         connect: async () => ({ version: "0.9.5" }),
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "agent.list") return { type: "agent_list", agents: [liveAgent] };
           if (method === "pane.list") return { type: "pane_list", panes: [] };
           if (method === "pane.process_info") {
@@ -263,7 +267,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
             };
           }
           throw new Error(`unexpected ${method}`);
-        },
+        }),
         harnesses: [agyAdapter],
       },
     );
@@ -424,7 +428,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
 
     // 1. rate_limits ONLY at offset 0 (> 256 KiB before EOF) -> NOT seen because only the tail is read.
     await writeFile(rolloutPath, `${earlyRateLine}\n${filler}\n`, "utf8");
-    clearQuotaCachesForTests();
+    clearCodexQuotaCacheForTests();
     expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toBeNull();
 
     // 2. rate_limits appended to the tail of a > 300 KiB file -> found accurately across UTF-8 boundary.
@@ -440,7 +444,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       },
     });
     await writeFile(rolloutPath, `${earlyRateLine}\n${filler}\n${tailRateLine}\n`, "utf8");
-    clearQuotaCachesForTests();
+    clearCodexQuotaCacheForTests();
     expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toEqual({
       fiveHour: { usedPercent: 63, resetsAt: reset5hSec * 1000 },
       weekly: { usedPercent: 29, resetsAt: reset7dSec * 1000 },
@@ -451,7 +455,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const windowHead = `${tailRateLine}\n`;
     const windowRest = `${"y".repeat(MAX_ROLLOUT_TAIL_BYTES - Buffer.byteLength(windowHead) - 1)}\n`;
     await writeFile(rolloutPath, `${"x".repeat(100)}\n${windowHead}${windowRest}`, "utf8");
-    clearQuotaCachesForTests();
+    clearCodexQuotaCacheForTests();
     expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toMatchObject({
       fiveHour: { usedPercent: 63, resetsAt: reset5hSec * 1000 },
     });
@@ -461,12 +465,12 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const outside = join(dir, "outside-rollout.jsonl");
     await writeFile(outside, `${tailRateLine}\n`, "utf8");
     await symlink(outside, rolloutPath);
-    clearQuotaCachesForTests();
+    clearCodexQuotaCacheForTests();
     expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toBeNull();
 
     await rm(rolloutPath);
     await execFileAsync("mkfifo", [rolloutPath]);
-    clearQuotaCachesForTests();
+    clearCodexQuotaCacheForTests();
     expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toBeNull();
 
     // 4. Claude quota cache also rejects a FIFO without blocking.
@@ -559,7 +563,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       {
         adapter,
         listAgents: async () => [],
-        request: async () => ({}),
+        request: mockBackendRequest(async () => ({})),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (ev) => events.push(ev),
         negotiatedCapabilities: ["session.metrics"],
@@ -612,7 +616,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       {
         adapter,
         listAgents: async () => [],
-        request: async () => ({}),
+        request: mockBackendRequest(async () => ({})),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (ev) => events.push(ev),
         negotiatedCapabilities: ["session.metrics"],
@@ -844,13 +848,20 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const agyEvents: ProviderEvent[] = [];
     const passiveEvents: ProviderEvent[] = [];
 
+    const refreshAgyQuota = vi.fn();
     const agyTestAdapter = {
       ...makeFakeAdapter(),
+      id: "agy-test",
+      nativeKinds: ["agy-test"] as const,
       readQuota: async () => null,
+      refreshQuota: refreshAgyQuota,
+      legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
       quotaEmptyHint: "Refresh in Mux → Backends",
     };
     const passiveAdapter = {
       ...makeFakeAdapter(),
+      id: "passive-test",
+      nativeKinds: ["passive-test"] as const,
       readQuota: async () => ({ fiveHour: { usedPercent: 11, resetsAt: clockMs + 3600_000 } }),
     };
 
@@ -868,7 +879,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
         {
           adapter,
           listAgents: async () => [],
-          request: async () => ({}),
+          request: mockBackendRequest(async () => ({})),
           subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
           emit: (ev) => events.push(ev),
           negotiatedCapabilities: ["session.metrics"],
@@ -891,7 +902,6 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     openSessions.add(agySession);
     openSessions.add(passiveSession);
 
-    const refreshAgyQuota = vi.fn();
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const stop = registerSocketRpcs(
@@ -902,10 +912,9 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
           piEnabled: true,
         }),
         connect: async () => ({ version: "0.9.5" }),
-        harnesses: [agyTestAdapter],
+        harnesses: [agyTestAdapter, passiveAdapter],
         openSessions,
         now: () => clockMs,
-        refreshAgyQuota,
       },
     );
 
@@ -982,6 +991,221 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       stop();
       agySession.close();
       passiveSession.close();
+    }
+  });
+
+  it("exposes optional quota capabilities on claude, codex, and agy adapters", () => {
+    const host = { home: dir, env: { XDG_STATE_HOME: join(dir, "state") } };
+    expect(agyAdapter.quotaCache?.path(host)).toBe(agyQuotaCachePath(host));
+    expect(typeof agyAdapter.refreshQuota).toBe("function");
+    expect(agyAdapter.legacyQuotaRefreshRpc).toBe("mux.quota.refresh-agy");
+    expect(agyAdapter.quotaRefreshCooldownMs).toBe(60_000);
+
+    expect(claudeAdapter.quotaCache?.path(host)).toBe(claudeQuotaCachePath(host));
+    expect(claudeAdapter.refreshQuota).toBeUndefined();
+
+    expect(typeof codexAdapter.readQuota).toBe("function");
+    expect(codexAdapter.refreshQuota).toBeUndefined();
+  });
+
+  it("mux.quota.refresh supports adapterId routing, per-adapter cooldown, in-flight dedup, adapter-scoped session notifications, and shared state with legacy alias", async () => {
+    let clockMs = Date.now();
+    const openSessions = new OpenSessions();
+    const alphaEvents: ProviderEvent[] = [];
+    const betaEvents: ProviderEvent[] = [];
+
+    const refreshAlpha = vi.fn();
+    const refreshBeta = vi.fn();
+
+    const alphaAdapter = {
+      ...makeFakeAdapter(),
+      id: "alpha",
+      label: "Alpha",
+      nativeKinds: ["alpha"] as const,
+      readQuota: async () => null,
+      refreshQuota: refreshAlpha,
+      quotaRefreshCooldownMs: 30_000,
+      legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
+      quotaEmptyHint: "Refresh Alpha",
+    };
+    const betaAdapter = {
+      ...makeFakeAdapter(),
+      id: "beta",
+      label: "Beta",
+      nativeKinds: ["beta"] as const,
+      readQuota: async () => null,
+      refreshQuota: refreshBeta,
+      quotaRefreshCooldownMs: 45_000,
+      quotaEmptyHint: "Refresh Beta",
+    };
+    const passiveOnlyAdapter = {
+      ...makeFakeAdapter(),
+      id: "passive-only",
+      label: "PassiveOnly",
+      nativeKinds: ["passive-only"] as const,
+      readQuota: async () => null,
+    };
+
+    const makeSession = (id: string, adapter: typeof alphaAdapter | typeof betaAdapter, events: ProviderEvent[]) => {
+      const s = new MuxHarnessSession(
+        id,
+        {
+          harness: adapter.id,
+          terminalId: `hc:${id}`,
+          agentName: id,
+          sessionRef: { kind: "id", value: id },
+          cwd: "/repo",
+          submittedMessages: {},
+        },
+        {
+          adapter,
+          listAgents: async () => [],
+          request: mockBackendRequest(async () => ({})),
+          subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+          emit: (ev) => events.push(ev),
+          negotiatedCapabilities: ["session.metrics"],
+        },
+      );
+      s.state.snapshot = {
+        items: [],
+        timestamps: {},
+        chainHead: null,
+        chainIds: [],
+        turnState: "idle",
+        model: "test-model",
+        extendsPrevious: () => true,
+      };
+      return s;
+    };
+
+    const alphaSession = makeSession("s-alpha", alphaAdapter, alphaEvents);
+    const betaSession = makeSession("s-beta", betaAdapter, betaEvents);
+    openSessions.add(alphaSession);
+    openSessions.add(betaSession);
+
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const stop = registerSocketRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+      {
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.5" }),
+        harnesses: [alphaAdapter, betaAdapter, passiveOnlyAdapter],
+        openSessions,
+        now: () => clockMs,
+      },
+    );
+
+    try {
+      const refreshRpc = handlers.get("mux.quota.refresh")!;
+      const legacyAliasRpc = handlers.get("mux.quota.refresh-agy")!;
+
+      // 1. Unknown adapterId & unsupported adapter reject cleanly.
+      await expect(refreshRpc({ adapterId: "does-not-exist" }, {})).rejects.toThrow(/Unknown harness adapter/i);
+      await expect(refreshRpc({ adapterId: "passive-only" }, {})).rejects.toThrow(/does not support manual quota refresh/i);
+
+      // 2. Omitting adapterId when multiple adapters support refresh rejects with guidance.
+      await expect(refreshRpc({}, {})).rejects.toThrow(/Multiple harnesses support manual quota refresh/i);
+
+      // 3. In-flight deduplication across generic RPC and legacy alias for the same adapter.
+      let resolveInFlight!: (snap: { fiveHour: { usedPercent: number; resetsAt: number } }) => void;
+      refreshAlpha.mockImplementationOnce(
+        () => new Promise((resolve) => { resolveInFlight = resolve; }),
+      );
+      const p1 = refreshRpc({ adapterId: "alpha" }, {});
+      const p2 = legacyAliasRpc({}, {});
+      expect(refreshAlpha).toHaveBeenCalledTimes(1);
+
+      const snapAlpha = { fiveHour: { usedPercent: 25, resetsAt: Date.now() + 3600_000 } };
+      resolveInFlight(snapAlpha);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1).toEqual(snapAlpha);
+      expect(r2).toEqual(snapAlpha);
+
+      // Only alpha's session was notified — beta's session (even though it also has quotaEmptyHint!) stayed untouched.
+      expect(alphaEvents.some((e) => (e as { type: string }).type === "session.metrics")).toBe(true);
+      expect(betaEvents).toHaveLength(0);
+
+      // 4. Alpha's 30s cooldown blocks BOTH generic RPC and legacy alias for alpha, but does NOT block beta.
+      clockMs += 10_000;
+      await expect(refreshRpc({ adapterId: "alpha" }, {})).rejects.toThrow(/wait 20s/i);
+      await expect(legacyAliasRpc({}, {})).rejects.toThrow(/wait 20s/i);
+
+      const snapBeta = { weekly: { usedPercent: 40, resetsAt: Date.now() + 86400_000 } };
+      refreshBeta.mockResolvedValueOnce(snapBeta);
+      await expect(refreshRpc({ adapterId: "beta" }, {})).resolves.toEqual(snapBeta);
+      expect(refreshBeta).toHaveBeenCalledTimes(1);
+      expect(betaEvents.some((e) => (e as { type: string }).type === "session.metrics")).toBe(true);
+
+      // 5. After alpha's 30s cooldown elapses, alpha can refresh again while beta is still within its 45s cooldown.
+      clockMs += 20_000;
+      const snapAlpha2 = { fiveHour: { usedPercent: 30, resetsAt: Date.now() + 3600_000 } };
+      refreshAlpha.mockResolvedValueOnce(snapAlpha2);
+      await expect(refreshRpc({ adapterId: "alpha" }, {})).resolves.toEqual(snapAlpha2);
+      expect(refreshAlpha).toHaveBeenCalledTimes(2);
+      await expect(refreshRpc({ adapterId: "beta" }, {})).rejects.toThrow(/wait 25s/i);
+    } finally {
+      errSpy.mockRestore();
+      stop();
+      alphaSession.close();
+      betaSession.close();
+    }
+  });
+
+  it("mux.quota.refresh resolves single refreshable adapter when adapterId is omitted, and fails cleanly when none exist", async () => {
+    const refreshSingle = vi.fn(async () => ({ fiveHour: { usedPercent: 15, resetsAt: Date.now() + 3600_000 } }));
+    const singleAdapter = {
+      ...makeFakeAdapter(),
+      id: "solo",
+      nativeKinds: ["solo"] as const,
+      refreshQuota: refreshSingle,
+    };
+    const passiveAdapter = {
+      ...makeFakeAdapter(),
+      id: "passive",
+      nativeKinds: ["passive"] as const,
+    };
+
+    const singleHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const stopSingle = registerSocketRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { singleHandlers.set(c.name, h); }) as never },
+      {
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.5" }),
+        harnesses: [passiveAdapter, singleAdapter],
+      },
+    );
+
+    const noneHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const stopNone = registerSocketRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { noneHandlers.set(c.name, h); }) as never },
+      {
+        socketPath: "/tmp/unused",
+        readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.5" }),
+        harnesses: [passiveAdapter],
+      },
+    );
+
+    try {
+      const res = await singleHandlers.get("mux.quota.refresh")!({}, {});
+      expect(res).toMatchObject({ fiveHour: { usedPercent: 15 } });
+      expect(refreshSingle).toHaveBeenCalledTimes(1);
+
+      // Legacy alias rejects when no adapter declares `legacyQuotaRefreshRpc`
+      await expect(singleHandlers.get("mux.quota.refresh-agy")!({}, {})).rejects.toThrow(
+        /No harness supporting manual quota refresh is registered/i,
+      );
+
+      // Generic RPC rejects when no registered adapter implements `refreshQuota`
+      await expect(noneHandlers.get("mux.quota.refresh")!({}, {})).rejects.toThrow(
+        /No registered harness supports manual quota refresh/i,
+      );
+    } finally {
+      stopSingle();
+      stopNone();
     }
   });
 });

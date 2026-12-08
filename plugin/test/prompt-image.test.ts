@@ -18,7 +18,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const TINY_PNG_B64 =
@@ -133,10 +133,10 @@ describe("prompt.image session integration & shell rejection", () => {
     const session = new MuxHarnessSession("s1", binding, {
       adapter,
       listAgents: async () => [agent],
-      request: async () => ({
+      request: mockBackendRequest(async () => ({
         type: "pane_process_info",
         process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
-      }),
+      })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -175,10 +175,10 @@ describe("transcript-mode idle-settle safety valve", () => {
       adapter,
       transcriptIdleSettleMs: 40,
       listAgents: async () => [currentAgent],
-      request: async () => ({
+      request: mockBackendRequest(async () => ({
         type: "pane_process_info",
         process_info: { pane_id: currentAgent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
-      }),
+      })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -277,7 +277,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] } };
@@ -289,7 +289,7 @@ describe("native two-step bracketed-paste image delivery", () => {
           return { type: "ok", mode: "best-effort" };
         }
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: () => {},
     });
@@ -383,14 +383,14 @@ describe("native two-step bracketed-paste image delivery", () => {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] } };
         }
         if (method === "pane.send_text" && failPaste) throw new Error("bracketed paste unsupported");
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: () => {},
     });
@@ -469,7 +469,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         adapter,
         imagePasteSettleMs: 0,
         listAgents: async () => [currentAgent],
-        request: async (method, params) => {
+        request: mockBackendRequest(async (method, params) => {
           reqs.push({ method, params });
           if (method === "pane.process_info") {
             if (failProcessInfo) throw new Error("backend unreachable");
@@ -491,7 +491,7 @@ describe("native two-step bracketed-paste image delivery", () => {
             });
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (event) => events.push(event),
       });
@@ -590,7 +590,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         if (listCalls >= 3) agent = { ...agent, agent_status: "blocked" };
         return [agent];
       },
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           return {
@@ -604,7 +604,7 @@ describe("native two-step bracketed-paste image delivery", () => {
           };
         }
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -715,10 +715,10 @@ describe("native two-step bracketed-paste image delivery", () => {
       const session = new MuxHarnessSession(`s-remote-${remoteId}`, binding, {
         adapter,
         listAgents: async () => [remoteAgent],
-        request: async (method, params) => {
+        request: mockBackendRequest(async (method, params) => {
           reqs.push({ method, params });
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (event) => events.push(event),
       });

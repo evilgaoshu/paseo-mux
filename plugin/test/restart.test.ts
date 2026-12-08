@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { BackendError } from "../server/backend/types.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
+import { mockBackendRequest } from "./fake-backend.js";
 const piAdapter = { ...realPiAdapter, inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: "restarted" }) };
 
 const SESSION = { source: "herdr:pi", agent: "pi", kind: "path", value: "/s/a.jsonl" };
@@ -20,12 +21,16 @@ function rig(options: { name?: string; status?: string; exits?: boolean; startEr
     now: () => clock,
     sleep: async (ms: number) => { clock += ms; },
     signal: (pid: number) => { signals.push(pid); if (options.exits !== false) phase = "shell"; },
-    request: async (method: string, params?: Record<string, unknown>) => {
+    request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "agent.list") return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
         ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
         agent_status: phase === "old" ? options.status ?? "idle" : "idle" })] };
       if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? proc(5, "zsh") : proc(20, "node", "pi");
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null,
+          pid: phase === "old" ? 10 : phase === "shell" ? 5 : 20, instanceId: null, tty: null };
+      }
       if (method === "agent.start") {
         if (typeof params?.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(params.name)) {
           throw new BackendError("invalid_params", "agent.start requires a valid name");
@@ -37,7 +42,7 @@ function rig(options: { name?: string; status?: string; exits?: boolean; startEr
         return { type: "agent_started", agent: agentInfo({ launch_pending: true }) };
       }
       throw new Error(`unexpected ${method}`);
-    },
+    }),
   };
   return { deps, calls, signals };
 }
@@ -120,8 +125,8 @@ it("refuses an agent that moved panes or has no saved session", async () => {
   await expect(restartAgent(moved.deps, piAdapter, { terminalId: "t1", paneId: "w1:p9" })).rejects.toThrow(/moved to another pane/);
   const noSession = rig();
   const request = noSession.deps.request;
-  noSession.deps.request = async (method, params) => method === "agent.list"
-    ? { type: "agent_list", agents: [agentInfo({ agent_session: null })] } : request(method, params);
+  noSession.deps.request = mockBackendRequest(async (method, params) => method === "agent.list"
+    ? { type: "agent_list", agents: [agentInfo({ agent_session: null })] } : request(method, params as never));
   await expect(restartAgent(noSession.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/no saved session/);
   expect(noSession.signals).toEqual([]);
 });

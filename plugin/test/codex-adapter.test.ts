@@ -9,6 +9,7 @@ import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { codexAdapter, isCodexProcess } from "../server/harness/codex/adapter.js";
 import { CODEX_BUILTIN_COMMANDS } from "../server/harness/codex/commands.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const tempDirs: string[] = [];
 
@@ -105,10 +106,10 @@ describe("codexAdapter", () => {
     const calls: { method: string; params?: Record<string, unknown> }[] = [];
     const accepted = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         calls.push({ method, params });
         return { type: "agent_prompted", agent: sampleAgent() };
-      },
+      }),
     });
     expect(accepted).toEqual({ type: "accepted" });
     expect(calls).toEqual([{ method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } }]);
@@ -125,14 +126,14 @@ describe("codexAdapter", () => {
     // Wrong agent kind returned -> uncertain (never resend)
     const wrongAgent = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
-      request: async () => ({ type: "agent_prompted", agent: sampleAgent({ agent: "claude" }) }),
+      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: sampleAgent({ agent: "claude" }) })),
     });
     expect(wrongAgent.type).toBe("uncertain");
 
     // Lazy ref (null before turn 1) still accepts valid codex response
     const lazyAccepted = await codexAdapter.submitPrompt({ ...target, ref: null }, "First turn", {
       signal: new AbortController().signal,
-      request: async () => ({ type: "agent_prompted", agent: sampleAgent({ agent_session: null }) }),
+      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: sampleAgent({ agent_session: null }) })),
     });
     expect(lazyAccepted).toEqual({ type: "accepted" });
   });
@@ -150,7 +151,7 @@ describe("codexAdapter", () => {
     const session = new MuxHarnessSession("sess-codex-int", binding, {
       adapter: adapterWithFakePid,
       listAgents: async () => [currentAgent],
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         sent.push({ method, params });
         if (method === "agent.get") return { type: "agent_info", agent: currentAgent };
         if (method === "agent.list") return { type: "agent_list", agents: [currentAgent] };
@@ -172,7 +173,7 @@ describe("codexAdapter", () => {
         }
         if (method === "pane.send_keys") return { type: "ok" };
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({
         [Symbol.asyncIterator]: async function* () {},
         close() {},

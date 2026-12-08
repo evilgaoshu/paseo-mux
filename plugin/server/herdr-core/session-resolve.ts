@@ -1,12 +1,25 @@
-import { STATE_DIR_NAME } from "../../shared/persisted-names.js";
-import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve } from "node:path";
-import type { AgentSessionInfo, AgentSessionRef } from "../backend/protocol.js";
-import { readAgyPidSessionId } from "../harness/agy/paths.js";
-import { readClaudePidSessionId } from "../harness/claude/paths.js";
+import { join, resolve } from "node:path";
+import type { AgentProbeTable } from "../backend/agent-probes.js";
+import {
+  clearHookSessionRecord,
+  DEFAULT_HOOK_AGENTS,
+  expandTilde,
+  readHookSessionRecord,
+  resolveHookStateDir,
+  writeHookSessionRecord,
+} from "../backend/hook-store.js";
+import type { AgentSessionInfo } from "../backend/protocol.js";
+import {
+  extractSessionRefFromArgv,
+  resolveLayeredSessionRef,
+  sanitizeSessionId,
+  sanitizeSessionPath,
+} from "../backend/session-ref.js";
 import { parseHcPaneId, sanitizeHcAddrFilename } from "./ids.js";
+
+export { extractSessionRefFromArgv };
 
 export interface HcSessionResolveOptions {
   home?: string;
@@ -15,6 +28,7 @@ export interface HcSessionResolveOptions {
   hcStateDir?: string;
   session?: string;
   procRoot?: string;
+  probes?: AgentProbeTable;
 }
 
 export interface HcHookSessionRecord {
@@ -26,25 +40,15 @@ export interface HcHookSessionRecord {
   pid?: number;
 }
 
-const VALID_AGENTS = new Set(["claude", "codex", "agy", "pi"]);
-const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,255}$/;
-
-function expandTilde(value: string, home: string): string {
-  if (value === "~") return home;
-  if (value.startsWith("~/")) return join(home, value.slice(2));
-  return value;
-}
-
 /** Directory holding per-terminal `herdr-core` session hook JSON files (`~/.local/state/paseo-mux/hc-sessions`). */
 export function hcHookStateDir(opts: HcSessionResolveOptions = {}): string {
-  if (opts.hookStateDir) return opts.hookStateDir;
-  const home = opts.home ?? homedir();
-  const env = opts.env ?? process.env;
-  const override = env.PASEO_MUX_HC_STATE_DIR?.trim();
-  if (override) return resolve(home, expandTilde(override, home));
-  const xdgState = env.XDG_STATE_HOME?.trim();
-  const stateRoot = xdgState ? resolve(home, expandTilde(xdgState, home)) : join(home, ".local", "state");
-  return join(stateRoot, STATE_DIR_NAME, "hc-sessions");
+  return resolveHookStateDir({
+    subdir: "hc-sessions",
+    envVar: "PASEO_MUX_HC_STATE_DIR",
+    explicitDir: opts.hookStateDir,
+    home: opts.home,
+    env: opts.env,
+  });
 }
 
 /** Path of the JSON hook record for one `herdr-core` terminal address (`t6` -> `.../addr-t6.json`). */
@@ -65,91 +69,6 @@ export function hcCoreStateDir(opts: HcSessionResolveOptions = {}): string {
   return join(stateRoot, "herdr-core", session);
 }
 
-function sanitizeId(value: string | undefined): string | null {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (!SAFE_SESSION_ID_RE.test(trimmed) || trimmed.includes("..")) return null;
-  return trimmed;
-}
-
-function sanitizePath(value: string | undefined): string | null {
-  if (!value || value.length > 4096 || value.includes("\0")) return null;
-  const trimmed = value.trim();
-  if (!isAbsolute(trimmed) || trimmed.split(/[\\/]/).includes("..")) return null;
-  return normalize(trimmed);
-}
-
-const NODE_ARGV0 = new Set(["node", "nodejs"]);
-const argvBaseName = (value: string) => value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
-
-function flagValue(argv: readonly string[], names: readonly string[]): string | undefined {
-  for (let i = 1; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (token === "--") break;
-    for (const name of names) {
-      if (token === name && i + 1 < argv.length) {
-        return argv[i + 1];
-      }
-      if (name.startsWith("--") && token.startsWith(`${name}=`)) {
-        return token.slice(name.length + 1);
-      }
-    }
-  }
-  return undefined;
-}
-
-/**
- * Extract a sanitized `AgentSessionRef` from a running agent's CLI `argv` (e.g. `agy --conversation <id>`,
- * `claude --resume <id>`, `codex resume <id>`, `pi --session <path|id>`).
- */
-export function extractSessionRefFromArgv(
-  agentKind: string,
-  argv: readonly string[] | null | undefined,
-): AgentSessionRef | null {
-  if (!argv || argv.length < 2) return null;
-
-  switch (agentKind) {
-    case "agy": {
-      const val = sanitizeId(flagValue(argv, ["--conversation", "--resume", "-r"]));
-      return val ? { kind: "id", value: val } : null;
-    }
-    case "claude": {
-      const val = sanitizeId(flagValue(argv, ["--resume", "-r", "--session-id"]));
-      return val ? { kind: "id", value: val } : null;
-    }
-    case "codex": {
-      const flagVal = sanitizeId(flagValue(argv, ["--resume", "--session"]));
-      if (flagVal) return { kind: "id", value: flagVal };
-      // `node .../codex.js resume <id>` (npm install): the first positional is the script, not the subcommand.
-      let skipScript = NODE_ARGV0.has(argvBaseName(argv[0] ?? ""));
-      for (let i = 1; i < argv.length - 1; i++) {
-        const token = argv[i]!;
-        if (token.startsWith("-")) continue;
-        if (skipScript) {
-          skipScript = false;
-          continue;
-        }
-        if (token === "resume") {
-          const id = sanitizeId(argv[i + 1]);
-          return id ? { kind: "id", value: id } : null;
-        }
-        break;
-      }
-      return null;
-    }
-    case "pi": {
-      const raw = flagValue(argv, ["--session", "-s"]);
-      if (!raw) return null;
-      const abs = sanitizePath(raw);
-      if (abs) return { kind: "path", value: abs };
-      const id = sanitizeId(raw);
-      return id ? { kind: "id", value: id } : null;
-    }
-    default:
-      return null;
-  }
-}
-
 /**
  * Layer 1: Read a lightweight `herdr-core` session hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`).
  * Rejects symlinks (`lstat().isFile()`), oversized/malformed files, or mismatched address/agent.
@@ -160,29 +79,17 @@ export async function readHcSessionHook(
   opts: HcSessionResolveOptions = {},
 ): Promise<AgentSessionInfo | null> {
   const parsedAddr = parseHcPaneId(address);
-  if (!parsedAddr || !VALID_AGENTS.has(expectedAgent)) return null;
+  if (!parsedAddr || !DEFAULT_HOOK_AGENTS.has(expectedAgent)) return null;
   const filePath = hcSessionHookFilePath(parsedAddr, opts);
   if (!filePath) return null;
-
-  try {
-    const stat = await lstat(filePath);
-    if (!stat.isFile() || stat.size > 64 * 1024) return null;
-    const raw = JSON.parse(await readFile(filePath, "utf8")) as Record<string, unknown>;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    if (raw.address !== parsedAddr || raw.agent !== expectedAgent) return null;
-    const kind = raw.kind === "path" || raw.kind === "id" ? raw.kind : null;
-    const rawVal = typeof raw.value === "string" ? raw.value : undefined;
-    const value = kind === "path" ? sanitizePath(rawVal) : kind === "id" ? sanitizeId(rawVal) : null;
-    if (!kind || !value) return null;
-    return {
-      source: `hc:${expectedAgent}`,
-      agent: expectedAgent,
-      kind,
-      value,
-    };
-  } catch {
-    return null;
-  }
+  return readHookSessionRecord({
+    filePath,
+    idField: "address",
+    expectedId: parsedAddr,
+    sourcePrefix: "hc",
+    expectedAgent,
+    validateValue: (kind, raw) => (kind === "path" ? sanitizeSessionPath(raw) : sanitizeSessionId(raw)),
+  });
 }
 
 /** Atomically write a `herdr-core` session hook file (0600 file, 0700 dir). */
@@ -192,33 +99,23 @@ export async function writeHcSessionHook(
 ): Promise<string> {
   const parsedAddr = parseHcPaneId(record.address);
   if (!parsedAddr) throw new Error(`Invalid herdr-core terminal address: ${record.address}`);
-  const dir = hcHookStateDir(opts);
   const filePath = hcSessionHookFilePath(parsedAddr, opts)!;
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  const payload = JSON.stringify({
-    address: parsedAddr,
-    agent: record.agent,
-    kind: record.kind,
-    value: record.value,
-    updatedAt: record.updatedAt ?? new Date().toISOString(),
-    ...(record.pid !== undefined ? { pid: record.pid } : {}),
+  return writeHookSessionRecord({
+    filePath,
+    payload: {
+      address: parsedAddr,
+      agent: record.agent,
+      kind: record.kind,
+      value: record.value,
+      updatedAt: record.updatedAt ?? new Date().toISOString(),
+      ...(record.pid !== undefined ? { pid: record.pid } : {}),
+    },
   });
-  try {
-    await writeFile(tmp, payload + "\n", { flag: "wx", mode: 0o600 });
-    await rename(tmp, filePath);
-    return filePath;
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
 }
 
 /** Remove a `herdr-core` session hook file if present. */
 export async function clearHcSessionHook(address: string, opts: HcSessionResolveOptions = {}): Promise<void> {
-  const filePath = hcSessionHookFilePath(address, opts);
-  if (!filePath) return;
-  await rm(filePath, { force: true }).catch(() => undefined);
+  await clearHookSessionRecord(hcSessionHookFilePath(address, opts));
 }
 
 interface PersistedTerminalsCache {
@@ -270,7 +167,7 @@ function argvFromResumeWordEntry(entry: unknown): string[] | null {
 }
 
 /**
- * Layer 3: Read-only fallback reading `herdr-core`'s persisted `terminals.json` OSC 7577 `resume.words`
+ * Layer 4: Read-only fallback reading `herdr-core`'s persisted `terminals.json` OSC 7577 `resume.words`
  * (e.g. `pi --session <id|path>` keyed by PID).
  */
 export async function readHcPersistedResumeRef(
@@ -280,7 +177,7 @@ export async function readHcPersistedResumeRef(
   opts: HcSessionResolveOptions = {},
 ): Promise<AgentSessionInfo | null> {
   const parsedAddr = parseHcPaneId(address);
-  if (!parsedAddr || parsedAddr.includes("/") || !VALID_AGENTS.has(agentKind)) return null;
+  if (!parsedAddr || parsedAddr.includes("/") || !DEFAULT_HOOK_AGENTS.has(agentKind)) return null;
   const terminals = await readPersistedTerminals(opts);
   if (!terminals) return null;
 
@@ -325,7 +222,7 @@ export async function readHcPersistedResumeRef(
  * Resolve `AgentSessionInfo | null` for a `herdr-core` terminal via ordered layers:
  *  1. Hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`) — local only
  *  2. CLI resume flags in `terminal.foreground.argv`
- *  3. Native PID session records (Claude `~/.claude/sessions/<pid>.json`, Antigravity `/proc/<pid>/fd/*` `presence/<id>.lock`) — local only
+ *  3. Injected native PID session readers from `AgentProbeTable` — local only
  *  4. Read-only `herdr-core` persisted `terminals.json` OSC 7577 `resume.words` — local only
  */
 export async function resolveHcSessionRef(
@@ -340,35 +237,17 @@ export async function resolveHcSessionRef(
   const parsedAddr = parseHcPaneId(input.address);
   const isLocal = parsedAddr !== null && !parsedAddr.includes("/");
 
-  if (isLocal) {
-    const fromHook = await readHcSessionHook(input.address, input.agentKind, opts);
-    if (fromHook) return fromHook;
-  }
-
-  const fromArgv = extractSessionRefFromArgv(input.agentKind, input.foregroundArgv);
-  if (fromArgv) {
-    return { source: `hc:${input.agentKind}`, agent: input.agentKind, ...fromArgv };
-  }
-
-  if (!isLocal) return null;
-
-  if (input.agentKind === "claude" && typeof input.foregroundPid === "number") {
-    const pidSessionId = await readClaudePidSessionId(input.foregroundPid, { home: opts.home, env: opts.env });
-    if (pidSessionId) {
-      return { source: "herdr-core:claude-pid", agent: "claude", kind: "id", value: pidSessionId };
-    }
-  }
-
-  if (input.agentKind === "agy" && typeof input.foregroundPid === "number") {
-    const pidSessionId = await readAgyPidSessionId(input.foregroundPid, {
-      home: opts.home,
-      env: opts.env,
-      procRoot: opts.procRoot,
-    });
-    if (pidSessionId) {
-      return { source: "herdr-core:agy-pid", agent: "agy", kind: "id", value: pidSessionId };
-    }
-  }
-
-  return readHcPersistedResumeRef(input.address, input.agentKind, input.foregroundPid, opts);
+  return resolveLayeredSessionRef({
+    agentKind: input.agentKind,
+    argvSourcePrefix: "hc",
+    pidSourcePrefix: "herdr-core",
+    isLocal,
+    readHook: () => readHcSessionHook(input.address, input.agentKind, opts),
+    foregroundArgv: input.foregroundArgv,
+    pid: input.foregroundPid,
+    pidContext: { home: opts.home, env: opts.env, procRoot: opts.procRoot },
+    probes: opts.probes,
+    readFallback: () => readHcPersistedResumeRef(input.address, input.agentKind, input.foregroundPid, opts),
+    fallbackLocalOnly: true,
+  });
 }

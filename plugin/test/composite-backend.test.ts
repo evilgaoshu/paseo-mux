@@ -32,6 +32,7 @@ import {
 import { muxSettings } from "../shared/settings.js";
 import { herdrCoreClientAttachSpec, openMuxTerminal, tmuxClientAttachSpec } from "../client/actions.js";
 import { backendLabel, backendOf, describeBackends } from "../client/helpers.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 function mockBackend(handlers: {
   ping?: () => Promise<{ type: "pong"; version: string; protocol: number; capabilities?: Record<string, unknown> }>;
@@ -40,7 +41,7 @@ function mockBackend(handlers: {
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
-    request: (method: string, params: Record<string, unknown> = {}) => (method === "ping" && handlers.ping ? handlers.ping() : req(method, params)),
+    request: mockBackendRequest((method: string, params: Record<string, unknown> = {}) => (method === "ping" && handlers.ping ? handlers.ping() : req(method, params))),
     ping: handlers.ping ?? (async () => ({ type: "pong", version: "0.9.5", protocol: 1 })),
     integrationList: async () => (await req("integration.list", {})) as { type: "integration_list"; integrations: [] },
     subscribe: handlers.subscribe ?? (() => ({ [Symbol.asyncIterator]: async function* () {}, close() {} })),
@@ -561,7 +562,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const hcSocket = join(dir, "default.sock");
     const hcSent: Array<{ terminal: string; text: string }> = [];
     const tmuxSent: string[][] = [];
+    const hcSockets: Array<{ destroy(): void }> = [];
     const hcServer = createServer((conn) => {
+      hcSockets.push(conn);
       let buf = "";
       conn.on("data", (chunk) => {
         buf += chunk.toString("utf8");
@@ -726,6 +729,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
         ),
       ).toBe(true);
     } finally {
+      for (const s of hcSockets) s.destroy();
       await new Promise<void>((resolve) => hcServer.close(() => resolve()));
       await rm(dir, { recursive: true, force: true });
     }
@@ -843,7 +847,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const delivery = await piAdapter.submitPrompt(
       { pid, ref, instanceId: hcIdentity.instanceId, paneId: "hc:t7", terminalId: "hc:t7" },
       "hello pi",
-      { signal: new AbortController().signal, request: fakeReq },
+      { signal: new AbortController().signal, request: mockBackendRequest(fakeReq) },
     );
     expect(delivery).toEqual({ type: "accepted" });
     expect(reqCalls.find((call) => call.method === "agent.prompt")).toEqual({
@@ -949,7 +953,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const rejected = await piAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "backend:test", paneId: "hc:t7", terminalId: "hc:t7" },
       "remote prompt",
-      { signal: new AbortController().signal, request: draftReq },
+      { signal: new AbortController().signal, request: mockBackendRequest(draftReq) },
     );
     expect(rejected).toMatchObject({ type: "rejected", message: expect.stringMatching(/unsent draft/i) });
     expect(calls).toEqual(["pane.read"]);

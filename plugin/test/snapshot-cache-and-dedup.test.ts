@@ -1,5 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ import {
 } from "../server/tmux/client.js";
 import { muxOverviewRpc } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -50,8 +51,8 @@ function mockBackend(handlers: {
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
-    request: (method: string, params: Record<string, unknown> = {}) =>
-      method === "ping" && handlers.ping ? handlers.ping() : req(method, params),
+    request: mockBackendRequest((method: string, params: Record<string, unknown> = {}) =>
+      method === "ping" && handlers.ping ? handlers.ping() : req(method, params)),
     ping: handlers.ping ?? (async () => ({ type: "pong", version: "1.0.0", protocol: 1 })),
     integrationList: async () => ({ type: "integration_list", integrations: [] }),
     subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -112,7 +113,9 @@ async function startFakeHcServer(
   const dir = await mkdtemp(join(tmpdir(), "hc-snap-test-"));
   const socketPath = join(dir, "default.sock");
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const sockets: Socket[] = [];
   const server: Server = createServer((sock) => {
+    sockets.push(sock);
     let buf = "";
     sock.setEncoding("utf8");
     sock.on("error", () => {});
@@ -153,6 +156,7 @@ async function startFakeHcServer(
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   cleanups.push(async () => {
+    for (const s of sockets) s.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   });
@@ -805,7 +809,7 @@ describe("Issue #22 Defect 1: TTY dedup rule and null-safe TTY validation compar
       {
         adapter,
         listAgents: async () => [liveAgent],
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
@@ -818,7 +822,7 @@ describe("Issue #22 Defect 1: TTY dedup rule and null-safe TTY validation compar
             };
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => emptySubscription(),
         emit: () => {},
       },

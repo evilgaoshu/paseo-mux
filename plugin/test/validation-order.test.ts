@@ -4,6 +4,7 @@ import { paneClaims } from "../server/pane-claims.js";
 import type { Binding } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 /**
  * F3: concurrent `validateAgent` calls can resolve their `agent.list` in reverse order. The call that started last
@@ -30,12 +31,12 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
   const session: MuxHarnessSession = new MuxHarnessSession("s1", binding, {
     adapter,
     listAgents: () => { const gate = Promise.withResolvers<AgentInfo[]>(); lists.push(gate); return gate.promise; },
-    request: async (method: string, params?: Record<string, unknown>) => {
+    request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       if (method !== "pane.process_info") throw new Error(`unexpected ${method}`);
       const paneId = String(params?.pane_id);
       return { type: "pane_process_info", process_info: { pane_id: processInfoFor(paneId, ++infoCalls), foreground_process_group_id: 100, tty: "/dev/pts/x",
         foreground_processes: [{ pid: 100, name: "fake" }] } };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: () => {},
     claimPane: (terminalId) => {
@@ -49,7 +50,7 @@ function rig(processInfoFor: (paneId: string, call: number) => string = (paneId)
 /** Whether a different session is refused the terminal, i.e. `session` holds its claim. */
 const claimHeld = (terminalId: string): boolean => {
   const intruder = new MuxHarnessSession("probe", { harness: adapter.id, terminalId, agentName: null, sessionRef: null, cwd: "/", submittedMessages: {} }, {
-    adapter, listAgents: async () => [], request: async () => ({}), subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }), emit: () => {} });
+    adapter, listAgents: async () => [], request: mockBackendRequest(async () => ({})), subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }), emit: () => {} });
   sessions.push(intruder);
   const release = paneClaims.claim(SOCKET, terminalId, intruder);
   release?.();
@@ -193,7 +194,7 @@ it("a stale validation seeing a replaced foreground process or input instanceId 
   const session = new MuxHarnessSession("s-stale-proc", binding, {
     adapter: localAdapter,
     listAgents: () => { const gate = Promise.withResolvers<AgentInfo[]>(); lists.push(gate); return gate.promise; },
-    request: async (method: string, params?: Record<string, unknown>) => {
+    request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       if (method !== "pane.process_info") throw new Error(`unexpected ${method}`);
       const call = ++infoCall;
       const paneId = String(params?.pane_id);
@@ -203,7 +204,7 @@ it("a stale validation seeing a replaced foreground process or input instanceId 
         pane_id: paneId, foreground_process_group_id: pid, tty: "/dev/pts/x",
         foreground_processes: [{ pid, name: "fake" }],
       } };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: () => {},
   });

@@ -3,6 +3,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GuardedSendKeysResult } from "../server/backend/protocol.js";
+import type { PaneProcessIdentityResult } from "../server/backend/protocol.js";
+import type { BackendMethod, BackendRequestFn } from "../server/backend/pane-backend.js";
+import type { RequestOptions } from "../server/backend/types.js";
+
+/**
+ * Wrap a test stub or Vitest spy as a typed {@link BackendRequestFn}.
+ * Preserves exact call arguments so spy assertions stay unchanged.
+ */
+export function mockBackendRequest(
+  fn: (method: BackendMethod, params?: Record<string, unknown>, options?: RequestOptions) => unknown,
+): BackendRequestFn {
+  return (async (...args: [BackendMethod, Record<string, unknown>?, RequestOptions?]) =>
+    fn(...args)) as BackendRequestFn;
+}
 
 /**
  * In-process fake of the backend's newline-delimited JSON API over a real Unix
@@ -113,6 +127,18 @@ export class FakeBackend {
                 : {}),
             })
           : result;
+      stream.end(JSON.stringify({ id: request.id, result: payload }) + "\n");
+    });
+  }
+
+  /** Convenience: reply to `pane.process_identity` with a typed identity result (or per-pane callback). */
+  replyProcessIdentity(
+    result: PaneProcessIdentityResult | ((paneId: string, cached: boolean) => PaneProcessIdentityResult),
+  ): this {
+    return this.handle("pane.process_identity", (request, stream) => {
+      const paneId = String(request.params.pane_id ?? "");
+      const cached = request.params.cached === true;
+      const payload = typeof result === "function" ? result(paneId, cached) : result;
       stream.end(JSON.stringify({ id: request.id, result: payload }) + "\n");
     });
   }
