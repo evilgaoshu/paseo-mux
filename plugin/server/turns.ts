@@ -535,16 +535,20 @@ export class TurnTracker {
   observeConnectivityLost(reason?: string): void {
     const trimmed = reason?.trim() || null;
     if (trimmed) this.disconnectReason = trimmed;
+    const now = this.now();
     if (this.disconnectedSince === null) {
-      this.disconnectedSince = this.now();
+      this.disconnectedSince = now;
     }
-    this.maybeEmitConnectivityNotice(this.now());
+    this.maybeEmitConnectivityNotice(now);
+    this.failDisconnectedTurnIfExpired(now, this.disconnectedSince);
   }
 
-  /** Re-check whether an ongoing disconnect has crossed its notice grace/cooldown boundary. */
+  /** Re-check whether an ongoing disconnect has crossed its notice grace/cooldown or give-up boundary. */
   tickConnectivity(): void {
     if (this.disconnectedSince === null) return;
-    this.maybeEmitConnectivityNotice(this.now());
+    const now = this.now();
+    this.maybeEmitConnectivityNotice(now);
+    this.failDisconnectedTurnIfExpired(now, this.disconnectedSince);
   }
 
   /** Real conversation progress happened (new message or turn), so a later outage should not be suppressed by flap cooldown. */
@@ -552,8 +556,7 @@ export class TurnTracker {
     this.lastConnectivityNoticeAt = null;
   }
 
-  /** Earliest timestamp at which an ongoing disconnect should emit its user-facing warning notice, or null. */
-  get nextConnectivityNoticeDeadline(): number | null {
+  private connectivityNoticeOnlyDeadline(): number | null {
     if (this.disconnectedSince === null || this.connectivityNoticed) return null;
     const afterDelay = this.disconnectedSince + this.thresholds.connectivityNoticeDelayMs;
     const afterCooldown = this.lastConnectivityNoticeAt !== null
@@ -564,9 +567,32 @@ export class TurnTracker {
     return Math.max(afterDelay, Math.min(afterCooldown, persistent));
   }
 
+  private connectivityGiveUpDeadline(): number | null {
+    if (this.disconnectedSince === null || !this.isActive) return null;
+    return this.giveUpClockStart(this.disconnectedSince) + this.thresholds.reconnectGiveUpMs;
+  }
+
+  /**
+   * The give-up window covers the time the open turn spent disconnected: a turn that began during the outage (a
+   * reconcile observes `working` before it restores connectivity) is fresh evidence, not an unreconciled in-flight turn.
+   */
+  private giveUpClockStart(disconnectedSince: number): number {
+    return this.phase.kind === "active" ? Math.max(disconnectedSince, this.phase.since) : disconnectedSince;
+  }
+
+  /** Earliest timestamp at which an ongoing disconnect needs action (warning notice or in-flight turn give-up), or null. */
+  get nextConnectivityNoticeDeadline(): number | null {
+    if (this.disconnectedSince === null) return null;
+    const notice = this.connectivityNoticeOnlyDeadline();
+    const giveUp = this.connectivityGiveUpDeadline();
+    if (notice === null) return giveUp;
+    if (giveUp === null) return notice;
+    return Math.min(notice, giveUp);
+  }
+
   private maybeEmitConnectivityNotice(now: number): void {
     if (this.disconnectedSince === null || this.connectivityNoticed) return;
-    const deadline = this.nextConnectivityNoticeDeadline;
+    const deadline = this.connectivityNoticeOnlyDeadline();
     if (deadline === null || now < deadline) return;
     this.connectivityNoticed = true;
     this.lastConnectivityNoticeAt = now;
@@ -580,10 +606,23 @@ export class TurnTracker {
     });
   }
 
+  private failDisconnectedTurnIfExpired(now: number, disconnectedSince: number): void {
+    if (this.phase.kind !== "active" && this.phase.kind !== "ending") return;
+    if (now - this.giveUpClockStart(disconnectedSince) < this.thresholds.reconnectGiveUpMs) return;
+    const { turnId } = this.phase;
+    this.phase = { kind: "idle" };
+    this.clearInterrupt();
+    this.emit({
+      type: "turn", turnId, state: "failed",
+      error: "The observer lost the terminal backend and could not reconcile the in-flight turn; the agent may still be running in the terminal",
+    });
+  }
+
   /** The observer reconnected; reconcile rather than deciding an outcome. */
   observeConnectivityRestored(): void {
     if (this.disconnectedSince === null) return;
-    const elapsed = this.now() - this.disconnectedSince;
+    const now = this.now();
+    const disconnectedSince = this.disconnectedSince;
     const wasNoticed = this.connectivityNoticed;
     this.disconnectedSince = null;
     this.connectivityNoticed = false;
@@ -591,18 +630,7 @@ export class TurnTracker {
     if (wasNoticed) {
       this.emit({ type: "notice", id: "connectivity", severity: "warning", title: "Disconnected from terminal backend", dismissed: true });
     }
-    if (this.phase.kind === "active" || this.phase.kind === "ending") {
-      if (elapsed > this.thresholds.reconnectGiveUpMs) {
-        const { turnId } = this.phase;
-        this.phase = { kind: "idle" };
-        this.clearInterrupt();
-        this.emit({
-          type: "turn", turnId, state: "failed",
-          error: "The observer lost the terminal backend and could not reconcile the in-flight turn; the agent may still be running in the terminal",
-        });
-      }
-      // Otherwise keep the turn open and let a status/transcript re-read settle it.
-    }
+    this.failDisconnectedTurnIfExpired(now, disconnectedSince);
   }
 
   /** Record an interrupt request (P2B); no repeated keys. Also valid on an uncertain reservation, whose turn may
