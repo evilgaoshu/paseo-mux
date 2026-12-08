@@ -500,6 +500,16 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     const listener = vi.fn();
     const unsubscribe = reader.subscribe(listener);
     const flushIo = () => new Promise<void>((resolve) => setImmediate(resolve));
+    // macOS FSEvents may still report the `writeFile` above to the watcher that `subscribe` just created, a little
+    // later. That one-off notification is not a poll tick, so wait (real time; only intervals are faked, so no poll
+    // runs meanwhile) until the watcher has been quiet for a while, then assert the ticks themselves stay silent.
+    const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    for (let settled = 0, waited = 0; settled < 300 && waited < 5_000; waited += 50) {
+      const before = listener.mock.calls.length;
+      await realSleep(50);
+      settled = listener.mock.calls.length === before ? settled + 50 : 0;
+    }
+    listener.mockClear();
     try {
       for (let i = 0; i < 5; i++) {
         await vi.advanceTimersByTimeAsync(2_000);
