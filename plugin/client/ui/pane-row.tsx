@@ -106,9 +106,12 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
   const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : statusLabel(agent.status);
-  const line2 = [compact ? null : head, place, pin || null].filter(Boolean).join(" · ");
+  const line2Lead = [compact ? null : head, place].filter(Boolean).join(" · ");
+  const line2Pin = pin || null;
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
   const line2Tail = pending ?? (times || null);
+  const hasLine2 = Boolean(line2Lead || line2Pin || line2Tail);
+  const pressDisabled = !primary || busy;
   const actionHint = primary === "openAgent" ? (agent.paseoAgentId ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
 
   return (
@@ -116,11 +119,12 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
       <View style={styles.paneRow}>
         <Pressable
           accessibilityRole={primary ? "button" : "text"}
+          accessibilityState={primary ? { busy, disabled: busy } : undefined}
           accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
           accessibilityHint={actionHint}
-          disabled={!primary || busy}
+          disabled={pressDisabled}
           onPress={press}
-          style={[styles.row, styles.grow, { gap: 10 }]}
+          style={({ pressed }) => [styles.row, styles.grow, { gap: 10 }, pressed && !pressDisabled && styles.pressed]}
         >
           <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
           <HarnessBadge agent={agent} styles={styles} theme={theme} />
@@ -130,14 +134,37 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
               {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
               {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} /> : null}
             </View>
-            {line2 || line2Tail ? (
-              <Text style={styles.muted} numberOfLines={1}>
-                {line2}
-                {line2 && line2Tail ? " · " : ""}
-                {line2Tail ? (
-                  <Text style={!pending && alert ? { color: toneColor(theme, "warning") } : undefined}>{line2Tail}</Text>
+            {hasLine2 ? (
+              <View style={styles.paneMeta}>
+                {line2Lead ? (
+                  <Text style={[styles.muted, styles.paneMetaLead]} numberOfLines={1}>
+                    {line2Lead}
+                  </Text>
                 ) : null}
-              </Text>
+                {line2Pin ? (
+                  <>
+                    {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                    <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
+                      {line2Pin}
+                    </Text>
+                  </>
+                ) : null}
+                {line2Tail ? (
+                  <>
+                    {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                    <Text
+                      style={[
+                        styles.muted,
+                        styles.paneMetaTail,
+                        !pending && alert ? { color: toneColor(theme, "warning") } : undefined,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {line2Tail}
+                    </Text>
+                  </>
+                ) : null}
+              </View>
             ) : null}
           </View>
         </Pressable>

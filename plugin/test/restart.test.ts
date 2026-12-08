@@ -48,6 +48,10 @@ it("stops the idle agent and resumes the same session in the same pane", async (
   expect(signals).toEqual([10]);
   expect(calls.find((call) => call.method === "agent.start")?.params).toMatchObject({ kind: "pi", pane_id: "w1:p1", args: ["--session", "/s/a.jsonl"] });
   expect(calls.find((call) => call.method === "agent.start")?.params?.name).toMatch(/^paseo-[a-f0-9]+$/);
+  // Every agent read is targeted so backends answer live rather than from their overview cache.
+  const lists = calls.filter((call) => call.method === "agent.list");
+  expect(lists.length).toBeGreaterThan(0);
+  for (const call of lists) expect(call.params).toEqual({ terminal_id: "t1" });
 });
 
 it("preserves the existing agent name on restart", async () => {

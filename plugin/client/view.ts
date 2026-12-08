@@ -1,4 +1,5 @@
 import { agentLabel, backendOf, remoteHostOf, paneText, tabText, workspaceText } from "./helpers.js";
+import { clockTextMs } from "./time.js";
 import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
 /**
@@ -306,11 +307,34 @@ export function blockedAgents(items: readonly FlatAgent[]): FlatAgent[] {
   return items.filter(({ agent }) => !agent.plain && agent.status === "blocked").sort(compareMuxOrder);
 }
 
+export interface BackendSummaryOptions {
+  /** Query error from the latest overview refresh; prevents showing a stale "Connected" status. */
+  error?: unknown;
+  /** Device timestamp (ms) of the last successful overview fetch. */
+  lastUpdatedAt?: number | null;
+  /** Reference device timestamp (ms) for deciding whether `lastUpdatedAt` is today. */
+  nowMs?: number;
+  /** Optional IANA time zone (for deterministic tests). */
+  timeZone?: string;
+}
+
 /** The header's one-line backend status: which backends answered, coloured by whether anything enabled is down. */
 export function backendSummary(
   connection: { status: "connected" } | { status: "unavailable" } | null | undefined,
   backends: BackendsHealth | undefined,
+  options?: BackendSummaryOptions,
 ): { tone: "success" | "warning" | "danger" | "muted"; text: string } {
+  if (options?.error) {
+    if (!connection) return { tone: "danger", text: "Connection error" };
+    const updated =
+      typeof options.lastUpdatedAt === "number" && options.lastUpdatedAt > 0
+        ? clockTextMs(options.lastUpdatedAt, options.nowMs ?? Date.now(), options.timeZone)
+        : null;
+    return {
+      tone: connection.status === "connected" ? "warning" : "danger",
+      text: updated ? `May be stale · updated ${updated}` : "May be stale",
+    };
+  }
   if (!connection) return { tone: "muted", text: "Connecting…" };
   if (connection.status !== "connected") return { tone: "danger", text: "No backend reachable" };
   if (!backends) return { tone: "success", text: "Connected" };

@@ -201,6 +201,11 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.md, paddingLeft: SPACE.md, paddingRight: SPACE.xs, minHeight: 56 },
       paneRowDivider: { borderTopColor: c.border, borderTopWidth: 1 },
       paneMain: { flex: 1, minWidth: 0, paddingVertical: SPACE.sm, gap: 2 },
+      paneMeta: { flexDirection: "row" as const, alignItems: "center" as const, minWidth: 0 },
+      paneMetaLead: { flexShrink: 1, minWidth: 0 },
+      paneMetaTail: { flexShrink: 0 },
+      // A pane name is user-set (up to 200 chars): keep it whole when short, but never let it push the tail off the line.
+      paneMetaPin: { flexShrink: 0, maxWidth: "50%" as const },
       glyph: { width: 18, textAlign: "center" as const, fontSize: 14, fontWeight: "700" as const },
       harnessBadge: {
         width: 24,
@@ -239,7 +244,7 @@ export function useStyles(theme: Theme, compact: boolean) {
         fontSize: 14,
         alignSelf: "stretch" as const,
       },
-      list: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, marginTop: SPACE.xs, maxHeight: compact ? 220 : 280, overflow: "hidden" as const },
+      list: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, marginTop: SPACE.xs, maxHeight: compact ? 220 : 280 },
       option: { paddingHorizontal: SPACE.md, paddingVertical: compact ? SPACE.md : SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
       optionLine: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "space-between" as const, gap: SPACE.sm },
     };

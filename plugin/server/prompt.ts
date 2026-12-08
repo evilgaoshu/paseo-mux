@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
+import { remoteHostOf } from "../shared/remote.js";
 import type { PromptDelivery } from "./harness/types.js";
 import { AgentPromptedResultSchema, type AgentSessionRef } from "./backend/protocol.js";
 import { BackendError } from "./backend/types.js";
@@ -10,6 +11,10 @@ import type { MuxHarnessSession } from "./session.js";
 const DEFINITE_PROMPT_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
+
+function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
+  return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
+}
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0 || signal.aborted) return Promise.resolve();
@@ -114,6 +119,9 @@ export class PromptController {
     }
     const hasAttachments = imageParts.length > 0 || uploadedPaths.length > 0;
     if (!rawText.trim() && !hasAttachments) return fail("Prompt cannot be empty");
+    if (hasAttachments && isRemoteTarget([state.binding.terminalId, state.paneId])) {
+      return fail("Local image and file attachments cannot be sent to a remote terminal pane");
+    }
     const steerTurnId = isSteer ? state.tracker.activeTurn : null;
     // This reservation is synchronous: no second request can pass while preflight awaits I/O.
     state.admitting = true;
@@ -124,6 +132,9 @@ export class PromptController {
       if (!session.current(generation) || !agent || !state.connected) {
         if (!session.isAborted) fail("The bound native agent is unavailable; input was not sent");
         return;
+      }
+      if (hasAttachments && isRemoteTarget([agent.terminal_id, agent.pane_id])) {
+        return fail("Local image and file attachments cannot be sent to a remote terminal pane");
       }
       await session.live.readTranscript();
       if (!session.current(generation) || !state.connected) {
@@ -154,7 +165,8 @@ export class PromptController {
       }
       const occupant = state.binding.occupant;
       const ref = state.binding.sessionRef;
-      const processInfo = state.process;
+      let activeAgent = agent;
+      let processInfo = state.process;
       if (!occupant || !processInfo || (session.adapter.binding === "native-ref" && !session.lazySessionRef && !ref)) return fail("The native process identity could not be validated");
       let savedImagePaths: string[] = [];
       if (imageParts.length > 0) {
@@ -167,6 +179,45 @@ export class PromptController {
           if (!session.isAborted) fail("The conversation changed before delivery; input was not sent");
           return;
         }
+        // Writing up to 80 MiB of attachments to disk takes noticeable time; re-verify occupant and status before sending.
+        const postSaveAgent = await session.validateAgent();
+        if (!session.current(generation) || !postSaveAgent || !state.connected || state.outcome !== "active") {
+          if (!session.isAborted) fail("The bound native agent became unavailable while preparing attachments; input was not sent");
+          return;
+        }
+        if (isRemoteTarget([postSaveAgent.terminal_id, postSaveAgent.pane_id])) {
+          return fail("Local image and file attachments cannot be sent to a remote terminal pane");
+        }
+        const postSaveOccupant = state.binding.occupant;
+        const postSaveProcess = state.process;
+        if (
+          !postSaveOccupant ||
+          !postSaveProcess ||
+          postSaveOccupant.pid !== occupant.pid ||
+          postSaveOccupant.instanceId !== occupant.instanceId
+        ) {
+          return fail("The bound agent changed while preparing attachments; input was not sent");
+        }
+        if (isSteer) {
+          if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
+            return fail("The active turn ended before steering could be delivered");
+          }
+          if (postSaveAgent.agent_status === "blocked") {
+            return fail("The agent is waiting for approval; respond to the permission prompt instead of steering");
+          }
+          if (postSaveAgent.agent_status !== "working") {
+            return fail("The agent is not currently working; send a normal message instead");
+          }
+        } else {
+          if (postSaveAgent.agent_status === "blocked") {
+            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.");
+          }
+          if (state.tracker.activeTurn || (postSaveAgent.agent_status !== "idle" && postSaveAgent.agent_status !== "done")) {
+            return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal");
+          }
+        }
+        activeAgent = postSaveAgent;
+        processInfo = postSaveProcess;
       }
       const pasteMode = session.adapter.imagePasteMode ?? "text";
       const wantsBracketedPaste =
@@ -181,12 +232,12 @@ export class PromptController {
         // No turn is active here (checked above): a `working` flag left by an earlier uncertain or cancelled delivery is stale.
         state.workingSeen = false;
         state.tracker.reservePending({ turnId: randomUUID(), clientMessageId: prompt.clientMessageId,
-          baseline: { stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null } });
+          baseline: { stateChangeSeq: activeAgent.state_change_seq, completionSeq: activeAgent.completion_seq ?? null } });
         reserved = true;
       }
       const target = { pid: occupant.pid, ref, instanceId: occupant.instanceId,
-        paneId: agent.pane_id, terminalId: agent.terminal_id, agentKind: agent.agent ?? null,
-        pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process: processInfo } };
+        paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, agentKind: activeAgent.agent ?? null,
+        pane: { paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, process: processInfo } };
       const ctx = {
         clientMessageId: prompt.clientMessageId,
         delivery: prompt.delivery,
@@ -206,7 +257,7 @@ export class PromptController {
           try {
             await session.deps.request(
               "pane.send_text",
-              { pane_id: agent.pane_id, text: payload, bracketed: true },
+              { pane_id: activeAgent.pane_id, text: payload, bracketed: true },
               { signal: session.signal },
             );
             pastedCount += 1;
@@ -235,14 +286,68 @@ export class PromptController {
           if (followUpText.trim()) {
             outcome = await session.adapter.submitPrompt(target, followUpText, ctx);
           } else {
+            // Pure-image submission sends a raw Enter key without `agent.prompt`: re-verify occupant and blocked status
+            // after the bracketed-paste settle delay so we never press Enter into a shell or an approval prompt.
+            let preEnterError: string | null = null;
+            let preEnterAgent: Awaited<ReturnType<typeof session.validateAgent>> = null;
             try {
-              await session.deps.request("pane.send_keys", { pane_id: agent.pane_id, keys: ["enter"] }, { signal: session.signal });
-              outcome = { type: "accepted" };
+              preEnterAgent = await session.validateAgent();
             } catch (error) {
+              preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
+            }
+            if (!session.current(generation)) {
+              if (isSteer && !session.isAborted) {
+                fail("The bound native agent became unavailable after images were pasted; Enter was not sent");
+              }
+              return;
+            }
+            if (preEnterError !== null) {
+              outcome = { type: "rejected", message: preEnterError };
+            } else if (!preEnterAgent || !state.connected || state.outcome !== "active") {
               outcome = {
-                type: "uncertain",
-                message: `Images were pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
+                type: "rejected",
+                message: "The bound native agent became unavailable after images were pasted; Enter was not sent",
               };
+            } else {
+              const currentOccupant = state.binding.occupant;
+              if (
+                !currentOccupant ||
+                currentOccupant.pid !== occupant.pid ||
+                currentOccupant.instanceId !== occupant.instanceId ||
+                preEnterAgent.pane_id !== activeAgent.pane_id ||
+                preEnterAgent.terminal_id !== activeAgent.terminal_id
+              ) {
+                outcome = {
+                  type: "rejected",
+                  message: "The bound agent changed after images were pasted; Enter was not sent",
+                };
+              } else if (preEnterAgent.agent_status === "blocked") {
+                outcome = {
+                  type: "rejected",
+                  message: "The agent is waiting for approval after images were pasted; Enter was not sent",
+                };
+              } else if (
+                isSteer
+                  ? !steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending || preEnterAgent.agent_status !== "working"
+                  : preEnterAgent.agent_status !== "idle" && preEnterAgent.agent_status !== "done"
+              ) {
+                outcome = {
+                  type: "rejected",
+                  message: isSteer
+                    ? "The active turn ended after images were pasted; Enter was not sent"
+                    : "The agent became busy after images were pasted; Enter was not sent",
+                };
+              } else {
+                try {
+                  await session.deps.request("pane.send_keys", { pane_id: preEnterAgent.pane_id, keys: ["enter"] }, { signal: session.signal });
+                  outcome = { type: "accepted" };
+                } catch (error) {
+                  outcome = {
+                    type: "uncertain",
+                    message: `Images were pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
+                  };
+                }
+              }
             }
           }
         }

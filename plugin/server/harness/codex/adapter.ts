@@ -1,4 +1,5 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
+import { confinedRegularSessionPath } from "../../activity.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
@@ -72,7 +73,9 @@ export async function resolveCodexTranscript(
   if (ref.kind === "path") {
     const normalized = normalizeCodexPath(ref.value);
     if (!normalized) return null;
-    return { path: normalized, nativeSessionKey: normalized, pathContext: ctx };
+    const confined = await confinedRegularSessionPath(normalized, codexSessionRoots(ctx));
+    if (!confined) return null;
+    return { path: confined, nativeSessionKey: normalized, pathContext: ctx };
   }
   if (!isSafeCodexSessionId(ref.value)) return null;
   const existing = await findCodexRolloutFile(ref.value, ctx, ctx.signal);
@@ -113,7 +116,14 @@ export function openCodexTranscript(
   });
 }
 
-export const codexAdapter: HarnessAdapter = {
+type CodexAdapter = HarnessAdapter & {
+  resolveTranscript(
+    ref: AgentSessionRef | null,
+    ctx: CodexPathContext & { cwd: string },
+  ): Promise<CodexTranscriptLocator | null>;
+};
+
+export const codexAdapter: CodexAdapter = {
   id: "codex",
   label: "Codex",
   settingKey: "enableCodex",
@@ -133,7 +143,7 @@ export const codexAdapter: HarnessAdapter = {
   resolveSessionFile: (ref, ctx) => resolveCodexSessionFile(ref, ctx),
   foldTranscriptLines: foldCodexTranscriptLines,
   nativeSessionKey: (ref) => (ref.kind === "path" ? normalizeCodexPath(ref.value) ?? ref.value : ref.value),
-  resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, { cwd: ctx.cwd }),
+  resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, ctx),
   openTranscript: (locator: CodexTranscriptLocator) => openCodexTranscript(locator),
   inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
