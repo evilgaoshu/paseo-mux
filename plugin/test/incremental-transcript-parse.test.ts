@@ -609,7 +609,7 @@ describe("FileTail generation metadata (#18-4)", () => {
   });
 });
 
-describe("Property-based incremental vs full parse equivalence (#18-4)", () => {
+describe("Property-based incremental vs full parse equivalence (#18-4)", { timeout: 30_000 }, () => {
   function runPropertyEquivalence<S>(
     name: string,
     lines: readonly string[],
@@ -828,7 +828,93 @@ describe("Property-based incremental vs full parse equivalence (#18-4)", () => {
   });
 });
 
-describe("Linear-complexity O(N) incremental parsing benchmark (10,000 lines + 100 appends)", () => {
+describe("Byte-level random appends through FileTail (#18-4)", { timeout: 30_000 }, () => {
+  /**
+   * Writes CRLF-terminated transcripts to disk in random byte-sized pieces (cutting mid-line and between `\r` and
+   * `\n`) and checks every reader snapshot against a full parse of the complete lines written so far.
+   */
+  async function runByteLevelEquivalence(
+    file: string,
+    lines: readonly string[],
+    reader: { snapshot(): Promise<TranscriptSnapshot> },
+    fullParse: (allLines: readonly string[], updatedAt?: string) => ParsedJsonlSnapshot,
+    seed: number,
+  ) {
+    const rand = mulberry32(seed);
+    const bytes = Buffer.from(`${lines.join("\r\n")}\r\n`, "utf8");
+    await writeFile(file, "");
+    let written = 0;
+    let previous: TranscriptSnapshot | undefined;
+    while (written < bytes.length) {
+      const step = 1 + Math.floor(rand() * Math.min(400, bytes.length - written));
+      await appendFile(file, bytes.subarray(written, written + step));
+      written += step;
+      const text = bytes.subarray(0, written).toString("utf8");
+      const complete = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").slice(0, -1).map((l) => l.replace(/\r$/, ""));
+      const snap = await reader.snapshot();
+      expect(comparableSnapshot(snap), `${file} at byte ${written}`).toEqual(
+        comparableSnapshot(fullParse(complete, snap.updatedAt)),
+      );
+      if (previous) expect(snap.extendsPrevious(previous), `${file} extends at byte ${written}`).toBe(true);
+      previous = snap;
+    }
+  }
+
+  it("matches full parse after every random byte-level CRLF append for Claude, Codex, and Agy", async () => {
+    const claudeFile = join(tempDir, "bytes-claude.jsonl");
+    const claudeReader = openClaudeTranscript({ path: claudeFile, nativeSessionKey: "bytes-claude", resolved: true }, { pollMs: 50 });
+    openCleanups.push(() => claudeReader.close());
+    // Linear (parentUuid-free) transcript: a tree transcript may legitimately rewind and stop extending.
+    const linearClaude = buildRichClaudeLines().map((line) => {
+      try {
+        const value: unknown = JSON.parse(line);
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          const { parentUuid: _parent, logicalParentUuid: _logical, ...rest } = value as Record<string, unknown>;
+          return JSON.stringify(rest);
+        }
+      } catch {
+        // Keep malformed lines as-is.
+      }
+      return line;
+    });
+    await runByteLevelEquivalence(
+      claudeFile,
+      linearClaude,
+      claudeReader,
+      (lines, updatedAt) => parseClaudeSnapshot(lines, "claude:bytes-claude", updatedAt),
+      0xb17e0001,
+    );
+
+    const codexFile = join(tempDir, "bytes-codex.jsonl");
+    const codexReader = openCodexTranscript({ path: codexFile, nativeSessionKey: "bytes-codex", sessionId: "codex-sess-1" }, { pollMs: 50 });
+    openCleanups.push(() => codexReader.close());
+    await runByteLevelEquivalence(
+      codexFile,
+      buildRichCodexLines(),
+      codexReader,
+      (lines, updatedAt) => parseCodexSnapshot(lines, { namespace: "codex:bytes-codex", updatedAt, expectedSessionId: "codex-sess-1" }),
+      0xb17e0002,
+    );
+
+    const agyLogDir = join(agyBrainRoot({ home: tempDir }), "bytes-agy", ".system_generated", "logs");
+    await mkdir(agyLogDir, { recursive: true });
+    const agyFile = join(agyLogDir, "transcript_full.jsonl");
+    const agyReader = openAgyTranscript(
+      { path: agyFile, nativeSessionKey: "bytes-agy", agyRef: { kind: "path", value: agyFile }, agyHost: { home: tempDir } },
+      { pollMs: 50 },
+    );
+    openCleanups.push(() => agyReader.close());
+    await runByteLevelEquivalence(
+      agyFile,
+      buildRichAgyLines(),
+      agyReader,
+      (lines, updatedAt) => parseAgySnapshot(lines, "agy:bytes-agy", updatedAt),
+      0xb17e0003,
+    );
+  });
+});
+
+describe("Linear-complexity O(N) incremental parsing benchmark (10,000 lines + 100 appends)", { timeout: 30_000 }, () => {
   function instrumentParser<S>(inner: IncrementalJsonlParser<S>) {
     let foldedLines = 0;
     let foldCalls = 0;

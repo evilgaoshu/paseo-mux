@@ -138,6 +138,38 @@ describe("Pi incremental read and SHA-256 hashing (#18-4)", () => {
     }
   });
 
+  it("serializes overlapping snapshots so concurrent appends never stage the same entries twice", async () => {
+    const dir = await sandbox();
+    const path = join(dir, "concurrent.jsonl");
+    const lines = [makePiHeader("pi-concurrent"), makePiMessage("c-0", null, "user", "First")];
+    await writeFile(path, `${lines.join("\n")}\n`);
+
+    const reader = openPiTranscript({ path, nativeSessionKey: path });
+    try {
+      await reader.snapshot();
+      // A large append spans many bounded 64 KiB reads, so both snapshots start reading from the same offset.
+      const appended: string[] = [];
+      const ids = ["c-0"];
+      for (let i = 1; i <= 2000; i++) {
+        appended.push(makePiMessage(`c-${i}`, `c-${i - 1}`, i % 2 ? "assistant" : "user", `Entry ${i} ${"y".repeat(300)}`));
+        ids.push(`c-${i}`);
+      }
+      await appendFile(path, `${appended.join("\n")}\n`);
+      const [a, b] = await Promise.all([reader.snapshot(), reader.snapshot()]);
+      expect(a.turnState).not.toBe("unknown");
+      expect(b.turnState).not.toBe("unknown");
+      expect(a.chainIds).toEqual(ids);
+      expect(b.chainIds).toEqual(ids);
+
+      await appendFile(path, `${makePiMessage("c-2001", "c-2000", "user", "Tail")}\n`);
+      const next = await reader.snapshot();
+      expect(next.chainIds).toEqual([...ids, "c-2001"]);
+      expect(next.extendsPrevious(b)).toBe(true);
+    } finally {
+      reader.close();
+    }
+  });
+
   it("avoids re-hashing on live-leaf switch when file is unchanged outside the racy window", async () => {
     const dir = await sandbox();
     const path = join(dir, "tree.jsonl");
