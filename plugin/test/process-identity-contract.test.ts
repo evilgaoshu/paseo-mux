@@ -190,7 +190,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       expect(readId).toHaveBeenCalledWith(process.pid);
     });
 
-    it("RexClient.inspectProcessIdentity never reads local /proc on remote panes (unsupported without remote token, supported with remote token)", async () => {
+    it("RexClient.inspectProcessIdentity never reads local /proc on remote panes and reports them unsupported, even if a token-like field appears", async () => {
       const readId = vi.fn(async (pid: number) => `${pid}@local-start`);
       const collisionPid = process.pid;
       let includeRemoteToken = false;
@@ -264,18 +264,12 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       expect(remoteUnsupported.reason).toMatch(/start-time|instance identity/i);
       expect(readId).not.toHaveBeenCalled();
 
-      // 2. Remote pane WITH genuine remote start token -> supported: true, host-scoped instanceId, NEVER reads local /proc
+      // 2. A field that merely looks like a start token is NOT parsed: remote identity stays unsupported until
+      //    Rex ships a documented token and the capability is switched on together with its parsing.
       includeRemoteToken = true;
-      const remoteSupported = await client.inspectProcessIdentity("rex:remote-box/block:b-remote");
-      expect(remoteSupported).toEqual({
-        type: "pane_process_identity",
-        supported: true,
-        remote: true,
-        host: "remote-box",
-        pid: collisionPid,
-        instanceId: `remote:remote-box:${collisionPid}@boot9:888001`,
-        tty: "/dev/pts/1",
-      });
+      const remoteWithTokenLikeField = await client.inspectProcessIdentity("rex:remote-box/block:b-remote");
+      expect(remoteWithTokenLikeField).toMatchObject({ supported: false, remote: true, host: "remote-box", instanceId: null });
+      expect(client.capabilities("rex:remote-box/block:b-remote").processIdentity.remote).toBe(false);
       expect(readId).not.toHaveBeenCalled();
 
       // 3. Local pane -> reads local process identity normally
@@ -369,18 +363,11 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       expect(readId).not.toHaveBeenCalled();
       expect(resolveTty).not.toHaveBeenCalled();
 
-      // 2. Remote terminal WITH explicit foreground instance_id -> supported: true, host-scoped, NEVER reads local /proc
+      // 2. An undocumented foreground `instance_id` is NOT parsed: remote identity stays unsupported.
       includeForegroundToken = true;
-      const remoteSupported = await client.inspectProcessIdentity("hc:m/t1");
-      expect(remoteSupported).toEqual({
-        type: "pane_process_identity",
-        supported: true,
-        remote: true,
-        host: "m",
-        pid: collisionPid,
-        instanceId: `remote:m:${collisionPid}@hc-remote-tok-7`,
-        tty: null,
-      });
+      const remoteWithTokenLikeField = await client.inspectProcessIdentity("hc:m/t1");
+      expect(remoteWithTokenLikeField).toMatchObject({ supported: false, remote: true, host: "m", instanceId: null, tty: null });
+      expect(client.capabilities("hc:m/t1").processIdentity.remote).toBe(false);
       expect(readId).not.toHaveBeenCalled();
       expect(resolveTty).not.toHaveBeenCalled();
 

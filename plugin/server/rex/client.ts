@@ -2,7 +2,6 @@ import { dispatchBackendRequest, type BackendCapabilities, type PaneBackend } fr
 import {
   buildLocalProcessIdentity,
   buildRemoteProcessIdentity,
-  extractRemoteProcessToken,
   type LocalProcessIdentityReader,
 } from "../backend/process-identity.js";
 import { mergeSubscriptions } from "../backend/observer.js";
@@ -227,7 +226,6 @@ interface HostSnapshot {
   panes: PaneInfo[];
   agents: AgentInfo[];
   processByPaneId: Map<string, PaneProcessInfo>;
-  remoteTokenByPaneId: Map<string, string | null>;
   fetchedAt: number;
 }
 
@@ -691,7 +689,6 @@ function emptyHostSnapshot(host: string | null): HostSnapshot {
     panes: [],
     agents: [],
     processByPaneId: new Map(),
-    remoteTokenByPaneId: new Map(),
     fetchedAt: 0,
   };
 }
@@ -1473,7 +1470,6 @@ export class RexClient implements PaneBackend {
               host: target.host,
               pid: hit.foreground_process_group_id ?? hit.shell_pid ?? null,
               tty: hit.tty ?? null,
-              remoteToken: snap.remoteTokenByPaneId.get(paneId) ?? null,
               unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
             });
           }
@@ -1482,14 +1478,10 @@ export class RexClient implements PaneBackend {
       const block = await this.resolveBlockTarget(paneId, options, !cached);
       const procRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "process", options);
       const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, null);
-      const rawObj = asRecord(procRaw);
-      const fgRaw = asRecord(rawObj?.foreground) ?? asRecord(rawObj?.foreground_process);
-      const remoteToken = extractRemoteProcessToken(fgRaw);
       return buildRemoteProcessIdentity({
         host: target.host,
         pid: proc.foreground_process_group_id ?? proc.shell_pid ?? null,
         tty: proc.tty ?? null,
-        remoteToken,
         unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
       });
     }
@@ -1835,7 +1827,6 @@ export class RexClient implements PaneBackend {
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
-    const remoteTokenByPaneId = new Map<string, string | null>();
     for (const snap of [localSnap, ...remoteSnaps]) {
       sessions.push(...snap.sessions);
       windows.push(...snap.windows);
@@ -1843,7 +1834,6 @@ export class RexClient implements PaneBackend {
       panes.push(...snap.panes);
       agents.push(...snap.agents);
       for (const [k, v] of snap.processByPaneId) processByPaneId.set(k, v);
-      for (const [k, v] of snap.remoteTokenByPaneId) remoteTokenByPaneId.set(k, v);
     }
     return {
       host: null,
@@ -1853,7 +1843,6 @@ export class RexClient implements PaneBackend {
       panes,
       agents,
       processByPaneId,
-      remoteTokenByPaneId,
       fetchedAt: Date.now(),
     };
   }
@@ -1995,12 +1984,10 @@ export class RexClient implements PaneBackend {
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
-    const remoteTokenByPaneId = new Map<string, string | null>();
     for (const item of inspected) {
       panes.push(item.pane);
       if (item.agent) agents.push(item.agent);
       processByPaneId.set(item.pane.pane_id, item.proc);
-      remoteTokenByPaneId.set(item.pane.pane_id, item.remoteToken);
     }
     if (listingState.ok && this.generationOf(hostKey) === generation) {
       this.pruneHostPaneMaps(host, new Set(panes.map((p) => p.pane_id)));
@@ -2013,7 +2000,6 @@ export class RexClient implements PaneBackend {
       panes,
       agents,
       processByPaneId,
-      remoteTokenByPaneId,
       fetchedAt: Date.now(),
     };
   }
@@ -2021,7 +2007,7 @@ export class RexClient implements PaneBackend {
   private async inspectBlock(
     block: RawRexBlock,
     options: RequestOptions,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo; remoteToken: string | null }> {
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo }> {
     const paneId = toRexPaneId(block.id, block.host);
     const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
     const tabId = toRexTabId(block.windowId, block.host);
@@ -2145,10 +2131,7 @@ export class RexClient implements PaneBackend {
           }
         : null;
 
-    const rawObj = asRecord(procRaw);
-    const fgRaw = asRecord(rawObj?.foreground) ?? asRecord(rawObj?.foreground_process);
-    const remoteToken = block.host ? extractRemoteProcessToken(fgRaw) : null;
-    return { pane, agent, proc, remoteToken };
+    return { pane, agent, proc };
   }
 
   private async resolveBlockSessionRef(
