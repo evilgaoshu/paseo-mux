@@ -288,7 +288,16 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     timer = undefined;
   }
 
-  async function snapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
+  // `readState` is mutated across awaits, so overlapping snapshots must run one at a time: two concurrent appends
+  // from the same offset would otherwise stage the same entries twice and poison the state as duplicate ids.
+  let reads: Promise<unknown> = Promise.resolve();
+  function snapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
+    const read = reads.then(() => readSnapshot(signal));
+    reads = read.catch(() => {});
+    return read;
+  }
+
+  async function readSnapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
     signal?.throwIfAborted();
     if (closed) throw new Error("Pi transcript reader is closed");
     if (!path) return emptySnapshot("unknown");
