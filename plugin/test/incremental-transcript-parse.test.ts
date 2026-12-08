@@ -542,6 +542,39 @@ function buildRichAgyLines(): string[] {
       created_at: "2026-12-06T08:00:11.000Z",
       error: "Upstream timeout",
     }),
+    // Id-tagged batch completing out of order, with an unmatched id that must not steal a pending call,
+    // so the tool queue state has to survive arbitrary fold boundaries.
+    j({ step_index: 20, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-12-06T08:00:20.000Z", content: "Park after checks" }),
+    j({
+      step_index: 21,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-06T08:00:21.000Z",
+      tool_calls: [
+        { id: "call-wait", name: "swarm_wait", args: { since: 20 } },
+        { id: "call-read", name: "read_file", args: { Path: "/work/b.ts" } },
+        { id: "call-cmd", name: "run_command", args: { CommandLine: "npm test" } },
+      ],
+    }),
+    j({ step_index: 22, source: "MODEL", type: "GENERIC", tool_call_id: "call-cmd", status: "DONE", created_at: "2026-12-06T08:00:22.000Z", content: "tests ok" }),
+    j({ step_index: 23, source: "MODEL", type: "GENERIC", tool_call_id: "ghost", status: "DONE", created_at: "2026-12-06T08:00:23.000Z", content: "stray" }),
+    j({ step_index: 24, source: "MODEL", type: "GENERIC", call_id: "call-wait", status: "DONE", created_at: "2026-12-06T08:00:24.000Z", content: "parked" }),
+    j({ step_index: 25, source: "MODEL", type: "GENERIC", toolCallId: "call-read", status: "DONE", created_at: "2026-12-06T08:00:25.000Z", content: "export const b = 2;" }),
+    // Mixed batch: an untagged result goes to the untagged call, the tagged one is matched by id.
+    j({
+      step_index: 26,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-06T08:00:26.000Z",
+      tool_calls: [
+        { id: "call-post", name: "post_message", args: { text: "hi" } },
+        { name: "view_file", args: { AbsolutePath: "/work/c.ts" } },
+      ],
+    }),
+    j({ step_index: 27, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-12-06T08:00:27.000Z", content: "viewing" }),
+    j({ step_index: 28, source: "MODEL", type: "GENERIC", tool_use_id: "call-post", status: "ERROR", created_at: "2026-12-06T08:00:28.000Z", error: "denied" }),
     '{"step_index":12,"type":',
   ];
 }
@@ -725,6 +758,18 @@ describe("Property-based incremental vs full parse equivalence (#18-4)", { timeo
       (lines, updatedAt) => parseAgySnapshot(lines, ns, updatedAt),
       0xa9700001,
     );
+
+    // Sanity: the rich transcript really exercises id matching and the mixed-batch fallback.
+    const full = parseAgySnapshot(buildRichAgyLines(), ns);
+    const batchTools = full.items.filter((item) => item.type === "tool_call" && /\[(21|26),"tool",/.test(item.id));
+    expect(batchTools).toHaveLength(5);
+    const tool = (name: string) => batchTools.find((item) => item.type === "tool_call" && item.name === name);
+    expect(tool("read_file")).toMatchObject({ status: "completed", detail: { type: "read", content: "export const b = 2;" } });
+    expect(tool("run_command")).toMatchObject({ status: "completed", detail: { type: "shell", output: "tests ok" } });
+    expect(tool("swarm_wait")).toMatchObject({ status: "completed" });
+    expect(tool("post_message")).toMatchObject({ status: "failed", error: "denied" });
+    expect(tool("view_file")).toMatchObject({ status: "running" });
+    expect(full.turnState).toBe("working");
   });
 
   it("handles disk-level incremental appends, truncation, rotation, and inode replacement cleanly for all 3 adapters", async () => {
