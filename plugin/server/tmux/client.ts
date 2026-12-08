@@ -285,13 +285,16 @@ export class TmuxClient implements PaneBackend {
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly tracker = new TmuxStateTracker();
   private bufferSeq = 0;
+  private disposed = false;
+  private readonly disposeController = new AbortController();
+  private readonly activeSubscriptions = new Set<() => void>();
   private snapshotCache: TmuxCachedSnapshot | null = null;
   private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
   private snapshotGeneration = 0;
 
   constructor(options: TmuxClientOptions = {}) {
     const tmuxBin = options.tmuxBin ?? "tmux";
-    this.execTmux =
+    const baseExec: TmuxExecFn =
       options.execTmux ??
       (async (args, execOpts) => {
         if (execOpts?.signal?.aborted) {
@@ -310,6 +313,13 @@ export class TmuxClient implements PaneBackend {
           throw error;
         }
       });
+    this.execTmux = (args, execOpts) => {
+      const signal = this.effectiveSignal(execOpts?.signal);
+      if (signal.aborted) {
+        return Promise.reject(new BackendError("aborted", "tmux request aborted"));
+      }
+      return baseExec(args, { ...execOpts, signal });
+    };
     this.inspectProcess =
       options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
     this.hookStore = options.hookStore ?? {};
@@ -318,6 +328,23 @@ export class TmuxClient implements PaneBackend {
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS);
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? defaultSleep;
+  }
+
+  private effectiveSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disposeController.abort(new BackendError("aborted", "tmux client disposed"));
+    for (const close of [...this.activeSubscriptions]) {
+      close();
+    }
+    this.activeSubscriptions.clear();
+    // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
+    this.invalidateSnapshotCache();
   }
 
   private invalidateSnapshotCache(): void {
@@ -407,11 +434,28 @@ export class TmuxClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal; pollMs?: number } = {},
   ): BackendSubscription {
-    return createTmuxObserver(this, {
+    if (this.disposed) {
+      const empty = (async function* () {})();
+      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
+    }
+    const inner = createTmuxObserver(this, {
       subscriptions,
-      signal: options.signal,
+      signal: this.effectiveSignal(options.signal),
       pollMs: options.pollMs ?? this.observerPollMs,
     });
+    const close = () => {
+      this.activeSubscriptions.delete(close);
+      inner.close();
+    };
+    this.activeSubscriptions.add(close);
+    const iterator = (async function* () {
+      try {
+        yield* inner;
+      } finally {
+        close();
+      }
+    })();
+    return { [Symbol.asyncIterator]: () => iterator, close };
   }
 
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
