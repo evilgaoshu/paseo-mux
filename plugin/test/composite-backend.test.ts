@@ -878,6 +878,14 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     // On unprefixed pane without companion: remains strict read-only (refuses without companion socket)
     expect(await piAdapter.inputReachable!(pid, { paneId: "pane-1", terminalId: "term-1" })).toBe("readonly");
+
+    // Remote panes: this host can't see their companion, so input mode is unknown and no local remedy is suggested.
+    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:box/t7", terminalId: "hc:box/t7" })).toBeNull();
+    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:host/block:b7", terminalId: "rex:host/block:b7" })).toBeNull();
+    const remoteIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "hc:box/t7", terminalId: "hc:box/t7", process: { ...procInfo, pane_id: "hc:box/t7" } } });
+    expect(remoteIdentity.instanceId.startsWith("backend:")).toBe(true);
+    expect(remoteIdentity.degraded?.description).toMatch(/another machine/);
+    expect(remoteIdentity.degraded?.description).not.toMatch(/\/reload/);
     await expect(
       piAdapter.inspectInput({ pid, ref, pane: { paneId: "pane-1", terminalId: "term-1", process: { ...procInfo, pane_id: "pane-1" } } }),
     ).rejects.toThrow(/No private Pi input socket/i);
@@ -909,6 +917,21 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(detectPiScreenDraft("pi> unfinished text")).toBe("draft");
     expect(detectPiScreenDraft("pi> ")).toBe("empty");
     expect(detectPiScreenDraft("> markdown blockquote")).toBe("unknown");
+    // Slash/@file autocomplete renders below the editor box, pushing it far from the screen bottom.
+    const autocompleteDraftBox = [
+      "────────────────────────────────────────",
+      "/mo",
+      "────────────────────────────────────────",
+      "  /model     Select model",
+      "  /mode      Toggle mode",
+      "  /more-a    a",
+      "  /more-b    b",
+      "  /more-c    c",
+      "  /more-d    d",
+      "~/repo",
+      "claude-opus · 12%",
+    ].join("\n");
+    expect(detectPiScreenDraft(autocompleteDraftBox)).toBe("draft");
 
     const ref = { kind: "id" as const, value: "01a236fc-c5d8-7246-b655-79ae266be8ec" };
     const calls: string[] = [];

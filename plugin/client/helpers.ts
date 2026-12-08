@@ -408,7 +408,8 @@ export function degradedInputNotice(
   items: readonly FlatAgent[],
   companion?: CompanionStatus,
 ): { title: string; text: string } | null {
-  const degraded = items.filter(({ agent }) => !agent.plain && agent.inputMode === "degraded");
+  // Remote agents are left out: the local companion and its remedies (install, /reload) can't reach them.
+  const degraded = items.filter(({ agent }) => !agent.plain && agent.inputMode === "degraded" && !herdrCoreMachine(agent.terminalId));
   if (degraded.length === 0) return null;
   const names = degraded.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (degraded.length > 3 ? ", …" : "");
   const countLabel = degraded.length === 1 ? "1 Pi agent is using degraded input" : `${degraded.length} Pi agents are using degraded input`;

@@ -303,5 +303,8 @@ describe("primary row action", () => {
     )!;
     expect(two.title).toBe("2 Pi agents are using degraded input");
     expect(two.text).toContain("Install or update");
+ 
+    // A remote agent can't be fixed by the local companion, so it never raises the banner.
+    expect(degradedInputNotice([flat({ inputReady: false, inputMode: "degraded" }, "hc:box/t1")], { state: "missing" })).toBeNull();
   });
 });

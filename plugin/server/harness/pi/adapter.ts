@@ -5,6 +5,7 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
+import { herdrCoreMachine } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import type { HarnessAdapter, InputMode, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
@@ -272,6 +273,14 @@ function isBackendFallbackPane(id: string | undefined): boolean {
   return Boolean(id && (id.startsWith("hc:") || id.startsWith("tmux:") || id.startsWith("rex:")));
 }
 
+/**
+ * A pane on another machine (`hc:<machine>/…`, `rex:<host>/…`). Its Pi companion socket, if any, lives on that machine, so a
+ * local socket probe with its pid is meaningless (and could hit an unrelated local Pi); input always goes through the backend.
+ */
+function isRemotePane(pane: { paneId?: string; terminalId?: string } | undefined): boolean {
+  return [pane?.terminalId, pane?.paneId].some((id) => id !== undefined && herdrCoreMachine(id) !== null);
+}
+
 function isBackendInstance(instanceId: string | undefined): boolean {
   return Boolean(instanceId && instanceId.startsWith(BACKEND_INSTANCE_PREFIX));
 }
@@ -310,7 +319,8 @@ export function detectPiScreenDraft(screenText: string): "draft" | "empty" | "un
   if (ruleIndices.length >= 2) {
     const bottomIdx = ruleIndices[ruleIndices.length - 1]!;
     const topIdx = ruleIndices[ruleIndices.length - 2]!;
-    if (rawLines.length - 1 - bottomIdx <= 6 && bottomIdx - topIdx >= 2 && bottomIdx - topIdx <= 16) {
+    // No limit on lines below the box: Pi draws slash/@file autocomplete under the editor, above the footer.
+    if (bottomIdx - topIdx >= 2 && bottomIdx - topIdx <= 16) {
       const interior = rawLines.slice(topIdx + 1, bottomIdx);
       const hasDraft = interior.some((line) => {
         const trimmed = line.trim();
@@ -440,6 +450,18 @@ export const piAdapter: PiAdapter = {
   isOccupant: isPiProcess,
   inspectInput: async ({ pid, ref, pane }, signal) => {
     const paneId = pane?.paneId ?? pane?.terminalId;
+    if (isBackendFallbackPane(paneId) && isRemotePane(pane)) {
+      return {
+        pid,
+        instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}`,
+        degraded: {
+          title: "Remote Pi uses backend input",
+          description:
+            "This Pi runs on another machine, so Paseo delivers prompts through the backend instead of the Pi input companion. " +
+            "Terminal draft and dialog guards, exact Stop, and live model switching are unavailable — unsent text in Pi's terminal could be combined with prompts from Paseo.",
+        },
+      };
+    }
     if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
       return {
         pid,
@@ -457,7 +479,10 @@ export const piAdapter: PiAdapter = {
     return { pid, instanceId };
   },
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
-    if (isBackendInstance(target.instanceId) || (isBackendFallbackPane(target.paneId) && !(await piInputReachable(target.pid)))) {
+    if (
+      isBackendInstance(target.instanceId) ||
+      (isBackendFallbackPane(target.paneId) && (isRemotePane(target) || !(await piInputReachable(target.pid))))
+    ) {
       const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
       if (draftCheck === "draft") {
         return {
@@ -518,7 +543,9 @@ export const piAdapter: PiAdapter = {
   },
   listCommands: listPiCommands,
   resumeArgs,
-  inputReachable: async (pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode> => {
+  inputReachable: async (pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode | null> => {
+    // Remote: the local daemon can't see the remote companion, and local remedies (install, /reload) can't change it.
+    if (isRemotePane(pane)) return null;
     if (await piInputReachable(pid)) return "companion";
     if (isBackendFallbackPane(pane?.paneId ?? pane?.terminalId)) return "degraded";
     return "readonly";
