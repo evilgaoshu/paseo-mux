@@ -64,8 +64,11 @@ const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
 /** Default TTL (ms) for caching `HerdrCoreClient` snapshots and serving `pane.process_info({ cached: true })`. */
 export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
-/** Default maximum bytes buffered for a single `herdr-core` line/frame stream before disconnecting cleanly. */
-export const DEFAULT_HC_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+/**
+ * Default maximum bytes buffered for a single `herdr-core` line/frame stream before disconnecting cleanly.
+ * Matches Rex's capture limit: a 2000-line `terminal.read` with JSON-escaped ANSI can exceed 4 MiB.
+ */
+export const DEFAULT_HC_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 /** Default maximum queued lines in a `herdr-core` event subscription before disconnecting to resync cleanly. */
 export const DEFAULT_HC_MAX_EVENT_QUEUE = 1024;
 const DEFAULT_SPACE_ID = "default";
@@ -175,7 +178,7 @@ export interface HerdrCoreClientOptions {
   /** Subscription reconnect timing overrides (for tests). */
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
-  /** Maximum bytes buffered in socket stream/frame readers before failing or reconnecting (default 4 MiB). */
+  /** Maximum bytes buffered in socket stream/frame readers before failing or reconnecting (default 16 MiB). */
   maxBufferBytes?: number;
   /** Maximum queued lines in an event subscription before disconnecting and reconnecting (default 1024). */
   maxEventQueue?: number;
