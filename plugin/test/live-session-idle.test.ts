@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -128,7 +128,7 @@ async function openIdleSession(adapter: HarnessAdapter, agent: AgentInfo) {
 }
 
 describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #18-2)", () => {
-  it("advancing 60s with an idle JSONL FileTail runs <= 6 validateAgent calls, 0 hashItem/diffTimeline calls, and 0 readQuota calls", async () => {
+  it("advancing 60s with an idle JSONL FileTail runs <= 6 validateAgent calls, 0 hashItem/diffTimeline calls, and one throttled readQuota", async () => {
     const dir = await mkdtemp(join(tmpdir(), "mux-live-idle-jsonl-"));
     dirs.push(dir);
     const file = join(dir, "session.jsonl");
@@ -141,8 +141,9 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
 
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 
+    let usedPercent = 10;
     const readQuota = vi.fn(async () => ({
-      fiveHour: { usedPercent: 10, resetsAt: Date.now() + 3600_000 },
+      fiveHour: { usedPercent, resetsAt: Date.now() + 3600_000 },
     }));
     let pendingReads = 0;
     let onReadDrained: (() => void) | null = null;
@@ -194,6 +195,8 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     readQuota.mockClear();
     timelineCounts.diffTimeline = 0;
     timelineCounts.hashItem = 0;
+    // The passive quota cache changes while this chat's transcript stays idle (e.g. another chat spent quota).
+    usedPercent = 42;
 
     // Advance 60s in 2s steps, waiting for any in-flight snapshot I/O to finish after each tick so every
     // FileTail 2s poll and every LiveSession 10s fallback reconcile runs to completion.
@@ -206,7 +209,11 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     expect(timelineCounts.hashItem).toBe(0);
     expect(timelineCounts.diffTimeline).toBe(0);
     expect(onSnapshotSpy).not.toHaveBeenCalled();
-    expect(readQuota).not.toHaveBeenCalled();
+    // Quota is re-read at most once per IDLE_QUOTA_REFRESH_MS while the snapshot is unchanged, and the new value surfaces.
+    expect(readQuota).toHaveBeenCalledTimes(1);
+    await waitDrained();
+    const lastMetrics = events.filter((e) => (e as { type: string }).type === "session.metrics").at(-1);
+    expect(JSON.stringify(lastMetrics)).toContain("58% left");
 
     // Appending a real transcript entry still triggers diffTimeline and emits the new row.
     await appendFile(file, `${JSON.stringify({ id: "u2", role: "user", text: "follow up" })}\n`);
@@ -281,7 +288,7 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     expect(timelineCounts.hashItem).toBe(0);
     expect(timelineCounts.diffTimeline).toBe(0);
     expect(onSnapshotSpy).not.toHaveBeenCalled();
-    expect(readQuota).not.toHaveBeenCalled();
+    expect(readQuota.mock.calls.length).toBeLessThanOrEqual(1);
   });
 
   it("lazy openJsonlTranscript resolvePath polling stays silent until the file is discovered", async () => {
@@ -481,6 +488,34 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
         await flushIo();
       }
       expect(listener).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      reader.close();
+    }
+  });
+  it("openPiTranscript.subscribe does not re-notify every tick for an existing but unusable transcript", async () => {
+    const root = await realpath(new URL("../node_modules/", import.meta.url));
+    const dir = await mkdtemp(join(root, "mux-pi-sub-unsafe-"));
+    dirs.push(dir);
+    const real = join(dir, "real");
+    await mkdir(real);
+    await writeFile(join(real, "session.jsonl"), await readFile(new URL("./fixtures/pi/plain-chat.jsonl", import.meta.url), "utf8"));
+    await symlink(real, join(dir, "link"));
+    // A symlinked ancestor makes the file present on stat but rejected by openSafePiFile.
+    const reader = openPiTranscript({ path: join(dir, "link", "session.jsonl"), nativeSessionKey: "unsafe" });
+    expect((await reader.snapshot()).turnState).toBe("unknown");
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const flushIo = () => new Promise<void>((resolve) => setImmediate(resolve));
+    // Like LiveSession, every notification is followed by a snapshot read.
+    const listener = vi.fn(() => { void reader.snapshot().catch(() => {}); });
+    const unsubscribe = reader.subscribe(listener);
+    try {
+      for (let i = 0; i < 5; i++) {
+        await vi.advanceTimersByTimeAsync(2_000);
+        for (let j = 0; j < 5; j++) await flushIo();
+      }
+      expect(listener.mock.calls.length).toBeLessThanOrEqual(1);
     } finally {
       unsubscribe();
       reader.close();

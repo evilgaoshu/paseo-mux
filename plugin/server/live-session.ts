@@ -15,6 +15,13 @@ export const RECONCILE_FALLBACK_INTERVAL_MS = 10_000;
 
 const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
 
+/**
+ * Passive quota caches (e.g. Claude's statusLine file) change independently of this chat's transcript — after the
+ * transcript write that ended a turn, or when another chat spends quota — so an unchanged snapshot still re-reads
+ * quota at this cadence instead of never.
+ */
+export const IDLE_QUOTA_REFRESH_MS = 60_000;
+
 /** Scheduling only: binding, turn, connectivity and transcript state live in SessionState. */
 export class LiveSession {
   private running = false;
@@ -45,6 +52,7 @@ export class LiveSession {
   private activeCompletionBaseline: number | null = null;
   /** Last snapshot reference passed to `session.onSnapshot()` during this live run. */
   private lastTelemetrySnapshot: TranscriptSnapshot | null = null;
+  private lastTelemetryAt = 0;
   private readonly forks: ForkWatcher;
 
   constructor(private readonly session: MuxHarnessSession) {
@@ -85,6 +93,7 @@ export class LiveSession {
     this.transcriptIdleSince = null;
     this.activeCompletionBaseline = null;
     this.lastTelemetrySnapshot = null;
+    this.lastTelemetryAt = 0;
     clearTimeout(this.earlyAbortTimer);
     this.forks.stop();
   }
@@ -493,7 +502,11 @@ export class LiveSession {
       }
       if (this.lastTelemetrySnapshot !== snapshot) {
         this.lastTelemetrySnapshot = snapshot;
+        this.lastTelemetryAt = Date.now();
         session.onSnapshot(previous, snapshot);
+      } else if (session.adapter.readQuota && Date.now() - this.lastTelemetryAt >= IDLE_QUOTA_REFRESH_MS) {
+        this.lastTelemetryAt = Date.now();
+        session.publishSnapshotTelemetry(snapshot);
       }
       this.observeNativeTurnEnd(snapshot);
       return;
@@ -535,6 +548,7 @@ export class LiveSession {
     state.snapshot = snapshot;
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;
     this.lastTelemetrySnapshot = snapshot;
+    this.lastTelemetryAt = Date.now();
     session.onSnapshot(previous, snapshot);
     this.observeNativeTurnEnd(snapshot);
   }
