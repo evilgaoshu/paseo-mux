@@ -5,10 +5,20 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
+    "allowJs": true,
+    "checkJs": true,
     "noEmit": true,
     "skipLibCheck": true,
     "types": ["node"],
     "esModuleInterop": true
   },
-  "include": ["index.server.ts", "server/**/*.ts", "shared/**/*.ts", "test/**/*.ts"]
+  "include": [
+    "index.server.ts",
+    "server/**/*.ts",
+    "shared/**/*.ts",
+    "shared/**/*.mjs",
+    "harness-extension/**/*.ts",
+    "scripts/**/*.mjs",
+    "test/**/*.ts"
+  ]
 }
