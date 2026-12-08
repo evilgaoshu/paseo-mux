@@ -146,8 +146,10 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     const opened = await openSafePiFile(path, MAX_PI_TRANSCRIPT_BYTES).catch(() => undefined);
     if (!opened) {
       cached = undefined;
-      observedStatKey = "missing";
       const state = await safePathState(path, "file");
+      // An unusable file that still exists (oversized, symlinked ancestor) keeps the poll's own stat key; marking it
+      // "missing" would make every poll tick look like a change and re-notify forever.
+      if (state === "missing") observedStatKey = "missing";
       signal?.throwIfAborted();
       return state === "missing" ? EMPTY_IDLE_SNAPSHOT : emptySnapshot("unknown");
     }
