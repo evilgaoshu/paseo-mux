@@ -451,9 +451,11 @@ export const piAdapter: PiAdapter = {
   inspectInput: async ({ pid, ref, pane }, signal) => {
     const paneId = pane?.paneId ?? pane?.terminalId;
     if (isBackendFallbackPane(paneId) && isRemotePane(pane)) {
+      // Never read local /proc (or ps) with a remote pid: it names an unrelated local process, if any (#16).
+      const host = herdrCoreMachine(pane?.terminalId ?? "") ?? herdrCoreMachine(pane?.paneId ?? "");
       return {
         pid,
-        instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}`,
+        instanceId: `${BACKEND_INSTANCE_PREFIX}remote:${host}:${pid}`,
         degraded: {
           title: "Remote Pi uses backend input",
           description:

@@ -34,6 +34,12 @@ export function parseHcPaneId(terminalId: string): string | null {
   return isValidHcAddress(raw) ? raw : null;
 }
 
+/** True when a validated `herdr-core` terminal address or pane ID targets a remote machine (`machine/t7` or `hc:machine/t7`). */
+export function isRemoteHcAddress(addressOrPaneId: string): boolean {
+  const parsed = parseHcPaneId(addressOrPaneId);
+  return parsed !== null && parsed.includes("/");
+}
+
 /** Convert a `mux-app` space ID to a namespaced workspace ID (`hc:ws:<spaceId>`). */
 export function toHcWorkspaceId(spaceId: string): string {
   if (spaceId.startsWith(HC_WORKSPACE_PREFIX)) return spaceId;

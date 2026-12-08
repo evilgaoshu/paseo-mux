@@ -23,6 +23,7 @@ import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PermissionResponder } from "./host.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { herdrCoreMachine } from "../shared/remote.js";
 
 export interface ProviderHooks {
   /** Factory for the backend client (the composite herdr-core + Rex + tmux backend in production). */
@@ -241,11 +242,20 @@ export function createMuxProvider(
               if (bindOption !== undefined) {
                 const parsed = BindOptionSchema.safeParse(bindOption);
                 if (!parsed.success) throw new Error("Invalid muxBind option: expected { terminalId, paneId? }");
+                const requestedRemoteHost = herdrCoreMachine(parsed.data.terminalId)
+                  ?? (parsed.data.paneId ? herdrCoreMachine(parsed.data.paneId) : null);
+                if (requestedRemoteHost) {
+                  throw new Error(`Can't bind remote terminal ${parsed.data.terminalId} on host ${requestedRemoteHost}; run Paseo on ${requestedRemoteHost} to chat with remote panes.`);
+                }
                 const deps = await sessionDeps();
                 if (closed) return;
                 const agent = (await deps.listAgents(controller.signal)).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
                 if (closed) return;
                 if (!agent) throw new Error(`The agent in terminal ${parsed.data.terminalId} is no longer running`);
+                const agentRemoteHost = herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id);
+                if (agentRemoteHost) {
+                  throw new Error(`Can't bind remote terminal ${agent.terminal_id} on host ${agentRemoteHost}; run Paseo on ${agentRemoteHost} to chat with remote panes.`);
+                }
                 // New binding: route by kind, so a specific adapter wins over this one even if it is the fallback.
                 if (resolver.select(agent.agent) !== adapter) throw new Error(`The agent in terminal ${parsed.data.terminalId} is not a ${adapter.label} agent`);
                 const binding = bindingOf(agent, adapter);
