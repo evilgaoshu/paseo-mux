@@ -506,14 +506,15 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     expect((await reader.snapshot()).turnState).toBe("unknown");
 
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const flushIo = () => new Promise<void>((resolve) => setImmediate(resolve));
+    // Real (unfaked) setTimeout lets the stat poll and the follow-up snapshot I/O finish between ticks.
+    const settleIo = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
     // Like LiveSession, every notification is followed by a snapshot read.
     const listener = vi.fn(() => { void reader.snapshot().catch(() => {}); });
     const unsubscribe = reader.subscribe(listener);
     try {
       for (let i = 0; i < 5; i++) {
         await vi.advanceTimersByTimeAsync(2_000);
-        for (let j = 0; j < 5; j++) await flushIo();
+        await settleIo();
       }
       expect(listener.mock.calls.length).toBeLessThanOrEqual(1);
     } finally {
