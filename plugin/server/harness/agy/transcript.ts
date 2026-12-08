@@ -5,6 +5,7 @@ import type { NativeTurnEnd, TranscriptSnapshot, TranscriptUsage } from "../type
 export type AgyStatus = "DONE" | "RUNNING" | "ERROR" | string;
 
 export interface AgyToolCall {
+  id?: string;
   name: string;
   args: Record<string, unknown>;
 }
@@ -42,6 +43,7 @@ export interface AgyPlannerResponseEntry extends AgyEntryBase {
 
 export interface AgyGenericEntry extends AgyEntryBase {
   type: "GENERIC";
+  toolCallId?: string;
   content?: string;
   error?: string;
   media?: readonly AgyMediaRef[];
@@ -114,6 +116,24 @@ export function asCount(value: unknown): number | undefined {
   return undefined;
 }
 
+function asToolId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseToolCallId(obj: Record<string, unknown> | undefined, allowBareId: boolean): string | undefined {
+  if (!obj) return undefined;
+  return (
+    asToolId(obj.tool_call_id) ??
+    asToolId(obj.call_id) ??
+    (allowBareId ? asToolId(obj.id) : undefined) ??
+    asToolId(obj.toolCallId) ??
+    asToolId(obj.tool_use_id) ??
+    asToolId(obj.tool_id)
+  );
+}
+
 function parseToolCalls(raw: unknown): AgyToolCall[] {
   if (!Array.isArray(raw)) return [];
   const calls: AgyToolCall[] = [];
@@ -121,8 +141,9 @@ function parseToolCalls(raw: unknown): AgyToolCall[] {
     const obj = asRecord(item);
     const name = asNonEmptyString(obj?.name);
     if (!name) continue;
+    const id = parseToolCallId(obj, true);
     const args = asRecord(obj?.args) ?? {};
-    calls.push({ name, args });
+    calls.push({ ...(id ? { id } : {}), name, args });
   }
   return calls;
 }
@@ -144,7 +165,7 @@ function parseMedia(raw: unknown): AgyMediaRef[] | undefined {
  * Parse Antigravity JSONL lines into typed entries.
  * - Malformed, blank, or partial trailing lines are skipped by `parseJsonlRecords`.
  * - `SYSTEM_MESSAGE` entries are filtered out so internal envelopes never leak into chat timelines
- *   or disrupt strict FIFO `PLANNER_RESPONSE` <-> `GENERIC` pairing.
+ *   or disrupt `PLANNER_RESPONSE` <-> `GENERIC` pairing.
  */
 export function parseAgyEntries(lines: readonly string[]): AgyEntry[] {
   const records = parseJsonlRecords(lines);
@@ -182,9 +203,11 @@ export function parseAgyEntries(lines: readonly string[]): AgyEntry[] {
         break;
       }
       case "GENERIC": {
+        const toolCallId = parseToolCallId(value, false);
         entries.push({
           ...base,
           type: "GENERIC",
+          ...(toolCallId ? { toolCallId } : {}),
           content: typeof value.content === "string" ? value.content : undefined,
           error: asNonEmptyString(value.error),
           media: parseMedia(value.media),
@@ -205,6 +228,62 @@ export function parseAgyEntries(lines: readonly string[]): AgyEntry[] {
   return entries;
 }
 
+interface PendingAgyCall<T> {
+  id?: string;
+  value: T;
+}
+
+/**
+ * Matches pending `PLANNER_RESPONSE` tool calls to `GENERIC` tool results.
+ *
+ * Matching precedence:
+ * - When the `GENERIC` result carries a tool call ID:
+ *   1. Match the earliest pending call with that exact ID (deterministic FIFO for duplicate IDs).
+ *   2. Otherwise, if any pending call lacks an ID (ID missing on call side), fall back to the
+ *      earliest untagged pending call.
+ *   3. Otherwise return `undefined` without disturbing pending calls tagged with other explicit IDs.
+ * - When the `GENERIC` result has no tool call ID:
+ *   1. Prefer the earliest untagged pending call so ID-tagged siblings stay matchable by ID.
+ *   2. Otherwise fall back to FIFO across remaining pending calls (ID missing on result side).
+ */
+export class PendingAgyToolQueue<T> {
+  private readonly pending: PendingAgyCall<T>[] = [];
+
+  get size(): number {
+    return this.pending.length;
+  }
+
+  push(value: T, id?: string): void {
+    this.pending.push({ id, value });
+  }
+
+  clear(): void {
+    this.pending.length = 0;
+  }
+
+  take(resultId?: string): T | undefined {
+    if (this.pending.length === 0) return undefined;
+
+    if (resultId !== undefined) {
+      const exactIdx = this.pending.findIndex((item) => item.id === resultId);
+      if (exactIdx !== -1) {
+        return this.pending.splice(exactIdx, 1)[0]?.value;
+      }
+      const untaggedIdx = this.pending.findIndex((item) => item.id === undefined);
+      if (untaggedIdx !== -1) {
+        return this.pending.splice(untaggedIdx, 1)[0]?.value;
+      }
+      return undefined;
+    }
+
+    const untaggedIdx = this.pending.findIndex((item) => item.id === undefined);
+    if (untaggedIdx !== -1) {
+      return this.pending.splice(untaggedIdx, 1)[0]?.value;
+    }
+    return this.pending.shift()?.value;
+  }
+}
+
 /**
  * Antigravity tools that immediately park/end the agent's turn once their `GENERIC` result is `DONE`,
  * without emitting a trailing text-only `PLANNER_RESPONSE`.
@@ -217,11 +296,10 @@ const TERMINAL_WAIT_TOOLS = new Set(["swarm_wait"]);
  * `SYSTEM_MESSAGE` has already been removed by `parseAgyEntries`.
  * - `USER_INPUT` opens a turn (`working`).
  * - `PLANNER_RESPONSE` with `toolCalls.length > 0` keeps the turn `working` and queues `N` expected
- *   `GENERIC` tool results (by tool name, in strict FIFO order).
- * - `GENERIC` dequeues one expected tool result: if it completes a terminal wait/park tool (e.g.
- *   `swarm_wait` with `status === "DONE"` and no remaining pending tools), the turn settles to
- *   `idle` + `completed`; otherwise the turn stays `working` while awaiting remaining tool results
- *   or the follow-up `PLANNER_RESPONSE`.
+ *   `GENERIC` tool results (matched by tool call ID when present, with FIFO fallback when IDs are absent).
+ * - `GENERIC` resolves one expected tool result: if a terminal wait/park tool (e.g. `swarm_wait`)
+ *   completed cleanly in the batch and no pending tools remain, the turn settles to `idle` + `completed`;
+ *   otherwise the turn stays `working` while awaiting remaining tool results or the follow-up `PLANNER_RESPONSE`.
  * - `PLANNER_RESPONSE` with no tool calls settles the turn (`idle` + `completed`, or `idle` + `error`
  *   if `error` is present or `status === "ERROR"`).
  * - `ERROR_MESSAGE` settles the turn with `idle` + `lastTurnEnd: "error"`.
@@ -234,13 +312,15 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
   let turnState: TranscriptSnapshot["turnState"] = "idle";
   let lastTurnEnd: NativeTurnEnd | undefined;
   let lastTurnEndId: string | undefined;
-  const pendingToolNames: string[] = [];
+  const pendingTools = new PendingAgyToolQueue<string>();
+  let completedTerminalWaitInBatch = false;
 
   for (const entry of entries) {
     const stepId = String(entry.stepIndex);
     switch (entry.type) {
       case "USER_INPUT": {
-        pendingToolNames.length = 0;
+        pendingTools.clear();
+        completedTerminalWaitInBatch = false;
         turnState = "working";
         lastTurnEnd = undefined;
         lastTurnEndId = undefined;
@@ -265,12 +345,14 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
         }
 
         if (entry.toolCalls.length > 0) {
-          for (const call of entry.toolCalls) pendingToolNames.push(call.name);
+          completedTerminalWaitInBatch = false;
+          for (const call of entry.toolCalls) pendingTools.push(call.name, call.id);
           turnState = "working";
           lastTurnEnd = undefined;
           lastTurnEndId = undefined;
         } else if (entry.error || entry.status === "ERROR") {
-          pendingToolNames.length = 0;
+          pendingTools.clear();
+          completedTerminalWaitInBatch = false;
           turnState = "idle";
           lastTurnEnd = "error";
           lastTurnEndId = stepId;
@@ -279,7 +361,8 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
           lastTurnEnd = undefined;
           lastTurnEndId = undefined;
         } else if (entry.status === "DONE") {
-          pendingToolNames.length = 0;
+          pendingTools.clear();
+          completedTerminalWaitInBatch = false;
           turnState = "idle";
           lastTurnEnd = "completed";
           lastTurnEndId = stepId;
@@ -291,18 +374,18 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
         break;
       }
       case "GENERIC": {
-        const completedTool = pendingToolNames.shift();
-        if (
-          completedTool !== undefined &&
-          TERMINAL_WAIT_TOOLS.has(completedTool) &&
-          entry.status === "DONE" &&
-          !entry.error &&
-          pendingToolNames.length === 0
-        ) {
+        const completedTool = pendingTools.take(entry.toolCallId);
+        const isCleanDone = entry.status === "DONE" && !entry.error;
+        if (completedTool !== undefined && TERMINAL_WAIT_TOOLS.has(completedTool) && isCleanDone) {
+          completedTerminalWaitInBatch = true;
+        }
+        if (completedTool !== undefined && completedTerminalWaitInBatch && isCleanDone && pendingTools.size === 0) {
+          completedTerminalWaitInBatch = false;
           turnState = "idle";
           lastTurnEnd = "completed";
           lastTurnEndId = stepId;
         } else {
+          if (pendingTools.size === 0) completedTerminalWaitInBatch = false;
           turnState = "working";
           lastTurnEnd = undefined;
           lastTurnEndId = undefined;
@@ -310,7 +393,8 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
         break;
       }
       case "ERROR_MESSAGE": {
-        pendingToolNames.length = 0;
+        pendingTools.clear();
+        completedTerminalWaitInBatch = false;
         turnState = "idle";
         lastTurnEnd = "error";
         lastTurnEndId = stepId;
@@ -319,7 +403,7 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
     }
   }
 
-  if (pendingToolNames.length > 0) {
+  if (pendingTools.size > 0) {
     turnState = "working";
     lastTurnEnd = undefined;
     lastTurnEndId = undefined;

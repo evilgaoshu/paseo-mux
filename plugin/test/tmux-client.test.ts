@@ -279,7 +279,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       args: ["resume", "sess'id"],
     });
     const launchCmdCall = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
-    expect(launchCmdCall?.[5]).toBe("PASEO_MUX_TMUX_PANE='%2' 'codex' 'resume' 'sess'\\''id'");
+    expect(launchCmdCall?.[5]).toBe("env 'PASEO_MUX_TMUX_PANE=%2' 'codex' 'resume' 'sess'\\''id'");
 
     // Read pane strips ANSI by default
     const read = PaneReadResultSchema.parse(
@@ -289,7 +289,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
 
     // Key translation
     await client.request("pane.send_keys", { pane_id: "tmux:%2", keys: ["esc", "ctrl+c", "shift+tab", "enter"] });
-    expect(calls.at(-1)).toEqual(["send-keys", "-t", "%2", "Escape", "C-c", "BTab", "Enter"]);
+    expect(calls.at(-1)).toEqual(["send-keys", "-t", "%2", "--", "Escape", "C-c", "BTab", "Enter"]);
   });
 
   it("reads/writes/clears hook store and install-tmux-hooks supports dry-run, install, idempotency, and uninstall", async () => {
@@ -805,5 +805,62 @@ describe("TmuxClient (mocked tmux runner)", () => {
     // `$COLUMNS` must not be able to cut the args column (and with it a resume id) short.
     expect(psCalls.length).toBeGreaterThan(0);
     for (const args of psCalls) expect(args).toContain("-ww");
+  });
+
+  it("prefixes tmux send-keys with -- so keys starting with - are not parsed as flags (#23 A1)", async () => {
+    const calls: string[][] = [];
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "dash-key-hooks"), home: dir, env: {} },
+      execTmux: async (args) => {
+        calls.push([...args]);
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    await client.request("pane.send_keys", { pane_id: "tmux:%7", keys: ["-l", "-x"] });
+    expect(calls).toEqual([["send-keys", "-t", "%7", "--", "-l", "-x"]]);
+  });
+
+  it("uses env with whole-token quoted assignment in startAgent for non-POSIX shells (fish, nu, csh, tcsh, pwsh) (#23 A1)", async () => {
+    for (const shell of ["fish", "nu", "csh", "tcsh", "pwsh"]) {
+      const calls: string[][] = [];
+      const client = createTmuxClient({
+        hookStore: { stateDir: join(dir, `shell-${shell}-hooks`), home: dir, env: {} },
+        execTmux: async (args) => {
+          calls.push([...args]);
+          if (args[0] === "list-panes") {
+            return {
+              stdout: [`%4`, `$0`, `paseo`, `@1`, shell, `0`, `1`, `/repo`, `400`, `/dev/pts/4`, shell, shell].join(SEP) + "\n",
+              stderr: "",
+            };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async (seed) => ({
+          pane_id: seed.paneId,
+          shell_pid: 400,
+          foreground_process_group_id: 400,
+          tty: seed.paneTty,
+          foreground_processes: [{ pid: 400, name: shell, argv0: shell, argv: [shell], cmdline: shell, cwd: "/repo" }],
+        }),
+      });
+
+      await client.request("agent.start", {
+        name: `claude-${shell}`,
+        kind: "claude",
+        pane_id: "tmux:%4",
+        args: ["--resume", "sess-123"],
+      });
+
+      const launchCmdCall = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
+      expect(launchCmdCall).toEqual([
+        "send-keys",
+        "-l",
+        "-t",
+        "%4",
+        "--",
+        "env 'PASEO_MUX_TMUX_PANE=%4' 'claude' '--resume' 'sess-123'",
+      ]);
+    }
   });
 });

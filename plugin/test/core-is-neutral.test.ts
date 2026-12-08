@@ -1,7 +1,8 @@
 import { registerSocketRpcs } from "./support/socket-backend.js";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
@@ -295,6 +296,88 @@ describe("neutral core", () => {
         hits,
         `${file} must not contain adapter-specific string literals: ${hits.map((h) => `L${h.line}:${JSON.stringify(h.text)}`).join(", ")}`,
       ).toEqual([]);
+    }
+  });
+
+  it("backend drivers and shared backend modules never import harness/* or cross-import other drivers (#25 F)", async () => {
+    const pluginRoot = fileURLToPath(new URL("..", import.meta.url));
+    const serverDir = join(pluginRoot, "server");
+
+    async function listTsFiles(dir: string): Promise<string[]> {
+      const entries = await readdir(dir, { withFileTypes: true });
+      const files: string[] = [];
+      for (const entry of entries) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...(await listTsFiles(full)));
+        } else if (entry.name.endsWith(".ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    }
+
+    // `from "x"` (import/export), `import("x")`, side-effect `import "x"`, and `require("x")`.
+    const importSpecifiers = (source: string): string[] => {
+      const specs: string[] = [];
+      for (const match of source.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*|^\s*import\s+|\brequire\s*\(\s*)["']([^"']+)["']/gm)) {
+        if (match[1]) specs.push(match[1]);
+      }
+      return specs;
+    };
+    expect(importSpecifiers('import "../harness/registry.js";\nexport * from "./a.js";\nconst m = require("./b.js");')).toEqual([
+      "../harness/registry.js",
+      "./a.js",
+      "./b.js",
+    ]);
+    const harnessDir = join(serverDir, "harness");
+    const resolveRelative = (from: string, spec: string): string | null => {
+      if (!spec.startsWith(".")) return null;
+      const target = join(dirname(from), spec).replace(/\.js$/, "");
+      for (const candidate of [`${target}.ts`, `${target}.tsx`, join(target, "index.ts")]) {
+        if (existsSync(candidate)) return candidate;
+      }
+      return null;
+    };
+    const specCache = new Map<string, string[]>();
+    const specsOf = async (path: string): Promise<string[]> => {
+      let specs = specCache.get(path);
+      if (!specs) specCache.set(path, (specs = importSpecifiers(await readFile(path, "utf8"))));
+      return specs;
+    };
+
+    const backendDirs = ["backend", "herdr-core", "rex", "tmux"] as const;
+    for (const dirName of backendDirs) {
+      const files = await listTsFiles(join(serverDir, dirName));
+      expect(files.length, `expected .ts files under server/${dirName}`).toBeGreaterThan(0);
+      for (const file of files) {
+        const source = await readFile(file, "utf8");
+        for (const spec of importSpecifiers(source)) {
+          expect(spec, `${file} must never import from harness/* (found "${spec}")`).not.toMatch(/(?:^|\/)harness(?:\/|$)/);
+          if (dirName !== "backend") {
+            for (const otherDriver of ["herdr-core", "rex", "tmux"] as const) {
+              if (otherDriver === dirName) continue;
+              expect(
+                spec,
+                `${file} must never cross-import driver "${otherDriver}" (found "${spec}")`,
+              ).not.toMatch(new RegExp(`(?:^|/)${otherDriver}(?:/|$)`));
+            }
+          }
+        }
+        // Transitively, too: a backend file must not reach harness/* through a neutral module (e.g. server/*.ts).
+        const seen = new Set<string>([file]);
+        const queue = [file];
+        while (queue.length > 0) {
+          const current = queue.shift()!;
+          for (const spec of await specsOf(current)) {
+            const next = resolveRelative(current, spec);
+            if (!next || seen.has(next)) continue;
+            expect(next.startsWith(`${harnessDir}/`), `${file} reaches harness/* transitively via ${current} -> "${spec}"`).toBe(false);
+            seen.add(next);
+            queue.push(next);
+          }
+        }
+      }
     }
   });
 

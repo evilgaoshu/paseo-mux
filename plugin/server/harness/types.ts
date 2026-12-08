@@ -1,4 +1,5 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import type { AgentPidSessionContext } from "../backend/agent-probes.js";
 import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
@@ -300,6 +301,12 @@ export interface HarnessAdapter {
   readonly icon?: string;
   /** The backend `agent` values this adapter claims for new work; "any" = the fallback adapter. */
   readonly nativeKinds: readonly string[] | "any";
+  /** Optional: extra OSC/status app names (e.g. `"claude-code"`, `"antigravity-cli"`) normalized to this adapter's native kind. */
+  readonly appHints?: readonly string[];
+  /** Optional: local Layer-3 PID-to-session-ID reader injected into backend drivers via `AgentProbeTable`. */
+  readPidSessionId?(pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
+  /** Optional: which foreground PID from `PaneProcessInfo` to pass to `readPidSessionId` (`"pgrp-first"` default, or `"fg-first"`). */
+  readonly pidSessionStrategy?: "pgrp-first" | "fg-first";
   /** The backend integration this adapter requires; null = no integration required. */
   readonly muxIntegration: string | null;
   /** Launch description; absent = import/bind only. */

@@ -3,10 +3,15 @@ import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { isAgyProcess } from "../harness/agy/adapter.js";
-import { isClaudeProcess } from "../harness/claude/adapter.js";
-import { isCodexProcess } from "../harness/codex/adapter.js";
-import { isPiProcess } from "../harness/pi/adapter.js";
+import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { listHookIntegrations } from "../backend/hook-store.js";
+import {
+  mapAgentExecutable,
+  posixQuote,
+  rollupStatus,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor, type SubscriptionEventEnvelope } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -26,9 +31,7 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { stripAnsi } from "../tmux/detect.js";
 import { isShellForeground } from "../shell.js";
-import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
   hcAttachArgs,
   hcAttachCommand,
@@ -64,6 +67,13 @@ const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
 /** Default TTL (ms) for caching `HerdrCoreClient` snapshots and serving `pane.process_info({ cached: true })`. */
 export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
+/**
+ * Default maximum bytes buffered for a single `herdr-core` line/frame stream before disconnecting cleanly.
+ * Matches Rex's capture limit: a 2000-line `terminal.read` with JSON-escaped ANSI can exceed 4 MiB.
+ */
+export const DEFAULT_HC_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+/** Default maximum queued lines in a `herdr-core` event subscription before disconnecting to resync cleanly. */
+export const DEFAULT_HC_MAX_EVENT_QUEUE = 1024;
 const DEFAULT_SPACE_ID = "default";
 const DEFAULT_TAB_ID = "main";
 const DEFAULT_ATTACH_COLS = 200;
@@ -90,10 +100,6 @@ export function encodeHcFrame(channel: number, kind: number, payload: Uint8Array
     buf.set(payload, 9);
   }
   return buf;
-}
-
-function sanitizeBracketedPasteText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
 }
 
 const RAW_HC_HASH_RE = /^(?:sp|tb)[0-9a-f]{12,}$/i;
@@ -171,6 +177,12 @@ export interface HerdrCoreClientOptions {
   /** Subscription reconnect timing overrides (for tests). */
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+  /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
+  probes?: AgentProbeTable;
+  /** Maximum bytes buffered in socket stream/frame readers before failing or reconnecting (default 16 MiB). */
+  maxBufferBytes?: number;
+  /** Maximum queued lines in an event subscription before disconnecting and reconnecting (default 1024). */
+  maxEventQueue?: number;
 }
 
 interface HerdrCoreSnapshot {
@@ -240,6 +252,46 @@ interface JsonRpcResponse {
   params?: Record<string, unknown>;
 }
 
+const IDEMPOTENT_RPC_METHODS = new Set([
+  "server.status",
+  "terminal.list",
+  "terminal.get",
+  "terminal.read",
+  "doc.get",
+]);
+
+class RpcTransportError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "RpcTransportError";
+  }
+}
+
+interface PendingRpc {
+  id: number;
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
+  cleanup: () => void;
+}
+
+interface PersistentRpcConn {
+  socket: Socket;
+  buffer: string;
+  /** UTF-8 byte length of the unterminated tail held in `buffer` (capped at maxBufferBytes). */
+  bufferBytes: number;
+  ready: Promise<void>;
+  isReady: boolean;
+  closed: boolean;
+  /** Set after a request timed out while others were in flight: no new requests; closed once drained. */
+  retiring: boolean;
+  nextId: number;
+  completedCount: number;
+  waiters: number;
+  pending: Map<number, PendingRpc>;
+  failAll: (err: unknown) => void;
+}
+
 function expandHomePrefix(value: string, home: string): string {
   return value.startsWith("~/") ? join(home, value.slice(2)) : value;
 }
@@ -302,28 +354,12 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
-/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical the backend/paseo-mux agent kinds. */
-export function mapHcAppToAgentKind(app: string | null | undefined): string | null {
-  if (!app) return null;
-  switch (app.trim().toLowerCase()) {
-    case "antigravity":
-    case "antigravity-cli":
-    case "agy":
-      return "agy";
-    case "claude-code":
-    case "claude":
-      return "claude";
-    case "codex":
-      return "codex";
-    case "pi":
-      return "pi";
-    case "opencode":
-      return "opencode";
-    case "omp":
-      return "omp";
-    default:
-      return app.trim().toLowerCase() || null;
-  }
+/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical backend/paseo-mux agent kinds. */
+export function mapHcAppToAgentKind(
+  app: string | null | undefined,
+  probes: AgentProbeTable = getDefaultAgentProbes(),
+): string | null {
+  return probes.mapAppHint(app);
 }
 
 /** Map `herdr-core` status word (`idle|working|done|blocked|error`) to the backend `AgentStatus`. */
@@ -365,14 +401,10 @@ function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProcessInfo
   };
 }
 
-function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo): string | null {
-  const fromApp = mapHcAppToAgentKind(term.status?.app);
+function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo, probes: AgentProbeTable): string | null {
+  const fromApp = probes.mapAppHint(term.status?.app);
   if (fromApp) return fromApp;
-  if (isAgyProcess(proc)) return "agy";
-  if (isClaudeProcess(proc)) return "claude";
-  if (isCodexProcess(proc)) return "codex";
-  if (isPiProcess(proc)) return "pi";
-  return null;
+  return probes.detectFromProcess(proc);
 }
 
 function mapKeyNameForHc(key: string): string {
@@ -403,37 +435,6 @@ function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: s
       return new BackendError("invalid_params", message);
     default:
       return new BackendError(kind, message);
-  }
-}
-
-function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function mapAgentExecutable(kind: string, args: readonly string[]): string[] {
-  switch (kind) {
-    case "claude":
-      return ["claude", ...args];
-    case "codex": {
-      // Per `hc --skill`: Codex must run with `--no-daemon` so commands execute inside the hc terminal.
-      const hasNoDaemon = args.includes("--no-daemon");
-      return hasNoDaemon ? ["codex", ...args] : ["codex", "--no-daemon", ...args];
-    }
-    case "agy":
-      return ["agy", ...args];
-    case "pi":
-      return ["pi", ...args];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported herdr-core agent kind: ${kind}`);
   }
 }
 
@@ -477,12 +478,16 @@ export class HerdrCoreClient implements PaneBackend {
   private readonly now: () => number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly explicitProbes?: AgentProbeTable;
+  private readonly maxBufferBytes: number;
+  private readonly maxEventQueue: number;
   private readonly revisionByAddr = new Map<string, number>();
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private disposed = false;
   private readonly disposeController = new AbortController();
   private readonly activeSubscriptions = new Set<() => void>();
   private readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
+  private rpcConn: PersistentRpcConn | null = null;
   private snapshotCache: HerdrCoreSnapshot | null = null;
   private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
   private spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
@@ -506,30 +511,52 @@ export class HerdrCoreClient implements PaneBackend {
       hookStateDir: options.hookStateDir,
       hcStateDir: options.stateDir,
       session: options.session,
+      probes: options.probes,
     };
+    this.explicitProbes = options.probes;
     this.resolveTty = options.resolveTty ?? defaultResolveTty;
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS);
     this.now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.maxBufferBytes = Math.max(1, options.maxBufferBytes ?? DEFAULT_HC_MAX_BUFFER_BYTES);
+    this.maxEventQueue = Math.max(1, options.maxEventQueue ?? DEFAULT_HC_MAX_EVENT_QUEUE);
+  }
+
+  private getProbes(): AgentProbeTable {
+    return this.explicitProbes ?? getDefaultAgentProbes();
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
   }
 
-  /** Close all active subscriptions and abort any in-flight socket requests. Idempotent. */
+  /** Close all active subscriptions, the persistent RPC socket, and abort any in-flight requests. Idempotent. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.disposeController.abort(new BackendError("aborted", "herdr-core client disposed"));
+    const disposeError = new BackendError("aborted", "herdr-core client disposed");
+    this.disposeController.abort(disposeError);
+    if (this.rpcConn) {
+      const conn = this.rpcConn;
+      this.rpcConn = null;
+      conn.failAll(disposeError);
+    }
     for (const close of [...this.activeSubscriptions]) {
       close();
     }
     this.activeSubscriptions.clear();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
     this.invalidateSnapshotCache();
+    this.revisionByAddr.clear();
+    this.pendingLaunches.clear();
     this.lastTtyByAddr.clear();
+  }
+
+  private pruneAddress(addr: string): void {
+    this.revisionByAddr.delete(addr);
+    this.pendingLaunches.delete(addr);
+    this.lastTtyByAddr.delete(addr);
   }
 
   private invalidateSnapshotCache(): void {
@@ -629,16 +656,13 @@ export class HerdrCoreClient implements PaneBackend {
 
   /** Report status of installed lightweight session hooks (`herdr-core` natively reports OSC 7501 status). */
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
-    const hooks = await listTmuxHookIntegrations({
+    const integrations = await listHookIntegrations("herdr-core", {
       home: this.sessionResolveOpts.home,
       env: this.sessionResolveOpts.env,
     });
     return {
       type: "integration_list",
-      integrations: hooks.map((item) => ({
-        ...item,
-        label: item.label.replace("(tmux hook)", "(herdr-core)"),
-      })),
+      integrations,
     };
   }
 
@@ -738,6 +762,7 @@ export class HerdrCoreClient implements PaneBackend {
       await this.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
         () => undefined,
       );
+      this.pruneAddress(term.address);
     }
     this.invalidateSnapshotCache();
     return { type: "ok" };
@@ -838,6 +863,7 @@ export class HerdrCoreClient implements PaneBackend {
       await this.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
         () => undefined,
       );
+      this.pruneAddress(term.address);
     }
     this.invalidateSnapshotCache();
     return { type: "ok" };
@@ -950,7 +976,7 @@ export class HerdrCoreClient implements PaneBackend {
     signal?: AbortSignal,
   ): Promise<void> {
     const effective = this.effectiveSignal(signal);
-    const safeText = sanitizeBracketedPasteText(text);
+    const safeText = sanitizeBracketedText(text);
     if (!safeText) return;
     const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
     const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
@@ -993,6 +1019,16 @@ export class HerdrCoreClient implements PaneBackend {
           const channel = rxBuf.readUInt32LE(0);
           const kind = rxBuf.readUInt8(4);
           const len = rxBuf.readUInt32LE(5);
+          if (9 + len > this.maxBufferBytes) {
+            rxBuf = Buffer.alloc(0);
+            finish(
+              new BackendError(
+                "hc_frame_too_large",
+                `herdr-core frame payload length (${len} bytes) exceeded limit (${this.maxBufferBytes} bytes)`,
+              ),
+            );
+            return;
+          }
           if (rxBuf.length < 9 + len) return;
           const payload = rxBuf.subarray(9, 9 + len);
           rxBuf = rxBuf.subarray(9 + len);
@@ -1045,6 +1081,12 @@ export class HerdrCoreClient implements PaneBackend {
       });
 
       sock.on("data", (chunk: Buffer) => {
+        if (settled || closingCleanly) return;
+        if (rxBuf.length + chunk.length > this.maxBufferBytes) {
+          rxBuf = Buffer.alloc(0);
+          finish(new BackendError("hc_buffer_overflow", `herdr-core framed stream exceeded ${this.maxBufferBytes} bytes`));
+          return;
+        }
         rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
         if (!framed) {
           const nl = rxBuf.indexOf(0x0a);
@@ -1148,7 +1190,10 @@ export class HerdrCoreClient implements PaneBackend {
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
-    const argv = mapAgentExecutable(params.kind, extraArgs);
+    const argv = mapAgentExecutable(params.kind, extraArgs, {
+      backendLabel: "herdr-core",
+      codexNoDaemon: true,
+    });
 
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell terminal so the shell inherits the user's login PATH and no duplicate orphan terminal is created.
@@ -1165,7 +1210,7 @@ export class HerdrCoreClient implements PaneBackend {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
-      if (detectHcAgentKind(term, proc) !== null || !isShellForeground(proc)) {
+      if (detectHcAgentKind(term, proc, this.getProbes()) !== null || !isShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
       }
 
@@ -1193,7 +1238,7 @@ export class HerdrCoreClient implements PaneBackend {
         options.signal,
       );
 
-      this.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: Date.now() });
+      this.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: this.now() });
       this.invalidateSnapshotCache();
       const paneId = toHcPaneId(addr);
       const agent: AgentInfo = {
@@ -1250,7 +1295,7 @@ export class HerdrCoreClient implements PaneBackend {
       this.pendingLaunches.set(term.address, {
         name: params.name ?? term.name ?? `${params.kind}-${term.address}`,
         kind: params.kind,
-        startedAt: Date.now(),
+        startedAt: this.now(),
       });
     }
     this.invalidateSnapshotCache();
@@ -1413,19 +1458,76 @@ export class HerdrCoreClient implements PaneBackend {
               const s = connect({ path: self.socketPath });
               activeSocket = s;
               let settled = false;
+              let streamFailed = false;
               let buf = "";
+              let bufBytes = 0;
+              const failStream = (err: Error) => {
+                if (streamFailed) return;
+                streamFailed = true;
+                buf = "";
+                bufBytes = 0;
+                queue.length = 0;
+                s.destroy();
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                } else {
+                  pushItem({ error: err });
+                }
+              };
               s.setEncoding("utf8");
               s.on("data", (chunk: string) => {
-                buf += chunk;
-                let nl = buf.indexOf("\n");
-                while (nl !== -1) {
-                  const line = buf.slice(0, nl);
-                  buf = buf.slice(nl + 1);
-                  if (line.trim()) pushItem({ line });
-                  nl = buf.indexOf("\n");
+                if (streamFailed) return;
+                let offset = 0;
+                while (offset < chunk.length) {
+                  const nl = chunk.indexOf("\n", offset);
+                  if (nl === -1) {
+                    const tail = chunk.slice(offset);
+                    const tailBytes = Buffer.byteLength(tail, "utf8");
+                    if (bufBytes + tailBytes > self.maxBufferBytes) {
+                      failStream(
+                        new BackendError(
+                          "hc_buffer_overflow",
+                          `herdr-core subscription line exceeded ${self.maxBufferBytes} bytes`,
+                        ),
+                      );
+                      return;
+                    }
+                    buf += tail;
+                    bufBytes += tailBytes;
+                    return;
+                  }
+                  const part = chunk.slice(offset, nl);
+                  offset = nl + 1;
+                  const partBytes = Buffer.byteLength(part, "utf8");
+                  if (bufBytes + partBytes > self.maxBufferBytes) {
+                    failStream(
+                      new BackendError(
+                        "hc_buffer_overflow",
+                        `herdr-core subscription line exceeded ${self.maxBufferBytes} bytes`,
+                      ),
+                    );
+                    return;
+                  }
+                  const line = buf + part;
+                  buf = "";
+                  bufBytes = 0;
+                  if (line.trim()) {
+                    if (queue.length >= self.maxEventQueue) {
+                      failStream(
+                        new BackendError(
+                          "hc_queue_overflow",
+                          `herdr-core subscription queue exceeded ${self.maxEventQueue} items`,
+                        ),
+                      );
+                      return;
+                    }
+                    pushItem({ line });
+                  }
                 }
               });
               s.on("error", (err) => {
+                if (streamFailed) return;
                 if (!settled) {
                   settled = true;
                   reject(err);
@@ -1434,6 +1536,7 @@ export class HerdrCoreClient implements PaneBackend {
                 }
               });
               s.on("close", () => {
+                if (streamFailed) return;
                 if (!settled) {
                   settled = true;
                   reject(new BackendError("aborted", "herdr-core socket closed before connect"));
@@ -1552,7 +1655,8 @@ export class HerdrCoreClient implements PaneBackend {
 
     if (kind === "finished" || kind === "removed" || kind === "lost") {
       knownTerminals.delete(addr);
-      const prevKind = prev ? mapHcAppToAgentKind(prev.status?.app) : null;
+      this.pruneAddress(addr);
+      const prevKind = prev ? this.getProbes().mapAppHint(prev.status?.app) : null;
       const spaceId = prev?.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID;
       return prevKind
         ? [
@@ -1588,7 +1692,7 @@ export class HerdrCoreClient implements PaneBackend {
     knownTerminals.set(addr, nextTerm);
 
     const mapped = await this.mapTerminal(nextTerm);
-    const prevKind = prev ? mapHcAppToAgentKind(prev.status?.app) : null;
+    const prevKind = prev ? this.getProbes().mapAppHint(prev.status?.app) : null;
     const prevStatus = mapHcStatusState(prev?.status);
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;
@@ -1674,10 +1778,22 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<HerdrCoreSnapshot> {
+    const generation = this.snapshotGeneration;
     const terminals = await this.fetchLiveTerminals(options);
     const liveAddrs = new Set(terminals.map((t) => t.address));
+    const nowMs = this.now();
     for (const key of this.lastTtyByAddr.keys()) {
       if (!liveAddrs.has(key)) this.lastTtyByAddr.delete(key);
+    }
+    if (this.snapshotGeneration === generation) {
+      for (const key of this.revisionByAddr.keys()) {
+        if (!liveAddrs.has(key)) this.revisionByAddr.delete(key);
+      }
+      for (const [key, entry] of this.pendingLaunches) {
+        if (!liveAddrs.has(key) || nowMs - entry.startedAt >= 60_000) {
+          this.pendingLaunches.delete(key);
+        }
+      }
     }
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
@@ -1716,7 +1832,8 @@ export class HerdrCoreClient implements PaneBackend {
     const tabId = toHcTabId(spaceId, tabRawId);
 
     const proc = buildProcessInfo(term, null);
-    const agentKind = detectHcAgentKind(term, proc);
+    const probes = this.getProbes();
+    const agentKind = detectHcAgentKind(term, proc, probes);
     const status = mapHcStatusState(term.status);
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
     const completionSeq = (status === "idle" || status === "done") && turn > 0 ? turn : null;
@@ -1769,7 +1886,7 @@ export class HerdrCoreClient implements PaneBackend {
     }
     const rawPending = this.pendingLaunches.get(term.address);
     const pendingLaunch =
-      rawPending && Date.now() - rawPending.startedAt < 60_000
+      rawPending && this.now() - rawPending.startedAt < 60_000
         ? rawPending
         : (rawPending ? (this.pendingLaunches.delete(term.address), undefined) : undefined);
 
@@ -1883,83 +2000,296 @@ export class HerdrCoreClient implements PaneBackend {
     return raceAbort(created, options.signal);
   }
 
-  private rpcCall(
+  private updateRpcSocketRef(conn: PersistentRpcConn): void {
+    if (conn.closed || conn.socket.destroyed) return;
+    if (conn.retiring && conn.pending.size === 0 && conn.waiters === 0) {
+      conn.failAll(new RpcTransportError("herdr-core socket retired after a request timeout"));
+      return;
+    }
+    if (conn.isReady && conn.pending.size === 0 && conn.waiters === 0) {
+      conn.socket.unref();
+    } else {
+      conn.socket.ref();
+    }
+  }
+
+  private openRpcConn(): PersistentRpcConn {
+    const sock = connect({ path: this.socketPath });
+    sock.setEncoding("utf8");
+
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+    const ready = new Promise<void>((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+    ready.catch(() => undefined);
+
+    const conn: PersistentRpcConn = {
+      socket: sock,
+      buffer: "",
+      bufferBytes: 0,
+      ready,
+      isReady: false,
+      closed: false,
+      retiring: false,
+      nextId: 2,
+      completedCount: 0,
+      waiters: 0,
+      pending: new Map(),
+      failAll: (err: unknown) => {
+        if (conn.closed) return;
+        conn.closed = true;
+        if (this.rpcConn === conn) this.rpcConn = null;
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (!conn.isReady) rejectReady(error);
+        const inflight = [...conn.pending.values()];
+        conn.pending.clear();
+        for (const req of inflight) {
+          req.cleanup();
+          req.reject(error);
+        }
+        sock.destroy();
+      },
+    };
+
+    sock.on("error", (err) => {
+      conn.failAll(new RpcTransportError(err.message, { cause: err }));
+    });
+    sock.on("end", () => {
+      conn.failAll(new RpcTransportError("herdr-core socket closed without a response"));
+    });
+    sock.on("close", () => {
+      conn.failAll(new RpcTransportError("herdr-core socket closed without a response"));
+    });
+    sock.on("connect", () => {
+      if (conn.closed) return;
+      const helloLine = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } });
+      try {
+        sock.write(`${helloLine}\n`);
+      } catch (err) {
+        conn.failAll(new RpcTransportError(err instanceof Error ? err.message : String(err), { cause: err }));
+      }
+    });
+    sock.on("data", (chunk: string) => {
+      if (conn.closed) return;
+      const overflow = () =>
+        conn.failAll(new BackendError("hc_buffer_overflow", `herdr-core RPC response exceeded ${this.maxBufferBytes} bytes`));
+      const chunkHasNewline = chunk.includes("\n");
+      if (!chunkHasNewline) {
+        // Still inside one unterminated line: refuse to grow the buffer past the cap (drop the socket; the next
+        // request opens a fresh connection).
+        const chunkBytes = Buffer.byteLength(chunk, "utf8");
+        if (conn.bufferBytes + chunkBytes > this.maxBufferBytes) {
+          overflow();
+          return;
+        }
+        conn.buffer += chunk;
+        conn.bufferBytes += chunkBytes;
+        return;
+      }
+      if (conn.bufferBytes + Buffer.byteLength(chunk.slice(0, chunk.indexOf("\n")), "utf8") > this.maxBufferBytes) {
+        overflow();
+        return;
+      }
+      conn.buffer += chunk;
+      let nl = conn.buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = conn.buffer.slice(0, nl);
+        conn.buffer = conn.buffer.slice(nl + 1);
+        nl = conn.buffer.indexOf("\n");
+        if (!line.trim()) continue;
+        let msg: JsonRpcResponse;
+        try {
+          msg = JSON.parse(line) as JsonRpcResponse;
+        } catch {
+          conn.failAll(new Error(`herdr-core returned invalid JSON: ${line.slice(0, 200)}`));
+          return;
+        }
+        if (msg.id === 1 && !conn.isReady) {
+          if (msg.error) {
+            conn.failAll(mapHcRpcError(msg.error));
+            return;
+          }
+          conn.isReady = true;
+          resolveReady();
+          this.updateRpcSocketRef(conn);
+          continue;
+        }
+        if (typeof msg.id === "number") {
+          const req = conn.pending.get(msg.id);
+          if (!req) continue;
+          conn.pending.delete(msg.id);
+          conn.completedCount++;
+          req.cleanup();
+          this.updateRpcSocketRef(conn);
+          if (msg.error) req.reject(mapHcRpcError(msg.error));
+          else req.resolve(msg.result);
+        }
+      }
+      if (conn.closed) return;
+      // The remaining tail lies entirely within this chunk (it contained a newline).
+      conn.bufferBytes = Buffer.byteLength(conn.buffer, "utf8");
+      if (conn.bufferBytes > this.maxBufferBytes) overflow();
+    });
+
+    this.rpcConn = conn;
+    return conn;
+  }
+
+  private getOrOpenRpcConn(): { conn: PersistentRpcConn; reused: boolean } {
+    const existing = this.rpcConn;
+    if (existing && !existing.closed && !existing.retiring && !existing.socket.destroyed && existing.socket.writable) {
+      return { conn: existing, reused: existing.isReady || existing.completedCount > 0 };
+    }
+    if (existing && !existing.closed && !existing.retiring) {
+      existing.failAll(new RpcTransportError("herdr-core socket is no longer writable"));
+    }
+    return { conn: this.openRpcConn(), reused: false };
+  }
+
+  private rpcCallOnConn(
+    conn: PersistentRpcConn,
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
-    signal?: AbortSignal,
+    effective: AbortSignal,
   ): Promise<unknown> {
-    const effective = this.effectiveSignal(signal);
-    if (effective.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
+    if (effective.aborted) {
+      return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
+    }
+    if (conn.closed) {
+      return Promise.reject(new RpcTransportError("herdr-core socket closed without a response"));
+    }
+
     return new Promise<unknown>((resolve, reject) => {
-      const sock = connect({ path: this.socketPath });
-      let buffer = "";
       let settled = false;
+      let waitingReady = false;
+      let registeredId: number | null = null;
       let timer: NodeJS.Timeout | undefined;
 
       const cleanup = () => {
         clearTimeout(timer);
         effective.removeEventListener("abort", onAbort);
       };
-      const fail = (err: unknown) => {
+
+      const finishReject = (err: unknown, tearDownIfIdle = false, retireIfBusy = false) => {
         if (settled) return;
         settled = true;
         cleanup();
-        sock.destroy();
+        if (waitingReady) {
+          waitingReady = false;
+          conn.waiters = Math.max(0, conn.waiters - 1);
+        }
+        if (registeredId !== null) {
+          conn.pending.delete(registeredId);
+          registeredId = null;
+        }
+        if (tearDownIfIdle && conn.pending.size === 0 && conn.waiters === 0) {
+          conn.failAll(err);
+        } else {
+          if (retireIfBusy) {
+            // A timed-out request may mean the daemon is stuck on this connection. Keep the other in-flight requests
+            // (they may still be answered), but route new ones to a fresh socket instead of queueing them behind it.
+            conn.retiring = true;
+            if (this.rpcConn === conn) this.rpcConn = null;
+          }
+          this.updateRpcSocketRef(conn);
+        }
         reject(err);
       };
-      const onAbort = () => fail(new BackendError("aborted", "herdr-core request aborted"));
+
+      const onAbort = () => {
+        const tearDown = this.disposed || !conn.isReady;
+        finishReject(new BackendError("aborted", "herdr-core request aborted"), tearDown);
+      };
 
       timer = setTimeout(() => {
-        fail(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`));
+        finishReject(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`), true, true);
       }, timeoutMs);
       timer.unref?.();
       effective.addEventListener("abort", onAbort, { once: true });
 
-      sock.setEncoding("utf8");
-      sock.on("error", fail);
-      sock.on("close", () => {
-        if (!settled) fail(new Error("herdr-core socket closed without a response"));
-      });
-      sock.on("connect", () => {
-        const helloLine = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } });
-        const callLine = JSON.stringify({ jsonrpc: "2.0", id: 2, method, params });
-        sock.write(`${helloLine}\n${callLine}\n`);
-      });
-      sock.on("data", (chunk: string) => {
-        buffer += chunk;
-        let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          nl = buffer.indexOf("\n");
-          if (!line.trim()) continue;
-          let msg: JsonRpcResponse;
-          try {
-            msg = JSON.parse(line) as JsonRpcResponse;
-          } catch {
-            fail(new Error(`herdr-core returned invalid JSON: ${line.slice(0, 200)}`));
-            return;
-          }
-          if (msg.id === 1) {
-            if (msg.error) {
-              fail(mapHcRpcError(msg.error));
-              return;
-            }
-            continue;
-          }
-          if (msg.id === 2) {
+      const sendRequest = () => {
+        if (settled) return;
+        if (conn.closed || conn.socket.destroyed || !conn.socket.writable) {
+          finishReject(new RpcTransportError("herdr-core socket closed without a response"));
+          return;
+        }
+        const id = conn.nextId++;
+        registeredId = id;
+        conn.pending.set(id, {
+          id,
+          method,
+          resolve: (value) => {
             if (settled) return;
             settled = true;
-            cleanup();
-            sock.end();
-            if (msg.error) reject(mapHcRpcError(msg.error));
-            else resolve(msg.result);
-            return;
-          }
+            registeredId = null;
+            resolve(value);
+          },
+          reject: (err) => {
+            if (settled) return;
+            settled = true;
+            registeredId = null;
+            reject(err);
+          },
+          cleanup,
+        });
+        this.updateRpcSocketRef(conn);
+        const callLine = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+        try {
+          conn.socket.write(`${callLine}\n`);
+        } catch (err) {
+          conn.failAll(new RpcTransportError(err instanceof Error ? err.message : String(err), { cause: err }));
         }
-      });
+      };
+
+      if (conn.isReady) {
+        sendRequest();
+        return;
+      }
+
+      waitingReady = true;
+      conn.waiters++;
+      this.updateRpcSocketRef(conn);
+      conn.ready.then(
+        () => {
+          if (waitingReady) {
+            waitingReady = false;
+            conn.waiters = Math.max(0, conn.waiters - 1);
+          }
+          sendRequest();
+        },
+        (err) => {
+          finishReject(err);
+        },
+      );
     });
+  }
+
+  private async rpcCall(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const effective = this.effectiveSignal(signal);
+    if (effective.aborted) throw new BackendError("aborted", "herdr-core request aborted");
+    const { conn, reused } = this.getOrOpenRpcConn();
+    try {
+      return await this.rpcCallOnConn(conn, method, params, timeoutMs, effective);
+    } catch (err) {
+      const canRetry =
+        reused &&
+        !this.disposed &&
+        !effective.aborted &&
+        err instanceof RpcTransportError &&
+        conn.closed &&
+        IDEMPOTENT_RPC_METHODS.has(method);
+      if (!canRetry) throw err;
+      const { conn: fresh } = this.getOrOpenRpcConn();
+      return this.rpcCallOnConn(fresh, method, params, timeoutMs, effective);
+    }
   }
 }
 

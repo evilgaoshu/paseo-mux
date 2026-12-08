@@ -21,6 +21,7 @@ import {
   isValidClaudeSessionId,
   normalizeClaudeSessionPath,
   primaryClaudeSessionPath,
+  readClaudePidSessionId,
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
@@ -153,6 +154,9 @@ export const claudeAdapter: ClaudeAdapter = {
   label: "Claude Code",
   settingKey: "enableClaude",
   nativeKinds: ["claude"],
+  appHints: ["claude-code"],
+  readPidSessionId: (pid, ctx) => readClaudePidSessionId(pid, ctx),
+  pidSessionStrategy: "pgrp-first",
   muxIntegration: "claude",
   binding: "native-ref",
   sessionRefTiming: "lazy",
