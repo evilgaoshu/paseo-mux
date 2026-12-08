@@ -530,6 +530,9 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     const listener = vi.fn(() => { void reader.snapshot().catch(() => {}); });
     const unsubscribe = reader.subscribe(listener);
     try {
+      // macOS FSEvents can replay the fixture writes above once the directory watcher starts; let that land first.
+      if (process.platform === "darwin") await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+      listener.mockClear();
       for (let i = 0; i < 5; i++) {
         await vi.advanceTimersByTimeAsync(2_000);
         await settleIo();
