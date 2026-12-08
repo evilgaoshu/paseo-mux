@@ -30,18 +30,27 @@ export default function contribute(server: PluginServerContext) {
     return state.values;
   };
   const tmuxClient = createTmuxClient();
+  // A replaced or disabled client is retired, not disposed: an open chat pins the backend client it opened on and keeps
+  // using it after a settings change (P3.7A, see provider.ts), so disposing it would silently break that chat. A
+  // retired client's only long-lived resources are subscriptions owned by such chats (closed when the chat closes);
+  // once nothing references it, it is garbage collected. Whatever is still alive is disposed when the plugin stops.
+  const retiredClients = new Set<WeakRef<HerdrCoreClient | RexClient>>();
+  const retire = (client: HerdrCoreClient | RexClient) => {
+    for (const ref of retiredClients) if (!ref.deref()) retiredClients.delete(ref);
+    retiredClients.add(new WeakRef(client));
+  };
   let cachedHcKey: string | null = null;
   let cachedHcClient: HerdrCoreClient | null = null;
-  const disposeHc = () => {
+  const retireHc = () => {
     if (!cachedHcClient) return;
-    cachedHcClient.dispose();
+    retire(cachedHcClient);
     cachedHcClient = null;
     cachedHcKey = null;
   };
   const herdrCoreFor = (socketSetting: string): HerdrCoreClient => {
     const trimmed = socketSetting.trim();
     if (cachedHcClient && cachedHcKey === trimmed) return cachedHcClient;
-    disposeHc();
+    retireHc();
     cachedHcKey = trimmed;
     cachedHcClient = createHerdrCoreClient({
       ...(trimmed ? { socketPath: trimmed } : {}),
@@ -51,16 +60,16 @@ export default function contribute(server: PluginServerContext) {
   };
   let cachedRexKey: string | null = null;
   let cachedRexClient: RexClient | null = null;
-  const disposeRex = () => {
+  const retireRex = () => {
     if (!cachedRexClient) return;
-    cachedRexClient.dispose();
+    retire(cachedRexClient);
     cachedRexClient = null;
     cachedRexKey = null;
   };
   const rexFor = (rexBinSetting: string): RexClient => {
     const trimmed = rexBinSetting.trim();
     if (cachedRexClient && cachedRexKey === trimmed) return cachedRexClient;
-    disposeRex();
+    retireRex();
     cachedRexKey = trimmed;
     cachedRexClient = createRexClient({
       ...(trimmed ? { rexBin: trimmed } : {}),
@@ -70,8 +79,8 @@ export default function contribute(server: PluginServerContext) {
   };
   const readBackendSettings = async () => {
     const values = await readSettings();
-    if (values.backendMode !== "auto" && values.backendMode !== "herdr-core") disposeHc();
-    if (values.backendMode !== "auto" && values.backendMode !== "rex") disposeRex();
+    if (values.backendMode !== "auto" && values.backendMode !== "herdr-core") retireHc();
+    if (values.backendMode !== "auto" && values.backendMode !== "rex") retireRex();
     return {
       piEnabled: values.enablePi,
       backendMode: values.backendMode,
@@ -149,8 +158,10 @@ export default function contribute(server: PluginServerContext) {
   });
   return () => {
     stopRpcs();
-    disposeHc();
-    disposeRex();
+    retireHc();
+    retireRex();
+    for (const ref of retiredClients) ref.deref()?.dispose();
+    retiredClients.clear();
     tmuxClient.dispose();
     cachedComposite = null;
     if (!env.VITEST) cleanupHooksIfPluginRemoved({ env });
