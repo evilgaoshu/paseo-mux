@@ -32,9 +32,16 @@ export default function contribute(server: PluginServerContext) {
   const tmuxClient = createTmuxClient();
   let cachedHcKey: string | null = null;
   let cachedHcClient: HerdrCoreClient | null = null;
+  const disposeHc = () => {
+    if (!cachedHcClient) return;
+    cachedHcClient.dispose();
+    cachedHcClient = null;
+    cachedHcKey = null;
+  };
   const herdrCoreFor = (socketSetting: string): HerdrCoreClient => {
     const trimmed = socketSetting.trim();
     if (cachedHcClient && cachedHcKey === trimmed) return cachedHcClient;
+    disposeHc();
     cachedHcKey = trimmed;
     cachedHcClient = createHerdrCoreClient({
       ...(trimmed ? { socketPath: trimmed } : {}),
@@ -44,9 +51,16 @@ export default function contribute(server: PluginServerContext) {
   };
   let cachedRexKey: string | null = null;
   let cachedRexClient: RexClient | null = null;
+  const disposeRex = () => {
+    if (!cachedRexClient) return;
+    cachedRexClient.dispose();
+    cachedRexClient = null;
+    cachedRexKey = null;
+  };
   const rexFor = (rexBinSetting: string): RexClient => {
     const trimmed = rexBinSetting.trim();
     if (cachedRexClient && cachedRexKey === trimmed) return cachedRexClient;
+    disposeRex();
     cachedRexKey = trimmed;
     cachedRexClient = createRexClient({
       ...(trimmed ? { rexBin: trimmed } : {}),
@@ -56,6 +70,8 @@ export default function contribute(server: PluginServerContext) {
   };
   const readBackendSettings = async () => {
     const values = await readSettings();
+    if (values.backendMode !== "auto" && values.backendMode !== "herdr-core") disposeHc();
+    if (values.backendMode !== "auto" && values.backendMode !== "rex") disposeRex();
     return {
       piEnabled: values.enablePi,
       backendMode: values.backendMode,
@@ -133,6 +149,10 @@ export default function contribute(server: PluginServerContext) {
   });
   return () => {
     stopRpcs();
+    disposeHc();
+    disposeRex();
+    tmuxClient.dispose();
+    cachedComposite = null;
     if (!env.VITEST) cleanupHooksIfPluginRemoved({ env });
   };
 }
