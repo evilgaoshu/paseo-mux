@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { agoText, cacheText, classifyCache, clockSkewMs, clockText, formatSpan, isCacheAlert, stateDurationText, tickIntervalMs } from "../client/time.js";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
@@ -46,6 +46,36 @@ describe("clockText", () => {
     expect(clockText("2026-11-12T13:10:00Z", NOW, "UTC")).toBe("13:10");
     expect(clockText("2026-11-11T13:10:00Z", NOW, "UTC")).toBe("11 Nov 13:10");
     expect(clockText(null, NOW)).toBeNull();
+  });
+
+  it("caches Intl.DateTimeFormat instances per timeZone across repeated calls", () => {
+    const Original = Intl.DateTimeFormat;
+    let constructed = 0;
+    const spy = vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+      this: unknown,
+      locales?: Intl.LocalesArgument,
+      options?: Intl.DateTimeFormatOptions,
+    ) {
+      constructed++;
+      return new Original(locales, options);
+    } as unknown as typeof Intl.DateTimeFormat);
+    try {
+      // First call for a fresh timeZone constructs the 3 cached formatters once.
+      expect(clockText("2026-11-12T13:10:00Z", NOW, "Asia/Tokyo")).toBe("22:10");
+      expect(constructed).toBe(3);
+
+      // Subsequent same-day and cross-day calls reuse cached formatters with zero new allocations.
+      expect(clockText("2026-11-12T14:25:00Z", NOW, "Asia/Tokyo")).toBe("23:25");
+      expect(clockText("2026-11-10T13:10:00Z", NOW, "Asia/Tokyo")).toBe("10 Nov 22:10");
+      expect(constructed).toBe(3);
+
+      // Invalid timeZone returns null without corrupting cached entries.
+      expect(clockText("2026-11-12T13:10:00Z", NOW, "Not/A_Real_Zone")).toBeNull();
+      expect(clockText("2026-11-12T14:25:00Z", NOW, "Asia/Tokyo")).toBe("23:25");
+      expect(constructed).toBe(4); // only the invalid call attempted construction before throwing
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

@@ -395,13 +395,28 @@ it("treats an uncertain write as undecided: it shows the card again after two po
   await again.session.approvals.respond("t1", { behavior: "allow" });
   expect(permissions(again.events)).toHaveLength(1);
   expect(resolvedIds(again.events)).toEqual([]);
+  // Entering hold emits the confirming notice immediately to avoid a silent gap while polling.
+  expect(notices(again.events).filter((notice) => notice.id === "approval-confirming")).toEqual([
+    expect.objectContaining({ id: "approval-confirming", severity: "info", title: "Confirming your decision" }),
+  ]);
+  expect(notices(again.events).find((notice) => notice.id === "approval-confirming")?.dismissed).toBeUndefined();
   await vi.waitFor(() => expect(again.sleeps.length).toBeGreaterThan(0));
   await again.release(1);
   await vi.waitFor(() => expect(again.approvals.snapshotCalls.length).toBeGreaterThanOrEqual(3));
   expect(permissions(again.events)).toHaveLength(1);
+  // Still confirming after the first poll: not dismissed yet.
+  expect(notices(again.events).filter((notice) => notice.id === "approval-confirming")).toHaveLength(1);
   await again.release(1);
   await vi.waitFor(() => expect(permissions(again.events)).toHaveLength(2));
+  expect(notices(again.events).filter((notice) => notice.id === "approval-confirming")).toMatchObject([
+    { id: "approval-confirming", severity: "info", title: "Confirming your decision" },
+    { id: "approval-confirming", severity: "info", title: "Confirming your decision", dismissed: true },
+  ]);
   expect(notices(again.events).some((notice) => notice.id === "approval-uncertain")).toBe(true);
+  const dismissedIdx = again.events.findIndex((e) => e.type === "session.notice" && e.notice.id === "approval-confirming" && e.notice.dismissed);
+  const uncertainIdx = again.events.findIndex((e) => e.type === "session.notice" && e.notice.id === "approval-uncertain");
+  expect(dismissedIdx).toBeGreaterThan(-1);
+  expect(dismissedIdx).toBeLessThan(uncertainIdx);
 
   const landed = await setup();
   landed.approvals.add(tool("t1"));
@@ -409,7 +424,8 @@ it("treats an uncertain write as undecided: it shows the card again after two po
   await vi.waitFor(() => expect(permissions(landed.events)).toHaveLength(1));
   landed.approvals.resolveOverride = uncertain;
   await landed.session.approvals.respond("t1", { behavior: "allow" });
-  // The write did land after all: the next poll reports our own decision.
+  expect(notices(landed.events).filter((notice) => notice.id === "approval-confirming")).toHaveLength(1);
+  // The write did land after all: the next poll reports our own decision and dismisses the confirming notice.
   landed.approvals.decide("t1", "approved", "paseo");
   await landed.release(1);
   await vi.waitFor(() => expect(rows(landed.events)).toHaveLength(1));
@@ -417,6 +433,56 @@ it("treats an uncertain write as undecided: it shows the card again after two po
   expect(resolvedIds(landed.events)).toEqual(["t1"]);
   expect(landed.responded).toEqual([]);
   expect(permissions(landed.events)).toHaveLength(1);
+  expect(notices(landed.events).filter((notice) => notice.id === "approval-confirming")).toMatchObject([
+    { id: "approval-confirming", severity: "info" },
+    { id: "approval-confirming", severity: "info", dismissed: true },
+  ]);
+  expect(notices(landed.events).some((notice) => notice.id === "approval-uncertain")).toBe(false);
+});
+
+it("manages the confirming notice across withdrawal, freeze, retry, and multiple concurrent held cards", async () => {
+  const uncertain: ResolveResult = { type: "uncertain", message: "no reply" };
+
+  // Freezing while a card is held withdraws it and dismisses the confirming notice.
+  const frozen = await setup();
+  frozen.approvals.add(tool("t1"));
+  await block(frozen);
+  await vi.waitFor(() => expect(permissions(frozen.events)).toHaveLength(1));
+  frozen.approvals.resolveOverride = uncertain;
+  await frozen.session.approvals.respond("t1", { behavior: "allow" });
+  expect(notices(frozen.events).filter((n) => n.id === "approval-confirming")).toHaveLength(1);
+  frozen.session.freeze("Agent replaced", "gone");
+  expect(notices(frozen.events).filter((n) => n.id === "approval-confirming")).toMatchObject([
+    { id: "approval-confirming", severity: "info" },
+    { id: "approval-confirming", severity: "info", dismissed: true },
+  ]);
+
+  // Two concurrent held cards emit one confirming notice and keep it until both settle, and a later uncertain retry re-emits it.
+  const multi = await setup();
+  multi.approvals.add(tool("t1"));
+  multi.approvals.add(tool("t2"));
+  await block(multi);
+  await vi.waitFor(() => expect(permissions(multi.events)).toHaveLength(2));
+  multi.approvals.resolveOverride = uncertain;
+  await multi.session.approvals.respond("t1", { behavior: "allow" });
+  await multi.session.approvals.respond("t2", { behavior: "deny" });
+  expect(notices(multi.events).filter((n) => n.id === "approval-confirming")).toHaveLength(1);
+  // First card settles; second card is still held, so notice stays active.
+  multi.approvals.decide("t1", "approved", "paseo");
+  await multi.release(1);
+  await vi.waitFor(() => expect(rows(multi.events)).toHaveLength(1));
+  expect(notices(multi.events).filter((n) => n.id === "approval-confirming")).toHaveLength(1);
+  // Second card re-emits on the next poll -> notice is dismissed.
+  await multi.release(1);
+  await vi.waitFor(() => expect(permissions(multi.events).filter((p) => p.id === "t2")).toHaveLength(2));
+  expect(notices(multi.events).filter((n) => n.id === "approval-confirming")).toMatchObject([
+    { id: "approval-confirming", severity: "info" },
+    { id: "approval-confirming", severity: "info", dismissed: true },
+  ]);
+  // Retrying t2 and getting uncertain again emits the confirming notice again.
+  await multi.session.approvals.respond("t2", { behavior: "deny" });
+  expect(notices(multi.events).filter((n) => n.id === "approval-confirming")).toHaveLength(3);
+  expect(notices(multi.events).filter((n) => n.id === "approval-confirming")[2]!.dismissed).toBeUndefined();
 });
 
 it("a thrown resolve is uncertain, and an outcome seen while it was in flight settles it", async () => {
@@ -437,6 +503,7 @@ it("a thrown resolve is uncertain, and an outcome seen while it was in flight se
   expect(rows(rig.events).map((row) => [row.data.outcome, row.data.source])).toEqual([["denied", "terminal"]]);
   expect(resolvedIds(rig.events)).toEqual(["t1"]);
   expect(permissions(rig.events)).toHaveLength(1);
+  expect(notices(rig.events).some((notice) => notice.id === "approval-confirming")).toBe(false);
 });
 
 it("withdraws every open card with an explicit row when the session freezes, answering Paseo with a deny", async () => {

@@ -43,7 +43,9 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const kill = deps.signal ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
-  const agents = async () => AgentListResultSchema.parse(await deps.request("agent.list", {})).agents;
+  // Targeted (`terminal_id`) so backends read live state instead of their short-lived overview cache: the idle check
+  // below gates a SIGTERM, and a cached "idle" for an agent that just started working must not let it through.
+  const agents = async () => AgentListResultSchema.parse(await deps.request("agent.list", { terminal_id: target.terminalId })).agents;
   const foreground = async () => PaneProcessInfoResultSchema.parse(await deps.request("pane.process_info", { pane_id: target.paneId })).process_info;
 
   const agent = (await agents()).find((candidate) => candidate.terminal_id === target.terminalId);

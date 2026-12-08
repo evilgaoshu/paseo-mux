@@ -57,6 +57,8 @@ export {
 const execFileAsync = promisify(execFile);
 const DEFAULT_TMUX_TIMEOUT_MS = 5000;
 const DEFAULT_PROMPT_ENTER_DELAY_MS = 120;
+/** Default TTL (ms) for caching full `TmuxClient.snapshotState()` results and serving `pane.process_info({ cached: true })`. */
+export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1200;
 /** Tab delimiter used in `tmux -F` format strings (`tmux` octal-escapes non-tab C0 control chars like `\x1f`). */
 export const TMUX_FIELD_SEP = "\t";
 const DEFAULT_SESSION_NAME = "paseo";
@@ -88,8 +90,17 @@ export interface TmuxClientOptions {
   promptEnterDelayMs?: number;
   /** Observer poll interval in ms (default 1500ms). */
   observerPollMs?: number;
+  /** TTL in ms for caching `snapshotState()` results (default 1200ms; `0` disables caching). */
+  snapshotCacheTtlMs?: number;
+  /** Clock in ms (for tests). Defaults to `Date.now`. */
+  now?: () => number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+interface TmuxCachedSnapshot extends TmuxObserverSnapshot {
+  processByPaneId: Map<string, PaneProcessInfo>;
+  fetchedAt: number;
 }
 
 export interface TmuxStatusInfo {
@@ -147,6 +158,25 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || (error as NodeJS.ErrnoException).code === "ABORT_ERR");
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new BackendError("aborted", "tmux request aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new BackendError("aborted", "tmux request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 function isNoServerError(error: unknown): boolean {
@@ -250,9 +280,14 @@ export class TmuxClient implements PaneBackend {
   private readonly hookStore: TmuxHookStoreOptions;
   private readonly promptEnterDelayMs: number;
   private readonly observerPollMs: number;
+  private readonly snapshotCacheTtlMs: number;
+  private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly tracker = new TmuxStateTracker();
   private bufferSeq = 0;
+  private snapshotCache: TmuxCachedSnapshot | null = null;
+  private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
+  private snapshotGeneration = 0;
 
   constructor(options: TmuxClientOptions = {}) {
     const tmuxBin = options.tmuxBin ?? "tmux";
@@ -280,7 +315,21 @@ export class TmuxClient implements PaneBackend {
     this.hookStore = options.hookStore ?? {};
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.observerPollMs = options.observerPollMs ?? DEFAULT_TMUX_POLL_MS;
+    this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS);
+    this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? defaultSleep;
+  }
+
+  private invalidateSnapshotCache(): void {
+    this.snapshotGeneration++;
+    this.snapshotCache = null;
+    this.snapshotInFlight = null;
+  }
+
+  private freshSnapshotCache(): TmuxCachedSnapshot | null {
+    if (this.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
+    const age = this.now() - this.snapshotCache.fetchedAt;
+    return age >= 0 && age < this.snapshotCacheTtlMs ? this.snapshotCache : null;
   }
 
   /** Probe tmux installation and whether a tmux server currently has live sessions. */
@@ -422,6 +471,7 @@ export class TmuxClient implements PaneBackend {
         const tabId = toTmuxTabId(windowId);
         const paneId = toTmuxPaneId(rawPaneId);
         const cwd = reportedCwd || params.cwd || null;
+        this.invalidateSnapshotCache();
         return {
           type: "workspace_created",
           workspace: { workspace_id: workspaceId },
@@ -453,6 +503,7 @@ export class TmuxClient implements PaneBackend {
     if (!raw) throw new BackendError("invalid_params", `Invalid tmux workspace_id: ${workspaceId}`);
     try {
       await this.execTmux(["kill-session", "-t", raw], { signal: options.signal });
+      this.invalidateSnapshotCache();
       return { type: "ok" };
     } catch (error) {
       if (isNoServerError(error)) throw new BackendError("not_found", `tmux workspace not found: ${workspaceId}`);
@@ -517,6 +568,7 @@ export class TmuxClient implements PaneBackend {
     const tabId = toTmuxTabId(windowId);
     const paneId = toTmuxPaneId(rawPaneId);
     const cwd = reportedCwd || params.cwd || null;
+    this.invalidateSnapshotCache();
     return {
       type: "tab_created",
       tab: { tab_id: tabId, workspace_id: workspaceId },
@@ -536,6 +588,7 @@ export class TmuxClient implements PaneBackend {
     if (!raw) throw new BackendError("invalid_params", `Invalid tmux tab_id: ${tabId}`);
     try {
       await this.execTmux(["kill-window", "-t", raw], { signal: options.signal });
+      this.invalidateSnapshotCache();
       return { type: "ok" };
     } catch (error) {
       if (isNoServerError(error)) throw new BackendError("not_found", `tmux tab not found: ${tabId}`);
@@ -548,13 +601,13 @@ export class TmuxClient implements PaneBackend {
     return { type: "pane_list", panes };
   }
 
-  async agentList(options: RequestOptions = {}): Promise<AgentListResult> {
-    const { agents } = await this.snapshotState(options);
+  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+    const { agents } = await this.getSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agents } = await this.snapshotState(options);
+    const { agents } = await this.getSnapshot(options, true);
     const found = this.resolveAgent(agents, target);
     if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
     return { type: "agent_info", agent: found };
@@ -565,13 +618,14 @@ export class TmuxClient implements PaneBackend {
     name: string | null,
     options: RequestOptions = {},
   ): Promise<AgentInfoResult> {
-    const { agents } = await this.snapshotState(options);
+    const { agents } = await this.getSnapshot(options, true);
     const found = this.resolveAgent(agents, target);
     if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
     const rawPane = parseTmuxPaneId(found.pane_id);
     if (!rawPane) throw new BackendError("agent_not_found", `invalid tmux pane: ${found.pane_id}`);
     await this.execTmux(["select-pane", "-t", rawPane, "-T", name ?? ""], { signal: options.signal });
     this.tracker.setName(found.pane_id, name);
+    this.invalidateSnapshotCache();
     return {
       type: "agent_info",
       agent: { ...found, name, revision: found.revision + 1 },
@@ -593,7 +647,28 @@ export class TmuxClient implements PaneBackend {
     });
   }
 
-  async paneProcessInfo(paneId: string, options: RequestOptions = {}): Promise<PaneProcessInfoResult> {
+  /**
+   * Live by default so validation, restart, and launch checks never see stale PIDs.
+   * With `cached = true` (overview reads and cross-backend dedup), serves from the recent
+   * `snapshotState()` cache (or coalesced snapshot) without spawning extra `list-panes` / process probes.
+   */
+  async paneProcessInfo(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessInfoResult> {
+    const rawPane = parseTmuxPaneId(paneId);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    const nsPaneId = toTmuxPaneId(rawPane);
+    if (cached && this.snapshotCacheTtlMs > 0) {
+      const fresh = this.freshSnapshotCache();
+      if (fresh) {
+        const hit = fresh.processByPaneId.get(nsPaneId);
+        if (hit) return { type: "pane_process_info", process_info: hit };
+      } else {
+        const hadInFlight = this.snapshotInFlight !== null;
+        const snap = await this.getSnapshot(options, false);
+        const hit = snap.processByPaneId.get(nsPaneId);
+        if (hit) return { type: "pane_process_info", process_info: hit };
+        if (!hadInFlight) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
+      }
+    }
     const process_info = await this.getProcessInfo(paneId, options);
     return { type: "pane_process_info", process_info };
   }
@@ -631,6 +706,7 @@ export class TmuxClient implements PaneBackend {
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapKeyToTmux);
     await this.execTmux(["send-keys", "-t", rawPane, ...mapped], { signal: options.signal });
+    this.invalidateSnapshotCache();
     return { type: "ok" };
   }
 
@@ -654,9 +730,11 @@ export class TmuxClient implements PaneBackend {
         await this.execTmux(["delete-buffer", "-b", bufName]).catch(() => undefined);
         throw error;
       }
+      this.invalidateSnapshotCache();
       return { type: "ok" };
     }
     await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
+    this.invalidateSnapshotCache();
     return { type: "ok" };
   }
 
@@ -718,6 +796,7 @@ export class TmuxClient implements PaneBackend {
     );
     await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", commandLine], { signal: options.signal });
     await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
+    this.invalidateSnapshotCache();
 
     const agent: AgentInfo = {
       terminal_id: nsPaneId,
@@ -765,7 +844,7 @@ export class TmuxClient implements PaneBackend {
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
-    const { agents } = await this.snapshotState(options);
+    const { agents } = await this.getSnapshot(options, true);
     const agent = this.resolveAgent(agents, params.target);
     if (!agent) {
       throw new BackendError("agent_not_found", `tmux agent not found: ${params.target}`);
@@ -812,6 +891,7 @@ export class TmuxClient implements PaneBackend {
     await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
 
     this.tracker.markPromptSubmitted(agent.pane_id);
+    this.invalidateSnapshotCache();
     const updated = this.tracker.get(agent.pane_id);
     return {
       type: "agent_prompted",
@@ -824,14 +904,58 @@ export class TmuxClient implements PaneBackend {
     };
   }
 
-  /** Capture full pane + detected-agent state in one coherent pass (used by listings and `TmuxObserver`). */
+  /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached). */
   async snapshotState(options: RequestOptions = {}): Promise<TmuxObserverSnapshot> {
+    const { panes, agents } = await this.getSnapshot(options, false);
+    return { panes, agents };
+  }
+
+  private async getSnapshot(options: RequestOptions, force: boolean): Promise<TmuxCachedSnapshot> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "tmux request aborted");
+    }
+    if (!force) {
+      const fresh = this.freshSnapshotCache();
+      if (fresh) return fresh;
+
+      if (this.snapshotInFlight) {
+        return raceAbort(this.snapshotInFlight, options.signal);
+      }
+      const generation = this.snapshotGeneration;
+      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
+      const created = this.captureSnapshot({})
+        .then((snap) => {
+          if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
+            this.snapshotCache = snap;
+          }
+          return snap;
+        })
+        .finally(() => {
+          if (this.snapshotInFlight === created) {
+            this.snapshotInFlight = null;
+          }
+        });
+      created.catch(() => undefined);
+      this.snapshotInFlight = created;
+      return raceAbort(created, options.signal);
+    }
+
+    const generation = this.snapshotGeneration;
+    const snap = await this.captureSnapshot(options);
+    if (this.snapshotCacheTtlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
+      this.snapshotCache = snap;
+    }
+    return snap;
+  }
+
+  private async captureSnapshot(options: RequestOptions): Promise<TmuxCachedSnapshot> {
     const rawPanes = await this.safeRawListPanes(options);
     const liveIds = new Set(rawPanes.map((p) => toTmuxPaneId(p.id)));
     this.tracker.prune(liveIds);
 
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
+    const processByPaneId = new Map<string, PaneProcessInfo>();
 
     for (const raw of rawPanes) {
       if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
@@ -846,6 +970,7 @@ export class TmuxClient implements PaneBackend {
         paneCurrentCommand: raw.command,
         paneCurrentPath: raw.cwd,
       });
+      processByPaneId.set(nsPaneId, proc);
       const detectedKind = detectTmuxAgentKind(proc);
 
       let screenText: string | null = null;
@@ -939,7 +1064,7 @@ export class TmuxClient implements PaneBackend {
       }
     }
 
-    return { panes, agents };
+    return { panes, agents, processByPaneId, fetchedAt: this.now() };
   }
 
   private resolveAgent(agents: readonly AgentInfo[], target: string): AgentInfo | undefined {

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   claudeConfigDir,
   claudeProjectsDir,
+  claudeSessionRoots,
   encodeClaudeCwd,
   isValidClaudeSessionId,
   normalizeClaudeSessionPath,
@@ -12,6 +13,7 @@ import {
   readClaudePidSessionId,
   resolveClaudeSessionFile,
 } from "../server/harness/claude/paths.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
 
 let root: string;
 beforeEach(async () => {
@@ -128,10 +130,63 @@ describe("Claude Code path helpers", () => {
       await resolveClaudeSessionFile({ kind: "id", value: "44444444-5555-6666-7777-888888888888" }, { cwd, home, env: {} }),
     ).toBeNull();
 
-    // kind:path works for regular existing files.
+    // kind:path rejects files outside sessionRoots and accepts regular files inside sessionRoots.
     expect(
       await resolveClaudeSessionFile({ kind: "path", value: realFile }, { cwd, home, env: {} }),
-    ).toBe(realFile);
+    ).toBeNull();
+    expect(
+      await claudeAdapter.resolveTranscript({ kind: "path", value: realFile }, { cwd, home, env: {} }),
+    ).toBeNull();
+
+    const insideFile = join(dir, "inside-session.jsonl");
+    await writeFile(insideFile, '{"type":"user"}\n');
+    expect(
+      await resolveClaudeSessionFile({ kind: "path", value: insideFile }, { cwd, home, env: {} }),
+    ).toBe(insideFile);
+    expect(
+      await claudeAdapter.resolveTranscript({ kind: "path", value: insideFile }, { cwd, home, env: {} }),
+    ).toMatchObject({ path: insideFile, nativeSessionKey: insideFile, resolved: true });
+
+    // Symlinked file inside projects dir (even pointing inside projects) is rejected.
+    const internalLink = join(dir, "internal-link.jsonl");
+    await symlink(insideFile, internalLink);
+    expect(
+      await resolveClaudeSessionFile({ kind: "path", value: internalLink }, { cwd, home, env: {} }),
+    ).toBeNull();
+    expect(
+      await claudeAdapter.resolveTranscript({ kind: "path", value: internalLink }, { cwd, home, env: {} }),
+    ).toBeNull();
+
+    // Regular file reachable via a symlinked subdirectory escaping projects dir is rejected.
+    const escapeDir = join(root, "escape-dir");
+    await mkdir(escapeDir, { recursive: true });
+    await writeFile(join(escapeDir, "stolen.jsonl"), '{"type":"user"}\n');
+    await symlink(escapeDir, join(home, ".claude", "projects", "link-out"));
+    const escapedPath = join(home, ".claude", "projects", "link-out", "stolen.jsonl");
+    expect(
+      await resolveClaudeSessionFile({ kind: "path", value: escapedPath }, { cwd, home, env: {} }),
+    ).toBeNull();
+    expect(
+      await claudeAdapter.resolveTranscript({ kind: "path", value: escapedPath }, { cwd, home, env: {} }),
+    ).toBeNull();
+
+    // When CLAUDE_CONFIG_DIR is set, both the configured projects dir and default ~/.claude/projects are allowed.
+    const customCfg = join(root, "custom-claude-cfg");
+    const customFile = join(customCfg, "projects", "-repo", "custom.jsonl");
+    await mkdir(join(customCfg, "projects", "-repo"), { recursive: true });
+    await writeFile(customFile, '{"type":"user"}\n');
+    const customCtx = { cwd, home, env: { CLAUDE_CONFIG_DIR: customCfg } };
+    expect(claudeSessionRoots(customCtx)).toEqual([
+      join(customCfg, "projects"),
+      join(home, ".claude", "projects"),
+    ]);
+    expect(await claudeAdapter.resolveTranscript({ kind: "path", value: customFile }, customCtx)).toMatchObject({
+      path: customFile,
+    });
+    expect(await claudeAdapter.resolveTranscript({ kind: "path", value: insideFile }, customCtx)).toMatchObject({
+      path: insideFile,
+    });
+    expect(await claudeAdapter.resolveTranscript({ kind: "path", value: realFile }, customCtx)).toBeNull();
   });
 
   it("reads native ~/.claude/sessions/<pid>.json and rejects mismatched pid, invalid sessionId, oversized files, and symlinks", async () => {

@@ -452,6 +452,8 @@ export function createTuiApprovalSupport(
           message: `Could not read the terminal before sending key: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
+      // When both keys are null, Deny intentionally skips a `fingerprint` check: `fingerprint` hashes the
+      // preview (which shifts across spinner redraws, causing false rejections), and sending Esc is fail-safe.
       const sameDialog = active.key !== null ? live.key === active.key : live.key === null;
       if (!sameDialog || (decision.type === "allow" && active.key === null)) {
         state.active = null;

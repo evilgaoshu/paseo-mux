@@ -1,7 +1,7 @@
 import type { PluginClientContext, PluginButtonRegistration } from "@getpaseo/plugin/client";
 import { muxChatReconnectRpc } from "../shared/rpc.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import { OVERVIEW_SCREEN_ID } from "./helpers.js";
+import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
 
 function formatRuntimeModelBadge(runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined): string | null {
@@ -44,16 +44,66 @@ export function registerMuxHome(client: PluginClientContext): () => void {
     for (const agentId of reconnectPills.keys()) removeReconnect(agentId);
     for (const agentId of modelPills.keys()) removeModel(agentId);
   };
+  const pruneMissing = (present: ReadonlySet<string>) => {
+    const existingIds = new Set<string>([
+      ...pills.keys(),
+      ...reconnectPills.keys(),
+      ...modelPills.keys(),
+    ]);
+    for (const agentId of existingIds) {
+      if (!present.has(agentId) && !touched.has(agentId)) remove(agentId);
+    }
+  };
   const triggerReconnect = (agentId?: string, force = false) => {
     if (lifetime.signal.aborted) return;
-    if (typeof client.rpc === "function") {
-      void client.rpc(muxChatReconnectRpc, agentId ? { agentId, ...(force ? { force: true } : {}) } : (force ? { force: true } : {})).catch(() => undefined);
+    const pill = force && agentId ? reconnectPills.get(agentId)?.button : undefined;
+    pill?.update({ label: "Reconnecting…", title: "Reconnecting Mux chat…", disabled: true });
+    let pending: Promise<unknown> | null = null;
+    try {
+      if (typeof client.rpc === "function") {
+        pending = client.rpc(muxChatReconnectRpc, agentId ? { agentId, ...(force ? { force: true } : {}) } : (force ? { force: true } : {}));
+      } else if (agentId && typeof client.paseo.agents?.ref === "function") {
+        const ref = client.paseo.agents.ref(agentId) as unknown as { reload?: () => Promise<unknown> };
+        if (typeof ref?.reload === "function") pending = ref.reload();
+      }
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    const reportFailure = (reason: string) => {
+      console.warn(`[mux] Reconnect failed${agentId ? ` for ${agentId}` : ""}: ${reason}`);
+      if (pill && agentId && reconnectPills.get(agentId)?.button === pill) {
+        pill.update({
+          label: "Reconnect failed",
+          title: `Reconnect failed: ${reason}. Tap to retry.`,
+          disabled: false,
+        });
+      }
+    };
+    if (!pending) {
+      if (pill) reportFailure("reconnect is unavailable");
       return;
     }
-    if (agentId && typeof client.paseo.agents?.ref === "function") {
-      const ref = client.paseo.agents.ref(agentId) as unknown as { reload?: () => Promise<unknown> };
-      if (typeof ref?.reload === "function") void ref.reload().catch(() => undefined);
-    }
+    void Promise.resolve(pending).then(
+      (result) => {
+        if (lifetime.signal.aborted || !pill) return;
+        const payload = result && typeof result === "object"
+          ? (result as { reconnected?: unknown; skipped?: unknown })
+          : null;
+        const reconnected = Boolean(agentId && Array.isArray(payload?.reconnected) && payload.reconnected.includes(agentId));
+        const skipped = Boolean(agentId && Array.isArray(payload?.skipped) && payload.skipped.includes(agentId));
+        if (skipped && !reconnected) {
+          reportFailure("backend or pane is unavailable");
+          return;
+        }
+        if (agentId && reconnectPills.get(agentId)?.button === pill) {
+          pill.update({ label: "Reconnect", title: "Reconnect Mux chat", disabled: false });
+        }
+      },
+      (error) => {
+        if (lifetime.signal.aborted) return;
+        reportFailure(errorMessage(error));
+      },
+    );
   };
   const needsReconnect = (agent: { status?: string | null; lastError?: string | null }): boolean =>
     agent.status === "error" || (agent.status === "closed" && Boolean(agent.lastError));
@@ -142,14 +192,19 @@ export function registerMuxHome(client: PluginClientContext): () => void {
       snapshot: ({ entries, pageInfo }) => {
         const snapshotGeneration = ++generation;
         touched = new Set();
-        clear();
+        const seen = new Set<string>();
         let hasLiveMuxChat = false;
         for (const { agent } of entries) {
+          seen.add(agent.id);
           register(agent);
           if (agent.provider.startsWith("mux-") && !agent.archivedAt) hasLiveMuxChat = true;
         }
         if (hasLiveMuxChat) triggerReconnect();
-        // The observed first page supplies live updates; fetch the remainder for older chats.
+        if (!pageInfo.hasMore || !pageInfo.nextCursor) {
+          pruneMissing(seen);
+          return;
+        }
+        // The observed first page supplies live updates; fetch the remainder for older chats before pruning.
         void (async () => {
           let next = pageInfo;
           for (let page = 1; page < 50 && next.hasMore && next.nextCursor; page++) {
@@ -158,8 +213,14 @@ export function registerMuxHome(client: PluginClientContext): () => void {
               page: { limit: 200, cursor: next.nextCursor }, signal: lifetime.signal,
             });
             if (lifetime.signal.aborted || generation !== snapshotGeneration) return;
-            for (const { agent } of result.entries) if (!touched.has(agent.id)) register(agent);
+            for (const { agent } of result.entries) {
+              seen.add(agent.id);
+              if (!touched.has(agent.id)) register(agent);
+            }
             next = result.pageInfo;
+          }
+          if (!lifetime.signal.aborted && generation === snapshotGeneration && !next.hasMore) {
+            pruneMissing(seen);
           }
         })().catch(() => {
           if (!lifetime.signal.aborted) console.warn("[mux] Could not load older chat home buttons");
