@@ -18,12 +18,16 @@ function getVisibilityDocument(): VisibilityDocument | undefined {
   return (globalThis as { document?: VisibilityDocument }).document;
 }
 
-/** True when the app is active (RN AppState) and the page is not hidden (Web visibilityState). */
+/**
+ * True unless the app is backgrounded/inactive (RN AppState) or the page is hidden (Web visibilityState). Unrecognised
+ * states (iOS reports `unknown` until its native module answers, `extension` in app extensions) count as foreground, so
+ * the overview never stalls on "Loading…" waiting for an AppState change event that may not come.
+ */
 export function isForegroundState(
   appState: string | undefined = AppState.currentState,
   visibilityState: string | undefined = getVisibilityDocument()?.visibilityState,
 ): boolean {
-  const appActive = appState === "active" || appState === undefined;
+  const appActive = appState !== "background" && appState !== "inactive";
   const docVisible = visibilityState !== "hidden";
   return appActive && docVisible;
 }

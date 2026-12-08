@@ -213,6 +213,9 @@ describe("overview polling interval & background pause", () => {
     expect(isForegroundState("background", "visible")).toBe(false);
     expect(isForegroundState("inactive", "visible")).toBe(false);
     expect(isForegroundState("active", "hidden")).toBe(false);
+    // Unrecognised/initial states must not block the first overview load.
+    expect(isForegroundState("unknown", "visible")).toBe(true);
+    expect(isForegroundState("extension", undefined)).toBe(true);
 
     expect(overviewQueryOptions(true)).toEqual({
       queryKey: OVERVIEW_QUERY_KEY,
