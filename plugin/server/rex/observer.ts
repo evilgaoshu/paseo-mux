@@ -3,6 +3,7 @@ import type { EventEmitter } from "node:events";
 import type { Readable } from "node:stream";
 import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../backend/types.js";
 import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
+import { matchesSubscription } from "../backend/observer-hub.js";
 
 export const DEFAULT_REX_DEBOUNCE_MS = 80;
 export const DEFAULT_REX_MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -34,7 +35,7 @@ export interface RexObserverOptions {
   env?: Readonly<Record<string, string | undefined>>;
   spawnRex?: RexSpawnFn;
   snapshot: (signal?: AbortSignal) => Promise<RexObserverSnapshot>;
-  subscriptions: SubscriptionDescriptor[];
+  subscriptions?: readonly SubscriptionDescriptor[];
   signal?: AbortSignal;
   debounceMs?: number;
   reconnectBaseMs?: number;
@@ -48,25 +49,17 @@ interface WatchedPaneState {
   agent: AgentInfo | null;
 }
 
-function matchesSubscription(
-  sub: SubscriptionDescriptor,
-  eventType: string,
-  paneId: string,
-  workspaceId: string,
-): boolean {
-  if (sub.type !== eventType) return false;
-  if (sub.pane_id && sub.pane_id !== paneId) return false;
-  if (sub.workspace_id && sub.workspace_id !== workspaceId) return false;
-  return true;
-}
-
 function wantsEvent(
-  subscriptions: readonly SubscriptionDescriptor[],
+  subscriptions: readonly SubscriptionDescriptor[] | undefined,
   eventType: string,
   paneId: string,
   workspaceId: string,
 ): boolean {
-  return subscriptions.some((sub) => matchesSubscription(sub, eventType, paneId, workspaceId));
+  if (!subscriptions || subscriptions.length === 0) return true;
+  return matchesSubscription(
+    { event: eventType, data: { pane_id: paneId, workspace_id: workspaceId } },
+    subscriptions,
+  );
 }
 
 function paneChanged(prev: PaneInfo, next: PaneInfo): boolean {

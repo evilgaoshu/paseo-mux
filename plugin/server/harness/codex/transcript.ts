@@ -1,7 +1,20 @@
 import { cleanModel } from "../../activity.js";
-import { parseJsonlRecords, type JsonlRecord, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import {
+  parseJsonlRecords,
+  type IncrementalJsonlParser,
+  type JsonlRecord,
+  type ParsedJsonlSnapshot,
+} from "../jsonl-tail.js";
 import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from "../types.js";
-import { mapCodexRecordsToProviderItems, nonEmptyString, record } from "./to-provider-items.js";
+import {
+  codexTimelineSnapshot,
+  createCodexTimelineState,
+  foldCodexTimeline,
+  mapCodexRecordsToProviderItems,
+  nonEmptyString,
+  record,
+  type CodexTimelineState,
+} from "./to-provider-items.js";
 
 function nonNegInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
@@ -359,5 +372,297 @@ export function parseCodexSnapshot(
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
+  };
+}
+
+export interface CodexIncrementalState {
+  readonly namespace: string;
+  readonly expectedSessionId?: string;
+  readonly timeline: CodexTimelineState;
+  recordCount: number;
+  sawFirstSessionMeta: boolean;
+  sessionMetaMismatch: boolean;
+  chainGeneration: number;
+  readonly chainIds: string[];
+  turnState: "idle" | "working" | "unknown";
+  lastTurnEnd?: NativeTurnEnd;
+  lastTurnEndId?: string;
+  sawTaskLifecycle: boolean;
+  model?: string;
+  thinkingLevel?: string | null;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  contextWindowUsedTokens?: number;
+  contextWindowMaxTokens?: number;
+  fiveHour?: QuotaWindow;
+  weekly?: QuotaWindow;
+  quotaUpdatedAt?: string;
+}
+
+export function createCodexIncrementalState(options: {
+  namespace: string;
+  expectedSessionId?: string;
+}): CodexIncrementalState {
+  return {
+    namespace: options.namespace,
+    expectedSessionId: options.expectedSessionId,
+    timeline: createCodexTimelineState(options.namespace),
+    recordCount: 0,
+    sawFirstSessionMeta: false,
+    sessionMetaMismatch: false,
+    chainGeneration: 0,
+    chainIds: [],
+    turnState: "idle",
+    sawTaskLifecycle: false,
+  };
+}
+
+export function foldCodexIncrementalState(
+  state: CodexIncrementalState,
+  newLines: readonly string[],
+  startLineIndex: number,
+): void {
+  if (state.sessionMetaMismatch) return;
+  const records = parseJsonlRecords(newLines, startLineIndex);
+  if (!records.length) return;
+
+  state.recordCount += records.length;
+
+  for (const rec of records) {
+    const entry = rec.value;
+    const payload = record(entry.payload);
+
+    if (!state.sawFirstSessionMeta && entry.type === "session_meta") {
+      state.sawFirstSessionMeta = true;
+      if (state.expectedSessionId) {
+        const metaId = nonEmptyString(payload?.id) ?? nonEmptyString(payload?.session_id);
+        if (metaId && metaId !== state.expectedSessionId) {
+          state.sessionMetaMismatch = true;
+          state.chainGeneration++;
+          return;
+        }
+      }
+    }
+
+    const recId = stableRecordId(rec);
+    state.chainIds.push(recId);
+
+    if (payload) {
+      // Model & reasoning effort
+      if (entry.type === "turn_context") {
+        const m = cleanModel(payload.model);
+        if (m) state.model = m;
+        const collab = record(payload.collaboration_mode);
+        const collabSettings = record(collab?.settings);
+        const cm = cleanModel(collab?.model) ?? cleanModel(collabSettings?.model);
+        if (!m && cm) state.model = cm;
+        const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
+        if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+      } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
+        const settings = record(payload.thread_settings);
+        if (settings) {
+          const m = cleanModel(settings.model);
+          if (m) state.model = m;
+          const effort = nonEmptyString(settings.reasoning_effort);
+          if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+        }
+      }
+
+      // Usage & quota
+      if (entry.type === "event_msg" && payload.type === "task_started") {
+        const win = posInt(payload.model_context_window);
+        if (win !== undefined) state.contextWindowMaxTokens = win;
+      } else if (entry.type === "event_msg" && payload.type === "token_count") {
+        const info = record(payload.info);
+        if (info) {
+          const win = posInt(info.model_context_window);
+          if (win !== undefined) state.contextWindowMaxTokens = win;
+
+          const last = record(info.last_token_usage);
+          const lastUsed = extractContextUsed(last);
+          if (lastUsed !== undefined) state.contextWindowUsedTokens = lastUsed;
+
+          const total = record(info.total_token_usage);
+          if (total) {
+            const inp = nonNegInt(total.input_tokens);
+            const cached = nonNegInt(total.cached_input_tokens);
+            const out = nonNegInt(total.output_tokens);
+            if (inp !== undefined) state.inputTokens = inp;
+            if (cached !== undefined) state.cachedInputTokens = cached;
+            if (out !== undefined) state.outputTokens = out;
+          }
+        }
+        const rateLimits = record(payload.rate_limits);
+        if (rateLimits) {
+          let sawBucket = false;
+          for (const candidate of [record(rateLimits.primary), record(rateLimits.secondary)]) {
+            const parsed = parseCodexRateLimitBucket(candidate);
+            if (!parsed) continue;
+            sawBucket = true;
+            if (parsed.slot === "fiveHour") state.fiveHour = parsed.window;
+            else state.weekly = parsed.window;
+          }
+          if (sawBucket) {
+            const ts = nonEmptyString(entry.timestamp);
+            if (ts) state.quotaUpdatedAt = ts;
+          }
+        }
+      } else if (entry.type === "token_usage_record") {
+        const thread = record(payload.thread_token_usage);
+        if (thread) {
+          const inp = nonNegInt(thread.input_tokens);
+          const cached = nonNegInt(thread.cached_input_tokens);
+          const out = nonNegInt(thread.output_tokens);
+          if (inp !== undefined) state.inputTokens = inp;
+          if (cached !== undefined) state.cachedInputTokens = cached;
+          if (out !== undefined) state.outputTokens = out;
+        }
+        const turn = record(payload.turn_token_usage) ?? record(payload.usage);
+        const turnUsed = extractContextUsed(turn);
+        if (turnUsed !== undefined) state.contextWindowUsedTokens = turnUsed;
+      }
+
+      // Turn state
+      if (entry.type === "event_msg") {
+        switch (payload.type) {
+          case "task_started":
+            state.sawTaskLifecycle = true;
+            state.turnState = "working";
+            break;
+          case "task_complete":
+            state.sawTaskLifecycle = true;
+            state.turnState = "idle";
+            state.lastTurnEnd = "completed";
+            state.lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
+            break;
+          case "turn_aborted":
+            state.sawTaskLifecycle = true;
+            state.turnState = "idle";
+            state.lastTurnEnd = "aborted";
+            state.lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
+            break;
+          case "error":
+            state.turnState = "idle";
+            state.lastTurnEnd = "error";
+            state.lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
+            break;
+          case "user_message":
+            state.turnState = "working";
+            break;
+          case "agent_message":
+            if (!state.sawTaskLifecycle) {
+              state.turnState = "idle";
+              state.lastTurnEnd = "completed";
+              state.lastTurnEndId = recId;
+            }
+            break;
+        }
+      } else if (entry.type === "response_item") {
+        if (payload.type === "message") {
+          if (payload.role === "user") {
+            state.turnState = "working";
+          } else if (payload.role === "assistant" && !state.sawTaskLifecycle) {
+            if (payload.phase === "final_answer" || payload.status === "completed") {
+              state.turnState = "idle";
+              state.lastTurnEnd = "completed";
+              state.lastTurnEndId = nonEmptyString(payload.id) ?? recId;
+            }
+          }
+        } else if (
+          payload.type === "function_call" ||
+          payload.type === "custom_tool_call" ||
+          payload.type === "function_call_output" ||
+          payload.type === "custom_tool_call_output"
+        ) {
+          state.turnState = "working";
+        }
+      }
+    }
+  }
+
+  foldCodexTimeline(state.timeline, records);
+}
+
+export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: string): ParsedJsonlSnapshot {
+  if (state.recordCount === 0) {
+    return {
+      items: [],
+      timestamps: {},
+      chainHead: null,
+      chainIds: [],
+      turnState: "idle",
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+  }
+  if (state.sessionMetaMismatch) {
+    return {
+      items: [],
+      timestamps: {},
+      chainHead: null,
+      chainIds: [],
+      turnState: "unknown",
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+  }
+
+  const { items, timestamps, hasPendingToolCalls } = codexTimelineSnapshot(state.timeline);
+  const chainIds = [...state.chainIds];
+
+  let turnState = state.turnState;
+  if (hasPendingToolCalls && turnState === "idle" && state.lastTurnEnd !== "aborted" && state.lastTurnEnd !== "error") {
+    turnState = "working";
+  }
+
+  const hasUsage =
+    state.inputTokens !== undefined ||
+    state.cachedInputTokens !== undefined ||
+    state.outputTokens !== undefined ||
+    state.contextWindowUsedTokens !== undefined;
+  const maxTokens = state.contextWindowMaxTokens ?? codexContextWindowForModel(state.model);
+  const usage: TranscriptUsage | undefined = hasUsage
+    ? {
+        ...(state.inputTokens !== undefined ? { inputTokens: state.inputTokens } : {}),
+        ...(state.cachedInputTokens !== undefined ? { cachedInputTokens: state.cachedInputTokens } : {}),
+        ...(state.outputTokens !== undefined ? { outputTokens: state.outputTokens } : {}),
+        ...(state.contextWindowUsedTokens !== undefined ? { contextWindowUsedTokens: state.contextWindowUsedTokens } : {}),
+        ...(maxTokens !== undefined ? { contextWindowMaxTokens: maxTokens } : {}),
+      }
+    : undefined;
+
+  const quota: QuotaSnapshot | undefined =
+    state.fiveHour || state.weekly
+      ? {
+          ...(state.fiveHour ? { fiveHour: state.fiveHour } : {}),
+          ...(state.weekly ? { weekly: state.weekly } : {}),
+          ...(state.quotaUpdatedAt ? { updatedAt: state.quotaUpdatedAt } : {}),
+        }
+      : undefined;
+
+  return {
+    items,
+    timestamps,
+    ...(updatedAt ? { updatedAt } : {}),
+    chainHead: chainIds.at(-1) ?? null,
+    chainIds,
+    turnState,
+    lastTurnEnd: state.lastTurnEnd,
+    lastTurnEndId: state.lastTurnEndId,
+    ...(state.model ? { model: state.model } : {}),
+    ...(state.thinkingLevel !== undefined ? { thinkingLevel: state.thinkingLevel } : {}),
+    ...(usage ? { usage } : {}),
+    ...(quota ? { quota } : {}),
+  };
+}
+
+export function createCodexIncrementalParser(options: {
+  namespace: string;
+  expectedSessionId?: string;
+}): IncrementalJsonlParser<CodexIncrementalState> {
+  return {
+    createState: () => createCodexIncrementalState(options),
+    fold: (state, newLines, startLineIndex) => foldCodexIncrementalState(state, newLines, startLineIndex),
+    chainGeneration: (state) => state.chainGeneration,
+    toSnapshot: (state, { updatedAt }) => codexStateToSnapshot(state, updatedAt),
   };
 }

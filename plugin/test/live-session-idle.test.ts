@@ -143,7 +143,7 @@ async function openIdleSession(adapter: HarnessAdapter, agent: AgentInfo) {
 }
 
 describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #18-2)", () => {
-  it("advancing 60s with an idle JSONL FileTail runs <= 6 validateAgent calls, 0 hashItem/diffTimeline calls, and one throttled readQuota", async () => {
+  it("advancing 60s with an idle JSONL FileTail runs 2 validateAgent calls (30s fallback), 0 hashItem/diffTimeline calls, and one throttled readQuota", async () => {
     const dir = await mkdtemp(join(tmpdir(), "mux-live-idle-jsonl-"));
     dirs.push(dir);
     const file = join(dir, "session.jsonl");
@@ -216,13 +216,13 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     usedPercent = 42;
 
     // Advance 60s in 2s steps, waiting for any in-flight snapshot I/O to finish after each tick so every
-    // FileTail 2s poll and every LiveSession 10s fallback reconcile runs to completion.
+    // FileTail 2s poll and every LiveSession 30s fallback reconcile runs to completion.
     for (let elapsed = 0; elapsed < 60_000; elapsed += 2_000) {
       await vi.advanceTimersByTimeAsync(2_000);
       await waitDrained();
     }
 
-    expect(validateSpy.mock.calls.length).toBe(6);
+    expect(validateSpy.mock.calls.length).toBe(2);
     expect(timelineCounts.hashItem).toBe(0);
     expect(timelineCounts.diffTimeline).toBe(0);
     expect(onSnapshotSpy).not.toHaveBeenCalled();
@@ -240,7 +240,7 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     expect(events.some((e) => e.type === "timeline.item" && e.item.id === "t:u2")).toBe(true);
   });
 
-  it("advancing 60s with an idle Pi transcript runs <= 6 validateAgent calls and 0 hashItem calls", async () => {
+  it("advancing 60s with an idle Pi transcript runs 2 validateAgent calls (30s fallback) and 0 hashItem calls", async () => {
     // Pi's safePathState requires a canonical realpath without symlinks.
     const root = await realpath(new URL("../node_modules/", import.meta.url));
     const dir = await mkdtemp(join(root, "mux-live-idle-pi-"));
@@ -303,7 +303,7 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
       await waitDrained();
     }
 
-    expect(validateSpy.mock.calls.length).toBe(6);
+    expect(validateSpy.mock.calls.length).toBe(2);
     expect(timelineCounts.hashItem).toBe(0);
     expect(timelineCounts.diffTimeline).toBe(0);
     expect(onSnapshotSpy).not.toHaveBeenCalled();

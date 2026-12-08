@@ -5,6 +5,7 @@ import {
   type BackendResults,
   type PaneBackend,
 } from "../backend/pane-backend.js";
+import { SharedObserverHub } from "../backend/observer-hub.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
@@ -282,7 +283,7 @@ export class TmuxClient implements PaneBackend {
   private bufferSeq = 0;
   private disposed = false;
   private readonly disposeController = new AbortController();
-  private readonly activeSubscriptions = new Set<() => void>();
+  private readonly observerHub = new SharedObserverHub();
   private snapshotCache: TmuxCachedSnapshot | null = null;
   private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
   private snapshotGeneration = 0;
@@ -339,10 +340,7 @@ export class TmuxClient implements PaneBackend {
     if (this.disposed) return;
     this.disposed = true;
     this.disposeController.abort(new BackendError("aborted", "tmux client disposed"));
-    for (const close of [...this.activeSubscriptions]) {
-      close();
-    }
-    this.activeSubscriptions.clear();
+    this.observerHub.dispose();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
     this.invalidateSnapshotCache();
   }
@@ -433,7 +431,7 @@ export class TmuxClient implements PaneBackend {
     return dispatchBackendRequest(this, "tmux", method, params, options);
   }
 
-  /** Subscribe to polling-based tmux pane/agent lifecycle events. */
+  /** Subscribe to polling-based tmux pane/agent lifecycle events (ref-counted shared observer). */
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal; pollMs?: number } = {},
@@ -442,24 +440,17 @@ export class TmuxClient implements PaneBackend {
       const empty = (async function* () {})();
       return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
-    const inner = createTmuxObserver(this, {
+    const pollMs = options.pollMs ?? this.observerPollMs;
+    return this.observerHub.subscribe(
+      "local",
       subscriptions,
-      signal: this.effectiveSignal(options.signal),
-      pollMs: options.pollMs ?? this.observerPollMs,
-    });
-    const close = () => {
-      this.activeSubscriptions.delete(close);
-      inner.close();
-    };
-    this.activeSubscriptions.add(close);
-    const iterator = (async function* () {
-      try {
-        yield* inner;
-      } finally {
-        close();
-      }
-    })();
-    return { [Symbol.asyncIterator]: () => iterator, close };
+      (upstreamSignal) =>
+        createTmuxObserver(this, {
+          signal: upstreamSignal,
+          pollMs,
+        }),
+      { signal: this.effectiveSignal(options.signal) },
+    );
   }
 
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {

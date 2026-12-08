@@ -26,6 +26,11 @@ export interface FileTailSnapshot {
   updatedAt?: string;
   exists: boolean;
   /**
+   * Monotonic reset counter. Stays constant across pure appends and increments whenever the
+   * tail resets (initial load, truncation, rotation/inode change, header mismatch, missing, or unusable).
+   */
+  readonly generation: number;
+  /**
    * Set when the path exists on disk but cannot be tailed safely:
    * - `"unsafe"`: symlink, FIFO, device, directory, or other non-regular file
    * - `"oversized"`: file exceeds `maxBytes`, a line exceeds `maxLineBytes`, or lines exceed `maxLines`
@@ -54,6 +59,7 @@ export class FileTail {
   private modifiedNs = 0n;
   private changedNs = 0n;
   private exists = false;
+  private generation = 0;
   private unusable: "unsafe" | "oversized" | null = null;
   private cachedRacy = false;
   private cachedSnapshot: FileTailSnapshot | null = null;
@@ -169,6 +175,7 @@ export class FileTail {
   }
 
   private reset(): void {
+    this.generation++;
     this.lines = [];
     this.partial = Buffer.alloc(0);
     this.header = Buffer.alloc(0);
@@ -189,7 +196,11 @@ export class FileTail {
     this.changedNs = 0n;
     this.cachedRacy = false;
     this.observedStatKey = "missing";
-    this.cachedSnapshot = { lines: [], exists: false };
+    const missing = Object.defineProperty({ lines: [] as readonly string[], exists: false }, "generation", {
+      value: this.generation,
+      enumerable: false,
+    }) as FileTailSnapshot;
+    this.cachedSnapshot = missing;
     return this.cachedSnapshot;
   }
 
@@ -218,7 +229,7 @@ export class FileTail {
     this.changedNs = changedNs;
     this.cachedRacy = isRacy(mtimeMs);
     this.observedStatKey = statKey;
-    this.cachedSnapshot = { lines: [], exists: true, unusable: reason, updatedAt };
+    this.cachedSnapshot = { lines: [], exists: true, unusable: reason, updatedAt, generation: this.generation };
     return this.cachedSnapshot;
   }
 
@@ -273,7 +284,7 @@ export class FileTail {
       this.changedNs = 0n;
       this.cachedRacy = true;
       this.observedStatKey = null;
-      this.cachedSnapshot = { lines: [], exists: true, unusable: "unsafe" };
+      this.cachedSnapshot = { lines: [], exists: true, unusable: "unsafe", generation: this.generation };
       return this.cachedSnapshot;
     }
     if (!file) {
@@ -386,7 +397,7 @@ export class FileTail {
       this.changedNs = fileStat.ctimeNs;
       this.cachedRacy = isRacy(mtimeMs);
       this.observedStatKey = statKey;
-      this.cachedSnapshot = { lines: [...this.lines], exists: true, updatedAt };
+      this.cachedSnapshot = { lines: [...this.lines], exists: true, updatedAt, generation: this.generation };
       return this.cachedSnapshot;
     } finally {
       await file.close();

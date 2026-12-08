@@ -157,23 +157,24 @@ interface PendingAgyTool {
   call: AgyToolCall;
 }
 
-/**
- * Convert parsed Antigravity entries into Paseo `ProviderTimelineItem`s.
- *
- * Pairing rule:
- * `PLANNER_RESPONSE` emits `N` `tool_calls` and subsequent `GENERIC` entries carry their execution
- * results (with intervening `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
- * Results are matched to pending tool calls by tool call ID when present, falling back to FIFO
- * order when IDs are absent on either side.
- */
-export function mapAgyEntriesToProviderItems(
-  entries: readonly AgyEntry[],
-  namespace: string,
-): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
-  const items: ProviderTimelineItem[] = [];
-  const timestamps: Record<string, string> = {};
-  const pendingQueue = new PendingAgyToolQueue<PendingAgyTool>();
+export interface AgyTimelineState {
+  readonly namespace: string;
+  items: ProviderTimelineItem[];
+  timestamps: Record<string, string>;
+  readonly pendingQueue: PendingAgyToolQueue<PendingAgyTool>;
+}
 
+export function createAgyTimelineState(namespace: string): AgyTimelineState {
+  return {
+    namespace,
+    items: [],
+    timestamps: {},
+    pendingQueue: new PendingAgyToolQueue<PendingAgyTool>(),
+  };
+}
+
+export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEntry[]): void {
+  const { namespace, items, timestamps, pendingQueue } = state;
   for (const entry of entries) {
     const id = (kind: string, index?: number) =>
       index === undefined
@@ -224,8 +225,7 @@ export function mapAgyEntriesToProviderItems(
         entry.toolCalls.forEach((call, idx) => {
           const itemId = id("tool", idx);
           const position = items.length;
-          pendingQueue.push({ position, itemId, call }, call.id);
-          emit({
+          pendingQueue.push({ position, itemId, call }, call.id);          emit({
             type: "tool_call",
             id: itemId,
             callId: itemId,
@@ -287,6 +287,22 @@ export function mapAgyEntriesToProviderItems(
       }
     }
   }
+}
 
-  return { items, timestamps };
+/**
+ * Convert parsed Antigravity entries into Paseo `ProviderTimelineItem`s.
+ *
+ * Pairing rule:
+ * `PLANNER_RESPONSE` emits `N` `tool_calls` and subsequent `GENERIC` entries carry their execution
+ * results (with intervening `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
+ * Results are matched to pending tool calls by tool call ID when present, falling back to FIFO
+ * order when IDs are absent on either side.
+ */
+export function mapAgyEntriesToProviderItems(
+  entries: readonly AgyEntry[],
+  namespace: string,
+): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
+  const state = createAgyTimelineState(namespace);
+  foldAgyTimeline(state, entries);
+  return { items: state.items, timestamps: state.timestamps };
 }

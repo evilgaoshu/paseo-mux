@@ -147,17 +147,26 @@ function apiErrorMessage(entry: ClaudeEntry): string | undefined {
   return msg?.trim() || undefined;
 }
 
-/**
- * Map a reconstructed active Claude Code branch into stable Paseo `ProviderTimelineItem`s.
- * - Pairs `tool_use` and `tool_result` blocks in place by `tool_use_id`.
- * - Handles Claude 2.1.x multi-line assistant messages (one JSONL line per content block).
- */
-export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], namespace: string) {
-  const items: ProviderTimelineItem[] = [];
-  const timestamps: Record<string, string> = {};
-  const pending = new Map<string, { position: number; name: string; input: unknown }>();
+export interface ClaudeTimelineState {
+  readonly namespace: string;
+  items: ProviderTimelineItem[];
+  timestamps: Record<string, string>;
+  pending: Map<string, { position: number; name: string; input: unknown }>;
+}
 
-  for (const entry of branch) {
+export function createClaudeTimelineState(namespace: string): ClaudeTimelineState {
+  return {
+    namespace,
+    items: [],
+    timestamps: {},
+    pending: new Map(),
+  };
+}
+
+export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly ClaudeEntry[]): void {
+  const { namespace, items, timestamps, pending } = state;
+
+  for (const entry of entries) {
     const id = (kind: string, index = 0) => `${namespace}:${JSON.stringify([entry.id, kind, index])}`;
     const emit = (item: ProviderTimelineItem) => {
       if (entry.timestamp) timestamps[item.id] = entry.timestamp;
@@ -288,6 +297,15 @@ export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], n
       }
     }
   }
+}
 
-  return { items, timestamps };
+/**
+ * Map a reconstructed active Claude Code branch into stable Paseo `ProviderTimelineItem`s.
+ * - Pairs `tool_use` and `tool_result` blocks in place by `tool_use_id`.
+ * - Handles Claude 2.1.x multi-line assistant messages (one JSONL line per content block).
+ */
+export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], namespace: string) {
+  const state = createClaudeTimelineState(namespace);
+  foldClaudeTimeline(state, branch);
+  return { items: state.items, timestamps: state.timestamps };
 }
