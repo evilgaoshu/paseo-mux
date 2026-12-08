@@ -111,6 +111,11 @@ const MAX_REMOTE_STALE_FAILURES = 3;
 const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
 const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CAPTURE_MAX_LINES = 2000;
+/**
+ * `block.event` params up to this size go as a positional argv JSON (works on every Rex CLI); larger ones go via
+ * `-` + stdin so they never hit Linux's per-argument `MAX_ARG_STRLEN` (128 KiB, `E2BIG`).
+ */
+export const REX_BLOCK_EVENT_ARGV_MAX_BYTES = 100 * 1024;
 
 export type RexExecFn = (
   args: readonly string[],
@@ -950,6 +955,37 @@ export class RexClient implements PaneBackend {
     });
   }
 
+  /**
+   * `rex api call block.event`: small params stay a positional JSON argument (supported by every Rex CLI);
+   * params over {@link REX_BLOCK_EVENT_ARGV_MAX_BYTES} are passed as `-` + stdin to avoid `E2BIG`. A Rex CLI
+   * without stdin params support fails that large call with an explicit `payload_too_large` error instead.
+   */
+  private async callBlockEvent(
+    block: { host: string | null; sessionId: string },
+    eventJson: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const bytes = Buffer.byteLength(eventJson, "utf8");
+    if (bytes <= REX_BLOCK_EVENT_ARGV_MAX_BYTES) {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], { signal });
+      return;
+    }
+    try {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", "-"], {
+        stdin: eventJson,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof BackendError) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new BackendError(
+        "payload_too_large",
+        `Rex block.event payload is ${bytes} bytes (over ${REX_BLOCK_EVENT_ARGV_MAX_BYTES}); passing it via stdin failed, ` +
+          `this rex CLI may not support stdin params for \`api call\`: ${detail}`,
+      );
+    }
+  }
+
   private warmRemoteHostsInBackground(): void {
     if (this.disposed || !this.includeRemoteHosts || this.remoteCacheTtlMs <= 0) return;
     void this.rawListRemoteHosts({ signal: this.disposeController.signal })
@@ -1405,7 +1441,9 @@ export class RexClient implements PaneBackend {
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
     if (!mapped.length) return { type: "ok" };
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...mapped], {
+    // `--` only when needed: a key starting with `-` must not be parsed as a CLI flag; plain key lists keep the original argv.
+    const separator = mapped.some((key) => key.startsWith("-")) ? ["--"] : [];
+    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...separator, ...mapped], {
       signal: options.signal,
     });
     this.invalidateHostCache(block.host);
@@ -1428,9 +1466,7 @@ export class RexClient implements PaneBackend {
         block_id: block.id,
         event: { type: "paste", payload: { text: payload } },
       });
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-        signal: options.signal,
-      });
+      await this.callBlockEvent(block, eventJson, options.signal);
       this.invalidateHostCache(block.host);
       return { type: "ok" };
     }
@@ -1662,9 +1698,7 @@ export class RexClient implements PaneBackend {
       block_id: block.id,
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
     });
-    await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-      signal: options.signal,
-    });
+    await this.callBlockEvent(block, eventJson, options.signal);
     await sleepMs(this.promptEnterDelayMs, options.signal);
     await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
