@@ -17,7 +17,8 @@ import { PLUGIN_VERSION } from "./plugin-version.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { isShellProcess } from "./shell.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
-import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { BackendError } from "./backend/types.js";
+import { type AgentInfo, type AgentSessionRef, type PaneProcessIdentityResult, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext, QuotaSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
@@ -1014,6 +1015,22 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const agents = await listPaneTargets(active.req);
     const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
     if (!agent) throw new Error("The agent is no longer running in its terminal.");
+    const liveRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
+    if (liveRemoteHost) {
+      throw new RestartError(`Agents on remote host ${liveRemoteHost} can't be restarted from this Paseo daemon.`);
+    }
+    let restartIdentity: PaneProcessIdentityResult | null = null;
+    try {
+      const raw = await active.req("pane.process_identity", { pane_id: agent.pane_id });
+      const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+      if (parsed.success) restartIdentity = parsed.data;
+    } catch (error) {
+      // A backend without the identity contract falls back to the prefix check above; anything else aborts the restart.
+      if (!(error instanceof BackendError && error.code === "unknown_method")) throw error;
+    }
+    if (restartIdentity && (restartIdentity.remote || restartIdentity.host !== null)) {
+      throw new RestartError(`Agents on remote host ${restartIdentity.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
+    }
     // Same routing as the overview row: the owner chat's adapter if one exists, else new-work routing.
     // Without the chat list the owner is unknown and `select` could pick a different adapter than the
     // overview offered, so a failed listing refuses the restart instead of guessing.

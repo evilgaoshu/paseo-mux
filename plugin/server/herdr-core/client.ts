@@ -1,11 +1,18 @@
 import {
   dispatchBackendRequest,
+  type BackendCapabilities,
   type BackendMethod,
   type BackendParams,
   type BackendResults,
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
+import {
+  buildLocalProcessIdentity,
+  buildRemoteProcessIdentity,
+  type LocalProcessIdentityReader,
+} from "../backend/process-identity.js";
+import { remoteHostOf } from "../../shared/remote.js";
 import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -29,6 +36,7 @@ import type {
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
+  PaneProcessIdentityResult,
   PaneProcessInfo,
   PaneProcessInfoResult,
   PaneReadResult,
@@ -177,6 +185,8 @@ export interface HerdrCoreClientOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** Injectable TTY resolver for Linux `/proc/<pid>/fd/0` lookup (for deterministic tests). */
   resolveTty?: (pid: number) => Promise<string | null>;
+  /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
+  readProcessInstanceId?: LocalProcessIdentityReader;
   /** TTL in ms for caching `buildSnapshot()` results (default 1200ms; `0` disables caching). */
   snapshotCacheTtlMs?: number;
   /** Clock in ms (for tests). Defaults to `Date.now`. */
@@ -455,6 +465,7 @@ export class HerdrCoreClient implements PaneBackend {
   readonly bin: string;
   private readonly sessionResolveOpts: HcSessionResolveOptions;
   private readonly resolveTty: (pid: number) => Promise<string | null>;
+  private readonly readProcessInstanceId?: LocalProcessIdentityReader;
   private readonly snapshotCacheTtlMs: number;
   private readonly now: () => number;
   private readonly reconnectBaseDelayMs: number;
@@ -496,6 +507,7 @@ export class HerdrCoreClient implements PaneBackend {
     };
     this.explicitProbes = options.probes;
     this.resolveTty = options.resolveTty ?? defaultResolveTty;
+    this.readProcessInstanceId = options.readProcessInstanceId;
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS);
     this.now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
@@ -510,6 +522,14 @@ export class HerdrCoreClient implements PaneBackend {
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: false,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+    };
   }
 
   /** Close all active subscriptions, the persistent RPC socket, and abort any in-flight requests. Idempotent. */
@@ -886,6 +906,53 @@ export class HerdrCoreClient implements PaneBackend {
     )) as HcTerminal;
     const tty = await this.resolveTerminalTty(term, addr);
     return { type: "pane_process_info", process_info: buildProcessInfo(term, tty) };
+  }
+
+  async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    const addr = parseHcPaneId(paneId);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    const nsPaneId = toHcPaneId(addr);
+    const remoteHost = remoteHostOf(nsPaneId);
+    if (remoteHost !== null) {
+      // Remote herdr-core terminal: NEVER read local `/proc`, run local `/bin/ps`, or call `resolveTty`.
+      let term: HcTerminal | undefined;
+      if (cached && this.snapshotCacheTtlMs > 0) {
+        const fresh = this.freshSnapshotCache();
+        if (fresh) {
+          term = fresh.terminalsByPaneId.get(nsPaneId);
+        } else {
+          const hadInFlight = this.snapshotInFlight !== null;
+          const snap = await this.buildSnapshot(options, false);
+          term = snap.terminalsByPaneId.get(nsPaneId);
+          if (!term && !hadInFlight) {
+            throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+          }
+        }
+      }
+      if (!term) {
+        term = (await this.rpcCall(
+          "terminal.get",
+          { terminal: addr },
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          options.signal,
+        )) as HcTerminal;
+      }
+      const pid = term.foreground?.pid ?? term.pid ?? null;
+      return buildRemoteProcessIdentity({
+        host: remoteHost,
+        pid,
+        tty: null,
+        unsupportedReason: "herdr-core remote terminal API does not expose a foreground process start-time or instance identity",
+      });
+    }
+    const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
+    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    return buildLocalProcessIdentity({
+      pid,
+      tty: proc.tty ?? null,
+      cached,
+      readProcessInstanceId: this.readProcessInstanceId,
+    });
   }
 
   async readPane(

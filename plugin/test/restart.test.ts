@@ -27,6 +27,10 @@ function rig(options: { name?: string; status?: string; exits?: boolean; startEr
         ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
         agent_status: phase === "old" ? options.status ?? "idle" : "idle" })] };
       if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? proc(5, "zsh") : proc(20, "node", "pi");
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null,
+          pid: phase === "old" ? 10 : phase === "shell" ? 5 : 20, instanceId: null, tty: null };
+      }
       if (method === "agent.start") {
         if (typeof params?.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(params.name)) {
           throw new BackendError("invalid_params", "agent.start requires a valid name");

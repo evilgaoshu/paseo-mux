@@ -1,11 +1,13 @@
 import {
   dispatchBackendRequest,
+  type BackendCapabilities,
   type BackendMethod,
   type BackendParams,
   type BackendResults,
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
+import { buildLocalProcessIdentity, type LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
@@ -17,6 +19,7 @@ import type {
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
+  PaneProcessIdentityResult,
   PaneProcessInfo,
   PaneProcessInfoResult,
   PaneReadResult,
@@ -87,6 +90,8 @@ export interface TmuxClientOptions {
   execTmux?: TmuxExecFn;
   /** Injectable foreground process inspector for offline tests. */
   inspectProcess?: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
+  readProcessInstanceId?: LocalProcessIdentityReader;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
@@ -272,6 +277,7 @@ function mapKeyToTmux(key: string): string {
 export class TmuxClient implements PaneBackend {
   private readonly execTmux: TmuxExecFn;
   private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  private readonly readProcessInstanceId?: LocalProcessIdentityReader;
   private readonly hookStore: TmuxHookStoreOptions;
   private readonly promptEnterDelayMs: number;
   private readonly observerPollMs: number;
@@ -318,6 +324,7 @@ export class TmuxClient implements PaneBackend {
     };
     this.inspectProcess =
       options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
+    this.readProcessInstanceId = options.readProcessInstanceId;
     this.hookStore = options.hookStore ?? {};
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.observerPollMs = options.observerPollMs ?? DEFAULT_TMUX_POLL_MS;
@@ -333,6 +340,14 @@ export class TmuxClient implements PaneBackend {
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: false,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+    };
   }
 
   /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
@@ -710,6 +725,17 @@ export class TmuxClient implements PaneBackend {
     }
     const process_info = await this.getProcessInfo(paneId, options);
     return { type: "pane_process_info", process_info };
+  }
+
+  async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
+    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    return buildLocalProcessIdentity({
+      pid,
+      tty: proc.tty ?? null,
+      cached,
+      readProcessInstanceId: this.readProcessInstanceId,
+    });
   }
 
   async readPane(

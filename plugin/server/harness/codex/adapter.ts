@@ -2,6 +2,7 @@ import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js
 import { confinedRegularSessionPath } from "../../activity.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
+import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { readCodexLatestQuota } from "./quota.js";
@@ -151,7 +152,7 @@ export const codexAdapter: CodexAdapter = {
   nativeSessionKey: (ref) => (ref.kind === "path" ? normalizeCodexPath(ref.value) ?? ref.value : ref.value),
   resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, ctx),
   openTranscript: (locator: CodexTranscriptLocator) => openCodexTranscript(locator),
-  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
     const expectation = {
       terminalId: target.terminalId,

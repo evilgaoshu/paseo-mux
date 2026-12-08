@@ -2,6 +2,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { PaneProcessIdentityResult } from "../server/backend/protocol.js";
 import type { BackendMethod, BackendRequestFn } from "../server/backend/pane-backend.js";
 import type { RequestOptions } from "../server/backend/types.js";
 
@@ -99,6 +100,18 @@ export class FakeBackend {
   reply(method: string, result: unknown): this {
     return this.handle(method, (request, stream) => {
       stream.end(JSON.stringify({ id: request.id, result }) + "\n");
+    });
+  }
+
+  /** Convenience: reply to `pane.process_identity` with a typed identity result (or per-pane callback). */
+  replyProcessIdentity(
+    result: PaneProcessIdentityResult | ((paneId: string, cached: boolean) => PaneProcessIdentityResult),
+  ): this {
+    return this.handle("pane.process_identity", (request, stream) => {
+      const paneId = String(request.params.pane_id ?? "");
+      const cached = request.params.cached === true;
+      const payload = typeof result === "function" ? result(paneId, cached) : result;
+      stream.end(JSON.stringify({ id: request.id, result: payload }) + "\n");
     });
   }
 

@@ -2,6 +2,7 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
@@ -298,7 +299,7 @@ export const claudeAdapter: ClaudeAdapter = {
     };
   },
   openTranscript: (locator) => openClaudeTranscript(locator),
-  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
     const expectation = {
       terminalId: target.terminalId,

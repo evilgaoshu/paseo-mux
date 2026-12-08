@@ -1,10 +1,16 @@
 import {
   dispatchBackendRequest,
+  type BackendCapabilities,
   type BackendMethod,
   type BackendParams,
   type BackendResults,
   type PaneBackend,
 } from "../backend/pane-backend.js";
+import {
+  buildLocalProcessIdentity,
+  buildRemoteProcessIdentity,
+  type LocalProcessIdentityReader,
+} from "../backend/process-identity.js";
 import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import { execFile } from "node:child_process";
@@ -23,6 +29,7 @@ import type {
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
+  PaneProcessIdentityResult,
   PaneProcessInfo,
   PaneProcessInfoResult,
   PaneReadResult,
@@ -170,6 +177,8 @@ export interface RexClientOptions {
   promptEnterDelayMs?: number;
   /** Optional `/proc/<pid>/cmdline` argv enricher (injectable for deterministic tests). */
   readProcArgv?: (pid: number) => Promise<string[] | null>;
+  /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
+  readProcessInstanceId?: LocalProcessIdentityReader;
   /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
   probes?: AgentProbeTable;
 }
@@ -812,6 +821,7 @@ export class RexClient implements PaneBackend {
   private readonly debounceMs: number;
   private readonly promptEnterDelayMs: number;
   private readonly readProcArgv: (pid: number) => Promise<string[] | null>;
+  private readonly readProcessInstanceId?: LocalProcessIdentityReader;
   private readonly explicitProbes?: AgentProbeTable;
   private readonly customNames = new Map<string, string | null>();
   private readonly revisionByBlock = new Map<string, number>();
@@ -865,6 +875,7 @@ export class RexClient implements PaneBackend {
     this.debounceMs = options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS;
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.readProcArgv = options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv);
+    this.readProcessInstanceId = options.readProcessInstanceId;
     this.explicitProbes = options.probes;
   }
 
@@ -874,6 +885,14 @@ export class RexClient implements PaneBackend {
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: true,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+    };
   }
 
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
@@ -1445,6 +1464,46 @@ export class RexClient implements PaneBackend {
       type: "pane_process_info",
       process_info: proc,
     };
+  }
+
+  async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    const target = parseRexPaneTarget(paneId);
+    if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    if (target.host !== null) {
+      // Remote Rex pane: NEVER read local `/proc` or run local `/bin/ps`.
+      if (cached) {
+        const ttl = this.remoteCacheTtlMs;
+        const snap = this.hostSnapshots.get(target.host);
+        if (snap && ttl > 0 && Date.now() - snap.fetchedAt < ttl) {
+          const hit = snap.processByPaneId.get(paneId);
+          if (hit) {
+            return buildRemoteProcessIdentity({
+              host: target.host,
+              pid: hit.foreground_process_group_id ?? hit.shell_pid ?? null,
+              tty: hit.tty ?? null,
+              unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
+            });
+          }
+        }
+      }
+      const block = await this.resolveBlockTarget(paneId, options, !cached);
+      const procRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "process", options);
+      const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, null);
+      return buildRemoteProcessIdentity({
+        host: target.host,
+        pid: proc.foreground_process_group_id ?? proc.shell_pid ?? null,
+        tty: proc.tty ?? null,
+        unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
+      });
+    }
+    const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
+    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    return buildLocalProcessIdentity({
+      pid,
+      tty: proc.tty ?? null,
+      cached,
+      readProcessInstanceId: this.readProcessInstanceId,
+    });
   }
 
   async readPane(

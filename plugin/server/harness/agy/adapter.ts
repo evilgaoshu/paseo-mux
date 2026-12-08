@@ -1,6 +1,7 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
@@ -217,7 +218,7 @@ export const agyAdapter: AgyAdapter = {
     };
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
-  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
     const expectation = {
       terminalId: target.terminalId,

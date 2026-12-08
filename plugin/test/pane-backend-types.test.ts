@@ -18,6 +18,7 @@ import type {
   IntegrationListResult,
   OkResult,
   PaneListResult,
+  PaneProcessIdentityResult,
   PaneProcessInfoResult,
   PaneReadResult,
   PingResult,
@@ -34,7 +35,7 @@ type IsExact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends 
 type AssertTrue<T extends true> = T;
 type IsUnknown<T> = unknown extends T ? ([T] extends [null] ? false : true) : false;
 
-// Compile-time assertions: BackendParams and BackendResults share the exact same 19 keys and no result is `unknown`.
+// Compile-time assertions: BackendParams and BackendResults share the exact same 20 keys and no result is `unknown`.
 type _ExactMethodKeyMatch = AssertTrue<IsExact<keyof BackendParams, keyof BackendResults>>;
 type _NoUnknownResult = AssertTrue<
   { [M in BackendMethod]: IsUnknown<BackendResults[M]> }[BackendMethod] extends false ? true : false
@@ -105,6 +106,15 @@ const SAMPLE_RESULTS: BackendResults = {
     type: "pane_process_info",
     process_info: { pane_id: "tmux:%1", foreground_processes: [] },
   },
+  "pane.process_identity": {
+    type: "pane_process_identity",
+    supported: true,
+    remote: false,
+    host: null,
+    pid: 100,
+    instanceId: "100@1",
+    tty: "/dev/pts/1",
+  },
   "pane.read": { type: "pane_read", read: { pane_id: "tmux:%1", text: "$ " } },
   "pane.send_keys": { type: "ok" },
   "pane.send_text": { type: "ok" },
@@ -118,6 +128,7 @@ const SAMPLE_RESULTS: BackendResults = {
 function makeTypedBackend(withClosePane = true): PaneBackend {
   const backend: PaneBackend = {
     request: (method, params, options) => dispatchBackendRequest(backend, "test", method, params, options),
+    capabilities: () => ({ closePane: withClosePane, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" }),
     ping: vi.fn(async () => SAMPLE_RESULTS.ping),
     integrationList: vi.fn(async () => SAMPLE_RESULTS["integration.list"]),
     listWorkspaces: vi.fn(async () => SAMPLE_RESULTS["workspace.list"]),
@@ -129,6 +140,7 @@ function makeTypedBackend(withClosePane = true): PaneBackend {
     listPanes: vi.fn(async () => SAMPLE_RESULTS["pane.list"]),
     ...(withClosePane ? { closePane: vi.fn(async () => SAMPLE_RESULTS["pane.close"]) } : {}),
     paneProcessInfo: vi.fn(async () => SAMPLE_RESULTS["pane.process_info"]),
+    inspectProcessIdentity: vi.fn(async () => SAMPLE_RESULTS["pane.process_identity"]),
     readPane: vi.fn(async () => SAMPLE_RESULTS["pane.read"]),
     paneSendKeys: vi.fn(async () => SAMPLE_RESULTS["pane.send_keys"]),
     sendText: vi.fn(async () => SAMPLE_RESULTS["pane.send_text"]),
@@ -158,6 +170,7 @@ describe("BackendResults typed contract", () => {
     expectTypeOf(request("pane.list")).toEqualTypeOf<Promise<PaneListResult>>();
     expectTypeOf(request("pane.close", { pane_id: "p1" })).toEqualTypeOf<Promise<OkResult>>();
     expectTypeOf(request("pane.process_info", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneProcessInfoResult>>();
+    expectTypeOf(request("pane.process_identity", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneProcessIdentityResult>>();
     expectTypeOf(request("pane.read", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneReadResult>>();
     expectTypeOf(request("pane.send_keys", { pane_id: "p1", keys: ["enter"] })).toEqualTypeOf<Promise<OkResult>>();
     expectTypeOf(request("pane.send_text", { pane_id: "p1", text: "hi" })).toEqualTypeOf<Promise<OkResult>>();
@@ -195,7 +208,7 @@ describe("BackendResults typed contract", () => {
 });
 
 describe("dispatchBackendRequest runtime routing and defensive conversion", () => {
-  it("dispatches all 19 BackendMethods with typed results and forwards RequestOptions", async () => {
+  it("dispatches all 20 BackendMethods with typed results and forwards RequestOptions", async () => {
     const b = makeTypedBackend(true);
     const signal = new AbortController().signal;
     const opts = { signal };
@@ -250,6 +263,11 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
       await dispatchBackendRequest(b, "test", "pane.process_info", { pane_id: "tmux:%1", cached: true }, opts),
     ).toEqual(SAMPLE_RESULTS["pane.process_info"]);
     expect(b.paneProcessInfo).toHaveBeenCalledWith("tmux:%1", opts, true);
+
+    expect(
+      await dispatchBackendRequest(b, "test", "pane.process_identity", { pane_id: "tmux:%1", cached: true }, opts),
+    ).toEqual(SAMPLE_RESULTS["pane.process_identity"]);
+    expect(b.inspectProcessIdentity).toHaveBeenCalledWith("tmux:%1", opts, true);
 
     expect(
       await dispatchBackendRequest(
