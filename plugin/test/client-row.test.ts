@@ -218,6 +218,37 @@ describe("compact vs expanded row view", () => {
     expect(expanded.speech).toContain("read-only, input unavailable");
   });
 
+  it("compact shows a warning-tone degraded marker when running in backend fallback without companion, and details explain it", () => {
+    const degraded = item({
+      status: "idle",
+      inputReady: false,
+      inputMode: "degraded",
+      lastActivityAt: new Date(NOW - 3 * 60_000).toISOString(),
+      stateChangedAt: new Date(NOW - 12 * 60_000).toISOString(),
+    });
+    const wide = rowTexts(degraded, "Pi fallback", NOW, { compact: false, grouped: true, expanded: false });
+    expect(wide.times).toBe("degraded (fallback)");
+    expect(wide.alert).toBe(true);
+    expect(wide.speech).toContain("degraded, backend fallback without companion");
+
+    const narrow = rowTexts(degraded, "Pi fallback", NOW, { compact: true, grouped: true, expanded: false });
+    expect(narrow.place).toBe("Idle · one");
+    expect(narrow.times).toBe("degraded");
+    expect(narrow.alert).toBe(true);
+
+    const details = detailLines(degraded, NOW);
+    expect(details).toContainEqual({
+      label: "Input",
+      value: expect.stringMatching(/Degraded.*backend fallback/i),
+    });
+
+    const companion = detailLines(item({ inputReady: true, inputMode: "companion" }), NOW);
+    expect(companion).toContainEqual({
+      label: "Input",
+      value: expect.stringMatching(/Companion connected/i),
+    });
+  });
+
   it("compact falls back to state duration, then session start, then cache, then empty, without repeating status on phones", () => {
     const stateOnly = item({
       status: "working",

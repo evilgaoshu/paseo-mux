@@ -156,6 +156,7 @@ export class MuxHarnessSession {
   private emittedMetricsKey: string | null = null;
   private quotaError: string | null = null;
   private commandsEmitted = false;
+  private degradedNoticeEmitted = false;
   /** Live view of this session's pane for pane-bound adapters; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
@@ -682,7 +683,21 @@ export class MuxHarnessSession {
       this.freeze("The bound agent was replaced", "The process-local input identity changed; no input will be sent to the replacement.");
       return null;
     }
-    return this.commitValidated(agent, process, { pid, tty: process.tty ?? null, instanceId: identity.instanceId }, seq);
+    const committed = this.commitValidated(agent, process, { pid, tty: process.tty ?? null, instanceId: identity.instanceId }, seq);
+    if (committed && identity.degraded && !this.degradedNoticeEmitted) {
+      this.degradedNoticeEmitted = true;
+      this.emit({
+        type: "session.notice",
+        sessionId: this.sessionId,
+        notice: {
+          id: "degraded-input",
+          severity: "warning",
+          title: identity.degraded.title ?? `${this.adapter.label} input is degraded`,
+          description: identity.degraded.description,
+        },
+      });
+    }
+    return committed;
   }
 
   /**
