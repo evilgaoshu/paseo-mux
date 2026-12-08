@@ -324,6 +324,16 @@ describe("The backend home buttons", () => {
     h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" } }) });
     const modelPill1 = h.buttons.find((b) => b.input.id === "mux-model");
     expect(modelPill1?.input.button.label).toBe("claude-opus-4-6 · high");
+    // Tapping it shows the full id and thinking level as read-only entries; it never navigates away (#21).
+    expect(modelPill1?.input.button.behavior).toMatchObject({
+      kind: "menu",
+      items: [
+        { kind: "item", id: "model", title: "Model: anthropic/claude-opus-4-6", disabled: true },
+        { kind: "item", id: "thinking", title: "Thinking: high", disabled: true },
+      ],
+    });
+    for (const item of modelPill1!.input.button.behavior.items) item.behavior.onPress();
+    expect(h.openScreen).not.toHaveBeenCalled();
 
     // Model already ending with -high does not duplicate suffix
     h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: "high" } }) });
@@ -331,9 +341,21 @@ describe("The backend home buttons", () => {
     const modelPill2 = h.buttons.filter((b) => b.input.id === "mux-model").at(-1);
     expect(modelPill2?.input.button.label).toBe("gemini-4-neon-high");
 
+    // Same compact label but a different thinking level: the details menu is refreshed, not left stale
+    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null } }) });
+    expect(modelPill2!.remove).toHaveBeenCalledOnce();
+    const modelPill3 = h.buttons.filter((b) => b.input.id === "mux-model").at(-1);
+    expect(modelPill3?.input.button.label).toBe("gemini-4-neon-high");
+    expect(modelPill3?.input.button.behavior.items.map((item: { id: string }) => item.id)).toEqual(["model"]);
+
+    // An unchanged update does not re-register the pill
+    const pillCount = h.buttons.length;
+    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null } }) });
+    expect(h.buttons.length).toBe(pillCount);
+
     // Archiving removes both home and model pills
     h.update({ kind: "upsert", agent: agent("a", { archivedAt: "today", runtimeInfo: { model: "google/gemini-4-neon-high" } }) });
-    expect(modelPill2!.remove).toHaveBeenCalledOnce();
+    expect(modelPill3!.remove).toHaveBeenCalledOnce();
     h.cleanup();
   });
 

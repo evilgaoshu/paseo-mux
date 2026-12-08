@@ -1,4 +1,4 @@
-import type { PluginClientContext, PluginButtonRegistration } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginButtonBehavior, PluginButtonRegistration } from "@getpaseo/plugin/client";
 import { muxChatReconnectRpc } from "../shared/rpc.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
@@ -17,6 +17,26 @@ function formatRuntimeModelBadge(runtimeInfo: { model?: string | null; thinkingO
   return `${shortModel} · ${thinking}`;
 }
 
+const doNothing = () => {};
+
+/**
+ * The model pill is read-only: tapping it shows the full model id and thinking level instead of navigating away (the
+ * Mux pill next to it already opens the home screen). The model itself is changed through Paseo's own model picker.
+ */
+function modelDetailsMenu(runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined): PluginButtonBehavior {
+  const model = runtimeInfo?.model?.trim() ?? "";
+  const thinking = runtimeInfo?.thinkingOptionId?.trim();
+  return {
+    kind: "menu",
+    items: [
+      { kind: "item", id: "model", title: `Model: ${model}`, icon: "Cpu", disabled: true, behavior: { kind: "action", onPress: doNothing } },
+      ...(thinking
+        ? [{ kind: "item" as const, id: "thinking", title: `Thinking: ${thinking}`, icon: "Brain", disabled: true, behavior: { kind: "action" as const, onPress: doNothing } }]
+        : []),
+    ],
+  };
+}
+
 /** Keep a way home in every backend chat, including chats restored after reconnect. */
 export function registerMuxHome(client: PluginClientContext): () => void {
   const lifetime = new AbortController();
@@ -24,7 +44,7 @@ export function registerMuxHome(client: PluginClientContext): () => void {
   let touched = new Set<string>();
   const pills = new Map<string, { workspaceId: string; button: PluginButtonRegistration }>();
   const reconnectPills = new Map<string, { workspaceId: string; button: PluginButtonRegistration }>();
-  const modelPills = new Map<string, { workspaceId: string; label: string; button: PluginButtonRegistration }>();
+  const modelPills = new Map<string, { workspaceId: string; detail: string; button: PluginButtonRegistration }>();
   const removeReconnect = (agentId: string) => {
     reconnectPills.get(agentId)?.button.remove();
     reconnectPills.delete(agentId);
@@ -142,12 +162,14 @@ export function registerMuxHome(client: PluginClientContext): () => void {
     }
     const modelLabel = formatRuntimeModelBadge(agent.runtimeInfo);
     if (modelLabel) {
+      // The menu shows the full id and thinking level, which can change while the compact label stays the same.
+      const detail = JSON.stringify([agent.runtimeInfo?.model?.trim(), agent.runtimeInfo?.thinkingOptionId?.trim() ?? null]);
       const existing = modelPills.get(agent.id);
-      if (!existing || existing.workspaceId !== agent.workspaceId || existing.label !== modelLabel) {
+      if (!existing || existing.workspaceId !== agent.workspaceId || existing.detail !== detail) {
         removeModel(agent.id);
         modelPills.set(agent.id, {
           workspaceId: agent.workspaceId,
-          label: modelLabel,
+          detail,
           button: client.addComposerPill({
             id: "mux-model",
             workspaceId: agent.workspaceId,
@@ -156,7 +178,7 @@ export function registerMuxHome(client: PluginClientContext): () => void {
               title: `Active model: ${modelLabel}`,
               icon: "Cpu",
               label: modelLabel,
-              behavior: { kind: "action", onPress: () => client.openScreen({ screenId: OVERVIEW_SCREEN_ID }) },
+              behavior: modelDetailsMenu(agent.runtimeInfo),
             },
           }),
         });
