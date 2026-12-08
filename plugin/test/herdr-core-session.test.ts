@@ -24,7 +24,6 @@ import {
   resolveHcSessionRef,
   writeHcSessionHook,
 } from "../server/herdr-core/session-resolve.js";
-// @ts-expect-error ESM script without .d.ts
 import { buildShellHookScript, main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
 
 function runHookScript(scriptPath: string, env: NodeJS.ProcessEnv, stdinPayload: string): Promise<void> {

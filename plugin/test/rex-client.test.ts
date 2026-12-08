@@ -51,7 +51,6 @@ import { readHint } from "../server/backend/attach.js";
 import { herdrCoreMachine } from "../shared/remote.js";
 import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
-// @ts-expect-error ESM script without .d.ts
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
 
 function runHookScript(scriptPath: string, env: NodeJS.ProcessEnv, stdinPayload: string): Promise<void> {

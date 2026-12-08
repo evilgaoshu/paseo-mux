@@ -12,6 +12,10 @@ import { COMPANION_NAME, main as runPiCompanion, resolvePiAgentDir } from "./ins
 
 const PI_COMPANION_MARKER = "// paseo-mux Pi input companion.";
 
+/**
+ * @param {string} filePath
+ * @returns {boolean}
+ */
 function isOurPiCompanion(filePath) {
   try {
     const stat = fs.lstatSync(filePath);
@@ -22,6 +26,12 @@ function isOurPiCompanion(filePath) {
   }
 }
 
+/**
+ * @param {readonly string[]} argv
+ * @param {Readonly<Record<string, string | undefined>>} [env]
+ * @param {string} [home]
+ * @returns {number}
+ */
 export function main(argv, env = process.env, home = os.homedir()) {
   const known = new Set(["--dry-run", "--force", "--optional"]);
   const unknown = argv.find((arg) => !known.has(arg));

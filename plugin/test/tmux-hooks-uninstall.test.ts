@@ -4,11 +4,8 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-// @ts-expect-error ESM script without .d.ts
 import { main as runInstallTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
-// @ts-expect-error ESM script without .d.ts
 import { main as runInstallPiCompanion } from "../scripts/install-pi-companion.mjs";
-// @ts-expect-error ESM script without .d.ts
 import { main as runUninstallHooks } from "../scripts/uninstall-hooks.mjs";
 
 let dir: string;
