@@ -269,6 +269,8 @@ interface PersistentRpcConn {
   ready: Promise<void>;
   isReady: boolean;
   closed: boolean;
+  /** Set after a request timed out while others were in flight: no new requests; closed once drained. */
+  retiring: boolean;
   nextId: number;
   completedCount: number;
   waiters: number;
@@ -1951,6 +1953,10 @@ export class HerdrCoreClient implements PaneBackend {
 
   private updateRpcSocketRef(conn: PersistentRpcConn): void {
     if (conn.closed || conn.socket.destroyed) return;
+    if (conn.retiring && conn.pending.size === 0 && conn.waiters === 0) {
+      conn.failAll(new RpcTransportError("herdr-core socket retired after a request timeout"));
+      return;
+    }
     if (conn.isReady && conn.pending.size === 0 && conn.waiters === 0) {
       conn.socket.unref();
     } else {
@@ -1976,6 +1982,7 @@ export class HerdrCoreClient implements PaneBackend {
       ready,
       isReady: false,
       closed: false,
+      retiring: false,
       nextId: 2,
       completedCount: 0,
       waiters: 0,
@@ -2059,10 +2066,10 @@ export class HerdrCoreClient implements PaneBackend {
 
   private getOrOpenRpcConn(): { conn: PersistentRpcConn; reused: boolean } {
     const existing = this.rpcConn;
-    if (existing && !existing.closed && !existing.socket.destroyed && existing.socket.writable) {
+    if (existing && !existing.closed && !existing.retiring && !existing.socket.destroyed && existing.socket.writable) {
       return { conn: existing, reused: existing.isReady || existing.completedCount > 0 };
     }
-    if (existing && !existing.closed) {
+    if (existing && !existing.closed && !existing.retiring) {
       existing.failAll(new RpcTransportError("herdr-core socket is no longer writable"));
     }
     return { conn: this.openRpcConn(), reused: false };
@@ -2093,7 +2100,7 @@ export class HerdrCoreClient implements PaneBackend {
         effective.removeEventListener("abort", onAbort);
       };
 
-      const finishReject = (err: unknown, tearDownIfIdle = false) => {
+      const finishReject = (err: unknown, tearDownIfIdle = false, retireIfBusy = false) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -2108,6 +2115,12 @@ export class HerdrCoreClient implements PaneBackend {
         if (tearDownIfIdle && conn.pending.size === 0 && conn.waiters === 0) {
           conn.failAll(err);
         } else {
+          if (retireIfBusy) {
+            // A timed-out request may mean the daemon is stuck on this connection. Keep the other in-flight requests
+            // (they may still be answered), but route new ones to a fresh socket instead of queueing them behind it.
+            conn.retiring = true;
+            if (this.rpcConn === conn) this.rpcConn = null;
+          }
           this.updateRpcSocketRef(conn);
         }
         reject(err);
@@ -2119,7 +2132,7 @@ export class HerdrCoreClient implements PaneBackend {
       };
 
       timer = setTimeout(() => {
-        finishReject(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`), true);
+        finishReject(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`), true, true);
       }, timeoutMs);
       timer.unref?.();
       effective.addEventListener("abort", onAbort, { once: true });
