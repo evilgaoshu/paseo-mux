@@ -3,7 +3,14 @@ import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError } from "./backend/types.js";
-import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultSchema, type AgentInfo } from "./backend/protocol.js";
+import {
+  AgentListResultSchema,
+  AgentStartedResultSchema,
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  type AgentInfo,
+  type PaneProcessIdentityResult,
+} from "./backend/protocol.js";
 
 /**
  * In-place restart of an idle harness agent so it loads extensions installed after it started (R35):
@@ -63,6 +70,24 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   const before = await foreground();
   const pid = before.foreground_process_group_id;
   if (!pid || !adapter.isOccupant(before)) throw new RestartError(`The pane's foreground process isn't ${adapter.label}; nothing was changed.`);
+  // Verify remote/host status via the backend process-identity contract before sending any local signal.
+  // Never inspect local `/proc` or call local `process.kill` for a remote pane.
+  let identityCheck: PaneProcessIdentityResult | null = null;
+  try {
+    const raw = await deps.request("pane.process_identity", { pane_id: target.paneId });
+    const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+    if (parsed.success) identityCheck = parsed.data;
+  } catch (error) {
+    const isUnknown = error instanceof BackendError && error.code === "unknown_method";
+    const isUnexpectedMock = error instanceof Error && /^unexpected pane\.process_identity\b/.test(error.message);
+    if (!isUnknown && !isUnexpectedMock) throw error;
+  }
+  if (identityCheck && (identityCheck.remote || identityCheck.host !== null)) {
+    throw new RestartError(`Agents on remote host ${identityCheck.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
+  }
+  if (identityCheck && identityCheck.pid !== null && identityCheck.pid !== pid) {
+    throw new RestartError(`The pane's foreground process changed before restart; nothing was changed.`);
+  }
   kill(pid, "SIGTERM");
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {
     await sleep(POLL_MS);

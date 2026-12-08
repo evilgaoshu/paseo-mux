@@ -1,9 +1,17 @@
-import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
-import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./backend/protocol.js";
+import {
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  type AgentInfo,
+  type AgentStatus,
+  type PaneProcessIdentityResult,
+  type PaneProcessInfo,
+  type PaneProcessInfoResult,
+} from "./backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
@@ -24,6 +32,8 @@ export interface SessionDeps {
   adapter: HarnessAdapter;
   listAgents(signal?: AbortSignal, terminalId?: string): Promise<AgentInfo[]>;
   request: BackendRequestFn;
+  /** Backend capabilities for this session's pane(s). Absent on legacy/minimal test harnesses (fail-closed for remote panes). */
+  capabilities?: (paneId?: string) => BackendCapabilities;
   subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
   emit(event: ProviderEvent): void;
   /** Claim a validated terminal, releasing the previous terminal after a move. */
@@ -597,14 +607,23 @@ export class MuxHarnessSession {
     const generation = this.state.generation;
     const binding = this.state.binding;
     const stale = () => seq < this.committedSeq;
-    const bindingRemoteHost = remoteHostOf(binding.terminalId);
-    if (bindingRemoteHost) {
+    const remoteIdentityCapable = (paneId: string): boolean =>
+      this.deps.capabilities ? this.deps.capabilities(paneId).processIdentity.remote : false;
+    const localIdentityCapable = (paneId: string): boolean =>
+      this.deps.capabilities ? this.deps.capabilities(paneId).processIdentity.local : false;
+    const freezeRemote = (host: string, reason?: string): AgentInfo | null => {
       if (stale()) return this.committed;
       this.freeze(
         "Remote pane cannot be validated locally",
-        `This pane runs on remote host ${bindingRemoteHost}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
+        reason
+          ? `This pane runs on remote host ${host}. ${reason}; this conversation is read-only.`
+          : `This pane runs on remote host ${host}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
       );
       return null;
+    };
+    const bindingRemoteHost = remoteHostOf(binding.terminalId);
+    if (bindingRemoteHost && !remoteIdentityCapable(binding.terminalId)) {
+      return freezeRemote(bindingRemoteHost);
     }
     const agents = await this.deps.listAgents(this.signal, binding.terminalId || undefined);
     if (!this.current(generation) || this.state.outcome !== "active") return null;
@@ -629,10 +648,11 @@ export class MuxHarnessSession {
     }
     if (!agent) {
       // Recovery by native ref only exists for native-ref bindings with a known ref; a null ref cannot disambiguate panes.
+      // Never cross host boundaries (local <-> remote or remote host A <-> remote host B).
       const matches = nativeRef && binding.sessionRef !== null
         ? agents.filter((candidate) =>
-          remoteHostOf(candidate.terminal_id) === null &&
-          remoteHostOf(candidate.pane_id) === null &&
+          remoteHostOf(candidate.terminal_id) === bindingRemoteHost &&
+          remoteHostOf(candidate.pane_id) === bindingRemoteHost &&
           adapterAcceptsKind(this.adapter, candidate.agent) &&
           sameRef(sessionRefOf(candidate), binding.sessionRef))
         : [];
@@ -650,13 +670,8 @@ export class MuxHarnessSession {
       return null;
     }
     const remoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
-    if (remoteHost) {
-      if (stale()) return this.committed;
-      this.freeze(
-        "Remote pane cannot be validated locally",
-        `This pane runs on remote host ${remoteHost}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
-      );
-      return null;
+    if (remoteHost && !remoteIdentityCapable(agent.pane_id)) {
+      return freezeRemote(remoteHost);
     }
     const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(await this.deps.request("pane.process_info", { pane_id: agent.pane_id }, { signal: this.signal }));
     if (!this.current(generation) || this.state.outcome !== "active") return null;
@@ -680,15 +695,62 @@ export class MuxHarnessSession {
       return null;
     }
     const previous = binding.occupant;
-    const nextTty = process.tty?.trim() || null;
+    const shouldQueryIdentity = remoteHost !== null || localIdentityCapable(agent.pane_id);
+    let procIdentity: PaneProcessIdentityResult | null = null;
+    if (shouldQueryIdentity) {
+      procIdentity = PaneProcessIdentityResultSchema.parse(
+        await this.deps.request("pane.process_identity", { pane_id: agent.pane_id }, { signal: this.signal }),
+      );
+      if (!this.current(generation) || this.state.outcome !== "active") return null;
+    }
+    const isRemote = remoteHost !== null || procIdentity?.remote === true || procIdentity?.host != null;
+    const effectiveRemoteHost = procIdentity?.host ?? remoteHost;
+    if (isRemote) {
+      if (!procIdentity || !procIdentity.supported || !procIdentity.remote || !effectiveRemoteHost || !procIdentity.instanceId) {
+        return freezeRemote(effectiveRemoteHost ?? "unknown", procIdentity?.reason);
+      }
+      if (procIdentity.pid !== pid) {
+        if (stale()) return this.committed;
+        this.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
+        return null;
+      }
+    }
+    const nextTty = (procIdentity?.tty?.trim() || null) ?? (process.tty?.trim() || null);
     const ttyChanged = previous !== undefined && previous.tty !== null && nextTty !== null && previous.tty !== nextTty;
     if (previous && (previous.pid !== pid || ttyChanged)) {
       if (stale()) return this.committed;
       this.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
       return null;
     }
-    const identity = await this.adapter.inspectInput({ pid, ref: binding.sessionRef,
-      pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process } }, this.signal);
+    let identity: { pid: number; instanceId: string; degraded?: { title?: string; description: string } };
+    if (isRemote && procIdentity?.supported && procIdentity.instanceId) {
+      // Lift #26's blanket remote freeze ONLY when the backend supplies a verified remote identity.
+      // Companion-backed adapters (e.g. Pi) still enforce adapter-level constraints with `processIdentity`
+      // without ever reading local `/proc`; non-companion adapters use the remote `instanceId` directly.
+      if (typeof this.adapter.inputCompanionStatus === "function") {
+        identity = await this.adapter.inspectInput(
+          {
+            pid,
+            ref: binding.sessionRef,
+            pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
+            processIdentity: procIdentity,
+          },
+          this.signal,
+        );
+      } else {
+        identity = { pid: procIdentity.pid ?? pid, instanceId: procIdentity.instanceId };
+      }
+    } else {
+      identity = await this.adapter.inspectInput(
+        {
+          pid,
+          ref: binding.sessionRef,
+          pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
+          ...(procIdentity ? { processIdentity: procIdentity } : {}),
+        },
+        this.signal,
+      );
+    }
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     if (identity.pid !== pid || (previous && previous.instanceId !== identity.instanceId)) {
       if (stale()) return this.committed;

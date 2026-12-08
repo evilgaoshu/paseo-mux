@@ -4,8 +4,9 @@ import { dispatchBackendRequest, type PaneBackend } from "../server/backend/pane
 function backend(overrides: Partial<PaneBackend> = {}): PaneBackend {
   const ok = vi.fn(async () => ({ ok: true }));
   return {
+    capabilities: () => ({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" }),
     ping: ok, integrationList: ok, listWorkspaces: ok, createWorkspace: ok, closeWorkspace: ok, listTabs: ok,
-    createTab: ok, closeTab: ok, listPanes: ok, paneProcessInfo: ok, readPane: ok, paneSendKeys: ok, sendText: ok,
+    createTab: ok, closeTab: ok, listPanes: ok, paneProcessInfo: ok, inspectProcessIdentity: ok, readPane: ok, paneSendKeys: ok, sendText: ok,
     agentList: ok, agentGet: ok, renameAgent: ok, startAgent: ok, agentPrompt: ok,
     ...overrides,
   } as unknown as PaneBackend;
@@ -24,6 +25,10 @@ describe("dispatchBackendRequest", () => {
     expect(b.agentPrompt).toHaveBeenLastCalledWith({ target: "t", text: "hi", allowWorking: true }, {});
     await dispatchBackendRequest(b, "test", "agent.rename", { target: "t", name: 7 });
     expect(b.renameAgent).toHaveBeenCalledWith("t", null, {});
+    await dispatchBackendRequest(b, "test", "pane.process_identity", { pane_id: "tmux:%1" });
+    expect(b.inspectProcessIdentity).toHaveBeenCalledWith("tmux:%1", {}, false);
+    await dispatchBackendRequest(b, "test", "pane.process_identity", { pane_id: "tmux:%1", cached: true });
+    expect(b.inspectProcessIdentity).toHaveBeenLastCalledWith("tmux:%1", {}, true);
   });
 
   it("rejects unknown methods and pane.close on backends without it", async () => {

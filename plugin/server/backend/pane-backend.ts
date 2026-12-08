@@ -4,6 +4,7 @@ import type {
   AgentPromptedResult,
   IntegrationListResult,
   PaneListResult,
+  PaneProcessIdentityResult,
   PaneProcessInfoResult,
   PaneReadResult,
   PingResult,
@@ -30,6 +31,8 @@ export interface BackendParams {
   "pane.close": { pane_id: string };
   /** `cached`: an overview read that may be served from a backend's short-lived cache; otherwise read live. */
   "pane.process_info": { pane_id: string; cached?: boolean };
+  /** `cached`: an overview/dedup probe that may use a backend's short-lived cache; otherwise inspect live. */
+  "pane.process_identity": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
   "pane.send_keys": { pane_id: string; keys: readonly string[] };
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
@@ -75,11 +78,34 @@ export interface StartAgentParams {
   args?: readonly string[];
 }
 
+export interface ProcessIdentityCapability {
+  /** Backend can supply stable process identity (PID + start/instance token) for local panes. */
+  readonly local: boolean;
+  /** Backend can supply genuine remote-host-scoped process identity (without local `/proc`) for remote panes. */
+  readonly remote: boolean;
+}
+
+/** Pre-write verification mode supported for guarded keystroke delivery (prepared for C4). */
+export type GuardedWriteCapability = "atomic" | "best-effort" | "none";
+
+/**
+ * Capability descriptor reported by a pane backend (or resolved for a specific `paneId` by a composite backend).
+ */
+export interface BackendCapabilities {
+  /** Backend supports closing an individual pane (`pane.close`). */
+  readonly closePane: boolean;
+  /** Process identity verification support for local vs. remote panes. */
+  readonly processIdentity: ProcessIdentityCapability;
+  /** Pre-write verification mode supported for guarded keystroke delivery. */
+  readonly guardedWrite: GuardedWriteCapability;
+}
+
 /**
  * Typed operations a terminal multiplexer backend implements (`herdr-core`, Rex, tmux).
  * `request()` on each backend is {@link dispatchBackendRequest} over these methods.
  */
 export interface PaneBackend {
+  capabilities(paneId?: string): BackendCapabilities;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
   listWorkspaces(options?: RequestOptions): Promise<WorkspaceListResult>;
@@ -92,6 +118,7 @@ export interface PaneBackend {
   /** Optional: backends without a pane-close primitive reject `pane.close` as unknown. */
   closePane?(paneId: string, options?: RequestOptions): Promise<unknown>;
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
+  inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown>;
   sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<unknown>;
@@ -146,6 +173,8 @@ export function dispatchBackendRequest(
       return backend.closePane(String(params.pane_id ?? ""), options);
     case "pane.process_info":
       return backend.paneProcessInfo(String(params.pane_id ?? ""), options, params.cached === true);
+    case "pane.process_identity":
+      return backend.inspectProcessIdentity(String(params.pane_id ?? ""), options, params.cached === true);
     case "pane.read":
       return backend.readPane(
         String(params.pane_id ?? ""),
