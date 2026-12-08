@@ -13,7 +13,7 @@ import {
   resolveAgyTranscriptPath,
   sanitizeAgySessionId,
 } from "../server/harness/agy/paths.js";
-import { agyAdapter, agyResumeArgs } from "../server/harness/agy/adapter.js";
+import { agyAdapter, agyResumeArgs, openAgyTranscript } from "../server/harness/agy/adapter.js";
 
 let tempDir: string;
 
@@ -81,7 +81,9 @@ describe("agy path helpers", () => {
     expect(await resolveAgyTranscriptPath({ kind: "path", value: compactPath }, ctx, { requireExists: true })).toBe(fullPath);
     expect(await agyAdapter.resolveTranscript({ kind: "path", value: compactPath }, ctx)).toMatchObject({
       path: fullPath,
-      nativeSessionKey: fullPath,
+      // The key stays the reported path so item ids don't change when the full sibling appears.
+      nativeSessionKey: compactPath,
+      agyRef: { kind: "path", value: compactPath },
     });
 
     // Rejects files outside session roots (including when ctx doesn't authorize tempDir).
@@ -110,6 +112,26 @@ describe("agy path helpers", () => {
     // Rejects relative or non-jsonl paths.
     expect(normalizeAgyTranscriptPath("relative/transcript.jsonl")).toBeNull();
     expect(normalizeAgyTranscriptPath("/tmp/not-jsonl.txt")).toBeNull();
+  });
+
+  it("re-resolves a path ref under a symlinked data dir when the reader opens it", async () => {
+    const id = "44444444-5555-6666-7777-888888888888";
+    const realData = join(tempDir, "real-data");
+    const linkData = join(tempDir, "link-data");
+    await mkdir(join(realData, "brain", id, ".system_generated", "logs"), { recursive: true });
+    await symlink(realData, linkData);
+    const ctx = { home: tempDir, env: { AGY_DATA_DIR: linkData } };
+    const reported = join(linkData, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+    await writeFile(reported, '{"step_index":0,"type":"USER_INPUT","content":"hi"}\n');
+    const locator = await agyAdapter.resolveTranscript({ kind: "path", value: reported }, ctx);
+    expect(locator).toMatchObject({ nativeSessionKey: reported, agyRef: { kind: "path", value: reported } });
+    const reader = openAgyTranscript(locator!, { pollMs: 20 });
+    try {
+      const snapshot = await reader.snapshot();
+      expect(snapshot.items.length).toBeGreaterThan(0);
+    } finally {
+      reader.close();
+    }
   });
 
   it("builds safe --conversation resume args and rejects unsafe refs", () => {

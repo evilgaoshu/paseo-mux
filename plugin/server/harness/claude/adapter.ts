@@ -176,7 +176,7 @@ export const claudeAdapter: ClaudeAdapter = {
       if (!confined) return null;
       return {
         path: confined,
-        nativeSessionKey: confined,
+        nativeSessionKey: normalized,
         ref,
         cwd: ctx.cwd,
         pathContext: ctx,

@@ -133,8 +133,10 @@ export const agyAdapter: AgyAdapter = {
       if (!resolved) return null;
       return {
         path: resolved,
-        nativeSessionKey: resolved,
-        agyRef: { kind: "path", value: resolved },
+        // Keep the reported path as the key and re-resolution ref: `resolved` may be a real path outside the
+        // (unresolved) roots, or the full sibling of a compact transcript, which would change item ids.
+        nativeSessionKey: normalized,
+        agyRef: { kind: "path", value: normalized },
         ...(hostCtx ? { agyHost: hostCtx } : {}),
       };
     }

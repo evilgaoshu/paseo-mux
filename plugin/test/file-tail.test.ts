@@ -191,4 +191,35 @@ it("enforces maxBytes, maxLineBytes (complete and partial), and maxLines caps an
   expect((await countTail.snapshot()).lines).toEqual(["l1", "l2", "l3"]);
   await appendFile(countPath, "l4\n");
   expect((await countTail.snapshot()).unusable).toBe("oversized");
+  // Further appends stay oversized; an in-place rewrite with a different first line is read afresh.
+  await appendFile(countPath, "l5\n");
+  expect((await countTail.snapshot()).unusable).toBe("oversized");
+  await writeFile(countPath, "a-new-first-line\n");
+  const rewritten = await countTail.snapshot();
+  expect(rewritten.unusable).toBeUndefined();
+  expect(rewritten.lines).toEqual(["a-new-first-line"]);
+});
+
+it("does not re-read an over-line-count file from the start on every append", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mux-file-tail-sticky-"));
+  roots.push(root);
+  const path = join(root, "count.jsonl");
+  const tail = new FileTail(path, { pollMs: 20, maxLines: 3 });
+  tails.push(tail);
+  await writeFile(path, "l1\nl2\nl3\nl4\n");
+  expect((await tail.snapshot()).unusable).toBe("oversized");
+  const fsPromises = await import("node:fs/promises");
+  const handle = await fsPromises.open(path, "r");
+  const proto = Object.getPrototypeOf(handle) as { read: (...args: unknown[]) => Promise<{ bytesRead: number }> };
+  await handle.close();
+  const readSpy = vi.spyOn(proto, "read");
+  try {
+    await appendFile(path, "l5\n");
+    expect((await tail.snapshot()).unusable).toBe("oversized");
+    // Only the first-line comparison is read, not the whole file.
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect((readSpy.mock.calls[0]![0] as Buffer).length).toBe(3);
+  } finally {
+    readSpy.mockRestore();
+  }
 });
