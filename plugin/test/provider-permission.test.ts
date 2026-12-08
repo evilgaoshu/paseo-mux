@@ -15,6 +15,7 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import type { PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
 import { DecisionRowSchema, describeDecision } from "../shared/decision.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const config = { cwd: "/work", env: { PASEO_AGENT_ID: "agent-1" }, mcpServers: {}, settings: {}, persist: true };
 function makeAgent(status: AgentInfo["agent_status"] = "idle"): AgentInfo {
@@ -56,12 +57,12 @@ async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_s
   options.binding?.(binding);
   const session: MuxHarnessSession = new MuxHarnessSession("local", binding, {
     adapter, listAgents: async () => [agent],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
         pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }] } };
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => {
       events.push(ProviderEventSchema.parse(event));

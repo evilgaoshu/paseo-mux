@@ -1,4 +1,10 @@
-import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import {
+  dispatchBackendRequest,
+  type BackendMethod,
+  type BackendParams,
+  type BackendResults,
+  type PaneBackend,
+} from "../backend/pane-backend.js";
 import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import { execFile } from "node:child_process";
@@ -1134,7 +1140,11 @@ export class RexClient implements PaneBackend {
   }
 
   /** Route a `BackendParams` request to the typed operations below. */
-  async request(method: string, params: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<unknown> {
+  request<M extends BackendMethod>(
+    method: M,
+    params?: BackendParams[M],
+    options: RequestOptions = {},
+  ): Promise<BackendResults[M]> {
     return dispatchBackendRequest(this, "Rex", method, params, options);
   }
 
