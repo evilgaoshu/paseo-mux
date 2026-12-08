@@ -1,11 +1,36 @@
-import { watch, type FSWatcher } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { constants, watch, type FSWatcher } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { basename, dirname } from "node:path";
+
+/** Default upper bound on file size tailed into memory (64 MiB). */
+export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
+/** Default upper bound on a single line (or incomplete trailing line) in bytes (4 MiB). */
+export const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024;
+
+const SAFE_OPEN_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0);
+const UNSAFE_OPEN_CODES = new Set(["ELOOP", "EMLINK", "EISDIR", "ENXIO"]);
+const NEWLINE_BUF = Buffer.from([10]);
+
+export interface FileTailOptions {
+  pollMs?: number;
+  maxBytes?: number;
+  maxLineBytes?: number;
+  maxLines?: number;
+}
 
 export interface FileTailSnapshot {
   lines: readonly string[];
   updatedAt?: string;
   exists: boolean;
+  /**
+   * Set when the path exists on disk but cannot be tailed safely:
+   * - `"unsafe"`: symlink, FIFO, device, directory, or other non-regular file
+   * - `"oversized"`: file exceeds `maxBytes`, a line exceeds `maxLineBytes`, or lines exceed `maxLines`
+   */
+  unusable?: "unsafe" | "oversized";
 }
 
 /**
@@ -24,10 +49,12 @@ export class FileTail {
   private partial = Buffer.alloc(0);
   private header = Buffer.alloc(0);
   private offset = 0;
+  private fileSize = 0;
   private identity = "";
   private modifiedNs = 0n;
   private changedNs = 0n;
   private exists = false;
+  private unusable: "unsafe" | "oversized" | null = null;
   private cachedRacy = false;
   private cachedSnapshot: FileTailSnapshot | null = null;
   private observedStatKey: string | null = null;
@@ -38,10 +65,21 @@ export class FileTail {
   private watcher?: FSWatcher;
   private timer?: NodeJS.Timeout;
   private readonly pollMs: number;
+  private readonly maxBytes: number;
+  private readonly maxLineBytes: number;
+  private readonly maxLines?: number;
 
-  constructor(private readonly path: string, options: { pollMs?: number } = {}) {
+  constructor(private readonly path: string, options: FileTailOptions = {}) {
     this.pollMs = options.pollMs ?? 2000;
+    this.maxBytes = options.maxBytes ?? DEFAULT_MAX_FILE_BYTES;
+    this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+    this.maxLines = options.maxLines;
     if (!Number.isFinite(this.pollMs) || this.pollMs <= 0) throw new Error("pollMs must be positive");
+    if (!Number.isFinite(this.maxBytes) || this.maxBytes <= 0) throw new Error("maxBytes must be positive");
+    if (!Number.isFinite(this.maxLineBytes) || this.maxLineBytes <= 0) throw new Error("maxLineBytes must be positive");
+    if (this.maxLines !== undefined && (!Number.isFinite(this.maxLines) || this.maxLines <= 0)) {
+      throw new Error("maxLines must be positive");
+    }
   }
 
   snapshot(): Promise<FileTailSnapshot> {
@@ -88,8 +126,8 @@ export class FileTail {
     if (this.closed || !this.listeners.size || this.polling) return;
     this.polling = true;
     try {
-      const st = await stat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return null;
+      const st = await lstat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
         return undefined;
       });
       if (this.closed || !this.listeners.size || st === undefined) return;
@@ -144,6 +182,8 @@ export class FileTail {
     }
     this.reset();
     this.exists = false;
+    this.unusable = null;
+    this.fileSize = 0;
     this.identity = "";
     this.modifiedNs = 0n;
     this.changedNs = 0n;
@@ -153,33 +193,87 @@ export class FileTail {
     return this.cachedSnapshot;
   }
 
+  private markUnusable(
+    reason: "unsafe" | "oversized",
+    identity: string,
+    size: number,
+    modifiedNs: bigint,
+    changedNs: bigint,
+    mtimeMs: number,
+    updatedAt: string,
+    statKey: string,
+  ): FileTailSnapshot {
+    if (this.exists && this.unusable === reason && this.cachedSnapshot && this.observedStatKey === statKey) {
+      this.cachedRacy = isRacy(mtimeMs);
+      return this.cachedSnapshot;
+    }
+    this.reset();
+    this.exists = true;
+    this.unusable = reason;
+    this.identity = identity;
+    this.fileSize = size;
+    this.modifiedNs = modifiedNs;
+    this.changedNs = changedNs;
+    this.cachedRacy = isRacy(mtimeMs);
+    this.observedStatKey = statKey;
+    this.cachedSnapshot = { lines: [], exists: true, unusable: reason, updatedAt };
+    return this.cachedSnapshot;
+  }
+
   private async refresh(): Promise<FileTailSnapshot> {
     if (this.closed) throw new Error("File tail is closed");
-    const preStat = await stat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
+    const preStat = await lstat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
     });
     if (this.closed) throw new Error("File tail is closed");
     if (!preStat) return this.markMissing();
     const preIdentity = `${preStat.dev}:${preStat.ino}`;
     const preSize = Number(preStat.size);
-    const preKey = `${preIdentity}:${preSize}:${preStat.mtimeNs}:${preStat.ctimeNs}`;
+    const preKey = `${preIdentity}:${preStat.size}:${preStat.mtimeNs}:${preStat.ctimeNs}`;
+    const preMtimeMs = preStat.mtime.getTime();
+    const preUpdatedAt = preStat.mtime.toISOString();
+    if (!preStat.isFile()) {
+      return this.markUnusable("unsafe", preIdentity, preSize, preStat.mtimeNs, preStat.ctimeNs, preMtimeMs, preUpdatedAt, preKey);
+    }
+    if (preStat.size > BigInt(this.maxBytes)) {
+      return this.markUnusable("oversized", preIdentity, preSize, preStat.mtimeNs, preStat.ctimeNs, preMtimeMs, preUpdatedAt, preKey);
+    }
     if (
       this.exists &&
       this.cachedSnapshot &&
       !this.cachedRacy &&
       this.identity === preIdentity &&
-      preSize === this.offset &&
+      preSize === this.fileSize &&
       preStat.mtimeNs === this.modifiedNs &&
       preStat.ctimeNs === this.changedNs
     ) {
       this.observedStatKey = preKey;
       return this.cachedSnapshot;
     }
-    const file = await open(this.path, "r").catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
+    let openUnsafe = false;
+    const file = await open(this.path, SAFE_OPEN_FLAGS).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      if (error.code && UNSAFE_OPEN_CODES.has(error.code)) {
+        openUnsafe = true;
+        return null;
+      }
+      throw error;
     });
+    if (openUnsafe) {
+      if (this.closed) throw new Error("File tail is closed");
+      this.reset();
+      this.exists = true;
+      this.unusable = "unsafe";
+      this.fileSize = 0;
+      this.identity = "";
+      this.modifiedNs = 0n;
+      this.changedNs = 0n;
+      this.cachedRacy = true;
+      this.observedStatKey = null;
+      this.cachedSnapshot = { lines: [], exists: true, unusable: "unsafe" };
+      return this.cachedSnapshot;
+    }
     if (!file) {
       if (this.closed) throw new Error("File tail is closed");
       return this.markMissing();
@@ -188,14 +282,25 @@ export class FileTail {
       const fileStat = await file.stat({ bigint: true });
       const identity = `${fileStat.dev}:${fileStat.ino}`;
       const size = Number(fileStat.size);
-      const statKey = `${identity}:${size}:${fileStat.mtimeNs}:${fileStat.ctimeNs}`;
+      const statKey = `${identity}:${fileStat.size}:${fileStat.mtimeNs}:${fileStat.ctimeNs}`;
+      const mtimeMs = fileStat.mtime.getTime();
+      const updatedAt = fileStat.mtime.toISOString();
+      if (!fileStat.isFile()) {
+        if (this.closed) throw new Error("File tail is closed");
+        return this.markUnusable("unsafe", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+      }
+      if (fileStat.size > BigInt(this.maxBytes)) {
+        if (this.closed) throw new Error("File tail is closed");
+        return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+      }
       const unchangedStat =
         this.exists &&
+        this.unusable === null &&
         this.identity === identity &&
-        size === this.offset &&
+        size === this.fileSize &&
         fileStat.mtimeNs === this.modifiedNs &&
         fileStat.ctimeNs === this.changedNs;
-      let reset = !this.exists || this.identity !== identity || size < this.offset;
+      let reset = !this.exists || this.unusable !== null || this.identity !== identity || size < this.offset;
       if (!reset && size === this.offset &&
           (fileStat.mtimeNs !== this.modifiedNs || fileStat.ctimeNs !== this.changedNs)) reset = true;
       if (!reset && this.header.length) {
@@ -205,7 +310,7 @@ export class FileTail {
       }
       if (!reset && unchangedStat && this.cachedSnapshot) {
         if (this.closed) throw new Error("File tail is closed");
-        this.cachedRacy = isRacy(fileStat.mtime.getTime());
+        this.cachedRacy = isRacy(mtimeMs);
         this.observedStatKey = statKey;
         return this.cachedSnapshot;
       }
@@ -216,23 +321,59 @@ export class FileTail {
         const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - this.offset), this.offset);
         if (!bytesRead) break;
         this.offset += bytesRead;
-        const bytes = this.partial.length ? Buffer.concat([this.partial, buffer.subarray(0, bytesRead)]) : buffer.subarray(0, bytesRead);
-        let start = 0;
-        for (let end = bytes.indexOf(10, start); end !== -1; end = bytes.indexOf(10, start)) {
-          if (!this.header.length) this.header = Buffer.from(bytes.subarray(start, end + 1));
-          this.lines.push(bytes.subarray(start, end).toString("utf8").replace(/\r$/, ""));
+        const chunk = buffer.subarray(0, bytesRead);
+        const firstNl = chunk.indexOf(10);
+        if (firstNl === -1) {
+          if (this.partial.length + chunk.length > this.maxLineBytes) {
+            if (this.closed) throw new Error("File tail is closed");
+            return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+          }
+          this.partial = this.partial.length ? Buffer.concat([this.partial, chunk]) : Buffer.from(chunk);
+          continue;
+        }
+        if (this.partial.length + firstNl > this.maxLineBytes) {
+          if (this.closed) throw new Error("File tail is closed");
+          return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+        }
+        if (this.maxLines !== undefined && this.lines.length >= this.maxLines) {
+          if (this.closed) throw new Error("File tail is closed");
+          return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+        }
+        const firstBuf = this.partial.length
+          ? Buffer.concat([this.partial, chunk.subarray(0, firstNl)])
+          : chunk.subarray(0, firstNl);
+        if (!this.header.length) this.header = Buffer.concat([firstBuf, NEWLINE_BUF]);
+        this.lines.push(firstBuf.toString("utf8").replace(/\r$/, ""));
+        let start = firstNl + 1;
+        for (let end = chunk.indexOf(10, start); end !== -1; end = chunk.indexOf(10, start)) {
+          if (end - start > this.maxLineBytes) {
+            if (this.closed) throw new Error("File tail is closed");
+            return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+          }
+          if (this.maxLines !== undefined && this.lines.length >= this.maxLines) {
+            if (this.closed) throw new Error("File tail is closed");
+            return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+          }
+          this.lines.push(chunk.subarray(start, end).toString("utf8").replace(/\r$/, ""));
           start = end + 1;
         }
-        this.partial = Buffer.from(bytes.subarray(start));
+        const remainder = chunk.subarray(start);
+        if (remainder.length > this.maxLineBytes) {
+          if (this.closed) throw new Error("File tail is closed");
+          return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+        }
+        this.partial = remainder.length ? Buffer.from(remainder) : Buffer.alloc(0);
       }
       if (this.closed) throw new Error("File tail is closed");
       this.identity = identity;
+      this.fileSize = size;
       this.exists = true;
+      this.unusable = null;
       this.modifiedNs = fileStat.mtimeNs;
       this.changedNs = fileStat.ctimeNs;
-      this.cachedRacy = isRacy(fileStat.mtime.getTime());
+      this.cachedRacy = isRacy(mtimeMs);
       this.observedStatKey = statKey;
-      this.cachedSnapshot = { lines: [...this.lines], exists: true, updatedAt: fileStat.mtime.toISOString() };
+      this.cachedSnapshot = { lines: [...this.lines], exists: true, updatedAt };
       return this.cachedSnapshot;
     } finally {
       await file.close();

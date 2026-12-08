@@ -15,8 +15,9 @@ import type {
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
 import { listClaudeCommands, type ClaudeCommand } from "./commands.js";
+import { confinedRegularSessionPath } from "../../activity.js";
 import {
-  claudeProjectsDir,
+  claudeSessionRoots,
   isValidClaudeSessionId,
   normalizeClaudeSessionPath,
   primaryClaudeSessionPath,
@@ -161,7 +162,7 @@ export const claudeAdapter: ClaudeAdapter = {
     args: (_config: ProviderSessionConfig): string[] => [],
   },
   resumeArgs,
-  sessionRoots: (ctx) => [claudeProjectsDir(ctx)],
+  sessionRoots: (ctx) => claudeSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),
   foldTranscriptLines: foldClaudeTranscriptLines,
   nativeSessionKey: (ref: AgentSessionRef) =>
@@ -171,9 +172,11 @@ export const claudeAdapter: ClaudeAdapter = {
     if (ref.kind === "path") {
       const normalized = normalizeClaudeSessionPath(ref.value);
       if (!normalized) return null;
+      const confined = await confinedRegularSessionPath(normalized, claudeSessionRoots(ctx));
+      if (!confined) return null;
       return {
-        path: normalized,
-        nativeSessionKey: normalized,
+        path: confined,
+        nativeSessionKey: confined,
         ref,
         cwd: ctx.cwd,
         pathContext: ctx,
