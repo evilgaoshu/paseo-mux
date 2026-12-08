@@ -722,7 +722,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
         rexCalls.some(
           (c) =>
             c.stdin === "hello rex" ||
-            (c.args.includes("block.event") && c.args.includes("-") && (c.stdin?.includes("hello rex") ?? false)),
+            (c.args.includes("block.event") && c.args.some((a) => a.includes("hello rex"))),
         ),
       ).toBe(true);
     } finally {
