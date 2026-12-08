@@ -23,7 +23,7 @@ import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PermissionResponder } from "./host.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 
 export interface ProviderHooks {
   /** Factory for the backend client (the composite herdr-core + Rex + tmux backend in production). */
@@ -116,7 +116,7 @@ export function createMuxProvider(
       let closed = false;
       const emit = (event: ProviderEvent) => { if (!closed) for (const listener of listeners) listener(event); };
       // Each session pins the socket and the backend session it opened on: a settings change applies to new
-      // operations only and never moves an open chat to another the backend daemon (P3.7A).
+      // operations only and never moves an open chat to another backend daemon (P3.7A).
       const sessionDeps = async (): Promise<SessionDeps & { socketPath: string }> => {
         const socketPath = await getSocketPath();
         const backend = await client();
@@ -242,8 +242,8 @@ export function createMuxProvider(
               if (bindOption !== undefined) {
                 const parsed = BindOptionSchema.safeParse(bindOption);
                 if (!parsed.success) throw new Error("Invalid muxBind option: expected { terminalId, paneId? }");
-                const requestedRemoteHost = herdrCoreMachine(parsed.data.terminalId)
-                  ?? (parsed.data.paneId ? herdrCoreMachine(parsed.data.paneId) : null);
+                const requestedRemoteHost = remoteHostOf(parsed.data.terminalId)
+                  ?? (parsed.data.paneId ? remoteHostOf(parsed.data.paneId) : null);
                 if (requestedRemoteHost) {
                   throw new Error(`Can't bind remote terminal ${parsed.data.terminalId} on host ${requestedRemoteHost}; run Paseo on ${requestedRemoteHost} to chat with remote panes.`);
                 }
@@ -252,7 +252,7 @@ export function createMuxProvider(
                 const agent = (await deps.listAgents(controller.signal)).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
                 if (closed) return;
                 if (!agent) throw new Error(`The agent in terminal ${parsed.data.terminalId} is no longer running`);
-                const agentRemoteHost = herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id);
+                const agentRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
                 if (agentRemoteHost) {
                   throw new Error(`Can't bind remote terminal ${agent.terminal_id} on host ${agentRemoteHost}; run Paseo on ${agentRemoteHost} to chat with remote panes.`);
                 }

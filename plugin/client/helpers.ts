@@ -1,5 +1,5 @@
 import { cleanTitle } from "../shared/labels.js";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
@@ -223,7 +223,7 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 /** Command that sets up Paseo and the paseo-mux plugin on another machine, so its own daemon can serve its panes. */
 export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
 
-export { herdrCoreMachine };
+export { remoteHostOf };
 
 /**
  * Why the New sheet can't start an agent in `workspace`, or null when it can. A remote workspace's folder is on another
@@ -258,7 +258,7 @@ export function rowActions(
   opts: { canNavigate: boolean },
 ): RowActions {
   const { canNavigate } = opts;
-  const remote = agent.terminalId ? herdrCoreMachine(agent.terminalId) !== null : false;
+  const remote = agent.terminalId ? remoteHostOf(agent.terminalId) !== null : false;
   const hasCwd = Boolean(agent.cwd);
   return {
     openAgent: !canNavigate ? null : agent.paseoAgentId ? "open" : !remote && !agent.plain && agent.provider && hasCwd ? "bind" : null,
@@ -410,7 +410,7 @@ export function degradedInputNotice(
   companion?: CompanionStatus,
 ): { title: string; text: string } | null {
   // Remote agents are left out: the local companion and its remedies (install, /reload) can't reach them.
-  const degraded = items.filter(({ agent }) => !agent.plain && agent.inputMode === "degraded" && !herdrCoreMachine(agent.terminalId));
+  const degraded = items.filter(({ agent }) => !agent.plain && agent.inputMode === "degraded" && !remoteHostOf(agent.terminalId));
   if (degraded.length === 0) return null;
   const names = degraded.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (degraded.length > 3 ? ", …" : "");
   const countLabel = degraded.length === 1 ? "1 Pi agent is using degraded input" : `${degraded.length} Pi agents are using degraded input`;
@@ -425,7 +425,7 @@ export function degradedInputNotice(
 
 /** A Pi agent on this machine: the only kind the local Pi input companion can serve. */
 export function isLocalPiAgent(agent: { terminalId: string; provider?: string | null; kind?: string | null }): boolean {
-  return !herdrCoreMachine(agent.terminalId) && (agent.provider === "mux-pi" || agent.kind === "pi");
+  return !remoteHostOf(agent.terminalId) && (agent.provider === "mux-pi" || agent.kind === "pi");
 }
 
 /** Whether a row offers "Enable input", which opens the pane's sheet where the companion notice and its action live. */

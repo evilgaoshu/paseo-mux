@@ -48,7 +48,7 @@ import {
   writeRexSessionHook,
 } from "../server/rex/client.js";
 import { readHint } from "../server/backend/attach.js";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
@@ -654,9 +654,9 @@ describe("RexClient (mocked execRex runner)", () => {
     expect(parseRexPaneTarget("rex:-bad/block:b-1")).toBeNull();
     expect(sanitizeRexBlockFilename("rex:yue@100.112.26.64/block:b-1")).toBeNull();
 
-    expect(herdrCoreMachine("rex:yue@100.112.26.64/block:b-1")).toBe("yue@100.112.26.64");
-    expect(herdrCoreMachine("rex:root@jp.evilgaoshu.com/session:s-1")).toBe("root@jp.evilgaoshu.com");
-    expect(herdrCoreMachine("rex:block:b-1")).toBeNull();
+    expect(remoteHostOf("rex:yue@100.112.26.64/block:b-1")).toBe("yue@100.112.26.64");
+    expect(remoteHostOf("rex:root@jp.evilgaoshu.com/session:s-1")).toBe("root@jp.evilgaoshu.com");
+    expect(remoteHostOf("rex:block:b-1")).toBeNull();
 
     expect(rexFocusArgs("rex:yue@100.112.26.64/block:b-1", "rex:yue@100.112.26.64/session:s-1")).toEqual([
       "--autostart=false",

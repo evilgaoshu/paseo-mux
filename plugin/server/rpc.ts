@@ -10,7 +10,7 @@ import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnect
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
@@ -526,7 +526,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   /** Session-file facts for one agent; a missing or unreadable file is just "no facts". */
   const readFacts = async (agent: AgentInfo, chatAt: string | null, adapter: HarnessAdapter | undefined): Promise<AgentFacts> => {
     const session = agent.agent_session;
-    const isRemote = (herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id)) !== null;
+    const isRemote = (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null;
     let read = null;
     if (adapter && session && !isRemote) {
       const ref: AgentSessionRef = { kind: session.kind, value: session.value };
@@ -636,7 +636,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     new Map(await Promise.all(agents.map(async (agent): Promise<[string, InputMode | null]> => {
       const adapter = ownerAdapter(reconciled, agent, resolver);
       if (!agent.agent || !adapter?.inputReachable || !enabled(adapter.id)) return [agent.terminal_id, null];
-      if ((herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id)) !== null) return [agent.terminal_id, null];
+      if ((remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null) return [agent.terminal_id, null];
       try {
         const process = PaneProcessInfoResultSchema.parse(await req("pane.process_info", { pane_id: agent.pane_id, cached: true })).process_info;
         const pid = process.foreground_process_group_id;
@@ -762,7 +762,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         if (!pollTimer) stamper.markGap();
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
-      // Pane numbers: The backend's own when it sends one, else the 1-based position among the tab's panes in list order.
+      // Pane numbers: the backend's own when it sends one, else the 1-based position among the tab's panes in list order.
       const paneNumber = new Map<string, number>();
       const perTab = new Map<string, number>();
       for (const pane of panes) {
@@ -837,7 +837,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
                   return mode === null ? null : mode === "companion";
                 })(),
                 inputMode: inputReady.get(agent.terminal_id) ?? null,
-                canRestart: !plain && (herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id)) === null && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
+                canRestart: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
                 paneNumber: paneNumber.get(agent.pane_id) ?? null,
                 paneLabel: paneLabel.get(agent.pane_id) ?? null,
                 plain,
@@ -942,7 +942,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   });
 
   server.handle(muxAgentRestartRpc, async ({ terminalId, paneId }, { paseo }) => {
-    const remoteHost = herdrCoreMachine(terminalId) ?? herdrCoreMachine(paneId);
+    const remoteHost = remoteHostOf(terminalId) ?? remoteHostOf(paneId);
     if (remoteHost) {
       throw new RestartError(`Agents on remote host ${remoteHost} can't be restarted from this Paseo daemon.`);
     }

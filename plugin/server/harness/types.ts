@@ -58,7 +58,7 @@ export interface TranscriptRead {
 /** Pure line folder used by `TranscriptSummaryCache` to summarize a harness's JSONL format. */
 export type TranscriptLineFolder = (previous: TranscriptSummary, lines: Iterable<string>) => TranscriptSummary;
 
-/** One the backend request on a pinned connection/daemon (the session deps' `request`). */
+/** One backend request on a pinned connection/daemon (the session deps' `request`). */
 export type { BackendRequestFn } from "../backend/pane-backend.js";
 import type { BackendRequestFn } from "../backend/pane-backend.js";
 

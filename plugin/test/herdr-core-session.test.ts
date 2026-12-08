@@ -91,6 +91,13 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
       kind: "id",
       value: "codex-uuid-1234",
     });
+    // npm installs run `node .../codex.js resume <id>`: the script path is not the subcommand.
+    expect(extractSessionRefFromArgv("codex", ["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js", "resume", "codex-uuid-5678"])).toEqual({
+      kind: "id",
+      value: "codex-uuid-5678",
+    });
+    expect(extractSessionRefFromArgv("codex", ["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js", "--model", "o3"])).toBeNull();
+    expect(extractSessionRefFromArgv("codex", ["codex", "exec", "resume", "codex-uuid-5678"])).toBeNull();
     expect(extractSessionRefFromArgv("pi", ["pi", "--session", "/home/u/.pi/agent/sessions/s1.jsonl"])).toEqual({
       kind: "path",
       value: "/home/u/.pi/agent/sessions/s1.jsonl",

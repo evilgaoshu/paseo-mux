@@ -6,7 +6,7 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
-import { herdrCoreMachine } from "../../../shared/remote.js";
+import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import type { HarnessAdapter, InputMode, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
@@ -334,7 +334,7 @@ function isBackendFallbackPane(id: string | undefined): boolean {
  * local socket probe with its pid is meaningless (and could hit an unrelated local Pi); input always goes through the backend.
  */
 function isRemotePane(pane: { paneId?: string; terminalId?: string } | undefined): boolean {
-  return [pane?.terminalId, pane?.paneId].some((id) => id !== undefined && herdrCoreMachine(id) !== null);
+  return [pane?.terminalId, pane?.paneId].some((id) => id !== undefined && remoteHostOf(id) !== null);
 }
 
 function isBackendInstance(instanceId: string | undefined): boolean {
@@ -508,7 +508,7 @@ export const piAdapter: PiAdapter = {
     const paneId = pane?.paneId ?? pane?.terminalId;
     if (isBackendFallbackPane(paneId) && isRemotePane(pane)) {
       // Never read local /proc (or ps) with a remote pid: it names an unrelated local process, if any (#16).
-      const host = herdrCoreMachine(pane?.terminalId ?? "") ?? herdrCoreMachine(pane?.paneId ?? "");
+      const host = remoteHostOf(pane?.terminalId ?? "") ?? remoteHostOf(pane?.paneId ?? "");
       return {
         pid,
         instanceId: `${BACKEND_INSTANCE_PREFIX}remote:${host}:${pid}`,

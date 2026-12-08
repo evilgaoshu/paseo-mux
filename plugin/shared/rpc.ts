@@ -206,7 +206,7 @@ export const muxOverviewRpc = defineRpc({
   input: z.object({
     /**
      * A read-only check: don't start the state poll and don't reconnect bound chats. The archive re-check sets it,
-     * so tapping a button has no side effects. (Named for the retired the backend auto-start; kept for wire compatibility.)
+     * so tapping a button has no side effects. (Named for the retired backend auto-start; kept for wire compatibility.)
      */
     noAutoStart: z.boolean().optional(),
   }),
@@ -228,7 +228,7 @@ export const muxOverviewRpc = defineRpc({
     enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
     /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
     paseoUsageGuard: paseoUsageGuardSchema.optional(),
-    /** Per-backend health (the backend + tmux) under the configured `backendMode`. */
+    /** Per-backend health (herdr-core, Rex, tmux) under the configured `backendMode`. */
     backends: backendsHealthSchema.optional(),
     /** ISO, the daemon's clock when it built this answer; the client corrects its own clock skew with it. */
     serverNow: z.string().optional(),
@@ -264,7 +264,7 @@ export const diagnosticsSchema = z.object({
   companions: z.record(z.string(), companionStatusSchema).optional(),
   /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
   paseoUsageGuard: paseoUsageGuardSchema.optional(),
-  /** Per-backend health (the backend + tmux). */
+  /** Per-backend health (herdr-core, Rex, tmux). */
   backends: backendsHealthSchema.optional(),
   agents: z.array(z.object({
     paneId: z.string(),

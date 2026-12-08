@@ -30,7 +30,7 @@ class PromptLedger {
 
 /**
  * Keyed by the session's pinned backend request function (`PaneObservation.request` and the `submitPrompt` context's
- * `request` are the same function for one session), then by terminal: a session on another the backend socket never sees
+ * `request` are the same function for one session), then by terminal: a session on another backend socket never sees
  * these prompts, and the ledger dies with its session. It is deliberately not persisted (a reopened chat shows only the screen).
  */
 const ledgers = new WeakMap<BackendRequestFn, Map<string, PromptLedger>>();
