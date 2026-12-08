@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPiInputCompanion } from "../harness-extension/pi.js";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
-import { abortPi, configurePi, defaultSocketBases, inspectPiInput, piInputReachable, steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
+import { abortPi, configurePi, defaultSocketBases, inspectPiInput, piInputReachable, procEnvironSocketBases, steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
 import { cleanupPi, FakePi, REF, startPi, tempBase, waitFor } from "./pi-fake.js";
 
 afterEach(cleanupPi);
@@ -163,6 +163,37 @@ describe("Pi input companion: activation and handshake", () => {
     } finally {
       pi.emit("session_shutdown", { reason: "quit" });
     }
+  });
+
+  it("finds the companion in Pi's own $XDG_RUNTIME_DIR when the daemon's environment lacks it", async () => {
+    const xdg = await tempBase();
+    const daemonBase = await tempBase();
+    const pi = new FakePi();
+    createPiInputCompanion({ env: { HC_TERMINAL_ID: "t9", XDG_RUNTIME_DIR: xdg }, evidenceMs: 120, holdMs: 500, settleMs: 200 })(pi.api);
+    pi.emit("session_start", { reason: "startup" });
+    try {
+      await waitFor(async () => (await fs.stat(path.join(xdg, `pi-input-${pid}`, "sock")).catch(() => null))?.isSocket() === true);
+      const processIdentity = async (p: number) => `${p}@xdg`;
+      // The daemon's own bases miss Pi's XDG dir: without Pi's environment it cannot reach the companion.
+      expect(await piInputReachable(pid, { socketBases: [daemonBase], processIdentity })).toBe(false);
+      const deps = { socketBases: [daemonBase], processSocketBases: async () => [xdg], processIdentity };
+      expect(await piInputReachable(pid, deps)).toBe(true);
+      await expect(inspectPiInput(pid, REF, undefined, deps)).resolves.toMatchObject({ pid, paneId: "t9" });
+      // A failing environment lookup degrades to the daemon's own bases.
+      expect(await piInputReachable(pid, { socketBases: [xdg], processSocketBases: async () => { throw new Error("EACCES"); }, processIdentity })).toBe(true);
+    } finally {
+      pi.emit("session_shutdown", { reason: "quit" });
+    }
+  });
+
+  it("derives Pi's socket bases from /proc/<pid>/environ like the companion does", async () => {
+    const environ = (vars: string[]) => async () => Buffer.from(`${vars.join("\0")}\0`);
+    expect(await procEnvironSocketBases(42, environ(["XDG_RUNTIME_DIR=/run/user/1000", "TMPDIR=/var/tmp/me", "A=b=c"])))
+      .toEqual(["/run/user/1000", "/tmp", "/var/tmp/me"]);
+    expect(await procEnvironSocketBases(42, environ(["XDG_RUNTIME_DIR=relative", "TMP=/scratch"]))).toEqual(["/tmp", "/scratch"]);
+    expect(await procEnvironSocketBases(42, environ([]))).toEqual(["/tmp"]);
+    expect(await procEnvironSocketBases(42, async () => { throw new Error("EACCES"); })).toEqual([]);
+    expect(await procEnvironSocketBases(-1, environ(["XDG_RUNTIME_DIR=/run/user/1000"]))).toEqual([]);
   });
 
   it("rejects insecure and symlinked endpoints", async () => {
