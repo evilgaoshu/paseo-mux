@@ -1,23 +1,14 @@
-import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
-import { readlink } from "node:fs/promises";
-import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { isAgyProcess } from "../harness/agy/adapter.js";
-import { isClaudeProcess } from "../harness/claude/adapter.js";
-import { isCodexProcess } from "../harness/codex/adapter.js";
-import { isPiProcess } from "../harness/pi/adapter.js";
-import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor, type SubscriptionEventEnvelope } from "../backend/types.js";
+import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
-  AgentStatus,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
-  PaneProcessInfo,
   PaneProcessInfoResult,
   PaneReadResult,
   PingResult,
@@ -26,13 +17,56 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { stripAnsi } from "../tmux/detect.js";
-import { isShellForeground } from "../shell.js";
 import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
+  hcAgentPrompt,
+  hcCloseTab,
+  hcCloseWorkspace,
+  hcCreateTab,
+  hcCreateWorkspace,
+  hcPaneSendKeys,
+  hcReadPane,
+  hcRenameAgent,
+  hcSendText,
+  hcStartAgent,
+  type HcActionsContext,
+} from "./agents.js";
+import {
+  parseHcPaneId,
+  parseHcTabId,
+  parseHcWorkspaceId,
+  toHcPaneId,
+  toHcTabId,
+  toHcWorkspaceId,
+} from "./ids.js";
+import { createHerdrCoreSubscription } from "./observer.js";
+import {
+  buildProcessInfo,
+  cleanHcLabel,
+  DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
+  DEFAULT_SPACE_ID,
+  defaultResolveTty,
+  folderLabelFromPanes,
+  isRawHcHashId,
+  rollupStatus,
+  type HcTerminal,
+  type HerdrCoreStatusInfo,
+} from "./parse.js";
+import type { HcSessionResolveOptions } from "./session-resolve.js";
+import { HerdrCoreSnapshotStore } from "./snapshot.js";
+import {
+  DEFAULT_RECONNECT_BASE_MS,
+  DEFAULT_RECONNECT_MAX_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  hcRpcCall,
+  resolveHerdrCoreSocketPath,
+  sendHcFramedBracketedPaste,
+} from "./transport.js";
+
+export {
+  HC_ID_PREFIX,
   hcAttachArgs,
   hcAttachCommand,
-  HC_ID_PREFIX,
   isHerdrCoreId,
   isRemoteHcAddress,
   parseHcPaneId,
@@ -42,111 +76,18 @@ import {
   toHcTabId,
   toHcWorkspaceId,
 } from "./ids.js";
-import { hcCoreStateDir, resolveHcSessionRef, type HcSessionResolveOptions } from "./session-resolve.js";
-
 export {
-  hcAttachArgs,
-  hcAttachCommand,
-  HC_ID_PREFIX,
-  isHerdrCoreId,
-  isRemoteHcAddress,
-  parseHcPaneId,
-  parseHcTabId,
-  parseHcWorkspaceId,
-  toHcPaneId,
-  toHcTabId,
-  toHcWorkspaceId,
-};
-
-const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
-const PROMPT_REQUEST_TIMEOUT_MS = 15000;
-const DEFAULT_RECONNECT_BASE_MS = 500;
-const DEFAULT_RECONNECT_MAX_MS = 5000;
-/** Default TTL (ms) for caching `HerdrCoreClient` snapshots and serving `pane.process_info({ cached: true })`. */
-export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
-const DEFAULT_SPACE_ID = "default";
-const DEFAULT_TAB_ID = "main";
-const DEFAULT_ATTACH_COLS = 200;
-const DEFAULT_ATTACH_ROWS = 120;
-
-/** Binary frame kinds for `herdr-core` framed connections (`hello { framed: true }`). */
-export const HC_FRAME_KIND = {
-  DATA: 0,
-  CREDIT: 1,
-  CLOSE: 2,
-  RESIZE: 3,
-  FOCUS: 4,
-  FACTS: 5,
-  AUTOMATIC_INPUT: 6,
-} as const;
-
-/** Encode one `herdr-core` binary frame: `[channel u32 LE][kind u8][len u32 LE][payload]`. */
-export function encodeHcFrame(channel: number, kind: number, payload: Uint8Array = new Uint8Array(0)): Buffer {
-  const buf = Buffer.allocUnsafe(9 + payload.byteLength);
-  buf.writeUInt32LE(channel >>> 0, 0);
-  buf.writeUInt8(kind & 0xff, 4);
-  buf.writeUInt32LE(payload.byteLength >>> 0, 5);
-  if (payload.byteLength > 0) {
-    buf.set(payload, 9);
-  }
-  return buf;
-}
-
-function sanitizeBracketedPasteText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
-}
-
-const RAW_HC_HASH_RE = /^(?:sp|tb)[0-9a-f]{12,}$/i;
-const SHELL_PS1_TITLE_RE = /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\s*(?:~|\/)/;
-const GENERIC_STATUS_MSG_RE = /^(?:idle|working|done|ready|waiting|running|blocked|thinking|busy)\.?$/i;
-
-function isRawHcHashId(value: string | null | undefined): boolean {
-  return typeof value === "string" && RAW_HC_HASH_RE.test(value.trim());
-}
-
-function cleanHcLabel(value: string | null | undefined): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed || isRawHcHashId(trimmed)) return undefined;
-  return trimmed;
-}
-
-/** Parse `herdr-core` terminal `labels.where` (`"<spaceName> / <tabLabel>"`) into clean non-hash labels. */
-export function parseHcWhereLabel(where: string | null | undefined): { spaceLabel?: string; tabLabel?: string } {
-  const trimmed = where?.trim();
-  if (!trimmed) return {};
-  const sep = trimmed.indexOf(" / ");
-  if (sep > 0) {
-    const spaceLabel = cleanHcLabel(trimmed.slice(0, sep));
-    const tabLabel = cleanHcLabel(trimmed.slice(sep + 3));
-    return { ...(spaceLabel ? { spaceLabel } : {}), ...(tabLabel ? { tabLabel } : {}) };
-  }
-  const spaceLabel = cleanHcLabel(trimmed);
-  return spaceLabel ? { spaceLabel } : {};
-}
-
-function isShellPs1Title(value: string): boolean {
-  return SHELL_PS1_TITLE_RE.test(value);
-}
-
-function pickHcTitle(term: HcTerminal, name: string | null): string | null {
-  const statusTitle = term.status?.title?.trim() || null;
-  if (statusTitle) return statusTitle;
-  const statusMsg = term.status?.msg?.trim() || null;
-  if (statusMsg && !GENERIC_STATUS_MSG_RE.test(statusMsg)) return statusMsg;
-  const termTitle = term.title?.trim() || null;
-  if (termTitle && !isShellPs1Title(termTitle)) return termTitle;
-  return name || termTitle || null;
-}
-
-function folderLabelFromPanes(panes: readonly PaneInfo[]): string | undefined {
-  for (const pane of panes) {
-    const dir = pane.foreground_cwd ?? pane.cwd;
-    if (!dir) continue;
-    const base = basename(dir.replace(/\/+$/, ""));
-    if (base && base !== "/" && !isRawHcHashId(base)) return base;
-  }
-  return undefined;
-}
+  DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
+  mapHcAppToAgentKind,
+  mapHcStatusState,
+  parseHcWhereLabel,
+  type HerdrCoreStatusInfo,
+} from "./parse.js";
+export {
+  encodeHcFrame,
+  HC_FRAME_KIND,
+  resolveHerdrCoreSocketPath,
+} from "./transport.js";
 
 export interface HerdrCoreClientOptions {
   /** Explicit Unix socket path (takes precedence over `HC_SOCKET` and `XDG_RUNTIME_DIR`). */
@@ -173,296 +114,6 @@ export interface HerdrCoreClientOptions {
   reconnectMaxDelayMs?: number;
 }
 
-interface HerdrCoreSnapshot {
-  panes: PaneInfo[];
-  agents: AgentInfo[];
-  whereLabels: { spaces: Map<string, string>; tabs: Map<string, string> };
-  terminalsByPaneId: Map<string, HcTerminal>;
-  processByPaneId: Map<string, PaneProcessInfo>;
-  fetchedAt: number;
-}
-
-export interface HerdrCoreStatusInfo {
-  available: boolean;
-  socketPath: string;
-  version: string | null;
-  liveTerminals: number;
-  diagnostic?: string;
-}
-
-interface HcForeground {
-  pid: number;
-  name: string;
-  argv: string[];
-  cwd: string;
-}
-
-interface HcStatus {
-  app?: string;
-  state: string;
-  kind?: string | null;
-  msg?: string;
-  progress?: number | null;
-  title?: string;
-}
-
-interface HcTerminal {
-  address: string;
-  identity?: string;
-  name?: string | null;
-  pid?: number | null;
-  cwd?: string;
-  cols?: number;
-  rows?: number;
-  state?: string;
-  turn?: number;
-  status_ms?: number | null;
-  title?: string | null;
-  labels?: Record<string, string>;
-  reported?: boolean;
-  keep?: boolean;
-  foreground?: HcForeground | null;
-  status?: HcStatus | null;
-}
-
-interface HcSpaceDoc {
-  id: string;
-  name?: string;
-  folder?: string;
-  tabs?: Array<{ id: string; name?: string }>;
-}
-
-interface JsonRpcResponse {
-  id?: number | string | null;
-  result?: unknown;
-  error?: { code?: number; message?: string; data?: { kind?: string; hint?: string } };
-  method?: string;
-  params?: Record<string, unknown>;
-}
-
-function expandHomePrefix(value: string, home: string): string {
-  return value.startsWith("~/") ? join(home, value.slice(2)) : value;
-}
-
-/**
- * Resolve the `herdr-core` Unix socket path matching `hc`'s own precedence:
- * `opts.socketPath` > `HC_SOCKET` > `${XDG_RUNTIME_DIR}/herdr-core/${session}.sock` >
- * `${XDG_STATE_HOME || ~/.local/state}/herdr-core/${session}/${session}.sock`
- * (the state-dir layout used on macOS and whenever `XDG_RUNTIME_DIR` is unset).
- */
-export function resolveHerdrCoreSocketPath(opts: {
-  socketPath?: string;
-  session?: string;
-  stateDir?: string;
-  home?: string;
-  env?: Readonly<Record<string, string | undefined>>;
-} = {}): string {
-  const home = opts.home ?? homedir();
-  if (opts.socketPath?.trim()) return expandHomePrefix(opts.socketPath.trim(), home);
-  const env = opts.env ?? process.env;
-  if (env.HC_SOCKET?.trim()) return expandHomePrefix(env.HC_SOCKET.trim(), home);
-  const session = opts.session?.trim() || env.HC_SESSION?.trim() || "default";
-  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
-  if (runtimeDir) return join(expandHomePrefix(runtimeDir, home), "herdr-core", `${session}.sock`);
-  const stateDir = hcCoreStateDir({
-    hcStateDir: opts.stateDir,
-    home,
-    env,
-    session,
-  });
-  return join(stateDir, `${session}.sock`);
-}
-
-async function defaultResolveTty(pid: number): Promise<string | null> {
-  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return null;
-  try {
-    const target = await readlink(`/proc/${pid}/fd/0`);
-    return target.startsWith("/dev/pts/") || target.startsWith("/dev/tty") ? target : null;
-  } catch {
-    return null;
-  }
-}
-
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new BackendError("aborted", "herdr-core request aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
-/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical the backend/paseo-mux agent kinds. */
-export function mapHcAppToAgentKind(app: string | null | undefined): string | null {
-  if (!app) return null;
-  switch (app.trim().toLowerCase()) {
-    case "antigravity":
-    case "antigravity-cli":
-    case "agy":
-      return "agy";
-    case "claude-code":
-    case "claude":
-      return "claude";
-    case "codex":
-      return "codex";
-    case "pi":
-      return "pi";
-    case "opencode":
-      return "opencode";
-    case "omp":
-      return "omp";
-    default:
-      return app.trim().toLowerCase() || null;
-  }
-}
-
-/** Map `herdr-core` status word (`idle|working|done|blocked|error`) to the backend `AgentStatus`. */
-export function mapHcStatusState(status: HcStatus | null | undefined): AgentStatus {
-  switch (status?.state) {
-    case "idle":
-      return "idle";
-    case "working":
-      return "working";
-    case "blocked":
-      return "blocked";
-    case "done":
-      return "done";
-    default:
-      return "unknown";
-  }
-}
-
-function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProcessInfo {
-  const paneId = toHcPaneId(term.address);
-  const fg = term.foreground;
-  return {
-    pane_id: paneId,
-    shell_pid: typeof term.pid === "number" && term.pid > 0 ? term.pid : null,
-    foreground_process_group_id: fg ? fg.pid : typeof term.pid === "number" && term.pid > 0 ? term.pid : null,
-    tty,
-    foreground_processes: fg
-      ? [
-          {
-            pid: fg.pid,
-            name: fg.name,
-            argv0: fg.argv[0] ?? fg.name,
-            argv: fg.argv,
-            cmdline: fg.argv.join(" ") || fg.name,
-            cwd: fg.cwd || term.cwd || null,
-          },
-        ]
-      : [],
-  };
-}
-
-function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo): string | null {
-  const fromApp = mapHcAppToAgentKind(term.status?.app);
-  if (fromApp) return fromApp;
-  if (isAgyProcess(proc)) return "agy";
-  if (isClaudeProcess(proc)) return "claude";
-  if (isCodexProcess(proc)) return "codex";
-  if (isPiProcess(proc)) return "pi";
-  return null;
-}
-
-function mapKeyNameForHc(key: string): string {
-  const trimmed = key.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === "escape") return "esc";
-  if (lower === "return") return "enter";
-  const ctrl = /^control\+(.+)$/i.exec(trimmed);
-  if (ctrl) return `ctrl+${ctrl[1]}`;
-  const meta = /^meta\+(.+)$/i.exec(trimmed);
-  if (meta) return `alt+${meta[1]}`;
-  return trimmed;
-}
-
-function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): BackendError {
-  const kind = err.data?.kind ?? "hc_error";
-  const message = err.message ?? kind;
-  switch (kind) {
-    case "blocked":
-      return new BackendError("agent_blocked", message);
-    case "not_found":
-      return new BackendError("agent_not_found", message);
-    case "status_mismatch":
-    case "finished":
-      return new BackendError("agent_not_ready", message);
-    case "invalid_params":
-    case "invalid_request":
-      return new BackendError("invalid_params", message);
-    default:
-      return new BackendError(kind, message);
-  }
-}
-
-function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function mapAgentExecutable(kind: string, args: readonly string[]): string[] {
-  switch (kind) {
-    case "claude":
-      return ["claude", ...args];
-    case "codex": {
-      // Per `hc --skill`: Codex must run with `--no-daemon` so commands execute inside the hc terminal.
-      const hasNoDaemon = args.includes("--no-daemon");
-      return hasNoDaemon ? ["codex", ...args] : ["codex", "--no-daemon", ...args];
-    }
-    case "agy":
-      return ["agy", ...args];
-    case "pi":
-      return ["pi", ...args];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported herdr-core agent kind: ${kind}`);
-  }
-}
-
-function matchesSubscription(
-  event: SubscriptionEventEnvelope,
-  subscriptions: readonly SubscriptionDescriptor[],
-): boolean {
-  if (!subscriptions.length || event.event.startsWith("observer.")) return true;
-  const data = (event.data && typeof event.data === "object" ? event.data : {}) as Record<string, unknown>;
-  const paneObj = (data.pane && typeof data.pane === "object" ? data.pane : undefined) as
-    | Record<string, unknown>
-    | undefined;
-  const eventPaneId =
-    typeof data.pane_id === "string"
-      ? data.pane_id
-      : typeof paneObj?.pane_id === "string"
-        ? paneObj.pane_id
-        : undefined;
-  const eventStatus = typeof data.agent_status === "string" ? data.agent_status : undefined;
-
-  for (const sub of subscriptions) {
-    if (sub.type !== event.event) continue;
-    if (typeof sub.pane_id === "string" && eventPaneId && sub.pane_id !== eventPaneId) continue;
-    if (typeof sub.agent_status === "string" && eventStatus && sub.agent_status !== eventStatus) continue;
-    return true;
-  }
-  return false;
-}
-
 /**
  * Native JSON-RPC 2.0 NDJSON client for `herdr-core` (`hc 0.1.x`).
  * Implements `PaneBackendClient` (`request`, `ping`, `integrationList`, `subscribe`) so `CompositeBackend`
@@ -472,22 +123,14 @@ export class HerdrCoreClient implements PaneBackend {
   readonly socketPath: string;
   readonly bin: string;
   private readonly sessionResolveOpts: HcSessionResolveOptions;
-  private readonly resolveTty: (pid: number) => Promise<string | null>;
   private readonly snapshotCacheTtlMs: number;
-  private readonly now: () => number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
-  private readonly revisionByAddr = new Map<string, number>();
-  private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private disposed = false;
   private readonly disposeController = new AbortController();
   private readonly activeSubscriptions = new Set<() => void>();
-  private readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
-  private snapshotCache: HerdrCoreSnapshot | null = null;
-  private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
-  private spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
-  private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
-  private snapshotGeneration = 0;
+  private readonly snapshots: HerdrCoreSnapshotStore;
+  private readonly actionsCtx: HcActionsContext;
 
   constructor(options: HerdrCoreClientOptions = {}) {
     const env = options.env ?? process.env;
@@ -507,11 +150,33 @@ export class HerdrCoreClient implements PaneBackend {
       hcStateDir: options.stateDir,
       session: options.session,
     };
-    this.resolveTty = options.resolveTty ?? defaultResolveTty;
+    const resolveTty = options.resolveTty ?? defaultResolveTty;
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS);
-    this.now = options.now ?? Date.now;
+    const now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+
+    const rpcCall = (
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs: number,
+      signal?: AbortSignal,
+    ) => hcRpcCall(this.socketPath, this.effectiveSignal(signal), method, params, timeoutMs);
+
+    this.snapshots = new HerdrCoreSnapshotStore({
+      rpcCall,
+      sessionResolveOpts: this.sessionResolveOpts,
+      resolveTty,
+      snapshotCacheTtlMs: this.snapshotCacheTtlMs,
+      now,
+    });
+    this.actionsCtx = {
+      rpcCall,
+      sendFramedBracketedPaste: (addr, text, timeoutMs, signal) =>
+        sendHcFramedBracketedPaste(this.socketPath, this.effectiveSignal(signal), rpcCall, addr, text, timeoutMs),
+      snapshots: this.snapshots,
+      agentGet: (target, reqOpts) => this.agentGet(target, reqOpts),
+    };
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -527,65 +192,18 @@ export class HerdrCoreClient implements PaneBackend {
       close();
     }
     this.activeSubscriptions.clear();
-    // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
-    this.invalidateSnapshotCache();
-    this.lastTtyByAddr.clear();
-  }
-
-  private invalidateSnapshotCache(): void {
-    this.snapshotGeneration++;
-    this.snapshotCache = null;
-    this.snapshotInFlight = null;
-    this.spacesCache = null;
-    this.spacesInFlight = null;
-  }
-
-  private freshSnapshotCache(): HerdrCoreSnapshot | null {
-    if (this.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
-    const age = this.now() - this.snapshotCache.fetchedAt;
-    return age >= 0 && age < this.snapshotCacheTtlMs ? this.snapshotCache : null;
-  }
-
-  /**
-   * Resolve a local terminal's TTY while preserving the last known TTY for the same `(address, pid)`
-   * if `/proc/<pid>/fd/0` readlink transiently fails on Linux. Remote terminals never touch local `/proc`.
-   */
-  private async resolveTerminalTty(term: HcTerminal, requestedAddr?: string): Promise<string | null> {
-    const addr = requestedAddr ?? term.address;
-    const isRemote = addr.includes("/") || isRemoteHcAddress(term.address);
-    if (isRemote || typeof term.pid !== "number" || term.pid <= 0) return null;
-    const key = term.address || addr;
-    const resolved = await this.resolveTty(term.pid).catch(() => null);
-    const trimmed = resolved?.trim() || null;
-    if (trimmed) {
-      this.lastTtyByAddr.set(key, { pid: term.pid, tty: trimmed });
-      return trimmed;
-    }
-    const prev = this.lastTtyByAddr.get(key);
-    if (prev && prev.pid === term.pid) return prev.tty;
-    if (prev) this.lastTtyByAddr.delete(key);
-    return null;
-  }
-
-  private async processInfoFromSnapshot(
-    snap: HerdrCoreSnapshot,
-    nsPaneId: string,
-    addr: string,
-  ): Promise<PaneProcessInfo | null> {
-    const cachedInfo = snap.processByPaneId.get(nsPaneId);
-    if (cachedInfo) return cachedInfo;
-    const term = snap.terminalsByPaneId.get(nsPaneId);
-    if (!term) return null;
-    const tty = await this.resolveTerminalTty(term, addr);
-    const info = buildProcessInfo(term, tty);
-    snap.processByPaneId.set(nsPaneId, info);
-    return info;
+    this.snapshots.dispose();
   }
 
   /** Probe `herdr-core` daemon availability, version, and live terminal count. */
   async hcStatus(options: RequestOptions = {}): Promise<HerdrCoreStatusInfo> {
     try {
-      const status = (await this.rpcCall("server.status", {}, DEFAULT_REQUEST_TIMEOUT_MS, options.signal)) as {
+      const status = (await this.actionsCtx.rpcCall(
+        "server.status",
+        {},
+        DEFAULT_REQUEST_TIMEOUT_MS,
+        options.signal,
+      )) as {
         version?: string;
         live?: number;
       };
@@ -648,7 +266,10 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
-    const [spaces, { panes, whereLabels }] = await Promise.all([this.fetchSpaces(options), this.buildSnapshot(options)]);
+    const [spaces, { panes, whereLabels }] = await Promise.all([
+      this.snapshots.fetchSpaces(options),
+      this.snapshots.buildSnapshot(options),
+    ]);
     const bySpaceId = new Map<string, { explicitLabel?: string; tabIds: Set<string>; panes: PaneInfo[] }>();
 
     for (const space of spaces) {
@@ -686,65 +307,19 @@ export class HerdrCoreClient implements PaneBackend {
     return { type: "workspace_list", workspaces };
   }
 
-  async createWorkspace(
-    params: { cwd?: string; label?: string },
-    options: RequestOptions = {},
-  ): Promise<WorkspaceCreatedResult> {
-    const spaceId = (params.label ?? "paseo")
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 40) || `paseo-${Date.now().toString(36)}`;
-    const tabId = DEFAULT_TAB_ID;
-    const term = (await this.rpcCall(
-      "terminal.run",
-      {
-        ...(params.cwd ? { cwd: params.cwd } : {}),
-        keep: true,
-        outlive_parent: true,
-        labels: { "herdr.space": spaceId, "herdr.tab": tabId },
-      },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    )) as HcTerminal;
-
-    const wsId = toHcWorkspaceId(spaceId);
-    const fullTabId = toHcTabId(spaceId, tabId);
-    const paneId = toHcPaneId(term.address);
-    const cwd = term.cwd ?? params.cwd ?? null;
-    this.invalidateSnapshotCache();
-    return {
-      type: "workspace_created",
-      workspace: { workspace_id: wsId },
-      tab: { tab_id: fullTabId },
-      root_pane: {
-        pane_id: paneId,
-        terminal_id: paneId,
-        workspace_id: wsId,
-        tab_id: fullTabId,
-        cwd,
-        foreground_cwd: term.foreground?.cwd ?? cwd,
-      },
-    };
+  createWorkspace(params: { cwd?: string; label?: string }, options: RequestOptions = {}): Promise<WorkspaceCreatedResult> {
+    return hcCreateWorkspace(this.actionsCtx, params, options);
   }
 
-  async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const spaceId = parseHcWorkspaceId(workspaceId);
-    if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${workspaceId}`);
-    const terminals = await this.fetchLiveTerminals(options);
-    const matching = terminals.filter((t) => (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === spaceId);
-    for (const term of matching) {
-      await this.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
-        () => undefined,
-      );
-    }
-    this.invalidateSnapshotCache();
-    return { type: "ok" };
+  closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return hcCloseWorkspace(this.actionsCtx, workspaceId, options);
   }
 
   async listTabs(options: RequestOptions = {}): Promise<TabListResult> {
-    const [spaces, { panes, whereLabels }] = await Promise.all([this.fetchSpaces(options), this.buildSnapshot(options)]);
+    const [spaces, { panes, whereLabels }] = await Promise.all([
+      this.snapshots.fetchSpaces(options),
+      this.snapshots.buildSnapshot(options),
+    ]);
     const tabMeta = new Map<string, { workspaceId: string; rawTabId: string; explicitLabel?: string; panes: PaneInfo[] }>();
 
     for (const space of spaces) {
@@ -780,71 +355,16 @@ export class HerdrCoreClient implements PaneBackend {
     return { type: "tab_list", tabs };
   }
 
-  async createTab(
-    params: { workspaceId?: string; cwd?: string; label?: string },
-    options: RequestOptions = {},
-  ): Promise<TabCreatedResult> {
-    const spaceId = params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : DEFAULT_SPACE_ID;
-    if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
-    const tabRawId =
-      (params.label ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9._-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 32) || `tab-${Date.now().toString(36)}`;
-
-    const term = (await this.rpcCall(
-      "terminal.run",
-      {
-        ...(params.cwd ? { cwd: params.cwd } : {}),
-        keep: true,
-        outlive_parent: true,
-        labels: { "herdr.space": spaceId, "herdr.tab": tabRawId },
-      },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    )) as HcTerminal;
-
-    const wsId = toHcWorkspaceId(spaceId);
-    const fullTabId = toHcTabId(spaceId, tabRawId);
-    const paneId = toHcPaneId(term.address);
-    const cwd = term.cwd ?? params.cwd ?? null;
-    this.invalidateSnapshotCache();
-    return {
-      type: "tab_created",
-      tab: { tab_id: fullTabId, workspace_id: wsId },
-      root_pane: {
-        pane_id: paneId,
-        terminal_id: paneId,
-        workspace_id: wsId,
-        tab_id: fullTabId,
-        cwd,
-        foreground_cwd: term.foreground?.cwd ?? cwd,
-      },
-    };
+  createTab(params: { workspaceId?: string; cwd?: string; label?: string }, options: RequestOptions = {}): Promise<TabCreatedResult> {
+    return hcCreateTab(this.actionsCtx, params, options);
   }
 
-  async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const parsed = parseHcTabId(tabId);
-    if (!parsed) throw new BackendError("invalid_params", `Invalid herdr-core tab_id: ${tabId}`);
-    const terminals = await this.fetchLiveTerminals(options);
-    const matching = terminals.filter(
-      (t) =>
-        (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === parsed.spaceId &&
-        (t.labels?.["herdr.tab"] ?? DEFAULT_TAB_ID) === parsed.tabId,
-    );
-    for (const term of matching) {
-      await this.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
-        () => undefined,
-      );
-    }
-    this.invalidateSnapshotCache();
-    return { type: "ok" };
+  closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return hcCloseTab(this.actionsCtx, tabId, options);
   }
 
   async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    const { panes } = await this.buildSnapshot(options);
+    const { panes } = await this.snapshots.buildSnapshot(options);
     return { type: "pane_list", panes };
   }
 
@@ -858,258 +378,56 @@ export class HerdrCoreClient implements PaneBackend {
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     const nsPaneId = toHcPaneId(addr);
     if (cached && this.snapshotCacheTtlMs > 0) {
-      const fresh = this.freshSnapshotCache();
+      const fresh = this.snapshots.freshSnapshotCache();
       if (fresh) {
-        const hit = await this.processInfoFromSnapshot(fresh, nsPaneId, addr);
+        const hit = await this.snapshots.processInfoFromSnapshot(fresh, nsPaneId, addr);
         if (hit) return { type: "pane_process_info", process_info: hit };
       } else {
-        const hadInFlight = this.snapshotInFlight !== null;
-        const snap = await this.buildSnapshot(options, false);
-        const hit = await this.processInfoFromSnapshot(snap, nsPaneId, addr);
+        const hadInFlight = this.snapshots.hasSnapshotInFlight();
+        const snap = await this.snapshots.buildSnapshot(options, false);
+        const hit = await this.snapshots.processInfoFromSnapshot(snap, nsPaneId, addr);
         if (hit) return { type: "pane_process_info", process_info: hit };
         if (!hadInFlight) throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
       }
     }
-    const term = (await this.rpcCall(
+    const term = (await this.actionsCtx.rpcCall(
       "terminal.get",
       { terminal: addr },
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     )) as HcTerminal;
-    const tty = await this.resolveTerminalTty(term, addr);
+    const tty = await this.snapshots.resolveTerminalTty(term, addr);
     return { type: "pane_process_info", process_info: buildProcessInfo(term, tty) };
   }
 
-  async readPane(
+  readPane(
     paneId: string,
     params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
     options: RequestOptions = {},
   ): Promise<PaneReadResult> {
-    const addr = parseHcPaneId(paneId);
-    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
-    const lines = params.source === "visible" ? 0 : Math.max(0, Math.min(params.lines ?? 0, 2000));
-    const reply = (await this.rpcCall(
-      "terminal.read",
-      { terminal: addr, lines },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    )) as { text?: string };
-    const rawText = typeof reply?.text === "string" ? reply.text : "";
-    return {
-      type: "pane_read",
-      read: {
-        pane_id: toHcPaneId(addr),
-        text: params.stripAnsi === false ? rawText : stripAnsi(rawText),
-      },
-    };
+    return hcReadPane(this.actionsCtx, paneId, params, options);
   }
 
-  async paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const addr = parseHcPaneId(paneId);
-    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
-    if (!keys.length) return { type: "ok" };
-    await this.rpcCall(
-      "terminal.keys",
-      { terminal: addr, keys: keys.map(mapKeyNameForHc) },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    );
-    this.invalidateSnapshotCache();
-    return { type: "ok" };
+  paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return hcPaneSendKeys(this.actionsCtx, paneId, keys, options);
   }
 
-  async sendText(
+  sendText(
     paneId: string,
     text: string,
     options: RequestOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
-    const addr = parseHcPaneId(paneId);
-    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
-    if (!text) return { type: "ok" };
-    if (bracketed) {
-      await this.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
-      this.invalidateSnapshotCache();
-      return { type: "ok" };
-    }
-    const keys = [...text].map((ch) => (ch === " " ? "space" : ch === "\n" ? "enter" : ch));
-    await this.rpcCall("terminal.keys", { terminal: addr, keys }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
-    this.invalidateSnapshotCache();
-    return { type: "ok" };
-  }
-
-  /**
-   * Deliver a standalone bracketed paste (`\x1b[200~...\x1b[201~`) without pressing Enter via
-   * `herdr-core`'s framed `terminal.attach` channel (`resumed: true` so existing viewer size is
-   * untouched; uses `AUTOMATIC_INPUT` kind 6 when negotiated so `draft_wait` is not triggered).
-   */
-  private async sendFramedBracketedPaste(
-    addr: string,
-    text: string,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const effective = this.effectiveSignal(signal);
-    const safeText = sanitizeBracketedPasteText(text);
-    if (!safeText) return;
-    const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
-    const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
-    const rows = typeof term?.rows === "number" && term.rows > 0 ? term.rows : DEFAULT_ATTACH_ROWS;
-
-    await new Promise<void>((resolve, reject) => {
-      if (effective.aborted) {
-        reject(new BackendError("aborted", "herdr-core request aborted"));
-        return;
-      }
-      const sock = connect({ path: this.socketPath });
-      let settled = false;
-      let framed = false;
-      let closingCleanly = false;
-      let rxBuf: Buffer = Buffer.alloc(0);
-
-      const finish = (err?: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        effective.removeEventListener("abort", onAbort);
-        if (err) {
-          sock.destroy();
-          reject(err);
-        } else {
-          resolve();
-        }
-      };
-
-      const onAbort = () => finish(new BackendError("aborted", "herdr-core request aborted"));
-      effective.addEventListener("abort", onAbort, { once: true });
-
-      const timer = setTimeout(() => {
-        finish(new BackendError("hc_timeout", `herdr-core framed paste timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      timer.unref?.();
-
-      const processFrames = () => {
-        while (rxBuf.length >= 9) {
-          const channel = rxBuf.readUInt32LE(0);
-          const kind = rxBuf.readUInt8(4);
-          const len = rxBuf.readUInt32LE(5);
-          if (rxBuf.length < 9 + len) return;
-          const payload = rxBuf.subarray(9, 9 + len);
-          rxBuf = rxBuf.subarray(9 + len);
-
-          if (channel !== 0 || kind !== HC_FRAME_KIND.DATA) continue;
-          let msg: JsonRpcResponse;
-          try {
-            msg = JSON.parse(payload.toString("utf8")) as JsonRpcResponse;
-          } catch {
-            continue;
-          }
-          if (msg.id !== 2) continue;
-          if (msg.error) {
-            finish(mapHcRpcError(msg.error));
-            return;
-          }
-          const result = msg.result as { channel?: number; automatic_input?: boolean } | undefined;
-          if (typeof result?.channel !== "number") {
-            finish(new BackendError("hc_error", "herdr-core terminal.attach reply missing channel"));
-            return;
-          }
-          const pastePayload = Buffer.from(`\x1b[200~${safeText}\x1b[201~`, "utf8");
-          const inputKind = result.automatic_input ? HC_FRAME_KIND.AUTOMATIC_INPUT : HC_FRAME_KIND.DATA;
-          const combined = Buffer.concat([
-            encodeHcFrame(result.channel, inputKind, pastePayload),
-            encodeHcFrame(result.channel, HC_FRAME_KIND.CLOSE),
-          ]);
-          closingCleanly = true;
-          sock.end(combined);
-          return;
-        }
-      };
-
-      sock.on("error", (err) => {
-        if (closingCleanly) {
-          finish();
-          return;
-        }
-        finish(new BackendError("hc_unavailable", `herdr-core socket error (${this.socketPath}): ${err.message}`));
-      });
-
-      sock.on("close", () => {
-        if (!settled) {
-          if (closingCleanly) {
-            finish();
-          } else {
-            finish(new BackendError("hc_closed", "herdr-core socket closed before framed paste completed"));
-          }
-        }
-      });
-
-      sock.on("data", (chunk: Buffer) => {
-        rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
-        if (!framed) {
-          const nl = rxBuf.indexOf(0x0a);
-          if (nl === -1) return;
-          const line = rxBuf.subarray(0, nl).toString("utf8");
-          rxBuf = rxBuf.subarray(nl + 1);
-          let helloMsg: JsonRpcResponse;
-          try {
-            helloMsg = JSON.parse(line) as JsonRpcResponse;
-          } catch {
-            finish(new BackendError("hc_error", "Invalid herdr-core hello response"));
-            return;
-          }
-          if (helloMsg.error) {
-            finish(mapHcRpcError(helloMsg.error));
-            return;
-          }
-          const helloResult = helloMsg.result as { framed?: boolean } | undefined;
-          if (!helloResult?.framed) {
-            finish(new BackendError("hc_unsupported", "herdr-core did not enable framed mode"));
-            return;
-          }
-          framed = true;
-          const attachReq = Buffer.from(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: 2,
-              method: "terminal.attach",
-              params: {
-                terminal: addr,
-                cols,
-                rows,
-                history: 0,
-                resumed: true,
-              },
-            }),
-            "utf8",
-          );
-          sock.write(encodeHcFrame(0, HC_FRAME_KIND.DATA, attachReq));
-        }
-        if (framed && rxBuf.length > 0) {
-          processFrames();
-        }
-      });
-
-      sock.on("connect", () => {
-        sock.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "hello",
-            params: { generation: 1, framed: true, features: ["automatic_input"] },
-          }) + "\n",
-        );
-      });
-    });
+    return hcSendText(this.actionsCtx, paneId, text, options, bracketed);
   }
 
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
-    const { agents } = await this.buildSnapshot(options, Boolean(terminalId));
+    const { agents } = await this.snapshots.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agents } = await this.buildSnapshot(options, true);
+    const { agents } = await this.snapshots.buildSnapshot(options, true);
     const addr = parseHcPaneId(target);
     const nsTarget = addr ? toHcPaneId(addr) : target;
     const found = agents.find(
@@ -1119,20 +437,11 @@ export class HerdrCoreClient implements PaneBackend {
     return { type: "agent_info", agent: found };
   }
 
-  async renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agent } = await this.agentGet(target, options);
-    const addr = parseHcPaneId(agent.pane_id)!;
-    await this.rpcCall(
-      "terminal.label",
-      { terminal: addr, labels: { "paseo.name": name ?? "" } },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    );
-    this.invalidateSnapshotCache();
-    return { type: "agent_info", agent: { ...agent, name, revision: agent.revision + 1 } };
+  renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    return hcRenameAgent(this.actionsCtx, target, name, options);
   }
 
-  async startAgent(
+  startAgent(
     params: {
       name?: string;
       kind: string;
@@ -1144,180 +453,14 @@ export class HerdrCoreClient implements PaneBackend {
     },
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
-    const extraArgs = params.args ?? [];
-    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
-      throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
-    }
-    const argv = mapAgentExecutable(params.kind, extraArgs);
-
-    // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
-    // shell terminal so the shell inherits the user's login PATH and no duplicate orphan terminal is created.
-    if (params.paneId) {
-      const addr = parseHcPaneId(params.paneId);
-      if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${params.paneId}`);
-      const term = (await this.rpcCall(
-        "terminal.get",
-        { terminal: addr },
-        DEFAULT_REQUEST_TIMEOUT_MS,
-        options.signal,
-      )) as HcTerminal | null;
-      if (!term || !term.address || term.state === "finished") {
-        throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
-      }
-      const proc = buildProcessInfo(term, null);
-      if (detectHcAgentKind(term, proc) !== null || !isShellForeground(proc)) {
-        throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
-      }
-
-      const agentName = params.name?.trim() || `${params.kind}-${addr}`;
-      const spaceId =
-        term.labels?.["herdr.space"]?.trim() ||
-        (params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : null) ||
-        DEFAULT_SPACE_ID;
-      const tabRawId =
-        term.labels?.["herdr.tab"]?.trim() ||
-        (params.tabId ? parseHcTabId(params.tabId)?.tabId : null) ||
-        DEFAULT_TAB_ID;
-      await this.rpcCall(
-        "terminal.label",
-        { terminal: addr, labels: { "paseo.name": agentName } },
-        DEFAULT_REQUEST_TIMEOUT_MS,
-        options.signal,
-      ).catch(() => undefined);
-
-      const commandLine = argv.map(posixQuote).join(" ");
-      await this.rpcCall(
-        "terminal.send",
-        { terminal: addr, text: commandLine, force: false },
-        PROMPT_REQUEST_TIMEOUT_MS,
-        options.signal,
-      );
-
-      this.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: Date.now() });
-      this.invalidateSnapshotCache();
-      const paneId = toHcPaneId(addr);
-      const agent: AgentInfo = {
-        terminal_id: paneId,
-        name: agentName,
-        agent: null,
-        title: agentName,
-        terminal_title: term.title ?? null,
-        terminal_title_stripped: term.title ?? null,
-        display_agent: params.kind,
-        agent_status: "unknown",
-        screen_detection_skipped: false,
-        state_labels: {},
-        tokens: {},
-        agent_session: null,
-        workspace_id: toHcWorkspaceId(spaceId),
-        tab_id: toHcTabId(spaceId, tabRawId),
-        pane_id: paneId,
-        focused: false,
-        launch_pending: true,
-        interactive_ready: false,
-        state_change_seq: term.turn ?? 0,
-        completion_seq: null,
-        cwd: term.cwd ?? params.cwd ?? null,
-        foreground_cwd: term.foreground?.cwd ?? term.cwd ?? params.cwd ?? null,
-        revision: this.nextRevision(addr),
-      };
-      return { type: "agent_started", agent };
-    }
-
-    const parsedTab = params.tabId ? parseHcTabId(params.tabId) : null;
-    const spaceId = parsedTab?.spaceId ?? (params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : null) ?? DEFAULT_SPACE_ID;
-    const tabRawId = parsedTab?.tabId ?? DEFAULT_TAB_ID;
-    const labels: Record<string, string> = { "herdr.space": spaceId, "herdr.tab": tabRawId };
-    if (params.name) labels["paseo.name"] = params.name;
-
-    const term = (await this.rpcCall(
-      "terminal.run",
-      {
-        argv,
-        ...(params.cwd ? { cwd: params.cwd } : {}),
-        ...(params.name ? { name: params.name } : {}),
-        labels,
-        keep: true,
-        outlive_parent: true,
-        wait: false,
-      },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    )) as HcTerminal;
-
-    const mapped = await this.mapTerminal(term);
-    if (!mapped.agent) {
-      this.pendingLaunches.set(term.address, {
-        name: params.name ?? term.name ?? `${params.kind}-${term.address}`,
-        kind: params.kind,
-        startedAt: Date.now(),
-      });
-    }
-    this.invalidateSnapshotCache();
-    const agent: AgentInfo = mapped.agent ?? {
-      terminal_id: toHcPaneId(term.address),
-      name: params.name ?? term.name ?? null,
-      agent: null,
-      title: term.title ?? params.name ?? params.kind,
-      terminal_title: term.title ?? null,
-      terminal_title_stripped: term.title ?? null,
-      display_agent: params.kind,
-      agent_status: "unknown",
-      screen_detection_skipped: false,
-      state_labels: {},
-      tokens: {},
-      agent_session: null,
-      workspace_id: toHcWorkspaceId(spaceId),
-      tab_id: toHcTabId(spaceId, tabRawId),
-      pane_id: toHcPaneId(term.address),
-      focused: false,
-      launch_pending: true,
-      interactive_ready: false,
-      state_change_seq: term.turn ?? 0,
-      completion_seq: null,
-      cwd: term.cwd ?? params.cwd ?? null,
-      foreground_cwd: term.foreground?.cwd ?? term.cwd ?? params.cwd ?? null,
-      revision: this.nextRevision(term.address),
-    };
-    return { type: "agent_started", agent };
+    return hcStartAgent(this.actionsCtx, params, options);
   }
 
-  async agentPrompt(
+  agentPrompt(
     params: AgentPromptParams & { allowWorking?: boolean },
     options: RequestOptions = {},
   ): Promise<AgentPromptedResult> {
-    if (!params.text) {
-      throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
-    }
-    const { agent } = await this.agentGet(params.target, options);
-    const addr = parseHcPaneId(agent.pane_id)!;
-    if (agent.agent_status === "blocked") {
-      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
-    }
-    if ((agent.agent_status === "working" && !params.allowWorking) || agent.launch_pending || !agent.agent) {
-      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
-    }
-
-    // Do NOT pass `if: "idle"` because idle `herdr-core` agents frequently sit in `"done"`.
-    // Server-side `force: false` still refuses `"blocked"` atomically on the daemon side.
-    const sendResult = (await this.rpcCall(
-      "terminal.send",
-      { terminal: addr, text: params.text, force: false },
-      PROMPT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    )) as { turn?: number; started?: boolean | null };
-    this.invalidateSnapshotCache();
-
-    const turn = typeof sendResult?.turn === "number" ? sendResult.turn : agent.state_change_seq + 1;
-    return {
-      type: "agent_prompted",
-      agent: {
-        ...agent,
-        agent_status: "working",
-        state_change_seq: Math.max(agent.state_change_seq + 1, turn),
-        revision: this.nextRevision(addr),
-      },
-    };
+    return hcAgentPrompt(this.actionsCtx, params, options);
   }
 
   /**
@@ -1329,637 +472,18 @@ export class HerdrCoreClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
-    if (this.disposed) {
-      const empty = (async function* (): AsyncGenerator<SubscriptionEventEnvelope> {})();
-      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
-    }
-    const signal = options.signal;
-    const self = this;
-    let closed = false;
-    let activeSocket: Socket | null = null;
-    let retryTimer: NodeJS.Timeout | undefined;
-    let wakeRetry: (() => void) | undefined;
-    let wakeQueue: (() => void) | null = null;
-
-    const destroySocket = () => {
-      if (activeSocket) {
-        activeSocket.destroy();
-        activeSocket = null;
-      }
-    };
-
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      self.activeSubscriptions.delete(close);
-      signal?.removeEventListener("abort", close);
-      destroySocket();
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = undefined;
-      }
-      wakeRetry?.();
-      wakeRetry = undefined;
-      wakeQueue?.();
-      wakeQueue = null;
-    };
-
-    this.activeSubscriptions.add(close);
-    if (signal) {
-      if (signal.aborted) close();
-      else signal.addEventListener("abort", close, { once: true });
-    }
-
-    function waitBackoff(ms: number): Promise<void> {
-      if (closed) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(retryTimer);
-          retryTimer = undefined;
-          wakeRetry = undefined;
-          resolve();
-        };
-        wakeRetry = done;
-        retryTimer = setTimeout(done, ms);
-        retryTimer.unref?.();
-      });
-    }
-
-    async function* run(): AsyncGenerator<SubscriptionEventEnvelope> {
-      let attempt = 0;
-      let disconnected = false;
-
-      try {
-        while (!closed) {
-          const queue: Array<{ line?: string; error?: Error }> = [];
-          wakeQueue = null;
-          const pushItem = (item: { line?: string; error?: Error }) => {
-            queue.push(item);
-            wakeQueue?.();
-            wakeQueue = null;
-          };
-          const nextItem = async (): Promise<{ line?: string; error?: Error } | null> => {
-            while (queue.length === 0) {
-              if (closed) return null;
-              await new Promise<void>((resolve) => {
-                wakeQueue = resolve;
-              });
-            }
-            return queue.shift() ?? null;
-          };
-
-          try {
-            const sock = await new Promise<Socket>((resolve, reject) => {
-              const s = connect({ path: self.socketPath });
-              activeSocket = s;
-              let settled = false;
-              let buf = "";
-              s.setEncoding("utf8");
-              s.on("data", (chunk: string) => {
-                buf += chunk;
-                let nl = buf.indexOf("\n");
-                while (nl !== -1) {
-                  const line = buf.slice(0, nl);
-                  buf = buf.slice(nl + 1);
-                  if (line.trim()) pushItem({ line });
-                  nl = buf.indexOf("\n");
-                }
-              });
-              s.on("error", (err) => {
-                if (!settled) {
-                  settled = true;
-                  reject(err);
-                } else {
-                  pushItem({ error: err });
-                }
-              });
-              s.on("close", () => {
-                if (!settled) {
-                  settled = true;
-                  reject(new BackendError("aborted", "herdr-core socket closed before connect"));
-                } else {
-                  pushItem({ error: new Error("herdr-core subscription socket closed") });
-                }
-              });
-              s.once("connect", () => {
-                if (!settled) {
-                  settled = true;
-                  resolve(s);
-                }
-              });
-            });
-
-            if (closed) return;
-            sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } }) + "\n");
-            sock.write(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: 2,
-                method: "events.subscribe",
-                // Passing `docs` alone narrows `herdr-core` away from terminal events; `{}` receives all terminal events.
-                params: {},
-              }) + "\n",
-            );
-
-            // Wait for hello (id 1) and subscribe (id 2) acknowledgements.
-            const knownTerminals = new Map<string, HcTerminal>();
-            let subscribed = false;
-            while (!closed && !subscribed) {
-              const item = await nextItem();
-              if (!item || closed) return;
-              if (item.error) throw item.error;
-              const msg = JSON.parse(item.line!) as JsonRpcResponse;
-              if (msg.id === 1 && msg.error) throw mapHcRpcError(msg.error);
-              if (msg.id === 2) {
-                if (msg.error) throw mapHcRpcError(msg.error);
-                const snapTerms = (msg.result as { terminals?: HcTerminal[] } | undefined)?.terminals ?? [];
-                for (const t of snapTerms) {
-                  if (t?.address) knownTerminals.set(t.address, t);
-                }
-                subscribed = true;
-              }
-            }
-
-            attempt = 0;
-            disconnected = false;
-            yield { event: "observer.connected", data: undefined };
-
-            while (!closed) {
-              const item = await nextItem();
-              if (!item || closed) return;
-              if (item.error) throw item.error;
-              let msg: JsonRpcResponse;
-              try {
-                msg = JSON.parse(item.line!) as JsonRpcResponse;
-              } catch {
-                continue;
-              }
-              if (msg.method === "heartbeat") continue;
-              if (msg.method === "missed") {
-                self.invalidateSnapshotCache();
-                const snapTerms = (msg.params?.terminals as HcTerminal[] | undefined) ?? [];
-                knownTerminals.clear();
-                for (const t of snapTerms) {
-                  if (t?.address) knownTerminals.set(t.address, t);
-                }
-                yield { event: "observer.resync", data: undefined };
-                continue;
-              }
-              if (msg.method !== "event" || !msg.params) continue;
-
-              const translated = await self.translateNotification(msg.params, knownTerminals);
-              for (const ev of translated) {
-                if (closed) return;
-                if (matchesSubscription(ev, subscriptions)) yield ev;
-              }
-            }
-          } catch (error) {
-            destroySocket();
-            if (closed) return;
-            if (!disconnected) {
-              disconnected = true;
-              const reason = error instanceof Error ? error.message : String(error);
-              yield { event: "observer.disconnected", data: reason ? { reason } : undefined };
-            }
-            attempt++;
-            const delay = Math.min(self.reconnectBaseDelayMs * 2 ** (attempt - 1), self.reconnectMaxDelayMs);
-            await waitBackoff(delay);
-          }
-        }
-      } finally {
-        close();
-      }
-    }
-
-    const iterator = run();
-    return { [Symbol.asyncIterator]: () => iterator, close };
-  }
-
-  private async translateNotification(
-    params: Record<string, unknown>,
-    knownTerminals: Map<string, HcTerminal>,
-  ): Promise<SubscriptionEventEnvelope[]> {
-    const kind = typeof params.kind === "string" ? params.kind : typeof params.event === "string" ? params.event : "";
-    const rawTerm = (params.terminal && typeof params.terminal === "object" ? params.terminal : null) as HcTerminal | null;
-    const addr =
-      rawTerm?.address ??
-      (typeof params.terminal === "string" ? params.terminal : undefined) ??
-      (typeof params.address === "string" ? params.address : undefined);
-
-    if (!addr) return [];
-    this.invalidateSnapshotCache();
-    const prev = knownTerminals.get(addr);
-
-    if (kind === "finished" || kind === "removed" || kind === "lost") {
-      knownTerminals.delete(addr);
-      const prevKind = prev ? mapHcAppToAgentKind(prev.status?.app) : null;
-      const spaceId = prev?.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID;
-      return prevKind
-        ? [
-            {
-              event: "pane.agent_detected",
-              data: {
-                type: "pane_agent_detected",
-                pane_id: toHcPaneId(addr),
-                workspace_id: toHcWorkspaceId(spaceId),
-                agent: null,
-                released: true,
-                final_status: "unknown",
-              },
-            },
-          ]
-        : [];
-    }
-
-    let nextTerm: HcTerminal;
-    if (rawTerm) {
-      nextTerm = rawTerm;
-    } else {
-      nextTerm = {
-        ...(prev ?? { address: addr }),
-        ...(params.status !== undefined ? { status: params.status as HcStatus | null } : {}),
-        ...(typeof params.turn === "number" ? { turn: params.turn } : {}),
-        ...(typeof params.title === "string" ? { title: params.title } : {}),
-        ...(params.labels && typeof params.labels === "object"
-          ? { labels: params.labels as Record<string, string> }
-          : {}),
-      };
-    }
-    knownTerminals.set(addr, nextTerm);
-
-    const mapped = await this.mapTerminal(nextTerm);
-    const prevKind = prev ? mapHcAppToAgentKind(prev.status?.app) : null;
-    const prevStatus = mapHcStatusState(prev?.status);
-    const nextKind = mapped.pane.agent ?? null;
-    const nextStatus = mapped.pane.agent_status;
-    const events: SubscriptionEventEnvelope[] = [];
-
-    if (kind === "created" || prevKind !== nextKind) {
-      if (nextKind || prevKind) {
-        events.push({
-          event: "pane.agent_detected",
-          data: {
-            type: "pane_agent_detected",
-            pane_id: mapped.pane.pane_id,
-            workspace_id: mapped.pane.workspace_id,
-            agent: nextKind,
-            released: nextKind === null,
-            final_status: nextStatus,
-          },
-        });
-      }
-    }
-
-    if (kind === "status" || kind === "turn" || prevStatus !== nextStatus) {
-      events.push({
-        event: "pane.agent_status_changed",
-        data: {
-          pane_id: mapped.pane.pane_id,
-          workspace_id: mapped.pane.workspace_id,
-          agent_status: nextStatus,
-          agent: nextKind,
-          title: mapped.pane.title,
-          display_agent: mapped.pane.display_agent,
-          state_labels: {},
-        },
-      });
-    }
-
-    if (kind === "title" || kind === "labels" || kind === "restarted" || kind === "status" || kind === "turn") {
-      events.push({
-        event: "pane.updated",
-        data: { type: "pane_updated", pane: mapped.pane },
-      });
-    }
-
-    return events;
-  }
-
-  private async buildSnapshot(options: RequestOptions, force = false): Promise<HerdrCoreSnapshot> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "herdr-core request aborted");
-    }
-    if (!force) {
-      const fresh = this.freshSnapshotCache();
-      if (fresh) return fresh;
-
-      if (this.snapshotInFlight) {
-        return raceAbort(this.snapshotInFlight, options.signal);
-      }
-      const generation = this.snapshotGeneration;
-      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
-      const created = this.captureSnapshot({})
-        .then((snap) => {
-          if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
-            this.snapshotCache = snap;
-          }
-          return snap;
-        })
-        .finally(() => {
-          if (this.snapshotInFlight === created) {
-            this.snapshotInFlight = null;
-          }
-        });
-      created.catch(() => undefined);
-      this.snapshotInFlight = created;
-      return raceAbort(created, options.signal);
-    }
-
-    const generation = this.snapshotGeneration;
-    const snap = await this.captureSnapshot(options);
-    if (this.snapshotCacheTtlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
-      this.snapshotCache = snap;
-    }
-    return snap;
-  }
-
-  private async captureSnapshot(options: RequestOptions): Promise<HerdrCoreSnapshot> {
-    const terminals = await this.fetchLiveTerminals(options);
-    const liveAddrs = new Set(terminals.map((t) => t.address));
-    for (const key of this.lastTtyByAddr.keys()) {
-      if (!liveAddrs.has(key)) this.lastTtyByAddr.delete(key);
-    }
-    const panes: PaneInfo[] = [];
-    const agents: AgentInfo[] = [];
-    const spaces = new Map<string, string>();
-    const tabs = new Map<string, string>();
-    const terminalsByPaneId = new Map<string, HcTerminal>();
-    for (const term of terminals) {
-      const mapped = await this.mapTerminal(term);
-      panes.push(mapped.pane);
-      terminalsByPaneId.set(mapped.pane.pane_id, term);
-      if (mapped.agent) agents.push(mapped.agent);
-      const parsedWhere = parseHcWhereLabel(term.labels?.where);
-      const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
-      if (parsedWhere.spaceLabel && !spaces.has(spaceId)) {
-        spaces.set(spaceId, parsedWhere.spaceLabel);
-      }
-      if (parsedWhere.tabLabel && !tabs.has(mapped.pane.tab_id)) {
-        tabs.set(mapped.pane.tab_id, parsedWhere.tabLabel);
-      }
-    }
-    return {
-      panes,
-      agents,
-      whereLabels: { spaces, tabs },
-      terminalsByPaneId,
-      processByPaneId: new Map(),
-      fetchedAt: this.now(),
-    };
-  }
-
-  private async mapTerminal(term: HcTerminal): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
-    const paneId = toHcPaneId(term.address);
-    const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
-    const tabRawId = term.labels?.["herdr.tab"]?.trim() || DEFAULT_TAB_ID;
-    const workspaceId = toHcWorkspaceId(spaceId);
-    const tabId = toHcTabId(spaceId, tabRawId);
-
-    const proc = buildProcessInfo(term, null);
-    const agentKind = detectHcAgentKind(term, proc);
-    const status = mapHcStatusState(term.status);
-    const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
-    const completionSeq = (status === "idle" || status === "done") && turn > 0 ? turn : null;
-
-    const isRemote = isRemoteHcAddress(term.address);
-    const agentSession = agentKind
-      ? await resolveHcSessionRef(
-          {
-            address: term.address,
-            agentKind,
-            foregroundPid: isRemote ? null : (term.foreground?.pid ?? null),
-            foregroundArgv: term.foreground?.argv,
-          },
-          this.sessionResolveOpts,
-        )
-      : null;
-
-    const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
-    const title = pickHcTitle(term, name);
-    const cwd = term.cwd ?? null;
-    const fgCwd = term.foreground?.cwd ?? cwd;
-    const revision = this.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
-
-    const pane: PaneInfo = {
-      pane_id: paneId,
-      terminal_id: paneId,
-      workspace_id: workspaceId,
-      tab_id: tabId,
-      focused: false,
-      number: null,
-      cwd,
-      foreground_cwd: fgCwd,
-      restore_error: null,
-      label: name ?? title,
-      agent: agentKind,
-      title,
-      terminal_title: term.title ?? null,
-      terminal_title_stripped: term.title ?? null,
-      display_agent: agentKind,
-      agent_status: status,
-      state_labels: {},
-      tokens: {},
-      agent_session: agentSession,
-      scroll: null,
-      revision,
-    };
-
-    if (agentKind !== null || term.state === "finished") {
-      this.pendingLaunches.delete(term.address);
-    }
-    const rawPending = this.pendingLaunches.get(term.address);
-    const pendingLaunch =
-      rawPending && Date.now() - rawPending.startedAt < 60_000
-        ? rawPending
-        : (rawPending ? (this.pendingLaunches.delete(term.address), undefined) : undefined);
-
-    const agent: AgentInfo | null = agentKind
-      ? {
-          terminal_id: paneId,
-          name,
-          agent: agentKind,
-          title,
-          terminal_title: term.title ?? null,
-          terminal_title_stripped: term.title ?? null,
-          display_agent: agentKind,
-          agent_status: status,
-          screen_detection_skipped: term.reported === true,
-          state_labels: {},
-          tokens: {},
-          agent_session: agentSession,
-          workspace_id: workspaceId,
-          tab_id: tabId,
-          pane_id: paneId,
-          focused: false,
-          launch_pending: false,
-          interactive_ready: status === "idle" || status === "done",
-          state_change_seq: turn,
-          completion_seq: completionSeq,
-          cwd,
-          foreground_cwd: fgCwd,
-          revision,
-        }
-      : pendingLaunch
-        ? {
-            terminal_id: paneId,
-            name: name ?? pendingLaunch.name,
-            agent: null,
-            title: title ?? pendingLaunch.name,
-            terminal_title: term.title ?? null,
-            terminal_title_stripped: term.title ?? null,
-            display_agent: pendingLaunch.kind,
-            agent_status: "unknown",
-            screen_detection_skipped: false,
-            state_labels: {},
-            tokens: {},
-            agent_session: null,
-            workspace_id: workspaceId,
-            tab_id: tabId,
-            pane_id: paneId,
-            focused: false,
-            launch_pending: true,
-            interactive_ready: false,
-            state_change_seq: turn,
-            completion_seq: null,
-            cwd,
-            foreground_cwd: fgCwd,
-            revision,
-          }
-        : null;
-
-    return { pane, agent };
-  }
-
-  private nextRevision(address: string): number {
-    const next = (this.revisionByAddr.get(address) ?? 1) + 1;
-    this.revisionByAddr.set(address, next);
-    return next;
-  }
-
-  private async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {
-    const res = (await this.rpcCall(
-      "terminal.list",
-      { all: false },
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      options.signal,
-    )) as { terminals?: HcTerminal[] };
-    return (res?.terminals ?? []).filter((t) => t && t.state !== "finished");
-  }
-
-  private async fetchSpaces(options: RequestOptions): Promise<HcSpaceDoc[]> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "herdr-core request aborted");
-    }
-    if (this.snapshotCacheTtlMs > 0 && this.spacesCache) {
-      const age = this.now() - this.spacesCache.fetchedAt;
-      if (age >= 0 && age < this.snapshotCacheTtlMs) return this.spacesCache.spaces;
-    }
-    if (this.spacesInFlight) {
-      return raceAbort(this.spacesInFlight, options.signal);
-    }
-    const generation = this.snapshotGeneration;
-    const created = (async (): Promise<HcSpaceDoc[]> => {
-      try {
-        const res = (await this.rpcCall(
-          "doc.get",
-          { name: "mux-app" },
-          DEFAULT_REQUEST_TIMEOUT_MS,
-        )) as { value?: { spaces?: HcSpaceDoc[] } | null };
-        const spaces = Array.isArray(res?.value?.spaces) ? res.value.spaces : [];
-        if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
-          this.spacesCache = { spaces, fetchedAt: this.now() };
-        }
-        return spaces;
-      } catch {
-        return [];
-      }
-    })().finally(() => {
-      if (this.spacesInFlight === created) {
-        this.spacesInFlight = null;
-      }
-    });
-    created.catch(() => undefined);
-    this.spacesInFlight = created;
-    return raceAbort(created, options.signal);
-  }
-
-  private rpcCall(
-    method: string,
-    params: Record<string, unknown>,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<unknown> {
-    const effective = this.effectiveSignal(signal);
-    if (effective.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
-    return new Promise<unknown>((resolve, reject) => {
-      const sock = connect({ path: this.socketPath });
-      let buffer = "";
-      let settled = false;
-      let timer: NodeJS.Timeout | undefined;
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        effective.removeEventListener("abort", onAbort);
-      };
-      const fail = (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        sock.destroy();
-        reject(err);
-      };
-      const onAbort = () => fail(new BackendError("aborted", "herdr-core request aborted"));
-
-      timer = setTimeout(() => {
-        fail(new Error(`herdr-core request timed out after ${timeoutMs} ms (${method})`));
-      }, timeoutMs);
-      timer.unref?.();
-      effective.addEventListener("abort", onAbort, { once: true });
-
-      sock.setEncoding("utf8");
-      sock.on("error", fail);
-      sock.on("close", () => {
-        if (!settled) fail(new Error("herdr-core socket closed without a response"));
-      });
-      sock.on("connect", () => {
-        const helloLine = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } });
-        const callLine = JSON.stringify({ jsonrpc: "2.0", id: 2, method, params });
-        sock.write(`${helloLine}\n${callLine}\n`);
-      });
-      sock.on("data", (chunk: string) => {
-        buffer += chunk;
-        let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          nl = buffer.indexOf("\n");
-          if (!line.trim()) continue;
-          let msg: JsonRpcResponse;
-          try {
-            msg = JSON.parse(line) as JsonRpcResponse;
-          } catch {
-            fail(new Error(`herdr-core returned invalid JSON: ${line.slice(0, 200)}`));
-            return;
-          }
-          if (msg.id === 1) {
-            if (msg.error) {
-              fail(mapHcRpcError(msg.error));
-              return;
-            }
-            continue;
-          }
-          if (msg.id === 2) {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            sock.end();
-            if (msg.error) reject(mapHcRpcError(msg.error));
-            else resolve(msg.result);
-            return;
-          }
-        }
-      });
-    });
+    return createHerdrCoreSubscription(
+      {
+        socketPath: this.socketPath,
+        reconnectBaseDelayMs: this.reconnectBaseDelayMs,
+        reconnectMaxDelayMs: this.reconnectMaxDelayMs,
+        snapshots: this.snapshots,
+        activeSubscriptions: this.activeSubscriptions,
+        isDisposed: () => this.disposed,
+      },
+      subscriptions,
+      options,
+    );
   }
 }
 

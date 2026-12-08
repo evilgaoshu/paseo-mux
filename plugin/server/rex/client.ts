@@ -1,22 +1,14 @@
+import { homedir } from "node:os";
 import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
 import { mergeSubscriptions } from "../backend/observer.js";
-import { execFile } from "node:child_process";
-import { access, constants, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, delimiter, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
-  AgentSessionInfo,
-  AgentStatus,
   IntegrationListResult,
-  PaneInfo,
   PaneListResult,
-  PaneProcessInfo,
   PaneProcessInfoResult,
   PaneReadResult,
   PingResult,
@@ -25,14 +17,71 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { readAgyPidSessionId } from "../harness/agy/paths.js";
-import { readClaudePidSessionId } from "../harness/claude/paths.js";
-import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
-import { mapHcAppToAgentKind } from "../herdr-core/client.js";
-import { isShellForeground } from "../shell.js";
-import { detectTmuxAgentKind, stripAnsi } from "../tmux/detect.js";
 import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
+  rexAgentPrompt,
+  rexClosePane,
+  rexCloseTab,
+  rexCloseWorkspace,
+  rexCreateTab,
+  rexCreateWorkspace,
+  rexPaneSendKeys,
+  rexReadPane,
+  rexRenameAgent,
+  rexSendText,
+  rexStartAgent,
+  type RexActionsContext,
+} from "./agents.js";
+import type { RexHookStoreOptions } from "./hooks.js";
+import {
+  parseRexPaneTarget,
+  parseRexWorkspaceTarget,
+  toRexPaneId,
+  toRexTabId,
+  toRexWorkspaceId,
+} from "./ids.js";
+import {
+  createRexObserver,
+  DEFAULT_REX_DEBOUNCE_MS,
+  type RexObserverSnapshot,
+  type RexSpawnFn,
+} from "./observer.js";
+import {
+  asNumber,
+  asRecord,
+  asString,
+  defaultReadProcArgv,
+  parseJsonSafe,
+  parseProcessPayload,
+  parseRexVersionJson,
+  rollupStatus,
+  type RexPendingLaunch,
+  type RexStatusInfo,
+} from "./parse.js";
+import {
+  blockCallJson,
+  blockCallPwd,
+  enrichProcessArgv,
+  type RexBlockInspectContext,
+} from "./session-resolve.js";
+import { RexSnapshotStore } from "./snapshot.js";
+import {
+  DEFAULT_HOST_LIST_CACHE_TTL_MS,
+  DEFAULT_LOCAL_CACHE_TTL_MS,
+  DEFAULT_PROMPT_ENTER_DELAY_MS,
+  DEFAULT_REMOTE_CACHE_TTL_MS,
+  DEFAULT_REMOTE_COLD_WAIT_MS,
+  defaultExecRex,
+  expandHomePath,
+  isEnoentBinaryError,
+  isRexServerUnreachable,
+  REMOTE_REX_TIMEOUT_MS,
+  resolveRexBin,
+  runRexServerFor,
+  type RexExecFn,
+} from "./transport.js";
+
+export {
   clearRexSessionHook,
   readRexSessionHook,
   rexHookStateDir,
@@ -40,7 +89,7 @@ import {
   writeRexSessionHook,
   type RexHookStoreOptions,
 } from "./hooks.js";
-import {
+export {
   isRexId,
   isValidRexBlockId,
   isValidRexHost,
@@ -62,66 +111,22 @@ import {
   toRexWorkspaceId,
   type RexTarget,
 } from "./ids.js";
-import {
-  createRexObserver,
-  DEFAULT_REX_DEBOUNCE_MS,
-  type RexChildProcess,
-  type RexObserverSnapshot,
-  type RexSpawnFn,
-} from "./observer.js";
-
+export type { RexChildProcess, RexSpawnFn } from "./observer.js";
 export {
-  clearRexSessionHook,
-  isRexId,
-  isValidRexBlockId,
-  isValidRexHost,
-  isValidRexSessionId,
-  isValidRexUuid,
-  isValidRexWindowId,
-  parseRexPaneId,
-  parseRexPaneTarget,
-  parseRexTabId,
-  parseRexTabTarget,
-  parseRexWorkspaceId,
-  parseRexWorkspaceTarget,
-  readRexSessionHook,
-  REX_ID_PREFIX,
-  rexFocusArgs,
-  rexFocusCommand,
-  rexHookStateDir,
-  rexSessionHookFilePath,
-  sanitizeRexBlockFilename,
-  toRexPaneId,
-  toRexTabId,
-  toRexWorkspaceId,
-  writeRexSessionHook,
-  type RexChildProcess,
-  type RexHookStoreOptions,
-  type RexSpawnFn,
-  type RexTarget,
-};
-
-const DEFAULT_REX_TIMEOUT_MS = 5000;
-const REMOTE_REX_TIMEOUT_MS = 15_000;
-const DEFAULT_LOCAL_CACHE_TTL_MS = 1500;
-const DEFAULT_REMOTE_CACHE_TTL_MS = 15_000;
-const DEFAULT_REMOTE_COLD_WAIT_MS = 3500;
-const DEFAULT_HOST_LIST_CACHE_TTL_MS = 15_000;
-const MAX_REMOTE_STALE_FAILURES = 3;
-const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
-const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-const DEFAULT_CAPTURE_MAX_LINES = 2000;
-
-export type RexExecFn = (
-  args: readonly string[],
-  options?: {
-    stdin?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-    maxBuffer?: number;
-    env?: NodeJS.ProcessEnv;
-  },
-) => Promise<{ stdout: string; stderr: string }>;
+  mapRexProgramStatus,
+  parseRexFileUrl,
+  parseRexHostsJson,
+  parseRexVersionJson,
+  type RexStatusInfo,
+} from "./parse.js";
+export {
+  defaultRexCandidatePaths,
+  isRexServerUnreachable,
+  mapRexKeyName,
+  resolveRexBin,
+  type ResolveRexBinOptions,
+  type RexExecFn,
+} from "./transport.js";
 
 export interface RexClientOptions {
   /** Path or name of the Superlogical `rex` CLI binary (empty auto-discovers `PATH` and standard Rex install locations). */
@@ -156,574 +161,6 @@ export interface RexClientOptions {
   readProcArgv?: (pid: number) => Promise<string[] | null>;
 }
 
-export interface ResolveRexBinOptions {
-  rexBin?: string;
-  home?: string;
-  env?: Readonly<Record<string, string | undefined>>;
-  platform?: NodeJS.Platform;
-  isExecutable?: (candidate: string) => Promise<boolean>;
-}
-
-export interface RexStatusInfo {
-  installed: boolean;
-  running: boolean;
-  version: string | null;
-  sessions: number;
-  blocks: number;
-  diagnostic?: string;
-}
-
-interface RawRexSession {
-  host: string | null;
-  id: string;
-  label: string;
-}
-
-interface RawRexWindow {
-  host: string | null;
-  id: string;
-  sessionId: string;
-  label: string;
-  index: number;
-  active: boolean;
-}
-
-interface RawRexBlock {
-  host: string | null;
-  id: string;
-  sessionId: string;
-  windowId: string;
-  label: string;
-  index: number;
-  focused: boolean;
-}
-
-interface HostSnapshot {
-  host: string | null;
-  sessions: RawRexSession[];
-  windows: RawRexWindow[];
-  blocks: RawRexBlock[];
-  panes: PaneInfo[];
-  agents: AgentInfo[];
-  processByPaneId: Map<string, PaneProcessInfo>;
-  fetchedAt: number;
-}
-
-interface RexProgramStatus {
-  app?: string | null;
-  state?: string | null;
-  kind?: string | null;
-  title?: string | null;
-  msg?: string | null;
-  progress?: number | null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function asNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function parseJsonSafe(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && (error.name === "AbortError" || (error as NodeJS.ErrnoException).code === "ABORT_ERR");
-}
-
-function isEnoentBinaryError(error: unknown): boolean {
-  const err = error as NodeJS.ErrnoException | null;
-  return Boolean(err && err.code === "ENOENT");
-}
-
-/** Exit code 4 is Rex's documented "server unreachable" status (`--autostart=false`). */
-export function isRexServerUnreachable(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const e = error as { code?: unknown; status?: unknown; stderr?: unknown; message?: unknown };
-  if (e.code === 4 || e.status === 4) return true;
-  const msg = `${typeof e.stderr === "string" ? e.stderr : ""} ${typeof e.message === "string" ? e.message : ""}`.toLowerCase();
-  return (
-    msg.includes("server unreachable") ||
-    msg.includes("not running") ||
-    msg.includes("no server") ||
-    msg.includes("connection refused")
-  );
-}
-
-/**
- * Validate `rex version --json` output and reject Debian/Fedora's Perl `(R)?ex` binary collision.
- * Superlogical Rex emits JSON containing `rex_version`, `version`, or `api_version`.
- */
-export function parseRexVersionJson(stdout: string): string | null {
-  const parsed = asRecord(parseJsonSafe(stdout.trim()));
-  if (!parsed) return null;
-  const ver =
-    asString(parsed.rex_version)?.trim() ||
-    asString(parsed.version)?.trim() ||
-    asString(parsed.cli_version)?.trim() ||
-    asString(parsed.server_version)?.trim();
-  if (ver) return ver;
-  const apiVer = parsed.api_version;
-  if (typeof apiVer === "string" && apiVer.trim()) return apiVer.trim();
-  if (typeof apiVer === "number" && Number.isFinite(apiVer)) return `api-${apiVer}`;
-  return null;
-}
-
-/**
- * Parse `rex hosts list --json` (or `rex api call hosts.list`) into validated, deduplicated remote host labels.
- */
-export function parseRexHostsJson(stdout: string): string[] {
-  const parsed = parseJsonSafe(stdout.trim());
-  const rawList = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(asRecord(parsed)?.hosts)
-      ? (asRecord(parsed)!.hosts as unknown[])
-      : [];
-  const seen = new Set<string>();
-  const labels: string[] = [];
-  for (const entry of rawList) {
-    const rec = asRecord(entry);
-    if (!rec) continue;
-    const hostRec = asRecord(rec.host) ?? rec;
-    const label = asString(hostRec.label)?.trim();
-    if (!label || !isValidRexHost(label) || seen.has(label)) continue;
-    seen.add(label);
-    labels.push(label);
-  }
-  return labels;
-}
-
-function expandHomePath(value: string, home: string): string {
-  if (value === "~") return home;
-  if (value.startsWith("~/") || value.startsWith("~\\")) return resolve(home, value.slice(2));
-  return value;
-}
-
-/**
- * Standard installation locations for the Superlogical `rex` binary when it is not on `PATH`
- * (notably macOS `Rex.app`, which bundles `rex` inside `~/Library/Application Support/com.superlogical.rex/RexServer/...`,
- * and Linux/macOS user installs in `~/.local/bin/rex`).
- */
-export function defaultRexCandidatePaths(home: string, platform: NodeJS.Platform = process.platform): string[] {
-  const candidates: string[] = [];
-  if (platform === "darwin") {
-    candidates.push(
-      join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "CLI", "rex"),
-      join(
-        home,
-        "Library",
-        "Application Support",
-        "com.superlogical.rex",
-        "RexServer",
-        "Versions",
-        "Current",
-        "Rex Server.app",
-        "Contents",
-        "MacOS",
-        "rex",
-      ),
-      "/Applications/Rex.app/Contents/MacOS/rex",
-    );
-  }
-  candidates.push(join(home, ".local", "bin", "rex"));
-  if (platform === "darwin") {
-    candidates.push("/opt/homebrew/bin/rex");
-  }
-  candidates.push("/usr/local/bin/rex", "/usr/bin/rex");
-  return candidates;
-}
-
-async function defaultIsExecutable(candidate: string): Promise<boolean> {
-  return access(candidate, constants.X_OK).then(() => true, () => false);
-}
-
-/**
- * Resolve the Superlogical `rex` CLI binary path:
- * 1. Explicit `rexBin` setting (with `~` expansion), never overridden.
- * 2. First executable `rex` on `env.PATH`.
- * 3. Standard install locations (`Rex.app` bundled CLI on macOS, `~/.local/bin/rex`, Homebrew, `/usr/local/bin/rex`, `/usr/bin/rex`).
- */
-export async function resolveRexBin(options: ResolveRexBinOptions = {}): Promise<string | null> {
-  const home = options.home ?? homedir();
-  const explicit = options.rexBin?.trim();
-  if (explicit) return expandHomePath(explicit, home);
-
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const isExec = options.isExecutable ?? defaultIsExecutable;
-
-  const seen = new Set<string>();
-  const candidates: string[] = [];
-  const push = (candidate: string) => {
-    if (!candidate || seen.has(candidate)) return;
-    seen.add(candidate);
-    candidates.push(candidate);
-  };
-
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    push(join(dir, "rex"));
-  }
-  for (const fallback of defaultRexCandidatePaths(home, platform)) {
-    push(fallback);
-  }
-
-  for (const candidate of candidates) {
-    if (await isExec(candidate)) return candidate;
-  }
-  return null;
-}
-
-/** Convert Rex's OSC 7 `file://host/path` URL (or plain path) to a local POSIX path. */
-export function parseRexFileUrl(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("/")) return trimmed;
-  if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const url = new URL(trimmed);
-      if (url.hostname && url.hostname !== "localhost") {
-        // `file://devbox/home/alice/repo` -> `/home/alice/repo` (decode percent-encoded UTF-8).
-        return decodeURIComponent(url.pathname) || null;
-      }
-      return fileURLToPath(url);
-    } catch {
-      const withoutScheme = trimmed.replace(/^file:\/\/[^/]*/i, "");
-      try {
-        return decodeURIComponent(withoutScheme) || null;
-      } catch {
-        return withoutScheme || null;
-      }
-    }
-  }
-  return null;
-}
-
-/** Map Rex OSC 7501 `program_status` record to the backend `AgentStatus`. */
-export function mapRexProgramStatus(status: RexProgramStatus | null | undefined): AgentStatus {
-  const state = status?.state?.trim().toLowerCase();
-  if (state === "blocked") return "blocked";
-  if (state === "working") return "working";
-  if (state === "done") return "done";
-  if (state === "idle") return "idle";
-  if (state === "error") return status?.kind ? "blocked" : "idle";
-  return "unknown";
-}
-
-/** Translate the backend key names to Superlogical Rex `send-key` syntax. */
-export function mapRexKeyName(key: string): string {
-  const raw = key.trim();
-  if (!raw) return raw;
-  const lower = raw.toLowerCase();
-  const parts = lower.split("+");
-  const mapped = parts.map((part, idx) => {
-    const isModifier = idx < parts.length - 1;
-    if (isModifier) {
-      if (part === "control" || part === "ctl") return "ctrl";
-      if (part === "option" || part === "meta") return "alt";
-      return part;
-    }
-    switch (part) {
-      case "esc":
-        return "escape";
-      case "return":
-      case "cr":
-        return "enter";
-      case "pgup":
-      case "page_up":
-        return "pageup";
-      case "pgdn":
-      case "page_down":
-        return "pagedown";
-      case "del":
-        return "delete";
-      case "bs":
-        return "backspace";
-      case "btab":
-        return "shift+tab";
-      default:
-        return part;
-    }
-  });
-  return mapped.join("+");
-}
-
-function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function mapAgentExecutable(kind: string, extraArgs: readonly string[]): string[] {
-  const k = kind.trim().toLowerCase();
-  switch (k) {
-    case "claude":
-    case "claude-code":
-      return ["claude", ...extraArgs];
-    case "codex":
-      return ["codex", ...extraArgs];
-    case "agy":
-    case "antigravity":
-    case "antigravity-cli":
-      return ["agy", ...extraArgs];
-    case "pi":
-      return ["pi", ...extraArgs];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported Rex agent kind: ${kind}`);
-  }
-}
-
-function parseProgramStatusPayload(raw: unknown): RexProgramStatus | null {
-  if (!raw) return null;
-  if (Array.isArray(raw)) {
-    const chosen =
-      raw.map(asRecord).find((r) => r && asString(r.state) === "blocked") ??
-      raw.map(asRecord).find((r) => r && asString(r.state) === "working") ??
-      raw.map(asRecord).find((r) => r && asString(r.state));
-    return chosen ? extractProgramStatusRecord(chosen) : null;
-  }
-  const obj = asRecord(raw);
-  if (!obj) return null;
-  if (asString(obj.state)) return extractProgramStatusRecord(obj);
-  if (obj.root) return parseProgramStatusPayload(obj.root);
-  if (obj.status) return parseProgramStatusPayload(obj.status);
-  if (obj.records) return parseProgramStatusPayload(obj.records);
-  if (obj.record) return parseProgramStatusPayload(obj.record);
-  return null;
-}
-
-function extractProgramStatusRecord(obj: Record<string, unknown>): RexProgramStatus {
-  return {
-    app: asString(obj.app) ?? null,
-    state: asString(obj.state) ?? null,
-    kind: asString(obj.kind) ?? null,
-    title: asString(obj.title) ?? null,
-    msg: asString(obj.msg) ?? asString(obj.message) ?? null,
-    progress: asNumber(obj.progress) ?? null,
-  };
-}
-
-function extractResumeArgvs(raw: unknown): string[][] {
-  const out: string[][] = [];
-  const visit = (node: unknown) => {
-    if (!node) return;
-    if (Array.isArray(node)) {
-      if (node.length > 0 && node.every((item) => typeof item === "string")) {
-        out.push(node as string[]);
-      } else {
-        for (const item of node) visit(item);
-      }
-      return;
-    }
-    const rec = asRecord(node);
-    if (!rec) return;
-    if (Array.isArray(rec.argv) && rec.argv.every((item) => typeof item === "string")) {
-      out.push(rec.argv as string[]);
-    }
-    if (rec.record) visit(rec.record);
-    if (rec.records) visit(rec.records);
-    if (rec.words && typeof rec.words === "object") {
-      for (const val of Object.values(rec.words as Record<string, unknown>)) visit(val);
-    }
-  };
-  visit(raw);
-  return out;
-}
-
-function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: string | null): PaneProcessInfo {
-  const obj = asRecord(raw) ?? {};
-  const childRaw = asRecord(obj.child);
-  const fgRaw = asRecord(obj.foreground) ?? asRecord(obj.foreground_process);
-  const fgPid = asNumber(fgRaw?.pid) ?? asNumber(obj.foreground_pid) ?? null;
-  const shellPid = asNumber(childRaw?.pid) ?? asNumber(obj.shell_pid) ?? asNumber(obj.pid) ?? fgPid ?? null;
-  const tty = asString(obj.tty) ?? null;
-
-  const fgProcesses: PaneProcessInfo["foreground_processes"] = [];
-  const pushProc = (p: Record<string, unknown>) => {
-    const pid = asNumber(p.pid);
-    if (pid === undefined) return;
-    const explicitArgv = Array.isArray(p.argv) ? p.argv.map(String) : [];
-    const argv0 = asString(p.argv0) ?? asString(p.invoked_path) ?? asString(p.path) ?? explicitArgv[0] ?? null;
-    const name = asString(p.name) ?? asString(p.comm) ?? (argv0 ? basename(argv0) : "");
-    const argv = explicitArgv.length > 0 ? explicitArgv : argv0 ? [argv0] : name ? [name] : [];
-    fgProcesses.push({
-      pid,
-      name,
-      argv0: argv0 ?? (name || null),
-      argv,
-      cmdline: asString(p.cmdline) ?? (argv.length > 0 ? argv.join(" ") : null),
-      cwd: parseRexFileUrl(asString(p.cwd)) ?? asString(p.cwd) ?? fallbackCwd,
-    });
-  };
-
-  if (fgRaw) pushProc(fgRaw);
-  const listRaw = Array.isArray(obj.foreground_processes)
-    ? obj.foreground_processes
-    : Array.isArray(obj.processes)
-      ? obj.processes
-      : Array.isArray(obj.children)
-        ? obj.children
-        : [];
-  for (const item of listRaw) {
-    const rec = asRecord(item);
-    if (rec && !fgProcesses.some((p) => p.pid === asNumber(rec.pid))) {
-      pushProc(rec);
-    }
-  }
-
-  return {
-    pane_id: paneId,
-    shell_pid: shellPid,
-    foreground_process_group_id: fgPid ?? fgProcesses[0]?.pid ?? shellPid,
-    tty,
-    foreground_processes: fgProcesses,
-  };
-}
-
-async function defaultReadProcArgv(pid: number): Promise<string[] | null> {
-  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const raw = await readFile(`/proc/${pid}/cmdline`);
-    const parts = raw.toString("utf8").split("\0").filter((s) => s.length > 0);
-    return parts.length > 0 ? parts : null;
-  } catch {
-    return null;
-  }
-}
-
-function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    timer.unref?.();
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}
-
-function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => void, baseEnv: NodeJS.ProcessEnv): RexExecFn {
-  return async (args, options) => {
-    if (options?.signal?.aborted) {
-      throw new BackendError("aborted", "rex request aborted");
-    }
-    const rexBin = await getBin();
-    return new Promise((resolvePromise, reject) => {
-      if (options?.signal?.aborted) {
-        reject(new BackendError("aborted", "rex request aborted"));
-        return;
-      }
-      const child = execFile(
-        rexBin,
-        [...args],
-        {
-          encoding: "utf8",
-          timeout: options?.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
-          maxBuffer: options?.maxBuffer ?? 4 * 1024 * 1024,
-          signal: options?.signal,
-          env: { ...baseEnv, ...(options?.env ?? {}), REX_AUTOSTART: "0" },
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            if (isAbortError(error)) {
-              reject(new BackendError("aborted", "rex request aborted"));
-              return;
-            }
-            if (isEnoentBinaryError(error)) {
-              onEnoent();
-            }
-            const enriched = error as NodeJS.ErrnoException & { stderr?: string };
-            enriched.stderr = stderr ?? "";
-            reject(enriched);
-            return;
-          }
-          resolvePromise({ stdout: stdout ?? "", stderr: stderr ?? "" });
-        },
-      );
-      if (options?.stdin !== undefined) {
-        child.stdin?.on("error", () => {});
-        child.stdin?.end(options.stdin);
-      } else {
-        child.stdin?.end();
-      }
-    });
-  };
-}
-
-async function mapConcurrent<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  const workerCount = Math.max(1, Math.min(limit, items.length));
-  let nextIdx = 0;
-  const worker = async () => {
-    while (nextIdx < items.length) {
-      const i = nextIdx++;
-      results[i] = await fn(items[i]!, i);
-    }
-  };
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return results;
-}
-
-function emptyHostSnapshot(host: string | null): HostSnapshot {
-  return {
-    host,
-    sessions: [],
-    windows: [],
-    blocks: [],
-    panes: [],
-    agents: [],
-    processByPaneId: new Map(),
-    fetchedAt: 0,
-  };
-}
-
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new BackendError("aborted", "rex request aborted"));
-  let onAbort: (() => void) | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_resolve, reject) => {
-      onAbort = () => reject(new BackendError("aborted", "rex request aborted"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    }),
-  ]).finally(() => {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  });
-}
-
-function sanitizeBracketedText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
-}
-
-function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 /**
  * Superlogical `Rex` CLI backend implementing `PaneBackendClient`.
  * Enforces `--autostart=false` + `REX_AUTOSTART=0` on every call and validates `rex version --json`
@@ -738,24 +175,14 @@ export class RexClient implements PaneBackend {
   private readonly execRex: RexExecFn;
   private readonly spawnRex?: RexSpawnFn;
   private readonly hookOpts: RexHookStoreOptions;
-  private readonly includeRemoteHosts: boolean;
-  private readonly localCacheTtlMs: number;
-  private readonly remoteCacheTtlMs: number;
-  private readonly remoteColdWaitMs: number;
-  private readonly hostListCacheTtlMs: number;
   private readonly debounceMs: number;
-  private readonly promptEnterDelayMs: number;
   private readonly readProcArgv: (pid: number) => Promise<string[] | null>;
   private readonly customNames = new Map<string, string | null>();
   private readonly revisionByBlock = new Map<string, number>();
-  private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
-  private readonly hostSnapshots = new Map<string, HostSnapshot>();
-  private readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
-  /** Bumped by every write to a host so a fetch that started before the write never caches its pre-write result. */
-  private readonly hostGeneration = new Map<string, number>();
-  private readonly remoteFailureCount = new Map<string, number>();
-  private cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
-  private remoteHostsInFlight: Promise<string[]> | null = null;
+  private readonly pendingLaunches = new Map<string, RexPendingLaunch>();
+  private readonly inspectCtx: RexBlockInspectContext;
+  private readonly snapshots: RexSnapshotStore;
+  private readonly actionsCtx: RexActionsContext;
   private disposed = false;
   private readonly disposeController = new AbortController();
   private readonly activeSubscriptions = new Set<() => void>();
@@ -787,15 +214,53 @@ export class RexClient implements PaneBackend {
       home: options.home,
       env: options.env,
     };
-    this.includeRemoteHosts = options.includeRemoteHosts ?? true;
     const injectedRunner = Boolean(options.execRex);
-    this.localCacheTtlMs = options.localCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_LOCAL_CACHE_TTL_MS);
-    this.remoteCacheTtlMs = options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS);
-    this.remoteColdWaitMs = options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS);
-    this.hostListCacheTtlMs = options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS);
+    const includeRemoteHosts = options.includeRemoteHosts ?? true;
+    const localCacheTtlMs = options.localCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_LOCAL_CACHE_TTL_MS);
+    const remoteCacheTtlMs = options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS);
+    const remoteColdWaitMs = options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS);
+    const hostListCacheTtlMs = options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS);
     this.debounceMs = options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS;
-    this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
+    const promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.readProcArgv = options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv);
+
+    const runServerFor = (
+      host: string | null,
+      args: readonly string[],
+      execOpts?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
+    ) => runRexServerFor(this.execRex, this.baseEnv, host, args, execOpts);
+
+    this.inspectCtx = {
+      runServerFor,
+      hookOpts: this.hookOpts,
+      readProcArgv: this.readProcArgv,
+      customNames: this.customNames,
+      revisionByBlock: this.revisionByBlock,
+      pendingLaunches: this.pendingLaunches,
+    };
+    this.snapshots = new RexSnapshotStore({
+      inspectCtx: this.inspectCtx,
+      runServerFor,
+      effectiveSignal: (sig) => this.effectiveSignal(sig),
+      disposeSignal: this.disposeController.signal,
+      isDisposed: () => this.disposed,
+      includeRemoteHosts,
+      localCacheTtlMs,
+      remoteCacheTtlMs,
+      remoteColdWaitMs,
+      hostListCacheTtlMs,
+    });
+    this.actionsCtx = {
+      runServerFor,
+      snapshots: this.snapshots,
+      inspectCtx: this.inspectCtx,
+      hookOpts: this.hookOpts,
+      customNames: this.customNames,
+      pendingLaunches: this.pendingLaunches,
+      promptEnterDelayMs,
+      nextRevision: (paneKey) => this.nextRevision(paneKey),
+      agentGet: (target, reqOpts) => this.agentGet(target, reqOpts),
+    };
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -811,10 +276,7 @@ export class RexClient implements PaneBackend {
       close();
     }
     this.activeSubscriptions.clear();
-    this.hostSnapshots.clear();
-    this.hostInFlight.clear();
-    this.cachedRemoteHosts = null;
-    this.remoteHostsInFlight = null;
+    this.snapshots.clearCaches();
   }
 
   private async resolveBin(): Promise<string> {
@@ -832,52 +294,10 @@ export class RexClient implements PaneBackend {
     return "rex";
   }
 
-  private invalidateHostCache(host: string | null): void {
-    const key = host ?? "";
-    this.hostSnapshots.delete(key);
-    // Callers arriving after a write must not join a fetch that started before it.
-    this.hostInFlight.delete(key);
-    this.hostGeneration.set(key, this.generationOf(key) + 1);
-    if (host) this.remoteFailureCount.delete(host);
-  }
-
-  private generationOf(key: string): number {
-    return this.hostGeneration.get(key) ?? 0;
-  }
-
   private nextRevision(paneKey: string): number {
     const next = (this.revisionByBlock.get(paneKey) ?? 0) + 1;
     this.revisionByBlock.set(paneKey, next);
     return next;
-  }
-
-  private runServerFor(
-    host: string | null,
-    args: readonly string[],
-    options?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
-  ): Promise<{ stdout: string; stderr: string }> {
-    const prefix = host ? ["--autostart=false", "-S", host] : ["--autostart=false"];
-    const timeoutMs = options?.timeoutMs ?? (host ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REX_TIMEOUT_MS);
-    return this.execRex([...prefix, ...args], {
-      ...options,
-      timeoutMs,
-      env: this.baseEnv,
-    });
-  }
-
-  private warmRemoteHostsInBackground(): void {
-    if (this.disposed || !this.includeRemoteHosts || this.remoteCacheTtlMs <= 0) return;
-    void this.rawListRemoteHosts({ signal: this.disposeController.signal })
-      .then((hosts) => {
-        if (this.disposed) return;
-        for (const host of hosts) {
-          const cached = this.hostSnapshots.get(host);
-          if (!cached || Date.now() - cached.fetchedAt >= this.remoteCacheTtlMs) {
-            void this.startRemoteHostFetch(host);
-          }
-        }
-      })
-      .catch(() => undefined);
   }
 
   /** Probe Rex installation (rejecting Perl `(R)?ex`) and live server status without autostarting. */
@@ -914,26 +334,28 @@ export class RexClient implements PaneBackend {
     }
 
     try {
-      const { stdout } = await this.runServerFor(null, ["server", "status", "--json"], { signal: options.signal });
+      const { stdout } = await this.inspectCtx.runServerFor(null, ["server", "status", "--json"], {
+        signal: options.signal,
+      });
       const statusObj = asRecord(parseJsonSafe(stdout));
       const reportedSessions = asNumber(statusObj?.sessions) ?? asNumber(statusObj?.session_count);
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
-      const localSessions = reportedSessions === undefined ? (await this.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
-      const localBlocks = reportedBlocks === undefined ? (await this.rawListBlocksFor(null, options).catch(() => [])).length : reportedBlocks;
-      let cachedRemoteSessions = 0;
-      let cachedRemoteBlocks = 0;
-      for (const [key, snap] of this.hostSnapshots) {
-        if (!key) continue;
-        cachedRemoteSessions += snap.sessions.length;
-        cachedRemoteBlocks += snap.blocks.length;
-      }
-      this.warmRemoteHostsInBackground();
+      const localSessions =
+        reportedSessions === undefined
+          ? (await this.snapshots.rawListSessionsFor(null, options).catch(() => [])).length
+          : reportedSessions;
+      const localBlocks =
+        reportedBlocks === undefined
+          ? (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length
+          : reportedBlocks;
+      const cachedRemote = this.snapshots.cachedRemoteCounts();
+      this.snapshots.warmRemoteHostsInBackground();
       return {
         installed: true,
         running: true,
         version: asString(statusObj?.rex_version)?.trim() || asString(statusObj?.version)?.trim() || version,
-        sessions: localSessions + cachedRemoteSessions,
-        blocks: localBlocks + cachedRemoteBlocks,
+        sessions: localSessions + cachedRemote.sessions,
+        blocks: localBlocks + cachedRemote.blocks,
       };
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
@@ -1055,7 +477,7 @@ export class RexClient implements PaneBackend {
       spawnRex: this.spawnRex,
       snapshot: (snapSignal) =>
         server
-          ? this.fetchHostSnapshot(server, { signal: snapSignal }).then((snap) => ({ panes: snap.panes, agents: snap.agents }))
+          ? this.snapshots.fetchHostSnapshot(server, { signal: snapSignal }).then((snap) => ({ panes: snap.panes, agents: snap.agents }))
           : this.snapshotState({ signal: snapSignal }),
       subscriptions,
       signal,
@@ -1064,7 +486,7 @@ export class RexClient implements PaneBackend {
   }
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
-    const snap = await this.fullSnapshot(options);
+    const snap = await this.snapshots.fullSnapshot(options);
 
     const workspaces = snap.sessions.map((session, idx) => {
       const wsId = toRexWorkspaceId(session.id, session.host);
@@ -1085,70 +507,16 @@ export class RexClient implements PaneBackend {
     return { type: "workspace_list", workspaces };
   }
 
-  async createWorkspace(
-    params: { cwd?: string; label?: string },
-    options: RequestOptions = {},
-  ): Promise<WorkspaceCreatedResult> {
-    const args = ["new"];
-    const label = params.label?.trim();
-    if (label && !label.startsWith("-")) args.push(label);
-    if (params.cwd) args.push("--cwd", params.cwd);
-    args.push("--json");
-
-    const { stdout } = await this.runServerFor(null, args, { signal: options.signal });
-    this.invalidateHostCache(null);
-    const created = asRecord(parseJsonSafe(stdout));
-    const rawSessionId = asString(created?.session_id) ?? asString(created?.id);
-    if (!rawSessionId) {
-      throw new BackendError("rex_error", `Unexpected 'rex new --json' output: ${stdout.trim()}`);
-    }
-    const sessionId = rawSessionId.startsWith("session:") ? rawSessionId : `session:${rawSessionId}`;
-
-    const initialWindows = Array.isArray(created?.initial_windows) ? created.initial_windows : [];
-    const firstInitWin = asRecord(initialWindows[0]);
-    let windowId = asString(created?.window_id) ?? asString(firstInitWin?.window_id);
-    let blockId =
-      asString(created?.block_id) ??
-      (Array.isArray(created?.block_ids) ? asString(created.block_ids[0]) : undefined) ??
-      (Array.isArray(firstInitWin?.block_ids) ? asString(firstInitWin.block_ids[0]) : undefined);
-
-    if (!windowId || !blockId) {
-      const { windows, blocks } = await this.rawListSessionLayoutFor(null, sessionId, options);
-      windowId = windowId ?? windows[0]?.id;
-      blockId = blockId ?? blocks[0]?.id;
-    }
-    if (!windowId || !blockId) {
-      throw new BackendError("rex_error", `Created Rex session ${sessionId} without initial window/block`);
-    }
-
-    const wsId = toRexWorkspaceId(sessionId);
-    const tabId = toRexTabId(windowId);
-    const paneId = toRexPaneId(blockId);
-    return {
-      type: "workspace_created",
-      workspace: { workspace_id: wsId },
-      tab: { tab_id: tabId },
-      root_pane: {
-        pane_id: paneId,
-        terminal_id: paneId,
-        workspace_id: wsId,
-        tab_id: tabId,
-        cwd: params.cwd ?? null,
-        foreground_cwd: params.cwd ?? null,
-      },
-    };
+  createWorkspace(params: { cwd?: string; label?: string }, options: RequestOptions = {}): Promise<WorkspaceCreatedResult> {
+    return rexCreateWorkspace(this.actionsCtx, params, options);
   }
 
-  async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const target = parseRexWorkspaceTarget(workspaceId);
-    if (!target) throw new BackendError("invalid_params", `Invalid Rex workspace_id: ${workspaceId}`);
-    await this.runServerFor(target.host, ["kill", target.id], { signal: options.signal });
-    this.invalidateHostCache(target.host);
-    return { type: "ok" };
+  closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return rexCloseWorkspace(this.actionsCtx, workspaceId, options);
   }
 
   async listTabs(options: RequestOptions = {}): Promise<TabListResult> {
-    const snap = await this.fullSnapshot(options);
+    const snap = await this.snapshots.fullSnapshot(options);
     const tabs = snap.windows.map((win) => {
       const wsId = toRexWorkspaceId(win.sessionId, win.host);
       const tabId = toRexTabId(win.id, win.host);
@@ -1166,88 +534,16 @@ export class RexClient implements PaneBackend {
     return { type: "tab_list", tabs };
   }
 
-  async createTab(
-    params: { workspaceId?: string; cwd?: string; label?: string },
-    options: RequestOptions = {},
-  ): Promise<TabCreatedResult> {
-    let host: string | null = null;
-    let sessionId: string | null = null;
-    if (params.workspaceId) {
-      const target = parseRexWorkspaceTarget(params.workspaceId);
-      if (!target) {
-        throw new BackendError("invalid_params", `Invalid Rex workspace_id: ${params.workspaceId}`);
-      }
-      host = target.host;
-      sessionId = target.id;
-    }
-    if (!sessionId) {
-      const sessions = await this.rawListSessionsFor(null, options);
-      if (sessions.length === 0) {
-        const created = await this.createWorkspace({ cwd: params.cwd, label: params.label ?? "paseo" }, options);
-        return {
-          type: "tab_created",
-          tab: { tab_id: created.tab.tab_id, workspace_id: created.workspace.workspace_id },
-          root_pane: created.root_pane,
-        };
-      }
-      sessionId = sessions[0]!.id;
-    }
-
-    const args = ["window", "new", "-s", sessionId];
-    const label = params.label?.trim();
-    if (label && !label.startsWith("-")) args.push(label);
-    if (params.cwd) args.push("--cwd", params.cwd);
-    args.push("--focus=false", "--json");
-
-    const { stdout } = await this.runServerFor(host, args, { signal: options.signal });
-    this.invalidateHostCache(host);
-    const created = asRecord(parseJsonSafe(stdout));
-    const windowId = asString(created?.window_id) ?? asString(created?.id);
-    const blockId =
-      asString(created?.block_id) ?? (Array.isArray(created?.block_ids) ? asString(created.block_ids[0]) : undefined);
-    if (!windowId || !blockId) {
-      throw new BackendError("rex_error", `Unexpected 'rex window new --json' output: ${stdout.trim()}`);
-    }
-    const wsId = toRexWorkspaceId(sessionId, host);
-    const tabId = toRexTabId(windowId, host);
-    const paneId = toRexPaneId(blockId, host);
-    return {
-      type: "tab_created",
-      tab: { tab_id: tabId, workspace_id: wsId },
-      root_pane: {
-        pane_id: paneId,
-        terminal_id: paneId,
-        workspace_id: wsId,
-        tab_id: tabId,
-        cwd: params.cwd ?? null,
-        foreground_cwd: params.cwd ?? null,
-      },
-    };
+  createTab(params: { workspaceId?: string; cwd?: string; label?: string }, options: RequestOptions = {}): Promise<TabCreatedResult> {
+    return rexCreateTab(this.actionsCtx, params, options);
   }
 
-  async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const target = parseRexTabTarget(tabId);
-    if (!target) throw new BackendError("invalid_params", `Invalid Rex tab_id: ${tabId}`);
-    const windows = await this.rawListWindowsFor(target.host, options);
-    const match = windows.find((w) => w.id === target.id);
-    if (!match) throw new BackendError("tab_not_found", `Rex window not found: ${tabId}`);
-    await this.runServerFor(target.host, ["window", "close", "-s", match.sessionId, target.id], {
-      signal: options.signal,
-    });
-    this.invalidateHostCache(target.host);
-    return { type: "ok" };
+  closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return rexCloseTab(this.actionsCtx, tabId, options);
   }
 
-  async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const block = await this.resolveBlockTarget(paneId, options);
-    await this.runServerFor(block.host, ["block", "close", "-s", block.sessionId, block.id], {
-      signal: options.signal,
-    });
-    this.invalidateHostCache(block.host);
-    if (!block.host) {
-      await clearRexSessionHook(block.id, this.hookOpts);
-    }
-    return { type: "ok" };
+  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return rexClosePane(this.actionsCtx, paneId, options);
   }
 
   async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
@@ -1263,24 +559,19 @@ export class RexClient implements PaneBackend {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     if (cached) {
-      const key = target.host ?? "";
-      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-      const cached = this.hostSnapshots.get(key);
-      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-        const hit = cached.processByPaneId.get(paneId);
-        if (hit) {
-          return { type: "pane_process_info", process_info: hit };
-        }
+      const hit = this.snapshots.getCachedProcessInfo(paneId, target.host);
+      if (hit) {
+        return { type: "pane_process_info", process_info: hit };
       }
     }
-    const block = await this.resolveBlockTarget(paneId, options, !cached);
+    const block = await this.snapshots.resolveBlockTarget(paneId, options, !cached);
     const [procRaw, pwd] = await Promise.all([
-      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
-      this.blockCallPwd(block.host, block.sessionId, block.id, options),
+      blockCallJson(this.inspectCtx.runServerFor, block.host, block.sessionId, block.id, "process", options),
+      blockCallPwd(this.inspectCtx.runServerFor, block.host, block.sessionId, block.id, options),
     ]);
     const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, pwd);
     if (!block.host) {
-      await this.enrichProcessArgv(proc);
+      await enrichProcessArgv(this.readProcArgv, proc);
     }
     return {
       type: "pane_process_info",
@@ -1288,74 +579,25 @@ export class RexClient implements PaneBackend {
     };
   }
 
-  async readPane(
+  readPane(
     paneId: string,
     params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
     options: RequestOptions = {},
   ): Promise<PaneReadResult> {
-    const block = await this.resolveBlockTarget(paneId, options);
-    const format = params.stripAnsi === false ? "vt" : "text";
-    const { stdout } = await this.runServerFor(
-      block.host,
-      ["capture", "-s", block.sessionId, "-b", block.id, `--format=${format}`, "--trim"],
-      { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
-    );
-    const cleaned = params.stripAnsi === false ? stdout : stripAnsi(stdout);
-    const requestedLines = params.lines && params.lines > 0
-      ? Math.min(params.lines, DEFAULT_CAPTURE_MAX_LINES)
-      : DEFAULT_CAPTURE_MAX_LINES;
-    const allLines = cleaned.split("\n");
-    const sliced = allLines.length > requestedLines ? allLines.slice(-requestedLines).join("\n") : cleaned;
-    return {
-      type: "pane_read",
-      read: {
-        pane_id: toRexPaneId(block.id, block.host),
-        text: sliced,
-      },
-    };
+    return rexReadPane(this.actionsCtx, paneId, params, options);
   }
 
-  async paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const block = await this.resolveBlockTarget(paneId, options);
-    if (!keys.length) return { type: "ok" };
-    const mapped = keys.map(mapRexKeyName).filter(Boolean);
-    if (!mapped.length) return { type: "ok" };
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...mapped], {
-      signal: options.signal,
-    });
-    this.invalidateHostCache(block.host);
-    return { type: "ok" };
+  paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return rexPaneSendKeys(this.actionsCtx, paneId, keys, options);
   }
 
-  async sendText(
+  sendText(
     paneId: string,
     text: string,
     options: RequestOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
-    const block = await this.resolveBlockTarget(paneId, options);
-    if (!text) return { type: "ok" };
-    const payload = bracketed ? sanitizeBracketedText(text) : text;
-    if (!payload) return { type: "ok" };
-    if (bracketed) {
-      // `block.event` with `type: "paste"` delivers a genuine bracketed paste (without Enter) when the TUI enables mode 2004.
-      const eventJson = JSON.stringify({
-        block_id: block.id,
-        event: { type: "paste", payload: { text: payload } },
-      });
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-        signal: options.signal,
-      });
-      this.invalidateHostCache(block.host);
-      return { type: "ok" };
-    }
-    // `rex send` sends exact UTF-8 text from stdin without adding a newline.
-    await this.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
-      stdin: payload,
-      signal: options.signal,
-    });
-    this.invalidateHostCache(block.host);
-    return { type: "ok" };
+    return rexSendText(this.actionsCtx, paneId, text, options, bracketed);
   }
 
   /**
@@ -1365,24 +607,9 @@ export class RexClient implements PaneBackend {
    */
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
     const target = terminalId ? parseRexPaneTarget(terminalId) : null;
-    if (target) return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
+    if (target) return { type: "agent_list", agents: await this.snapshots.liveAgentsFor(target, options) };
     const { agents } = await this.snapshotState(options);
     return { type: "agent_list", agents };
-  }
-
-  /**
-   * Live agents for a validation or prompt check: the target block alone when it still holds an agent, otherwise the
-   * whole host (so a moved or restarted agent can be recovered by its native ref). Never served from the cache.
-   */
-  private async liveAgentsFor(target: { id: string; host: string | null }, options: RequestOptions): Promise<AgentInfo[]> {
-    const strict = { throwOnRemoteError: true };
-    const blocks = await this.rawListBlocksFor(target.host, options, strict);
-    const block = blocks.find((b) => b.id === target.id);
-    if (block) {
-      const item = await this.inspectBlock(block, options);
-      if (item.agent) return [item.agent];
-    }
-    return (await this.fetchHostSnapshot(target.host, options, strict)).agents;
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
@@ -1390,7 +617,7 @@ export class RexClient implements PaneBackend {
     const nsTarget = parsed ? toRexPaneId(parsed.id, parsed.host) : target;
     // Prompt readiness checks (working/blocked) read live state, never the overview cache.
     const agents = parsed
-      ? await this.liveAgentsFor(parsed, options)
+      ? await this.snapshots.liveAgentsFor(parsed, options)
       : (await this.snapshotState(options)).agents;
     const found = agents.find(
       (a) => a.pane_id === nsTarget || a.terminal_id === nsTarget || a.name === target,
@@ -1399,16 +626,11 @@ export class RexClient implements PaneBackend {
     return { type: "agent_info", agent: found };
   }
 
-  async renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agent } = await this.agentGet(target, options);
-    const parsed = parseRexPaneTarget(agent.pane_id);
-    const trimmed = name?.trim() || null;
-    this.customNames.set(agent.pane_id, trimmed);
-    this.invalidateHostCache(parsed?.host ?? null);
-    return { type: "agent_info", agent: { ...agent, name: trimmed, revision: this.nextRevision(agent.pane_id) } };
+  renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    return rexRenameAgent(this.actionsCtx, target, name, options);
   }
 
-  async startAgent(
+  startAgent(
     params: {
       name?: string;
       kind: string;
@@ -1420,879 +642,20 @@ export class RexClient implements PaneBackend {
     },
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
-    const extraArgs = params.args ?? [];
-    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
-      throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
-    }
-    const argv = mapAgentExecutable(params.kind, extraArgs);
-
-    // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
-    // shell block so the shell inherits login PATH and no duplicate orphan block is created.
-    if (params.paneId) {
-      const block = await this.resolveBlockTarget(params.paneId, options);
-      const { pane, proc } = await this.inspectBlock(block, options);
-      if (pane.agent !== null || !isShellForeground(proc)) {
-        throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
-      }
-      const paneId = toRexPaneId(block.id, block.host);
-      const wsId = toRexWorkspaceId(block.sessionId, block.host);
-      const tabId = toRexTabId(block.windowId, block.host);
-      const agentName = params.name?.trim() || `${params.kind}-${block.id}`;
-      this.customNames.set(paneId, agentName);
-      const commandLine = argv.map(posixQuote).join(" ");
-      await this.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
-        stdin: commandLine,
-        signal: options.signal,
-      });
-      await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
-        signal: options.signal,
-      });
-      this.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });
-      this.invalidateHostCache(block.host);
-      const agent: AgentInfo = {
-        terminal_id: paneId,
-        name: agentName,
-        agent: null,
-        title: agentName,
-        terminal_title: pane.terminal_title ?? null,
-        terminal_title_stripped: pane.terminal_title_stripped ?? null,
-        display_agent: params.kind,
-        agent_status: "unknown",
-        screen_detection_skipped: false,
-        state_labels: {},
-        tokens: {},
-        agent_session: null,
-        workspace_id: wsId,
-        tab_id: tabId,
-        pane_id: paneId,
-        focused: block.focused,
-        launch_pending: true,
-        interactive_ready: false,
-        state_change_seq: 0,
-        completion_seq: null,
-        cwd: pane.cwd ?? params.cwd ?? null,
-        foreground_cwd: pane.foreground_cwd ?? pane.cwd ?? params.cwd ?? null,
-        revision: this.nextRevision(paneId),
-      };
-      return { type: "agent_started", agent };
-    }
-
-    let host: string | null = null;
-    let sessionId: string | null = null;
-    if (params.workspaceId) {
-      const wsTarget = parseRexWorkspaceTarget(params.workspaceId);
-      if (wsTarget) {
-        host = wsTarget.host;
-        sessionId = wsTarget.id;
-      }
-    }
-    if (!sessionId && params.tabId) {
-      const tabTarget = parseRexTabTarget(params.tabId);
-      if (tabTarget) {
-        host = tabTarget.host;
-        const wins = await this.rawListWindowsFor(host, options);
-        sessionId = wins.find((w) => w.id === tabTarget.id)?.sessionId ?? null;
-      }
-    }
-    if (!sessionId) {
-      const sessions = await this.rawListSessionsFor(null, options);
-      if (sessions.length > 0) {
-        sessionId = sessions[0]!.id;
-      } else {
-        const ws = await this.createWorkspace({ cwd: params.cwd, label: "paseo" }, options);
-        sessionId = parseRexWorkspaceId(ws.workspace.workspace_id)!;
-      }
-    }
-
-    const args = ["run", "-s", sessionId];
-    if (params.cwd) args.push("--cwd", params.cwd);
-    args.push("--keep-open", "--focus=false", "--json", "--", ...argv);
-
-    const { stdout } = await this.runServerFor(host, args, { signal: options.signal });
-    this.invalidateHostCache(host);
-    const created = asRecord(parseJsonSafe(stdout));
-    const windowId = asString(created?.window_id);
-    const blockId =
-      asString(created?.block_id) ?? (Array.isArray(created?.block_ids) ? asString(created.block_ids[0]) : undefined);
-    if (!windowId || !blockId) {
-      throw new BackendError("rex_error", `Unexpected 'rex run --json' output: ${stdout.trim()}`);
-    }
-
-    const wsId = toRexWorkspaceId(sessionId, host);
-    const tabId = toRexTabId(windowId, host);
-    const paneId = toRexPaneId(blockId, host);
-    if (params.name?.trim()) {
-      this.customNames.set(paneId, params.name.trim());
-    }
-    const agent: AgentInfo = {
-      terminal_id: paneId,
-      name: params.name?.trim() || null,
-      agent: null,
-      title: params.name?.trim() || params.kind,
-      terminal_title: null,
-      terminal_title_stripped: null,
-      display_agent: params.kind,
-      agent_status: "unknown",
-      screen_detection_skipped: false,
-      state_labels: {},
-      tokens: {},
-      agent_session: null,
-      workspace_id: wsId,
-      tab_id: tabId,
-      pane_id: paneId,
-      focused: false,
-      launch_pending: true,
-      interactive_ready: false,
-      state_change_seq: 0,
-      completion_seq: null,
-      cwd: params.cwd ?? null,
-      foreground_cwd: params.cwd ?? null,
-      revision: this.nextRevision(paneId),
-    };
-    return { type: "agent_started", agent };
+    return rexStartAgent(this.actionsCtx, params, options);
   }
 
-  async agentPrompt(
+  agentPrompt(
     params: AgentPromptParams & { allowWorking?: boolean },
     options: RequestOptions = {},
   ): Promise<AgentPromptedResult> {
-    const allowWorking = params.allowWorking === true;
-    if (!params.text) {
-      throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
-    }
-    const { agent } = await this.agentGet(params.target, options);
-    if (!agent.agent) {
-      throw new BackendError("agent_not_found", `No active coding agent in Rex pane: ${params.target}`);
-    }
-    if (agent.agent_status === "blocked") {
-      throw new BackendError("agent_blocked", `Rex agent ${params.target} is blocked and requires interactive approval`);
-    }
-    if (agent.agent_status === "working" && !allowWorking) {
-      throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
-    }
-    const block = await this.resolveBlockTarget(agent.pane_id, options);
-    const eventJson = JSON.stringify({
-      block_id: block.id,
-      event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
-    });
-    await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-      signal: options.signal,
-    });
-    await sleepMs(this.promptEnterDelayMs, options.signal);
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
-      signal: options.signal,
-    });
-    this.invalidateHostCache(block.host);
-    return {
-      type: "agent_prompted",
-      agent: {
-        ...agent,
-        agent_status: "working",
-        state_change_seq: agent.state_change_seq + 1,
-        revision: this.nextRevision(agent.pane_id),
-      },
-    };
+    return rexAgentPrompt(this.actionsCtx, params, options);
   }
 
   /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
   async snapshotState(options: RequestOptions = {}): Promise<RexObserverSnapshot> {
-    const snap = await this.fullSnapshot(options);
+    const snap = await this.snapshots.fullSnapshot(options);
     return { panes: snap.panes, agents: snap.agents };
-  }
-
-  private async fullSnapshot(options: RequestOptions): Promise<HostSnapshot> {
-    const localPromise = this.getHostSnapshot(null, options);
-    // Prevent unhandled rejection if `rawListRemoteHosts` aborts/throws before `localPromise` is awaited below.
-    localPromise.catch(() => undefined);
-    const remoteHosts = this.includeRemoteHosts ? await this.rawListRemoteHosts(options) : [];
-    const [localSnap, ...remoteSnaps] = await Promise.all([
-      localPromise,
-      ...remoteHosts.map((host) => this.getHostSnapshot(host, options)),
-    ]);
-    const sessions: RawRexSession[] = [];
-    const windows: RawRexWindow[] = [];
-    const blocks: RawRexBlock[] = [];
-    const panes: PaneInfo[] = [];
-    const agents: AgentInfo[] = [];
-    const processByPaneId = new Map<string, PaneProcessInfo>();
-    for (const snap of [localSnap, ...remoteSnaps]) {
-      sessions.push(...snap.sessions);
-      windows.push(...snap.windows);
-      blocks.push(...snap.blocks);
-      panes.push(...snap.panes);
-      agents.push(...snap.agents);
-      for (const [k, v] of snap.processByPaneId) processByPaneId.set(k, v);
-    }
-    return {
-      host: null,
-      sessions,
-      windows,
-      blocks,
-      panes,
-      agents,
-      processByPaneId,
-      fetchedAt: Date.now(),
-    };
-  }
-
-  private startRemoteHostFetch(host: string): Promise<HostSnapshot> {
-    if (this.disposed) return Promise.resolve(emptyHostSnapshot(host));
-    const existing = this.hostInFlight.get(host);
-    if (existing) return existing;
-    const generation = this.generationOf(host);
-    const promise = this.fetchHostSnapshot(host, { signal: this.disposeController.signal }, { throwOnRemoteError: true })
-      .then((snap) => {
-        if (this.disposed || this.generationOf(host) !== generation) return snap;
-        this.remoteFailureCount.delete(host);
-        if (this.remoteCacheTtlMs > 0) {
-          this.hostSnapshots.set(host, snap);
-        }
-        return snap;
-      })
-      .catch(() => {
-        if (this.disposed || this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
-        const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
-        this.remoteFailureCount.set(host, failures);
-        const prev = this.hostSnapshots.get(host);
-        if (prev && failures < MAX_REMOTE_STALE_FAILURES) {
-          const preserved: HostSnapshot = { ...prev, fetchedAt: Date.now() };
-          if (this.remoteCacheTtlMs > 0) {
-            this.hostSnapshots.set(host, preserved);
-          }
-          return preserved;
-        }
-        const empty: HostSnapshot = { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
-        if (this.remoteCacheTtlMs > 0) {
-          this.hostSnapshots.set(host, empty);
-        } else {
-          this.hostSnapshots.delete(host);
-        }
-        return empty;
-      })
-      .finally(() => {
-        if (this.hostInFlight.get(host) === promise) {
-          this.hostInFlight.delete(host);
-        }
-      });
-    this.hostInFlight.set(host, promise);
-    return promise;
-  }
-
-  private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
-    const effective = this.effectiveSignal(options.signal);
-    if (effective.aborted) {
-      throw new BackendError("aborted", "rex request aborted");
-    }
-    const key = host ?? "";
-    const ttl = host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-    const cached = this.hostSnapshots.get(key);
-    if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-      return cached;
-    }
-
-    if (host !== null) {
-      const promise = this.startRemoteHostFetch(host);
-      // Warm cache: stale-while-revalidate immediately so remote SSH latency never stalls overview polls.
-      if (cached && ttl > 0) {
-        return cached;
-      }
-      if (this.remoteColdWaitMs <= 0) {
-        return emptyHostSnapshot(host);
-      }
-      // Cold cache: wait up to `remoteColdWaitMs` (or caller/dispose abort), while letting the background fetch finish warming.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-      try {
-        return await Promise.race([
-          promise,
-          new Promise<HostSnapshot>((resolveWait) => {
-            timer = setTimeout(() => resolveWait(emptyHostSnapshot(host)), this.remoteColdWaitMs);
-            timer.unref?.();
-            if (effective.aborted) {
-              resolveWait(emptyHostSnapshot(host));
-              return;
-            }
-            onAbort = () => resolveWait(emptyHostSnapshot(host));
-            effective.addEventListener("abort", onAbort, { once: true });
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-        if (onAbort) effective.removeEventListener("abort", onAbort);
-      }
-    }
-
-    let promise = this.hostInFlight.get(key);
-    if (!promise) {
-      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
-      const generation = this.generationOf(key);
-      const created = this.fetchHostSnapshot(null, { signal: this.disposeController.signal })
-        .then((snap) => {
-          if (!this.disposed && this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
-            this.hostSnapshots.set(key, snap);
-          }
-          return snap;
-        })
-        .finally(() => {
-          if (this.hostInFlight.get(key) === created) {
-            this.hostInFlight.delete(key);
-          }
-        });
-      this.hostInFlight.set(key, created);
-      void created.catch(() => undefined);
-      promise = created;
-    }
-    return raceAbort(promise, effective);
-  }
-
-  private async fetchHostSnapshot(
-    host: string | null,
-    options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
-  ): Promise<HostSnapshot> {
-    const sessions = await this.rawListSessionsFor(host, options, behavior);
-    const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options, behavior),
-    );
-    const windows: RawRexWindow[] = [];
-    const blocks: RawRexBlock[] = [];
-    for (const layout of layouts) {
-      windows.push(...layout.windows);
-      blocks.push(...layout.blocks);
-    }
-
-    const inspected = await mapConcurrent(blocks, host ? 2 : 8, async (block) => {
-      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
-      return this.inspectBlock(block, options);
-    });
-
-    const panes: PaneInfo[] = [];
-    const agents: AgentInfo[] = [];
-    const processByPaneId = new Map<string, PaneProcessInfo>();
-    for (const item of inspected) {
-      panes.push(item.pane);
-      if (item.agent) agents.push(item.agent);
-      processByPaneId.set(item.pane.pane_id, item.proc);
-    }
-    return {
-      host,
-      sessions,
-      windows,
-      blocks,
-      panes,
-      agents,
-      processByPaneId,
-      fetchedAt: Date.now(),
-    };
-  }
-
-  private async inspectBlock(
-    block: RawRexBlock,
-    options: RequestOptions,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo }> {
-    const paneId = toRexPaneId(block.id, block.host);
-    const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
-    const tabId = toRexTabId(block.windowId, block.host);
-
-    const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
-      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
-      this.blockCallPwd(block.host, block.sessionId, block.id, options),
-      this.blockCallTitle(block.host, block.sessionId, block.id, options),
-      this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options),
-    ]);
-
-    const proc = parseProcessPayload(paneId, procRaw, pwd);
-    if (!block.host) {
-      await this.enrichProcessArgv(proc);
-    }
-    const progStatus = parseProgramStatusPayload(progStatusRaw);
-    const agentFromStatus = mapHcAppToAgentKind(progStatus?.app);
-    const agentKind = agentFromStatus ?? detectTmuxAgentKind(proc);
-    const status = mapRexProgramStatus(progStatus);
-
-    let agentSession: AgentSessionInfo | null = null;
-    if (agentKind) {
-      agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options);
-    }
-
-    const customName = this.customNames.get(paneId) ?? null;
-    const rawTitle = progStatus?.title?.trim() || progStatus?.msg?.trim() || titleRaw || block.label || null;
-    const cwd = pwd ?? proc.foreground_processes[0]?.cwd ?? null;
-    const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
-    const revision = this.revisionByBlock.get(paneId) ?? 1;
-
-    const pane: PaneInfo = {
-      pane_id: paneId,
-      terminal_id: paneId,
-      workspace_id: workspaceId,
-      tab_id: tabId,
-      focused: block.focused,
-      number: block.index + 1,
-      cwd,
-      foreground_cwd: fgCwd,
-      restore_error: null,
-      label: customName ?? rawTitle,
-      agent: agentKind,
-      title: rawTitle,
-      terminal_title: titleRaw,
-      terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
-      display_agent: agentKind,
-      agent_status: status,
-      state_labels: {},
-      tokens: {},
-      agent_session: agentSession,
-      scroll: null,
-      revision,
-    };
-
-    if (agentKind !== null) {
-      this.pendingLaunches.delete(paneId);
-    }
-    const rawPending = this.pendingLaunches.get(paneId);
-    const pendingLaunch =
-      rawPending && Date.now() - rawPending.startedAt < 60_000
-        ? rawPending
-        : (rawPending ? (this.pendingLaunches.delete(paneId), undefined) : undefined);
-
-    const agent: AgentInfo | null = agentKind
-      ? {
-          terminal_id: paneId,
-          name: customName,
-          agent: agentKind,
-          title: rawTitle,
-          terminal_title: titleRaw,
-          terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
-          display_agent: agentKind,
-          agent_status: status,
-          screen_detection_skipped: Boolean(progStatus?.state),
-          state_labels: {},
-          tokens: {},
-          agent_session: agentSession,
-          workspace_id: workspaceId,
-          tab_id: tabId,
-          pane_id: paneId,
-          focused: block.focused,
-          launch_pending: false,
-          interactive_ready: status === "idle" || status === "done",
-          state_change_seq: 0,
-          completion_seq: null,
-          cwd,
-          foreground_cwd: fgCwd,
-          revision,
-        }
-      : pendingLaunch
-        ? {
-            terminal_id: paneId,
-            name: customName ?? pendingLaunch.name,
-            agent: null,
-            title: rawTitle ?? pendingLaunch.name,
-            terminal_title: titleRaw,
-            terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
-            display_agent: pendingLaunch.kind,
-            agent_status: "unknown",
-            screen_detection_skipped: false,
-            state_labels: {},
-            tokens: {},
-            agent_session: null,
-            workspace_id: workspaceId,
-            tab_id: tabId,
-            pane_id: paneId,
-            focused: block.focused,
-            launch_pending: true,
-            interactive_ready: false,
-            state_change_seq: 0,
-            completion_seq: null,
-            cwd,
-            foreground_cwd: fgCwd,
-            revision,
-          }
-        : null;
-
-    return { pane, agent, proc };
-  }
-
-  private async resolveBlockSessionRef(
-    block: RawRexBlock,
-    agentKind: string,
-    proc: PaneProcessInfo,
-    options: RequestOptions,
-  ): Promise<AgentSessionInfo | null> {
-    // Layer 1 (local only): Lightweight `$REX_BLOCK` hook file
-    if (!block.host) {
-      const fromHook = await readRexSessionHook(block.id, agentKind, this.hookOpts);
-      if (fromHook) return fromHook;
-    }
-
-    // Layer 2: Foreground process argv resume flags
-    const fgProc = proc.foreground_processes[0];
-    const fromArgv = extractSessionRefFromArgv(agentKind, fgProc?.argv);
-    if (fromArgv) return { source: `rex:${agentKind}`, agent: agentKind, ...fromArgv };
-
-    // Layer 3 (local only): Native PID session records (Claude `~/.claude/sessions/<fgPid>.json`, Antigravity `/proc/<fgPid>/fd/*` lock)
-    if (!block.host) {
-      if (agentKind === "claude") {
-        const fgPid = proc.foreground_process_group_id ?? fgProc?.pid ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readClaudePidSessionId(fgPid, {
-            home: this.hookOpts.home,
-            env: this.hookOpts.env,
-          });
-          if (pidSessionId) {
-            return { source: "rex:claude-pid", agent: "claude", kind: "id", value: pidSessionId };
-          }
-        }
-      }
-      if (agentKind === "agy") {
-        const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readAgyPidSessionId(fgPid, {
-            home: this.hookOpts.home,
-            env: this.hookOpts.env,
-          });
-          if (pidSessionId) {
-            return { source: "rex:agy-pid", agent: "agy", kind: "id", value: pidSessionId };
-          }
-        }
-      }
-    }
-
-    // Layer 4: Native OSC 7577 `program_resume_records`
-    const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
-    for (const argv of extractResumeArgvs(resumeRaw)) {
-      const ref = extractSessionRefFromArgv(agentKind, argv);
-      if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
-    }
-    return null;
-  }
-
-  private async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
-    const target = parseRexPaneTarget(paneId);
-    if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
-    if (!fresh) {
-      const key = target.host ?? "";
-      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-      const cached = this.hostSnapshots.get(key);
-      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-        const hit = cached.blocks.find((b) => b.id === target.id);
-        if (hit) return hit;
-      }
-    }
-    const blocks = await this.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
-    const match = blocks.find((b) => b.id === target.id);
-    if (!match) throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
-    return match;
-  }
-
-  private async blockCallJson(
-    host: string | null,
-    sessionId: string,
-    blockId: string,
-    method: string,
-    options: RequestOptions,
-  ): Promise<unknown> {
-    try {
-      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
-        signal: options.signal,
-      });
-      return parseJsonSafe(stdout);
-    } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
-      return null;
-    }
-  }
-
-  private async blockCallPwd(
-    host: string | null,
-    sessionId: string,
-    blockId: string,
-    options: RequestOptions,
-  ): Promise<string | null> {
-    try {
-      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
-        signal: options.signal,
-      });
-      const trimmed = stdout.trim();
-      if (!trimmed) return null;
-      const parsed = parseJsonSafe(trimmed);
-      if (typeof parsed === "string") return parseRexFileUrl(parsed);
-      const obj = asRecord(parsed);
-      if (obj) return parseRexFileUrl(asString(obj.pwd) ?? asString(obj.url) ?? asString(obj.path));
-      return parseRexFileUrl(trimmed);
-    } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
-      return null;
-    }
-  }
-
-  private async blockCallTitle(
-    host: string | null,
-    sessionId: string,
-    blockId: string,
-    options: RequestOptions,
-  ): Promise<string | null> {
-    try {
-      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "title"], {
-        signal: options.signal,
-      });
-      const trimmed = stdout.trim();
-      if (!trimmed) return null;
-      const parsed = parseJsonSafe(trimmed);
-      if (typeof parsed === "string") return parsed.trim() || null;
-      const obj = asRecord(parsed);
-      if (obj) return asString(obj.title)?.trim() || null;
-      return trimmed;
-    } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
-      return null;
-    }
-  }
-
-  private async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
-    const effective = this.effectiveSignal(options.signal);
-    if (effective.aborted) {
-      throw new BackendError("aborted", "rex request aborted");
-    }
-    if (this.cachedRemoteHosts && this.hostListCacheTtlMs > 0 && Date.now() - this.cachedRemoteHosts.fetchedAt < this.hostListCacheTtlMs) {
-      return this.cachedRemoteHosts.hosts;
-    }
-    let promise = this.remoteHostsInFlight;
-    if (!promise) {
-      // Run shared in-flight discovery without a caller-specific signal so one caller aborting cannot cancel another.
-      const created = (async () => {
-        try {
-          const { stdout } = await this.runServerFor(null, ["hosts", "list", "--json"], {
-            signal: this.disposeController.signal,
-          });
-          const hosts = parseRexHostsJson(stdout);
-          if (!this.disposed && this.hostListCacheTtlMs > 0) {
-            this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
-          }
-          return hosts;
-        } catch {
-          return this.cachedRemoteHosts?.hosts ?? [];
-        }
-      })().finally(() => {
-        if (this.remoteHostsInFlight === created) {
-          this.remoteHostsInFlight = null;
-        }
-      });
-      this.remoteHostsInFlight = created;
-      promise = created;
-    }
-    return raceAbort(promise, effective);
-  }
-
-  private async rawListSessionsFor(
-    host: string | null,
-    options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
-  ): Promise<RawRexSession[]> {
-    try {
-      const { stdout } = await this.runServerFor(host, ["ls", "--json"], { signal: options.signal });
-      const parsed = parseJsonSafe(stdout);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(asRecord(parsed)?.sessions)
-          ? (asRecord(parsed)!.sessions as unknown[])
-          : [];
-      const out: RawRexSession[] = [];
-      for (const item of list) {
-        const rec = asRecord(item);
-        if (!rec) continue;
-        const rawId = asString(rec.session_id) ?? asString(rec.id);
-        if (!rawId) continue;
-        const id = rawId.startsWith("session:") ? rawId : `session:${rawId}`;
-        if (!isValidRexSessionId(id)) continue;
-        out.push({ host, id, label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "" });
-      }
-      return out;
-    } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
-      if (host !== null) {
-        if (behavior.throwOnRemoteError) throw error;
-        return [];
-      }
-      if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
-      throw error;
-    }
-  }
-
-  private async enrichProcessArgv(proc: PaneProcessInfo): Promise<void> {
-    const fg = proc.foreground_processes[0];
-    if (!fg || (fg.argv?.length ?? 0) > 1) return;
-    const fullArgv = await this.readProcArgv(fg.pid);
-    if (fullArgv && fullArgv.length > 0) {
-      fg.argv = fullArgv;
-      fg.argv0 = fullArgv[0] ?? fg.argv0;
-      fg.cmdline = fullArgv.join(" ");
-    }
-  }
-
-  private parseWindowsAndEmbeddedBlocks(
-    host: string | null,
-    sessionId: string,
-    stdout: string,
-  ): { windows: RawRexWindow[]; blocks: RawRexBlock[]; hasEmbeddedLayers: boolean; focusedBlockIds: Set<string> } {
-    const parsed = parseJsonSafe(stdout);
-    const root = asRecord(parsed);
-    const activeWindowId = asString(root?.active_window_id) ?? null;
-    const list = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(root?.windows)
-        ? (root.windows as unknown[])
-        : [];
-    const windows: RawRexWindow[] = [];
-    const blocks: RawRexBlock[] = [];
-    const seenBlockIds = new Set<string>();
-    const focusedBlockIds = new Set<string>();
-    let hasEmbeddedLayers = false;
-
-    for (let i = 0; i < list.length; i++) {
-      const rec = asRecord(list[i]);
-      if (!rec) continue;
-      const rawId = asString(rec.window_id) ?? asString(rec.id);
-      if (!rawId) continue;
-      const id = rawId.startsWith("window:") ? rawId : `window:${rawId}`;
-      if (!isValidRexWindowId(id)) continue;
-      const focusedBlock = asString(rec.focused_block_id);
-      if (focusedBlock && (!activeWindowId || id === activeWindowId)) {
-        focusedBlockIds.add(focusedBlock);
-      }
-      windows.push({
-        host,
-        id,
-        sessionId,
-        label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "",
-        index: asNumber(rec.index) ?? i,
-        active: activeWindowId ? id === activeWindowId : (rec.active === true || rec.focused === true),
-      });
-
-      if (Array.isArray(rec.layers)) {
-        hasEmbeddedLayers = true;
-        let blockIdx = 0;
-        for (const layer of rec.layers) {
-          const layerRec = asRecord(layer);
-          const layerBlocks = Array.isArray(layerRec?.blocks) ? (layerRec.blocks as unknown[]) : [];
-          for (const item of layerBlocks) {
-            const bRec = asRecord(item);
-            if (!bRec) continue;
-            const creator = asString(bRec.creator_name) ?? asString(bRec.creator);
-            if (creator && creator !== "com.superlogical.terminal") continue;
-            const rawBlockId = asString(bRec.block_id) ?? asString(bRec.id);
-            if (!rawBlockId) continue;
-            const blockId = rawBlockId.startsWith("block:") ? rawBlockId : `block:${rawBlockId}`;
-            if (!isValidRexBlockId(blockId) || seenBlockIds.has(blockId)) continue;
-            seenBlockIds.add(blockId);
-            blocks.push({
-              host,
-              id: blockId,
-              sessionId,
-              windowId: id,
-              label: asString(bRec.label)?.trim() ?? asString(bRec.title)?.trim() ?? "",
-              index: asNumber(bRec.index) ?? blockIdx++,
-              focused: focusedBlockIds.size > 0 ? focusedBlockIds.has(blockId) : (bRec.focused === true || bRec.active === true),
-            });
-          }
-        }
-      }
-    }
-    return { windows, blocks, hasEmbeddedLayers, focusedBlockIds };
-  }
-
-  private async rawListSessionLayoutFor(
-    host: string | null,
-    sessionId: string,
-    options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
-  ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
-    if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
-    try {
-      const winRes = await this.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
-        signal: options.signal,
-      }).catch((error) => {
-        if (error instanceof BackendError && error.code === "aborted") throw error;
-        if (host !== null && behavior.throwOnRemoteError) throw error;
-        return { stdout: "", stderr: "" };
-      });
-      const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = this.parseWindowsAndEmbeddedBlocks(
-        host,
-        sessionId,
-        winRes.stdout,
-      );
-      if (hasEmbeddedLayers) {
-        return { windows, blocks };
-      }
-
-      const blkRes = await this.runServerFor(host, ["block", "ls", "-s", sessionId, "--json"], {
-        signal: options.signal,
-      });
-      const parsed = parseJsonSafe(blkRes.stdout);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(asRecord(parsed)?.blocks)
-          ? (asRecord(parsed)!.blocks as unknown[])
-          : [];
-      const fallbackBlocks: RawRexBlock[] = [];
-      for (let i = 0; i < list.length; i++) {
-        const rec = asRecord(list[i]);
-        if (!rec) continue;
-        const creator = asString(rec.creator_name) ?? asString(rec.creator);
-        if (creator && creator !== "com.superlogical.terminal") continue;
-        const rawId = asString(rec.block_id) ?? asString(rec.id);
-        const rawWid = asString(rec.window_id) ?? asString(rec.windowId);
-        if (!rawId || !rawWid) continue;
-        const id = rawId.startsWith("block:") ? rawId : `block:${rawId}`;
-        const windowId = rawWid.startsWith("window:") ? rawWid : `window:${rawWid}`;
-        if (!isValidRexBlockId(id) || !isValidRexWindowId(windowId)) continue;
-        fallbackBlocks.push({
-          host,
-          id,
-          sessionId,
-          windowId,
-          label: asString(rec.label)?.trim() ?? asString(rec.title)?.trim() ?? "",
-          index: asNumber(rec.index) ?? i,
-          focused: focusedBlockIds.size > 0 ? focusedBlockIds.has(id) : (rec.focused === true || rec.active === true),
-        });
-      }
-      return { windows, blocks: fallbackBlocks };
-    } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
-      if (host !== null && behavior.throwOnRemoteError) throw error;
-      if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
-        return { windows: [], blocks: [] };
-      }
-      return { windows: [], blocks: [] };
-    }
-  }
-
-  private async rawListWindowsFor(host: string | null, options: RequestOptions): Promise<RawRexWindow[]> {
-    const sessions = await this.rawListSessionsFor(host, options);
-    const out: RawRexWindow[] = [];
-    for (const session of sessions) {
-      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
-      try {
-        const { stdout } = await this.runServerFor(host, ["window", "ls", "-s", session.id, "--json"], {
-          signal: options.signal,
-        });
-        out.push(...this.parseWindowsAndEmbeddedBlocks(host, session.id, stdout).windows);
-      } catch (error) {
-        if (error instanceof BackendError && error.code === "aborted") throw error;
-        if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
-      }
-    }
-    return out;
-  }
-
-  private async rawListBlocksFor(
-    host: string | null,
-    options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
-  ): Promise<RawRexBlock[]> {
-    const sessions = await this.rawListSessionsFor(host, options, behavior);
-    const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options, behavior),
-    );
-    return layouts.flatMap((layout) => layout.blocks);
   }
 }
 
