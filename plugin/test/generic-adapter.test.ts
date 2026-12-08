@@ -324,7 +324,7 @@ describe("generic adapter in a session", () => {
     expect(promptResults(done.events)).toEqual(["p1:turn"]);
   });
 
-  it("a definite the backend rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
+  it("a definite backend rejection (agent_not_ready) fails the prompt, starts no turn and is not ledgered", async () => {
     const { session, state, events, count } = await world();
     state.promptError = new BackendError("agent_not_ready", "Agent is not ready");
     await session.prompt(prompt("p1", "ignored"));

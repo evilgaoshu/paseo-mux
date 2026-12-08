@@ -114,7 +114,7 @@ describe("V2 early Stop", () => {
     });
   });
 
-  describe("late the backend working echo after the transcript already ended the turn", () => {
+  describe("late backend working echo after the transcript already ended the turn", () => {
     /** The whole turn (user entry + abort) lands before the backend ever reports `working`; the status arrives afterwards. */
     for (const stage of ["submit in flight", "submit resolved", "user entry seen"] as const) {
       it(`does not start a phantom turn that can never end (${stage})`, async () => {
@@ -263,7 +263,7 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
     expect(results(events)).toEqual(["p1:turn"]);
   });
 
-  it("a late the backend working for the aborted turn does not open a phantom turn", async () => {
+  it("a late backend working for the aborted turn does not open a phantom turn", async () => {
     const { session, agent, events } = await setup(async () => "cleared");
     await session.prompt(prompt("p1"));
     await session.interrupt("stop-1");

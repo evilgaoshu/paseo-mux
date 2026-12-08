@@ -180,7 +180,7 @@ describe("agyAdapter contract & process identity", () => {
     );
     expect(deliveryMismatch.type).toBe("uncertain");
 
-    // Definite the backend rejection returns rejected.
+    // Definite backend rejection returns rejected.
     const reqBlocked = vi.fn(async () => {
       throw new BackendError("agent_blocked", "Agent is awaiting approval");
     });
