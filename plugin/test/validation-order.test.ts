@@ -148,3 +148,79 @@ it("a move retry keeps its call's sequence, so it still commits when nothing new
   expect((await validating)?.pane_id).toBe("p-new");
   expect(session.state.paneId).toBe("p-new");
 });
+
+it("a stale validation seeing an empty list or changed session ref after a newer commit does not freeze the session", async () => {
+  const { session, lists } = rig();
+  const staleEmpty = session.validateAgent();
+  const staleChangedRef = session.validateAgent();
+  const fresh = session.validateAgent();
+  expect(lists).toHaveLength(3);
+
+  // Newest validation moves the binding to t-new and commits.
+  lists[2]!.resolve([agentAt("t-new", "p-new")]);
+  expect((await fresh)?.terminal_id).toBe("t-new");
+  expect(session.state.outcome).toBe("active");
+
+  // Stale calls resolve afterwards with an empty list and a replaced session ref.
+  lists[0]!.resolve([]);
+  expect((await staleEmpty)?.terminal_id).toBe("t-new");
+  expect(session.state.outcome).toBe("active");
+
+  lists[1]!.resolve([{ ...agentAt("t-new", "p-new"), agent_session: { source: "herdr:fake", agent: "fake", kind: "id", value: "r-other" } }]);
+  expect((await staleChangedRef)?.terminal_id).toBe("t-new");
+  expect(session.state.outcome).toBe("active");
+  expect(session.state.binding.terminalId).toBe("t-new");
+
+  // A subsequent fresh validation seeing the agent gone still freezes the session.
+  const genuine = session.validateAgent();
+  lists[3]!.resolve([]);
+  expect(await genuine).toBeNull();
+  expect(session.state.outcome).toBe("readonly");
+});
+
+it("a stale validation seeing a replaced foreground process or input instanceId does not freeze the session", async () => {
+  const binding: Binding = { harness: adapter.id, terminalId: "t-1", agentName: null,
+    sessionRef: { kind: "id", value: "r1" }, cwd: "/work", submittedMessages: {},
+    occupant: { pid: 100, tty: "/dev/pts/x", instanceId: "fake-instance" } };
+  const localAdapter = makeFakeAdapter(new FakeTranscript(), { nativeKinds: ["fake"] });
+  let inspectCall = 0;
+  localAdapter.inspectInput = async ({ pid }) => ({
+    pid,
+    instanceId: ++inspectCall === 2 ? "stale-other-instance" : "fake-instance",
+  });
+  const lists: Array<PromiseWithResolvers<AgentInfo[]>> = [];
+  let infoCall = 0;
+  const session = new MuxHarnessSession("s-stale-proc", binding, {
+    adapter: localAdapter,
+    listAgents: () => { const gate = Promise.withResolvers<AgentInfo[]>(); lists.push(gate); return gate.promise; },
+    request: async (method: string, params?: Record<string, unknown>) => {
+      if (method !== "pane.process_info") throw new Error(`unexpected ${method}`);
+      const call = ++infoCall;
+      const paneId = String(params?.pane_id);
+      // Call 1 (fresh): healthy; call 2 (staleInstance): healthy process, mismatched instanceId; call 3 (stalePid): changed pid.
+      const pid = call === 3 ? 999 : 100;
+      return { type: "pane_process_info", process_info: {
+        pane_id: paneId, foreground_process_group_id: pid, tty: "/dev/pts/x",
+        foreground_processes: [{ pid, name: "fake" }],
+      } };
+    },
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: () => {},
+  });
+  sessions.push(session);
+
+  const stalePid = session.validateAgent();
+  const staleInstance = session.validateAgent();
+  const fresh = session.validateAgent();
+
+  lists[2]!.resolve([agentAt("t-1", "p-1")]);
+  expect((await fresh)?.terminal_id).toBe("t-1");
+
+  lists[1]!.resolve([agentAt("t-1", "p-1")]);
+  expect((await staleInstance)?.terminal_id).toBe("t-1");
+  expect(session.state.outcome).toBe("active");
+
+  lists[0]!.resolve([agentAt("t-1", "p-1")]);
+  expect((await stalePid)?.terminal_id).toBe("t-1");
+  expect(session.state.outcome).toBe("active");
+});
