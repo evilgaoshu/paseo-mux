@@ -61,17 +61,28 @@ it("mux.diagnostics returns the bug-report shape with backend version, companion
     companion: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") },
     companions: { pi: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") } },
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
-    agents: [{ paneId: "p1", inputReady: null }, { paneId: "p2", inputReady: null }],
-    counts: { agents: 2, inputReady: 0, readOnly: 0, unknown: 2 },
+    agents: [{ paneId: "p1", inputReady: null, inputMode: null }, { paneId: "p2", inputReady: null, inputMode: null }],
+    counts: { agents: 2, inputReady: 0, degraded: 0, readOnly: 0, unknown: 2 },
   });
 });
 
-it("mux.diagnostics reports input readiness and counts for an Pi agent", async () => {
+it("mux.diagnostics reports companion, degraded fallback, and read-only counts distinctly for a Pi agent", async () => {
   fake.reply("agent.list", { type: "agent_list", agents: [agentRow("p1", "pi")] });
   fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: 41, foreground_processes: [{ pid: 41, name: "pi" }] } });
-  const reachable = async (ready: boolean) => (await setup({ harnesses: [{ ...piAdapter, inputReachable: async () => ready }] })());
-  expect(await reachable(true)).toMatchObject({ agents: [{ paneId: "p1", inputReady: true }], counts: { agents: 1, inputReady: 1, readOnly: 0, unknown: 0 } });
-  expect(await reachable(false)).toMatchObject({ agents: [{ paneId: "p1", inputReady: false }], counts: { agents: 1, inputReady: 0, readOnly: 1, unknown: 0 } });
+  const reachable = async (mode: "companion" | "degraded" | "readonly" | boolean) =>
+    (await setup({ harnesses: [{ ...piAdapter, inputReachable: async () => mode }] })());
+  expect(await reachable("companion")).toMatchObject({
+    agents: [{ paneId: "p1", inputReady: true, inputMode: "companion" }],
+    counts: { agents: 1, inputReady: 1, degraded: 0, readOnly: 0, unknown: 0 },
+  });
+  expect(await reachable("degraded")).toMatchObject({
+    agents: [{ paneId: "p1", inputReady: false, inputMode: "degraded" }],
+    counts: { agents: 1, inputReady: 0, degraded: 1, readOnly: 0, unknown: 0 },
+  });
+  expect(await reachable(false)).toMatchObject({
+    agents: [{ paneId: "p1", inputReady: false, inputMode: "readonly" }],
+    counts: { agents: 1, inputReady: 0, degraded: 0, readOnly: 1, unknown: 0 },
+  });
 });
 
 it("mux.diagnostics never leaks prompts, titles, folders, agent names or env values", async () => {
@@ -103,9 +114,10 @@ it("buildDiagnostics copies allowlisted fields only, counts readiness and bounds
     backend: { connected: false, version: null, error: "x".repeat(1000), env: { KEY: "v-secret" } },
     companion: { state: "outdated", path: "/e/x.ts", contents: "file-secret" },
     agents: [
-      { paneId: "a", inputReady: true, prompt: "prompt-secret", cwd: "/cwd-secret", env: { K: "env-secret" } },
-      { paneId: "b", inputReady: false, transcript: "transcript-secret" },
-      { paneId: "c", inputReady: null },
+      { paneId: "a", inputReady: true, inputMode: "companion", prompt: "prompt-secret", cwd: "/cwd-secret", env: { K: "env-secret" } },
+      { paneId: "b", inputReady: false, inputMode: "degraded", transcript: "transcript-secret" },
+      { paneId: "c", inputReady: false, transcript: "transcript-secret" },
+      { paneId: "d", inputReady: null },
     ],
     prompt: "top-prompt-secret",
   } as unknown as DiagnosticsInput;
@@ -113,8 +125,13 @@ it("buildDiagnostics copies allowlisted fields only, counts readiness and bounds
   expect(Object.keys(out).sort()).toEqual(TOP_KEYS);
   expect(Object.keys(out.backend).sort()).toEqual(["connected", "error", "version"]);
   expect(Object.keys(out.companion).sort()).toEqual(["path", "state"]);
-  expect(out.agents.map((a) => Object.keys(a).sort())).toEqual([["inputReady", "paneId"], ["inputReady", "paneId"], ["inputReady", "paneId"]]);
-  expect(out.counts).toEqual({ agents: 3, inputReady: 1, readOnly: 1, unknown: 1 });
+  expect(out.agents.map((a) => Object.keys(a).sort())).toEqual([
+    ["inputMode", "inputReady", "paneId"],
+    ["inputMode", "inputReady", "paneId"],
+    ["inputMode", "inputReady", "paneId"],
+    ["inputMode", "inputReady", "paneId"],
+  ]);
+  expect(out.counts).toEqual({ agents: 4, inputReady: 1, degraded: 1, readOnly: 1, unknown: 1 });
   expect(out.backend.error).toHaveLength(300);
   expect(JSON.stringify(out)).not.toMatch(/secret/);
 });

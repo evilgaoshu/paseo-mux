@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { diagnosticsSchema, type BackendsHealth, type CompanionStatus, type Diagnostics, type PaseoUsageGuard } from "../shared/rpc.js";
+import { diagnosticsSchema, type BackendsHealth, type CompanionStatus, type Diagnostics, type InputMode, type PaseoUsageGuard } from "../shared/rpc.js";
 
 const MAX_ERROR_CHARS = 300;
 
@@ -12,7 +12,7 @@ export interface DiagnosticsInput {
   companions?: Readonly<Record<string, CompanionStatus>>;
   paseoUsageGuard?: PaseoUsageGuard;
   backends?: BackendsHealth;
-  agents: readonly { paneId: string; inputReady: boolean | null }[];
+  agents: readonly { paneId: string; inputReady: boolean | null; inputMode?: InputMode | null }[];
   /** The home directory to abbreviate to `~`; defaults to the real one. Injected by tests. */
   home?: string;
 }
@@ -39,7 +39,21 @@ export function abbreviateHome(text: string, home: string): string {
 export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
   const home = input.home ?? homedir();
   const short = (text: string) => abbreviateHome(text, home);
-  const agents = input.agents.map((agent) => ({ paneId: agent.paneId, inputReady: agent.inputReady }));
+  const agents = input.agents.map((agent) => {
+    const mode: InputMode | null =
+      agent.inputMode !== undefined
+        ? agent.inputMode
+        : agent.inputReady === true
+          ? "companion"
+          : agent.inputReady === false
+            ? "readonly"
+            : null;
+    return {
+      paneId: agent.paneId,
+      inputReady: mode === null ? null : mode === "companion",
+      inputMode: mode,
+    };
+  });
   const shortCompanion = (entry: CompanionStatus): CompanionStatus =>
     entry.path === undefined ? { state: entry.state } : { state: entry.state, path: short(entry.path) };
   const companions = input.companions
@@ -106,9 +120,10 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     agents,
     counts: {
       agents: agents.length,
-      inputReady: agents.filter((agent) => agent.inputReady === true).length,
-      readOnly: agents.filter((agent) => agent.inputReady === false).length,
-      unknown: agents.filter((agent) => agent.inputReady === null).length,
+      inputReady: agents.filter((agent) => agent.inputMode === "companion").length,
+      degraded: agents.filter((agent) => agent.inputMode === "degraded").length,
+      readOnly: agents.filter((agent) => agent.inputMode === "readonly").length,
+      unknown: agents.filter((agent) => agent.inputMode === null).length,
     },
   });
 }
