@@ -31,13 +31,17 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { readAgyPidSessionId } from "../harness/agy/paths.js";
-import { readClaudePidSessionId } from "../harness/claude/paths.js";
-import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
-import { mapHcAppToAgentKind } from "../herdr-core/client.js";
+import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { listHookIntegrations } from "../backend/hook-store.js";
+import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../backend/session-ref.js";
+import {
+  mapAgentExecutable,
+  posixQuote,
+  rollupStatus,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { isShellForeground } from "../shell.js";
-import { detectTmuxAgentKind, stripAnsi } from "../tmux/detect.js";
-import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
   clearRexSessionHook,
   readRexSessionHook,
@@ -117,6 +121,11 @@ const MAX_REMOTE_STALE_FAILURES = 3;
 const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
 const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CAPTURE_MAX_LINES = 2000;
+/**
+ * `block.event` params up to this size go as a positional argv JSON (works on every Rex CLI); larger ones go via
+ * `-` + stdin so they never hit Linux's per-argument `MAX_ARG_STRLEN` (128 KiB, `E2BIG`).
+ */
+export const REX_BLOCK_EVENT_ARGV_MAX_BYTES = 100 * 1024;
 
 export type RexExecFn = (
   args: readonly string[],
@@ -160,6 +169,8 @@ export interface RexClientOptions {
   promptEnterDelayMs?: number;
   /** Optional `/proc/<pid>/cmdline` argv enricher (injectable for deterministic tests). */
   readProcArgv?: (pid: number) => Promise<string[] | null>;
+  /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
+  probes?: AgentProbeTable;
 }
 
 export interface ResolveRexBinOptions {
@@ -467,33 +478,6 @@ export function mapRexKeyName(key: string): string {
   return mapped.join("+");
 }
 
-function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function mapAgentExecutable(kind: string, extraArgs: readonly string[]): string[] {
-  const k = kind.trim().toLowerCase();
-  switch (k) {
-    case "claude":
-    case "claude-code":
-      return ["claude", ...extraArgs];
-    case "codex":
-      return ["codex", ...extraArgs];
-    case "agy":
-    case "antigravity":
-    case "antigravity-cli":
-      return ["agy", ...extraArgs];
-    case "pi":
-      return ["pi", ...extraArgs];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported Rex agent kind: ${kind}`);
-  }
-}
-
 function parseProgramStatusPayload(raw: unknown): RexProgramStatus | null {
   if (!raw) return null;
   if (Array.isArray(raw)) {
@@ -721,13 +705,88 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-function sanitizeBracketedText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
+interface TrackedRexBlockState {
+  status: AgentStatus;
+  stateChangeSeq: number;
+  completionSeq: number | null;
+  /** Bumped on local writes (`startAgent`, `agentPrompt`) so a stale pre-write `inspectBlock` cannot clobber post-write state. */
+  writeEpoch: number;
 }
 
-function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+/**
+ * Maintains monotonic per-block `state_change_seq` and `completion_seq` counters across `inspectBlock`,
+ * `agentPrompt`, and `startAgent` calls so `TurnTracker` status-evidence logic sees reliable counters on Rex
+ * even if a block's PID changes or the block is reconstructed/re-inspected.
+ */
+class RexBlockStateTracker {
+  private readonly states = new Map<string, TrackedRexBlockState>();
+
+  writeEpochOf(paneId: string): number {
+    return this.states.get(paneId)?.writeEpoch ?? 0;
+  }
+
+  observe(paneId: string, status: AgentStatus, startWriteEpoch?: number): TrackedRexBlockState {
+    const prev = this.states.get(paneId);
+    if (prev && startWriteEpoch !== undefined && prev.writeEpoch !== startWriteEpoch) {
+      // A local write (`agentPrompt` / `startAgent`) ran while this inspection was in flight;
+      // preserve the post-write monotonic counters instead of overwriting with stale pre-write state.
+      return prev;
+    }
+
+    const previousStatus: AgentStatus = prev?.status ?? "unknown";
+    const statusChanged = previousStatus !== status;
+
+    let stateChangeSeq = prev?.stateChangeSeq ?? 0;
+    let completionSeq = prev?.completionSeq ?? null;
+
+    if (statusChanged) {
+      stateChangeSeq += 1;
+      const completed =
+        ((previousStatus === "working" || previousStatus === "blocked") && (status === "idle" || status === "done")) ||
+        (previousStatus === "idle" && status === "done");
+      if (completed) {
+        completionSeq = stateChangeSeq;
+      }
+    }
+
+    const next: TrackedRexBlockState = {
+      status,
+      stateChangeSeq,
+      completionSeq,
+      writeEpoch: prev?.writeEpoch ?? 0,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
+
+  recordLaunch(paneId: string): TrackedRexBlockState {
+    const prev = this.states.get(paneId);
+    const next: TrackedRexBlockState = {
+      status: "unknown",
+      stateChangeSeq: (prev?.stateChangeSeq ?? 0) + 1,
+      completionSeq: prev?.completionSeq ?? null,
+      writeEpoch: (prev?.writeEpoch ?? 0) + 1,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
+
+  recordPromptSubmitted(paneId: string, minSeq = 0): TrackedRexBlockState {
+    const prev = this.states.get(paneId);
+    const baseSeq = Math.max(prev?.stateChangeSeq ?? 0, minSeq);
+    // Advance `stateChangeSeq` monotonically without forging `status = "working"`: `prompt.ts` reconciles
+    // immediately after `agent.prompt`, before the agent's PTY emits OSC 7501 `working`. Forging `working`
+    // here would cause that immediate reconcile's pre-turn `idle`/`done` read to look like `working -> idle`
+    // and prematurely complete the turn.
+    const next: TrackedRexBlockState = {
+      status: prev?.status ?? "unknown",
+      stateChangeSeq: baseSeq + 1,
+      completionSeq: prev?.completionSeq ?? null,
+      writeEpoch: (prev?.writeEpoch ?? 0) + 1,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
 }
 
 /**
@@ -752,8 +811,10 @@ export class RexClient implements PaneBackend {
   private readonly debounceMs: number;
   private readonly promptEnterDelayMs: number;
   private readonly readProcArgv: (pid: number) => Promise<string[] | null>;
+  private readonly explicitProbes?: AgentProbeTable;
   private readonly customNames = new Map<string, string | null>();
   private readonly revisionByBlock = new Map<string, number>();
+  private readonly blockStates = new RexBlockStateTracker();
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private readonly hostSnapshots = new Map<string, HostSnapshot>();
   private readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
@@ -802,6 +863,11 @@ export class RexClient implements PaneBackend {
     this.debounceMs = options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS;
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.readProcArgv = options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv);
+    this.explicitProbes = options.probes;
+  }
+
+  private getProbes(): AgentProbeTable {
+    return this.explicitProbes ?? getDefaultAgentProbes();
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -817,10 +883,52 @@ export class RexClient implements PaneBackend {
       close();
     }
     this.activeSubscriptions.clear();
+    this.customNames.clear();
+    this.revisionByBlock.clear();
+    this.pendingLaunches.clear();
     this.hostSnapshots.clear();
     this.hostInFlight.clear();
+    this.hostGeneration.clear();
+    this.remoteFailureCount.clear();
     this.cachedRemoteHosts = null;
     this.remoteHostsInFlight = null;
+  }
+
+  private pruneHostPaneMaps(host: string | null, livePaneIds: ReadonlySet<string>): void {
+    const nowMs = Date.now();
+    for (const key of this.customNames.keys()) {
+      if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
+        this.customNames.delete(key);
+      }
+    }
+    for (const key of this.revisionByBlock.keys()) {
+      if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
+        this.revisionByBlock.delete(key);
+      }
+    }
+    for (const [key, entry] of this.pendingLaunches) {
+      if (nowMs - entry.startedAt >= 60_000 || (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key))) {
+        this.pendingLaunches.delete(key);
+      }
+    }
+  }
+
+  private pruneRemovedRemoteHosts(liveHosts: ReadonlySet<string>): void {
+    for (const key of this.hostSnapshots.keys()) {
+      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostSnapshots.delete(key);
+    }
+    for (const key of this.remoteFailureCount.keys()) {
+      if (key && !liveHosts.has(key)) this.remoteFailureCount.delete(key);
+    }
+    for (const key of this.hostGeneration.keys()) {
+      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostGeneration.delete(key);
+    }
+    for (const map of [this.customNames, this.revisionByBlock, this.pendingLaunches] as const) {
+      for (const key of map.keys()) {
+        const parsedHost = parseRexPaneTarget(key)?.host;
+        if (parsedHost && !liveHosts.has(parsedHost)) map.delete(key);
+      }
+    }
   }
 
   private async resolveBin(): Promise<string> {
@@ -869,6 +977,37 @@ export class RexClient implements PaneBackend {
       timeoutMs,
       env: this.baseEnv,
     });
+  }
+
+  /**
+   * `rex api call block.event`: small params stay a positional JSON argument (supported by every Rex CLI);
+   * params over {@link REX_BLOCK_EVENT_ARGV_MAX_BYTES} are passed as `-` + stdin to avoid `E2BIG`. A Rex CLI
+   * without stdin params support fails that large call with an explicit `payload_too_large` error instead.
+   */
+  private async callBlockEvent(
+    block: { host: string | null; sessionId: string },
+    eventJson: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const bytes = Buffer.byteLength(eventJson, "utf8");
+    if (bytes <= REX_BLOCK_EVENT_ARGV_MAX_BYTES) {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], { signal });
+      return;
+    }
+    try {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", "-"], {
+        stdin: eventJson,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof BackendError) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new BackendError(
+        "payload_too_large",
+        `Rex block.event payload is ${bytes} bytes (over ${REX_BLOCK_EVENT_ARGV_MAX_BYTES}); passing it via stdin failed, ` +
+          `this rex CLI may not support stdin params for \`api call\`: ${detail}`,
+      );
+    }
   }
 
   private warmRemoteHostsInBackground(): void {
@@ -987,16 +1126,13 @@ export class RexClient implements PaneBackend {
 
   /** Report status of installed lightweight session hooks (Rex natively supports OSC 7501/7577 too). */
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
-    const integrations = await listTmuxHookIntegrations({
+    const integrations = await listHookIntegrations("rex", {
       home: this.hookOpts.home,
       env: this.hookOpts.env,
     });
     return {
       type: "integration_list",
-      integrations: integrations.map((item) => ({
-        ...item,
-        label: item.label.replace("(tmux hook)", "(rex)"),
-      })),
+      integrations,
     };
   }
 
@@ -1253,6 +1389,10 @@ export class RexClient implements PaneBackend {
     await this.runServerFor(block.host, ["block", "close", "-s", block.sessionId, block.id], {
       signal: options.signal,
     });
+    const closedPaneId = toRexPaneId(block.id, block.host);
+    this.customNames.delete(closedPaneId);
+    this.revisionByBlock.delete(closedPaneId);
+    this.pendingLaunches.delete(closedPaneId);
     this.invalidateHostCache(block.host);
     if (!block.host) {
       await clearRexSessionHook(block.id, this.hookOpts);
@@ -1330,7 +1470,9 @@ export class RexClient implements PaneBackend {
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
     if (!mapped.length) return { type: "ok" };
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...mapped], {
+    // `--` only when needed: a key starting with `-` must not be parsed as a CLI flag; plain key lists keep the original argv.
+    const separator = mapped.some((key) => key.startsWith("-")) ? ["--"] : [];
+    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...separator, ...mapped], {
       signal: options.signal,
     });
     this.invalidateHostCache(block.host);
@@ -1353,9 +1495,7 @@ export class RexClient implements PaneBackend {
         block_id: block.id,
         event: { type: "paste", payload: { text: payload } },
       });
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-        signal: options.signal,
-      });
+      await this.callBlockEvent(block, eventJson, options.signal);
       this.invalidateHostCache(block.host);
       return { type: "ok" };
     }
@@ -1434,7 +1574,10 @@ export class RexClient implements PaneBackend {
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
-    const argv = mapAgentExecutable(params.kind, extraArgs);
+    const argv = mapAgentExecutable(params.kind, extraArgs, {
+      backendLabel: "Rex",
+      allowAliases: true,
+    });
 
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
@@ -1459,6 +1602,7 @@ export class RexClient implements PaneBackend {
       });
       this.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });
       this.invalidateHostCache(block.host);
+      const seqState = this.blockStates.recordLaunch(paneId);
       const agent: AgentInfo = {
         terminal_id: paneId,
         name: agentName,
@@ -1478,8 +1622,8 @@ export class RexClient implements PaneBackend {
         focused: block.focused,
         launch_pending: true,
         interactive_ready: false,
-        state_change_seq: 0,
-        completion_seq: null,
+        state_change_seq: seqState.stateChangeSeq,
+        completion_seq: seqState.completionSeq,
         cwd: pane.cwd ?? params.cwd ?? null,
         foreground_cwd: pane.foreground_cwd ?? pane.cwd ?? params.cwd ?? null,
         revision: this.nextRevision(paneId),
@@ -1534,6 +1678,7 @@ export class RexClient implements PaneBackend {
     if (params.name?.trim()) {
       this.customNames.set(paneId, params.name.trim());
     }
+    const seqState = this.blockStates.recordLaunch(paneId);
     const agent: AgentInfo = {
       terminal_id: paneId,
       name: params.name?.trim() || null,
@@ -1553,8 +1698,8 @@ export class RexClient implements PaneBackend {
       focused: false,
       launch_pending: true,
       interactive_ready: false,
-      state_change_seq: 0,
-      completion_seq: null,
+      state_change_seq: seqState.stateChangeSeq,
+      completion_seq: seqState.completionSeq,
       cwd: params.cwd ?? null,
       foreground_cwd: params.cwd ?? null,
       revision: this.nextRevision(paneId),
@@ -1585,20 +1730,20 @@ export class RexClient implements PaneBackend {
       block_id: block.id,
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
     });
-    await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-      signal: options.signal,
-    });
+    await this.callBlockEvent(block, eventJson, options.signal);
     await sleepMs(this.promptEnterDelayMs, options.signal);
     await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
     });
     this.invalidateHostCache(block.host);
+    const seqState = this.blockStates.recordPromptSubmitted(agent.pane_id, agent.state_change_seq);
     return {
       type: "agent_prompted",
       agent: {
         ...agent,
         agent_status: "working",
-        state_change_seq: agent.state_change_seq + 1,
+        state_change_seq: seqState.stateChangeSeq,
+        completion_seq: seqState.completionSeq,
         revision: this.nextRevision(agent.pane_id),
       },
     };
@@ -1760,9 +1905,12 @@ export class RexClient implements PaneBackend {
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean } = {},
   ): Promise<HostSnapshot> {
-    const sessions = await this.rawListSessionsFor(host, options, behavior);
+    const hostKey = host ?? "";
+    const generation = this.generationOf(hostKey);
+    const listingState = { ok: true };
+    const sessions = await this.rawListSessionsFor(host, options, { ...behavior, listingState });
     const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options, behavior),
+      this.rawListSessionLayoutFor(host, session.id, options, { ...behavior, listingState }),
     );
     const windows: RawRexWindow[] = [];
     const blocks: RawRexBlock[] = [];
@@ -1784,6 +1932,9 @@ export class RexClient implements PaneBackend {
       if (item.agent) agents.push(item.agent);
       processByPaneId.set(item.pane.pane_id, item.proc);
     }
+    if (listingState.ok && this.generationOf(hostKey) === generation) {
+      this.pruneHostPaneMaps(host, new Set(panes.map((p) => p.pane_id)));
+    }
     return {
       host,
       sessions,
@@ -1803,6 +1954,7 @@ export class RexClient implements PaneBackend {
     const paneId = toRexPaneId(block.id, block.host);
     const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
     const tabId = toRexTabId(block.windowId, block.host);
+    const startWriteEpoch = this.blockStates.writeEpochOf(paneId);
 
     const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
       this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
@@ -1816,8 +1968,9 @@ export class RexClient implements PaneBackend {
       await this.enrichProcessArgv(proc);
     }
     const progStatus = parseProgramStatusPayload(progStatusRaw);
-    const agentFromStatus = mapHcAppToAgentKind(progStatus?.app);
-    const agentKind = agentFromStatus ?? detectTmuxAgentKind(proc);
+    const probes = this.getProbes();
+    const agentFromStatus = probes.mapAppHint(progStatus?.app);
+    const agentKind = agentFromStatus ?? probes.detectFromProcess(proc);
     const status = mapRexProgramStatus(progStatus);
 
     let agentSession: AgentSessionInfo | null = null;
@@ -1864,6 +2017,9 @@ export class RexClient implements PaneBackend {
         ? rawPending
         : (rawPending ? (this.pendingLaunches.delete(paneId), undefined) : undefined);
 
+    const effectiveStatus: AgentStatus = agentKind !== null ? status : "unknown";
+    const seqState = this.blockStates.observe(paneId, effectiveStatus, startWriteEpoch);
+
     const agent: AgentInfo | null = agentKind
       ? {
           terminal_id: paneId,
@@ -1884,8 +2040,8 @@ export class RexClient implements PaneBackend {
           focused: block.focused,
           launch_pending: false,
           interactive_ready: status === "idle" || status === "done",
-          state_change_seq: 0,
-          completion_seq: null,
+          state_change_seq: seqState.stateChangeSeq,
+          completion_seq: seqState.completionSeq,
           cwd,
           foreground_cwd: fgCwd,
           revision,
@@ -1910,8 +2066,8 @@ export class RexClient implements PaneBackend {
             focused: block.focused,
             launch_pending: true,
             interactive_ready: false,
-            state_change_seq: 0,
-            completion_seq: null,
+            state_change_seq: seqState.stateChangeSeq,
+            completion_seq: seqState.completionSeq,
             cwd,
             foreground_cwd: fgCwd,
             revision,
@@ -1927,52 +2083,27 @@ export class RexClient implements PaneBackend {
     proc: PaneProcessInfo,
     options: RequestOptions,
   ): Promise<AgentSessionInfo | null> {
-    // Layer 1 (local only): Lightweight `$REX_BLOCK` hook file
-    if (!block.host) {
-      const fromHook = await readRexSessionHook(block.id, agentKind, this.hookOpts);
-      if (fromHook) return fromHook;
-    }
-
-    // Layer 2: Foreground process argv resume flags
     const fgProc = proc.foreground_processes[0];
-    const fromArgv = extractSessionRefFromArgv(agentKind, fgProc?.argv);
-    if (fromArgv) return { source: `rex:${agentKind}`, agent: agentKind, ...fromArgv };
-
-    // Layer 3 (local only): Native PID session records (Claude `~/.claude/sessions/<fgPid>.json`, Antigravity `/proc/<fgPid>/fd/*` lock)
-    if (!block.host) {
-      if (agentKind === "claude") {
-        const fgPid = proc.foreground_process_group_id ?? fgProc?.pid ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readClaudePidSessionId(fgPid, {
-            home: this.hookOpts.home,
-            env: this.hookOpts.env,
-          });
-          if (pidSessionId) {
-            return { source: "rex:claude-pid", agent: "claude", kind: "id", value: pidSessionId };
-          }
+    return resolveLayeredSessionRef({
+      agentKind,
+      argvSourcePrefix: "rex",
+      isLocal: !block.host,
+      readHook: () => readRexSessionHook(block.id, agentKind, this.hookOpts),
+      foregroundArgv: fgProc?.argv,
+      proc,
+      pidContext: { home: this.hookOpts.home, env: this.hookOpts.env },
+      probes: this.getProbes(),
+      readFallback: async () => {
+        // Layer 4: Native OSC 7577 `program_resume_records`
+        const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
+        for (const argv of extractResumeArgvs(resumeRaw)) {
+          const ref = extractSessionRefFromArgv(agentKind, argv);
+          if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
         }
-      }
-      if (agentKind === "agy") {
-        const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readAgyPidSessionId(fgPid, {
-            home: this.hookOpts.home,
-            env: this.hookOpts.env,
-          });
-          if (pidSessionId) {
-            return { source: "rex:agy-pid", agent: "agy", kind: "id", value: pidSessionId };
-          }
-        }
-      }
-    }
-
-    // Layer 4: Native OSC 7577 `program_resume_records`
-    const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
-    for (const argv of extractResumeArgvs(resumeRaw)) {
-      const ref = extractSessionRefFromArgv(agentKind, argv);
-      if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
-    }
-    return null;
+        return null;
+      },
+      fallbackLocalOnly: false,
+    });
   }
 
   private async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
@@ -2074,6 +2205,7 @@ export class RexClient implements PaneBackend {
             signal: this.disposeController.signal,
           });
           const hosts = parseRexHostsJson(stdout);
+          this.pruneRemovedRemoteHosts(new Set(hosts));
           if (!this.disposed && this.hostListCacheTtlMs > 0) {
             this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
           }
@@ -2095,7 +2227,7 @@ export class RexClient implements PaneBackend {
   private async rawListSessionsFor(
     host: string | null,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<RawRexSession[]> {
     try {
       const { stdout } = await this.runServerFor(host, ["ls", "--json"], { signal: options.signal });
@@ -2118,6 +2250,7 @@ export class RexClient implements PaneBackend {
       return out;
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null) {
         if (behavior.throwOnRemoteError) throw error;
         return [];
@@ -2213,7 +2346,7 @@ export class RexClient implements PaneBackend {
     host: string | null,
     sessionId: string,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
     if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
     try {
@@ -2221,6 +2354,7 @@ export class RexClient implements PaneBackend {
         signal: options.signal,
       }).catch((error) => {
         if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (behavior.listingState) behavior.listingState.ok = false;
         if (host !== null && behavior.throwOnRemoteError) throw error;
         return { stdout: "", stderr: "" };
       });
@@ -2267,6 +2401,7 @@ export class RexClient implements PaneBackend {
       return { windows, blocks: fallbackBlocks };
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null && behavior.throwOnRemoteError) throw error;
       if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
         return { windows: [], blocks: [] };

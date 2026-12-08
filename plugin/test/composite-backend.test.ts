@@ -562,7 +562,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const hcSocket = join(dir, "default.sock");
     const hcSent: Array<{ terminal: string; text: string }> = [];
     const tmuxSent: string[][] = [];
+    const hcSockets: Array<{ destroy(): void }> = [];
     const hcServer = createServer((conn) => {
+      hcSockets.push(conn);
       let buf = "";
       conn.on("data", (chunk) => {
         buf += chunk.toString("utf8");
@@ -727,6 +729,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
         ),
       ).toBe(true);
     } finally {
+      for (const s of hcSockets) s.destroy();
       await new Promise<void>((resolve) => hcServer.close(() => resolve()));
       await rm(dir, { recursive: true, force: true });
     }

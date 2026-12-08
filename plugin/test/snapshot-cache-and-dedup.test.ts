@@ -1,5 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -113,7 +113,9 @@ async function startFakeHcServer(
   const dir = await mkdtemp(join(tmpdir(), "hc-snap-test-"));
   const socketPath = join(dir, "default.sock");
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const sockets: Socket[] = [];
   const server: Server = createServer((sock) => {
+    sockets.push(sock);
     let buf = "";
     sock.setEncoding("utf8");
     sock.on("error", () => {});
@@ -154,6 +156,7 @@ async function startFakeHcServer(
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   cleanups.push(async () => {
+    for (const s of sockets) s.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   });

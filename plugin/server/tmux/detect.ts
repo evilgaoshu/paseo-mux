@@ -1,31 +1,22 @@
 import { createHash } from "node:crypto";
+import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
-import { isAgyProcess } from "../harness/agy/adapter.js";
-import { isClaudeProcess } from "../harness/claude/adapter.js";
-import { isCodexProcess } from "../harness/codex/adapter.js";
-import { isPiProcess } from "../harness/pi/adapter.js";
+import { stripAnsi } from "../backend/shell-quote.js";
 
-export type TmuxDetectedAgentKind = "claude" | "codex" | "agy" | "pi";
+export { stripAnsi };
+
+export type TmuxDetectedAgentKind = string;
 
 /**
  * Detect which supported coding agent is currently the foreground occupant of a tmux pane.
- * Reuses the exact `isOccupant` rules of our 4 dedicated HarnessAdapters so tmux discovery
- * and adapter validation never disagree.
+ * Delegates to the injected `AgentProbeTable` (defaulting to the registered harness probes)
+ * so tmux discovery and adapter validation never disagree without reverse-importing `harness/*`.
  */
-export function detectTmuxAgentKind(proc: PaneProcessInfo): TmuxDetectedAgentKind | null {
-  if (isClaudeProcess(proc)) return "claude";
-  if (isCodexProcess(proc)) return "codex";
-  if (isAgyProcess(proc)) return "agy";
-  if (isPiProcess(proc)) return "pi";
-  return null;
-}
-
-/** Strip ANSI CSI/OSC escape sequences from captured tmux screen text. */
-export function stripAnsi(text: string): string {
-  return text
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b[@-_]/g, "");
+export function detectTmuxAgentKind(
+  proc: PaneProcessInfo,
+  probes: AgentProbeTable = getDefaultAgentProbes(),
+): TmuxDetectedAgentKind | null {
+  return probes.detectFromProcess(proc);
 }
 
 function bottomNonEmptyLines(text: string, count: number): string[] {
