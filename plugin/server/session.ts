@@ -873,6 +873,9 @@ export class MuxHarnessSession {
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */
   private syncAgentMetadata(): void {
     if (this.isAborted || !this.metadataArmed || !this.paseoAgentId) return;
+    // "active" means a validated pane; until one is committed only a freeze has anything to report. (A native-ref
+    // session is armed at `session.opened` but validates after it.)
+    if (this.state.outcome === "active" && !this.committed) return;
     const payload = buildMuxAgentMetadata(this.state.binding, this.committed, this.state.outcome);
     if (payload) this.metadata.update(payload);
   }
