@@ -1,4 +1,4 @@
-import { agentLabel, backendOf, herdrCoreMachine, paneText, tabText, workspaceText } from "./helpers.js";
+import { agentLabel, backendOf, remoteHostOf, paneText, tabText, workspaceText } from "./helpers.js";
 import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
 /**
@@ -77,7 +77,7 @@ export type HostFilter = "all" | string;
 
 /** The host a pane runs on (`"local"` for local panes, else the remote herdr-core machine name). */
 export function paneHost(agent: Pick<OverviewAgent, "terminalId">): string {
-  return herdrCoreMachine(agent.terminalId) ?? LOCAL_HOST;
+  return remoteHostOf(agent.terminalId) ?? LOCAL_HOST;
 }
 
 export function matchesHost(agent: Pick<OverviewAgent, "terminalId">, hostFilter: HostFilter): boolean {
@@ -146,7 +146,7 @@ export interface PaneSection {
 
 /** Machines that a workspace's remote `herdr-core` panes run on, in the order the backend lists them; empty when all are local. */
 export function workspaceMachines(workspace: OverviewWorkspace): string[] {
-  return [...new Set(workspace.tabs.flatMap((tab) => tab.agents.flatMap((agent) => herdrCoreMachine(agent.terminalId) ?? [])))];
+  return [...new Set(workspace.tabs.flatMap((tab) => tab.agents.flatMap((agent) => remoteHostOf(agent.terminalId) ?? [])))];
 }
 
 /** Distinct hosts present in a workspace (local first if present, else remote machines; empty workspaces belong to `"local"`). */

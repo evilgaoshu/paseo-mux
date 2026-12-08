@@ -690,7 +690,7 @@ describe("launchAgent", () => {
   });
 });
 
-describe("launchAgent against the fake the backend socket", () => {
+describe("launchAgent against the fake backend socket", () => {
   let fake: FakeBackend | undefined;
   afterEach(async () => {
     await fake?.close();

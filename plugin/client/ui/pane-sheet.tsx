@@ -15,7 +15,7 @@ import {
   duplicateChatsToArchive,
   errorMessage,
   freshDuplicatesToArchive,
-  herdrCoreMachine,
+  remoteHostOf,
   PASEO_MUX_INSTALL_COMMAND,
   isLocalPiAgent,
   plainState,
@@ -118,7 +118,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
   const copyText = useCopyText();
   const installCompanion = useInstallCompanion();
 
-  const remoteMachine = herdrCoreMachine(agent.terminalId);
+  const remoteMachine = remoteHostOf(agent.terminalId);
   const piCompanion = isLocalPiAgent(agent) ? companion : null;
   const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending || installCompanion.isPending;
   const summary = [
