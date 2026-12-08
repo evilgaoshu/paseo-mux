@@ -1,4 +1,10 @@
-import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import {
+  dispatchBackendRequest,
+  type BackendCapabilities,
+  type GuardedSendKeysOptions,
+  type PaneBackend,
+} from "../backend/pane-backend.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -14,6 +20,7 @@ import type {
   AgentListResult,
   AgentPromptedResult,
   AgentStatus,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
@@ -518,6 +525,13 @@ export class HerdrCoreClient implements PaneBackend {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
   }
 
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: false,
+      guardedWrite: "best-effort",
+    };
+  }
+
   /** Close all active subscriptions and abort any in-flight socket requests. Idempotent. */
   dispose(): void {
     if (this.disposed) return;
@@ -916,6 +930,15 @@ export class HerdrCoreClient implements PaneBackend {
     );
     this.invalidateSnapshotCache();
     return { type: "ok" };
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(

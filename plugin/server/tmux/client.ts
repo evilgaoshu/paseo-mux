@@ -1,4 +1,10 @@
-import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import {
+  dispatchBackendRequest,
+  type BackendCapabilities,
+  type GuardedSendKeysOptions,
+  type PaneBackend,
+} from "../backend/pane-backend.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
@@ -8,6 +14,7 @@ import type {
   AgentListResult,
   AgentPromptedResult,
   AgentStatus,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
@@ -333,6 +340,13 @@ export class TmuxClient implements PaneBackend {
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: false,
+      guardedWrite: "best-effort",
+    };
   }
 
   /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
@@ -753,6 +767,15 @@ export class TmuxClient implements PaneBackend {
     await this.execTmux(["send-keys", "-t", rawPane, ...mapped], { signal: options.signal });
     this.invalidateSnapshotCache();
     return { type: "ok" };
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(

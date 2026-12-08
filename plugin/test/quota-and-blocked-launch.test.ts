@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const execFileAsync = promisify(execFile);
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { launchAgent } from "../server/launch.js";
 import { OpenSessions } from "../server/bound-sessions.js";
@@ -120,10 +121,14 @@ describe("blocked startup launch + immediate TUI approval card", () => {
           },
         };
       }
-      if (method === "pane.send_keys") {
+      if (method === "pane.guarded_send_keys") {
+        const expectedHash = hashGuardedScreen("Trust this folder?\n/repo\n> 1. Yes, trust this folder\n  2. No, exit");
+        if (params?.expected_screen_hash !== expectedHash) {
+          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+        }
         sentKeys.push([...((params?.keys as string[]) ?? [])]);
         agentStatus = "idle";
-        return { type: "ok" };
+        return { type: "ok", mode: "best-effort" };
       }
       throw new Error(`unexpected ${method}`);
     };

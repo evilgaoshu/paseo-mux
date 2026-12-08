@@ -1,5 +1,5 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
+import type { AgentSessionRef, AgentStatus, GuardedWriteMode, PaneProcessInfo } from "../backend/protocol.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 
@@ -225,8 +225,8 @@ export type Decision =
   | { type: "answer"; answers: QuestionAnswer[] }
   | { type: "chat" };
 export type ResolveResult =
-  | { type: "resolved"; outcome: DecisionRecord }
-  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord }
+  | { type: "resolved"; outcome: DecisionRecord; mode?: GuardedWriteMode }
+  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode }
   | { type: "uncertain"; message: string };
 /** Session observation context passed to approval adapters that interact via the terminal backend. */
 export interface ApprovalContext {
