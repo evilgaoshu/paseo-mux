@@ -1,4 +1,4 @@
-import { processInstanceId } from "../harness/process-identity.js";
+import { processInstanceId } from "./process-instance.js";
 import type { PaneProcessIdentityResult } from "./protocol.js";
 
 /** Injectable local process instance ID reader (defaults to `/proc/<pid>/stat` or `/bin/ps`). */
@@ -21,7 +21,9 @@ export function extractRemoteProcessToken(raw: Record<string, unknown> | null | 
 /**
  * Build a local {@link PaneProcessIdentityResult} by reading the local OS process start-time token.
  * Live checks (`cached !== true`) propagate reader failures so callers reject transiently rather than
- * misclassifying errors as process replacement. Cached overview/dedup probes degrade `instanceId` to null.
+ * misclassifying errors as process replacement. Cached overview/dedup probes never read the start time
+ * (`instanceId` is null): a pid+tty seen at the same instant already names one local process, and reading
+ * it would cost a `/proc` read (or a `/bin/ps` spawn on macOS) per pane on every composite list.
  */
 export async function buildLocalProcessIdentity(params: {
   pid: number | null;
@@ -43,32 +45,12 @@ export async function buildLocalProcessIdentity(params: {
       reason: "Pane has no foreground process",
     };
   }
-  const reader = params.readProcessInstanceId ?? processInstanceId;
-  try {
-    const instanceId = await reader(pid);
-    return {
-      type: "pane_process_identity",
-      supported: true,
-      remote: false,
-      host: null,
-      pid,
-      instanceId,
-      tty,
-    };
-  } catch (error) {
-    if (params.cached) {
-      return {
-        type: "pane_process_identity",
-        supported: true,
-        remote: false,
-        host: null,
-        pid,
-        instanceId: null,
-        tty,
-      };
-    }
-    throw error;
+  if (params.cached) {
+    return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId: null, tty };
   }
+  const reader = params.readProcessInstanceId ?? processInstanceId;
+  const instanceId = await reader(pid);
+  return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId, tty };
 }
 
 /**

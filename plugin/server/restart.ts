@@ -78,9 +78,8 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
     if (parsed.success) identityCheck = parsed.data;
   } catch (error) {
-    const isUnknown = error instanceof BackendError && error.code === "unknown_method";
-    const isUnexpectedMock = error instanceof Error && /^unexpected pane\.process_identity\b/.test(error.message);
-    if (!isUnknown && !isUnexpectedMock) throw error;
+    // A backend without the identity contract falls back to the prefix check above; anything else aborts the restart.
+    if (!(error instanceof BackendError && error.code === "unknown_method")) throw error;
   }
   if (identityCheck && (identityCheck.remote || identityCheck.host !== null)) {
     throw new RestartError(`Agents on remote host ${identityCheck.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
