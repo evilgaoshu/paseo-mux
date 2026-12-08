@@ -1,3 +1,6 @@
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 // The screens pull in react-native, which can't load under Node; only the contribution ids matter here.
@@ -38,5 +41,20 @@ describe("client contributions", () => {
       params: { sheet: "backends", refreshQuota: expect.any(String) },
     });
     cleanup();
+  });
+
+  it("refreshes quota through mux.quota.refresh, never the legacy single-harness alias", async () => {
+    // The alias stays registered on the server for one version; the client must not depend on it.
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    const clientFiles = (await readdir(join(root, "client"), { recursive: true }))
+      .filter((file) => /\.tsx?$/.test(file))
+      .map((file) => join("client", file));
+    const offenders: string[] = [];
+    for (const file of [...clientFiles, "index.client.tsx"]) {
+      const source = await readFile(join(root, file), "utf8");
+      if (/muxQuotaRefreshAgyRpc|legacyQuotaRefreshRpcs|mux\.quota\.refresh-agy/.test(source)) offenders.push(file);
+    }
+    expect(clientFiles.length).toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
   });
 });
