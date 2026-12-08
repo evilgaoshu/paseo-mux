@@ -5,7 +5,7 @@ import { SocketBackendClient } from "./support/socket-backend-client.js";
 import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 function makeAgent(): AgentInfo {
@@ -46,13 +46,13 @@ async function setup() {
   const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter,
     listAgents: async () => { calls.push(pushed); if (block) await gate; return [agent]; },
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
         pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
       } };
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({
       [Symbol.asyncIterator]: async function* () {
         while (!closed) {

@@ -10,6 +10,7 @@ import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const baseConfig: ProviderSessionConfig = {
   cwd: "/work",
@@ -76,7 +77,7 @@ describe("prompt.steer", () => {
     const session = new MuxHarnessSession("s-steer", bindingOf(currentAgent, adapter), {
       adapter,
       listAgents: async () => [currentAgent],
-      request: async (method) => {
+      request: mockBackendRequest(async (method) => {
         if (method === "pane.process_info") {
           return {
             type: "pane_process_info",
@@ -84,7 +85,7 @@ describe("prompt.steer", () => {
           };
         }
         return {};
-      },
+      }),
       subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
       emit: (e) => events.push(e),
     });

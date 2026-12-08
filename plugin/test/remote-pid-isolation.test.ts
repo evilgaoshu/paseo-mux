@@ -18,7 +18,7 @@ import { RestartError, restartAgent } from "../server/restart.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxAgentRestartRpc, muxOverviewRpc } from "../shared/rpc.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider, registerSocketRpcs } from "./support/socket-backend.js";
 
@@ -392,7 +392,7 @@ describe("Issue #16: remote pane PID isolation", () => {
         const session = new MuxHarnessSession("sess-remote", bindingOf(agent, adapter), {
           adapter,
           listAgents: async () => [agent],
-          request: requestSpy,
+          request: mockBackendRequest(requestSpy),
           subscribe: async () => emptySubscription(),
           emit: (ev) => events.push(ev),
         });
@@ -429,7 +429,7 @@ describe("Issue #16: remote pane PID isolation", () => {
       const session = new MuxHarnessSession("sess-claude-remote", bindingOf(agent, claudeAdapter), {
         adapter: claudeAdapter,
         listAgents: async () => [agent],
-        request: async () => ({
+        request: mockBackendRequest(async () => ({
           type: "pane_process_info",
           process_info: {
             pane_id: "hc:m/t1",
@@ -437,7 +437,7 @@ describe("Issue #16: remote pane PID isolation", () => {
             tty: null,
             foreground_processes: [{ pid: process.pid, name: "claude" }],
           },
-        }),
+        })),
         subscribe: async () => emptySubscription(),
         emit: (ev) => events.push(ev),
       });

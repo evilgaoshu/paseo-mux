@@ -4,6 +4,7 @@ import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 /**
  * SC: the status-evidence turn lifecycle through a real MuxHarnessSession on a `turnEvidence: "status"` fake.
@@ -31,7 +32,7 @@ async function setup(options: { stallFirstPrompt?: boolean } = {}) {
   let stalled = false;
   const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
         foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
       sent.push(method);
@@ -40,7 +41,7 @@ async function setup(options: { stallFirstPrompt?: boolean } = {}) {
         throw new Error("socket stalled mid-delivery");
       }
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
   });

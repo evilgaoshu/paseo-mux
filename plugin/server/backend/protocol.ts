@@ -107,6 +107,11 @@ export const PaneProcessInfoSchema = z.object({
 });
 export type PaneProcessInfo = z.infer<typeof PaneProcessInfoSchema>;
 
+export const OkResultSchema = z.object({
+  type: z.literal("ok"),
+});
+export type OkResult = z.infer<typeof OkResultSchema>;
+
 export const PingResultSchema = z.object({
   type: z.literal("pong"),
   version: z.string(),

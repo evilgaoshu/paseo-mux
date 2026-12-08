@@ -1,6 +1,11 @@
 import { connect, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
-import type { BackendCapabilities } from "../../server/backend/pane-backend.js";
+import type {
+  BackendCapabilities,
+  BackendMethod,
+  BackendParams,
+  BackendResults,
+} from "../../server/backend/pane-backend.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
@@ -91,6 +96,8 @@ export class SocketBackendClient {
    * field of the reply. Throws `BackendError` for a server `error` envelope and
    * `{code:"aborted"}` when `options.signal` fires.
    */
+  request<M extends BackendMethod>(method: M, params?: BackendParams[M], options?: RequestOptions): Promise<BackendResults[M]>;
+  request(method: string, params?: object, options?: RequestOptions): Promise<unknown>;
   request(method: string, params: object = {}, options: RequestOptions = {}): Promise<unknown> {
     const timeoutMs = method === "agent.prompt" ? PROMPT_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
     return this.roundTrip({ id: randomUUID(), method, params }, timeoutMs, options.signal);
