@@ -249,6 +249,343 @@ export interface MappedCodexTimeline {
   hasPendingToolCalls: boolean;
 }
 
+type EmittedMirrorKind = "user" | "assistant" | "reasoning";
+
+interface EmittedMirrorEvent {
+  slot: number;
+  id: string;
+  kind: EmittedMirrorKind;
+  trimmedText: string;
+}
+
+export interface CodexTimelineState {
+  readonly namespace: string;
+  turnIdx: number;
+  items: (ProviderTimelineItem | null)[];
+  tombstoneCount: number;
+  timestamps: Record<string, string>;
+  pendingTools: Map<string, { position: number; name: string; input: unknown }[]>;
+  responseUserByTurn: Map<number, Set<string>>;
+  responseAssistantByTurn: Map<number, Set<string>>;
+  responseReasoningByTurn: Map<number, Set<string>>;
+  emittedMirrorsByTurn: Map<number, EmittedMirrorEvent[]>;
+}
+
+export function createCodexTimelineState(namespace: string): CodexTimelineState {
+  return {
+    namespace,
+    turnIdx: 0,
+    items: [],
+    tombstoneCount: 0,
+    timestamps: {},
+    pendingTools: new Map(),
+    responseUserByTurn: new Map(),
+    responseAssistantByTurn: new Map(),
+    responseReasoningByTurn: new Map(),
+    emittedMirrorsByTurn: new Map(),
+  };
+}
+
+export function foldCodexTimeline(state: CodexTimelineState, records: readonly JsonlRecord[]): void {
+  const { namespace, items, timestamps, pendingTools } = state;
+
+  const addSeen = (map: Map<number, Set<string>>, turn: number, text: string) => {
+    let set = map.get(turn);
+    if (!set) {
+      set = new Set();
+      map.set(turn, set);
+    }
+    set.add(text.trim());
+  };
+
+  const hasNearbyResponse = (map: Map<number, Set<string>>, turn: number, text: string): boolean => {
+    const trimmed = text.trim();
+    return Boolean(
+      map.get(turn)?.has(trimmed) ||
+      map.get(turn - 1)?.has(trimmed) ||
+      map.get(turn + 1)?.has(trimmed),
+    );
+  };
+
+  const suppressMirrors = (kind: EmittedMirrorKind, turn: number, text: string) => {
+    const trimmed = text.trim();
+    for (const candidateTurn of [turn, turn - 1]) {
+      const list = state.emittedMirrorsByTurn.get(candidateTurn);
+      if (!list || !list.length) continue;
+      let writeIdx = 0;
+      for (let i = 0; i < list.length; i++) {
+        const ev = list[i]!;
+        if (ev.kind === kind && ev.trimmedText === trimmed) {
+          if (items[ev.slot] !== null) {
+            items[ev.slot] = null;
+            state.tombstoneCount++;
+            const idStillUsed = list.some(
+              (other, idx) =>
+                idx !== i && other.id === ev.id && !(other.kind === kind && other.trimmedText === trimmed),
+            );
+            if (!idStillUsed) delete timestamps[ev.id];
+          }
+        } else {
+          list[writeIdx++] = ev;
+        }
+      }
+      list.length = writeIdx;
+      if (!list.length) state.emittedMirrorsByTurn.delete(candidateTurn);
+    }
+  };
+
+  const recordEmittedMirror = (kind: EmittedMirrorKind, turn: number, slot: number, id: string, text: string) => {
+    let list = state.emittedMirrorsByTurn.get(turn);
+    if (!list) {
+      list = [];
+      state.emittedMirrorsByTurn.set(turn, list);
+    }
+    list.push({ slot, id, kind, trimmedText: text.trim() });
+  };
+
+  for (const rec of records) {
+    if (turnBoundary(rec)) {
+      const expiredTurn = state.turnIdx - 1;
+      state.turnIdx++;
+      if (expiredTurn >= 0) {
+        state.responseUserByTurn.delete(expiredTurn);
+        state.responseAssistantByTurn.delete(expiredTurn);
+        state.responseReasoningByTurn.delete(expiredTurn);
+        state.emittedMirrorsByTurn.delete(expiredTurn);
+      }
+    }
+    const turnIdx = state.turnIdx;
+    const entry = rec.value;
+    const timestamp = nonEmptyString(entry.timestamp);
+    const ordinal = typeof entry.ordinal === "number" && Number.isSafeInteger(entry.ordinal) ? entry.ordinal : rec.lineIndex;
+    const makeId = (kind: string, suffix?: string | number) =>
+      `${namespace}:${JSON.stringify(suffix !== undefined ? [ordinal, kind, suffix] : [ordinal, kind])}`;
+    const emit = (item: ProviderTimelineItem): number => {
+      if (timestamp) timestamps[item.id] = timestamp;
+      items.push(item);
+      return items.length - 1;
+    };
+
+    if (entry.type === "compacted") {
+      emit({ type: "compaction", id: makeId("compaction"), status: "completed" });
+      continue;
+    }
+
+    const payload = record(entry.payload);
+    if (!payload) continue;
+
+    if (entry.type === "response_item") {
+      switch (payload.type) {
+        case "message": {
+          if (payload.role === "developer" || payload.role === "system") break;
+          const text = extractMessageText(payload.content);
+          if (!text) break;
+          const nativeId = nonEmptyString(payload.id);
+          if (payload.role === "user") {
+            addSeen(state.responseUserByTurn, turnIdx, text);
+            suppressMirrors("user", turnIdx, text);
+            const id = makeId("user", nativeId);
+            emit({ type: "user_message", id, messageId: nativeId ?? id, text });
+          } else if (payload.role === "assistant") {
+            addSeen(state.responseAssistantByTurn, turnIdx, text);
+            suppressMirrors("assistant", turnIdx, text);
+            emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
+          }
+          break;
+        }
+        case "reasoning": {
+          const text = extractReasoningText(payload);
+          if (text) {
+            addSeen(state.responseReasoningByTurn, turnIdx, text);
+            suppressMirrors("reasoning", turnIdx, text);
+            emit({ type: "reasoning", id: makeId("reasoning", nonEmptyString(payload.id)), text });
+          }
+          break;
+        }
+        case "function_call": {
+          const name = nonEmptyString(payload.name);
+          const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
+          if (!name || !callId) break;
+          const input = parseJsonObject(payload.arguments);
+          const itemId = makeId("tool", callId);
+          const { detail } = mapCodexToolDetail(name, input);
+          const stack = pendingTools.get(callId) ?? [];
+          stack.push({ position: items.length, name, input });
+          pendingTools.set(callId, stack);
+          emit({
+            type: "tool_call",
+            id: itemId,
+            callId: itemId,
+            name: bounded(name, 256) ?? name,
+            detail,
+            status: "running",
+            error: null,
+          });
+          break;
+        }
+        case "custom_tool_call": {
+          const name = nonEmptyString(payload.name);
+          const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
+          if (!name || !callId) break;
+          const input = name.toLowerCase() === "apply_patch" ? payload.input : parseJsonObject(payload.input);
+          const itemId = makeId("tool", callId);
+          const { detail } = mapCodexToolDetail(name, input);
+          const stack = pendingTools.get(callId) ?? [];
+          stack.push({ position: items.length, name, input });
+          pendingTools.set(callId, stack);
+          emit({
+            type: "tool_call",
+            id: itemId,
+            callId: itemId,
+            name: bounded(name, 256) ?? name,
+            detail,
+            status: "running",
+            error: null,
+          });
+          break;
+        }
+        case "function_call_output":
+        case "custom_tool_call_output": {
+          const callId = nonEmptyString(payload.call_id);
+          const stack = callId ? pendingTools.get(callId) : undefined;
+          const call = stack?.pop();
+          if (stack && !stack.length && callId) pendingTools.delete(callId);
+          const name = call?.name ?? "tool";
+          const itemId = call ? items[call.position]!.id : makeId("tool-result", callId);
+          const mapped = mapCodexToolDetail(name, call?.input, payload.output);
+          const row: ToolItem = mapped.failed
+            ? {
+                type: "tool_call",
+                id: itemId,
+                callId: itemId,
+                name: bounded(name, 256) ?? "tool",
+                detail: mapped.detail,
+                status: "failed",
+                error: mapped.errorText ?? "Tool failed.",
+              }
+            : {
+                type: "tool_call",
+                id: itemId,
+                callId: itemId,
+                name: bounded(name, 256) ?? "tool",
+                detail: mapped.detail,
+                status: "completed",
+                error: null,
+              };
+          if (call) items[call.position] = row;
+          else emit(row);
+          break;
+        }
+        case "local_shell_call": {
+          const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id) ?? String(ordinal);
+          const action = record(payload.action);
+          const itemId = makeId("shell", callId);
+          const { detail } = mapCodexToolDetail("shell", action);
+          const statusRaw = nonEmptyString(payload.status);
+          const status = statusRaw === "completed" ? "completed" : statusRaw === "failed" ? "failed" : "running";
+          if (status === "running") {
+            const stack = pendingTools.get(callId) ?? [];
+            stack.push({ position: items.length, name: "shell", input: action });
+            pendingTools.set(callId, stack);
+          }
+          const baseShell = {
+            type: "tool_call" as const,
+            id: itemId,
+            callId: itemId,
+            name: "shell",
+            detail,
+          };
+          if (status === "failed") emit({ ...baseShell, status: "failed", error: "Command failed." });
+          else emit({ ...baseShell, status, error: null });
+          break;
+        }
+        case "web_search_call": {
+          const callId = nonEmptyString(payload.id) ?? nonEmptyString(payload.call_id) ?? String(ordinal);
+          const itemId = makeId("web_search", callId);
+          const statusRaw = nonEmptyString(payload.status);
+          const status = statusRaw === "in_progress" ? "running" : statusRaw === "failed" ? "failed" : "completed";
+          const baseWeb = {
+            type: "tool_call" as const,
+            id: itemId,
+            callId: itemId,
+            name: "web_search",
+            detail: { type: "unknown" as const, input: genericInput(payload.action), output: null },
+          };
+          if (status === "failed") emit({ ...baseWeb, status: "failed", error: "Web search failed." });
+          else emit({ ...baseWeb, status, error: null });
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (entry.type === "event_msg") {
+      switch (payload.type) {
+        case "user_message": {
+          const text = bounded(payload.message ?? payload.text, 32_768);
+          if (!text) break;
+          if (hasNearbyResponse(state.responseUserByTurn, turnIdx, text)) break;
+          const id = makeId("user-event");
+          const slot = emit({ type: "user_message", id, messageId: id, text });
+          recordEmittedMirror("user", turnIdx, slot, id, text);
+          break;
+        }
+        case "agent_message": {
+          const text = bounded(payload.message ?? payload.text, 32_768);
+          if (!text) break;
+          if (hasNearbyResponse(state.responseAssistantByTurn, turnIdx, text)) break;
+          const id = makeId("assistant-event");
+          const slot = emit({ type: "assistant_message", id, text });
+          recordEmittedMirror("assistant", turnIdx, slot, id, text);
+          break;
+        }
+        case "agent_reasoning": {
+          const text = bounded(payload.text ?? payload.message, 16_384);
+          if (!text) break;
+          if (hasNearbyResponse(state.responseReasoningByTurn, turnIdx, text)) break;
+          const id = makeId("reasoning-event");
+          const slot = emit({ type: "reasoning", id, text });
+          recordEmittedMirror("reasoning", turnIdx, slot, id, text);
+          break;
+        }
+        case "turn_aborted": {
+          for (const stack of pendingTools.values()) {
+            for (const call of stack) {
+              const existing = items[call.position];
+              if (existing && existing.type === "tool_call" && existing.status === "running") {
+                items[call.position] = { ...existing, status: "canceled", error: null };
+              }
+            }
+          }
+          pendingTools.clear();
+          break;
+        }
+        case "context_compacted": {
+          emit({ type: "compaction", id: makeId("compaction-event"), status: "completed" });
+          break;
+        }
+        case "error": {
+          const message = bounded(payload.message ?? record(payload.error)?.message, 2000);
+          if (message) emit({ type: "error", id: makeId("error"), message });
+          break;
+        }
+      }
+    }
+  }
+}
+
+export function codexTimelineSnapshot(state: CodexTimelineState): MappedCodexTimeline {
+  const items: ProviderTimelineItem[] =
+    state.tombstoneCount === 0
+      ? (state.items.slice() as ProviderTimelineItem[])
+      : state.items.filter((item): item is ProviderTimelineItem => item !== null);
+  return {
+    items,
+    timestamps: { ...state.timestamps },
+    hasPendingToolCalls: state.pendingTools.size > 0,
+  };
+}
+
 /**
  * Map Codex rollout JSONL records into `ProviderTimelineItem`s while deduplicating
  * `event_msg` mirrors (`user_message`, `agent_message`, `agent_reasoning`) that also

@@ -66,32 +66,40 @@ export interface PiTranscript {
   entries: PiEntry[];
 }
 
+export function parsePiEntryLine(line: string, lineIndex: number): PiEntry | undefined {
+  const row = parseRow(line);
+  if (!row) return undefined;
+  const { type, id, parentId } = row;
+  const message = record(row.message);
+  const timestamp = (typeof row.timestamp === "string" ? iso(row.timestamp) : undefined)
+    ?? iso(message?.timestamp);
+  if (typeof type !== "string" || !type || type === "session" || typeof id !== "string" || !id ||
+      (parentId !== null && (typeof parentId !== "string" || !parentId)) || !timestamp) return undefined;
+  if (type === "message" && !string(message?.role)) return undefined;
+  return { ...row, type, id, parentId, timestamp, lineIndex };
+}
+
 export function parsePiTranscript(lines: readonly string[]): PiTranscript | undefined {
   const header = parsePiHeader(lines[0] ?? "");
   if (!header || lines.length > MAX_PI_ENTRIES + 1) return undefined;
   const entries: PiEntry[] = [];
   const ids = new Set<string>();
   for (let lineIndex = 1; lineIndex < lines.length; lineIndex++) {
-    const row = parseRow(lines[lineIndex]);
-    if (!row) continue;
-    const { type, id, parentId } = row;
-    const message = record(row.message);
-    const timestamp = (typeof row.timestamp === "string" ? iso(row.timestamp) : undefined)
-      ?? iso(message?.timestamp);
-    if (typeof type !== "string" || !type || type === "session" || typeof id !== "string" || !id ||
-        (parentId !== null && (typeof parentId !== "string" || !parentId)) || !timestamp) continue;
-    if (type === "message" && !string(message?.role)) continue;
-    if (ids.has(id)) return undefined;
-    ids.add(id);
-    entries.push({ ...row, type, id, parentId, timestamp, lineIndex });
+    const entry = parsePiEntryLine(lines[lineIndex], lineIndex);
+    if (!entry) continue;
+    if (ids.has(entry.id)) return undefined;
+    ids.add(entry.id);
+    entries.push(entry);
   }
   return { header, entries };
 }
 
-/** The on-disk leaf is the last entry. A verified live leaf can represent idle /tree navigation. */
-export function activePiBranch(entries: readonly PiEntry[], leafId = entries.at(-1)?.id ?? null): PiEntry[] | undefined {
-  if (entries.length > MAX_PI_ENTRIES) return undefined;
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+export function activePiBranchFromMap(
+  byId: ReadonlyMap<string, PiEntry>,
+  entryCount: number,
+  leafId: string | null,
+): PiEntry[] | undefined {
+  if (entryCount > MAX_PI_ENTRIES) return undefined;
   const seen = new Set<string>();
   const branch: PiEntry[] = [];
   let id = leafId;
@@ -103,6 +111,22 @@ export function activePiBranch(entries: readonly PiEntry[], leafId = entries.at(
     id = entry.parentId;
   }
   return branch.reverse();
+}
+
+/** The on-disk leaf is the last entry. A verified live leaf can represent idle /tree navigation. */
+export function activePiBranch(entries: readonly PiEntry[], leafId = entries.at(-1)?.id ?? null): PiEntry[] | undefined {
+  if (entries.length > MAX_PI_ENTRIES) return undefined;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  return activePiBranchFromMap(byId, entries.length, leafId);
+}
+
+export function piEntryTitleUpdate(
+  entry: PiEntry,
+): { hasUpdate: true; title: string | undefined } | { hasUpdate: false } {
+  if (entry.type === "session_info" && (entry.name === undefined || typeof entry.name === "string")) {
+    return { hasUpdate: true, title: entry.name?.trim().slice(0, 512) || undefined };
+  }
+  return { hasUpdate: false };
 }
 
 export function piTitle(entries: readonly PiEntry[]): string | undefined {

@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { harnesses } from "./server/harness/registry.js";
+import { defaultAgentProbes, harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
 import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
@@ -29,7 +29,7 @@ export default function contribute(server: PluginServerContext) {
     if (state.status === "invalid") throw new Error(state.error);
     return state.values;
   };
-  const tmuxClient = createTmuxClient();
+  const tmuxClient = createTmuxClient({ probes: defaultAgentProbes });
   // A replaced or disabled client is retired, not disposed: an open chat pins the backend client it opened on and keeps
   // using it after a settings change (P3.7A, see provider.ts), so disposing it would silently break that chat. A
   // retired client's only long-lived resources are subscriptions owned by such chats (closed when the chat closes);
@@ -55,6 +55,7 @@ export default function contribute(server: PluginServerContext) {
     cachedHcClient = createHerdrCoreClient({
       ...(trimmed ? { socketPath: trimmed } : {}),
       env,
+      probes: defaultAgentProbes,
     });
     return cachedHcClient;
   };
@@ -74,6 +75,7 @@ export default function contribute(server: PluginServerContext) {
     cachedRexClient = createRexClient({
       ...(trimmed ? { rexBin: trimmed } : {}),
       env,
+      probes: defaultAgentProbes,
     });
     return cachedRexClient;
   };

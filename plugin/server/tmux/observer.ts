@@ -1,5 +1,6 @@
 import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../backend/types.js";
 import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
+import { matchesSubscription } from "../backend/observer-hub.js";
 
 export const DEFAULT_TMUX_POLL_MS = 1500;
 
@@ -42,29 +43,6 @@ function fingerprintOf(pane: PaneInfo, agent?: AgentInfo): PaneFingerprint {
     cwd: agent?.cwd ?? pane.cwd ?? null,
     revision: agent?.revision ?? pane.revision,
   };
-}
-
-function matchesSubscription(
-  event: SubscriptionEventEnvelope,
-  subscriptions: readonly SubscriptionDescriptor[] | undefined,
-): boolean {
-  if (!subscriptions || subscriptions.length === 0) return true;
-  if (event.event.startsWith("observer.")) return true;
-
-  const data = (event.data && typeof event.data === "object" ? event.data : {}) as Record<string, unknown>;
-  const paneObj = (data.pane && typeof data.pane === "object" ? data.pane : undefined) as
-    | Record<string, unknown>
-    | undefined;
-  const eventPaneId = typeof data.pane_id === "string" ? data.pane_id : typeof paneObj?.pane_id === "string" ? paneObj.pane_id : undefined;
-  const eventStatus = typeof data.agent_status === "string" ? data.agent_status : undefined;
-
-  for (const sub of subscriptions) {
-    if (sub.type !== event.event) continue;
-    if (typeof sub.pane_id === "string" && eventPaneId && sub.pane_id !== eventPaneId) continue;
-    if (typeof sub.agent_status === "string" && eventStatus && sub.agent_status !== eventStatus) continue;
-    return true;
-  }
-  return false;
 }
 
 /**
