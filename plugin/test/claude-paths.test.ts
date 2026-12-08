@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -17,7 +17,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 
 let root: string;
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "claude-paths-test-"));
+  root = await realpath(await mkdtemp(join(tmpdir(), "claude-paths-test-")));
 });
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });

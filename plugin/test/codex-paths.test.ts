@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -15,7 +15,7 @@ import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../se
 const dirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "paseo-mux-codex-paths-"));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-mux-codex-paths-")));
   dirs.push(dir);
   return dir;
 }
