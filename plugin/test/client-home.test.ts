@@ -444,4 +444,47 @@ describe("The backend home buttons", () => {
       warn.mockRestore();
     }
   });
+
+  it("treats resolved { reconnected: [], skipped: [agentId] } from manual Reconnect as a failure notice", async () => {
+    let observer!: { snapshot(input: any): void; update(input: any): void };
+    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
+    const list = vi.fn(async () => ({ subscription: { subscribe } }));
+    const rpc = vi.fn()
+      .mockResolvedValueOnce({ reconnected: [], skipped: [] }) // initial error auto-reconnect
+      .mockResolvedValueOnce({ reconnected: [], skipped: ["a"] }); // manual reconnect skipped (backend/pane unavailable)
+    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
+    const addComposerPill = vi.fn((input: any) => {
+      const remove = vi.fn();
+      const update = vi.fn();
+      buttons.push({ input, remove, update });
+      return { update, remove };
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
+      await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+
+      observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "error" }) } });
+      const reconnectButton = buttons.find((b) => b.input.id === "mux-reconnect")!;
+      expect(reconnectButton).toBeDefined();
+
+      reconnectButton.input.button.behavior.onPress();
+      expect(reconnectButton.update).toHaveBeenNthCalledWith(1, {
+        label: "Reconnecting…",
+        title: "Reconnecting Mux chat…",
+        disabled: true,
+      });
+      await vi.waitFor(() => {
+        expect(reconnectButton.update).toHaveBeenNthCalledWith(2, {
+          label: "Reconnect failed",
+          title: "Reconnect failed: backend or pane is unavailable. Tap to retry.",
+          disabled: false,
+        });
+      });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("backend or pane is unavailable"));
+      cleanup();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
