@@ -308,6 +308,47 @@ describe("TmuxClient snapshot TTL cache, single-flight coalescing, and cached pr
     expect(listPanesCalls).toBe(2);
   });
 
+  it("never caches a snapshot that was in flight when a mutation invalidated the cache", async () => {
+    let listPanesCalls = 0;
+    let title = "before";
+    let gate: PromiseWithResolvers<void> | null = Promise.withResolvers<void>();
+
+    const client = createTmuxClient({
+      now: () => 1_000,
+      hookStore: { stateDir: join(tmpdir(), "nonexistent-tmux-hooks"), home: tmpdir(), env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          listPanesCalls++;
+          const snapshotTitle = title;
+          if (gate) await gate.promise;
+          return {
+            stdout: [`%1`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `zsh`, snapshotTitle].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 100,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+      }),
+    });
+
+    const stale = client.listPanes();
+    title = "after";
+    await client.paneSendKeys("tmux:%1", ["Enter"]);
+    gate.resolve();
+    gate = null;
+    // The caller that joined before the mutation still gets its (pre-mutation) answer...
+    expect((await stale).panes[0]?.label).toBe("before");
+    // ...but it was not stored: the next read (same clock, well within TTL) captures again.
+    expect((await client.listPanes()).panes[0]?.label).toBe("after");
+    expect(listPanesCalls).toBe(2);
+  });
+
   it("coalesces cold concurrent pane.process_info({ cached: true }) calls into one list-panes", async () => {
     let listPanesCalls = 0;
     const gate = Promise.withResolvers<void>();
