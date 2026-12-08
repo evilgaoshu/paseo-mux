@@ -50,34 +50,51 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
     staleTime: 5000,
     placeholderData: (previous) => previous,
   });
-  const onFocus = useCallback(() => {
+  // Set while a finger or mouse button is down on a suggestion row, so the input's blur doesn't hide the list under it.
+  const pressingRow = useRef(false);
+  const cancelHide = useCallback(() => {
     if (blurTimer.current) {
       clearTimeout(blurTimer.current);
       blurTimer.current = null;
     }
-    setFocused(true);
   }, []);
-  // On web, blur fires on mousedown before a suggestion row's onPress completes, so hide after a short delay.
-  const onBlur = useCallback(() => {
-    if (blurTimer.current) clearTimeout(blurTimer.current);
+  const hideSoon = useCallback(() => {
+    cancelHide();
     blurTimer.current = setTimeout(() => {
       blurTimer.current = null;
       setFocused(false);
     }, 200);
-  }, []);
+  }, [cancelHide]);
+  const onFocus = useCallback(() => {
+    cancelHide();
+    pressingRow.current = false;
+    setFocused(true);
+  }, [cancelHide]);
+  // On web, mousedown on a suggestion row blurs the input before the row's onPress (on release), so the hide is
+  // delayed, and a row held down keeps the list until it is released (see onRowPressIn/onRowPressOut).
+  const onBlur = useCallback(() => {
+    if (pressingRow.current) return;
+    hideSoon();
+  }, [hideSoon]);
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const onRowPressIn = useCallback(() => {
+    pressingRow.current = true;
+    cancelHide();
+  }, [cancelHide]);
+  // onPressOut runs before onPress: a completed tap's pick() cancels this hide; a drag or cancelled press lets it run.
+  const onRowPressOut = useCallback(() => {
+    pressingRow.current = false;
+    if (inputRef.current?.isFocused?.() !== true) hideSoon();
+  }, [hideSoon]);
   // Fill the field and cancel any blur scheduled by the tap so the list refreshes to the picked folder's children.
   // On native, ScrollView's keyboardShouldPersistTaps="handled" keeps focus; on web, restore focus synchronously.
   const pick = useCallback((path: string) => {
-    if (blurTimer.current) {
-      clearTimeout(blurTimer.current);
-      blurTimer.current = null;
-    }
+    cancelHide();
     onChangeText(folderFieldValue(path));
     if (inputRef.current && !inputRef.current.isFocused?.()) {
       inputRef.current.focus();
     }
-  }, [onChangeText]);
+  }, [cancelHide, onChangeText]);
   const folders = focused && editable !== false ? (data?.folders ?? []) : [];
   return (
     <View>
@@ -110,6 +127,8 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
                 key={folder.path}
                 accessibilityRole="button"
                 accessibilityLabel={`Use folder ${folder.path}`}
+                onPressIn={onRowPressIn}
+                onPressOut={onRowPressOut}
                 onPress={() => pick(folder.path)}
                 style={({ pressed }) => [styles.option, pressed && { opacity: 0.75 }]}
               >
