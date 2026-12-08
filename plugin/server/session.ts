@@ -609,8 +609,6 @@ export class MuxHarnessSession {
     const stale = () => seq < this.committedSeq;
     const remoteIdentityCapable = (paneId: string): boolean =>
       this.deps.capabilities ? this.deps.capabilities(paneId).processIdentity.remote : false;
-    const localIdentityCapable = (paneId: string): boolean =>
-      this.deps.capabilities ? this.deps.capabilities(paneId).processIdentity.local : false;
     const freezeRemote = (host: string, reason?: string): AgentInfo | null => {
       if (stale()) return this.committed;
       this.freeze(
@@ -695,9 +693,10 @@ export class MuxHarnessSession {
       return null;
     }
     const previous = binding.occupant;
-    const shouldQueryIdentity = remoteHost !== null || localIdentityCapable(agent.pane_id);
+    // Local panes keep the single `pane.process_info` probe: the adapter reads the local start time itself, and
+    // asking the backend too would probe the pane twice per validation. Remote panes must use the contract.
     let procIdentity: PaneProcessIdentityResult | null = null;
-    if (shouldQueryIdentity) {
+    if (remoteHost !== null) {
       procIdentity = PaneProcessIdentityResultSchema.parse(
         await this.deps.request("pane.process_identity", { pane_id: agent.pane_id }, { signal: this.signal }),
       );

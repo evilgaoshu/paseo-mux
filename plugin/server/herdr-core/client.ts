@@ -3,7 +3,6 @@ import { SharedObserverHub } from "../backend/observer-hub.js";
 import {
   buildLocalProcessIdentity,
   buildRemoteProcessIdentity,
-  extractRemoteProcessToken,
   type LocalProcessIdentityReader,
 } from "../backend/process-identity.js";
 import { remoteHostOf } from "../../shared/remote.js";
@@ -218,10 +217,6 @@ interface HcForeground {
   name: string;
   argv: string[];
   cwd: string;
-  instance_id?: string;
-  started_at?: string | number;
-  start_time?: string | number;
-  starttime?: string | number;
 }
 
 interface HcStatus {
@@ -932,14 +927,10 @@ export class HerdrCoreClient implements PaneBackend {
         )) as HcTerminal;
       }
       const pid = term.foreground?.pid ?? term.pid ?? null;
-      const remoteToken = extractRemoteProcessToken(
-        term.foreground ? (term.foreground as unknown as Record<string, unknown>) : null,
-      );
       return buildRemoteProcessIdentity({
         host: remoteHost,
         pid,
         tty: null,
-        remoteToken,
         unsupportedReason: "herdr-core remote terminal API does not expose a foreground process start-time or instance identity",
       });
     }

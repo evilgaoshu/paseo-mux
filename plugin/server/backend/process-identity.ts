@@ -5,20 +5,6 @@ import type { PaneProcessIdentityResult } from "./protocol.js";
 export type LocalProcessIdentityReader = (pid: number) => Promise<string>;
 
 /**
- * Extract an explicit remote process start/instance token from a backend's foreground process payload,
- * when the remote backend exposes one. Returns null when only a raw PID is available.
- */
-export function extractRemoteProcessToken(raw: Record<string, unknown> | null | undefined): string | null {
-  if (!raw) return null;
-  for (const key of ["instance_id", "instanceId", "start_time", "started_at", "starttime", "lstart"] as const) {
-    const value = raw[key];
-    if (typeof value === "string" && value.trim().length > 0) return value.trim();
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) return String(value);
-  }
-  return null;
-}
-
-/**
  * Build a local {@link PaneProcessIdentityResult} by reading the local OS process start-time token.
  * Live checks (`cached !== true`) propagate reader failures so callers reject transiently rather than
  * misclassifying errors as process replacement. Cached overview/dedup probes never read the start time
@@ -62,7 +48,12 @@ export function buildRemoteProcessIdentity(params: {
   host: string;
   pid: number | null;
   tty: string | null;
-  remoteToken: string | null;
+  /**
+   * A genuine remote start-time/instance token. No shipping backend supplies one yet (Rex 1.0.1 and herdr-core
+   * report only pid/name/argv/cwd), so remote identity stays unsupported; when one does, the backend parses it,
+   * passes it here and flips `capabilities().processIdentity.remote` in the same change.
+   */
+  remoteToken?: string | null;
   unsupportedReason?: string;
 }): PaneProcessIdentityResult {
   const pid = typeof params.pid === "number" && Number.isSafeInteger(params.pid) && params.pid > 0 ? params.pid : null;
