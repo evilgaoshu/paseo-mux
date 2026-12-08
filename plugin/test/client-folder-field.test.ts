@@ -290,7 +290,7 @@ describe("FolderField mobile UX fixes (Issue #19)", () => {
     expect(options).toHaveLength(2);
     for (const option of options) {
       expect(typeof option.props?.onPress).toBe("function");
-      expect(option.props?.onPressIn).toBeUndefined();
+      expect(typeof option.props?.onPressIn).toBe("function");
     }
 
     // Pressing on native (already focused): updates value with trailing "/", does not steal focus via setTimeout.
@@ -317,6 +317,55 @@ describe("FolderField mobile UX fixes (Issue #19)", () => {
     (input.props!.onBlur as () => void)();
     vi.advanceTimersByTime(200);
     tree = render();
+    expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toEqual([]);
+  });
+
+  it("keeps the list while a row is held down past the blur delay, and only picks on release (web slow click)", async () => {
+    const { FolderField, useStyles } = await loadModules();
+    const styles = useStyles(THEME, true);
+    mockQueryData = { folders: [{ path: "/Users/dev/repo/paseo-mux", source: "backend" }] };
+    const onChangeText = vi.fn();
+    const render = () => {
+      beginRender();
+      return FolderField({ value: "", onChangeText, accessibilityLabel: "Folder", placeholderTextColor: THEME.colors.foregroundMuted, styles });
+    };
+
+    let tree = render();
+    const input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    const webInput = { focus: vi.fn(), isFocused: vi.fn(() => true) };
+    (input.props!.ref as { current: unknown }).current = webInput;
+    (input.props!.onFocus as () => void)();
+    tree = render();
+    let row = collectElements(tree, (el) => el.type === RN_PRESSABLE)[0]!;
+
+    // Web: mousedown blurs the input, then the press starts (react-native-web delays onPressIn ~50ms) and is held.
+    webInput.isFocused.mockReturnValue(false);
+    (input.props!.onBlur as () => void)();
+    vi.advanceTimersByTime(50);
+    (row.props!.onPressIn as () => void)();
+    expect(onChangeText).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(500);
+    tree = render();
+    row = collectElements(tree, (el) => el.type === RN_PRESSABLE)[0]!;
+    expect(row).toBeDefined();
+
+    // Release: onPressOut then onPress picks and refocuses; the list stays.
+    (row.props!.onPressOut as () => void)();
+    (row.props!.onPress as () => void)();
+    expect(onChangeText).toHaveBeenCalledWith("/Users/dev/repo/paseo-mux/");
+    expect(webInput.focus).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(300);
+    tree = render();
+    expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toHaveLength(1);
+
+    // A press that is cancelled (drag) while the input is blurred hides the list after the delay, without picking.
+    onChangeText.mockClear();
+    row = collectElements(tree, (el) => el.type === RN_PRESSABLE)[0]!;
+    (row.props!.onPressIn as () => void)();
+    (row.props!.onPressOut as () => void)();
+    vi.advanceTimersByTime(200);
+    tree = render();
+    expect(onChangeText).not.toHaveBeenCalled();
     expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toEqual([]);
   });
 
