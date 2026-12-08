@@ -5,58 +5,47 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import {
+  CLAUDE_STATUSLINE_SCRIPT_NAME,
+  HOOK_SCRIPT_NAME,
+  cleanupStateDirs,
+  existingFileMode as existingMode,
+  isManagedClaudeStatusLine,
+  isManagedFile,
+  removeAgyHookConfig,
+  removeClaudeLikeHookConfig,
+  removeClaudeStatusLineConfig,
+  resolveDir,
+  tryRmdirIfEmpty,
+  writeAtomic,
+} from "../shared/uninstall-cleanup-core.mjs";
 
 export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
-export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
+export { HOOK_SCRIPT_NAME, CLAUDE_STATUSLINE_SCRIPT_NAME };
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
-export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
 export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 
-function expandTilde(value, home) {
-  if (value === "~") return home;
-  if (value.startsWith("~/")) return path.join(home, value.slice(2));
-  return value;
-}
-
-function resolveDir(configured, fallback, home) {
-  const trimmed = typeof configured === "string" ? configured.trim() : "";
-  return trimmed ? path.resolve(home, expandTilde(trimmed, home)) : fallback;
-}
-
-function existingMode(target, fallback) {
+function isNonRegularPath(filePath) {
   try {
-    const stat = fs.lstatSync(target);
-    if (stat.isFile()) return stat.mode & 0o777;
-  } catch {
-    // Target does not exist yet.
-  }
-  return fallback;
-}
-
-function writeAtomic(target, content, mode = 0o644) {
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, content, { flag: "wx", mode });
-    fs.renameSync(tmp, target);
+    return !fs.lstatSync(filePath).isFile();
   } catch (error) {
-    fs.rmSync(tmp, { force: true });
+    if (error?.code === "ENOENT") return false;
     throw error;
   }
 }
 
-function tryRmdirIfEmpty(dirPath) {
-  try {
-    fs.rmdirSync(dirPath);
-  } catch {
-    // Ignore ENOENT, ENOTEMPTY, EACCES, etc.
-  }
-}
-
 function readJsonSafe(filePath) {
-  if (!fs.existsSync(filePath)) return {};
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    if (error?.code === "ENOENT") return {};
+    throw error;
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Refusing to read/modify non-regular config file: ${filePath}`);
+  }
   const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Expected JSON object in ${filePath}`);
@@ -368,33 +357,22 @@ exit 0
 }
 
 function isOurs(filePath, marker = TMUX_HOOK_MARKER) {
-  try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile()) return false;
-    return fs.readFileSync(filePath, "utf8").includes(marker);
-  } catch {
-    return false;
-  }
-}
-
-function isOurClaudeStatusLine(statusLine, scriptPath) {
-  if (!statusLine || typeof statusLine !== "object" || Array.isArray(statusLine)) return false;
-  if (statusLine.type !== "command" || typeof statusLine.command !== "string") return false;
-  const cmd = statusLine.command.trim();
-  return cmd === scriptPath || cmd.endsWith(`/${CLAUDE_STATUSLINE_SCRIPT_NAME}`);
+  return isManagedFile(filePath, marker);
 }
 
 function hasForeignClaudeStatusLine(configPath, scriptPath) {
+  if (isNonRegularPath(configPath)) return true;
   if (!fs.existsSync(configPath)) return false;
   const cfg = readJsonSafe(configPath);
   if (cfg.statusLine === undefined || cfg.statusLine === null) return false;
-  return !isOurClaudeStatusLine(cfg.statusLine, scriptPath);
+  return !isManagedClaudeStatusLine(cfg.statusLine, scriptPath);
 }
 
 function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
+  if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   if (cfg.statusLine !== undefined && cfg.statusLine !== null) {
-    if (!isOurClaudeStatusLine(cfg.statusLine, scriptPath)) return "preserved-custom";
+    if (!isManagedClaudeStatusLine(cfg.statusLine, scriptPath)) return "preserved-custom";
     if (cfg.statusLine.command === scriptPath) return "unchanged";
   }
   const next = {
@@ -405,17 +383,8 @@ function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
   return "updated";
 }
 
-function removeClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
-  if (!fs.existsSync(configPath)) return "absent";
-  const cfg = readJsonSafe(configPath);
-  if (!isOurClaudeStatusLine(cfg.statusLine, scriptPath)) return "unchanged";
-  const next = { ...cfg };
-  delete next.statusLine;
-  if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o600));
-  return "removed";
-}
-
 function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, dryRun) {
+  if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   const hooks = cfg.hooks && typeof cfg.hooks === "object" && !Array.isArray(cfg.hooks) ? { ...cfg.hooks } : {};
   const list = Array.isArray(hooks[eventKey]) ? [...hooks[eventKey]] : [];
@@ -439,46 +408,8 @@ function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, 
   return "updated";
 }
 
-function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, dryRun, removeIfEmpty = false) {
-  if (!fs.existsSync(configPath)) return "absent";
-  const cfg = readJsonSafe(configPath);
-  if (!cfg.hooks || typeof cfg.hooks !== "object" || !Array.isArray(cfg.hooks[eventKey])) return "unchanged";
-  const before = cfg.hooks[eventKey];
-  let changed = false;
-  const after = [];
-  for (const entry of before) {
-    if (entry && typeof entry === "object" && Array.isArray(entry.hooks)) {
-      const filteredHooks = entry.hooks.filter(
-        (h) => !(h && typeof h === "object" && h.command === hookCommand),
-      );
-      if (filteredHooks.length !== entry.hooks.length) {
-        changed = true;
-        if (filteredHooks.length > 0) {
-          after.push({ ...entry, hooks: filteredHooks });
-        }
-        continue;
-      }
-    }
-    after.push(entry);
-  }
-  if (!changed) return "unchanged";
-  const nextHooks = { ...cfg.hooks };
-  if (after.length > 0) nextHooks[eventKey] = after;
-  else delete nextHooks[eventKey];
-  const next = { ...cfg };
-  if (Object.keys(nextHooks).length > 0) next.hooks = nextHooks;
-  else delete next.hooks;
-  if (!dryRun) {
-    if (removeIfEmpty && Object.keys(next).length === 0) {
-      fs.rmSync(configPath, { force: true });
-    } else {
-      writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
-    }
-  }
-  return "removed";
-}
-
 function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
+  if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   const existing = cfg["paseo-mux-tmux"];
   const desired = {
@@ -491,68 +422,6 @@ function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   const next = { ...cfg, "paseo-mux-tmux": desired };
   if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
   return "updated";
-}
-
-function removeAgyHookConfig(configPath, dryRun) {
-  if (!fs.existsSync(configPath)) return "absent";
-  const cfg = readJsonSafe(configPath);
-  if (!Object.hasOwn(cfg, "paseo-mux-tmux")) return "unchanged";
-  const next = { ...cfg };
-  delete next["paseo-mux-tmux"];
-  if (!dryRun) {
-    if (Object.keys(next).length === 0) {
-      fs.rmSync(configPath, { force: true });
-    } else {
-      writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
-    }
-  }
-  return "removed";
-}
-
-function cleanupStateDirs(env, home, dryRun) {
-  const xdg = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
-  const baseDir = path.join(xdg, "paseo-mux");
-  const candidates = new Set([
-    path.join(baseDir, "hc-sessions"),
-    path.join(baseDir, "tmux-sessions"),
-    path.join(baseDir, "rex-sessions"),
-    path.join(baseDir, "hooks"),
-  ]);
-  for (const key of ["PASEO_MUX_HC_STATE_DIR", "PASEO_MUX_TMUX_STATE_DIR", "PASEO_MUX_REX_STATE_DIR"]) {
-    const configured = env[key];
-    if (typeof configured === "string" && configured.trim()) {
-      candidates.add(path.resolve(home, expandTilde(configured.trim(), home)));
-    }
-  }
-  for (const dirPath of candidates) {
-    let stat;
-    try {
-      stat = fs.lstatSync(dirPath);
-    } catch {
-      continue;
-    }
-    if (!stat.isDirectory()) {
-      console.log(`skipped non-directory state path: ${dirPath}`);
-      continue;
-    }
-    if (!dryRun) fs.rmSync(dirPath, { recursive: true, force: true });
-    console.log(`${dryRun ? "[dry-run] would remove state dir" : "removed state dir"}: ${dirPath}`);
-  }
-  for (const stateFile of [path.join(baseDir, "claude-quota.json")]) {
-    let stat;
-    try {
-      stat = fs.lstatSync(stateFile);
-    } catch {
-      continue;
-    }
-    if (!stat.isFile()) {
-      console.log(`skipped non-file state path: ${stateFile}`);
-      continue;
-    }
-    if (!dryRun) fs.rmSync(stateFile, { force: true });
-    console.log(`${dryRun ? "[dry-run] would remove state file" : "removed state file"}: ${stateFile}`);
-  }
-  if (!dryRun) tryRmdirIfEmpty(baseDir);
 }
 
 export function planTargets(env, home) {
@@ -643,41 +512,45 @@ export function main(argv, env = process.env, home = os.homedir()) {
     try {
       if (uninstall) {
         if (target.configFile) {
-          if (target.kind === "agy-hooks") removeAgyHookConfig(target.configFile, dryRun);
-          else {
-            removeClaudeLikeHookConfig(
-              target.configFile,
-              target.hookFile,
-              target.eventKey,
+          if (target.kind === "agy-hooks") {
+            const res = removeAgyHookConfig(target.configFile, { dryRun });
+            if (res === "skipped-symlink") console.log(`skipped symlinked config: ${target.configFile}`);
+          } else {
+            const hookRes = removeClaudeLikeHookConfig(target.configFile, target.hookFile, target.eventKey, {
               dryRun,
-              target.kind === "codex-hooks",
-            );
-            if (target.statusLineFile) {
-              removeClaudeStatusLineConfig(target.configFile, target.statusLineFile, dryRun);
+              removeIfEmpty: target.kind === "codex-hooks",
+            });
+            if (hookRes === "skipped-symlink") {
+              console.log(`skipped symlinked config: ${target.configFile}`);
+            } else if (target.statusLineFile) {
+              removeClaudeStatusLineConfig(target.configFile, target.statusLineFile, { dryRun });
             }
           }
         }
-        if (fs.existsSync(target.hookFile)) {
-          if (!isOurs(target.hookFile) && !force) {
-            console.log(`skipped foreign file: ${target.hookFile}`);
-          } else {
-            if (!dryRun) {
-              fs.rmSync(target.hookFile);
-              tryRmdirIfEmpty(path.dirname(target.hookFile));
-            }
-            console.log(`${dryRun ? "[dry-run] would remove" : "removed"}: ${target.hookFile}`);
+        const removeHookArtifact = (filePath, marker) => {
+          let stat;
+          try {
+            stat = fs.lstatSync(filePath);
+          } catch {
+            return;
           }
-        }
-        if (target.statusLineFile && fs.existsSync(target.statusLineFile)) {
-          if (!isOurs(target.statusLineFile, CLAUDE_STATUSLINE_MARKER) && !force) {
-            console.log(`skipped foreign file: ${target.statusLineFile}`);
-          } else {
-            if (!dryRun) {
-              fs.rmSync(target.statusLineFile);
-              tryRmdirIfEmpty(path.dirname(target.statusLineFile));
-            }
-            console.log(`${dryRun ? "[dry-run] would remove" : "removed"}: ${target.statusLineFile}`);
+          if (!stat.isFile()) {
+            console.log(`skipped non-regular file: ${filePath}`);
+            return;
           }
+          if (!isOurs(filePath, marker) && !force) {
+            console.log(`skipped foreign file: ${filePath}`);
+            return;
+          }
+          if (!dryRun) {
+            fs.rmSync(filePath);
+            tryRmdirIfEmpty(path.dirname(filePath));
+          }
+          console.log(`${dryRun ? "[dry-run] would remove" : "removed"}: ${filePath}`);
+        };
+        removeHookArtifact(target.hookFile, TMUX_HOOK_MARKER);
+        if (target.statusLineFile) {
+          removeHookArtifact(target.statusLineFile, CLAUDE_STATUSLINE_MARKER);
         }
         continue;
       }
@@ -729,7 +602,7 @@ export function main(argv, env = process.env, home = os.homedir()) {
     }
   }
   if (uninstall) {
-    cleanupStateDirs(env, home, dryRun);
+    cleanupStateDirs({ env, home, dryRun, log: (msg) => console.log(msg) });
   }
   return 0;
 }

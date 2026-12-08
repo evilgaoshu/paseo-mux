@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
@@ -178,5 +181,102 @@ describe("RexObserver (push NDJSON stream)", () => {
     expect(spawnCalls[0]).toEqual(["--autostart=false", "-S", "yue@100.112.26.64", "events", "--all", "--json"]);
     sub.close();
     expect(children[0]?.killed).toBe(true);
+  });
+
+  it("ignores child stderr so writing >128 KiB to stderr never deadlocks the default Rex observer child", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rex-observer-stderr-"));
+    try {
+      const fakeRex = join(dir, "fake-rex");
+      // Emit 160 KiB to stderr (well above Linux's 64 KiB pipe capacity), then write one valid NDJSON event on stdout.
+      // With stderr="pipe" and no consumer, this child blocks forever on stderr and never reaches stdout.
+      writeFileSync(
+        fakeRex,
+        `#!${process.execPath}
+const chunk = "E".repeat(16384);
+for (let i = 0; i < 10; i++) process.stderr.write(chunk);
+process.stdout.write(JSON.stringify({ type: "block_event", block_id: "block:b-1", name: "program_status_changed" }) + "\\n");
+setInterval(() => {}, 1000);
+`,
+        { mode: 0o755 },
+      );
+      chmodSync(fakeRex, 0o755);
+
+      let current = makePane("idle");
+      let snapCalls = 0;
+      const sub = createRexObserver({
+        rexBin: fakeRex,
+        debounceMs: 0,
+        subscriptions: [{ type: "pane.agent_status_changed", pane_id: "rex:block:b-1" }],
+        snapshot: async () => {
+          snapCalls += 1;
+          if (snapCalls >= 2) current = makePane("working", "Claude working");
+          return { panes: [current.pane], agents: [current.agent] };
+        },
+      });
+
+      const iter = sub[Symbol.asyncIterator]();
+      try {
+        const ev1 = await iter.next();
+        expect(ev1.value).toEqual({ event: "observer.connected", data: undefined });
+
+        const ev2 = await iter.next();
+        expect(ev2.value).toMatchObject({
+          event: "pane.agent_status_changed",
+          data: { pane_id: "rex:block:b-1", agent_status: "working" },
+        });
+      } finally {
+        sub.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("disconnects and reconnects when an NDJSON line exceeds maxLineBytes, while allowing multi-line chunks under the per-line limit", async () => {
+    const children: FakeRexChild[] = [];
+    let current = makePane("idle");
+
+    const sub = createRexObserver({
+      debounceMs: 0,
+      reconnectBaseMs: 15,
+      reconnectMaxMs: 30,
+      maxLineBytes: 256,
+      subscriptions: [{ type: "pane.agent_status_changed", pane_id: "rex:block:b-1" }],
+      snapshot: async () => ({ panes: [current.pane], agents: [current.agent] }),
+      spawnRex: () => {
+        const child = new FakeRexChild();
+        children.push(child);
+        return child;
+      },
+    });
+
+    const iter = sub[Symbol.asyncIterator]();
+    try {
+      expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+      // A single chunk containing many short lines (>256 bytes total, each <256 bytes) must NOT disconnect.
+      current = makePane("working", "Claude working");
+      const shortLine = JSON.stringify({ type: "block_event", block_id: "block:b-1", name: "program_status_changed" });
+      children[0]!.stdout.write(`${shortLine}\n`.repeat(5));
+      expect((await iter.next()).value).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "rex:block:b-1", agent_status: "working" },
+      });
+      expect(children[0]!.killed).toBe(false);
+
+      // An unbounded single line split across chunks exceeding maxLineBytes must kill child, disconnect, and reconnect.
+      children[0]!.stdout.write("x".repeat(150));
+      children[0]!.stdout.write("y".repeat(150));
+
+      const disconn = await iter.next();
+      expect(disconn.value?.event).toBe("observer.disconnected");
+      expect(String((disconn.value?.data as { reason?: string })?.reason ?? "")).toContain("256");
+      expect(children[0]!.killed).toBe(true);
+
+      expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+      expect((await iter.next()).value).toEqual({ event: "observer.resync", data: undefined });
+    } finally {
+      sub.close();
+    }
   });
 });
