@@ -390,9 +390,12 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
    * Resolve the active request runner + per-backend health: `deps.backend` as-is when injected (tests), otherwise
    * every configured backend (`herdr-core`, `rex`, `tmux`) composed under `backendMode`. Reuses the composite client
    * instance until backend mode or underlying client instances change. Never starts a backend.
+   * `recheckUnavailable`: a user action re-probes once instead of failing on a cached "nothing is available" (the
+   * user may have just started a backend); polling keeps the cached backoff.
    */
   const resolveActiveBackend = async (
     mode: BackendMode | undefined,
+    { recheckUnavailable = false }: { recheckUnavailable?: boolean } = {},
   ): Promise<{
     req: BackendRequestFn;
     version: string;
@@ -437,9 +440,11 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         client: composite,
       };
     }
-    const backends = await composite.checkHealth();
-    const anyAvailable = Boolean(backends.herdrCore?.available) || Boolean(backends.rex?.available) || backends.tmux.available;
-    if (!anyAvailable) {
+    const anyAvailableIn = (health: BackendsHealth): boolean =>
+      Boolean(health.herdrCore?.available) || Boolean(health.rex?.available) || health.tmux.available;
+    let backends = await composite.checkHealth();
+    if (!anyAvailableIn(backends) && recheckUnavailable) backends = await composite.checkHealth({ force: true });
+    if (!anyAvailableIn(backends)) {
       const parts = [
         backends.herdrCore?.enabled ? `herdr-core: ${backends.herdrCore.error ?? "unavailable"}` : null,
         backends.rex?.enabled ? `Rex: ${backends.rex.error ?? "unavailable"}` : null,
@@ -501,6 +506,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     pollTimer = setInterval(() => {
       if (stopped || isPollLeaseExpired()) {
         stopStatePoll();
+        // Nothing samples until the next overview: a change seen then can't be timed exactly.
+        stamper.markGap();
         return;
       }
       void sampleOnce();
@@ -745,6 +752,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       if (deps.statePollMs) {
         const seen = now();
         for (const agent of agents) if (!isPlain(agent)) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
+        // A one-off sight (noAutoStart while the loop is idle) doesn't make sampling continuous again.
+        if (!pollTimer) stamper.markGap();
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
       // Pane numbers: The backend's own when it sends one, else the 1-based position among the tab's panes in list order.
@@ -865,7 +874,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     let backends: BackendsHealth | undefined;
     let agents: DiagnosticsInput["agents"] = [];
     try {
-      const active = await resolveActiveBackend(backendMode);
+      const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
       backends = active.backends;
       backend = { connected: true, version: active.version, error: null };
       const listed = await listPaneTargets(active.req);
@@ -903,7 +912,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   server.handle(muxDuplicatesArchiveRpc, async ({ terminalId, paneId, ownerId, ids }, { paseo }) => {
     const { backendMode } = await deps.readSettings();
     // A button tap must not spawn the backend: an unreachable backend fails the call with its real reason.
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     const agents = await listPaneTargets(active.req);
     let chats: MuxChat[];
     try { chats = await muxChats(paseo, deps.harnesses); }
@@ -928,7 +937,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
 
   server.handle(muxAgentRestartRpc, async ({ terminalId, paneId }, { paseo }) => {
     const { backendMode, enabled: enabledFor } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     const agents = await listPaneTargets(active.req);
     const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
     if (!agent) throw new Error("The agent is no longer running in its terminal.");
@@ -1036,7 +1045,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   server.handle(muxWorkspaceCreateRpc, async ({ cwd, label }) => {
     const real = await check(expandHome(cwd.trim(), home()));
     const { backendMode } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     const name = label || basename(real) || real;
     const created = WorkspaceCreatedResultSchema.parse(await active.req("workspace.create", { cwd: real, label: name, focus: false }));
     return {
@@ -1048,7 +1057,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
 
   server.handle(muxPaneCreateRpc, async ({ workspaceId }) => {
     const { backendMode } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     // One new tab with one shell pane; no program is started in it. Without `cwd` the backend roots it in the workspace.
     const created = TabCreatedResultSchema.parse(await active.req("tab.create", { workspace_id: workspaceId, focus: false }));
     return {
