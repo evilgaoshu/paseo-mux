@@ -1,7 +1,7 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { BackendError } from "./backend/types.js";
 import { AgentListResultSchema, AgentStartedResultSchema, PaneProcessInfoResultSchema, type AgentInfo } from "./backend/protocol.js";
 
@@ -33,7 +33,7 @@ const READY_TIMEOUT_MS = 30_000;
 const POLL_MS = 150;
 
 export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, target: { terminalId: string; paneId: string }): Promise<{ pid: number }> {
-  const remoteHost = herdrCoreMachine(target.terminalId) ?? herdrCoreMachine(target.paneId);
+  const remoteHost = remoteHostOf(target.terminalId) ?? remoteHostOf(target.paneId);
   if (remoteHost) {
     throw new RestartError(`Agents on remote host ${remoteHost} can't be restarted from this Paseo daemon.`);
   }
