@@ -1,0 +1,408 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+interface FolderFieldStyles {
+  input: object;
+  text: object;
+  muted: object;
+  list: object;
+  option: object;
+  optionLine: object;
+}
+
+const RN_PRESSABLE = Symbol("RN.Pressable");
+const RN_TEXT = Symbol("RN.Text");
+const RN_VIEW = Symbol("RN.View");
+const RN_TEXT_INPUT = Symbol("RN.TextInput");
+const RN_SCROLL_VIEW = Symbol("RN.ScrollView");
+const SDK_TEXT_INPUT = Symbol("SDK.TextInput");
+const SDK_SCROLL_VIEW = Symbol("SDK.ScrollView");
+
+interface HookHarness {
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  cleanups: Array<(() => void) | undefined>;
+  effectDeps: Array<readonly unknown[] | undefined>;
+  stateIndex: number;
+  refIndex: number;
+  effectIndex: number;
+}
+
+const hooks: HookHarness = {
+  states: [],
+  refs: [],
+  cleanups: [],
+  effectDeps: [],
+  stateIndex: 0,
+  refIndex: 0,
+  effectIndex: 0,
+};
+
+function resetHooks() {
+  for (const cleanup of hooks.cleanups) cleanup?.();
+  hooks.states = [];
+  hooks.refs = [];
+  hooks.cleanups = [];
+  hooks.effectDeps = [];
+  hooks.stateIndex = 0;
+  hooks.refIndex = 0;
+  hooks.effectIndex = 0;
+}
+
+function beginRender() {
+  hooks.stateIndex = 0;
+  hooks.refIndex = 0;
+  hooks.effectIndex = 0;
+}
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  return next.some((value, i) => !Object.is(value, prev[i]));
+}
+
+let mockQueryData: { folders: Array<{ path: string; source: "backend" | "paseo" | "filesystem" }> } | undefined;
+let lastQueryOptions: { enabled?: boolean; queryKey?: readonly unknown[] } | undefined;
+
+vi.mock("react", async () => {
+  const actual = await vi.importActual<typeof import("react")>("react");
+  return {
+    ...actual,
+    useState: <T,>(init: T | (() => T)) => {
+      const idx = hooks.stateIndex++;
+      if (!(idx in hooks.states)) {
+        hooks.states[idx] = typeof init === "function" ? (init as () => T)() : init;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        hooks.states[idx] = typeof next === "function" ? (next as (prev: T) => T)(hooks.states[idx] as T) : next;
+      };
+      return [hooks.states[idx] as T, setState] as const;
+    },
+    useRef: <T,>(init: T) => {
+      const idx = hooks.refIndex++;
+      if (!(idx in hooks.refs)) {
+        hooks.refs[idx] = { current: init };
+      }
+      return hooks.refs[idx] as { current: T };
+    },
+    useMemo: <T,>(fn: () => T) => fn(),
+    useCallback: <T,>(fn: T) => fn,
+    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+      const idx = hooks.effectIndex++;
+      if (!(idx in hooks.effectDeps) || depsChanged(hooks.effectDeps[idx], deps)) {
+        hooks.cleanups[idx]?.();
+        hooks.effectDeps[idx] = deps;
+        const cleanup = effect();
+        hooks.cleanups[idx] = typeof cleanup === "function" ? cleanup : undefined;
+      }
+    },
+  };
+});
+
+vi.mock("react-native", () => ({
+  Pressable: RN_PRESSABLE,
+  Text: RN_TEXT,
+  View: RN_VIEW,
+  TextInput: RN_TEXT_INPUT,
+  ScrollView: RN_SCROLL_VIEW,
+}));
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  useRpc: () => vi.fn(async () => ({ folders: [] })),
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  ScrollView: SDK_SCROLL_VIEW,
+  TextInput: SDK_TEXT_INPUT,
+}));
+
+vi.mock("@tanstack/react-query", () => ({
+  useQuery: (options: { enabled?: boolean; queryKey?: readonly unknown[] }) => {
+    lastQueryOptions = options;
+    return { data: mockQueryData };
+  },
+}));
+
+interface ElementNode {
+  type: unknown;
+  props?: Record<string, unknown>;
+}
+
+function collectElements(node: unknown, predicate: (el: ElementNode) => boolean, out: ElementNode[] = []): ElementNode[] {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, out);
+    return out;
+  }
+  const el = node as ElementNode;
+  if ("type" in el) {
+    if (predicate(el)) out.push(el);
+    if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+  }
+  return out;
+}
+
+function flattenStyle(style: unknown): Record<string, unknown> {
+  if (!style) return {};
+  if (Array.isArray(style)) {
+    return Object.assign({}, ...style.map((entry) => flattenStyle(entry)));
+  }
+  return typeof style === "object" ? { ...(style as Record<string, unknown>) } : {};
+}
+
+const THEME = {
+  colors: {
+    surface0: "#181B1A",
+    surface1: "#1E2120",
+    surface2: "#272A29",
+    border: "#252B2A",
+    foreground: "#fafafa",
+    foregroundMuted: "#A1A5A4",
+    accent: "#20744A",
+    accentForeground: "#ffffff",
+    statusSuccess: "#6cb17b",
+    statusWarning: "#c09664",
+    statusDanger: "#d8847b",
+  },
+};
+
+async function loadModules() {
+  // Computed specifiers: tsconfig.json checks tests without JSX; Vitest resolves .tsx at runtime.
+  const folderFieldPath = "../client/folder-field.js";
+  const stylesPath = "../client/ui/styles.js";
+  const [{ FolderField }, { useStyles }] = await Promise.all([
+    import(folderFieldPath) as Promise<{
+      FolderField: (props: {
+        value: string;
+        onChangeText(value: string): void;
+        accessibilityLabel: string;
+        placeholderTextColor: string;
+        editable?: boolean;
+        onSubmitEditing?(): void;
+        styles: FolderFieldStyles;
+      }) => unknown;
+    }>,
+    import(stylesPath) as Promise<{
+      useStyles: (theme: typeof THEME, compact: boolean) => FolderFieldStyles & Record<string, Record<string, unknown>>;
+    }>,
+  ]);
+  return { FolderField, useStyles };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.clearAllMocks();
+  resetHooks();
+  mockQueryData = undefined;
+  lastQueryOptions = undefined;
+});
+
+afterEach(() => {
+  resetHooks();
+  vi.useRealTimers();
+});
+
+describe("FolderField mobile UX fixes (Issue #19)", () => {
+  it("uses the Paseo SDK TextInput and ScrollView, never RN TextInput or clipped View, and omits overflow: hidden from styles.list", async () => {
+    const { FolderField, useStyles } = await loadModules();
+    const compactStyles = useStyles(THEME, true);
+    const wideStyles = useStyles(THEME, false);
+
+    // styles.list keeps maxHeight bounds without overflow: "hidden" clipping ScrollView content
+    expect(compactStyles.list).toMatchObject({ maxHeight: 220 });
+    expect((compactStyles.list as Record<string, unknown>).overflow).toBeUndefined();
+    expect(wideStyles.list).toMatchObject({ maxHeight: 280 });
+    expect((wideStyles.list as Record<string, unknown>).overflow).toBeUndefined();
+
+    const twentyFolders = Array.from({ length: 20 }, (_, i) => ({
+      path: `/Users/dev/workspaces/organization/project-${i + 1}`,
+      source: i === 0 ? ("backend" as const) : i === 1 ? ("paseo" as const) : ("filesystem" as const),
+    }));
+    mockQueryData = { folders: twentyFolders };
+
+    const props = {
+      value: "/Users/dev/",
+      onChangeText: vi.fn(),
+      accessibilityLabel: "Folder",
+      placeholderTextColor: THEME.colors.foregroundMuted,
+      styles: compactStyles,
+    };
+
+    // Unfocused initially: query disabled, no suggestion list rendered.
+    beginRender();
+    const initialTree = FolderField(props);
+    expect(lastQueryOptions?.enabled).toBe(false);
+    const initialInputs = collectElements(initialTree, (el) => el.type === SDK_TEXT_INPUT);
+    expect(initialInputs).toHaveLength(1);
+    expect(collectElements(initialTree, (el) => el.type === RN_TEXT_INPUT)).toEqual([]);
+    expect(collectElements(initialTree, (el) => el.type === SDK_SCROLL_VIEW)).toEqual([]);
+
+    // Focus input -> re-render with all 20 suggestions inside SDK ScrollView.
+    (initialInputs[0]!.props!.onFocus as () => void)();
+    beginRender();
+    const focusedTree = FolderField(props);
+
+    expect(lastQueryOptions?.enabled).toBe(true);
+    const scrollViews = collectElements(focusedTree, (el) => el.type === SDK_SCROLL_VIEW);
+    expect(scrollViews).toHaveLength(1);
+    expect(collectElements(focusedTree, (el) => el.type === RN_SCROLL_VIEW)).toEqual([]);
+    expect(scrollViews[0]!.props).toMatchObject({
+      accessibilityRole: "list",
+      keyboardShouldPersistTaps: "handled",
+      nestedScrollEnabled: true,
+      style: compactStyles.list,
+    });
+
+    const options = collectElements(scrollViews[0], (el) => el.type === RN_PRESSABLE);
+    expect(options).toHaveLength(20);
+  });
+
+  it("uses onPress (not onPressIn) on suggestion rows and avoids forced setTimeout focus stealing", async () => {
+    const { FolderField, useStyles } = await loadModules();
+    const styles = useStyles(THEME, true);
+    mockQueryData = {
+      folders: [
+        { path: "/Users/dev/repo/paseo-mux", source: "backend" },
+        { path: "/Users/dev/repo/other/", source: "paseo" },
+      ],
+    };
+
+    const onChangeText = vi.fn();
+    const render = () => {
+      beginRender();
+      return FolderField({
+        value: "",
+        onChangeText,
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        styles,
+      });
+    };
+
+    // Focus and attach mock input ref simulating native where keyboardShouldPersistTaps keeps input focused.
+    let tree = render();
+    const input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    const nativeInputRef = { focus: vi.fn(), isFocused: vi.fn(() => true) };
+    (input.props!.ref as { current: unknown }).current = nativeInputRef;
+    (input.props!.onFocus as () => void)();
+
+    tree = render();
+    const options = collectElements(tree, (el) => el.type === RN_PRESSABLE);
+    expect(options).toHaveLength(2);
+    for (const option of options) {
+      expect(typeof option.props?.onPress).toBe("function");
+      expect(option.props?.onPressIn).toBeUndefined();
+    }
+
+    // Pressing on native (already focused): updates value with trailing "/", does not steal focus via setTimeout.
+    (options[0]!.props!.onPress as () => void)();
+    expect(onChangeText).toHaveBeenCalledWith("/Users/dev/repo/paseo-mux/");
+    vi.advanceTimersByTime(100);
+    expect(nativeInputRef.focus).not.toHaveBeenCalled();
+
+    // Web case: mousedown triggers onBlur (isFocused becomes false) before onPress completes.
+    nativeInputRef.isFocused.mockReturnValue(false);
+    (input.props!.onBlur as () => void)();
+    (options[1]!.props!.onPress as () => void)();
+
+    expect(onChangeText).toHaveBeenCalledWith("/Users/dev/repo/other/");
+    // Focus is restored synchronously without waiting on a 50ms timer.
+    expect(nativeInputRef.focus).toHaveBeenCalledTimes(1);
+
+    // Pending blur timer was cancelled by pick(), so list stays open past 200ms.
+    vi.advanceTimersByTime(300);
+    tree = render();
+    expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toHaveLength(1);
+
+    // Subsequent blur without a pick closes the suggestion list after 200ms.
+    (input.props!.onBlur as () => void)();
+    vi.advanceTimersByTime(200);
+    tree = render();
+    expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toEqual([]);
+  });
+
+  it("truncates long paths from the head with flex: 1 / minWidth: 0 and keeps the source label unshrunk", async () => {
+    const { FolderField, useStyles } = await loadModules();
+    const styles = useStyles(THEME, true);
+    mockQueryData = {
+      folders: [
+        { path: "/Users/someone/very/deeply/nested/workspace/final-folder-name", source: "backend" },
+        { path: "/Users/someone/another/path/paseo-app", source: "paseo" },
+        { path: "/Users/someone/plain/filesystem/dir", source: "filesystem" },
+      ],
+    };
+
+    const render = () => {
+      beginRender();
+      return FolderField({
+        value: "/Users/someone/",
+        onChangeText: vi.fn(),
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        styles,
+      });
+    };
+
+    let tree = render();
+    const input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    (input.props!.onFocus as () => void)();
+    tree = render();
+
+    const options = collectElements(tree, (el) => el.type === RN_PRESSABLE);
+    expect(options).toHaveLength(3);
+
+    // Row 1: backend ("Terminal")
+    const row1Texts = collectElements(options[0], (el) => el.type === RN_TEXT);
+    expect(row1Texts).toHaveLength(2);
+    expect(row1Texts[0]!.props?.children).toBe("/Users/someone/very/deeply/nested/workspace/final-folder-name");
+    expect(row1Texts[0]!.props?.numberOfLines).toBe(1);
+    expect(row1Texts[0]!.props?.ellipsizeMode).toBe("head");
+    expect(flattenStyle(row1Texts[0]!.props?.style)).toMatchObject({ flex: 1, minWidth: 0 });
+    expect(row1Texts[1]!.props?.children).toBe("Terminal");
+    expect(row1Texts[1]!.props?.numberOfLines).toBe(1);
+    expect(flattenStyle(row1Texts[1]!.props?.style)).toMatchObject({ flexShrink: 0 });
+
+    // Row 2: paseo ("Paseo")
+    const row2Texts = collectElements(options[1], (el) => el.type === RN_TEXT);
+    expect(row2Texts).toHaveLength(2);
+    expect(row2Texts[0]!.props?.ellipsizeMode).toBe("head");
+    expect(flattenStyle(row2Texts[0]!.props?.style)).toMatchObject({ flex: 1, minWidth: 0 });
+    expect(row2Texts[1]!.props?.children).toBe("Paseo");
+    expect(flattenStyle(row2Texts[1]!.props?.style)).toMatchObject({ flexShrink: 0 });
+
+    // Row 3: filesystem (no source label)
+    const row3Texts = collectElements(options[2], (el) => el.type === RN_TEXT);
+    expect(row3Texts).toHaveLength(1);
+    expect(row3Texts[0]!.props?.ellipsizeMode).toBe("head");
+    expect(flattenStyle(row3Texts[0]!.props?.style)).toMatchObject({ flex: 1, minWidth: 0 });
+  });
+
+  it("hides suggestions when editable is false even while focused", async () => {
+    const { FolderField, useStyles } = await loadModules();
+    const styles = useStyles(THEME, true);
+    mockQueryData = {
+      folders: [{ path: "/Users/dev/repo", source: "backend" }],
+    };
+
+    const render = (editable: boolean) => {
+      beginRender();
+      return FolderField({
+        value: "/Users/dev/",
+        onChangeText: vi.fn(),
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        editable,
+        styles,
+      });
+    };
+
+    let tree = render(true);
+    const input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    (input.props!.onFocus as () => void)();
+    tree = render(true);
+    expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toHaveLength(1);
+
+    tree = render(false);
+    expect(lastQueryOptions?.enabled).toBe(false);
+    expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toEqual([]);
+  });
+});
