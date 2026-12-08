@@ -1,4 +1,4 @@
-import { AgentInfoSchema, AgentListResultSchema, PaneListResultSchema, type AgentInfo } from "./protocol.js";
+import { AgentInfoSchema, AgentListResultSchema, PaneListResultSchema, type AgentInfo, type PaneInfo } from "./protocol.js";
 import type { BackendRequestFn } from "../harness/types.js";
 
 export interface ListPaneTargetsOptions {
@@ -15,20 +15,21 @@ export interface ListPaneTargetsOptions {
    * shown there (to open as a terminal) but can never be bound to a chat.
    */
   includePlain?: boolean;
+  /**
+   * Pre-fetched `pane.list` entries to merge when `includePlain` is set, avoiding a redundant `pane.list` RPC
+   * when the caller already fetched panes (e.g. `mux.overview`).
+   */
+  panes?: readonly PaneInfo[];
 }
 
 /** Shown beside a pane with no detected agent. */
 export const PLAIN_PANE_LABEL = "terminal";
 
 /**
- * Every `agent.list` entry (any agent kind or none), plus, only when `includePlain` is set, the panes the backend lists
- * in `pane.list` but not in `agent.list`. A merged plain pane carries `agent_status: "unknown"`.
+ * Append panes that have no detected agent and are absent from `agents` as synthetic plain-pane entries
+ * (`agent: null`, `agent_status: "unknown"`, `display_agent: PLAIN_PANE_LABEL`).
  */
-export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {
-  const params = opts.terminalId ? { terminal_id: opts.terminalId } : {};
-  const agents = AgentListResultSchema.parse(await request("agent.list", params, { signal: opts.signal })).agents;
-  if (!opts.includePlain) return agents;
-  const panes = PaneListResultSchema.parse(await request("pane.list", {}, { signal: opts.signal })).panes;
+export function mergePlainPanes(agents: readonly AgentInfo[], panes: readonly PaneInfo[]): AgentInfo[] {
   const listed = new Set(agents.map((agent) => agent.terminal_id));
   const plain = panes.filter((pane) => !pane.agent && !listed.has(pane.terminal_id)).map((pane) => AgentInfoSchema.parse({
     terminal_id: pane.terminal_id,
@@ -49,4 +50,16 @@ export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneT
     revision: pane.revision,
   }));
   return [...agents, ...plain];
+}
+
+/**
+ * Every `agent.list` entry (any agent kind or none), plus, only when `includePlain` is set, the panes the backend lists
+ * in `pane.list` but not in `agent.list`. A merged plain pane carries `agent_status: "unknown"`.
+ */
+export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {
+  const params = opts.terminalId ? { terminal_id: opts.terminalId } : {};
+  const agents = AgentListResultSchema.parse(await request("agent.list", params, { signal: opts.signal })).agents;
+  if (!opts.includePlain) return agents;
+  const panes = opts.panes ?? PaneListResultSchema.parse(await request("pane.list", {}, { signal: opts.signal })).panes;
+  return mergePlainPanes(agents, panes);
 }

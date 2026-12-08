@@ -124,14 +124,13 @@ async function probeProcessIdentity(
 function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
   if (a.host !== b.host) return false;
   if (a.pid !== b.pid) return false;
-  if (a.tty !== null && b.tty !== null) return a.tty === b.tty;
-  return true;
+  return a.tty !== null && b.tty !== null && a.tty === b.tty;
 }
 
 /**
  * Merge panes/agents across backends in priority order (`herdr-core` > `rex` > `tmux`),
- * deduplicating items whose live process (`pid + tty`, or `pid` when one side omits `tty`)
- * is already owned by a higher-priority backend.
+ * deduplicating items whose live process (`host + pid + non-null tty`) is already owned
+ * by a higher-priority backend.
  */
 async function mergeDeduplicatedItems<T extends { pane_id: string }>(
   groups: ReadonlyArray<{ client: PaneBackendClient; items: readonly T[] }>,
@@ -204,7 +203,7 @@ type BackendSlot = "herdr-core" | "rex" | "tmux";
  * `backendMode: "auto"` (or restricted to `"herdr-core"` / `"rex"` / `"tmux"`).
  *
  * - List methods fan out to all enabled backends and merge results with graceful partial availability.
- * - Duplicate live processes (`pid + tty`, or `pid` when one side omits `tty`) deduplicate with priority
+ * - Duplicate live processes (`host + pid + non-null tty`) deduplicate with priority
  *   `herdr-core` > `rex` > `tmux`.
  * - Targeted methods route by ID prefix (`hc:` -> herdr-core, `rex:` -> Rex, `tmux:` -> tmux).
  * - Unscoped creation (`workspace.create`) tries enabled backends in order `herdr-core` -> `rex` -> `tmux`.
