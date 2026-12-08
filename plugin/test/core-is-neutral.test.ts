@@ -248,6 +248,54 @@ describe("neutral core", () => {
     }
   });
 
+  it("backend drivers and shared backend modules never import harness/* or cross-import other drivers (#25 F)", async () => {
+    const pluginRoot = fileURLToPath(new URL("..", import.meta.url));
+    const serverDir = join(pluginRoot, "server");
+
+    async function listTsFiles(dir: string): Promise<string[]> {
+      const entries = await readdir(dir, { withFileTypes: true });
+      const files: string[] = [];
+      for (const entry of entries) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...(await listTsFiles(full)));
+        } else if (entry.name.endsWith(".ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    }
+
+    const importSpecifiers = (source: string): string[] => {
+      const specs: string[] = [];
+      for (const match of source.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)) {
+        if (match[1]) specs.push(match[1]);
+      }
+      return specs;
+    };
+
+    const backendDirs = ["backend", "herdr-core", "rex", "tmux"] as const;
+    for (const dirName of backendDirs) {
+      const files = await listTsFiles(join(serverDir, dirName));
+      expect(files.length, `expected .ts files under server/${dirName}`).toBeGreaterThan(0);
+      for (const file of files) {
+        const source = await readFile(file, "utf8");
+        for (const spec of importSpecifiers(source)) {
+          expect(spec, `${file} must never import from harness/* (found "${spec}")`).not.toMatch(/(?:^|\/)harness(?:\/|$)/);
+          if (dirName !== "backend") {
+            for (const otherDriver of ["herdr-core", "rex", "tmux"] as const) {
+              if (otherDriver === dirName) continue;
+              expect(
+                spec,
+                `${file} must never cross-import driver "${otherDriver}" (found "${spec}")`,
+              ).not.toMatch(new RegExp(`(?:^|/)${otherDriver}(?:/|$)`));
+            }
+          }
+        }
+      }
+    }
+  });
+
   it("muxSettings exposes per-adapter toggles defaulting to true and isHarnessEnabled evaluates settingKey", () => {
     const defaults = muxSettings.schema.parse({});
     expect(defaults).toMatchObject({ enablePi: true, enableClaude: true, enableCodex: true, enableAgy: true });

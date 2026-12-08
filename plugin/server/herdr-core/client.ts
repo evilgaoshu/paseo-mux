@@ -3,10 +3,15 @@ import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { isAgyProcess } from "../harness/agy/adapter.js";
-import { isClaudeProcess } from "../harness/claude/adapter.js";
-import { isCodexProcess } from "../harness/codex/adapter.js";
-import { isPiProcess } from "../harness/pi/adapter.js";
+import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { listHookIntegrations } from "../backend/hook-store.js";
+import {
+  mapAgentExecutable,
+  posixQuote,
+  rollupStatus,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor, type SubscriptionEventEnvelope } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -26,9 +31,7 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { stripAnsi } from "../tmux/detect.js";
 import { isShellForeground } from "../shell.js";
-import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
   hcAttachArgs,
   hcAttachCommand,
@@ -90,10 +93,6 @@ export function encodeHcFrame(channel: number, kind: number, payload: Uint8Array
     buf.set(payload, 9);
   }
   return buf;
-}
-
-function sanitizeBracketedPasteText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
 }
 
 const RAW_HC_HASH_RE = /^(?:sp|tb)[0-9a-f]{12,}$/i;
@@ -171,6 +170,8 @@ export interface HerdrCoreClientOptions {
   /** Subscription reconnect timing overrides (for tests). */
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+  /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
+  probes?: AgentProbeTable;
 }
 
 interface HerdrCoreSnapshot {
@@ -302,28 +303,12 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
-/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical the backend/paseo-mux agent kinds. */
-export function mapHcAppToAgentKind(app: string | null | undefined): string | null {
-  if (!app) return null;
-  switch (app.trim().toLowerCase()) {
-    case "antigravity":
-    case "antigravity-cli":
-    case "agy":
-      return "agy";
-    case "claude-code":
-    case "claude":
-      return "claude";
-    case "codex":
-      return "codex";
-    case "pi":
-      return "pi";
-    case "opencode":
-      return "opencode";
-    case "omp":
-      return "omp";
-    default:
-      return app.trim().toLowerCase() || null;
-  }
+/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical backend/paseo-mux agent kinds. */
+export function mapHcAppToAgentKind(
+  app: string | null | undefined,
+  probes: AgentProbeTable = getDefaultAgentProbes(),
+): string | null {
+  return probes.mapAppHint(app);
 }
 
 /** Map `herdr-core` status word (`idle|working|done|blocked|error`) to the backend `AgentStatus`. */
@@ -365,14 +350,10 @@ function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProcessInfo
   };
 }
 
-function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo): string | null {
-  const fromApp = mapHcAppToAgentKind(term.status?.app);
+function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo, probes: AgentProbeTable): string | null {
+  const fromApp = probes.mapAppHint(term.status?.app);
   if (fromApp) return fromApp;
-  if (isAgyProcess(proc)) return "agy";
-  if (isClaudeProcess(proc)) return "claude";
-  if (isCodexProcess(proc)) return "codex";
-  if (isPiProcess(proc)) return "pi";
-  return null;
+  return probes.detectFromProcess(proc);
 }
 
 function mapKeyNameForHc(key: string): string {
@@ -403,37 +384,6 @@ function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: s
       return new BackendError("invalid_params", message);
     default:
       return new BackendError(kind, message);
-  }
-}
-
-function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function mapAgentExecutable(kind: string, args: readonly string[]): string[] {
-  switch (kind) {
-    case "claude":
-      return ["claude", ...args];
-    case "codex": {
-      // Per `hc --skill`: Codex must run with `--no-daemon` so commands execute inside the hc terminal.
-      const hasNoDaemon = args.includes("--no-daemon");
-      return hasNoDaemon ? ["codex", ...args] : ["codex", "--no-daemon", ...args];
-    }
-    case "agy":
-      return ["agy", ...args];
-    case "pi":
-      return ["pi", ...args];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported herdr-core agent kind: ${kind}`);
   }
 }
 
@@ -477,6 +427,7 @@ export class HerdrCoreClient implements PaneBackend {
   private readonly now: () => number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly explicitProbes?: AgentProbeTable;
   private readonly revisionByAddr = new Map<string, number>();
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private disposed = false;
@@ -506,12 +457,18 @@ export class HerdrCoreClient implements PaneBackend {
       hookStateDir: options.hookStateDir,
       hcStateDir: options.stateDir,
       session: options.session,
+      probes: options.probes,
     };
+    this.explicitProbes = options.probes;
     this.resolveTty = options.resolveTty ?? defaultResolveTty;
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS);
     this.now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+  }
+
+  private getProbes(): AgentProbeTable {
+    return this.explicitProbes ?? getDefaultAgentProbes();
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -629,16 +586,13 @@ export class HerdrCoreClient implements PaneBackend {
 
   /** Report status of installed lightweight session hooks (`herdr-core` natively reports OSC 7501 status). */
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
-    const hooks = await listTmuxHookIntegrations({
+    const integrations = await listHookIntegrations("herdr-core", {
       home: this.sessionResolveOpts.home,
       env: this.sessionResolveOpts.env,
     });
     return {
       type: "integration_list",
-      integrations: hooks.map((item) => ({
-        ...item,
-        label: item.label.replace("(tmux hook)", "(herdr-core)"),
-      })),
+      integrations,
     };
   }
 
@@ -950,7 +904,7 @@ export class HerdrCoreClient implements PaneBackend {
     signal?: AbortSignal,
   ): Promise<void> {
     const effective = this.effectiveSignal(signal);
-    const safeText = sanitizeBracketedPasteText(text);
+    const safeText = sanitizeBracketedText(text);
     if (!safeText) return;
     const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
     const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
@@ -1148,7 +1102,10 @@ export class HerdrCoreClient implements PaneBackend {
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
-    const argv = mapAgentExecutable(params.kind, extraArgs);
+    const argv = mapAgentExecutable(params.kind, extraArgs, {
+      backendLabel: "herdr-core",
+      codexNoDaemon: true,
+    });
 
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell terminal so the shell inherits the user's login PATH and no duplicate orphan terminal is created.
@@ -1165,7 +1122,7 @@ export class HerdrCoreClient implements PaneBackend {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
-      if (detectHcAgentKind(term, proc) !== null || !isShellForeground(proc)) {
+      if (detectHcAgentKind(term, proc, this.getProbes()) !== null || !isShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
       }
 
@@ -1552,7 +1509,7 @@ export class HerdrCoreClient implements PaneBackend {
 
     if (kind === "finished" || kind === "removed" || kind === "lost") {
       knownTerminals.delete(addr);
-      const prevKind = prev ? mapHcAppToAgentKind(prev.status?.app) : null;
+      const prevKind = prev ? this.getProbes().mapAppHint(prev.status?.app) : null;
       const spaceId = prev?.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID;
       return prevKind
         ? [
@@ -1588,7 +1545,7 @@ export class HerdrCoreClient implements PaneBackend {
     knownTerminals.set(addr, nextTerm);
 
     const mapped = await this.mapTerminal(nextTerm);
-    const prevKind = prev ? mapHcAppToAgentKind(prev.status?.app) : null;
+    const prevKind = prev ? this.getProbes().mapAppHint(prev.status?.app) : null;
     const prevStatus = mapHcStatusState(prev?.status);
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;
@@ -1716,7 +1673,8 @@ export class HerdrCoreClient implements PaneBackend {
     const tabId = toHcTabId(spaceId, tabRawId);
 
     const proc = buildProcessInfo(term, null);
-    const agentKind = detectHcAgentKind(term, proc);
+    const probes = this.getProbes();
+    const agentKind = detectHcAgentKind(term, proc, probes);
     const status = mapHcStatusState(term.status);
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
     const completionSeq = (status === "idle" || status === "done") && turn > 0 ? turn : null;
