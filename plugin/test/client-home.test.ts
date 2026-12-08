@@ -366,7 +366,7 @@ describe("The backend home buttons", () => {
       "mux-model",
     ]);
     expect(buttons.some((b) => b.input.id === "mux-quota")).toBe(false);
-    expect(rpc.mock.calls.some((call) => (call[0] as { name?: string } | undefined)?.name === "mux.quota.refresh-agy")).toBe(false);
+    expect(rpc.mock.calls.some((call) => (call[0] as { name?: string } | undefined)?.name?.startsWith("mux.quota.refresh"))).toBe(false);
     cleanup();
   });
 
