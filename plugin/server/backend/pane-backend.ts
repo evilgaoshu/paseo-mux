@@ -233,5 +233,11 @@ export function dispatchBackendRequest<M extends BackendMethod>(
       new BackendError("unknown_method", `${backendName} backend does not implement method: ${String(method)}`),
     );
   };
-  return dispatch() as Promise<BackendResults[M]>;
+  // The backends' `request()` used to be `async`, so a coercion that throws (e.g. `String()` on a
+  // null-prototype object) surfaced as a rejection; keep that contract for callers such as composite fan-out.
+  try {
+    return dispatch() as Promise<BackendResults[M]>;
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }

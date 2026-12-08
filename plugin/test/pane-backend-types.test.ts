@@ -440,4 +440,15 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
       message: "herdr-core backend does not implement method: unknown.op",
     });
   });
+
+  it("reports a parameter coercion failure as a rejection, never a synchronous throw", async () => {
+    const b = makeTypedBackend(false);
+    const hostile = { workspace_id: Object.create(null) as unknown as string };
+    let pending: Promise<unknown> | undefined;
+    expect(() => {
+      pending = dispatchBackendRequest(b, "tmux", "workspace.close", hostile);
+    }).not.toThrow();
+    await expect(pending).rejects.toBeInstanceOf(TypeError);
+    expect(b.closeWorkspace).not.toHaveBeenCalled();
+  });
 });
