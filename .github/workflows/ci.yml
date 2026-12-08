@@ -56,9 +56,13 @@ jobs:
       - run: npm test
 
   tmux-smoke:
-    name: Real tmux smoke test
-    runs-on: ubuntu-latest
+    name: Real tmux smoke test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     defaults:
       run:
         working-directory: plugin
@@ -69,8 +73,12 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - name: Install tmux
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: (command -v tmux || brew install tmux) && tmux -V
       - run: npm ci
       - run: npm run test:tmux-smoke
 
