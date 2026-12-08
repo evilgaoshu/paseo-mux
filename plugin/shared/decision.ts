@@ -21,6 +21,12 @@ export interface ApprovalOptionDescriptor {
   highlighted: boolean;
   /** True when the option is read-only on mobile (always true for unrecognized options and Stage 1 session/persistent scopes). */
   readOnly: boolean;
+  /**
+   * The affirmative answer of a workspace-trust dialog ("Do you trust the files in this folder?").
+   * Trusting a folder is saved for good, so its scope is `"persistent"`; it is the one persistent option
+   * mobile Allow may still confirm, because an agent launched from Paseo can be stuck on it at startup.
+   */
+  workspaceTrust?: boolean;
 }
 
 export const DecisionRowSchema = z.object({

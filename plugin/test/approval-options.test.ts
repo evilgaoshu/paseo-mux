@@ -129,10 +129,10 @@ describe("parseClaudeApprovalOptions", () => {
     expect(parsed.options.map((o) => [o.label, o.scope, o.readOnly])).toEqual([
       ["Always allow this tool", "persistent", true],
       ["Yes, allow for this session", "session", true],
-      ["Yes, allow all edits", null, true],
-      ["Yes, remember my choice", null, true],
-      ["Yes, auto-approve commands", null, true],
-      ["Yes, from now on", null, true],
+      ["Yes, allow all edits", "persistent", true],
+      ["Yes, remember my choice", "persistent", true],
+      ["Yes, auto-approve commands", "persistent", true],
+      ["Yes, from now on", "persistent", true],
     ]);
     expect(parsed.options.every((o) => o.scope !== "once" && o.readOnly)).toBe(true);
   });
@@ -252,11 +252,12 @@ describe("parseAgyApprovalOptions", () => {
     expect(parsed.options).toEqual([
       {
         index: 1,
-        scope: "once",
+        // Trusting a folder is saved for good; outside a workspace-trust dialog it is never actionable.
+        scope: "persistent",
         label: "Yes, I trust this folder",
         keySequence: ["up", "enter"],
         highlighted: false,
-        readOnly: false,
+        readOnly: true,
       },
       {
         index: 2,
@@ -318,7 +319,7 @@ describe("parseAgyApprovalOptions", () => {
     const noCursor = parseAgyApprovalOptions(["  Yes, I trust this folder", "  No, exit"]);
     expect(noCursor.highlightedOption).toBeNull();
     expect(noCursor.options).toEqual([
-      { index: 1, scope: "once", label: "Yes, I trust this folder", keySequence: null, highlighted: false, readOnly: false },
+      { index: 1, scope: "persistent", label: "Yes, I trust this folder", keySequence: null, highlighted: false, readOnly: true },
       { index: 2, scope: "deny", label: "No, exit", keySequence: ["esc"], highlighted: false, readOnly: false },
     ]);
 
@@ -387,5 +388,111 @@ describe("parsePiApprovalOptions", () => {
 
     const filenames = parsePiApprovalOptions(["❯ 1. ok.txt", "  2. run.log"]);
     expect(filenames.options.every((o) => o.scope === null && o.readOnly && o.keySequence === null)).toBe(true);
+  });
+});
+
+describe("scope classification against real harness labels", () => {
+  it("never classifies trust grants as once; only the workspace-trust answer on a trust dialog is actionable", () => {
+    const trustQuestion = "Do you trust the files in this folder?";
+    const onDialog = parseClaudeApprovalOptions(["❯ 1. Yes, I trust this folder", "  2. No, exit"], { questionLine: trustQuestion });
+    expect(onDialog.options[0]).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false, highlighted: true });
+    expect(onDialog.options[1]).toMatchObject({ scope: "deny", readOnly: false });
+
+    const agyDialog = parseAgyApprovalOptions(["> Yes, I trust this folder", "  No, exit"], {
+      questionLine: "Do you trust the contents of this project?",
+    });
+    expect(agyDialog.highlightedOption).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false });
+
+    const codexDialog = parseCodexApprovalOptions(["› 1. Yes, continue", "  2. No, quit"], {
+      questionLine: "Do you trust the contents of this directory?",
+    });
+    expect(codexDialog.highlightedOption).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false });
+
+    // On a trust dialog, an affirmative that is not the plain trust answer is still persistent but read-only.
+    const widened = parseClaudeApprovalOptions(["❯ 1. Yes, trust this folder and all its MCP servers"], { questionLine: trustQuestion });
+    expect(widened.highlightedOption).toMatchObject({ scope: "persistent", readOnly: true });
+    expect(widened.highlightedOption?.workspaceTrust).toBeUndefined();
+
+    // A startup prompt phrased as a bare question is still a workspace-trust dialog.
+    const bare = parseAgyApprovalOptions(["> 1. Yes, trust this folder", "  2. No, exit"], { questionLine: "Trust this folder?" });
+    expect(bare.highlightedOption).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false });
+
+    // A question that bundles more than workspace trust, or trusts something else: a plain "Yes" is read-only.
+    for (const questionLine of ["Do you trust this folder and enable its MCP servers?", "Do you trust this MCP server?"]) {
+      const bundled = parseClaudeApprovalOptions(["❯ 1. Yes", "  2. No"], { questionLine });
+      expect(bundled.highlightedOption, questionLine).toMatchObject({ scope: "persistent", readOnly: true });
+      expect(bundled.highlightedOption?.workspaceTrust, questionLine).toBeUndefined();
+    }
+
+    for (const label of ["Yes, I trust this folder", "Yes, trust this MCP server and its tools", "Trust this workspace"]) {
+      for (const parse of [parseClaudeApprovalOptions, parseCodexApprovalOptions, parseAgyApprovalOptions, parsePiApprovalOptions]) {
+        const cursor = parse === parseCodexApprovalOptions ? "›" : "❯";
+        const parsed = parse([`${cursor} 1. ${label}`, "  2. No"], { questionLine: "Do you want to proceed?" });
+        expect(parsed.options[0]?.scope, label).not.toBe("once");
+        expect(parsed.options[0]?.readOnly, label).toBe(true);
+        expect(parsed.options[0]?.workspaceTrust, label).toBeUndefined();
+      }
+    }
+  });
+
+  it("accepts one-time labels with extra words and rejects mode-changing or session grants", () => {
+    const claude = parseClaudeApprovalOptions([
+      "  1. Yes, clear context and auto-accept edits (shift+tab)",
+      "  2. Yes, and auto-accept edits",
+      "❯ 3. Yes, and manually approve edits",
+      "  4. Yes, and bypass permissions",
+      "  5. No, keep planning",
+    ]);
+    expect(claude.options.map((o) => [o.label, o.scope])).toEqual([
+      ["Yes, clear context and auto-accept edits (shift+tab)", "persistent"],
+      ["Yes, and auto-accept edits", "persistent"],
+      ["Yes, and manually approve edits", "once"],
+      ["Yes, and bypass permissions", "persistent"],
+      ["No, keep planning", "deny"],
+    ]);
+
+    const codex = parseCodexApprovalOptions([
+      "› 1. Yes, just this once (y)",
+      "  2. Yes, and allow this host for this conversation (a)",
+      "  3. Yes, allow Codex to work in this folder without asking for approval",
+      "  4. Yes, and don't ask again for this command (a)",
+      "  5. No, and tell Codex what to do differently (esc)",
+    ]);
+    expect(codex.options.map((o) => [o.label, o.scope])).toEqual([
+      ["Yes, just this once (y)", "once"],
+      ["Yes, and allow this host for this conversation (a)", "session"],
+      ["Yes, allow Codex to work in this folder without asking for approval", "persistent"],
+      ["Yes, and don't ask again for this command (a)", "persistent"],
+      ["No, and tell Codex what to do differently (esc)", "deny"],
+    ]);
+  });
+
+  it("joins a wrapped numbered label's continuation lines before classifying it", () => {
+    const claude = parseClaudeApprovalOptions([
+      "  1. Yes",
+      "❯ 2. Yes, allow this command",
+      "     for the rest of this session",
+      "  3. No",
+      "Esc to cancel",
+    ]);
+    expect(claude.highlightedOption).toMatchObject({
+      index: 2,
+      label: "Yes, allow this command for the rest of this session",
+      scope: "session",
+      readOnly: true,
+    });
+    expect(claude.options.map((o) => o.label)).toEqual(["Yes", "Yes, allow this command for the rest of this session", "No"]);
+
+    const codex = parseCodexApprovalOptions(["› 1. Yes, proceed and", "     don't ask again for `cargo test`", "  2. No (esc)"]);
+    expect(codex.highlightedOption).toMatchObject({ scope: "persistent", readOnly: true });
+
+    // A blank line or a footer ends the label.
+    const separated = parseClaudeApprovalOptions(["❯ 1. Yes", "  2. No", "", "  for the rest of this session"]);
+    expect(separated.highlightedOption).toMatchObject({ label: "Yes", scope: "once" });
+  });
+
+  it("fails closed on an unnumbered highlighted option followed by an unrecognised line (possible wrap)", () => {
+    const parsed = parseAgyApprovalOptions(["> Yes, allow this command", "  for the rest of this session", "  No, exit"]);
+    expect(parsed.highlightedOption).toMatchObject({ label: "Yes, allow this command", scope: null, readOnly: true, keySequence: null });
   });
 });
