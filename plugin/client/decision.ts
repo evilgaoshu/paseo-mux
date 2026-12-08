@@ -6,7 +6,9 @@ import type { DerivedPalette, ThemeColors } from "./ui/theme-colors.js";
 /** Pure presentation helpers for `DecisionRow` (no React, no React Native). */
 
 export const COLLAPSED_TITLE_LINES = 4;
+export const COLLAPSED_OPTION_LINES = 2;
 const LONG_TITLE_CHARS = 140;
+const LONG_OPTION_CHARS = 80;
 
 export interface DecisionPresentation {
   readonly tone: StatusTone;
@@ -64,12 +66,26 @@ export function formatDecisionTime(
   return timestamp instanceof Date ? clockTextMs(timestamp.getTime(), nowMs, timeZone) : null;
 }
 
-/** Heuristic for showing the expand/collapse affordance on long or multi-line approval titles. */
-export function isLongDecisionTitle(title: string): boolean {
-  if (title.length > LONG_TITLE_CHARS) return true;
+function isLongText(text: string, maxChars: number, maxLines: number): boolean {
+  if (text.length > maxChars) return true;
   let newlines = 0;
-  for (let i = 0; i < title.length; i++) {
-    if (title.charCodeAt(i) === 10 && ++newlines >= COLLAPSED_TITLE_LINES) return true;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10 && ++newlines >= maxLines) return true;
   }
   return false;
+}
+
+/** Heuristic for showing the expand/collapse affordance on long or multi-line approval titles. */
+export function isLongDecisionTitle(title: string): boolean {
+  return isLongText(title, LONG_TITLE_CHARS, COLLAPSED_TITLE_LINES);
+}
+
+/** Heuristic for showing the expand/collapse affordance on long or multi-line decision option labels. */
+export function isLongDecisionOption(optionText: string | null | undefined): boolean {
+  return !!optionText && isLongText(optionText, LONG_OPTION_CHARS, COLLAPSED_OPTION_LINES);
+}
+
+/** True when either the request title or the formatted option label may truncate while collapsed. */
+export function isLongDecisionContent(title: string, optionText?: string | null): boolean {
+  return isLongDecisionTitle(title) || isLongDecisionOption(optionText);
 }
