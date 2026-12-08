@@ -62,6 +62,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const PROMPT_REQUEST_TIMEOUT_MS = 15000;
 const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
+/** Default TTL (ms) for caching `HerdrCoreClient` snapshots and serving `pane.process_info({ cached: true })`. */
+export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
 const DEFAULT_SPACE_ID = "default";
 const DEFAULT_TAB_ID = "main";
 const DEFAULT_ATTACH_COLS = 200;
@@ -162,9 +164,22 @@ export interface HerdrCoreClientOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** Injectable TTY resolver for Linux `/proc/<pid>/fd/0` lookup (for deterministic tests). */
   resolveTty?: (pid: number) => Promise<string | null>;
+  /** TTL in ms for caching `buildSnapshot()` results (default 1200ms; `0` disables caching). */
+  snapshotCacheTtlMs?: number;
+  /** Clock in ms (for tests). Defaults to `Date.now`. */
+  now?: () => number;
   /** Subscription reconnect timing overrides (for tests). */
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+}
+
+interface HerdrCoreSnapshot {
+  panes: PaneInfo[];
+  agents: AgentInfo[];
+  whereLabels: { spaces: Map<string, string>; tabs: Map<string, string> };
+  terminalsByPaneId: Map<string, HcTerminal>;
+  processByPaneId: Map<string, PaneProcessInfo>;
+  fetchedAt: number;
 }
 
 export interface HerdrCoreStatusInfo {
@@ -266,6 +281,25 @@ async function defaultResolveTty(pid: number): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new BackendError("aborted", "herdr-core request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** Normalize `herdr-core` OSC 7501 `status.app` names to canonical the backend/paseo-mux agent kinds. */
@@ -439,6 +473,8 @@ export class HerdrCoreClient implements PaneBackend {
   readonly bin: string;
   private readonly sessionResolveOpts: HcSessionResolveOptions;
   private readonly resolveTty: (pid: number) => Promise<string | null>;
+  private readonly snapshotCacheTtlMs: number;
+  private readonly now: () => number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
   private readonly revisionByAddr = new Map<string, number>();
@@ -446,6 +482,12 @@ export class HerdrCoreClient implements PaneBackend {
   private disposed = false;
   private readonly disposeController = new AbortController();
   private readonly activeSubscriptions = new Set<() => void>();
+  private readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
+  private snapshotCache: HerdrCoreSnapshot | null = null;
+  private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
+  private spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
+  private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
+  private snapshotGeneration = 0;
 
   constructor(options: HerdrCoreClientOptions = {}) {
     const env = options.env ?? process.env;
@@ -466,6 +508,8 @@ export class HerdrCoreClient implements PaneBackend {
       session: options.session,
     };
     this.resolveTty = options.resolveTty ?? defaultResolveTty;
+    this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS);
+    this.now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
   }
@@ -483,6 +527,59 @@ export class HerdrCoreClient implements PaneBackend {
       close();
     }
     this.activeSubscriptions.clear();
+    // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
+    this.invalidateSnapshotCache();
+    this.lastTtyByAddr.clear();
+  }
+
+  private invalidateSnapshotCache(): void {
+    this.snapshotGeneration++;
+    this.snapshotCache = null;
+    this.snapshotInFlight = null;
+    this.spacesCache = null;
+    this.spacesInFlight = null;
+  }
+
+  private freshSnapshotCache(): HerdrCoreSnapshot | null {
+    if (this.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
+    const age = this.now() - this.snapshotCache.fetchedAt;
+    return age >= 0 && age < this.snapshotCacheTtlMs ? this.snapshotCache : null;
+  }
+
+  /**
+   * Resolve a local terminal's TTY while preserving the last known TTY for the same `(address, pid)`
+   * if `/proc/<pid>/fd/0` readlink transiently fails on Linux. Remote terminals never touch local `/proc`.
+   */
+  private async resolveTerminalTty(term: HcTerminal, requestedAddr?: string): Promise<string | null> {
+    const addr = requestedAddr ?? term.address;
+    const isRemote = addr.includes("/") || isRemoteHcAddress(term.address);
+    if (isRemote || typeof term.pid !== "number" || term.pid <= 0) return null;
+    const key = term.address || addr;
+    const resolved = await this.resolveTty(term.pid).catch(() => null);
+    const trimmed = resolved?.trim() || null;
+    if (trimmed) {
+      this.lastTtyByAddr.set(key, { pid: term.pid, tty: trimmed });
+      return trimmed;
+    }
+    const prev = this.lastTtyByAddr.get(key);
+    if (prev && prev.pid === term.pid) return prev.tty;
+    if (prev) this.lastTtyByAddr.delete(key);
+    return null;
+  }
+
+  private async processInfoFromSnapshot(
+    snap: HerdrCoreSnapshot,
+    nsPaneId: string,
+    addr: string,
+  ): Promise<PaneProcessInfo | null> {
+    const cachedInfo = snap.processByPaneId.get(nsPaneId);
+    if (cachedInfo) return cachedInfo;
+    const term = snap.terminalsByPaneId.get(nsPaneId);
+    if (!term) return null;
+    const tty = await this.resolveTerminalTty(term, addr);
+    const info = buildProcessInfo(term, tty);
+    snap.processByPaneId.set(nsPaneId, info);
+    return info;
   }
 
   /** Probe `herdr-core` daemon availability, version, and live terminal count. */
@@ -616,6 +713,7 @@ export class HerdrCoreClient implements PaneBackend {
     const fullTabId = toHcTabId(spaceId, tabId);
     const paneId = toHcPaneId(term.address);
     const cwd = term.cwd ?? params.cwd ?? null;
+    this.invalidateSnapshotCache();
     return {
       type: "workspace_created",
       workspace: { workspace_id: wsId },
@@ -641,6 +739,7 @@ export class HerdrCoreClient implements PaneBackend {
         () => undefined,
       );
     }
+    this.invalidateSnapshotCache();
     return { type: "ok" };
   }
 
@@ -711,6 +810,7 @@ export class HerdrCoreClient implements PaneBackend {
     const fullTabId = toHcTabId(spaceId, tabRawId);
     const paneId = toHcPaneId(term.address);
     const cwd = term.cwd ?? params.cwd ?? null;
+    this.invalidateSnapshotCache();
     return {
       type: "tab_created",
       tab: { tab_id: fullTabId, workspace_id: wsId },
@@ -739,6 +839,7 @@ export class HerdrCoreClient implements PaneBackend {
         () => undefined,
       );
     }
+    this.invalidateSnapshotCache();
     return { type: "ok" };
   }
 
@@ -747,17 +848,35 @@ export class HerdrCoreClient implements PaneBackend {
     return { type: "pane_list", panes };
   }
 
-  async paneProcessInfo(paneId: string, options: RequestOptions = {}): Promise<PaneProcessInfoResult> {
+  /**
+   * Live by default (`terminal.get`) so validation, restart, and launch checks never see stale PIDs.
+   * With `cached = true` (overview reads and cross-backend dedup), serves from the recent
+   * `buildSnapshot()` cache keyed by host-qualified `pane_id`, avoiding per-pane UDS connections.
+   */
+  async paneProcessInfo(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessInfoResult> {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    const nsPaneId = toHcPaneId(addr);
+    if (cached && this.snapshotCacheTtlMs > 0) {
+      const fresh = this.freshSnapshotCache();
+      if (fresh) {
+        const hit = await this.processInfoFromSnapshot(fresh, nsPaneId, addr);
+        if (hit) return { type: "pane_process_info", process_info: hit };
+      } else {
+        const hadInFlight = this.snapshotInFlight !== null;
+        const snap = await this.buildSnapshot(options, false);
+        const hit = await this.processInfoFromSnapshot(snap, nsPaneId, addr);
+        if (hit) return { type: "pane_process_info", process_info: hit };
+        if (!hadInFlight) throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+      }
+    }
     const term = (await this.rpcCall(
       "terminal.get",
       { terminal: addr },
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     )) as HcTerminal;
-    const isRemote = addr.includes("/") || isRemoteHcAddress(term.address);
-    const tty = !isRemote && typeof term.pid === "number" ? await this.resolveTty(term.pid) : null;
+    const tty = await this.resolveTerminalTty(term, addr);
     return { type: "pane_process_info", process_info: buildProcessInfo(term, tty) };
   }
 
@@ -795,6 +914,7 @@ export class HerdrCoreClient implements PaneBackend {
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     );
+    this.invalidateSnapshotCache();
     return { type: "ok" };
   }
 
@@ -809,10 +929,12 @@ export class HerdrCoreClient implements PaneBackend {
     if (!text) return { type: "ok" };
     if (bracketed) {
       await this.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      this.invalidateSnapshotCache();
       return { type: "ok" };
     }
     const keys = [...text].map((ch) => (ch === " " ? "space" : ch === "\n" ? "enter" : ch));
     await this.rpcCall("terminal.keys", { terminal: addr, keys }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+    this.invalidateSnapshotCache();
     return { type: "ok" };
   }
 
@@ -981,13 +1103,13 @@ export class HerdrCoreClient implements PaneBackend {
     });
   }
 
-  async agentList(options: RequestOptions = {}): Promise<AgentListResult> {
-    const { agents } = await this.buildSnapshot(options);
+  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+    const { agents } = await this.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agents } = await this.buildSnapshot(options);
+    const { agents } = await this.buildSnapshot(options, true);
     const addr = parseHcPaneId(target);
     const nsTarget = addr ? toHcPaneId(addr) : target;
     const found = agents.find(
@@ -1006,6 +1128,7 @@ export class HerdrCoreClient implements PaneBackend {
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     );
+    this.invalidateSnapshotCache();
     return { type: "agent_info", agent: { ...agent, name, revision: agent.revision + 1 } };
   }
 
@@ -1071,6 +1194,7 @@ export class HerdrCoreClient implements PaneBackend {
       );
 
       this.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: Date.now() });
+      this.invalidateSnapshotCache();
       const paneId = toHcPaneId(addr);
       const agent: AgentInfo = {
         terminal_id: paneId,
@@ -1129,6 +1253,7 @@ export class HerdrCoreClient implements PaneBackend {
         startedAt: Date.now(),
       });
     }
+    this.invalidateSnapshotCache();
     const agent: AgentInfo = mapped.agent ?? {
       terminal_id: toHcPaneId(term.address),
       name: params.name ?? term.name ?? null,
@@ -1181,6 +1306,7 @@ export class HerdrCoreClient implements PaneBackend {
       PROMPT_REQUEST_TIMEOUT_MS,
       options.signal,
     )) as { turn?: number; started?: boolean | null };
+    this.invalidateSnapshotCache();
 
     const turn = typeof sendResult?.turn === "number" ? sendResult.turn : agent.state_change_seq + 1;
     return {
@@ -1370,6 +1496,7 @@ export class HerdrCoreClient implements PaneBackend {
               }
               if (msg.method === "heartbeat") continue;
               if (msg.method === "missed") {
+                self.invalidateSnapshotCache();
                 const snapTerms = (msg.params?.terminals as HcTerminal[] | undefined) ?? [];
                 knownTerminals.clear();
                 for (const t of snapTerms) {
@@ -1420,6 +1547,7 @@ export class HerdrCoreClient implements PaneBackend {
       (typeof params.address === "string" ? params.address : undefined);
 
     if (!addr) return [];
+    this.invalidateSnapshotCache();
     const prev = knownTerminals.get(addr);
 
     if (kind === "finished" || kind === "removed" || kind === "lost") {
@@ -1507,21 +1635,59 @@ export class HerdrCoreClient implements PaneBackend {
     return events;
   }
 
-  private async buildSnapshot(
-    options: RequestOptions,
-  ): Promise<{
-    panes: PaneInfo[];
-    agents: AgentInfo[];
-    whereLabels: { spaces: Map<string, string>; tabs: Map<string, string> };
-  }> {
+  private async buildSnapshot(options: RequestOptions, force = false): Promise<HerdrCoreSnapshot> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "herdr-core request aborted");
+    }
+    if (!force) {
+      const fresh = this.freshSnapshotCache();
+      if (fresh) return fresh;
+
+      if (this.snapshotInFlight) {
+        return raceAbort(this.snapshotInFlight, options.signal);
+      }
+      const generation = this.snapshotGeneration;
+      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
+      const created = this.captureSnapshot({})
+        .then((snap) => {
+          if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
+            this.snapshotCache = snap;
+          }
+          return snap;
+        })
+        .finally(() => {
+          if (this.snapshotInFlight === created) {
+            this.snapshotInFlight = null;
+          }
+        });
+      created.catch(() => undefined);
+      this.snapshotInFlight = created;
+      return raceAbort(created, options.signal);
+    }
+
+    const generation = this.snapshotGeneration;
+    const snap = await this.captureSnapshot(options);
+    if (this.snapshotCacheTtlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
+      this.snapshotCache = snap;
+    }
+    return snap;
+  }
+
+  private async captureSnapshot(options: RequestOptions): Promise<HerdrCoreSnapshot> {
     const terminals = await this.fetchLiveTerminals(options);
+    const liveAddrs = new Set(terminals.map((t) => t.address));
+    for (const key of this.lastTtyByAddr.keys()) {
+      if (!liveAddrs.has(key)) this.lastTtyByAddr.delete(key);
+    }
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const spaces = new Map<string, string>();
     const tabs = new Map<string, string>();
+    const terminalsByPaneId = new Map<string, HcTerminal>();
     for (const term of terminals) {
       const mapped = await this.mapTerminal(term);
       panes.push(mapped.pane);
+      terminalsByPaneId.set(mapped.pane.pane_id, term);
       if (mapped.agent) agents.push(mapped.agent);
       const parsedWhere = parseHcWhereLabel(term.labels?.where);
       const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -1532,7 +1698,14 @@ export class HerdrCoreClient implements PaneBackend {
         tabs.set(mapped.pane.tab_id, parsedWhere.tabLabel);
       }
     }
-    return { panes, agents, whereLabels: { spaces, tabs } };
+    return {
+      panes,
+      agents,
+      whereLabels: { spaces, tabs },
+      terminalsByPaneId,
+      processByPaneId: new Map(),
+      fetchedAt: this.now(),
+    };
   }
 
   private async mapTerminal(term: HcTerminal): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
@@ -1674,18 +1847,40 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   private async fetchSpaces(options: RequestOptions): Promise<HcSpaceDoc[]> {
-    try {
-      const res = (await this.rpcCall(
-        "doc.get",
-        { name: "mux-app" },
-        DEFAULT_REQUEST_TIMEOUT_MS,
-        options.signal,
-      )) as { value?: { spaces?: HcSpaceDoc[] } | null };
-      const spaces = res?.value?.spaces;
-      return Array.isArray(spaces) ? spaces : [];
-    } catch {
-      return [];
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "herdr-core request aborted");
     }
+    if (this.snapshotCacheTtlMs > 0 && this.spacesCache) {
+      const age = this.now() - this.spacesCache.fetchedAt;
+      if (age >= 0 && age < this.snapshotCacheTtlMs) return this.spacesCache.spaces;
+    }
+    if (this.spacesInFlight) {
+      return raceAbort(this.spacesInFlight, options.signal);
+    }
+    const generation = this.snapshotGeneration;
+    const created = (async (): Promise<HcSpaceDoc[]> => {
+      try {
+        const res = (await this.rpcCall(
+          "doc.get",
+          { name: "mux-app" },
+          DEFAULT_REQUEST_TIMEOUT_MS,
+        )) as { value?: { spaces?: HcSpaceDoc[] } | null };
+        const spaces = Array.isArray(res?.value?.spaces) ? res.value.spaces : [];
+        if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
+          this.spacesCache = { spaces, fetchedAt: this.now() };
+        }
+        return spaces;
+      } catch {
+        return [];
+      }
+    })().finally(() => {
+      if (this.spacesInFlight === created) {
+        this.spacesInFlight = null;
+      }
+    });
+    created.catch(() => undefined);
+    this.spacesInFlight = created;
+    return raceAbort(created, options.signal);
   }
 
   private rpcCall(
