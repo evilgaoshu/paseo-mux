@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { Platform } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { StatusTone } from "../helpers.js";
 import { derivePalette, type DerivedPalette } from "./theme-colors.js";
@@ -15,6 +16,13 @@ export const HIT = 44;
 const MAX_WIDTH = 880;
 
 const paletteCache = new WeakMap<Theme["colors"], DerivedPalette>();
+
+export function monoFontFamily(): string {
+  if (typeof Platform?.select === "function") {
+    return Platform.select({ ios: "Menlo", default: "monospace" }) ?? "monospace";
+  }
+  return Platform?.OS === "ios" ? "Menlo" : "monospace";
+}
 
 export function paletteFor(theme: Theme): DerivedPalette {
   const cached = paletteCache.get(theme.colors);
@@ -82,7 +90,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       strong: { color: c.foreground, fontSize: 14, fontWeight: "600" as const },
       muted: { color: c.foregroundMuted, fontSize: 13 },
       small: { color: c.foregroundMuted, fontSize: 12 },
-      mono: { color: c.foreground, fontSize: 12, fontFamily: "monospace" },
+      mono: { color: c.foreground, fontSize: 12, fontFamily: monoFontFamily() },
       danger: { color: p.statusDanger, fontSize: 13 },
       warning: { color: p.statusWarning, fontSize: 13 },
 
@@ -96,11 +104,18 @@ export function useStyles(theme: Theme, compact: boolean) {
       // Header
       header: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
       backendsLink: { alignSelf: "flex-start" as const, justifyContent: "center" as const, minHeight: compact ? HIT : 28, borderRadius: RADIUS.pill },
-      search: {
+      searchBox: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
         backgroundColor: c.surface1,
         borderColor: p.borderControl,
         borderWidth: 1,
         borderRadius: RADIUS.md,
+        minHeight: compact ? HIT : 38,
+      },
+      search: {
+        flex: 1,
+        minWidth: 0,
         paddingHorizontal: SPACE.md,
         minHeight: compact ? HIT : 38,
         color: c.foreground,
