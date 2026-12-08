@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -18,7 +18,7 @@ import { agyAdapter, agyResumeArgs, openAgyTranscript } from "../server/harness/
 let tempDir: string;
 
 beforeEach(async () => {
-  tempDir = await mkdtemp(join(tmpdir(), "agy-paths-test-"));
+  tempDir = await realpath(await mkdtemp(join(tmpdir(), "agy-paths-test-")));
 });
 
 afterEach(async () => {
