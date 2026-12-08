@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
@@ -96,7 +96,11 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
 
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
-  const status = backendSummary(data?.connection, data?.backends);
+  const status = backendSummary(data?.connection, data?.backends, {
+    error: query.error,
+    lastUpdatedAt: query.dataUpdatedAt,
+    nowMs: nowMs - skew,
+  });
   const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
@@ -112,7 +116,19 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={refresh}
+          tintColor={theme.colors.foregroundMuted}
+          colors={[theme.colors.accent]}
+        />
+      }
+    >
       <View style={styles.stackTight}>
         <View style={styles.header}>
           <Text style={[styles.h1, styles.grow]} accessibilityRole="header">Mux</Text>
@@ -130,7 +146,17 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
         </Pressable>
       </View>
 
-      {query.error ? <Banner tone="danger" title="Couldn't load Mux" styles={styles} theme={theme}>{errorMessage(query.error)}</Banner> : null}
+      {query.error ? (
+        <Banner
+          tone="danger"
+          title="Couldn't load Mux"
+          styles={styles}
+          theme={theme}
+          action={<Button label={refreshing ? "Retrying…" : "Retry"} disabled={refreshing} onPress={refresh} styles={styles} />}
+        >
+          {errorMessage(query.error)}
+        </Banner>
+      ) : null}
       {data && !connected && data.connection.status === "unavailable" ? (
         <Banner tone="danger" title="No terminal backend is reachable" styles={styles} theme={theme}
           action={<Button label="Backends" onPress={() => setSheet({ kind: "backends" })} styles={styles} />}>

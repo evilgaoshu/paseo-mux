@@ -1,7 +1,8 @@
 import { STATE_DIR_NAME } from "../shared/persisted-names.js";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { access, constants, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, constants, lstat, mkdir, open, readdir, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import type { HarnessHostContext, QuotaGroup, QuotaSnapshot, QuotaWindow } from "./harness/types.js";
@@ -18,9 +19,13 @@ export type AgyExecFn = (
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const MAX_QUOTA_FILE_BYTES = 128 * 1024;
-const MAX_ROLLOUT_TAIL_BYTES = 256 * 1024;
+export const MAX_ROLLOUT_TAIL_BYTES = 256 * 1024;
 const CODEX_SCAN_TTL_MS = 10_000;
 const AGY_USAGE_TIMEOUT_MS = 20_000;
+const SAFE_OPEN_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_NOFOLLOW ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
 
 function expandTilde(value: string, home: string): string {
   if (value === "~") return home;
@@ -134,17 +139,76 @@ function pruneSnapshot(raw: QuotaSnapshot | null, nowMs: number): QuotaSnapshot 
   };
 }
 
-/** Symlink-safe JSON read (`lstat().isFile()` + bounded byte size). Returns null on any error or symlink. */
+/**
+ * Symlink- and FIFO-safe bounded JSON read (`O_NOFOLLOW | O_NONBLOCK`, `fstat().isFile()`, bounded byte size).
+ * Returns null on any error, symlink, non-regular file, or oversized payload.
+ */
 async function readSafeJsonFile(filePath: string): Promise<Record<string, unknown> | null> {
+  let handle: FileHandle;
   try {
-    const stat = await lstat(filePath);
+    handle = await open(filePath, SAFE_OPEN_FLAGS);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = await handle.stat();
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_QUOTA_FILE_BYTES) return null;
-    const parsed: unknown = JSON.parse(await readFile(filePath, "utf8"));
+    const buf = Buffer.alloc(stat.size);
+    let totalRead = 0;
+    while (totalRead < stat.size) {
+      const { bytesRead } = await handle.read(buf, totalRead, stat.size - totalRead, totalRead);
+      if (!bytesRead) break;
+      totalRead += bytesRead;
+    }
+    if (totalRead === 0) return null;
+    const parsed: unknown = JSON.parse(buf.subarray(0, totalRead).toString("utf8"));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
   } catch {
     return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Symlink- and FIFO-safe positioned tail read (`O_NOFOLLOW | O_NONBLOCK`, `fstat().isFile()`).
+ * Allocates and reads at most the last `maxBytes` bytes via `handle.read()`. When seeking past offset 0,
+ * discards the leading partial line up to the first newline so decoding begins on a clean line/UTF-8 boundary.
+ */
+async function readSafeFileTail(filePath: string, maxBytes: number): Promise<string | null> {
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, SAFE_OPEN_FLAGS);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size === 0) return null;
+    // One extra leading byte when seeking: if it is a newline, the window starts on a whole line that must be kept.
+    const start = Math.max(0, stat.size - maxBytes - 1);
+    const toRead = stat.size - start;
+    const buf = Buffer.alloc(toRead);
+    let totalRead = 0;
+    while (totalRead < toRead) {
+      const { bytesRead } = await handle.read(buf, totalRead, toRead - totalRead, start + totalRead);
+      if (!bytesRead) break;
+      totalRead += bytesRead;
+    }
+    if (totalRead === 0) return null;
+    let slice = buf.subarray(0, totalRead);
+    if (start > 0) {
+      const firstNl = slice.indexOf(0x0a);
+      if (firstNl < 0) return null;
+      slice = slice.subarray(firstNl + 1);
+    }
+    return slice.toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -600,14 +664,8 @@ export async function readCodexLatestQuota(
     return pruneSnapshot(cached.quota, nowMs);
   }
 
-  let quota: QuotaSnapshot | null = null;
-  try {
-    const raw = await readFile(newest.path, "utf8");
-    const slice = raw.length > MAX_ROLLOUT_TAIL_BYTES ? raw.slice(-MAX_ROLLOUT_TAIL_BYTES) : raw;
-    quota = extractCodexQuotaFromLines(slice.split("\n"), nowMs);
-  } catch {
-    quota = null;
-  }
+  const tail = await readSafeFileTail(newest.path, MAX_ROLLOUT_TAIL_BYTES);
+  const quota = tail !== null ? extractCodexQuotaFromLines(tail.split("\n"), nowMs) : null;
   codexScanCache.set(sessionsDir, { checkedAt: nowMs, filePath: newest.path, mtimeMs: newest.mtimeMs, quota });
   return pruneSnapshot(quota, nowMs);
 }
