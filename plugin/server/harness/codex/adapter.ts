@@ -4,7 +4,7 @@ import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
-import { readCodexLatestQuota } from "../../quota.js";
+import { readCodexLatestQuota } from "./quota.js";
 import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { listCodexCommands } from "./commands.js";
