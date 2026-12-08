@@ -1,0 +1,181 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  PaneListResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+  PingResultSchema,
+  TabCreatedResultSchema,
+  TabListResultSchema,
+  WorkspaceCreatedResultSchema,
+  WorkspaceListResultSchema,
+} from "../server/backend/protocol.js";
+import { createTmuxClient } from "../server/tmux/client.js";
+
+const execFileAsync = promisify(execFile);
+
+async function waitForOutput(
+  read: () => Promise<string>,
+  needle: string,
+  timeoutMs = 8000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    last = await read();
+    if (last.includes(needle)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return last;
+}
+
+describe("TmuxClient real tmux integration smoke", () => {
+  let smokeRoot: string;
+  let tmuxTmpDir: string;
+  let workDir: string;
+  let prevTmuxTmpDir: string | undefined;
+  let prevTmux: string | undefined;
+
+  beforeAll(async () => {
+    smokeRoot = await realpath(await mkdtemp(join(tmpdir(), "paseo-tmux-smoke-")));
+    tmuxTmpDir = await realpath(await mkdtemp(join(smokeRoot, "sock-")));
+    workDir = await realpath(await mkdtemp(join(smokeRoot, "work-")));
+
+    prevTmuxTmpDir = process.env.TMUX_TMPDIR;
+    prevTmux = process.env.TMUX;
+    process.env.TMUX_TMPDIR = tmuxTmpDir;
+    delete process.env.TMUX;
+  });
+
+  afterAll(async () => {
+    try {
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+      delete cleanEnv.TMUX;
+      await execFileAsync("tmux", ["kill-server"], {
+        env: cleanEnv,
+        timeout: 5000,
+      });
+    } catch {
+      // Server may already be stopped when the last session closed.
+    }
+
+    if (prevTmuxTmpDir === undefined) delete process.env.TMUX_TMPDIR;
+    else process.env.TMUX_TMPDIR = prevTmuxTmpDir;
+
+    if (prevTmux === undefined) delete process.env.TMUX;
+    else process.env.TMUX = prevTmux;
+
+    if (smokeRoot) {
+      await rm(smokeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("exercises workspace/tab/pane lifecycle, text/key/bracketed I/O, process inspection, and observer against real tmux", async () => {
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+    });
+
+    // 1. Installed with no running server yet
+    const initialStatus = await client.tmuxStatus();
+    expect(initialStatus.installed).toBe(true);
+    expect(initialStatus.running).toBe(false);
+    expect(initialStatus.sessions).toBe(0);
+    expect(initialStatus.version).toBeTruthy();
+
+    const ping = PingResultSchema.parse(await client.ping());
+    expect(ping.type).toBe("pong");
+    expect(ping.capabilities).toMatchObject({ backend: "tmux", running: false, sessions: 0 });
+    expect((await client.listPanes()).panes).toEqual([]);
+    expect((await client.agentList()).agents).toEqual([]);
+
+    // 2. Create workspace (real tmux new-session)
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "smoke" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const rootPaneId = createdWs.root_pane.pane_id;
+    expect(workspaceId).toMatch(/^tmux:ws:\$\d+$/);
+    expect(rootPaneId).toMatch(/^tmux:%\d+$/);
+
+    const runningStatus = await client.tmuxStatus();
+    expect(runningStatus).toMatchObject({ installed: true, running: true, sessions: 1 });
+
+    const workspaces = WorkspaceListResultSchema.parse(await client.listWorkspaces());
+    expect(workspaces.workspaces).toHaveLength(1);
+    expect(workspaces.workspaces[0]).toMatchObject({
+      workspace_id: workspaceId,
+      label: "smoke",
+      pane_count: 1,
+      tab_count: 1,
+    });
+
+    // 3. Create second tab (real tmux new-window)
+    const createdTab = TabCreatedResultSchema.parse(
+      await client.createTab({ workspaceId, cwd: workDir, label: "second" }),
+    );
+    const secondTabId = createdTab.tab.tab_id;
+    expect(secondTabId).toMatch(/^tmux:tab:@\d+$/);
+
+    const tabs = TabListResultSchema.parse(await client.listTabs());
+    expect(tabs.tabs).toHaveLength(2);
+
+    const panes = PaneListResultSchema.parse(await client.listPanes());
+    expect(panes.panes).toHaveLength(2);
+    expect(panes.panes.map((p) => p.pane_id)).toContain(rootPaneId);
+
+    // 4. Send literal text + Enter key and read output via capture-pane
+    await client.sendText(rootPaneId, "printf '%s%s\\n' PASEO_TMUX_ SMOKE_OK", {}, false);
+    await client.paneSendKeys(rootPaneId, ["Enter"]);
+
+    const literalOut = await waitForOutput(async () => {
+      const read = PaneReadResultSchema.parse(
+        await client.readPane(rootPaneId, { source: "recent", lines: 50 }),
+      );
+      return read.read.text;
+    }, "PASEO_TMUX_SMOKE_OK");
+    expect(literalOut).toContain("PASEO_TMUX_SMOKE_OK");
+
+    // 5. Send bracketed paste (set-buffer + paste-buffer -p -d) + Enter and verify execution
+    await client.sendText(rootPaneId, "printf '%s%s\\n' PASEO_BRACKET_ PASTE_OK", {}, true);
+    await client.paneSendKeys(rootPaneId, ["Enter"]);
+
+    const bracketedOut = await waitForOutput(async () => {
+      const read = PaneReadResultSchema.parse(
+        await client.readPane(rootPaneId, { source: "recent", lines: 50 }),
+      );
+      return read.read.text;
+    }, "PASEO_BRACKET_PASTE_OK");
+    expect(bracketedOut).toContain("PASEO_BRACKET_PASTE_OK");
+
+    // 6. Real OS process inspection for the live tmux pane
+    const procResult = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    expect(procResult.process_info.pane_id).toBe(rootPaneId);
+    expect(procResult.process_info.shell_pid).toBeGreaterThan(0);
+    expect(procResult.process_info.foreground_processes.length).toBeGreaterThan(0);
+
+    // 7. Observer subscription emits observer.connected against real tmux
+    const sub = client.subscribe([{ type: "pane.updated" }], { pollMs: 100 });
+    try {
+      const iter = sub[Symbol.asyncIterator]();
+      const first = await iter.next();
+      expect(first.done).toBe(false);
+      expect(first.value?.event).toBe("observer.connected");
+    } finally {
+      sub.close();
+    }
+
+    // 8. Close tab and workspace cleanly
+    await client.closeTab(secondTabId);
+    expect((await client.listTabs()).tabs).toHaveLength(1);
+
+    await client.closeWorkspace(workspaceId);
+    const finalStatus = await client.tmuxStatus();
+    expect(finalStatus).toMatchObject({ installed: true, running: false, sessions: 0 });
+  }, 20_000);
+});
