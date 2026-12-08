@@ -86,7 +86,7 @@ npm run typecheck   # server + client tsconfigs
 npm test            # vitest
 ```
 
-CI runs both on Node 22 and 24. To try a working copy: `paseo plugin install /abs/path/to/plugin`, install the Pi companion from the Mux screen if you use Pi, then watch `paseo plugin logs paseo-mux`.
+CI runs both on Node 22 and 24; `plugin/package.json` requires Node `^22.13.0 || >=24.3.0`, the floor set by react-native 0.86 and metro. To try a working copy: `paseo plugin install /abs/path/to/plugin`, install the Pi companion from the Mux screen if you use Pi, then watch `paseo plugin logs paseo-mux`.
 
 ## Conventions
 

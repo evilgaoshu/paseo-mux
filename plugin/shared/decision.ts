@@ -5,6 +5,30 @@ export const DECISION_PLUGIN_ID = "paseo-mux";
 export const DECISION_ROW_KIND = "mux-decision";
 export const DECISION_ROW_VERSION = 1;
 
+export const ApprovalOptionScopeSchema = z.enum(["once", "session", "persistent", "deny"]);
+export type ApprovalOptionScope = z.infer<typeof ApprovalOptionScopeSchema>;
+
+export interface ApprovalOptionDescriptor {
+  /** 1-based option index as shown in the TUI (or sequential 1-based order for unnumbered lists). */
+  index: number;
+  /** Classified authorization scope, or `null` when unrecognized (fail-closed -> read-only). */
+  scope: ApprovalOptionScope | null;
+  /** Option label with cursor glyph and leading index stripped. */
+  label: string;
+  /** Harness-specific key sequence to select this option, or `null` when unrecognized/unmappable. */
+  keySequence: readonly string[] | null;
+  /** True when the harness selection cursor uniquely highlights this option. */
+  highlighted: boolean;
+  /** True when the option is read-only on mobile (always true for unrecognized options and Stage 1 session/persistent scopes). */
+  readOnly: boolean;
+  /**
+   * The affirmative answer of a workspace-trust dialog ("Do you trust the files in this folder?").
+   * Trusting a folder is saved for good, so its scope is `"persistent"`; it is the one persistent option
+   * mobile Allow may still confirm, because an agent launched from Paseo can be stuck on it at startup.
+   */
+  workspaceTrust?: boolean;
+}
+
 export const DecisionRowSchema = z.object({
   kind: z.enum(["tool", "question"]),
   outcome: z.enum(["approved", "denied", "answered", "cancelled", "timed_out", "chat", "withdrawn"]),
@@ -17,10 +41,30 @@ export const DecisionRowSchema = z.object({
     selected: z.array(z.string()),
     custom: z.string().optional(),
   })).optional(),
+  optionLabel: z.string().optional(),
+  optionScope: ApprovalOptionScopeSchema.optional(),
   note: z.string().optional(),
   at: z.string(),
 });
 export type DecisionRowData = z.infer<typeof DecisionRowSchema>;
+
+export function formatOptionScope(scope: ApprovalOptionScope | null): string {
+  switch (scope) {
+    case "once": return "Allow once";
+    case "session": return "Session";
+    case "persistent": return "Persistent";
+    case "deny": return "Deny";
+    case null: return "Read-only (terminal only)";
+  }
+}
+
+export function describeDecisionOption(data: Pick<DecisionRowData, "optionLabel" | "optionScope">): string | null {
+  const label = data.optionLabel?.trim() ?? "";
+  if (label && data.optionScope) return `${label} (${formatOptionScope(data.optionScope)})`;
+  if (label) return label;
+  if (data.optionScope) return formatOptionScope(data.optionScope);
+  return null;
+}
 
 function where(data: DecisionRowData): string {
   return data.source === "paseo" ? "Paseo" : data.source === "terminal" ? "the terminal" : data.agentLabel ?? "the agent";
