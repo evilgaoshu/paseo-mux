@@ -358,4 +358,34 @@ describe("uninstall-cleanup", () => {
     expect(fs.lstatSync(sb.codexHooksJson).isSymbolicLink()).toBe(true);
     expect(fs.readFileSync(nixStoreHooks, "utf8")).toBe(originalCodexText);
   });
+
+  it("removes orphaned server atomic-write temp files so the state base can be rmdir'ed", () => {
+    const sb = makeSandbox();
+    fs.writeFileSync(path.join(sb.paseoHome, "config.json"), JSON.stringify({ version: 1, plugins: {} }));
+    // Drop the symlinked legacy hooks dir from the sandbox so the state base can become empty.
+    fs.unlinkSync(path.join(sb.stateBase, "hooks"));
+
+    const rexDir = path.join(sb.stateBase, "rex-sessions");
+    fs.mkdirSync(rexDir, { recursive: true });
+    const rexTmp = path.join(rexDir, ".rex-4242-deadbeef.tmp");
+    const quotaTmps = [
+      path.join(sb.stateBase, "agy-quota.json.4242.0a1b2c3d.tmp"),
+      path.join(sb.stateBase, "claude-quota.json.4242.0a1b2c3d.tmp"),
+    ];
+    for (const file of [rexTmp, ...quotaTmps]) fs.writeFileSync(file, "{}\n");
+    // Lookalike user file that must survive.
+    const lookalike = path.join(rexDir, ".rex-notes.tmp");
+    fs.writeFileSync(lookalike, "keep\n");
+
+    const res = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
+    expect(res.cleaned).toBe(true);
+    expect(fs.existsSync(rexTmp)).toBe(false);
+    for (const file of quotaTmps) expect(fs.existsSync(file)).toBe(false);
+    expect(fs.readFileSync(lookalike, "utf8")).toBe("keep\n");
+
+    fs.unlinkSync(lookalike);
+    const again = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
+    expect(again.cleaned).toBe(true);
+    expect(fs.existsSync(sb.stateBase)).toBe(false);
+  });
 });
