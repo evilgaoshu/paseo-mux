@@ -96,6 +96,20 @@ describe("StateStamper", () => {
     stamper.observe("k", "idle", 40, t0);
     expect(stamper.observe("k", "idle", 2, t0 + 5000)).toMatchObject({ at: "2026-11-12T12:00:05.000Z", exact: true, seq: 2 });
   });
+  it("after a sampling gap, an unchanged stamp stays exact but the first change seen is only a lower bound", () => {
+    const stamper = new StateStamper();
+    stamper.observe("a", "idle", 1, t0);
+    stamper.observe("b", "working", 1, t0);
+    const exactA = stamper.observe("a", "working", 2, t0 + 5000);
+    stamper.markGap();
+    // Unchanged across the gap: the old stamp is still right.
+    expect(stamper.observe("a", "working", 2, t0 + 600_000)).toBe(exactA);
+    // Changed somewhere in the gap.
+    expect(stamper.observe("b", "idle", 2, t0 + 600_000)).toMatchObject({ exact: false, at: "2026-11-12T12:10:00.000Z" });
+    // Seen again since, so later changes are exact again.
+    expect(stamper.observe("a", "idle", 3, t0 + 605_000).exact).toBe(true);
+    expect(stamper.observe("b", "working", 3, t0 + 605_000).exact).toBe(true);
+  });
   it("forgets agents that are gone, so a returning pane is first sight again", () => {
     const stamper = new StateStamper();
     stamper.observe("a", "idle", 1, t0);

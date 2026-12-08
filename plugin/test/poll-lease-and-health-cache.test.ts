@@ -330,6 +330,58 @@ describe("registerManagementRpcs Composite reuse & health TTL (#17-2)", () => {
     expect(ovTmux.backends?.tmux.available).toBe(true);
     expect([hcPings, rex1Pings, rex2Pings, tmuxPings]).toEqual([3, 2, 1, 4]);
   });
+
+  it("a user action re-probes a cached all-unavailable result instead of failing on it; polling keeps the backoff", async () => {
+    const clock = 100_000;
+    let up = false;
+    let tmuxPings = 0;
+    const tmuxClient = mockBackend({
+      ping: async () => {
+        tmuxPings++;
+        if (!up) throw new Error("tmux is not installed");
+        return { type: "pong", version: "3.4", protocol: 1, capabilities: { tmuxVersion: "3.4", sessions: 0 } };
+      },
+      request: async (method) => {
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [] };
+        if (method === "agent.list") return { type: "agent_list", agents: [] };
+        if (method === "pane.list") return { type: "pane_list", panes: [] };
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    stops.push(registerManagementRpcs(
+      { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+      {
+        readSettings: async () => ({ piEnabled: true, backendMode: "tmux" }),
+        harnesses,
+        tmuxClient,
+        findTmux: async () => null,
+        paseoUsageGuard: async () => ({ configPath: "/home/u/.paseo/config.json", usageEnabled: false, safe: true, warning: null }),
+        companionStatus: async () => ({ state: "current" }),
+        healthCacheTtlMs: 10_000,
+        now: () => clock,
+      } satisfies ManagementDeps,
+    ));
+
+    const ov1 = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats }));
+    expect(ov1.connection.status).toBe("unavailable");
+    expect(tmuxPings).toBe(1);
+
+    // The user starts the backend. The polled overview stays on the cached failure (no new probe)...
+    up = true;
+    const ov2 = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats }));
+    expect(ov2.connection.status).toBe("unavailable");
+    expect(tmuxPings).toBe(1);
+
+    // ...but an explicit action re-probes and goes through, and refreshes the cache for the overview too.
+    const diag = diagnosticsSchema.parse(await handlers.get("mux.diagnostics")!({}, { paseo: noChats }));
+    expect(diag.backends?.tmux.available).toBe(true);
+    expect(tmuxPings).toBe(2);
+    const ov3 = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats }));
+    expect(ov3.connection.status).toBe("connected");
+    expect(tmuxPings).toBe(2);
+  });
 });
 
 describe("Status polling lease (#17-1)", () => {
