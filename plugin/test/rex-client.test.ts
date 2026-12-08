@@ -51,6 +51,7 @@ import { readHint } from "../server/backend/attach.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
 
 function runHookScript(scriptPath: string, env: NodeJS.ProcessEnv, stdinPayload: string): Promise<void> {
@@ -1297,5 +1298,324 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     expect(started.agent.pane_id).toBe("rex:block:b-1");
     expect(sentCalls.some((c) => c[0] === "send")).toBe(true);
     expect(sentCalls.some((c) => c[0] === "send-key" && c.includes("enter"))).toBe(true);
+  });
+
+  it("tracks per-block monotonic state_change_seq and completion_seq without regressing across agentPrompt, pid changes, or block reconstruction", async () => {
+    let blocks: Array<{ block_id: string; window_id: string }> = [
+      { block_id: "block:b-1", window_id: "window:w-1" },
+      { block_id: "block:b-2", window_id: "window:w-1" },
+    ];
+    const statusByBlock: Record<string, unknown> = {
+      "block:b-1": { state: "idle", app: "claude-code", title: "B1" },
+      "block:b-2": { state: "idle", app: "codex", title: "B2" },
+    };
+    const procByBlock: Record<string, unknown> = {
+      "block:b-1": { child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } },
+      "block:b-2": { child: { pid: 4200, name: "bash" }, foreground: { pid: 4201, name: "codex", argv0: "codex", cwd: "/repo" } },
+    };
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "seq-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-1",
+                  layers: [
+                    {
+                      blocks: blocks.map((b) => ({
+                        block_id: b.block_id,
+                        label: b.block_id,
+                        creator_name: "com.superlogical.terminal",
+                      })),
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const bIdx = rest.indexOf("-b");
+          const blockId = rest[bIdx + 1]!;
+          const method = rest[bIdx + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify(blockId), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: statusByBlock[blockId] ? [statusByBlock[blockId]] : [] }), stderr: "" };
+          }
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "process") return { stdout: JSON.stringify(procByBlock[blockId] ?? {}), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const getAgent = async (paneId: string) => {
+      const list = AgentListResultSchema.parse(await client.request("agent.list"));
+      return list.agents.find((a) => a.pane_id === paneId);
+    };
+
+    // 1. Initial observation: idle -> seq 1, completion null; repeated unchanged poll stays at 1.
+    const b1Init = await getAgent("rex:block:b-1");
+    const b2Init = await getAgent("rex:block:b-2");
+    expect(b1Init).toMatchObject({ agent_status: "idle", state_change_seq: 1, completion_seq: null });
+    expect(b2Init).toMatchObject({ agent_status: "idle", state_change_seq: 1, completion_seq: null });
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ state_change_seq: 1, completion_seq: null });
+
+    // 2. State transitions on b-1 advance only b-1; working -> done sets completion_seq.
+    statusByBlock["block:b-1"] = { state: "working", app: "claude-code", title: "B1" };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "working", state_change_seq: 2, completion_seq: null });
+    expect(await getAgent("rex:block:b-2")).toMatchObject({ agent_status: "idle", state_change_seq: 1, completion_seq: null });
+
+    statusByBlock["block:b-1"] = { state: "done", app: "claude-code", title: "B1" };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "done", state_change_seq: 3, completion_seq: 3 });
+
+    // done -> idle increments state_change_seq without altering completion_seq.
+    statusByBlock["block:b-1"] = { state: "idle", app: "claude-code", title: "B1" };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "idle", state_change_seq: 4, completion_seq: 3 });
+
+    // 3. agentPrompt shares monotonic state with inspectBlock: never resets to 0 on next inspectBlock,
+    // and immediate pre-working idle read does NOT prematurely bump completion_seq.
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:block:b-1", text: "Run tests" }),
+    );
+    expect(prompted.agent).toMatchObject({ agent_status: "working", state_change_seq: 5, completion_seq: 3 });
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "idle", state_change_seq: 5, completion_seq: 3 });
+
+    // Actual working -> idle transition advances completion_seq.
+    statusByBlock["block:b-1"] = { state: "working", app: "claude-code", title: "B1" };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "working", state_change_seq: 6, completion_seq: 3 });
+    statusByBlock["block:b-1"] = { state: "idle", app: "claude-code", title: "B1" };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "idle", state_change_seq: 7, completion_seq: 7 });
+
+    // 4. Foreground and shell PID change in the same block must never regress seq or completion_seq.
+    procByBlock["block:b-1"] = { child: { pid: 9000, name: "zsh" }, foreground: { pid: 9100, name: "claude", argv0: "claude", cwd: "/repo" } };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "idle", state_change_seq: 7, completion_seq: 7 });
+
+    // 5. Block exits to shell, disappears from snapshot, is reconstructed with same block id and new pid,
+    // and re-launches in-place: state_change_seq and completion_seq must never regress.
+    statusByBlock["block:b-1"] = null;
+    procByBlock["block:b-1"] = { child: { pid: 9000, name: "zsh" }, foreground: { pid: 9000, name: "zsh", argv0: "-zsh", cwd: "/repo" } };
+    expect(await getAgent("rex:block:b-1")).toBeUndefined(); // observed unknown (seq 8, completion 7)
+
+    blocks = [{ block_id: "block:b-2", window_id: "window:w-1" }];
+    expect(await getAgent("rex:block:b-1")).toBeUndefined();
+
+    // Reconstruct block:b-1 with brand-new shell pid and launch an agent in-place.
+    blocks = [
+      { block_id: "block:b-1", window_id: "window:w-1" },
+      { block_id: "block:b-2", window_id: "window:w-1" },
+    ];
+    procByBlock["block:b-1"] = { child: { pid: 9500, name: "bash" }, foreground: { pid: 9500, name: "bash", argv0: "-bash", cwd: "/repo" } };
+    const relaunched = AgentStartedResultSchema.parse(
+      await client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "reborn" }),
+    );
+    expect(relaunched.agent.state_change_seq).toBe(9);
+    expect(relaunched.agent.completion_seq).toBe(7);
+
+    // Pending-launch inspectBlock preserves seq without regressing to 0.
+    expect(await getAgent("rex:block:b-1")).toMatchObject({
+      launch_pending: true,
+      agent_status: "unknown",
+      state_change_seq: 9,
+      completion_seq: 7,
+    });
+
+    // Reconstructed agent becomes idle -> seq advances monotonically to 10.
+    procByBlock["block:b-1"] = { child: { pid: 9500, name: "bash" }, foreground: { pid: 9600, name: "claude", argv0: "claude", cwd: "/repo" } };
+    statusByBlock["block:b-1"] = { state: "idle", app: "claude-code", title: "Reborn" };
+    expect(await getAgent("rex:block:b-1")).toMatchObject({
+      agent_status: "idle",
+      state_change_seq: 10,
+      completion_seq: 7,
+    });
+  });
+
+  it("does not allow a stale in-flight inspectBlock to overwrite post-prompt monotonic counters", async () => {
+    let releaseStaleInspect!: () => void;
+    const staleGate = new Promise<void>((resolve) => { releaseStaleInspect = resolve; });
+    let enteredStale!: () => void;
+    const staleEntered = new Promise<void>((resolve) => { enteredStale = resolve; });
+    let statusCalls = 0;
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "race-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [{ window_id: "window:w-1", label: "W1", focused_block_id: "block:b-1",
+                layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }] }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "process") {
+            return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
+          }
+          if (method === "program_status") {
+            statusCalls += 1;
+            if (statusCalls === 2) {
+              enteredStale();
+              await staleGate;
+            }
+            return { stdout: JSON.stringify({ records: [{ state: "idle", app: "claude-code" }] }), stderr: "" };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // Baseline inspection: idle (seq 1)
+    const initial = AgentListResultSchema.parse(await client.request("agent.list")).agents[0]!;
+    expect(initial).toMatchObject({ state_change_seq: 1, completion_seq: null });
+
+    // Start an inspection that pauses mid-flight while agent.prompt executes and advances seq to 2.
+    const staleInspectPromise = client.request("agent.list");
+    await staleEntered;
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:block:b-1", text: "Hello" }),
+    );
+    expect(prompted.agent).toMatchObject({ state_change_seq: 2, completion_seq: null });
+
+    releaseStaleInspect();
+    const staleResult = AgentListResultSchema.parse(await staleInspectPromise).agents[0]!;
+    expect(staleResult.state_change_seq).toBe(2);
+    expect(staleResult.completion_seq).toBeNull();
+  });
+
+  it("lets TurnTracker status-evidence path detect fast-completing turns using Rex monotonic state_change_seq and completion_seq", async () => {
+    let status: "idle" | "working" | "done" = "idle";
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "turn-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [{ window_id: "window:w-1", label: "W1", focused_block_id: "block:b-1",
+                layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }] }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "process") {
+            return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
+          }
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ state: status, app: "claude-code" }] }), stderr: "" };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const now = 1_000;
+    const effects: TurnEffect[] = [];
+    const tracker = new TurnTracker({ mode: "status", now: () => now, onEffect: (e) => effects.push(e) });
+    const fetchAgent = async () => AgentListResultSchema.parse(await client.request("agent.list", { terminal_id: "rex:block:b-1" })).agents[0]!;
+    const observeInTracker = (agent: Awaited<ReturnType<typeof fetchAgent>>) => {
+      tracker.observeStatusEvidence({
+        status: agent.agent_status,
+        stateChangeSeq: agent.state_change_seq,
+        completionSeq: agent.completion_seq ?? null,
+      });
+    };
+
+    // Baseline idle observation
+    const baseline1 = await fetchAgent();
+    observeInTracker(baseline1);
+
+    // Fast turn 1: Rex observes working -> done between TurnTracker polls (tracker never observes working).
+    tracker.reservePending({
+      turnId: "turn-1",
+      clientMessageId: "msg-1",
+      baseline: { stateChangeSeq: baseline1.state_change_seq, completionSeq: baseline1.completion_seq ?? null },
+    });
+    await client.request("agent.prompt", { target: "rex:block:b-1", text: "quick answer" });
+    tracker.acceptPending();
+
+    // Immediate post-prompt reconcile while Rex still reports idle (startup lag) must NOT prematurely finish the turn.
+    observeInTracker(await fetchAgent());
+    expect(tracker.activeTurn).toBe("turn-1");
+
+    // Rex sees working on an intermediate poll (not delivered to tracker), then done.
+    status = "working";
+    await fetchAgent();
+    status = "done";
+    const done1 = await fetchAgent();
+    expect(done1.completion_seq).toBeGreaterThan(baseline1.completion_seq ?? 0);
+    observeInTracker(done1);
+
+    expect(tracker.activeTurn).toBeNull();
+    expect(effects.filter((e) => e.type === "turn")).toEqual([
+      { type: "turn", turnId: "turn-1", state: "started" },
+      { type: "turn", turnId: "turn-1", state: "completed" },
+    ]);
+    expect(effects.filter((e) => e.type === "notice")).toEqual([]);
+
+    // Fast turn 2: idle -> done directly (working finished before even RexClient polled it).
+    status = "idle";
+    const baseline2 = await fetchAgent();
+    observeInTracker(baseline2);
+    tracker.reservePending({
+      turnId: "turn-2",
+      clientMessageId: "msg-2",
+      baseline: { stateChangeSeq: baseline2.state_change_seq, completionSeq: baseline2.completion_seq ?? null },
+    });
+    await client.request("agent.prompt", { target: "rex:block:b-1", text: "instant answer" });
+    tracker.acceptPending();
+
+    status = "done";
+    const done2 = await fetchAgent();
+    expect(done2.completion_seq).toBeGreaterThan(baseline2.completion_seq!);
+    observeInTracker(done2);
+
+    expect(tracker.activeTurn).toBeNull();
+    expect(effects.filter((e) => e.type === "turn")).toEqual([
+      { type: "turn", turnId: "turn-1", state: "started" },
+      { type: "turn", turnId: "turn-1", state: "completed" },
+      { type: "turn", turnId: "turn-2", state: "started" },
+      { type: "turn", turnId: "turn-2", state: "completed" },
+    ]);
+    expect(effects.filter((e) => e.type === "notice")).toEqual([]);
   });
 });
