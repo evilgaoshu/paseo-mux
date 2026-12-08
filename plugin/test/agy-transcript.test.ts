@@ -341,6 +341,289 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
     });
   });
 
+  it("matches out-of-order / interleaved tool completions by tool id (start A, start B, finish B, finish A)", () => {
+    // 1. Both timeline item pairing and turn observation match completions by tool id when B finishes before A.
+    const outOfOrder = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "Inspect and test" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "call-a", name: "read_file", args: { Path: "/work/a.ts" } },
+          { id: "call-b", name: "run_command", args: { CommandLine: "npm test" } },
+        ],
+      }),
+      // B finishes first with an error.
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        tool_call_id: "call-b",
+        status: "ERROR",
+        error: "exit 1",
+        content: "FAIL tests",
+      }),
+      // A finishes second cleanly.
+      JSON.stringify({
+        step_index: 4,
+        type: "GENERIC",
+        tool_call_id: "call-a",
+        status: "DONE",
+        content: "export const a = 1;",
+      }),
+    ]);
+
+    const { items } = mapAgyEntriesToProviderItems(outOfOrder, "agy:ooo");
+    expect(items[1]).toMatchObject({
+      type: "tool_call",
+      name: "read_file",
+      status: "completed",
+      error: null,
+      detail: { type: "read", filePath: "/work/a.ts", content: "export const a = 1;" },
+    });
+    expect(items[2]).toMatchObject({
+      type: "tool_call",
+      name: "run_command",
+      status: "failed",
+      error: "exit 1",
+      detail: { type: "shell", command: "npm test", output: "FAIL tests" },
+    });
+    expect(observeAgyEntries(outOfOrder)).toMatchObject({
+      turnState: "working",
+      lastTurnEnd: undefined,
+    });
+
+    // 2. Out-of-order terminal wait tool: [swarm_wait (A), post_message (B)] finishes B first, then A.
+    const waitFirstMid = parseAgyEntries([
+      JSON.stringify({ step_index: 10, type: "USER_INPUT", status: "DONE", content: "park" }),
+      JSON.stringify({
+        step_index: 11,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "call-wait", name: "swarm_wait", args: { since: 10 } },
+          { id: "call-post", name: "post_message", args: { text: "hi" } },
+        ],
+      }),
+      JSON.stringify({ step_index: 12, type: "GENERIC", call_id: "call-post", status: "DONE", content: "posted" }),
+    ]);
+    expect(observeAgyEntries(waitFirstMid)).toMatchObject({
+      turnState: "working",
+      lastTurnEnd: undefined,
+    });
+
+    const waitFirstDone = parseAgyEntries([
+      JSON.stringify({ step_index: 10, type: "USER_INPUT", status: "DONE", content: "park" }),
+      JSON.stringify({
+        step_index: 11,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "call-wait", name: "swarm_wait", args: { since: 10 } },
+          { id: "call-post", name: "post_message", args: { text: "hi" } },
+        ],
+      }),
+      JSON.stringify({ step_index: 12, type: "GENERIC", call_id: "call-post", status: "DONE", content: "posted" }),
+      JSON.stringify({ step_index: 13, type: "GENERIC", call_id: "call-wait", status: "DONE", content: "waiting" }),
+    ]);
+    expect(observeAgyEntries(waitFirstDone)).toMatchObject({
+      turnState: "idle",
+      lastTurnEnd: "completed",
+      lastTurnEndId: "13",
+    });
+
+    // 3. Out-of-order terminal wait tool: [post_message (A), swarm_wait (B)] finishes B first, then A.
+    const postFirstMid = parseAgyEntries([
+      JSON.stringify({ step_index: 20, type: "USER_INPUT", status: "DONE", content: "park" }),
+      JSON.stringify({
+        step_index: 21,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { tool_call_id: "call-a", name: "post_message", args: { text: "hi" } },
+          { tool_call_id: "call-b", name: "swarm_wait", args: { since: 20 } },
+        ],
+      }),
+      JSON.stringify({ step_index: 22, type: "GENERIC", toolCallId: "call-b", status: "DONE", content: "waiting" }),
+    ]);
+    expect(observeAgyEntries(postFirstMid)).toMatchObject({
+      turnState: "working",
+      lastTurnEnd: undefined,
+    });
+
+    const postFirstDone = parseAgyEntries([
+      JSON.stringify({ step_index: 20, type: "USER_INPUT", status: "DONE", content: "park" }),
+      JSON.stringify({
+        step_index: 21,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { tool_call_id: "call-a", name: "post_message", args: { text: "hi" } },
+          { tool_call_id: "call-b", name: "swarm_wait", args: { since: 20 } },
+        ],
+      }),
+      JSON.stringify({ step_index: 22, type: "GENERIC", toolCallId: "call-b", status: "DONE", content: "waiting" }),
+      JSON.stringify({ step_index: 23, type: "GENERIC", toolCallId: "call-a", status: "DONE", content: "posted" }),
+    ]);
+    expect(observeAgyEntries(postFirstDone)).toMatchObject({
+      turnState: "idle",
+      lastTurnEnd: "completed",
+      lastTurnEndId: "23",
+    });
+  });
+
+  it("falls back to FIFO when tool id is absent and handles duplicate, unmatched, and mixed id cases deterministically", () => {
+    // 1. Calls have IDs, results omit IDs (and top-level entry `id` on GENERIC is NOT treated as toolCallId) -> FIFO.
+    const missingResultId = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "run" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "c1", name: "read_file", args: { Path: "/one" } },
+          { id: "c2", name: "swarm_wait", args: { since: 1 } },
+        ],
+      }),
+      JSON.stringify({ step_index: 3, id: "entry-uuid-3", type: "GENERIC", status: "DONE", content: "content-one" }),
+      JSON.stringify({ step_index: 4, id: "entry-uuid-4", type: "GENERIC", status: "DONE", content: "parked" }),
+    ]);
+    const missingResultMapped = mapAgyEntriesToProviderItems(missingResultId, "agy:no-res-id");
+    expect(missingResultMapped.items[1]).toMatchObject({
+      name: "read_file",
+      status: "completed",
+      detail: { type: "read", filePath: "/one", content: "content-one" },
+    });
+    expect(missingResultMapped.items[2]).toMatchObject({
+      name: "swarm_wait",
+      status: "completed",
+      detail: { type: "unknown", output: "parked" },
+    });
+    expect(observeAgyEntries(missingResultId)).toMatchObject({
+      turnState: "idle",
+      lastTurnEnd: "completed",
+      lastTurnEndId: "4",
+    });
+
+    // 2. Calls omit IDs, results carry IDs -> FIFO fallback.
+    const missingCallId = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "run" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "read_file", args: { Path: "/one" } },
+          { name: "run_command", args: { CommandLine: "echo ok" } },
+        ],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", tool_call_id: "r1", status: "DONE", content: "file-body" }),
+      JSON.stringify({ step_index: 4, type: "GENERIC", tool_call_id: "r2", status: "DONE", content: "ok" }),
+    ]);
+    const missingCallMapped = mapAgyEntriesToProviderItems(missingCallId, "agy:no-call-id");
+    expect(missingCallMapped.items[1]).toMatchObject({
+      name: "read_file",
+      detail: { type: "read", filePath: "/one", content: "file-body" },
+    });
+    expect(missingCallMapped.items[2]).toMatchObject({
+      name: "run_command",
+      detail: { type: "shell", command: "echo ok", output: "ok" },
+    });
+
+    // 3. Unmatched explicit ID does NOT steal pending ID-tagged calls; real completions still match afterward.
+    const unmatchedLines = [
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "run" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "call-a", name: "post_message", args: { text: "hi" } },
+          { id: "call-b", name: "swarm_wait", args: { since: 1 } },
+        ],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", tool_call_id: "unknown-z", status: "DONE", content: "orphan" }),
+      JSON.stringify({ step_index: 4, type: "GENERIC", tool_call_id: "call-b", status: "DONE", content: "waiting" }),
+      // Duplicate completion for already-completed call-b must not steal call-a.
+      JSON.stringify({ step_index: 5, type: "GENERIC", tool_call_id: "call-b", status: "DONE", content: "dup-b" }),
+    ];
+    expect(observeAgyEntries(parseAgyEntries(unmatchedLines))).toMatchObject({
+      turnState: "working",
+      lastTurnEnd: undefined,
+    });
+
+    const unmatchedResolved = parseAgyEntries([
+      ...unmatchedLines,
+      JSON.stringify({ step_index: 6, type: "GENERIC", tool_call_id: "call-a", status: "DONE", content: "posted" }),
+    ]);
+    expect(observeAgyEntries(unmatchedResolved)).toMatchObject({
+      turnState: "idle",
+      lastTurnEnd: "completed",
+      lastTurnEndId: "6",
+    });
+    const unmatchedMapped = mapAgyEntriesToProviderItems(unmatchedResolved, "agy:unmatched");
+    expect(unmatchedMapped.items[1]).toMatchObject({
+      name: "post_message",
+      status: "completed",
+      detail: { type: "unknown", output: "posted" },
+    });
+    expect(unmatchedMapped.items[2]).toMatchObject({
+      name: "swarm_wait",
+      status: "completed",
+      detail: { type: "unknown", output: "waiting" },
+    });
+
+    // 4. Duplicate tool call IDs resolve in deterministic FIFO order.
+    const duplicateIds = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "dup" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "dup", name: "read_file", args: { Path: "/first" } },
+          { id: "dup", name: "read_file", args: { Path: "/second" } },
+        ],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", tool_call_id: "dup", status: "DONE", content: "body-1" }),
+      JSON.stringify({ step_index: 4, type: "GENERIC", tool_call_id: "dup", status: "DONE", content: "body-2" }),
+    ]);
+    const dupMapped = mapAgyEntriesToProviderItems(duplicateIds, "agy:dup");
+    expect(dupMapped.items[1]).toMatchObject({
+      name: "read_file",
+      detail: { type: "read", filePath: "/first", content: "body-1" },
+    });
+    expect(dupMapped.items[2]).toMatchObject({
+      name: "read_file",
+      detail: { type: "read", filePath: "/second", content: "body-2" },
+    });
+
+    // 5. Mixed batch: one ID-tagged call + one untagged call; untagged result matches untagged call first.
+    const mixedBatch = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "mixed" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { id: "tagged-1", name: "read_file", args: { Path: "/tagged" } },
+          { name: "run_command", args: { CommandLine: "echo untagged" } },
+        ],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", status: "DONE", content: "untagged-out" }),
+      JSON.stringify({ step_index: 4, type: "GENERIC", tool_use_id: "tagged-1", status: "DONE", content: "tagged-body" }),
+    ]);
+    const mixedMapped = mapAgyEntriesToProviderItems(mixedBatch, "agy:mixed");
+    expect(mixedMapped.items[1]).toMatchObject({
+      name: "read_file",
+      detail: { type: "read", filePath: "/tagged", content: "tagged-body" },
+    });
+    expect(mixedMapped.items[2]).toMatchObject({
+      name: "run_command",
+      detail: { type: "shell", command: "echo untagged", output: "untagged-out" },
+    });
+  });
+
   it("tails lazily created transcript_full.jsonl, tolerates partial trailing lines, and tracks extendsPrevious", async () => {
     const id = "44444444-5555-6666-7777-888888888888";
     const host = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
