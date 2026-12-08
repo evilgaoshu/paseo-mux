@@ -427,17 +427,35 @@ export const muxCompanionRpc = defineRpc({
   output: companionStatusSchema,
 });
 
+export const quotaSnapshotSchema = z.object({
+  fiveHour: quotaWindowSchema.optional(),
+  weekly: quotaWindowSchema.optional(),
+  groups: z.array(quotaGroupSchema).optional(),
+  updatedAt: z.string().optional(),
+});
+export type QuotaSnapshotWire = z.infer<typeof quotaSnapshotSchema>;
+
 /**
- * Manual-only Antigravity quota refresh: executes `agy -p "/usage" --output-format json` strictly on explicit user tap
- * (never called on timers or startup) and caches the result locally for `session.metrics`.
+ * Manual-only quota refresh for a harness adapter exposing `refreshQuota` (never called on timers or startup).
+ * When `adapterId` is omitted, targets the single registered adapter with manual quota refresh support.
+ */
+export const muxQuotaRefreshRpc = defineRpc({
+  name: "mux.quota.refresh",
+  input: z.object({
+    adapterId: z.string().min(1).optional(),
+  }),
+  output: quotaSnapshotSchema,
+});
+
+/**
+ * Backwards-compatible 1-version alias for `mux.quota.refresh` targeting Antigravity.
+ * New callers should use `muxQuotaRefreshRpc` (`mux.quota.refresh`).
  */
 export const muxQuotaRefreshAgyRpc = defineRpc({
   name: "mux.quota.refresh-agy",
   input: z.object({}),
-  output: z.object({
-    fiveHour: quotaWindowSchema.optional(),
-    weekly: quotaWindowSchema.optional(),
-    groups: z.array(quotaGroupSchema).optional(),
-    updatedAt: z.string().optional(),
-  }),
+  output: quotaSnapshotSchema,
 });
+
+/** Legacy single-harness quota refresh RPC aliases exported neutrally for server registration. */
+export const legacyQuotaRefreshRpcs = [muxQuotaRefreshAgyRpc] as const;

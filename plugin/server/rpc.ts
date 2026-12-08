@@ -6,7 +6,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
 type PaseoApi = PluginHandlerContext["paseo"];
-import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type InputMode, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshRpc, legacyQuotaRefreshRpcs, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type InputMode, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
@@ -23,7 +23,6 @@ import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harn
 import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { StateStamper, TranscriptSummaryCache, EMPTY_SUMMARY, cacheInfo, laterIso, pickLastActivity, type TranscriptSummary } from "./activity.js";
 import { checkPaseoUsageGuard } from "./paseo-usage-guard.js";
-import { refreshAgyQuotaManual } from "./quota.js";
 
 export interface ManagementDeps {
   /**
@@ -98,12 +97,10 @@ export interface ManagementDeps {
   now?: () => number;
   /** Per-agent cooldown between automatic/RPC reconnect attempts, in ms. Defaults to 20s. */
   reconnectCooldownMs?: number;
+  /** Minimum cooldown between manual quota refreshes per adapter, in ms. Overrides adapter default (60s). */
+  quotaRefreshCooldownMs?: number;
   /** Tests: a reconnect cooldown map to inspect; defaults to a fresh one. */
   reconnectLastAttempt?: Map<string, number>;
-  /** Tests: replaces manual Antigravity quota refresh (`agy -p "/usage"`). */
-  refreshAgyQuota?: typeof refreshAgyQuotaManual;
-  /** Minimum cooldown between manual Antigravity quota refreshes, in ms. Defaults to 60s. */
-  agyQuotaCooldownMs?: number;
 }
 
 /** Default TTL (ms) for caching `findOnPath` executable lookups. */
@@ -1148,15 +1145,64 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     };
   });
 
-  // Manual-only Antigravity quota refresh — strictly triggered by explicit user click, never polled.
-  const agyQuotaCooldownMs = deps.agyQuotaCooldownMs ?? 60_000;
-  let agyQuotaInFlight: Promise<QuotaSnapshot> | null = null;
-  let lastAgyQuotaAttemptAt: number | null = null;
+  // Manual-only per-adapter quota refresh — strictly triggered by explicit user click, never polled.
+  const DEFAULT_QUOTA_REFRESH_COOLDOWN_MS = 60_000;
+  const quotaRefreshInFlight = new Map<string, Promise<QuotaSnapshot>>();
+  const lastQuotaRefreshAttemptAt = new Map<string, number>();
 
   const conciseQuotaError = (error: unknown): string => {
     const firstLine = errorMessage(error).split(/\r?\n/)[0]?.trim() || "Unknown error";
     const clipped = firstLine.length > 88 ? `${firstLine.slice(0, 87)}…` : firstLine;
     return `Refresh failed: ${clipped}`;
+  };
+
+  const runQuotaRefresh = (adapter: HarnessAdapter, rpcName: string): Promise<QuotaSnapshot> => {
+    const refresh = adapter.refreshQuota;
+    if (!refresh) {
+      throw new Error(`Harness "${adapter.label}" does not support manual quota refresh.`);
+    }
+    console.log(`[mux-harness] ${rpcName} invoked (${adapter.id})`);
+    const inFlight = quotaRefreshInFlight.get(adapter.id);
+    if (inFlight) return inFlight;
+
+    const cooldownMs =
+      deps.quotaRefreshCooldownMs ?? adapter.quotaRefreshCooldownMs ?? DEFAULT_QUOTA_REFRESH_COOLDOWN_MS;
+    const lastAttempt = lastQuotaRefreshAttemptAt.get(adapter.id);
+    const elapsed = lastAttempt === undefined ? Infinity : now() - lastAttempt;
+    if (elapsed < cooldownMs) {
+      const waitSec = Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000));
+      throw new Error(`Quota was refreshed recently; wait ${waitSec}s before refreshing again.`);
+    }
+
+    lastQuotaRefreshAttemptAt.set(adapter.id, now());
+    const run = (async (): Promise<QuotaSnapshot> => {
+      try {
+        const snapshot = await refresh({
+          host: hostContext(),
+          nowMs: now(),
+        });
+        for (const session of deps.openSessions?.all() ?? []) {
+          if (session.adapter.id === adapter.id) {
+            session.refreshQuotaMetrics(snapshot, { error: null });
+          }
+        }
+        return snapshot;
+      } catch (error) {
+        const detail = errorMessage(error);
+        console.error(`[mux-harness] ${rpcName} (${adapter.id}) failed: ${detail}`);
+        const concise = conciseQuotaError(error);
+        for (const session of deps.openSessions?.all() ?? []) {
+          if (session.adapter.id === adapter.id) {
+            session.refreshQuotaMetrics(null, { error: concise });
+          }
+        }
+        throw error;
+      } finally {
+        quotaRefreshInFlight.delete(adapter.id);
+      }
+    })();
+    quotaRefreshInFlight.set(adapter.id, run);
+    return run;
   };
 
   server.handle(muxCompanionRpc, async ({ action }) => {
@@ -1169,44 +1215,36 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return status.path === undefined ? { state: status.state } : { state: status.state, path: status.path };
   });
 
-  server.handle(muxQuotaRefreshAgyRpc, async () => {
-    console.log("[mux-harness] mux.quota.refresh-agy invoked");
-    if (agyQuotaInFlight) return agyQuotaInFlight;
-    const elapsed = lastAgyQuotaAttemptAt === null ? Infinity : now() - lastAgyQuotaAttemptAt;
-    if (elapsed < agyQuotaCooldownMs) {
-      const waitSec = Math.max(1, Math.ceil((agyQuotaCooldownMs - elapsed) / 1000));
-      throw new Error(`Quota was refreshed recently; wait ${waitSec}s before refreshing again.`);
-    }
-    lastAgyQuotaAttemptAt = now();
-    const run = (async (): Promise<QuotaSnapshot> => {
-      try {
-        const snapshot = await (deps.refreshAgyQuota ?? refreshAgyQuotaManual)({
-          host: hostContext(),
-          nowMs: now(),
-        });
-        for (const session of deps.openSessions?.all() ?? []) {
-          if (session.adapter.quotaEmptyHint) {
-            session.refreshQuotaMetrics(snapshot, { error: null });
-          }
-        }
-        return snapshot;
-      } catch (error) {
-        const detail = errorMessage(error);
-        console.error(`[mux-harness] mux.quota.refresh-agy failed: ${detail}`);
-        const concise = conciseQuotaError(error);
-        for (const session of deps.openSessions?.all() ?? []) {
-          if (session.adapter.quotaEmptyHint) {
-            session.refreshQuotaMetrics(null, { error: concise });
-          }
-        }
-        throw error;
-      } finally {
-        agyQuotaInFlight = null;
+  server.handle(muxQuotaRefreshRpc, async ({ adapterId }) => {
+    if (adapterId !== undefined) {
+      const adapter = resolver.byId(adapterId);
+      if (!adapter) throw new Error(`Unknown harness adapter "${adapterId}".`);
+      if (!adapter.refreshQuota) {
+        throw new Error(`Harness "${adapter.label}" does not support manual quota refresh.`);
       }
-    })();
-    agyQuotaInFlight = run;
-    return run;
+      return runQuotaRefresh(adapter, muxQuotaRefreshRpc.name);
+    }
+    const refreshable = deps.harnesses.filter((candidate) => typeof candidate.refreshQuota === "function");
+    if (refreshable.length === 0) {
+      throw new Error("No registered harness supports manual quota refresh.");
+    }
+    if (refreshable.length > 1) {
+      throw new Error(
+        `Multiple harnesses support manual quota refresh (${refreshable.map((a) => a.id).join(", ")}); specify adapterId.`,
+      );
+    }
+    return runQuotaRefresh(refreshable[0]!, muxQuotaRefreshRpc.name);
   });
+
+  for (const legacyRpc of legacyQuotaRefreshRpcs) {
+    server.handle(legacyRpc, async () => {
+      const adapter = deps.harnesses.find((candidate) => candidate.legacyQuotaRefreshRpc === legacyRpc.name);
+      if (!adapter || !adapter.refreshQuota) {
+        throw new Error(`No harness supporting manual quota refresh is registered for "${legacyRpc.name}".`);
+      }
+      return runQuotaRefresh(adapter, legacyRpc.name);
+    });
+  }
 
   /** Stops the state-change loop (plugin shutdown). */
   return () => {
