@@ -128,6 +128,17 @@ it("treats a local resync marker as a reason to take one fresh snapshot, not as 
 const customEvent = (n: number) => ({ event: "custom", data: { n } });
 const nOf = (envelope: SubscriptionEventEnvelope) => (envelope.data as { n: number }).n;
 
+/**
+ * Real socket I/O, so fake timers cannot help: wait until the whole burst has reached the client while nothing
+ * consumes it. A fixed sleep is not enough on a slow runner: if the consumer starts pulling while the tail is still in
+ * flight, the late lines find room in the queue and the bound looks broken. Wait for the server side to drain, then
+ * give the client a moment to read the last kernel buffer.
+ */
+async function deliverBurst(mux: FakeBackend): Promise<void> {
+  await mux.drained();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+
 async function openStream() {
   fake = await FakeBackend.create();
   const sub = new SocketBackendClient(fake.socketPath).subscribe([{ type: "pane.updated" }], { reconnect: { baseDelayMs: 5, maxDelayMs: 5 } });
@@ -142,8 +153,7 @@ it("drops the oldest queued notifications on overflow and reports them once as a
   const total = 5000;
   // The consumer is not pulling: everything lands in the client's queue.
   for (let i = 0; i < total; i++) mux.pushEvent(customEvent(i));
-  // Real socket I/O, so fake timers cannot help: give the socket time to deliver the burst while nothing consumes it.
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await deliverBurst(mux);
   const seen: SubscriptionEventEnvelope[] = [];
   for (;;) {
     const result = await iterator.next();
@@ -164,7 +174,7 @@ it("also bounds the queue by total queued characters: a few large lines evict th
   const total = 200; // far below the line-count cap
   const pad = "x".repeat(200 * 1024); // under the line size cap; 200 of them is ~40 MiB against a 16 MiB budget
   for (let i = 0; i < total; i++) mux.pushEvent({ event: "custom", data: { n: i, pad } });
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await deliverBurst(mux);
   const seen: SubscriptionEventEnvelope[] = [];
   for (;;) {
     const result = await iterator.next();
