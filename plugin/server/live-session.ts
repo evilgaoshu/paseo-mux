@@ -1,4 +1,5 @@
 import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
+import type { TranscriptSnapshot } from "./harness/types.js";
 import { diffTimeline, hashItem } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
@@ -9,7 +10,17 @@ import { ForkWatcher } from "./forks.js";
  */
 const NOTIFY_MIN_INTERVAL_MS = 250;
 
+/** Fallback reconcile interval when event streams and file watchers are quiet. */
+export const RECONCILE_FALLBACK_INTERVAL_MS = 10_000;
+
 const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
+
+/**
+ * Passive quota caches (e.g. Claude's statusLine file) change independently of this chat's transcript — after the
+ * transcript write that ended a turn, or when another chat spends quota — so an unchanged snapshot still re-reads
+ * quota at this cadence instead of never.
+ */
+export const IDLE_QUOTA_REFRESH_MS = 60_000;
 
 /** Scheduling only: binding, turn, connectivity and transcript state live in SessionState. */
 export class LiveSession {
@@ -44,6 +55,9 @@ export class LiveSession {
   private transcriptIdleSince: number | null = null;
   private transcriptSettleTimer: NodeJS.Timeout | undefined;
   private activeCompletionBaseline: number | null = null;
+  /** Last snapshot reference passed to `session.onSnapshot()` during this live run. */
+  private lastTelemetrySnapshot: TranscriptSnapshot | null = null;
+  private lastTelemetryAt = 0;
   private readonly forks: ForkWatcher;
 
   constructor(private readonly session: MuxHarnessSession) {
@@ -60,7 +74,7 @@ export class LiveSession {
     this.running = true;
     this.readerUnsubscribe = this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null;
     this.subscribePane();
-    this.timer = setInterval(() => { void this.reconcile(); }, 2000);
+    this.timer = setInterval(() => { void this.reconcile(); }, RECONCILE_FALLBACK_INTERVAL_MS);
     this.forks.start();
     void this.reconcile();
   }
@@ -83,6 +97,8 @@ export class LiveSession {
     this.transcriptSettleTimer = undefined;
     this.transcriptIdleSince = null;
     this.activeCompletionBaseline = null;
+    this.lastTelemetrySnapshot = null;
+    this.lastTelemetryAt = 0;
     clearTimeout(this.earlyAbortTimer);
     this.forks.stop();
   }
@@ -385,6 +401,84 @@ export class LiveSession {
     }
   }
 
+  private correlatePendingSteers(snapshot: TranscriptSnapshot): void {
+    const session = this.session;
+    const state = session.state;
+    let persistedSteer = false;
+    const remainingSteers: typeof state.pendingSteers = [];
+    for (const steer of state.pendingSteers) {
+      const matched = snapshot.items.find(
+        (item) =>
+          item.type === "user_message" &&
+          !steer.previousUserIds.has(item.id) &&
+          item.text === steer.text &&
+          state.binding.submittedMessages[item.id] === undefined,
+      );
+      if (matched) {
+        state.binding.submittedMessages[matched.id] = steer.clientMessageId;
+        persistedSteer = true;
+      } else if (state.tracker.activeTurn) {
+        remainingSteers.push(steer);
+      }
+    }
+    state.pendingSteers = remainingSteers;
+    if (persistedSteer) session.persist();
+  }
+
+  private reconcilePending(snapshot: TranscriptSnapshot, previous: TranscriptSnapshot | null): void {
+    const session = this.session;
+    const state = session.state;
+    const pending = state.pending;
+    if (!pending) return;
+    // Status evidence: rows are still diffed and emitted below, but turn ownership never comes from the
+    // transcript — no terminal-turn synthesis from new user rows. For a lazy-ref transcript adapter still
+    // finishing turn 1 in status mode, still correlate the pending Paseo prompt id to avoid duplicate user rows.
+    if (this.statusEvidence) {
+      if (session.adapter.turnEvidence === "transcript") {
+        const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
+        if (user && state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
+          state.binding.submittedMessages[user.id] = pending.clientMessageId;
+          session.persist();
+        }
+      }
+      return;
+    }
+    const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
+    if (user) {
+      if (state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
+        state.binding.submittedMessages[user.id] = pending.clientMessageId;
+        session.persist();
+      }
+      state.tracker.acceptPending();
+    } else if (state.tracker.isUncertain) {
+      // Only the transcript can prove an uncertain prompt arrived; status alone never settles it.
+      const foreignUserEntry = snapshot.items.some((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text !== pending.text);
+      const nativeIdle = (state.status === "idle" || state.status === "done") && snapshot.turnState === "idle";
+      if (state.tracker.settleUncertain({ nativeIdle, foreignUserEntry })) {
+        state.pending = null;
+        if (foreignUserEntry && !state.tracker.activeTurn) {
+          state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
+          state.tracker.observeStatus("working");
+          state.tracker.observeStatus(state.status);
+        }
+      }
+    }
+  }
+
+  private observeNativeTurnEnd(snapshot: TranscriptSnapshot): void {
+    const state = this.session.state;
+    // The native-end block is transcript evidence; status-mode turns end inside observeStatusEvidence instead.
+    if (!this.statusEvidence && state.tracker.isActive && (state.status === "idle" || state.status === "done") &&
+        snapshot.turnState === "idle" && snapshot.lastTurnEndId && snapshot.lastTurnEndId !== state.turnBaselineEndId &&
+        snapshot.lastTurnEnd && snapshot.lastTurnEnd !== "unknown") {
+      state.tracker.observeNativeTurnEnd(snapshot.lastTurnEnd);
+      state.staleWorking = state.workingSeen ? null : { endId: snapshot.lastTurnEndId, echoed: false };
+      state.workingSeen = false;
+      state.pending = null;
+      state.turnBaselineEndId = snapshot.lastTurnEndId;
+    }
+  }
+
   private async doReadTranscript(): Promise<void> {
     const session = this.session;
     const state = session.state;
@@ -394,67 +488,44 @@ export class LiveSession {
     const snapshot = await reader.snapshot();
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
     const previous = state.snapshot;
+    if (previous && snapshot === previous) {
+      if (state.pendingSteers.length > 0) this.correlatePendingSteers(snapshot);
+      if (state.pending) this.reconcilePending(snapshot, previous);
+      const sampledScreen = snapshot.screen;
+      if (sampledScreen?.fresh && this.screenTurn && !state.tracker.activeTurn) {
+        const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
+        if (screen) {
+          session.emit({
+            type: "timeline.item",
+            sessionId: session.sessionId,
+            item: { ...screen, id: `${screen.id}:turn:${this.screenTurn}` },
+            timestamp: snapshot.timestamps[screen.id],
+          });
+          this.screenTurn = null;
+          state.tracker.noteConversationActivity();
+        }
+      }
+      if (this.lastTelemetrySnapshot !== snapshot) {
+        this.lastTelemetrySnapshot = snapshot;
+        this.lastTelemetryAt = Date.now();
+        session.onSnapshot(previous, snapshot);
+      } else if (session.adapter.readQuota && Date.now() - this.lastTelemetryAt >= IDLE_QUOTA_REFRESH_MS) {
+        this.lastTelemetryAt = Date.now();
+        session.publishSnapshotTelemetry(snapshot);
+      }
+      this.observeNativeTurnEnd(snapshot);
+      return;
+    }
     if (previous && !snapshot.extendsPrevious(previous)) {
       session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.");
       return;
     }
     const oldUserIds = new Set(previous?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
     const newUsers = snapshot.items.filter((item) => item.type === "user_message" && !oldUserIds.has(item.id));
-    const pending = state.pending;
     // Correlate any accepted mid-turn steers with newly arrived transcript user rows so Paseo deduplicates them.
-    if (state.pendingSteers.length > 0) {
-      let persistedSteer = false;
-      const remainingSteers: typeof state.pendingSteers = [];
-      for (const steer of state.pendingSteers) {
-        const matched = snapshot.items.find(
-          (item) =>
-            item.type === "user_message" &&
-            !steer.previousUserIds.has(item.id) &&
-            item.text === steer.text &&
-            state.binding.submittedMessages[item.id] === undefined,
-        );
-        if (matched) {
-          state.binding.submittedMessages[matched.id] = steer.clientMessageId;
-          persistedSteer = true;
-        } else if (state.tracker.activeTurn) {
-          remainingSteers.push(steer);
-        }
-      }
-      state.pendingSteers = remainingSteers;
-      if (persistedSteer) session.persist();
-    }
-    // Status evidence: rows are still diffed and emitted below, but turn ownership never comes from the
-    // transcript — no terminal-turn synthesis from new user rows. For a lazy-ref transcript adapter still
-    // finishing turn 1 in status mode, still correlate the pending Paseo prompt id to avoid duplicate user rows.
-    if (this.statusEvidence) {
-      if (pending && session.adapter.turnEvidence === "transcript") {
-        const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
-        if (user && state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
-          state.binding.submittedMessages[user.id] = pending.clientMessageId;
-          session.persist();
-        }
-      }
-    } else if (pending) {
-      const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
-      if (user) {
-        if (state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
-          state.binding.submittedMessages[user.id] = pending.clientMessageId;
-          session.persist();
-        }
-        state.tracker.acceptPending();
-      } else if (state.tracker.isUncertain) {
-        // Only the transcript can prove an uncertain prompt arrived; status alone never settles it.
-        const foreignUserEntry = snapshot.items.some((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text !== pending.text);
-        const nativeIdle = (state.status === "idle" || state.status === "done") && snapshot.turnState === "idle";
-        if (state.tracker.settleUncertain({ nativeIdle, foreignUserEntry })) {
-          state.pending = null;
-          if (foreignUserEntry && !state.tracker.activeTurn) {
-            state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
-            state.tracker.observeStatus("working");
-            state.tracker.observeStatus(state.status);
-          }
-        }
-      }
+    if (state.pendingSteers.length > 0) this.correlatePendingSteers(snapshot);
+    if (state.pending) {
+      this.reconcilePending(snapshot, previous);
     } else if (!this.statusEvidence && newUsers.length && !state.tracker.activeTurn) {
       state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
       state.tracker.observeStatus("working");
@@ -481,16 +552,9 @@ export class LiveSession {
     state.timeline = nextTimeline;
     state.snapshot = snapshot;
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;
+    this.lastTelemetrySnapshot = snapshot;
+    this.lastTelemetryAt = Date.now();
     session.onSnapshot(previous, snapshot);
-    // The native-end block is transcript evidence; status-mode turns end inside observeStatusEvidence instead.
-    if (!this.statusEvidence && state.tracker.isActive && (state.status === "idle" || state.status === "done") &&
-        snapshot.turnState === "idle" && snapshot.lastTurnEndId && snapshot.lastTurnEndId !== state.turnBaselineEndId &&
-        snapshot.lastTurnEnd && snapshot.lastTurnEnd !== "unknown") {
-      state.tracker.observeNativeTurnEnd(snapshot.lastTurnEnd);
-      state.staleWorking = state.workingSeen ? null : { endId: snapshot.lastTurnEndId, echoed: false };
-      state.workingSeen = false;
-      state.pending = null;
-      state.turnBaselineEndId = snapshot.lastTurnEndId;
-    }
+    this.observeNativeTurnEnd(snapshot);
   }
 }
