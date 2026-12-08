@@ -2,6 +2,19 @@ import { createServer, type Server, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { BackendMethod, BackendRequestFn } from "../server/backend/pane-backend.js";
+import type { RequestOptions } from "../server/backend/types.js";
+
+/**
+ * Wrap a test stub or Vitest spy as a typed {@link BackendRequestFn}.
+ * Preserves exact call arguments so spy assertions stay unchanged.
+ */
+export function mockBackendRequest(
+  fn: (method: BackendMethod, params?: Record<string, unknown>, options?: RequestOptions) => unknown,
+): BackendRequestFn {
+  return (async (...args: [BackendMethod, Record<string, unknown>?, RequestOptions?]) =>
+    fn(...args)) as BackendRequestFn;
+}
 
 /**
  * In-process fake of the backend's newline-delimited JSON API over a real Unix

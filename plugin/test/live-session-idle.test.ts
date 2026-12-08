@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "../server/harness/types.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const timelineCounts = vi.hoisted(() => ({ diffTimeline: 0, hashItem: 0 }));
 
@@ -115,7 +116,7 @@ async function openIdleSession(adapter: HarnessAdapter, agent: AgentInfo) {
   const session = new MuxHarnessSession("idle-s1", bindingOf(agent, adapter), {
     adapter,
     listAgents,
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") {
         return {
           type: "pane_process_info",
@@ -128,7 +129,7 @@ async function openIdleSession(adapter: HarnessAdapter, agent: AgentInfo) {
         };
       }
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
     emit: (event) => events.push(event),
     negotiatedCapabilities: ["session.metrics"],

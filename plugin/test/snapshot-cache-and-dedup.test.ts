@@ -23,6 +23,7 @@ import {
 } from "../server/tmux/client.js";
 import { muxOverviewRpc } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -50,8 +51,8 @@ function mockBackend(handlers: {
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
-    request: (method: string, params: Record<string, unknown> = {}) =>
-      method === "ping" && handlers.ping ? handlers.ping() : req(method, params),
+    request: mockBackendRequest((method: string, params: Record<string, unknown> = {}) =>
+      method === "ping" && handlers.ping ? handlers.ping() : req(method, params)),
     ping: handlers.ping ?? (async () => ({ type: "pong", version: "1.0.0", protocol: 1 })),
     integrationList: async () => ({ type: "integration_list", integrations: [] }),
     subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -805,7 +806,7 @@ describe("Issue #22 Defect 1: TTY dedup rule and null-safe TTY validation compar
       {
         adapter,
         listAgents: async () => [liveAgent],
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
@@ -818,7 +819,7 @@ describe("Issue #22 Defect 1: TTY dedup rule and null-safe TTY validation compar
             };
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => emptySubscription(),
         emit: () => {},
       },
