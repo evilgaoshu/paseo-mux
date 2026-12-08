@@ -4,6 +4,7 @@ import type { AdapterResolver } from "./harness/resolve.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, persistenceOf } from "./binding.js";
 import { agentPlace, chatTitle } from "../shared/labels.js";
+import { herdrCoreMachine } from "../shared/remote.js";
 
 export interface DiscoveryOptions {
   /** Adapter routing for new work: a pane is listed only when `resolver.select(agent)` picks this adapter. */
@@ -30,6 +31,8 @@ export async function discoverSessions(
 ): Promise<ProviderSessionSummary[]> {
   const filtered = agents.filter(
     (agent) =>
+      herdrCoreMachine(agent.terminal_id) === null &&
+      herdrCoreMachine(agent.pane_id) === null &&
       options.resolver.select(agent.agent) === adapter &&
       (!input.cwd || agent.cwd === input.cwd || agent.foreground_cwd === input.cwd),
   );

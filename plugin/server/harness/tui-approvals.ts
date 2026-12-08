@@ -26,7 +26,7 @@ const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const OPTION_NUMBER_RE = /^\d+[.)]\s+/;
 const BRAILLE_SPINNER_RE = /[\u2800-\u28FF]/g;
 /** A highlighted option Allow may confirm: a one-time yes. */
-const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|trust|ok)\b/i;
+const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|trust|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
 /** Wording that makes a "yes" persistent; Allow never confirms these. */
 const PERSISTENT_ALLOW_RE =
   /\b(?:always|don'?t ask|do not ask|never ask|session|conversation|remember|permanent(?:ly)?|auto[- ]?(?:approve|accept|run)|all|every|from now on)\b/i;
@@ -34,7 +34,7 @@ const PERSISTENT_ALLOW_RE =
 export interface ParsedDialog {
   /** Card title: `<label>: <question>` or the generic fallback. */
   title: string;
-  /** Bottom of the visible dialog, shown as the card's reason. */
+  /** Dialog excerpt anchored on the prompt question (context above + options below), shown as the card's reason. */
   preview: string;
   /** Hash of `preview`; changes on every redraw (spinner, footer). */
   fingerprint: string;
@@ -44,7 +44,7 @@ export interface ParsedDialog {
    * `null` when no recognisable question is visible.
    */
   key: string | null;
-  /** Label of the option the selection cursor is on (numbering stripped), or `null` when none is visible. */
+  /** Label of the uniquely selected option (numbering stripped), or `null` when none or multiple cursor lines are visible. */
   highlighted: string | null;
 }
 
@@ -56,18 +56,115 @@ function isBoundary(line: string): boolean {
   return line.trim().length > 0 && BOX_BORDER_RE.test(line);
 }
 
-export function parseDialog(screenText: string, label: string): ParsedDialog {
-  const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
-  const meaningful = lines.filter((line) => line.trim().length > 0 && !BOX_BORDER_RE.test(line));
-  const tail = meaningful.slice(-MAX_DIALOG_LINES);
-  let preview = tail.join("\n").trim();
-  if (preview.length > MAX_DIALOG_CHARS) {
-    preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
-  }
-  const fingerprint = createHash("sha256")
+function hashPreview(preview: string, label: string): string {
+  return createHash("sha256")
     .update(preview || label)
     .digest("hex")
     .slice(0, 16);
+}
+
+function truncateHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return "";
+  return maxChars > 1 ? `${text.slice(0, maxChars - 1)}…` : text.slice(0, maxChars);
+}
+
+function buildLowerPreview(lowerLines: readonly string[], firstOptionIdx: number, maxChars: number): string {
+  const full = lowerLines.join("\n");
+  if (full.length <= maxChars) return full;
+
+  if (firstOptionIdx > 1) {
+    const optionCap = Math.floor(maxChars / 2);
+    const keptOptions: string[] = [];
+    let optLen = 0;
+    for (let i = firstOptionIdx; i < lowerLines.length; i++) {
+      const line = lowerLines[i]!;
+      const cost = keptOptions.length === 0 ? line.length : line.length + 1;
+      if (optLen + cost > optionCap) {
+        if (keptOptions.length === 0) keptOptions.push(truncateHead(line, optionCap));
+        break;
+      }
+      keptOptions.push(line);
+      optLen += cost;
+    }
+    const optionsPart = keptOptions.join("\n");
+    const headBudget = maxChars - optionsPart.length - 3; // "\n…\n"
+    if (headBudget > 0) {
+      const keptHead: string[] = [];
+      let headLen = 0;
+      for (let i = 0; i < firstOptionIdx; i++) {
+        const line = lowerLines[i]!;
+        const cost = keptHead.length === 0 ? line.length : line.length + 1;
+        if (headLen + cost > headBudget) {
+          const left = headBudget - headLen - (keptHead.length === 0 ? 0 : 1);
+          if (keptHead.length === 0 || left > 1) keptHead.push(truncateHead(line, Math.max(left, 0)));
+          break;
+        }
+        keptHead.push(line);
+        headLen += cost;
+      }
+      if (keptHead.length > 0) {
+        return `${keptHead.join("\n")}\n…\n${optionsPart}`;
+      }
+    }
+  }
+
+  const kept: string[] = [];
+  let len = 0;
+  for (const line of lowerLines) {
+    const cost = kept.length === 0 ? line.length : line.length + 1;
+    if (len + cost > maxChars) {
+      const left = maxChars - len - (kept.length === 0 ? 0 : 1);
+      if (kept.length === 0 || left > 1) kept.push(truncateHead(line, Math.max(left, 0)));
+      break;
+    }
+    kept.push(line);
+    len += cost;
+  }
+  return kept.join("\n");
+}
+
+function buildAnchoredPreview(
+  lines: readonly string[],
+  titleIdx: number,
+  lowerLines: readonly string[],
+  firstOptionIdx: number,
+): string {
+  let upperTotalLen = 0;
+  for (let i = titleIdx - 1; i >= 0 && upperTotalLen < MAX_DIALOG_CHARS; i--) {
+    const line = lines[i]!;
+    if (!line.trim() || BOX_BORDER_RE.test(line)) continue;
+    upperTotalLen += upperTotalLen === 0 ? line.length : line.length + 1;
+  }
+  const lowerBudget =
+    firstOptionIdx <= 1 && upperTotalLen > 0
+      ? Math.max(Math.floor(MAX_DIALOG_CHARS / 2), MAX_DIALOG_CHARS - upperTotalLen - 1)
+      : MAX_DIALOG_CHARS;
+  const lowerText = buildLowerPreview(lowerLines, firstOptionIdx, lowerBudget);
+  let remaining = MAX_DIALOG_CHARS - lowerText.length - 1;
+  const upperLines: string[] = [];
+  if (remaining > 0) {
+    for (let i = titleIdx - 1; i >= 0; i--) {
+      const line = lines[i]!;
+      if (!line.trim() || BOX_BORDER_RE.test(line)) continue;
+      const cost = upperLines.length === 0 ? line.length : line.length + 1;
+      if (cost <= remaining) {
+        upperLines.unshift(line);
+        remaining -= cost;
+      } else {
+        const avail = upperLines.length === 0 ? remaining : remaining - 1;
+        if (upperLines.length === 0 || avail > 1) {
+          upperLines.unshift(truncateHead(line, avail));
+        }
+        break;
+      }
+    }
+  }
+  return (upperLines.length > 0 ? [...upperLines, lowerText].join("\n") : lowerText).trim();
+}
+
+export function parseDialog(screenText: string, label: string): ParsedDialog {
+  const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
 
   let titleIdx = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -77,7 +174,12 @@ export function parseDialog(screenText: string, label: string): ParsedDialog {
     }
   }
   if (titleIdx < 0) {
-    return { title: `${label} needs approval`, preview, fingerprint, key: null, highlighted: null };
+    const meaningful = lines.filter((line) => line.trim().length > 0 && !BOX_BORDER_RE.test(line));
+    let preview = meaningful.slice(-MAX_DIALOG_LINES).join("\n").trim();
+    if (preview.length > MAX_DIALOG_CHARS) {
+      preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
+    }
+    return { title: `${label} needs approval`, preview, fingerprint: hashPreview(preview, label), key: null, highlighted: null };
   }
 
   const question = lines[titleIdx]!.match(PROMPT_TITLE_RE)![0].trim().slice(0, 100);
@@ -87,20 +189,42 @@ export function parseDialog(screenText: string, label: string): ParsedDialog {
     if (isBoundary(line)) break;
     if (line.trim()) above.unshift(line);
   }
+  const lowerLines: string[] = [lines[titleIdx]!];
   const below: string[] = [];
-  let highlighted: string | null = null;
+  let cursorCount = 0;
+  let candidate: string | null = null;
   let inOptions = false;
+  let firstOptionIdx = -1;
+  let boundaryIdx = -1;
   for (let i = titleIdx + 1; i < lines.length; i++) {
     const line = lines[i]!;
-    if (isBoundary(line)) break;
+    if (isBoundary(line)) {
+      boundaryIdx = i;
+      break;
+    }
     if (!line.trim()) continue;
     const isCursor = CURSOR_MARKER_RE.test(line);
-    if (isCursor || NUMBERED_OPTION_RE.test(line)) inOptions = true;
-    if (isCursor && highlighted === null) {
-      highlighted = line.replace(CURSOR_MARKER_RE, "").replace(OPTION_NUMBER_RE, "").trim() || null;
+    if (isCursor || NUMBERED_OPTION_RE.test(line)) {
+      if (!inOptions) firstOptionIdx = lowerLines.length;
+      inOptions = true;
+    }
+    if (isCursor) {
+      cursorCount += 1;
+      candidate = line.replace(CURSOR_MARKER_RE, "").replace(OPTION_NUMBER_RE, "").trim() || null;
     }
     if (!inOptions && below.length < MAX_CONTEXT_LINES) below.push(line);
+    lowerLines.push(line);
   }
+  // A border-like line (e.g. `-----` inside a Codex command body) can end the scan before the real
+  // options; a cursor drawn past it must still make the selection ambiguous, never be silently skipped.
+  if (boundaryIdx >= 0) {
+    for (let i = boundaryIdx + 1; i < lines.length; i++) {
+      if (CURSOR_MARKER_RE.test(lines[i]!) && lines[i]!.replace(CURSOR_MARKER_RE, "").trim()) cursorCount += 1;
+    }
+  }
+  const highlighted = cursorCount === 1 ? candidate : null;
+  const preview = buildAnchoredPreview(lines, titleIdx, lowerLines, firstOptionIdx);
+  const fingerprint = hashPreview(preview, label);
   const key = [...above, lines[titleIdx]!, ...below].map(normalizeKeyLine).filter(Boolean).join("\n");
   return { title: `${label}: ${question}`, preview, fingerprint, key, highlighted };
 }

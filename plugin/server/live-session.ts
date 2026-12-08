@@ -29,8 +29,13 @@ export class LiveSession {
   private screenTurn: string | null = null;
 
   observeTurn(turnId: string, state: string): void {
-    if (state === "started") this.screenTurn = null;
-    else if (state === "completed" || state === "failed" || state === "canceled") this.screenTurn = turnId;
+    if (state === "started") {
+      this.screenTurn = null;
+      this.scheduleConnectivityNotice();
+    } else if (state === "completed" || state === "failed" || state === "canceled") {
+      this.screenTurn = turnId;
+      if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
+    }
   }
 
   private timer: NodeJS.Timeout | undefined;
@@ -44,7 +49,7 @@ export class LiveSession {
   private lastNotifyAt = 0;
   /** Status-evidence mode: one reconcile timer armed for the tracker's next deadline. */
   private deadlineTimer: NodeJS.Timeout | undefined;
-  /** Grace/cooldown timer before surfacing a user-facing disconnect warning notice. */
+  /** Timer driving disconnect warning notices and in-flight turn give-up deadlines. */
   private connectivityNoticeTimer: NodeJS.Timeout | undefined;
   /** Transcript-mode idle-settle safety valve: prevents an active turn from spinning forever if the backend is idle/done without a trailing text turn-end. */
   private transcriptIdleSince: number | null = null;
@@ -132,7 +137,7 @@ export class LiveSession {
     })();
   }
 
-  /** Arm (or clear) the delayed connectivity-notice timer from the tracker's next notice deadline. */
+  /** Arm (or clear) the connectivity timer from the tracker's next disconnect deadline (notice or turn give-up). */
   scheduleConnectivityNotice(): void {
     clearTimeout(this.connectivityNoticeTimer);
     this.connectivityNoticeTimer = undefined;
