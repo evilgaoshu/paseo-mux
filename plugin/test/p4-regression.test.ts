@@ -11,7 +11,7 @@ import { MUX_BIND_OPTION } from "../shared/model.js";
 import type { SubscriptionDescriptor, SubscriptionEventEnvelope, BackendSubscription } from "../server/backend/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { LaunchResult } from "../server/launch.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter, type FakeTranscriptEntry } from "./fake-harness.js";
 
 /**
@@ -101,14 +101,14 @@ class World {
     return {
       adapter: this.adapter,
       listAgents: async () => { if (this.down) throw this.down; return structuredClone(this.gone ? [...this.extraAgents] : [this.agent, ...this.extraAgents]); },
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         if (this.down) throw this.down;
         if (method === "pane.process_info") this.moveDuringProcessRead?.();
         if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
           pane_id: this.agent.pane_id, foreground_process_group_id: this.pid, tty: this.tty, foreground_processes: [{ pid: this.pid, name: "fake" }] } };
         this.delivered.push({ method, params });
         return { type: "agent_prompted", agent: this.agent };
-      },
+      }),
       subscribe: async (descriptors, options) => { const sub = new Sub(descriptors, options?.signal); this.subs.push(sub); return sub.handle(); },
       emit, bindHistoryDelayMs: 60_000,
       launch: async () => launchOf(this.agent),

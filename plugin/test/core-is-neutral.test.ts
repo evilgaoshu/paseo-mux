@@ -16,7 +16,7 @@ import { muxOverviewRpc } from "../shared/rpc.js";
 import { muxSettings, isHarnessEnabled } from "../shared/settings.js";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const config: ProviderSessionConfig = {
   cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true,
@@ -156,10 +156,10 @@ describe("neutral core", () => {
     const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
-      } }),
+      } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -183,10 +183,10 @@ describe("neutral core", () => {
     const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
-      } }),
+      } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -207,10 +207,10 @@ describe("neutral core", () => {
     const session = new MuxHarnessSession("local", binding, {
       adapter,
       listAgents: async () => [agent],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
-      } }),
+      } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -412,10 +412,10 @@ describe("neutral core", () => {
     const session = new MuxHarnessSession("lazy-1", binding, {
       adapter,
       listAgents: async () => [currentAgent],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
-      } }),
+      } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -495,10 +495,10 @@ describe("neutral core", () => {
     const session = new MuxHarnessSession("lazy-fast", binding, {
       adapter,
       listAgents: async () => [currentAgent],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
-      } }),
+      } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -618,10 +618,10 @@ describe("neutral core", () => {
     const session = new MuxHarnessSession("degraded-1", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }],
-      } }),
+      } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });

@@ -10,7 +10,7 @@ import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { launchAgent } from "../server/launch.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 let tempDir: string;
 let savedAgyDataDir: string | undefined;
@@ -132,7 +132,7 @@ describe("agyAdapter contract & process identity", () => {
     const delivery1 = await agyAdapter.submitPrompt(
       { pid: process.pid, ref: null, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello turn 1",
-      { signal: ctrl.signal, request: req1 },
+      { signal: ctrl.signal, request: mockBackendRequest(req1) },
     );
     expect(delivery1).toEqual({ type: "accepted" });
     expect(req1).toHaveBeenCalledWith("agent.prompt", { target: "pane-agy-1", text: "hello turn 1" }, { signal: ctrl.signal });
@@ -146,7 +146,7 @@ describe("agyAdapter contract & process identity", () => {
     const delivery2 = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello turn 2",
-      { signal: ctrl.signal, request: req2 },
+      { signal: ctrl.signal, request: mockBackendRequest(req2) },
     );
     expect(delivery2).toEqual({ type: "accepted" });
 
@@ -159,7 +159,7 @@ describe("agyAdapter contract & process identity", () => {
     const deliverySteer = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "steer turn 2",
-      { signal: ctrl.signal, request: reqSteer, delivery: "steer" },
+      { signal: ctrl.signal, request: mockBackendRequest(reqSteer), delivery: "steer" },
     );
     expect(deliverySteer).toEqual({ type: "accepted" });
     expect(reqSteer).toHaveBeenCalledWith(
@@ -176,7 +176,7 @@ describe("agyAdapter contract & process identity", () => {
     const deliveryMismatch = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello mismatch",
-      { signal: ctrl.signal, request: reqMismatch },
+      { signal: ctrl.signal, request: mockBackendRequest(reqMismatch) },
     );
     expect(deliveryMismatch.type).toBe("uncertain");
 
@@ -221,7 +221,7 @@ describe("agyAdapter contract & process identity", () => {
     const sessionConfig: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
     const result = await launchAgent(
       {
-        request,
+        request: mockBackendRequest(request),
         checkDirectory: async () => {},
         realpath: async (p) => p,
         makeName: () => "paseo-agy001",

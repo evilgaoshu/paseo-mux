@@ -7,7 +7,7 @@ import { capabilitiesFor } from "../server/session.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { muxChatReconnectRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const baseConfig: ProviderSessionConfig = {
   cwd: "/work",
@@ -206,14 +206,14 @@ describe("mux.chat.reconnect", () => {
         socketPath: "/tmp/mux-test.sock",
         readSettings: async () => ({ piEnabled: true }),
         connect: async () => ({ version: "0.9.5" }),
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "ping") return { type: "pong", version: "0.9.5", protocol: 1 };
           if (method === "agent.list") return { type: "agent_list", agents: options.liveAgents };
           if (method === "pane.list") return { type: "pane_list", panes: [] };
           if (method === "tab.list") return { type: "tab_list", tabs: [] };
           if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
           return {};
-        },
+        }),
         harnesses: [adapter],
         openSessions,
         now: options.now,

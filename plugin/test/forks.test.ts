@@ -11,6 +11,7 @@ import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { NativeFork } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const header = (id: string, parentSession?: string) => [
   JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-10-12T00:00:00.000Z", cwd: "/w", ...(parentSession ? { parentSession } : {}) }),
@@ -81,9 +82,9 @@ describe("ForkWatcher", () => {
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession("local", bindingOf(state.agent, adapter), {
       adapter, listAgents: async () => [state.agent],
-      request: async () => ({ type: "pane_process_info", process_info: {
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
         pane_id: "pane", foreground_process_group_id: 100, tty: "/dev/pts/fake",
-        foreground_processes: [{ pid: 100, name: "fake" }] } }),
+        foreground_processes: [{ pid: 100, name: "fake" }] } })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });

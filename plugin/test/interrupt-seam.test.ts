@@ -5,6 +5,7 @@ import { bindingOf } from "../server/binding.js";
 import type { InterruptResult } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 /** An adapter with its own identity-bound Stop is used instead of terminal keys. */
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
@@ -32,12 +33,12 @@ it.each<[InterruptResult, string | null, boolean]>([
   const current = structuredClone(agent);
   const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
     adapter, listAgents: async () => [structuredClone(current)],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
         foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
       methods.push(method);
       return { type: "agent_prompted", agent: current };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
   });
@@ -70,11 +71,11 @@ it("emits interrupt-unavailable when adapter Stop runs with no committed occupan
   const current = { ...structuredClone(agent), agent_status: "working" as const };
   const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
     adapter, listAgents: async () => [structuredClone(current)],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       methods.push(method);
       return { type: "pane_process_info", process_info: { pane_id: "pane", foreground_process_group_id: 100,
         tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
   });

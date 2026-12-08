@@ -12,6 +12,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter, BackendRequestFn } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const pane = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
   terminal_id: "t1", pane_id: "w3N:p1", agent: "claude", name: null, agent_status: "done", agent_session: null,
@@ -25,14 +26,14 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-const request: BackendRequestFn = async (method) => {
+const request: BackendRequestFn = mockBackendRequest(async (method) => {
   if (method === "pane.read") return { type: "pane_read", read: { pane_id: "w3N:p1", text: "$ " } };
   if (method === "pane.process_info") {
     return { type: "pane_process_info", process_info: { pane_id: "w3N:p1", shell_pid: 100, foreground_process_group_id: 200, tty: "/dev/ttys001",
       foreground_processes: [{ pid: 200, name: "claude", argv0: "claude", argv: ["claude"] }] } };
   }
   return { type: "ok" };
-};
+});
 
 /** Open `binding` the way Paseo does and return the events up to the open. */
 async function open(adapter: HarnessAdapter, binding: Binding, agents: AgentInfo[], history: "replay" | "skip" | "replay-live" = "replay") {
