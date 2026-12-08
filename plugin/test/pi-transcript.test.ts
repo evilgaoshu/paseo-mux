@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
 import { mapPiBranchToProviderItems } from "../server/harness/pi/to-provider-items.js";
 import { activePiBranch, observePiBranch, parsePiTranscript, piTitle } from "../server/harness/pi/transcript.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const dirs: string[] = [];
 async function sandbox() {
@@ -233,7 +234,7 @@ describe("Pi transcript reader", () => {
       path,
       nativeSessionKey: path,
       ref: { kind: "path", value: path },
-      pane: { terminalId: "term-1", paneId: () => "pane-1", signal: controller.signal, request },
+      pane: { terminalId: "term-1", paneId: () => "pane-1", signal: controller.signal, request: mockBackendRequest(request) },
     });
     try {
       await reader.snapshot();

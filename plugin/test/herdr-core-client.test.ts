@@ -45,6 +45,7 @@ class FakeHerdrCore {
   readonly calls: RpcCall[] = [];
   readonly frames: ReceivedFrame[] = [];
   readonly subSockets: Socket[] = [];
+  readonly sockets: Socket[] = [];
   private handlers = new Map<string, (params: Record<string, unknown>, socket: Socket) => unknown>();
 
   private constructor(
@@ -60,6 +61,7 @@ class FakeHerdrCore {
     const socketPath = join(dir, "default.sock");
     let fake: FakeHerdrCore;
     const server = createServer((sock) => {
+      fake.sockets.push(sock);
       let rxBuf: Buffer = Buffer.alloc(0);
       let isFramed = false;
       sock.on("error", () => {});
@@ -184,6 +186,7 @@ class FakeHerdrCore {
   }
 
   async close(): Promise<void> {
+    for (const sock of this.sockets) sock.destroy();
     for (const sock of this.subSockets) sock.destroy();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     await rm(this.dir, { recursive: true, force: true });
@@ -829,6 +832,299 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     const started = await client.request("agent.start", { pane_id: "hc:t20", name: "paseo-4", kind: "claude" });
     expect(started).toMatchObject({ type: "agent_started", agent: { pane_id: "hc:t20", name: "paseo-4" } });
     expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+  });
+
+  it("caps framed stream rxBuf, rejects oversized frame length header before buffering, and caps RPC buffer (#23 A1)", async () => {
+    const rawDir = await mkdtemp(join(tmpdir(), "raw-hc-cap-"));
+    const rawSocketPath = join(rawDir, "cap.sock");
+    let mode: "oversized-frame-header" | "oversized-hello" | "oversized-rpc" | "trickle-rpc" | "normal-rpc" = "oversized-frame-header";
+
+    const server = createServer((sock) => {
+      let rxBuf = Buffer.alloc(0);
+      sock.on("error", () => {});
+      sock.on("data", (chunk: Buffer) => {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+        for (let nl = rxBuf.indexOf(0x0a); nl !== -1; nl = rxBuf.indexOf(0x0a)) {
+        const line = rxBuf.subarray(0, nl).toString("utf8");
+        rxBuf = rxBuf.subarray(nl + 1);
+        const req = JSON.parse(line) as RpcCall;
+        if (req.method !== "hello") {
+          // RPC on an established (possibly reused) connection: answer by the request's own id.
+          if (mode === "oversized-rpc") {
+            sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { blob: "a".repeat(600) } })}\n`);
+          } else if (mode === "trickle-rpc") {
+            // An unterminated response that keeps growing across several writes must not be buffered past the cap.
+            const body = `{"jsonrpc":"2.0","id":${req.id},"result":{"blob":"${"b".repeat(600)}`;
+            for (let i = 0; i < body.length; i += 100) sock.write(body.slice(i, i + 100));
+          } else {
+            sock.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { address: "t1", cols: 80, rows: 24, state: "live" } })}\n`,
+            );
+          }
+          continue;
+        }
+        {
+          if (mode === "oversized-hello") {
+            // Send a giant line without newline exceeding maxBufferBytes
+            sock.write("x".repeat(600));
+            return;
+          }
+          if (mode === "oversized-frame-header") {
+            sock.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { generation: 1, version: "0.1.23", framed: true, features: ["automatic_input"] },
+              }) + "\n",
+            );
+            // Send ONLY a 9-byte header claiming a 10 MiB payload — client must reject immediately before buffering.
+            const fakeHeader = Buffer.alloc(9);
+            fakeHeader.writeUInt32LE(0, 0);
+            fakeHeader.writeUInt8(HC_FRAME_KIND.DATA, 4);
+            fakeHeader.writeUInt32LE(10 * 1024 * 1024, 5);
+            sock.write(fakeHeader);
+            return;
+          }
+          sock.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { generation: 1, version: "0.1.23", framed: false, features: [] },
+            }) + "\n",
+          );
+        }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(rawSocketPath, resolve));
+    let client: ReturnType<typeof createHerdrCoreClient> | undefined;
+    try {
+      client = createHerdrCoreClient({
+        socketPath: rawSocketPath,
+        home: tempDir,
+        env: {},
+        maxBufferBytes: 256,
+      });
+
+      // 1. Oversized RPC response fails cleanly with hc_buffer_overflow (no hang)
+      mode = "oversized-rpc";
+      await expect(client.request("pane.read", { pane_id: "hc:t1" })).rejects.toMatchObject({
+        code: "hc_buffer_overflow",
+      });
+
+      // 2. Subsequent normal RPC succeeds cleanly
+      mode = "normal-rpc";
+      const ok = await client.ping();
+      expect(ok.type).toBe("pong");
+
+      // 2b. An unterminated response trickling in past the cap on the reused connection also fails with
+      // hc_buffer_overflow, and the client reconnects for the next request.
+      mode = "trickle-rpc";
+      await expect(client.request("pane.read", { pane_id: "hc:t1" })).rejects.toMatchObject({
+        code: "hc_buffer_overflow",
+      });
+      mode = "normal-rpc";
+      expect((await client.ping()).type).toBe("pong");
+
+      // 3. Framed paste rejects oversized 9-byte length header immediately before buffering payload
+      // First call inside sendText(bracketed) is terminal.get (normal-rpc), then framed connect sees oversized header.
+      const framedDir = await mkdtemp(join(tmpdir(), "raw-hc-framed-"));
+      const framedSock = join(framedDir, "framed.sock");
+      let framedMode: "oversized-header" | "oversized-hello" = "oversized-header";
+      const framedServer = createServer((sock) => {
+        let rxBuf = Buffer.alloc(0);
+        sock.on("error", () => {});
+        sock.on("data", (chunk: Buffer) => {
+          rxBuf = Buffer.concat([rxBuf, chunk]);
+          for (let nl = rxBuf.indexOf(0x0a); nl !== -1; nl = rxBuf.indexOf(0x0a)) {
+          const line = rxBuf.subarray(0, nl).toString("utf8");
+          rxBuf = rxBuf.subarray(nl + 1);
+          const req = JSON.parse(line) as RpcCall & { params?: { framed?: boolean } };
+          const framedHello = req.method === "hello" && req.params?.framed === true;
+          if (req.method === "hello" && !framedHello) {
+            // Plain (persistent, reusable) RPC connection.
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { generation: 1, version: "0.1.23" } }) + "\n");
+            continue;
+          }
+          if (!framedHello) {
+            // terminal.get etc. on the RPC connection
+            sock.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { address: "t1", cols: 80, rows: 24, state: "live" },
+              }) + "\n",
+            );
+            continue;
+          }
+          {
+            if (framedMode === "oversized-hello") {
+              sock.write("y".repeat(600));
+              return;
+            }
+            sock.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: { generation: 1, version: "0.1.23", framed: true, features: ["automatic_input"] },
+              }) + "\n",
+            );
+            const hdr = Buffer.alloc(9);
+            hdr.writeUInt32LE(0, 0);
+            hdr.writeUInt8(HC_FRAME_KIND.DATA, 4);
+            hdr.writeUInt32LE(10 * 1024 * 1024, 5);
+            sock.write(hdr);
+            return;
+          }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => framedServer.listen(framedSock, resolve));
+      let framedClient: ReturnType<typeof createHerdrCoreClient> | undefined;
+      try {
+        framedClient = createHerdrCoreClient({
+          socketPath: framedSock,
+          home: tempDir,
+          env: {},
+          maxBufferBytes: 256,
+        });
+        framedMode = "oversized-header";
+        await expect(
+          framedClient.request("pane.send_text", { pane_id: "hc:t1", text: "hi", bracketed: true }),
+        ).rejects.toMatchObject({ code: "hc_frame_too_large" });
+
+        framedMode = "oversized-hello";
+        await expect(
+          framedClient.request("pane.send_text", { pane_id: "hc:t1", text: "hi", bracketed: true }),
+        ).rejects.toMatchObject({ code: "hc_buffer_overflow" });
+      } finally {
+        // The RPC connection is persistent: drop it, or server.close() waits for it forever.
+        framedClient?.dispose();
+        await new Promise<void>((resolve) => framedServer.close(() => resolve()));
+        await rm(framedDir, { recursive: true, force: true });
+      }
+    } finally {
+      client?.dispose();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(rawDir, { recursive: true, force: true });
+    }
+  });
+
+  it("disconnects and reconnects cleanly when subscription buf or queue cap is exceeded (#23 A1)", async () => {
+    const subDir = await mkdtemp(join(tmpdir(), "raw-hc-sub-cap-"));
+    const subSock = join(subDir, "sub.sock");
+    let subConnCount = 0;
+    let currentSubSock: Socket | null = null;
+
+    const server = createServer((sock) => {
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("error", () => {});
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf("\n");
+          if (!line.trim()) continue;
+          const req = JSON.parse(line) as RpcCall;
+          if (req.method === "hello") {
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { generation: 1, version: "0.1.23" } }) + "\n");
+          } else if (req.method === "events.subscribe") {
+            subConnCount += 1;
+            currentSubSock = sock;
+            const term = {
+              address: "t9",
+              pid: 900,
+              cwd: "/repo",
+              state: "live",
+              turn: 1,
+              labels: { "herdr.space": "repo", "herdr.tab": "1" },
+              status: { app: "claude-code", state: "idle" },
+            };
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { seq: 1, terminals: [term] } }) + "\n");
+            if (subConnCount === 2) {
+              // Second connection (after reconnect): send a normal status event
+              sock.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "event",
+                  params: { kind: "status", terminal: "t9", status: { app: "claude-code", state: "working" }, turn: 2 },
+                }) + "\n",
+              );
+            }
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(subSock, resolve));
+    try {
+      // 1. Line buffer overflow -> observer.disconnected -> reconnect -> observer.connected -> delivers live event
+      subConnCount = 0;
+      currentSubSock = null;
+      const clientBuf = createHerdrCoreClient({
+        socketPath: subSock,
+        home: tempDir,
+        env: {},
+        maxBufferBytes: 512,
+        reconnectBaseDelayMs: 10,
+        reconnectMaxDelayMs: 20,
+      });
+      const sub1 = clientBuf.subscribe([{ type: "pane.agent_status_changed", pane_id: "hc:t9" }]);
+      const iter1 = sub1[Symbol.asyncIterator]();
+      expect((await iter1.next()).value).toEqual({ event: "observer.connected", data: undefined });
+      // Send an oversized line exceeding maxBufferBytes after subscription is live
+      currentSubSock!.write(`${"z".repeat(700)}\n`);
+      const disc1 = (await iter1.next()).value;
+      expect(disc1?.event).toBe("observer.disconnected");
+      expect((disc1?.data as { reason?: string } | undefined)?.reason).toContain("exceeded 512 bytes");
+      expect((await iter1.next()).value).toEqual({ event: "observer.connected", data: undefined });
+      const resumed1 = (await iter1.next()).value;
+      expect(resumed1).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t9", agent_status: "working" },
+      });
+      expect(subConnCount).toBe(2);
+      sub1.close();
+
+      // 2. Event queue overflow -> observer.disconnected -> reconnect -> observer.connected -> delivers live event
+      subConnCount = 0;
+      currentSubSock = null;
+      const clientQueue = createHerdrCoreClient({
+        socketPath: subSock,
+        home: tempDir,
+        env: {},
+        maxEventQueue: 4,
+        reconnectBaseDelayMs: 10,
+        reconnectMaxDelayMs: 20,
+      });
+      const sub2 = clientQueue.subscribe([{ type: "pane.agent_status_changed", pane_id: "hc:t9" }]);
+      const iter2 = sub2[Symbol.asyncIterator]();
+      expect((await iter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
+      // Burst more notifications than maxEventQueue in a single write while consumer is not draining
+      const lines: string[] = [];
+      for (let i = 0; i < 12; i++) {
+        lines.push(JSON.stringify({ jsonrpc: "2.0", method: "heartbeat", params: { seq: i } }));
+      }
+      currentSubSock!.write(`${lines.join("\n")}\n`);
+      const disc2 = (await iter2.next()).value;
+      expect(disc2?.event).toBe("observer.disconnected");
+      expect((disc2?.data as { reason?: string } | undefined)?.reason).toContain("exceeded 4 items");
+      expect((await iter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
+      const resumed2 = (await iter2.next()).value;
+      expect(resumed2).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t9", agent_status: "working" },
+      });
+      expect(subConnCount).toBe(2);
+      sub2.close();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(subDir, { recursive: true, force: true });
+    }
   });
 });
 

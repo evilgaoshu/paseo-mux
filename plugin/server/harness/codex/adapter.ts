@@ -2,9 +2,10 @@ import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js
 import { confinedRegularSessionPath } from "../../activity.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
+import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
-import { readCodexLatestQuota } from "../../quota.js";
+import { readCodexLatestQuota } from "./quota.js";
 import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { listCodexCommands } from "./commands.js";
@@ -16,7 +17,7 @@ import {
   resolveCodexSessionFile,
   type CodexPathContext,
 } from "./paths.js";
-import { parseCodexSnapshot } from "./transcript.js";
+import { createCodexIncrementalParser, parseCodexSnapshot } from "./transcript.js";
 
 export interface CodexTranscriptLocator extends TranscriptLocator {
   sessionId?: string;
@@ -99,11 +100,16 @@ export function openCodexTranscript(
       updatedAt: ctx.updatedAt,
       expectedSessionId: locator.sessionId,
     });
+  const incremental = createCodexIncrementalParser({
+    namespace,
+    expectedSessionId: locator.sessionId,
+  });
 
   if (locator.path) {
     return openJsonlTranscript({
       path: locator.path,
       parseSnapshot,
+      incremental,
       pollMs: options.pollMs,
     });
   }
@@ -112,6 +118,7 @@ export function openCodexTranscript(
   return openJsonlTranscript({
     resolvePath: (signal) => findCodexRolloutFile(sessionId, locator.pathContext, signal),
     parseSnapshot,
+    incremental,
     pollMs: options.pollMs,
   });
 }
@@ -145,7 +152,7 @@ export const codexAdapter: CodexAdapter = {
   nativeSessionKey: (ref) => (ref.kind === "path" ? normalizeCodexPath(ref.value) ?? ref.value : ref.value),
   resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, ctx),
   openTranscript: (locator: CodexTranscriptLocator) => openCodexTranscript(locator),
-  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
     const expectation = {
       terminalId: target.terminalId,

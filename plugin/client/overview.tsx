@@ -114,6 +114,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
+  const clearSearch = useCallback(() => setSearch(""), []);
 
   return (
     <ScrollView
@@ -193,25 +194,30 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
 
       {connected && items.length > 0 ? (
         <View style={styles.stack}>
-          <TextInput
-            accessibilityLabel="Search panes"
-            placeholder="Search agents, terminals, hosts, folders"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            value={search}
-            onChangeText={setSearch}
-            autoCapitalize="none"
-            autoCorrect={false}
-            clearButtonMode="while-editing"
-            style={styles.search}
-          />
-          <View style={styles.filterRow} accessibilityRole="tablist">
+          <View style={styles.searchBox}>
+            <TextInput
+              accessibilityLabel="Search panes"
+              placeholder="Search agents, terminals, hosts, folders"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              value={search}
+              onChangeText={setSearch}
+              autoCapitalize="none"
+              autoCorrect={false}
+              clearButtonMode="never"
+              style={styles.search}
+            />
+            {search.length > 0 ? (
+              <IconButton glyph="×" label="Clear search" onPress={clearSearch} styles={styles} />
+            ) : null}
+          </View>
+          <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Status">
             <Text style={styles.filterLabel}>Status</Text>
             {visibleFilters.map(({ id, label }) => (
-              <Chip key={id} label={label} count={counts[id]} selected={filter === id} tone={id === "blocked" ? "warning" : undefined} onPress={() => setFilter(id)} styles={styles} theme={theme} />
+              <Chip key={id} label={label} count={counts[id]} selected={filter === id} tone={id === "blocked" ? "warning" : undefined} onPress={() => setFilter(id)} accessibilityRole="tab" styles={styles} theme={theme} />
             ))}
           </View>
           {multiHost ? (
-            <View style={styles.filterRow} accessibilityRole="tablist">
+            <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Host">
               <Text style={styles.filterLabel}>Host</Text>
               <Chip
                 key="all"
@@ -219,6 +225,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
                 count={perHostCounts.all ?? 0}
                 selected={activeHost === "all"}
                 onPress={() => setHostFilter("all")}
+                accessibilityRole="tab"
                 styles={styles}
                 theme={theme}
               />
@@ -234,6 +241,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
                     selected={selected}
                     icon={<HostIcon remote={remote} color={iconColor} size={12} />}
                     onPress={() => setHostFilter(host)}
+                    accessibilityRole="tab"
                     styles={styles}
                     theme={theme}
                   />
@@ -242,7 +250,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
             </View>
           ) : null}
           {multiBackend ? (
-            <View style={styles.filterRow} accessibilityRole="tablist">
+            <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Backend">
               <Text style={styles.filterLabel}>Backend</Text>
               <Chip
                 key="all"
@@ -250,6 +258,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
                 count={perBackendCounts.all ?? 0}
                 selected={activeBackend === "all"}
                 onPress={() => setBackendFilter("all")}
+                accessibilityRole="tab"
                 styles={styles}
                 theme={theme}
               />
@@ -260,6 +269,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
                   count={perBackendCounts[backend] ?? 0}
                   selected={activeBackend === backend}
                   onPress={() => setBackendFilter(backend)}
+                  accessibilityRole="tab"
                   styles={styles}
                   theme={theme}
                 />

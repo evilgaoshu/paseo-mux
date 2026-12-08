@@ -79,6 +79,169 @@ export interface ParsedClaudeTranscript {
   readonly totalCostUsd?: number;
 }
 
+function assistantMessageId(entry: ClaudeEntry): string | undefined {
+  return entry.type === "assistant" ? string(record(entry.raw.message)?.id) : undefined;
+}
+
+function assistantToolUseIds(entry: ClaudeEntry): string[] {
+  if (entry.type !== "assistant") return [];
+  const content = record(entry.raw.message)?.content;
+  if (!Array.isArray(content)) return [];
+  const ids: string[] = [];
+  for (const block of content) {
+    const part = record(block);
+    if (part?.type === "tool_use" && typeof part.id === "string" && part.id) {
+      ids.push(part.id);
+    }
+  }
+  return ids;
+}
+
+function toolResultOnlyIds(entry: ClaudeEntry): string[] | null {
+  if (entry.type !== "user") return null;
+  const content = record(entry.raw.message)?.content;
+  if (!Array.isArray(content) || content.length === 0) return null;
+  const ids: string[] = [];
+  for (const block of content) {
+    const part = record(block);
+    if (part?.type !== "tool_result") return null;
+    if (typeof part.tool_use_id === "string" && part.tool_use_id) {
+      ids.push(part.tool_use_id);
+    }
+  }
+  return ids;
+}
+
+interface ReconstructedClaudeBranch {
+  readonly branch: ClaudeEntry[];
+  readonly hasTreeLinks: boolean;
+  readonly lastLeafUuid?: string;
+  readonly activeUuids: Set<string>;
+  readonly activeMsgIds: Set<string>;
+  readonly activeToolUseIds: Set<string>;
+  readonly inactiveAssistantMsgIds: Set<string>;
+  readonly inactiveToolResultIds: Set<string>;
+}
+
+function reconstructClaudeBranch(
+  allNodes: readonly ClaudeEntry[],
+  byUuid: ReadonlyMap<string, ClaudeEntry>,
+): ReconstructedClaudeBranch {
+  const hasTreeLinks = allNodes.some((entry) => typeof entry.parentUuid === "string" && byUuid.has(entry.parentUuid));
+  if (!hasTreeLinks) {
+    return {
+      branch: [...allNodes],
+      hasTreeLinks: false,
+      activeUuids: new Set(),
+      activeMsgIds: new Set(),
+      activeToolUseIds: new Set(),
+      inactiveAssistantMsgIds: new Set(),
+      inactiveToolResultIds: new Set(),
+    };
+  }
+
+  let leaf: ClaudeEntry | undefined;
+  for (let i = allNodes.length - 1; i >= 0; i--) {
+    const candidate = allNodes[i];
+    if (candidate.uuid) {
+      leaf = candidate;
+      break;
+    }
+  }
+  if (!leaf?.uuid) {
+    return {
+      branch: [...allNodes],
+      hasTreeLinks: true,
+      activeUuids: new Set(),
+      activeMsgIds: new Set(),
+      activeToolUseIds: new Set(),
+      inactiveAssistantMsgIds: new Set(),
+      inactiveToolResultIds: new Set(),
+    };
+  }
+
+  const activeUuids = new Set<string>();
+  const activeMsgIds = new Set<string>();
+  const activeToolUseIds = new Set<string>();
+
+  const addWithAncestors = (startUuid: string | null | undefined): boolean => {
+    let added = false;
+    let cursor = startUuid;
+    while (cursor && !activeUuids.has(cursor)) {
+      const node = byUuid.get(cursor);
+      if (!node) break;
+      activeUuids.add(cursor);
+      added = true;
+      if (node.type === "assistant") {
+        const msgId = assistantMessageId(node);
+        if (msgId) activeMsgIds.add(msgId);
+        for (const toolId of assistantToolUseIds(node)) activeToolUseIds.add(toolId);
+      }
+      cursor = node.parentUuid ?? node.logicalParentUuid;
+    }
+    return added;
+  };
+
+  addWithAncestors(leaf.uuid);
+
+  // Claude Code 2.1.x writes parallel tool_use blocks as separate assistant lines sharing
+  // `message.id`, and each parallel tool_result user line sets `parentUuid` directly to its own
+  // tool_use line (forming a small fork/join DAG rather than a single linear chain). Expand the
+  // active subgraph to a fixed point so parallel tool_use/tool_result siblings are preserved while
+  // abandoned `/rewind` user-prompt branches are still pruned.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const entry of allNodes) {
+      if (!entry.uuid || activeUuids.has(entry.uuid)) continue;
+      if (entry.type === "assistant") {
+        const msgId = assistantMessageId(entry);
+        if (msgId && activeMsgIds.has(msgId)) {
+          if (addWithAncestors(entry.uuid)) changed = true;
+        }
+        continue;
+      }
+      if (entry.type === "user") {
+        const resultIds = toolResultOnlyIds(entry);
+        if (!resultIds) continue;
+        const parentActive = Boolean(entry.parentUuid && activeUuids.has(entry.parentUuid));
+        const answersActiveTool = resultIds.some((id) => activeToolUseIds.has(id));
+        if (parentActive || answersActiveTool) {
+          if (addWithAncestors(entry.uuid)) changed = true;
+        }
+      }
+    }
+  }
+
+  const branch: ClaudeEntry[] = [];
+  const inactiveAssistantMsgIds = new Set<string>();
+  const inactiveToolResultIds = new Set<string>();
+  for (const entry of allNodes) {
+    if (!entry.uuid || activeUuids.has(entry.uuid)) {
+      branch.push(entry);
+    } else if (entry.type === "assistant") {
+      const msgId = assistantMessageId(entry);
+      if (msgId) inactiveAssistantMsgIds.add(msgId);
+    } else if (entry.type === "user") {
+      const resultIds = toolResultOnlyIds(entry);
+      if (resultIds) {
+        for (const tid of resultIds) inactiveToolResultIds.add(tid);
+      }
+    }
+  }
+
+  return {
+    branch,
+    hasTreeLinks: true,
+    lastLeafUuid: leaf.uuid,
+    activeUuids,
+    activeMsgIds,
+    activeToolUseIds,
+    inactiveAssistantMsgIds,
+    inactiveToolResultIds,
+  };
+}
+
 /**
  * Parse raw Claude Code JSONL lines and reconstruct the active branch.
  * - Filters `isSidechain === true` and non-conversational noise entries.
@@ -135,111 +298,178 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
     if (uuid) byUuid.set(uuid, entry);
   }
 
-  // Reconstruct active branch if the transcript carries parentUuid links.
-  const hasTreeLinks = allNodes.some((entry) => typeof entry.parentUuid === "string" && byUuid.has(entry.parentUuid));
-  if (!hasTreeLinks) {
-    return { branch: allNodes, title, fallbackModel, totalCostUsd };
-  }
-
-  let leaf: ClaudeEntry | undefined;
-  for (let i = allNodes.length - 1; i >= 0; i--) {
-    const candidate = allNodes[i];
-    if (candidate.uuid) {
-      leaf = candidate;
-      break;
-    }
-  }
-  if (!leaf?.uuid) {
-    return { branch: allNodes, title, fallbackModel, totalCostUsd };
-  }
-
-  const assistantMessageId = (entry: ClaudeEntry): string | undefined =>
-    entry.type === "assistant" ? string(record(entry.raw.message)?.id) : undefined;
-
-  const assistantToolUseIds = (entry: ClaudeEntry): string[] => {
-    if (entry.type !== "assistant") return [];
-    const content = record(entry.raw.message)?.content;
-    if (!Array.isArray(content)) return [];
-    const ids: string[] = [];
-    for (const block of content) {
-      const part = record(block);
-      if (part?.type === "tool_use" && typeof part.id === "string" && part.id) {
-        ids.push(part.id);
-      }
-    }
-    return ids;
-  };
-
-  const toolResultOnlyIds = (entry: ClaudeEntry): string[] | null => {
-    if (entry.type !== "user") return null;
-    const content = record(entry.raw.message)?.content;
-    if (!Array.isArray(content) || content.length === 0) return null;
-    const ids: string[] = [];
-    for (const block of content) {
-      const part = record(block);
-      if (part?.type !== "tool_result") return null;
-      if (typeof part.tool_use_id === "string" && part.tool_use_id) {
-        ids.push(part.tool_use_id);
-      }
-    }
-    return ids;
-  };
-
-  const activeUuids = new Set<string>();
-  const activeMsgIds = new Set<string>();
-  const activeToolUseIds = new Set<string>();
-
-  const addWithAncestors = (startUuid: string | null | undefined): boolean => {
-    let added = false;
-    let cursor = startUuid;
-    while (cursor && !activeUuids.has(cursor)) {
-      const node = byUuid.get(cursor);
-      if (!node) break;
-      activeUuids.add(cursor);
-      added = true;
-      if (node.type === "assistant") {
-        const msgId = assistantMessageId(node);
-        if (msgId) activeMsgIds.add(msgId);
-        for (const toolId of assistantToolUseIds(node)) activeToolUseIds.add(toolId);
-      }
-      cursor = node.parentUuid ?? node.logicalParentUuid;
-    }
-    return added;
-  };
-
-  addWithAncestors(leaf.uuid);
-
-  // Claude Code 2.1.x writes parallel tool_use blocks as separate assistant lines sharing
-  // `message.id`, and each parallel tool_result user line sets `parentUuid` directly to its own
-  // tool_use line (forming a small fork/join DAG rather than a single linear chain). Expand the
-  // active subgraph to a fixed point so parallel tool_use/tool_result siblings are preserved while
-  // abandoned `/rewind` user-prompt branches are still pruned.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const entry of allNodes) {
-      if (!entry.uuid || activeUuids.has(entry.uuid)) continue;
-      if (entry.type === "assistant") {
-        const msgId = assistantMessageId(entry);
-        if (msgId && activeMsgIds.has(msgId)) {
-          if (addWithAncestors(entry.uuid)) changed = true;
-        }
-        continue;
-      }
-      if (entry.type === "user") {
-        const resultIds = toolResultOnlyIds(entry);
-        if (!resultIds) continue;
-        const parentActive = Boolean(entry.parentUuid && activeUuids.has(entry.parentUuid));
-        const answersActiveTool = resultIds.some((id) => activeToolUseIds.has(id));
-        if (parentActive || answersActiveTool) {
-          if (addWithAncestors(entry.uuid)) changed = true;
-        }
-      }
-    }
-  }
-
-  const branch = allNodes.filter((entry) => !entry.uuid || activeUuids.has(entry.uuid));
+  const { branch } = reconstructClaudeBranch(allNodes, byUuid);
   return { branch, title, fallbackModel, totalCostUsd };
+}
+
+export interface ClaudeTranscriptState {
+  title?: string;
+  fallbackModel?: string;
+  totalCostUsd?: number;
+  allNodes: ClaudeEntry[];
+  byUuid: Map<string, ClaudeEntry>;
+  hasTreeLinks: boolean;
+  lastLeafUuid?: string;
+  activeUuids: Set<string>;
+  activeMsgIds: Set<string>;
+  activeToolUseIds: Set<string>;
+  unresolvedParentUuids: Set<string>;
+  inactiveAssistantMsgIds: Set<string>;
+  inactiveToolResultIds: Set<string>;
+  branch: ClaudeEntry[];
+}
+
+export function createClaudeTranscriptState(): ClaudeTranscriptState {
+  return {
+    allNodes: [],
+    byUuid: new Map(),
+    hasTreeLinks: false,
+    activeUuids: new Set(),
+    activeMsgIds: new Set(),
+    activeToolUseIds: new Set(),
+    unresolvedParentUuids: new Set(),
+    inactiveAssistantMsgIds: new Set(),
+    inactiveToolResultIds: new Set(),
+    branch: [],
+  };
+}
+
+export type ClaudeFoldResult =
+  | { kind: "noop" }
+  | { kind: "append"; entries: ClaudeEntry[] }
+  | { kind: "rebuild"; branch: ClaudeEntry[] };
+
+/**
+ * Incrementally fold newly appended Claude JSONL lines into `state`.
+ * - Only calls `JSON.parse` on `newLines`.
+ * - Returns `{ kind: "append", entries }` when the active branch extended linearly (O(delta)).
+ * - Returns `{ kind: "rebuild", branch }` when a tree link, `/rewind`, or parallel tool fork
+ *   altered earlier branch membership (still avoiding re-parsing earlier JSON lines).
+ */
+export function foldClaudeTranscriptLinesIncremental(
+  state: ClaudeTranscriptState,
+  newLines: readonly string[],
+  startLineIndex: number,
+): ClaudeFoldResult {
+  const records = parseJsonlRecords(newLines, startLineIndex);
+  if (!records.length) return { kind: "noop" };
+
+  let needsRebuild = false;
+  const appended: ClaudeEntry[] = [];
+
+  for (const { lineIndex, value } of records) {
+    if (value.isSidechain === true) continue;
+    const type = string(value.type);
+    if (!type) continue;
+
+    if (type === "summary" || type === "custom-title") {
+      const text = (string(value.summary) ?? string(value.customTitle) ?? string(value.title))?.trim();
+      if (text) state.title = text.slice(0, 512);
+      continue;
+    }
+    if (type === "api-request") {
+      const model = string(record(value.params)?.model);
+      if (model) state.fallbackModel = model;
+      continue;
+    }
+    if (type === "cost-state") {
+      if (typeof value.totalCostUSD === "number" && Number.isFinite(value.totalCostUSD) && value.totalCostUSD >= 0) {
+        state.totalCostUsd = value.totalCostUSD;
+      }
+      continue;
+    }
+    if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
+
+    const uuid = string(value.uuid);
+    const parentUuid = value.parentUuid === null ? null : string(value.parentUuid);
+    const logicalParentUuid = value.logicalParentUuid === null ? null : string(value.logicalParentUuid);
+    const entry: ClaudeEntry = {
+      lineIndex,
+      id: uuid ?? `line-${lineIndex}`,
+      uuid,
+      parentUuid,
+      logicalParentUuid,
+      type,
+      timestamp: iso(value.timestamp),
+      raw: value,
+    };
+
+    const duplicateUuid = Boolean(uuid && state.byUuid.has(uuid));
+    const resolvesUnresolvedParent = Boolean(uuid && state.unresolvedParentUuids.has(uuid));
+    if (duplicateUuid || resolvesUnresolvedParent) {
+      needsRebuild = true;
+    }
+
+    state.allNodes.push(entry);
+    if (uuid) {
+      state.byUuid.set(uuid, entry);
+      state.unresolvedParentUuids.delete(uuid);
+    }
+    if (typeof parentUuid === "string" && !state.byUuid.has(parentUuid)) {
+      state.unresolvedParentUuids.add(parentUuid);
+    }
+    if (typeof logicalParentUuid === "string" && !state.byUuid.has(logicalParentUuid)) {
+      state.unresolvedParentUuids.add(logicalParentUuid);
+    }
+
+    const linksIntoTree = typeof parentUuid === "string" && state.byUuid.has(parentUuid);
+
+    if (needsRebuild) continue;
+
+    if (!state.hasTreeLinks) {
+      if (linksIntoTree) {
+        needsRebuild = true;
+      } else {
+        state.branch.push(entry);
+        appended.push(entry);
+      }
+      continue;
+    }
+
+    if (!uuid) {
+      state.branch.push(entry);
+      appended.push(entry);
+      continue;
+    }
+
+    const directParent = parentUuid ?? logicalParentUuid;
+    const msgId = assistantMessageId(entry);
+    const toolIds = assistantToolUseIds(entry);
+    const pullsInactiveAssistant = Boolean(msgId && state.inactiveAssistantMsgIds.has(msgId));
+    const pullsInactiveToolResult = toolIds.some((tid) => state.inactiveToolResultIds.has(tid));
+
+    if (
+      state.lastLeafUuid !== undefined &&
+      directParent === state.lastLeafUuid &&
+      !pullsInactiveAssistant &&
+      !pullsInactiveToolResult
+    ) {
+      state.lastLeafUuid = uuid;
+      state.activeUuids.add(uuid);
+      if (msgId) state.activeMsgIds.add(msgId);
+      for (const tid of toolIds) state.activeToolUseIds.add(tid);
+      state.branch.push(entry);
+      appended.push(entry);
+    } else {
+      needsRebuild = true;
+    }
+  }
+
+  if (needsRebuild) {
+    const rebuilt = reconstructClaudeBranch(state.allNodes, state.byUuid);
+    state.hasTreeLinks = rebuilt.hasTreeLinks;
+    state.lastLeafUuid = rebuilt.lastLeafUuid;
+    state.activeUuids = rebuilt.activeUuids;
+    state.activeMsgIds = rebuilt.activeMsgIds;
+    state.activeToolUseIds = rebuilt.activeToolUseIds;
+    state.inactiveAssistantMsgIds = rebuilt.inactiveAssistantMsgIds;
+    state.inactiveToolResultIds = rebuilt.inactiveToolResultIds;
+    state.branch = rebuilt.branch;
+    return { kind: "rebuild", branch: state.branch };
+  }
+
+  if (!appended.length) return { kind: "noop" };
+  return { kind: "append", entries: appended };
 }
 
 /** True when a `user` entry is purely a Claude CLI synthetic wrapper rather than an actual prompt. */
@@ -303,33 +533,40 @@ export interface ClaudeObservation {
   readonly lastTurnEndId?: string;
 }
 
-/**
- * Derive native turn state, model, effort/thinking level, and token usage from the active Claude Code branch.
- */
-export function observeClaudeBranch(
-  branch: readonly ClaudeEntry[],
-  options: { fallbackModel?: string; totalCostUsd?: number } = {},
-): ClaudeObservation {
-  let model: string | undefined = options.fallbackModel;
-  let thinkingLevel: string | null | undefined;
-  let turnState: "idle" | "working" | "unknown" = "idle";
-  let lastTurnEnd: NativeTurnEnd | undefined;
-  let lastTurnEndId: string | undefined;
+export interface ClaudeObservationState {
+  recordedModel?: string;
+  thinkingLevel?: string | null;
+  turnState: "idle" | "working" | "unknown";
+  lastTurnEnd?: NativeTurnEnd;
+  lastTurnEndId?: string;
+  pendingToolIds: Set<string>;
+  totalInput: number;
+  totalOutput: number;
+  totalCacheRead: number;
+  sawAnyTokenUsage: boolean;
+  latestContextUsed?: number;
+  countedMessageIds: Set<string>;
+}
 
-  const pendingToolIds = new Set<string>();
-  let totalInput = 0;
-  let totalOutput = 0;
-  let totalCacheRead = 0;
-  let sawAnyTokenUsage = false;
-  let latestContextUsed: number | undefined;
-  const countedMessageIds = new Set<string>();
+export function createClaudeObservationState(): ClaudeObservationState {
+  return {
+    turnState: "idle",
+    pendingToolIds: new Set(),
+    totalInput: 0,
+    totalOutput: 0,
+    totalCacheRead: 0,
+    sawAnyTokenUsage: false,
+    countedMessageIds: new Set(),
+  };
+}
 
-  for (const entry of branch) {
+export function foldClaudeObservation(state: ClaudeObservationState, entries: readonly ClaudeEntry[]): void {
+  for (const entry of entries) {
     if (entry.type === "attachment") {
       if (extractUserPromptText(entry)) {
-        turnState = "working";
-        lastTurnEnd = undefined;
-        lastTurnEndId = undefined;
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
       }
       continue;
     }
@@ -342,15 +579,15 @@ export function observeClaudeBranch(
         for (const block of content) {
           const part = record(block);
           if (part?.type === "tool_result" && typeof part.tool_use_id === "string") {
-            pendingToolIds.delete(part.tool_use_id);
+            state.pendingToolIds.delete(part.tool_use_id);
             sawToolResult = true;
           }
         }
       }
       if (sawToolResult || extractUserPromptText(entry)) {
-        turnState = "working";
-        lastTurnEnd = undefined;
-        lastTurnEndId = undefined;
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
       }
       continue;
     }
@@ -358,16 +595,16 @@ export function observeClaudeBranch(
     if (entry.type === "assistant") {
       const message = record(entry.raw.message);
       const recordedModel = string(message?.model);
-      if (recordedModel) model = recordedModel;
+      if (recordedModel) state.recordedModel = recordedModel;
 
       const effort = string(entry.raw.effort);
-      if (effort) thinkingLevel = effort === "off" ? null : effort;
+      if (effort) state.thinkingLevel = effort === "off" ? null : effort;
 
       const blocks = Array.isArray(message?.content) ? message.content : [];
       for (const block of blocks) {
         const part = record(block);
         if (part?.type === "tool_use" && typeof part.id === "string" && part.id) {
-          pendingToolIds.add(part.id);
+          state.pendingToolIds.add(part.id);
         }
       }
 
@@ -381,39 +618,39 @@ export function observeClaudeBranch(
         const turnCacheRead = count(rawUsage.cache_read_input_tokens) ?? 0;
         const turnCacheWrite = count(rawUsage.cache_creation_input_tokens) ?? 0;
         const turnContextUsed = turnInput + turnCacheRead + turnCacheWrite;
-        if (turnContextUsed > 0) latestContextUsed = turnContextUsed;
-        if (!msgId || !countedMessageIds.has(msgId)) {
-          if (msgId) countedMessageIds.add(msgId);
-          sawAnyTokenUsage = true;
-          totalInput += turnInput;
-          totalOutput += turnOutput;
-          totalCacheRead += turnCacheRead;
+        if (turnContextUsed > 0) state.latestContextUsed = turnContextUsed;
+        if (!msgId || !state.countedMessageIds.has(msgId)) {
+          if (msgId) state.countedMessageIds.add(msgId);
+          state.sawAnyTokenUsage = true;
+          state.totalInput += turnInput;
+          state.totalOutput += turnOutput;
+          state.totalCacheRead += turnCacheRead;
         }
       }
 
       if (entry.raw.isApiErrorMessage === true || (typeof entry.raw.error === "string" && entry.raw.error.trim())) {
-        turnState = "idle";
-        lastTurnEnd = "error";
-        lastTurnEndId = entry.id;
+        state.turnState = "idle";
+        state.lastTurnEnd = "error";
+        state.lastTurnEndId = entry.id;
         continue;
       }
 
       const stopReason = string(message?.stop_reason);
       if (stopReason === "end_turn" || stopReason === "stop_sequence" || stopReason === "max_tokens") {
-        if (pendingToolIds.size === 0) {
-          turnState = "idle";
-          lastTurnEnd = "completed";
-          lastTurnEndId = entry.id;
+        if (state.pendingToolIds.size === 0) {
+          state.turnState = "idle";
+          state.lastTurnEnd = "completed";
+          state.lastTurnEndId = entry.id;
         } else {
-          turnState = "working";
-          lastTurnEnd = undefined;
-          lastTurnEndId = undefined;
+          state.turnState = "working";
+          state.lastTurnEnd = undefined;
+          state.lastTurnEndId = undefined;
         }
       } else {
         // `stop_reason === "tool_use"` or `null` (intermediate per-block line) => still working.
-        turnState = "working";
-        lastTurnEnd = undefined;
-        lastTurnEndId = undefined;
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
       }
       continue;
     }
@@ -421,10 +658,10 @@ export function observeClaudeBranch(
     if (entry.type === "system") {
       const subtype = string(entry.raw.subtype);
       if (subtype === "turn_duration") {
-        pendingToolIds.clear();
-        turnState = "idle";
-        lastTurnEnd = lastTurnEnd ?? "completed";
-        lastTurnEndId = entry.id;
+        state.pendingToolIds.clear();
+        state.turnState = "idle";
+        state.lastTurnEnd = state.lastTurnEnd ?? "completed";
+        state.lastTurnEndId = entry.id;
       } else if (subtype === "api_error") {
         const isTransientRetry =
           entry.raw.isRetry === true ||
@@ -432,32 +669,57 @@ export function observeClaudeBranch(
             typeof entry.raw.maxRetries === "number" &&
             entry.raw.retryAttempt < entry.raw.maxRetries);
         if (!isTransientRetry) {
-          turnState = "idle";
-          lastTurnEnd = "error";
-          lastTurnEndId = entry.id;
+          state.turnState = "idle";
+          state.lastTurnEnd = "error";
+          state.lastTurnEndId = entry.id;
         }
       }
     }
   }
+}
 
+export function claudeObservationFromState(
+  state: ClaudeObservationState,
+  options: { fallbackModel?: string; totalCostUsd?: number } = {},
+): ClaudeObservation {
+  const model = state.recordedModel ?? options.fallbackModel;
   const contextWindowMaxTokens = claudeContextWindowMax(model);
   const usage: ClaudeUsageSummary | undefined =
-    sawAnyTokenUsage || options.totalCostUsd !== undefined
+    state.sawAnyTokenUsage || options.totalCostUsd !== undefined
       ? {
-          ...(sawAnyTokenUsage
+          ...(state.sawAnyTokenUsage
             ? {
-                inputTokens: totalInput,
-                cachedInputTokens: totalCacheRead,
-                outputTokens: totalOutput,
+                inputTokens: state.totalInput,
+                cachedInputTokens: state.totalCacheRead,
+                outputTokens: state.totalOutput,
               }
             : {}),
           ...(options.totalCostUsd !== undefined ? { totalCostUsd: options.totalCostUsd } : {}),
-          ...(latestContextUsed !== undefined ? { contextWindowUsedTokens: latestContextUsed } : {}),
-          ...(latestContextUsed !== undefined && contextWindowMaxTokens !== undefined
+          ...(state.latestContextUsed !== undefined ? { contextWindowUsedTokens: state.latestContextUsed } : {}),
+          ...(state.latestContextUsed !== undefined && contextWindowMaxTokens !== undefined
             ? { contextWindowMaxTokens }
             : {}),
         }
       : undefined;
 
-  return { model, thinkingLevel, ...(usage ? { usage } : {}), turnState, lastTurnEnd, lastTurnEndId };
+  return {
+    model,
+    thinkingLevel: state.thinkingLevel,
+    ...(usage ? { usage } : {}),
+    turnState: state.turnState,
+    lastTurnEnd: state.lastTurnEnd,
+    lastTurnEndId: state.lastTurnEndId,
+  };
+}
+
+/**
+ * Derive native turn state, model, effort/thinking level, and token usage from the active Claude Code branch.
+ */
+export function observeClaudeBranch(
+  branch: readonly ClaudeEntry[],
+  options: { fallbackModel?: string; totalCostUsd?: number } = {},
+): ClaudeObservation {
+  const state = createClaudeObservationState();
+  foldClaudeObservation(state, branch);
+  return claudeObservationFromState(state, options);
 }

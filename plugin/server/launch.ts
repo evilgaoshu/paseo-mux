@@ -1,4 +1,4 @@
-import type { BackendMethod, BackendParams, BackendRequestFn } from "./backend/pane-backend.js";
+import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } from "./backend/pane-backend.js";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
@@ -146,7 +146,7 @@ export async function launchAgent(
   /** True once an agent.start request has been sent that might have taken effect. */
   let startAttempted = false;
 
-  const call: <M extends BackendMethod>(method: M, params?: BackendParams[M]) => Promise<unknown> = (method, params) =>
+  const call = <M extends BackendMethod>(method: M, params?: BackendParams[M]): Promise<BackendResults[M]> =>
     deps.request(method, params, { signal });
   const resources = (): Resources | undefined => (created ? { ...created, ...(agentName ? { agentName } : {}) } : undefined);
   const where = (code?: LaunchError["code"]): string => {

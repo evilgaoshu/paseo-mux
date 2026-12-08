@@ -9,7 +9,7 @@ import { SocketBackendClient } from "./support/socket-backend-client.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const BASE_CONFIG: ProviderSessionConfig = {
   cwd: "/work",
@@ -181,14 +181,14 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     // 1. Confirmed delivery
     const accepted = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
-      request: async () => ({ type: "agent_prompted", agent }),
+      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent })),
     });
     expect(accepted).toEqual({ type: "accepted" });
 
     // 2. Lazy turn-1 delivery (ref is null before SessionStart)
     const lazyAccepted = await claudeAdapter.submitPrompt({ ...baseTarget, ref: null }, "Hello", {
       signal,
-      request: async () => ({ type: "agent_prompted", agent: makeAgent({ agent_session: null }) }),
+      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: makeAgent({ agent_session: null }) })),
     });
     expect(lazyAccepted).toEqual({ type: "accepted" });
 
@@ -212,7 +212,7 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
 
     const uncertainMismatch = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
-      request: async () => ({ type: "agent_prompted", agent: makeAgent({ agent: "codex" }) }),
+      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: makeAgent({ agent: "codex" }) })),
     });
     expect(uncertainMismatch.type).toBe("uncertain");
   });

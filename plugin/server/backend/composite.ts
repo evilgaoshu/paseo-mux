@@ -3,6 +3,7 @@ import type {
   BackendMethod,
   BackendParams,
   BackendRequestFn,
+  BackendResults,
   GuardedSendKeysOptions,
   GuardedWriteCapability,
 } from "./pane-backend.js";
@@ -12,6 +13,7 @@ import {
   GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
   PaneListResultSchema,
+  PaneProcessIdentityResultSchema,
   PaneProcessInfoResultSchema,
   PingResultSchema,
   TabListResultSchema,
@@ -114,8 +116,10 @@ function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo
 const PROC_PROBE_TIMEOUT_MS = 1500;
 
 interface ProcessIdentity {
+  remote: boolean;
   host: string | null;
   pid: number;
+  instanceId: string | null;
   tty: string | null;
 }
 
@@ -124,30 +128,50 @@ async function probeProcessIdentity(
   paneId: string,
   options?: RequestOptions,
 ): Promise<ProcessIdentity | null> {
+  const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   try {
-    const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
-    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const reply = await client.request("pane.process_identity", { pane_id: paneId, cached: true }, { signal });
+    const parsed = PaneProcessIdentityResultSchema.safeParse(reply);
+    if (parsed.success) {
+      const id = parsed.data;
+      if (!id.pid) return null;
+      return {
+        remote: id.remote,
+        host: id.host,
+        pid: id.pid,
+        instanceId: id.instanceId,
+        tty: id.tty?.trim() || null,
+      };
+    }
+  } catch {
+    // Legacy/mock clients that do not implement `pane.process_identity` fall back to `pane.process_info`.
+  }
+  try {
     const reply = await client.request("pane.process_info", { pane_id: paneId, cached: true }, { signal });
     const info: PaneProcessInfo = PaneProcessInfoResultSchema.parse(reply).process_info;
     const pid = info.foreground_process_group_id ?? info.shell_pid;
     if (!pid) return null;
+    const host = remoteHostOf(paneId);
     const tty = info.tty?.trim() || null;
-    return { host: remoteHostOf(paneId), pid, tty };
+    return { remote: host !== null, host, pid, instanceId: null, tty };
   } catch {
     return null;
   }
 }
 
 function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
+  if (a.remote !== b.remote) return false;
   if (a.host !== b.host) return false;
   if (a.pid !== b.pid) return false;
+  if (a.instanceId !== null && b.instanceId !== null && a.instanceId !== b.instanceId) return false;
   return a.tty !== null && b.tty !== null && a.tty === b.tty;
 }
 
 /**
  * Merge panes/agents across backends in priority order (`herdr-core` > `rex` > `tmux`),
- * deduplicating items whose live process (`host + pid + non-null tty`) is already owned
- * by a higher-priority backend.
+ * deduplicating items whose live process (`remote + host + pid + instanceId + non-null tty`)
+ * is already owned by a higher-priority backend.
  */
 async function mergeDeduplicatedItems<T extends { pane_id: string }>(
   groups: ReadonlyArray<{ client: PaneBackendClient; items: readonly T[] }>,
@@ -212,7 +236,9 @@ export interface CompositeBackendClient extends PaneBackendClient {
   checkHealth(options?: HealthCheckOptions): Promise<BackendsHealth>;
 }
 
-const LIST_METHODS = new Set([
+type ListMethod = "workspace.list" | "tab.list" | "pane.list" | "agent.list" | "integration.list";
+
+const LIST_METHODS = new Set<BackendMethod>([
   "workspace.list",
   "tab.list",
   "pane.list",
@@ -220,10 +246,15 @@ const LIST_METHODS = new Set([
   "integration.list",
 ]);
 
+function isListMethod(method: BackendMethod): method is ListMethod {
+  return LIST_METHODS.has(method);
+}
+
 type BackendSlot = "herdr-core" | "rex" | "tmux";
 
 const NONE_CAPABILITIES: BackendCapabilities = {
   closePane: false,
+  processIdentity: { local: false, remote: false },
   guardedWrite: "none",
 };
 
@@ -236,6 +267,7 @@ const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
 function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
   return {
     closePane: slot === "rex",
+    processIdentity: { local: true, remote: false },
     guardedWrite: "best-effort",
   };
 }
@@ -297,7 +329,11 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       }
     }
     return {
-      closePane: all.some((caps) => caps.closePane),
+      closePane: all.some((c) => c.closePane),
+      processIdentity: {
+        local: all.some((c) => c.processIdentity.local),
+        remote: all.some((c) => c.processIdentity.remote),
+      },
       guardedWrite,
     };
   }
@@ -343,14 +379,18 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     return GuardedSendKeysResultSchema.parse(raw);
   }
 
-  async function requestList<M extends BackendMethod>(method: M, params: BackendParams[M] | undefined, reqOptions?: RequestOptions): Promise<unknown> {
+  async function requestList<M extends ListMethod>(
+    method: M,
+    params: BackendParams[M] | undefined,
+    reqOptions?: RequestOptions,
+  ): Promise<BackendResults[M]> {
     const enabled = enabledBackends();
     if (enabled.length === 0) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
 
     const settled = await Promise.allSettled(
       enabled.map((entry) => entry.client.request(method, params, reqOptions)),
     );
-    const successes: Partial<Record<BackendSlot, unknown>> = {};
+    const successes: Partial<Record<BackendSlot, BackendResults[M]>> = {};
     const errors: unknown[] = [];
     for (let i = 0; i < enabled.length; i++) {
       const result = settled[i]!;
@@ -361,46 +401,47 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       throw errors[0] ?? new Error(`${method} failed on all enabled backends`);
     }
 
-    switch (method) {
-      case "workspace.list": {
-        const hcWs = successes["herdr-core"] ? WorkspaceListResultSchema.parse(successes["herdr-core"]).workspaces : [];
-        const rexWs = successes.rex ? WorkspaceListResultSchema.parse(successes.rex).workspaces : [];
-        const tmuxWs = successes.tmux ? WorkspaceListResultSchema.parse(successes.tmux).workspaces : [];
-        let nextNum = hcWs.reduce((max, ws) => Math.max(max, ws.number), 0);
-        const renumberedRex = rexWs.map((ws) => ({ ...ws, number: ++nextNum }));
-        const renumberedTmux = tmuxWs.map((ws) => ({ ...ws, number: ++nextNum }));
-        return { type: "workspace_list", workspaces: [...hcWs, ...renumberedRex, ...renumberedTmux] };
+    const merge = async (): Promise<BackendResults[ListMethod]> => {
+      switch (method) {
+        case "workspace.list": {
+          const hcWs = successes["herdr-core"] ? WorkspaceListResultSchema.parse(successes["herdr-core"]).workspaces : [];
+          const rexWs = successes.rex ? WorkspaceListResultSchema.parse(successes.rex).workspaces : [];
+          const tmuxWs = successes.tmux ? WorkspaceListResultSchema.parse(successes.tmux).workspaces : [];
+          let nextNum = hcWs.reduce((max, ws) => Math.max(max, ws.number), 0);
+          const renumberedRex = rexWs.map((ws) => ({ ...ws, number: ++nextNum }));
+          const renumberedTmux = tmuxWs.map((ws) => ({ ...ws, number: ++nextNum }));
+          return { type: "workspace_list", workspaces: [...hcWs, ...renumberedRex, ...renumberedTmux] };
+        }
+        case "tab.list": {
+          const hcTabs = successes["herdr-core"] ? TabListResultSchema.parse(successes["herdr-core"]).tabs : [];
+          const rexTabs = successes.rex ? TabListResultSchema.parse(successes.rex).tabs : [];
+          const tmuxTabs = successes.tmux ? TabListResultSchema.parse(successes.tmux).tabs : [];
+          return { type: "tab_list", tabs: [...hcTabs, ...rexTabs, ...tmuxTabs] };
+        }
+        case "pane.list": {
+          const groups: Array<{ client: PaneBackendClient; items: PaneInfo[] }> = [];
+          if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: PaneListResultSchema.parse(successes["herdr-core"]).panes });
+          if (rex && successes.rex) groups.push({ client: rex, items: PaneListResultSchema.parse(successes.rex).panes });
+          if (tmux && successes.tmux) groups.push({ client: tmux, items: PaneListResultSchema.parse(successes.tmux).panes });
+          return { type: "pane_list", panes: await mergeDeduplicatedItems(groups, reqOptions) };
+        }
+        case "agent.list": {
+          const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
+          if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: AgentListResultSchema.parse(successes["herdr-core"]).agents });
+          if (rex && successes.rex) groups.push({ client: rex, items: AgentListResultSchema.parse(successes.rex).agents });
+          if (tmux && successes.tmux) groups.push({ client: tmux, items: AgentListResultSchema.parse(successes.tmux).agents });
+          return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
+        }
+        case "integration.list": {
+          const lists: IntegrationInfo[][] = [];
+          if (successes["herdr-core"]) lists.push(IntegrationListResultSchema.parse(successes["herdr-core"]).integrations);
+          if (successes.rex) lists.push(IntegrationListResultSchema.parse(successes.rex).integrations);
+          if (successes.tmux) lists.push(IntegrationListResultSchema.parse(successes.tmux).integrations);
+          return { type: "integration_list", integrations: mergeIntegrations(lists) };
+        }
       }
-      case "tab.list": {
-        const hcTabs = successes["herdr-core"] ? TabListResultSchema.parse(successes["herdr-core"]).tabs : [];
-        const rexTabs = successes.rex ? TabListResultSchema.parse(successes.rex).tabs : [];
-        const tmuxTabs = successes.tmux ? TabListResultSchema.parse(successes.tmux).tabs : [];
-        return { type: "tab_list", tabs: [...hcTabs, ...rexTabs, ...tmuxTabs] };
-      }
-      case "pane.list": {
-        const groups: Array<{ client: PaneBackendClient; items: PaneInfo[] }> = [];
-        if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: PaneListResultSchema.parse(successes["herdr-core"]).panes });
-        if (rex && successes.rex) groups.push({ client: rex, items: PaneListResultSchema.parse(successes.rex).panes });
-        if (tmux && successes.tmux) groups.push({ client: tmux, items: PaneListResultSchema.parse(successes.tmux).panes });
-        return { type: "pane_list", panes: await mergeDeduplicatedItems(groups, reqOptions) };
-      }
-      case "agent.list": {
-        const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
-        if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: AgentListResultSchema.parse(successes["herdr-core"]).agents });
-        if (rex && successes.rex) groups.push({ client: rex, items: AgentListResultSchema.parse(successes.rex).agents });
-        if (tmux && successes.tmux) groups.push({ client: tmux, items: AgentListResultSchema.parse(successes.tmux).agents });
-        return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
-      }
-      case "integration.list": {
-        const lists: IntegrationInfo[][] = [];
-        if (successes["herdr-core"]) lists.push(IntegrationListResultSchema.parse(successes["herdr-core"]).integrations);
-        if (successes.rex) lists.push(IntegrationListResultSchema.parse(successes.rex).integrations);
-        if (successes.tmux) lists.push(IntegrationListResultSchema.parse(successes.tmux).integrations);
-        return { type: "integration_list", integrations: mergeIntegrations(lists) };
-      }
-      default:
-        return successes["herdr-core"] ?? successes.rex ?? successes.tmux;
-    }
+    };
+    return (await merge()) as BackendResults[M];
   }
 
   async function ping(reqOptions?: RequestOptions): Promise<PingResult> {
@@ -437,7 +478,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     method: M,
     params: BackendParams[M] | undefined,
     reqOptions?: RequestOptions,
-  ): Promise<unknown> {
+  ): Promise<BackendResults[M]> {
     let firstError: unknown;
     for (const client of clients) {
       try {
@@ -474,17 +515,23 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
   }
 
-  async function request<M extends BackendMethod>(method: M, params?: BackendParams[M], reqOptions?: RequestOptions): Promise<unknown> {
-    if (method === "ping") return ping(reqOptions);
+  async function request<M extends BackendMethod>(
+    method: M,
+    params?: BackendParams[M],
+    reqOptions?: RequestOptions,
+  ): Promise<BackendResults[M]> {
+    if (method === "ping") return (await ping(reqOptions)) as BackendResults[M];
     const ids = targetIdsOf(params as Record<string, unknown> | undefined);
     if (method === "agent.list" && ids.length > 0) {
       const owner: BackendSlot | null = ids.some(isHerdrCoreBackendId) ? "herdr-core"
         : ids.some(isRexBackendId) ? "rex"
         : ids.some(isTmuxBackendId) ? "tmux"
         : null;
-      if (owner) return targetedAgentList(owner, params as BackendParams["agent.list"], reqOptions);
+      if (owner) return (await targetedAgentList(owner, params as BackendParams["agent.list"], reqOptions)) as BackendResults[M];
     }
-    if (LIST_METHODS.has(method)) return requestList(method, params, reqOptions);
+    if (isListMethod(method)) {
+      return (await requestList(method, params as BackendParams[typeof method] | undefined, reqOptions)) as BackendResults[M];
+    }
 
     if (ids.some(isHerdrCoreBackendId)) {
       return requireBackend("herdr-core").request(method, params, reqOptions);
@@ -519,21 +566,31 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
   ): BackendSubscription {
     const targeted = new Set<BackendSlot>();
     for (const sub of subscriptions) {
-      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
-      if (!paneId) continue;
-      if (isHerdrCoreBackendId(paneId)) targeted.add("herdr-core");
-      else if (isRexBackendId(paneId)) targeted.add("rex");
-      else if (isTmuxBackendId(paneId)) targeted.add("tmux");
+      const targetId =
+        typeof sub.pane_id === "string"
+          ? sub.pane_id
+          : typeof sub.workspace_id === "string"
+            ? sub.workspace_id
+            : null;
+      if (!targetId) continue;
+      if (isHerdrCoreBackendId(targetId)) targeted.add("herdr-core");
+      else if (isRexBackendId(targetId)) targeted.add("rex");
+      else if (isTmuxBackendId(targetId)) targeted.add("tmux");
     }
     const hcSubs: SubscriptionDescriptor[] = [];
     const rexSubs: SubscriptionDescriptor[] = [];
     const tmuxSubs: SubscriptionDescriptor[] = [];
     for (const sub of subscriptions) {
-      const paneId = typeof sub.pane_id === "string" ? sub.pane_id : null;
-      if (paneId) {
-        if (isHerdrCoreBackendId(paneId)) hcSubs.push(sub);
-        else if (isRexBackendId(paneId)) rexSubs.push(sub);
-        else if (isTmuxBackendId(paneId)) tmuxSubs.push(sub);
+      const targetId =
+        typeof sub.pane_id === "string"
+          ? sub.pane_id
+          : typeof sub.workspace_id === "string"
+            ? sub.workspace_id
+            : null;
+      if (targetId) {
+        if (isHerdrCoreBackendId(targetId)) hcSubs.push(sub);
+        else if (isRexBackendId(targetId)) rexSubs.push(sub);
+        else if (isTmuxBackendId(targetId)) tmuxSubs.push(sub);
       } else {
         // When the subscription targets specific backend pane(s), scope unscoped lifecycle events
         // (`pane.updated`, `pane.moved`, `pane.agent_detected`) to those backend(s) only so an

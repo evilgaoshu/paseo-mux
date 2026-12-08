@@ -9,6 +9,7 @@ import {
   MAX_PI_TRANSCRIPT_BYTES, piAgentDir, piDefaultSessionDir, piSessionDir, resolvePiSession,
   type PiPathContext,
 } from "../server/harness/pi/session-path.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const dirs: string[] = [];
 async function sandbox() {
@@ -164,7 +165,7 @@ describe("Pi fork detection", () => {
       ],
     }));
     const locator = await piAdapter.resolveTranscript(official(parent), {
-      ...context, pane: { request, terminalId: "example", paneId: () => "pane", signal: new AbortController().signal },
+      ...context, pane: { request: mockBackendRequest(request), terminalId: "example", paneId: () => "pane", signal: new AbortController().signal },
     });
     expect(await piAdapter.findForks(locator!)).toEqual([{ path: child, sessionId: childId }]);
     expect(request).toHaveBeenCalledWith("agent.list", {}, expect.objectContaining({ signal: expect.any(AbortSignal) }));

@@ -1,9 +1,14 @@
 import {
   dispatchBackendRequest,
   type BackendCapabilities,
+  type BackendMethod,
+  type BackendParams,
+  type BackendResults,
   type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
+import { SharedObserverHub } from "../backend/observer-hub.js";
+import { buildLocalProcessIdentity, type LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -13,11 +18,11 @@ import type {
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
-  AgentStatus,
   GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
+  PaneProcessIdentityResult,
   PaneProcessInfo,
   PaneProcessInfoResult,
   PaneReadResult,
@@ -27,18 +32,23 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { readAgyPidSessionId } from "../harness/agy/paths.js";
-import { readClaudePidSessionId } from "../harness/claude/paths.js";
-import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
+import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { resolveLayeredSessionRef } from "../backend/session-ref.js";
+import {
+  mapAgentExecutable,
+  posixSingleQuote,
+  rollupStatus,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { isShellForeground } from "../shell.js";
-import { detectTmuxAgentKind, stripAnsi, TmuxStateTracker, type TmuxDetectedAgentKind } from "./detect.js";
+import { detectTmuxAgentKind, TmuxStateTracker } from "./detect.js";
 import { listTmuxHookIntegrations, readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import {
   isTmuxId,
   parseTmuxPaneId,
   parseTmuxTabId,
   parseTmuxWorkspaceId,
-  posixQuote,
   TMUX_ID_PREFIX,
   tmuxAttachArgs,
   tmuxAttachCommand,
@@ -71,13 +81,6 @@ export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1200;
 export const TMUX_FIELD_SEP = "\t";
 const DEFAULT_SESSION_NAME = "paseo";
 
-const AGENT_EXECUTABLE: Record<TmuxDetectedAgentKind, string> = {
-  claude: "claude",
-  codex: "codex",
-  agy: "agy",
-  pi: "pi",
-};
-
 export type TmuxExecFn = (
   args: readonly string[],
   options?: { signal?: AbortSignal; timeoutMs?: number },
@@ -90,6 +93,8 @@ export interface TmuxClientOptions {
   execTmux?: TmuxExecFn;
   /** Injectable foreground process inspector for offline tests. */
   inspectProcess?: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
+  readProcessInstanceId?: LocalProcessIdentityReader;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
@@ -104,6 +109,8 @@ export interface TmuxClientOptions {
   now?: () => number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
+  probes?: AgentProbeTable;
 }
 
 interface TmuxCachedSnapshot extends TmuxObserverSnapshot {
@@ -265,18 +272,6 @@ function mapKeyToTmux(key: string): string {
   return trimmed;
 }
 
-function rollupAgentStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function isKnownAgentKind(kind: string): kind is TmuxDetectedAgentKind {
-  return kind === "claude" || kind === "codex" || kind === "agy" || kind === "pi";
-}
-
 /**
  * The backend-compatible client backed by local `tmux`.
  * Implements the exact JSON-RPC `request(method, params, options)` + `subscribe(...)` + typed
@@ -285,17 +280,19 @@ function isKnownAgentKind(kind: string): kind is TmuxDetectedAgentKind {
 export class TmuxClient implements PaneBackend {
   private readonly execTmux: TmuxExecFn;
   private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  private readonly readProcessInstanceId?: LocalProcessIdentityReader;
   private readonly hookStore: TmuxHookStoreOptions;
   private readonly promptEnterDelayMs: number;
   private readonly observerPollMs: number;
   private readonly snapshotCacheTtlMs: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly explicitProbes?: AgentProbeTable;
   private readonly tracker = new TmuxStateTracker();
   private bufferSeq = 0;
   private disposed = false;
   private readonly disposeController = new AbortController();
-  private readonly activeSubscriptions = new Set<() => void>();
+  private readonly observerHub = new SharedObserverHub();
   private snapshotCache: TmuxCachedSnapshot | null = null;
   private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
   private snapshotGeneration = 0;
@@ -330,12 +327,18 @@ export class TmuxClient implements PaneBackend {
     };
     this.inspectProcess =
       options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
+    this.readProcessInstanceId = options.readProcessInstanceId;
     this.hookStore = options.hookStore ?? {};
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.observerPollMs = options.observerPollMs ?? DEFAULT_TMUX_POLL_MS;
     this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS);
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? defaultSleep;
+    this.explicitProbes = options.probes;
+  }
+
+  private getProbes(): AgentProbeTable {
+    return this.explicitProbes ?? getDefaultAgentProbes();
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -345,6 +348,7 @@ export class TmuxClient implements PaneBackend {
   capabilities(_paneId?: string): BackendCapabilities {
     return {
       closePane: false,
+      processIdentity: { local: true, remote: false },
       guardedWrite: "best-effort",
     };
   }
@@ -354,10 +358,7 @@ export class TmuxClient implements PaneBackend {
     if (this.disposed) return;
     this.disposed = true;
     this.disposeController.abort(new BackendError("aborted", "tmux client disposed"));
-    for (const close of [...this.activeSubscriptions]) {
-      close();
-    }
-    this.activeSubscriptions.clear();
+    this.observerHub.dispose();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
     this.invalidateSnapshotCache();
   }
@@ -440,11 +441,15 @@ export class TmuxClient implements PaneBackend {
   }
 
   /** Route a `BackendParams` request to the typed operations below. */
-  async request(method: string, params: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<unknown> {
+  request<M extends BackendMethod>(
+    method: M,
+    params?: BackendParams[M],
+    options: RequestOptions = {},
+  ): Promise<BackendResults[M]> {
     return dispatchBackendRequest(this, "tmux", method, params, options);
   }
 
-  /** Subscribe to polling-based tmux pane/agent lifecycle events. */
+  /** Subscribe to polling-based tmux pane/agent lifecycle events (ref-counted shared observer). */
   subscribe(
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal; pollMs?: number } = {},
@@ -453,24 +458,17 @@ export class TmuxClient implements PaneBackend {
       const empty = (async function* () {})();
       return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
-    const inner = createTmuxObserver(this, {
+    const pollMs = options.pollMs ?? this.observerPollMs;
+    return this.observerHub.subscribe(
+      "local",
       subscriptions,
-      signal: this.effectiveSignal(options.signal),
-      pollMs: options.pollMs ?? this.observerPollMs,
-    });
-    const close = () => {
-      this.activeSubscriptions.delete(close);
-      inner.close();
-    };
-    this.activeSubscriptions.add(close);
-    const iterator = (async function* () {
-      try {
-        yield* inner;
-      } finally {
-        close();
-      }
-    })();
-    return { [Symbol.asyncIterator]: () => iterator, close };
+      (upstreamSignal) =>
+        createTmuxObserver(this, {
+          signal: upstreamSignal,
+          pollMs,
+        }),
+      { signal: this.effectiveSignal(options.signal) },
+    );
   }
 
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
@@ -497,7 +495,7 @@ export class TmuxClient implements PaneBackend {
         pane_count: wsPanes.length,
         tab_count: wsWindows.length || session.windows,
         active_tab_id: activeWin ? toTmuxTabId(activeWin.id) : null,
-        agent_status: rollupAgentStatus(wsPanes.map((p) => p.agent_status)),
+        agent_status: rollupStatus(wsPanes.map((p) => p.agent_status)),
       };
     });
     return { type: "workspace_list", workspaces };
@@ -586,7 +584,7 @@ export class TmuxClient implements PaneBackend {
         label: win.name,
         focused: win.active,
         pane_count: tabPanes.length || win.panes,
-        agent_status: rollupAgentStatus(tabPanes.map((p) => p.agent_status)),
+        agent_status: rollupStatus(tabPanes.map((p) => p.agent_status)),
       };
     });
     return { type: "tab_list", tabs };
@@ -732,6 +730,17 @@ export class TmuxClient implements PaneBackend {
     return { type: "pane_process_info", process_info };
   }
 
+  async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
+    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    return buildLocalProcessIdentity({
+      pid,
+      tty: proc.tty ?? null,
+      cached,
+      readProcessInstanceId: this.readProcessInstanceId,
+    });
+  }
+
   async readPane(
     paneId: string,
     params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
@@ -764,7 +773,7 @@ export class TmuxClient implements PaneBackend {
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapKeyToTmux);
-    await this.execTmux(["send-keys", "-t", rawPane, ...mapped], { signal: options.signal });
+    await this.execTmux(["send-keys", "-t", rawPane, "--", ...mapped], { signal: options.signal });
     this.invalidateSnapshotCache();
     return { type: "ok" };
   }
@@ -788,7 +797,7 @@ export class TmuxClient implements PaneBackend {
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     if (!text) return { type: "ok" };
     if (bracketed) {
-      const safeText = text.replace(/\x1b\[20[01]~|\0/g, "");
+      const safeText = sanitizeBracketedText(text);
       if (!safeText) return { type: "ok" };
       const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
       await this.execTmux(["set-buffer", "-b", bufName, "--", safeText], { signal: options.signal });
@@ -818,10 +827,8 @@ export class TmuxClient implements PaneBackend {
     },
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
-    if (!isKnownAgentKind(params.kind)) {
-      throw new BackendError("unsupported_agent_kind", `Unsupported tmux agent kind: ${params.kind}`);
-    }
     const extraArgs = params.args ?? [];
+    const argv = mapAgentExecutable(params.kind, extraArgs, { backendLabel: "tmux" });
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
@@ -848,13 +855,14 @@ export class TmuxClient implements PaneBackend {
       paneCurrentCommand: pane.command,
       paneCurrentPath: pane.cwd,
     });
-    if (detectTmuxAgentKind(proc) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
+    const probes = this.getProbes();
+    if (detectTmuxAgentKind(proc, probes) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
       throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
     }
 
-    const executable = AGENT_EXECUTABLE[params.kind];
-    const argv = [executable, ...extraArgs];
-    const commandLine = `PASEO_MUX_TMUX_PANE=${posixQuote(rawPane)} ${argv.map(posixQuote).join(" ")}`;
+    // Use `env` with a whole-token single-quoted assignment so non-POSIX shells (csh, tcsh, fish, nu, pwsh)
+    // execute it cleanly without failing on POSIX `VAR=... cmd` syntax or keeping literal mid-token quotes.
+    const commandLine = `env ${posixSingleQuote(`PASEO_MUX_TMUX_PANE=${rawPane}`)} ${argv.map(posixSingleQuote).join(" ")}`;
     const agentName = params.name ?? `${params.kind}-${rawPane.slice(1)}`;
     const nsPaneId = toTmuxPaneId(rawPane);
 
@@ -929,8 +937,9 @@ export class TmuxClient implements PaneBackend {
     }
 
     // Re-verify foreground occupant right before writing so we never type a prompt into a shell.
+    const probes = this.getProbes();
     const proc = await this.getProcessInfo(agent.pane_id, options);
-    const liveKind = detectTmuxAgentKind(proc);
+    const liveKind = detectTmuxAgentKind(proc, probes);
     if (!liveKind || liveKind !== agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
@@ -939,7 +948,7 @@ export class TmuxClient implements PaneBackend {
     const liveScreen = await this.readPane(agent.pane_id, { source: "visible", stripAnsi: true }, options).catch(
       () => null,
     );
-    if (liveScreen && detectTmuxAgentKind(proc) === agent.agent) {
+    if (liveScreen && detectTmuxAgentKind(proc, probes) === agent.agent) {
       const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
       if (liveStatus === "blocked") {
         throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
@@ -1039,7 +1048,8 @@ export class TmuxClient implements PaneBackend {
         paneCurrentPath: raw.cwd,
       });
       processByPaneId.set(nsPaneId, proc);
-      const detectedKind = detectTmuxAgentKind(proc);
+      const probes = this.getProbes();
+      const detectedKind = detectTmuxAgentKind(proc, probes);
 
       let screenText: string | null = null;
       if (detectedKind !== null) {
@@ -1049,45 +1059,26 @@ export class TmuxClient implements PaneBackend {
       }
 
       const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
-      // Layer 1: Lightweight tmux session hook file
-      const hookSession = detectedKind !== null ? await readTmuxSessionHook(raw.id, this.hookStore) : null;
-      let agentSession = hookSession && hookSession.agent === detectedKind ? hookSession : null;
-      // Layer 2: Foreground process group leader argv resume flags
-      if (!agentSession && detectedKind !== null) {
-        const leaderProc =
-          (proc.foreground_process_group_id != null
-            ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
-            : undefined) ?? proc.foreground_processes[0];
-        const fromArgv = extractSessionRefFromArgv(detectedKind, leaderProc?.argv);
-        if (fromArgv) {
-          agentSession = { source: `tmux:${detectedKind}`, agent: detectedKind, ...fromArgv };
-        }
-      }
-      // Layer 3: Native PID session records (Claude ~/.claude/sessions/<pid>.json, Antigravity /proc/<pid>/fd lock)
-      if (!agentSession && detectedKind === "claude") {
-        const fgPid = proc.foreground_process_group_id ?? proc.foreground_processes[0]?.pid ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readClaudePidSessionId(fgPid, {
-            home: this.hookStore.home,
-            env: this.hookStore.env,
-          });
-          if (pidSessionId) {
-            agentSession = { source: "tmux:claude-pid", agent: "claude", kind: "id", value: pidSessionId };
-          }
-        }
-      }
-      if (!agentSession && detectedKind === "agy") {
-        const fgPid = proc.foreground_processes[0]?.pid ?? proc.foreground_process_group_id ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readAgyPidSessionId(fgPid, {
-            home: this.hookStore.home,
-            env: this.hookStore.env,
-          });
-          if (pidSessionId) {
-            agentSession = { source: "tmux:agy-pid", agent: "agy", kind: "id", value: pidSessionId };
-          }
-        }
-      }
+      const leaderProc =
+        (proc.foreground_process_group_id != null
+          ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
+          : undefined) ?? proc.foreground_processes[0];
+      const agentSession =
+        detectedKind !== null
+          ? await resolveLayeredSessionRef({
+              agentKind: detectedKind,
+              argvSourcePrefix: "tmux",
+              isLocal: true,
+              readHook: async () => {
+                const hookSession = await readTmuxSessionHook(raw.id, this.hookStore);
+                return hookSession && hookSession.agent === detectedKind ? hookSession : null;
+              },
+              foregroundArgv: leaderProc?.argv,
+              proc,
+              pidContext: { home: this.hookStore.home, env: this.hookStore.env },
+              probes,
+            })
+          : null;
       const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
       const title = raw.title || raw.windowName || null;
 

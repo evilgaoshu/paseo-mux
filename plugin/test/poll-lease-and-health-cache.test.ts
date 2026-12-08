@@ -12,6 +12,7 @@ import {
 import { harnesses } from "../server/harness/registry.js";
 import { diagnosticsSchema, muxOverviewRpc } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 function mockBackend(handlers: {
   ping?: (options?: { signal?: AbortSignal }) => Promise<{ type: "pong"; version: string; protocol: number; capabilities?: Record<string, unknown> }>;
@@ -19,8 +20,8 @@ function mockBackend(handlers: {
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
-    request: (method: string, params: Record<string, unknown> = {}, options) =>
-      method === "ping" && handlers.ping ? handlers.ping(options) : req(method, params),
+    request: mockBackendRequest((method: string, params: Record<string, unknown> = {}, options) =>
+      method === "ping" && handlers.ping ? handlers.ping(options) : req(method, params)),
     ping: handlers.ping ?? (async () => ({ type: "pong", version: "1.0.0", protocol: 1 })),
     integrationList: async () => ({ type: "integration_list", integrations: [] }),
     subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),

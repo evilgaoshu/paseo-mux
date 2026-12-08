@@ -127,6 +127,7 @@ export function createMuxProvider(
           listAgents: async (signal?: AbortSignal, terminalId?: string) =>
             listPaneTargets(request, { signal, ...(terminalId ? { terminalId } : {}) }),
           request,
+          ...(backend.capabilities ? { capabilities: (paneId?: string) => backend.capabilities!(paneId) } : {}),
           subscribe: async (subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }) => backend.subscribe(subscriptions, options),
           emit,
           modelCache,
