@@ -103,11 +103,36 @@ interface Admission {
   release(): void;
 }
 
+/** Derive the managed pane id from active backend env vars (or legacy HERDR env), or null outside a managed pane. */
+function managedPaneId(env: Record<string, string | undefined>): string | null {
+  const hc = env.HC_TERMINAL_ID?.trim();
+  if (hc) return hc;
+  const rex = env.REX_BLOCK?.trim();
+  if (rex) return rex;
+  const tmux = env.TMUX_PANE?.trim() || env.PASEO_MUX_TMUX_PANE?.trim();
+  if (tmux) return tmux;
+  if (env.HERDR_ENV === "1") {
+    const herdr = env.HERDR_PANE_ID?.trim();
+    if (herdr) return herdr;
+  }
+  return null;
+}
+
+/** Candidate base directories for `pi-input-<pid>/sock`, preferring user-private `$XDG_RUNTIME_DIR`. */
+function defaultSocketBases(env: Record<string, string | undefined>): string[] {
+  const xdg = env.XDG_RUNTIME_DIR?.trim();
+  return [...new Set([
+    ...(xdg && path.isAbsolute(xdg) ? [xdg] : []),
+    "/tmp",
+    os.tmpdir(),
+  ])];
+}
+
 export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: PiApi) => void {
   const sha256 = ownHash();
   return (pi: PiApi): void => {
     const env = options.env ?? process.env;
-    const bases = [...new Set(options.socketBases ?? ["/tmp", os.tmpdir()])];
+    const bases = [...new Set(options.socketBases ?? defaultSocketBases(env))];
     const evidenceMs = options.evidenceMs ?? 6000;
     const holdMs = options.holdMs ?? 60_000;
     const settleMs = options.settleMs ?? 5000;
@@ -178,7 +203,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
     function state(context: PiContext, withModels: boolean): Record<string, unknown> {
       const base = {
         ...sessionOf(context),
-        paneId: env.HERDR_PANE_ID,
+        paneId: managedPaneId(env),
         leafId: context.sessionManager.getLeafId(),
         idle: context.isIdle(),
         hasPendingMessages: context.hasPendingMessages(),
@@ -383,82 +408,112 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
     function openEndpoint(context: PiContext): void {
       const holder = globalThis as { [ENDPOINT_KEY]?: () => void };
       holder[ENDPOINT_KEY]?.();
+      const started = generation;
+      let stopped = false;
+      let activeClose: (() => void) | null = null;
+      const stopAll = () => {
+        if (stopped) return;
+        stopped = true;
+        activeClose?.();
+        activeClose = null;
+        if (holder[ENDPOINT_KEY] === stopAll) delete holder[ENDPOINT_KEY];
+      };
+      closeEndpoint = stopAll;
+      holder[ENDPOINT_KEY] = stopAll;
       const warn = () => {
+        if (stopped || generation !== started) return;
         try { context.ui.notify("Paseo Pi input companion could not create its private socket; this session is read-only in Paseo.", "warning"); }
         catch { /* The session may already be gone. */ }
       };
-      for (const base of bases) {
-        const directory = path.join(base, `pi-input-${process.pid}`);
-        const socketPath = path.join(directory, "sock");
-        let created: fs.Stats;
-        try {
-          fs.mkdirSync(directory, { mode: 0o700 });
-          fs.chmodSync(directory, 0o700);
-          created = fs.lstatSync(directory);
-          if (!created.isDirectory() || (process.getuid && created.uid !== process.getuid())) continue;
-        } catch { continue; }
-        let socketIdentity: fs.Stats | null = null;
-        let ready = false;
-        let closed = false;
-        const connections = new Set<net.Socket>();
-        const server = net.createServer((socket) => {
-          socket.on("error", () => socket.destroy());
-          if (!ready || connections.size >= MAX_CONNECTIONS) { socket.destroy(); return; }
-          connections.add(socket);
-          socket.once("close", () => connections.delete(socket));
-          socket.setEncoding("utf8");
-          socket.setTimeout(REQUEST_READ_MS, () => socket.destroy());
-          let buffer = "";
-          let handled = false;
-          socket.on("data", (chunk: string) => {
-            if (handled) return;
-            buffer += chunk;
-            if (buffer.length > MAX_REQUEST_CHARS) { handled = true; socket.destroy(); return; }
-            const newline = buffer.indexOf("\n");
-            if (newline < 0) return;
-            handled = true;
-            // The handlers bound their own waits.
-            socket.setTimeout(holdMs, () => socket.destroy());
-            let request: unknown;
-            try { request = JSON.parse(buffer.slice(0, newline)); }
-            catch { socket.end('{"type":"rejected","code":"bad_request","message":"Invalid JSON request."}\n'); return; }
-            handle(request, socket);
+      const tryNext = (startIndex: number): void => {
+        if (stopped || generation !== started) return;
+        for (let i = startIndex; i < bases.length; i++) {
+          const base = bases[i]!;
+          const directory = path.join(base, `pi-input-${process.pid}`);
+          const socketPath = path.join(directory, "sock");
+          let created: fs.Stats;
+          try {
+            fs.mkdirSync(directory, { mode: 0o700 });
+            fs.chmodSync(directory, 0o700);
+            created = fs.lstatSync(directory);
+            if (!created.isDirectory() || (process.getuid && created.uid !== process.getuid())) continue;
+          } catch { continue; }
+          let socketIdentity: fs.Stats | null = null;
+          let ready = false;
+          let closed = false;
+          const connections = new Set<net.Socket>();
+          const server = net.createServer((socket) => {
+            socket.on("error", () => socket.destroy());
+            if (!ready || connections.size >= MAX_CONNECTIONS) { socket.destroy(); return; }
+            connections.add(socket);
+            socket.once("close", () => connections.delete(socket));
+            socket.setEncoding("utf8");
+            socket.setTimeout(REQUEST_READ_MS, () => socket.destroy());
+            let buffer = "";
+            let handled = false;
+            socket.on("data", (chunk: string) => {
+              if (handled) return;
+              buffer += chunk;
+              if (buffer.length > MAX_REQUEST_CHARS) { handled = true; socket.destroy(); return; }
+              const newline = buffer.indexOf("\n");
+              if (newline < 0) return;
+              handled = true;
+              // The handlers bound their own waits.
+              socket.setTimeout(holdMs, () => socket.destroy());
+              let request: unknown;
+              try { request = JSON.parse(buffer.slice(0, newline)); }
+              catch { socket.end('{"type":"rejected","code":"bad_request","message":"Invalid JSON request."}\n'); return; }
+              handle(request, socket);
+            });
           });
-        });
-        const close = () => {
-          if (closed) return;
-          closed = true;
-          ready = false;
-          for (const socket of connections) if (!socket.writableEnded) socket.destroy();
-          // Synchronous removal, so a replacement instance can bind the same path right away.
-          try { server.close(); } catch { /* Not listening. */ }
-          try {
-            const current = fs.lstatSync(directory);
-            if (current.dev !== created.dev || current.ino !== created.ino) return;
+          const close = () => {
+            if (closed) return;
+            closed = true;
+            ready = false;
+            for (const socket of connections) if (!socket.writableEnded) socket.destroy();
+            // Synchronous removal, so a replacement instance can bind the same path right away.
+            try { server.close(); } catch { /* Not listening. */ }
             try {
-              const socket = fs.lstatSync(socketPath);
-              if (socketIdentity && socket.dev === socketIdentity.dev && socket.ino === socketIdentity.ino) fs.unlinkSync(socketPath);
-            } catch { /* Already removed by close(). */ }
-            // Never recursive: unexpected files stay.
-            fs.rmdirSync(directory);
-          } catch { /* Leave anything that is not ours. */ }
-          if (holder[ENDPOINT_KEY] === close) delete holder[ENDPOINT_KEY];
-        };
-        closeEndpoint = close;
-        holder[ENDPOINT_KEY] = close;
-        server.on("error", () => { close(); warn(); });
-        server.listen(socketPath, () => {
-          if (closed) return;
+              const current = fs.lstatSync(directory);
+              if (current.dev !== created.dev || current.ino !== created.ino) return;
+              try {
+                const socket = fs.lstatSync(socketPath);
+                if (socketIdentity && socket.dev === socketIdentity.dev && socket.ino === socketIdentity.ino) fs.unlinkSync(socketPath);
+              } catch { /* Already removed by close(). */ }
+              // Never recursive: unexpected files stay.
+              fs.rmdirSync(directory);
+            } catch { /* Leave anything that is not ours. */ }
+          };
+          activeClose = close;
+          const onFailure = () => {
+            const wasReady = ready;
+            close();
+            if (activeClose === close) activeClose = null;
+            if (stopped || generation !== started) return;
+            if (!wasReady) tryNext(i + 1);
+            else warn();
+          };
+          server.on("error", onFailure);
           try {
-            fs.chmodSync(socketPath, 0o600);
-            socketIdentity = fs.lstatSync(socketPath);
-            ready = true;
-          } catch { close(); warn(); }
-        });
-        server.unref();
-        return;
-      }
-      warn();
+            server.listen(socketPath, () => {
+              if (closed || stopped || generation !== started) { close(); return; }
+              try {
+                socketIdentity = fs.lstatSync(socketPath);
+                fs.chmodSync(socketPath, 0o600);
+                ready = true;
+              } catch { onFailure(); }
+            });
+            server.unref();
+            return;
+          } catch {
+            close();
+            if (activeClose === close) activeClose = null;
+            continue;
+          }
+        }
+        warn();
+      };
+      tryNext(0);
     }
 
     /** End the current generation: pending work is answered, and every earlier identity becomes invalid. */
@@ -475,7 +530,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
 
     pi.on("session_start", (_event, context) => {
       invalidate();
-      if (env.HERDR_ENV !== "1" || !env.HERDR_PANE_ID || context.mode !== "tui") return;
+      if (!managedPaneId(env) || context.mode !== "tui") return;
       ctx = context;
       openEndpoint(context);
     });

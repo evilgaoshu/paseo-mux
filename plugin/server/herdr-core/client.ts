@@ -34,6 +34,7 @@ import {
   hcAttachCommand,
   HC_ID_PREFIX,
   isHerdrCoreId,
+  isRemoteHcAddress,
   parseHcPaneId,
   parseHcTabId,
   parseHcWorkspaceId,
@@ -48,6 +49,7 @@ export {
   hcAttachCommand,
   HC_ID_PREFIX,
   isHerdrCoreId,
+  isRemoteHcAddress,
   parseHcPaneId,
   parseHcTabId,
   parseHcWorkspaceId,
@@ -736,7 +738,8 @@ export class HerdrCoreClient implements PaneBackend {
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     )) as HcTerminal;
-    const tty = typeof term.pid === "number" ? await this.resolveTty(term.pid) : null;
+    const isRemote = addr.includes("/") || isRemoteHcAddress(term.address);
+    const tty = !isRemote && typeof term.pid === "number" ? await this.resolveTty(term.pid) : null;
     return { type: "pane_process_info", process_info: buildProcessInfo(term, tty) };
   }
 
@@ -1517,12 +1520,13 @@ export class HerdrCoreClient implements PaneBackend {
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
     const completionSeq = (status === "idle" || status === "done") && turn > 0 ? turn : null;
 
+    const isRemote = isRemoteHcAddress(term.address);
     const agentSession = agentKind
       ? await resolveHcSessionRef(
           {
             address: term.address,
             agentKind,
-            foregroundPid: term.foreground?.pid ?? null,
+            foregroundPid: isRemote ? null : (term.foreground?.pid ?? null),
             foregroundArgv: term.foreground?.argv,
           },
           this.sessionResolveOpts,
