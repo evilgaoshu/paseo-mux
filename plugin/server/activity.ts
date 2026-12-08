@@ -424,13 +424,24 @@ export interface StateStamp {
  */
 export class StateStamper {
   private readonly stamps = new Map<string, StateStamp>();
+  /** Agents not observed since sampling paused: a change seen next happened somewhere in the gap, so it is inexact. */
+  private readonly gapped = new Set<string>();
 
   observe(key: string, status: AgentStatus, seq: number, nowMs: number): StateStamp {
     const known = this.stamps.get(key);
+    const continuous = !this.gapped.delete(key);
     if (known && known.status === status && known.seq === seq) return known;
-    const stamp: StateStamp = { at: new Date(nowMs).toISOString(), exact: known !== undefined, status, seq };
+    const stamp: StateStamp = { at: new Date(nowMs).toISOString(), exact: known !== undefined && continuous, status, seq };
     this.stamps.set(key, stamp);
     return stamp;
+  }
+
+  /**
+   * Sampling paused (e.g. the poll lease expired): held stamps stay valid while an agent's status and sequence are
+   * unchanged, but the next change seen for it is only known to have happened at or before that sight.
+   */
+  markGap(): void {
+    for (const key of this.stamps.keys()) this.gapped.add(key);
   }
 
   get(key: string): StateStamp | null {
@@ -439,6 +450,10 @@ export class StateStamper {
 
   /** Forget agents that are gone, so a pane that comes back later starts as first sight. */
   retain(liveKeys: ReadonlySet<string>): void {
-    for (const key of [...this.stamps.keys()]) if (!liveKeys.has(key)) this.stamps.delete(key);
+    for (const key of [...this.stamps.keys()]) {
+      if (liveKeys.has(key)) continue;
+      this.stamps.delete(key);
+      this.gapped.delete(key);
+    }
   }
 }
