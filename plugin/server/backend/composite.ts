@@ -32,6 +32,7 @@ export interface PaneBackendClient {
     subscriptions: SubscriptionDescriptor[],
     options?: { signal?: AbortSignal },
   ): BackendSubscription;
+  dispose?(): void;
 }
 
 export const HC_ID_PREFIX = "hc:";

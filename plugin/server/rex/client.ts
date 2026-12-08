@@ -756,13 +756,16 @@ export class RexClient implements PaneBackend {
   private readonly remoteFailureCount = new Map<string, number>();
   private cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   private remoteHostsInFlight: Promise<string[]> | null = null;
+  private disposed = false;
+  private readonly disposeController = new AbortController();
+  private readonly activeSubscriptions = new Set<() => void>();
 
   constructor(options: RexClientOptions = {}) {
     this.homeDir = options.home ?? homedir();
     this.platform = options.platform ?? process.platform;
     this.explicitRexBin = options.rexBin?.trim() ? expandHomePath(options.rexBin.trim(), this.homeDir) : null;
     this.baseEnv = { ...(options.env ?? process.env), REX_AUTOSTART: "0" };
-    this.execRex =
+    const baseExec: RexExecFn =
       options.execRex ??
       defaultExecRex(
         () => this.resolveBin(),
@@ -771,6 +774,13 @@ export class RexClient implements PaneBackend {
         },
         this.baseEnv,
       );
+    this.execRex = (args, execOpts) => {
+      const signal = this.effectiveSignal(execOpts?.signal);
+      if (signal.aborted) {
+        return Promise.reject(new BackendError("aborted", "rex request aborted"));
+      }
+      return baseExec(args, { ...execOpts, signal });
+    };
     this.spawnRex = options.spawnRex;
     this.hookOpts = {
       hookStateDir: options.hookStateDir,
@@ -786,6 +796,25 @@ export class RexClient implements PaneBackend {
     this.debounceMs = options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS;
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.readProcArgv = options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv);
+  }
+
+  private effectiveSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
+  }
+
+  /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disposeController.abort(new BackendError("aborted", "rex client disposed"));
+    for (const close of [...this.activeSubscriptions]) {
+      close();
+    }
+    this.activeSubscriptions.clear();
+    this.hostSnapshots.clear();
+    this.hostInFlight.clear();
+    this.cachedRemoteHosts = null;
+    this.remoteHostsInFlight = null;
   }
 
   private async resolveBin(): Promise<string> {
@@ -837,9 +866,10 @@ export class RexClient implements PaneBackend {
   }
 
   private warmRemoteHostsInBackground(): void {
-    if (!this.includeRemoteHosts || this.remoteCacheTtlMs <= 0) return;
-    void this.rawListRemoteHosts({})
+    if (this.disposed || !this.includeRemoteHosts || this.remoteCacheTtlMs <= 0) return;
+    void this.rawListRemoteHosts({ signal: this.disposeController.signal })
       .then((hosts) => {
+        if (this.disposed) return;
         for (const host of hosts) {
           const cached = this.hostSnapshots.get(host);
           if (!cached || Date.now() - cached.fetchedAt >= this.remoteCacheTtlMs) {
@@ -979,6 +1009,11 @@ export class RexClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
+    if (this.disposed) {
+      const empty = (async function* () {})();
+      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
+    }
+    const signal = this.effectiveSignal(options.signal);
     const byHost = new Map<string | null, SubscriptionDescriptor[]>();
     const unscoped: SubscriptionDescriptor[] = [];
     for (const sub of subscriptions) {
@@ -994,8 +1029,21 @@ export class RexClient implements PaneBackend {
       else byHost.set(parsed.host, [sub]);
     }
     if (byHost.size === 0) byHost.set(null, []);
-    const streams = [...byHost].map(([server, scoped]) => this.observeHost(server, [...scoped, ...unscoped], options.signal));
-    return mergeSubscriptions(streams, options.signal);
+    const streams = [...byHost].map(([server, scoped]) => this.observeHost(server, [...scoped, ...unscoped], signal));
+    const merged = mergeSubscriptions(streams, signal);
+    const close = () => {
+      this.activeSubscriptions.delete(close);
+      merged.close();
+    };
+    this.activeSubscriptions.add(close);
+    const iterator = (async function* () {
+      try {
+        yield* merged;
+      } finally {
+        close();
+      }
+    })();
+    return { [Symbol.asyncIterator]: () => iterator, close };
   }
 
   private observeHost(server: string | null, subscriptions: SubscriptionDescriptor[], signal?: AbortSignal): BackendSubscription {
@@ -1588,12 +1636,13 @@ export class RexClient implements PaneBackend {
   }
 
   private startRemoteHostFetch(host: string): Promise<HostSnapshot> {
+    if (this.disposed) return Promise.resolve(emptyHostSnapshot(host));
     const existing = this.hostInFlight.get(host);
     if (existing) return existing;
     const generation = this.generationOf(host);
-    const promise = this.fetchHostSnapshot(host, {}, { throwOnRemoteError: true })
+    const promise = this.fetchHostSnapshot(host, { signal: this.disposeController.signal }, { throwOnRemoteError: true })
       .then((snap) => {
-        if (this.generationOf(host) !== generation) return snap;
+        if (this.disposed || this.generationOf(host) !== generation) return snap;
         this.remoteFailureCount.delete(host);
         if (this.remoteCacheTtlMs > 0) {
           this.hostSnapshots.set(host, snap);
@@ -1601,7 +1650,7 @@ export class RexClient implements PaneBackend {
         return snap;
       })
       .catch(() => {
-        if (this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+        if (this.disposed || this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
         const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
         this.remoteFailureCount.set(host, failures);
         const prev = this.hostSnapshots.get(host);
@@ -1630,7 +1679,8 @@ export class RexClient implements PaneBackend {
   }
 
   private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
-    if (options.signal?.aborted) {
+    const effective = this.effectiveSignal(options.signal);
+    if (effective.aborted) {
       throw new BackendError("aborted", "rex request aborted");
     }
     const key = host ?? "";
@@ -1649,7 +1699,7 @@ export class RexClient implements PaneBackend {
       if (this.remoteColdWaitMs <= 0) {
         return emptyHostSnapshot(host);
       }
-      // Cold cache: wait up to `remoteColdWaitMs` (or caller abort), while letting the background fetch finish warming.
+      // Cold cache: wait up to `remoteColdWaitMs` (or caller/dispose abort), while letting the background fetch finish warming.
       let timer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
       try {
@@ -1658,19 +1708,17 @@ export class RexClient implements PaneBackend {
           new Promise<HostSnapshot>((resolveWait) => {
             timer = setTimeout(() => resolveWait(emptyHostSnapshot(host)), this.remoteColdWaitMs);
             timer.unref?.();
-            if (options.signal) {
-              if (options.signal.aborted) {
-                resolveWait(emptyHostSnapshot(host));
-                return;
-              }
-              onAbort = () => resolveWait(emptyHostSnapshot(host));
-              options.signal.addEventListener("abort", onAbort, { once: true });
+            if (effective.aborted) {
+              resolveWait(emptyHostSnapshot(host));
+              return;
             }
+            onAbort = () => resolveWait(emptyHostSnapshot(host));
+            effective.addEventListener("abort", onAbort, { once: true });
           }),
         ]);
       } finally {
         clearTimeout(timer);
-        if (onAbort && options.signal) options.signal.removeEventListener("abort", onAbort);
+        if (onAbort) effective.removeEventListener("abort", onAbort);
       }
     }
 
@@ -1678,9 +1726,9 @@ export class RexClient implements PaneBackend {
     if (!promise) {
       // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
       const generation = this.generationOf(key);
-      const created = this.fetchHostSnapshot(null, {})
+      const created = this.fetchHostSnapshot(null, { signal: this.disposeController.signal })
         .then((snap) => {
-          if (this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
+          if (!this.disposed && this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
             this.hostSnapshots.set(key, snap);
           }
           return snap;
@@ -1691,9 +1739,10 @@ export class RexClient implements PaneBackend {
           }
         });
       this.hostInFlight.set(key, created);
+      void created.catch(() => undefined);
       promise = created;
     }
-    return raceAbort(promise, options.signal);
+    return raceAbort(promise, effective);
   }
 
   private async fetchHostSnapshot(
@@ -1999,7 +2048,8 @@ export class RexClient implements PaneBackend {
   }
 
   private async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
-    if (options.signal?.aborted) {
+    const effective = this.effectiveSignal(options.signal);
+    if (effective.aborted) {
       throw new BackendError("aborted", "rex request aborted");
     }
     if (this.cachedRemoteHosts && this.hostListCacheTtlMs > 0 && Date.now() - this.cachedRemoteHosts.fetchedAt < this.hostListCacheTtlMs) {
@@ -2010,9 +2060,11 @@ export class RexClient implements PaneBackend {
       // Run shared in-flight discovery without a caller-specific signal so one caller aborting cannot cancel another.
       const created = (async () => {
         try {
-          const { stdout } = await this.runServerFor(null, ["hosts", "list", "--json"], {});
+          const { stdout } = await this.runServerFor(null, ["hosts", "list", "--json"], {
+            signal: this.disposeController.signal,
+          });
           const hosts = parseRexHostsJson(stdout);
-          if (this.hostListCacheTtlMs > 0) {
+          if (!this.disposed && this.hostListCacheTtlMs > 0) {
             this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
           }
           return hosts;
@@ -2027,7 +2079,7 @@ export class RexClient implements PaneBackend {
       this.remoteHostsInFlight = created;
       promise = created;
     }
-    return raceAbort(promise, options.signal);
+    return raceAbort(promise, effective);
   }
 
   private async rawListSessionsFor(
