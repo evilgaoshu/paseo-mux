@@ -38,10 +38,10 @@ const grouped = (item: FlatAgent, isGrouped: boolean, tab: string): string => (i
 const stripAgo = (text: string | null): string | null => (text ? text.replace(/ ago$/, "") : null);
 
 /**
- * The single time fact shown in compact view. A read-only agent (`inputReady === false`) shows `read-only` first in
- * warning tone; else a blocked agent whose prompt cache is cooling shows that countdown so the warning tone matches
- * the text; otherwise last activity, then how long it has been in its state, then session start, then any cache text.
- * Plain terminals and agents with no times return empty string.
+ * The single time fact shown in compact view. A degraded agent (`inputMode === "degraded"`) or read-only agent
+ * (`inputReady === false`) shows that warning first in warning tone; else a blocked agent whose prompt cache is cooling
+ * shows that countdown so the warning tone matches the text; otherwise last activity, then how long it has been in its
+ * state, then session start, then any cache text. Plain terminals and agents with no times return empty string.
  */
 function compactTimeFact(
   agent: FlatAgent["agent"],
@@ -52,6 +52,7 @@ function compactTimeFact(
   cache: string | null,
   narrow: boolean,
 ): string {
+  if (agent.inputMode === "degraded") return narrow ? "degraded" : "degraded (fallback)";
   if (agent.inputReady === false) return "read-only";
   if (isCacheAlert(state, agent.status) && cache) return cache;
   if (active) return `active ${narrow ? stripAgo(active) : active}`;
@@ -64,7 +65,9 @@ function compactTimeFact(
 export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { compact: boolean; grouped: boolean; expanded?: boolean }): RowTexts {
   const { agent } = item;
   const expanded = opts.expanded ?? false;
-  const readOnly = agent.inputReady === false;
+  const degraded = agent.inputMode === "degraded";
+  const readOnly = !degraded && agent.inputReady === false;
+  const inputAlert = degraded || readOnly;
   const state: CacheState = classifyCache(agent.cache, agent.status, nowMs);
   const speechNow = Math.floor(nowMs / 60_000) * 60_000;
   const cache = cacheText(state, opts.compact);
@@ -81,7 +84,7 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
   if (!expanded) {
     // On narrow phones, place already starts with the status word; when state duration is the fallback time fact,
     // keep it in head (like expanded-narrow) instead of repeating the status word on line 3.
-    const inlineStateDur = opts.compact && !readOnly && !(cacheAlert && cache) && !active && Boolean(stateDur);
+    const inlineStateDur = opts.compact && !inputAlert && !(cacheAlert && cache) && !active && Boolean(stateDur);
     if (opts.compact) {
       const head = agent.plain ? plainState(agent) : `${statusLabel(agent.status)}${inlineStateDur ? ` ${stateDur}` : ""}`;
       place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
@@ -110,7 +113,7 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
     pin: pane,
     times: times.join(" · "),
     cache,
-    alert: cacheAlert || (!expanded && readOnly),
+    alert: cacheAlert || (!expanded && inputAlert),
     // The screen-reader sentence changes once a minute, not with the second-by-second countdown.
     speech: agentSpeech(item, label, classifyCache(agent.cache, agent.status, speechNow), speechNow),
   };
@@ -137,6 +140,13 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     lines.push({ label: "Cache cold", value: `≈ ${cold} (estimate: Anthropic ${lifetime} cache from the last request${agent.cache.ttlKnown ? "" : "; lifetime assumed"})` });
   }
   if (agent.model) lines.push({ label: "Model", value: agent.model });
+  if (agent.inputMode === "companion") {
+    lines.push({ label: "Input", value: "Companion connected (draft & dialog protection active)" });
+  } else if (agent.inputMode === "degraded") {
+    lines.push({ label: "Input", value: "Degraded (backend fallback — no terminal draft/dialog protection or live model switching)" });
+  } else if (agent.inputMode === "readonly" || agent.inputReady === false) {
+    lines.push({ label: "Input", value: "Read-only (no input companion)" });
+  }
   if (agent.plain) lines.push({ label: "Running", value: agent.program ? `${agent.program}${agent.isShell ? " (shell)" : ""}` : "unknown program (no agent detected)" });
   if (agent.cwd) lines.push({ label: "Folder", value: agent.cwd });
   lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });

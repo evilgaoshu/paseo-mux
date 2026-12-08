@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, degradedInputNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
 import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
 import {
   availableBackends,
@@ -105,6 +105,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
     [sections, companion],
   );
   const companionBanner = showCompanionBanner(data?.companion, companion, companionOnRows) ? companion : null;
+  const degradedBanner = useMemo(() => degradedInputNotice(items, data?.companion), [items, data?.companion]);
   const installCompanion = useInstallCompanion();
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
@@ -148,6 +149,11 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
             />
           ) : undefined}>
           {companionBanner.text}
+        </Banner>
+      ) : null}
+      {degradedBanner ? (
+        <Banner tone="warning" title={degradedBanner.title} styles={styles} theme={theme}>
+          {degradedBanner.text}
         </Banner>
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
