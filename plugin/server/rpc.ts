@@ -20,7 +20,7 @@ import { listPaneTargets } from "./backend/targets.js";
 import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext, QuotaSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harness/resolve.js";
-import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type PaneBackendClient } from "./backend/composite.js";
+import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { StateStamper, TranscriptSummaryCache, EMPTY_SUMMARY, cacheInfo, laterIso, pickLastActivity, type TranscriptSummary } from "./activity.js";
 import { checkPaseoUsageGuard } from "./paseo-usage-guard.js";
 import { refreshAgyQuotaManual } from "./quota.js";
@@ -76,9 +76,17 @@ export interface ManagementDeps {
   paseoUsageGuard?(): Promise<PaseoUsageGuard>;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
-   * state-change time. The loop starts with the first overview call and never starts the backend.
+   * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,
+   * and never starts the backend.
    */
   statePollMs?: number;
+  /**
+   * How long (ms) the state-change polling loop stays active after the last `mux.overview` request before stopping.
+   * Defaults to `DEFAULT_STATE_POLL_LEASE_MS` (60s).
+   */
+  statePollLeaseMs?: number;
+  /** TTL (ms) for caching `CompositeBackendClient.checkHealth()` results. Defaults to `DEFAULT_HEALTH_CACHE_TTL_MS` (10s). */
+  healthCacheTtlMs?: number;
   /**
    * Directories a harness's session files may be read from (the overview reads a session file's times and model).
    * Defaults to calling `adapter.sessionRoots({ home, env })` for each registered adapter.
@@ -107,6 +115,8 @@ export async function findOnPath(name: string, env: Readonly<Record<string, stri
 
 /** Longest the overview waits for one agent's session-file facts; past it the row simply has none (the read carries on in the background). */
 export const FACTS_DEADLINE_MS = 1500;
+/** How long the background state-polling loop stays active after the last `mux.overview` request. */
+export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
 
 /** `promise`'s value, or null when it hasn't settled within `ms`: a hung mount can't stall the overview. */
 export async function withDeadline<T>(promise: Promise<T | null>, ms: number): Promise<T | null> {
@@ -369,12 +379,24 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return typeof deps.rexClient === "function" ? await deps.rexClient() : deps.rexClient;
   };
 
+  let cachedComposite: {
+    mode: BackendMode;
+    herdrCore: PaneBackendClient | null;
+    rex: PaneBackendClient | null;
+    tmux: PaneBackendClient | null;
+    client: CompositeBackendClient;
+  } | null = null;
+
   /**
    * Resolve the active request runner + per-backend health: `deps.backend` as-is when injected (tests), otherwise
-   * every configured backend (`herdr-core`, `rex`, `tmux`) composed under `backendMode`. Never starts a backend.
+   * every configured backend (`herdr-core`, `rex`, `tmux`) composed under `backendMode`. Reuses the composite client
+   * instance until backend mode or underlying client instances change. Never starts a backend.
+   * `recheckUnavailable`: a user action re-probes once instead of failing on a cached "nothing is available" (the
+   * user may have just started a backend); polling keeps the cached backoff.
    */
   const resolveActiveBackend = async (
     mode: BackendMode | undefined,
+    { recheckUnavailable = false }: { recheckUnavailable?: boolean } = {},
   ): Promise<{
     req: BackendRequestFn;
     version: string;
@@ -393,15 +415,37 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       useRex ? resolveRexClient() : Promise.resolve(null),
     ]);
     const tmuxClient = useTmux ? (deps.tmuxClient ?? null) : null;
-    const composite = createCompositeBackend({
-      mode: effectiveMode,
-      ...(deps.herdrCoreClient !== undefined ? { herdrCore: herdrCoreClient } : {}),
-      ...(deps.rexClient !== undefined ? { rex: rexClient } : {}),
-      tmux: tmuxClient,
-    });
-    const backends = await composite.checkHealth();
-    const anyAvailable = Boolean(backends.herdrCore?.available) || Boolean(backends.rex?.available) || backends.tmux.available;
-    if (!anyAvailable) {
+    let composite: CompositeBackendClient;
+    if (
+      cachedComposite &&
+      cachedComposite.mode === effectiveMode &&
+      cachedComposite.herdrCore === herdrCoreClient &&
+      cachedComposite.rex === rexClient &&
+      cachedComposite.tmux === tmuxClient
+    ) {
+      composite = cachedComposite.client;
+    } else {
+      composite = createCompositeBackend({
+        mode: effectiveMode,
+        ...(deps.herdrCoreClient !== undefined ? { herdrCore: herdrCoreClient } : {}),
+        ...(deps.rexClient !== undefined ? { rex: rexClient } : {}),
+        tmux: tmuxClient,
+        now,
+        ...(deps.healthCacheTtlMs !== undefined ? { healthCacheTtlMs: deps.healthCacheTtlMs } : {}),
+      });
+      cachedComposite = {
+        mode: effectiveMode,
+        herdrCore: herdrCoreClient,
+        rex: rexClient,
+        tmux: tmuxClient,
+        client: composite,
+      };
+    }
+    const anyAvailableIn = (health: BackendsHealth): boolean =>
+      Boolean(health.herdrCore?.available) || Boolean(health.rex?.available) || health.tmux.available;
+    let backends = await composite.checkHealth();
+    if (!anyAvailableIn(backends) && recheckUnavailable) backends = await composite.checkHealth({ force: true });
+    if (!anyAvailableIn(backends)) {
       const parts = [
         backends.herdrCore?.enabled ? `herdr-core: ${backends.herdrCore.error ?? "unavailable"}` : null,
         backends.rex?.enabled ? `Rex: ${backends.rex.error ?? "unavailable"}` : null,
@@ -436,18 +480,39 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       // Backend is down or busy: keep the stamps; a restart shows up as a changed or reset sequence on the next good sample.
     }
   };
+  const statePollLeaseMs = Math.max(0, deps.statePollLeaseMs ?? DEFAULT_STATE_POLL_LEASE_MS);
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let lastOverviewAt: number | null = null;
   let stopped = false;
   let sampling = false;
+  const stopStatePoll = (): void => {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = undefined;
+  };
+  const isPollLeaseExpired = (): boolean =>
+    lastOverviewAt !== null && now() - lastOverviewAt >= statePollLeaseMs;
   const sampleOnce = async (): Promise<void> => {
     if (sampling) return;
     sampling = true;
     try { await sampleStates(); } finally { sampling = false; }
   };
-  /** Starts the loop on first use and waits for its first sample, so the first overview already has first-sight stamps. */
+  /**
+   * Refreshes the overview polling lease; starts the loop lazily when inactive and waits for its first sample
+   * so the overview already has first-sight stamps. Stops automatically once no overview arrives for `statePollLeaseMs`.
+   */
   const ensureStatePoll = async (): Promise<void> => {
-    if (!deps.statePollMs || pollTimer || stopped) return;
-    pollTimer = setInterval(() => { void sampleOnce(); }, deps.statePollMs);
+    if (!deps.statePollMs || stopped) return;
+    lastOverviewAt = now();
+    if (pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (stopped || isPollLeaseExpired()) {
+        stopStatePoll();
+        // Nothing samples until the next overview: a change seen then can't be timed exactly.
+        stamper.markGap();
+        return;
+      }
+      void sampleOnce();
+    }, deps.statePollMs);
     pollTimer.unref?.();
     await sampleOnce();
   };
@@ -690,6 +755,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       if (deps.statePollMs) {
         const seen = now();
         for (const agent of agents) if (!isPlain(agent)) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
+        // A one-off sight (noAutoStart while the loop is idle) doesn't make sampling continuous again.
+        if (!pollTimer) stamper.markGap();
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
       // Pane numbers: The backend's own when it sends one, else the 1-based position among the tab's panes in list order.
@@ -810,7 +877,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     let backends: BackendsHealth | undefined;
     let agents: DiagnosticsInput["agents"] = [];
     try {
-      const active = await resolveActiveBackend(backendMode);
+      const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
       backends = active.backends;
       backend = { connected: true, version: active.version, error: null };
       const listed = await listPaneTargets(active.req);
@@ -848,7 +915,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   server.handle(muxDuplicatesArchiveRpc, async ({ terminalId, paneId, ownerId, ids }, { paseo }) => {
     const { backendMode } = await deps.readSettings();
     // A button tap must not spawn the backend: an unreachable backend fails the call with its real reason.
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     const agents = await listPaneTargets(active.req);
     let chats: MuxChat[];
     try { chats = await muxChats(paseo, deps.harnesses); }
@@ -877,7 +944,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       throw new RestartError(`Agents on remote host ${remoteHost} can't be restarted from this Paseo daemon.`);
     }
     const { backendMode, enabled: enabledFor } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     const agents = await listPaneTargets(active.req);
     const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
     if (!agent) throw new Error("The agent is no longer running in its terminal.");
@@ -985,7 +1052,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   server.handle(muxWorkspaceCreateRpc, async ({ cwd, label }) => {
     const real = await check(expandHome(cwd.trim(), home()));
     const { backendMode } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     const name = label || basename(real) || real;
     const created = WorkspaceCreatedResultSchema.parse(await active.req("workspace.create", { cwd: real, label: name, focus: false }));
     return {
@@ -997,7 +1064,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
 
   server.handle(muxPaneCreateRpc, async ({ workspaceId }) => {
     const { backendMode } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode);
+    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
     // One new tab with one shell pane; no program is started in it. Without `cwd` the backend roots it in the workspace.
     const created = TabCreatedResultSchema.parse(await active.req("tab.create", { workspace_id: workspaceId, focus: false }));
     return {
@@ -1073,7 +1140,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   /** Stops the state-change loop (plugin shutdown). */
   return () => {
     stopped = true;
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = undefined;
+    stopStatePoll();
+    cachedComposite = null;
   };
 }

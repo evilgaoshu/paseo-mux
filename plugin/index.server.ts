@@ -4,12 +4,12 @@ import { createResolver } from "./server/harness/resolve.js";
 import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
-import { createCompositeBackend } from "./server/backend/composite.js";
+import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./server/backend/composite.js";
 import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./server/herdr-core/client.js";
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
 import { createTmuxClient, tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost } from "./server/host.js";
-import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
+import { muxSettings, isHarnessEnabled, type BackendMode, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 
 /** How often the plugin samples backends to stamp agent state changes. */
@@ -65,17 +65,38 @@ export default function contribute(server: PluginServerContext) {
     };
   };
   const socketPath = async () => MULTI_BACKEND_SCOPE;
+  let cachedComposite: {
+    mode: BackendMode;
+    herdrCore: HerdrCoreClient | null;
+    rex: RexClient | null;
+    tmux: PaneBackendClient | null;
+    client: CompositeBackendClient;
+  } | null = null;
   const createClient = async () => {
     const { backendMode, herdrCoreSocketPath, rexBin } = await readBackendSettings();
     const useHerdrCore = backendMode === "auto" || backendMode === "herdr-core";
     const useRex = backendMode === "auto" || backendMode === "rex";
     const useTmux = backendMode === "auto" || backendMode === "tmux";
-    return createCompositeBackend({
+    const herdrCore = useHerdrCore ? herdrCoreFor(herdrCoreSocketPath) : null;
+    const rex = useRex ? rexFor(rexBin) : null;
+    const tmux = useTmux ? tmuxClient : null;
+    if (
+      cachedComposite &&
+      cachedComposite.mode === backendMode &&
+      cachedComposite.herdrCore === herdrCore &&
+      cachedComposite.rex === rex &&
+      cachedComposite.tmux === tmux
+    ) {
+      return cachedComposite.client;
+    }
+    const client = createCompositeBackend({
       mode: backendMode,
-      herdrCore: useHerdrCore ? herdrCoreFor(herdrCoreSocketPath) : null,
-      rex: useRex ? rexFor(rexBin) : null,
-      tmux: useTmux ? tmuxClient : null,
+      herdrCore,
+      rex,
+      tmux,
     });
+    cachedComposite = { mode: backendMode, herdrCore, rex, tmux, client };
+    return client;
   };
   const boundSessions = new BoundSessions();
   const openSessions = new OpenSessions();

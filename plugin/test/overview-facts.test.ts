@@ -133,7 +133,8 @@ describe("overview facts", () => {
   it("the state loop stamps first sight as a lower bound, then an exact time on a change, and stops on request", async () => {
     seed([pane("p1")], [agent("p1", { agent_status: "working", state_change_seq: 3 })]);
     let clock = Date.parse("2026-11-12T12:00:00Z");
-    const { overview, stop } = setup({ statePollMs: 10, now: () => clock });
+    // A lease longer than the clock jump: the loop keeps sampling, so the change is timed exactly.
+    const { overview, stop } = setup({ statePollMs: 10, statePollLeaseMs: 3_600_000, now: () => clock });
     const first = await overview();
     expect(first.statePollMs).toBe(10);
     expect(agents(first)[0]).toMatchObject({ stateChangedAt: "2026-11-12T12:00:00.000Z", stateChangedExact: false });
@@ -145,6 +146,24 @@ describe("overview facts", () => {
       row = agents(await overview())[0]!;
     }
     expect(row).toMatchObject({ status: "blocked", stateChangedAt: "2026-11-12T12:05:00.000Z", stateChangedExact: true, stateChangeSeq: 4 });
+    stop();
+  });
+
+  it("a change made while the poll lease had lapsed is only a lower bound; sampling again times later changes exactly", async () => {
+    seed([pane("p1")], [agent("p1", { agent_status: "working", state_change_seq: 3 })]);
+    let clock = Date.parse("2026-11-12T12:00:00Z");
+    const { overview, stop } = setup({ statePollMs: 10, statePollLeaseMs: 1_000, now: () => clock });
+    expect(agents(await overview())[0]).toMatchObject({ stateChangedAt: "2026-11-12T12:00:00.000Z", stateChangedExact: false });
+    // Nobody watches for ten minutes: the lease lapses and the loop stops; meanwhile the agent finishes.
+    clock = Date.parse("2026-11-12T12:10:00Z");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { agent_status: "idle", state_change_seq: 4 })] });
+    // The change happened somewhere in the gap, not "just now".
+    expect(agents(await overview())[0]).toMatchObject({ status: "idle", stateChangedAt: "2026-11-12T12:10:00.000Z", stateChangedExact: false });
+    // Back under a live lease, the next change is exact again.
+    clock = Date.parse("2026-11-12T12:10:00.500Z");
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { agent_status: "blocked", state_change_seq: 5 })] });
+    expect(agents(await overview())[0]).toMatchObject({ status: "blocked", stateChangedAt: "2026-11-12T12:10:00.500Z", stateChangedExact: true });
     stop();
   });
 

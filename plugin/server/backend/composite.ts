@@ -162,11 +162,23 @@ async function mergeDeduplicatedItems<T extends { pane_id: string }>(
   return accepted;
 }
 
+/** Default TTL (ms) for caching `CompositeBackendClient.checkHealth()` results. */
+export const DEFAULT_HEALTH_CACHE_TTL_MS = 10_000;
+
+export interface HealthCheckOptions extends RequestOptions {
+  /** Bypass any cached health snapshot and force a fresh probe. */
+  force?: boolean;
+}
+
 export interface CompositeBackendOptions {
   mode: BackendMode;
   herdrCore?: PaneBackendClient | null;
   rex?: PaneBackendClient | null;
   tmux?: PaneBackendClient | null;
+  /** TTL in ms for caching `checkHealth()` results. Defaults to 10s; `0` disables caching. */
+  healthCacheTtlMs?: number;
+  /** Clock in ms (for tests). Defaults to `Date.now`. */
+  now?: () => number;
 }
 
 export interface CompositeBackendClient extends PaneBackendClient {
@@ -174,7 +186,7 @@ export interface CompositeBackendClient extends PaneBackendClient {
   readonly herdrCoreEnabled: boolean;
   readonly rexEnabled: boolean;
   readonly tmuxEnabled: boolean;
-  checkHealth(options?: RequestOptions): Promise<BackendsHealth>;
+  checkHealth(options?: HealthCheckOptions): Promise<BackendsHealth>;
 }
 
 const LIST_METHODS = new Set([
@@ -431,7 +443,14 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     return mergeSubscriptions(streams, subOptions?.signal);
   }
 
-  async function checkHealth(reqOptions?: RequestOptions): Promise<BackendsHealth> {
+  const healthCacheTtlMs = Math.max(0, options.healthCacheTtlMs ?? DEFAULT_HEALTH_CACHE_TTL_MS);
+  const now = options.now ?? Date.now;
+  let cachedHealth: { value: BackendsHealth; at: number } | null = null;
+  let cachedHealthSeq = 0;
+  let healthProbeSeq = 0;
+  let healthInFlight: Promise<BackendsHealth> | null = null;
+
+  async function probeHealth(reqOptions?: RequestOptions): Promise<BackendsHealth> {
     const probeHerdrCore = async (): Promise<NonNullable<BackendsHealth["herdrCore"]>> => {
       if (!herdrCore) return { enabled: false, available: false, version: null, terminals: 0, error: null };
       try {
@@ -518,6 +537,35 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       ...(options.rex !== undefined ? { rex: rexHealth } : {}),
       tmux: tmuxHealth,
     };
+  }
+
+  async function checkHealth(reqOptions?: HealthCheckOptions): Promise<BackendsHealth> {
+    const force = Boolean(reqOptions?.force);
+    if (!force && healthCacheTtlMs > 0 && cachedHealth) {
+      const age = now() - cachedHealth.at;
+      if (age >= 0 && age < healthCacheTtlMs) return cachedHealth.value;
+    }
+    const useSharedInFlight = !force && !reqOptions?.signal && healthCacheTtlMs > 0;
+    if (useSharedInFlight && healthInFlight) {
+      return healthInFlight;
+    }
+    const seq = ++healthProbeSeq;
+    const run = probeHealth(reqOptions).then((result) => {
+      if (healthCacheTtlMs > 0 && !reqOptions?.signal?.aborted && seq >= cachedHealthSeq) {
+        cachedHealthSeq = seq;
+        cachedHealth = { value: result, at: now() };
+      }
+      return result;
+    });
+    if (useSharedInFlight) {
+      healthInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (healthInFlight === run) healthInFlight = null;
+      }
+    }
+    return run;
   }
 
   return {
