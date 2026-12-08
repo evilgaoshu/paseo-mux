@@ -73,13 +73,38 @@ export function clockTextMs(at: number, nowMs: number, timeZone?: string): strin
   }
 }
 
+interface ClockFormatters {
+  time: Intl.DateTimeFormat;
+  day: Intl.DateTimeFormat;
+  date: Intl.DateTimeFormat;
+}
+
+const clockFormattersCache = new Map<string, ClockFormatters>();
+const MAX_CLOCK_FORMATTER_CACHE = 16;
+
+function clockFormatters(timeZone?: string): ClockFormatters {
+  const key = timeZone ?? "";
+  const cached = clockFormattersCache.get(key);
+  if (cached) return cached;
+  const options: Intl.DateTimeFormatOptions = timeZone ? { timeZone } : {};
+  const formatters: ClockFormatters = {
+    time: new Intl.DateTimeFormat("en-GB", { ...options, hour: "2-digit", minute: "2-digit", hour12: false }),
+    day: new Intl.DateTimeFormat("en-GB", { ...options, year: "numeric", month: "2-digit", day: "2-digit" }),
+    date: new Intl.DateTimeFormat("en-GB", { ...options, day: "numeric", month: "short" }),
+  };
+  if (clockFormattersCache.size >= MAX_CLOCK_FORMATTER_CACHE) {
+    const oldest = clockFormattersCache.keys().next().value;
+    if (oldest !== undefined) clockFormattersCache.delete(oldest);
+  }
+  clockFormattersCache.set(key, formatters);
+  return formatters;
+}
+
 function formatClock(at: number, nowMs: number, timeZone?: string): string {
-  const options = timeZone ? { timeZone } : {};
-  const time = new Intl.DateTimeFormat("en-GB", { ...options, hour: "2-digit", minute: "2-digit", hour12: false }).format(at);
-  const day = (ms: number) => new Intl.DateTimeFormat("en-GB", { ...options, year: "numeric", month: "2-digit", day: "2-digit" }).format(ms);
-  if (day(at) === day(nowMs)) return time;
-  const date = new Intl.DateTimeFormat("en-GB", { ...options, day: "numeric", month: "short" }).format(at);
-  return `${date} ${time}`;
+  const { time, day, date } = clockFormatters(timeZone);
+  const clock = time.format(at);
+  if (day.format(at) === day.format(nowMs)) return clock;
+  return `${date.format(at)} ${clock}`;
 }
 
 export type CacheState =
