@@ -1,15 +1,18 @@
 import { connect, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
+import type { BackendCapabilities, GuardedSendKeysOptions } from "../../server/backend/pane-backend.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
   AgentPromptedResultSchema,
+  GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
   PingResultSchema,
   subscriptionEventSchema,
   type AgentListResult,
   type AgentInfoResult,
   type AgentPromptedResult,
+  type GuardedSendKeysResult,
   type IntegrationListResult,
   type PingResult,
 } from "../../server/backend/protocol.js";
@@ -59,8 +62,28 @@ function isAbortError(error: unknown): boolean {
 /** Minimum legacy the backend version this test client accepts. */
 export const MIN_HERDR_VERSION: [number, number, number] = [0, 9, 3];
 
+const DEFAULT_SOCKET_CAPABILITIES: BackendCapabilities = {
+  closePane: false,
+  guardedWrite: "none",
+};
+
 export class SocketBackendClient {
-  constructor(private readonly socketPath: string) {}
+  private readonly capabilitiesFor: (paneId?: string) => BackendCapabilities;
+
+  constructor(
+    private readonly socketPath: string,
+    options: { capabilities?: BackendCapabilities | ((paneId?: string) => BackendCapabilities) } = {},
+  ) {
+    const caps = options.capabilities;
+    this.capabilitiesFor =
+      typeof caps === "function"
+        ? caps
+        : () => caps ?? DEFAULT_SOCKET_CAPABILITIES;
+  }
+
+  capabilities(paneId?: string): BackendCapabilities {
+    return this.capabilitiesFor(paneId);
+  }
 
   /**
    * Send one request over a fresh connection and resolve with the `result`
@@ -105,6 +128,34 @@ export class SocketBackendClient {
   /** Send keys to a pane (`pane.send_keys`; used for the interrupt key). */
   paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown> {
     return this.request("pane.send_keys", { pane_id: paneId, keys: [...keys] }, options);
+  }
+
+  /** Send keys guarded by pre-write screen hash verification (`pane.guarded_send_keys`). */
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult> {
+    return this.request(
+      "pane.guarded_send_keys",
+      {
+        pane_id: paneId,
+        expected_screen_hash: expectedScreenHash,
+        keys: [...keys],
+        ...(options?.expectedPid !== undefined ? { expected_pid: options.expectedPid } : {}),
+        ...(options?.screen
+          ? {
+              screen: {
+                ...(options.screen.source !== undefined ? { source: options.screen.source } : {}),
+                ...(options.screen.lines !== undefined ? { lines: options.screen.lines } : {}),
+                strip_ansi: options.screen.stripAnsi,
+              },
+            }
+          : {}),
+      },
+      options,
+    ).then((result) => GuardedSendKeysResultSchema.parse(result));
   }
 
   /**

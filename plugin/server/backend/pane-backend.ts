@@ -2,6 +2,7 @@ import type {
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneListResult,
   PaneProcessInfoResult,
@@ -32,6 +33,16 @@ export interface BackendParams {
   "pane.process_info": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
   "pane.send_keys": { pane_id: string; keys: readonly string[] };
+  "pane.guarded_send_keys": {
+    pane_id: string;
+    keys: readonly string[];
+    /** SHA-256 hex digest from `hashGuardedScreen` captured at preview/check time. */
+    expected_screen_hash: string;
+    /** Optional expected foreground process group PID to re-verify before sending keys. */
+    expected_pid?: number;
+    /** Screen read options matching how `expected_screen_hash` was computed. */
+    screen?: { source?: string; lines?: number; strip_ansi?: boolean };
+  };
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
   "agent.list": { terminal_id?: string };
   "agent.get": { target: string };
@@ -65,6 +76,26 @@ export interface PaneReadOptions {
   stripAnsi: boolean;
 }
 
+export interface GuardedSendKeysOptions extends RequestOptions {
+  /** Optional expected foreground process group PID to re-verify immediately before writing. */
+  expectedPid?: number;
+  /** Screen read options matching how `expectedScreenHash` was computed. */
+  screen?: PaneReadOptions;
+}
+
+/** Pre-write verification mode supported for guarded keystroke delivery. */
+export type GuardedWriteCapability = "atomic" | "best-effort" | "none";
+
+/**
+ * Capability descriptor reported by a pane backend (or resolved for a specific `paneId` by a composite backend).
+ */
+export interface BackendCapabilities {
+  /** Backend supports closing an individual pane (`pane.close`). */
+  readonly closePane: boolean;
+  /** Pre-write verification mode supported for guarded keystroke delivery. */
+  readonly guardedWrite: GuardedWriteCapability;
+}
+
 export interface StartAgentParams {
   kind: string;
   name?: string;
@@ -80,6 +111,7 @@ export interface StartAgentParams {
  * `request()` on each backend is {@link dispatchBackendRequest} over these methods.
  */
 export interface PaneBackend {
+  capabilities(paneId?: string): BackendCapabilities;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
   listWorkspaces(options?: RequestOptions): Promise<WorkspaceListResult>;
@@ -94,6 +126,12 @@ export interface PaneBackend {
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown>;
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult>;
   sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<unknown>;
   /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. */
   agentList(options?: RequestOptions, terminalId?: string): Promise<AgentListResult>;
@@ -162,6 +200,33 @@ export function dispatchBackendRequest(
         Array.isArray(params.keys) ? params.keys.map(String) : [],
         options,
       );
+    case "pane.guarded_send_keys": {
+      const screenParam =
+        params.screen && typeof params.screen === "object" && !Array.isArray(params.screen)
+          ? (params.screen as Record<string, unknown>)
+          : undefined;
+      const screen: PaneReadOptions | undefined = screenParam
+        ? {
+            source: str(screenParam.source),
+            lines: typeof screenParam.lines === "number" ? screenParam.lines : undefined,
+            stripAnsi: typeof screenParam.strip_ansi === "boolean" ? screenParam.strip_ansi : true,
+          }
+        : undefined;
+      const expectedPid =
+        typeof params.expected_pid === "number" && Number.isFinite(params.expected_pid)
+          ? params.expected_pid
+          : undefined;
+      return backend.guardedSendKeys(
+        String(params.pane_id ?? ""),
+        String(params.expected_screen_hash ?? ""),
+        Array.isArray(params.keys) ? params.keys.map(String) : [],
+        {
+          ...options,
+          ...(expectedPid !== undefined ? { expectedPid } : {}),
+          ...(screen ? { screen } : {}),
+        },
+      );
+    }
     case "pane.send_text":
       return backend.sendText(String(params.pane_id ?? ""), String(params.text ?? ""), options, params.bracketed === true);
     case "agent.list":

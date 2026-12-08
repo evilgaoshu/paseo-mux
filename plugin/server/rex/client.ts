@@ -1,4 +1,10 @@
-import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import {
+  dispatchBackendRequest,
+  type BackendCapabilities,
+  type GuardedSendKeysOptions,
+  type PaneBackend,
+} from "../backend/pane-backend.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { mergeSubscriptions } from "../backend/observer.js";
 import { execFile } from "node:child_process";
 import { access, constants, readFile } from "node:fs/promises";
@@ -13,6 +19,7 @@ import type {
   AgentPromptedResult,
   AgentSessionInfo,
   AgentStatus,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
@@ -802,6 +809,13 @@ export class RexClient implements PaneBackend {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
   }
 
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: true,
+      guardedWrite: "best-effort",
+    };
+  }
+
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
   dispose(): void {
     if (this.disposed) return;
@@ -1325,6 +1339,15 @@ export class RexClient implements PaneBackend {
     });
     this.invalidateHostCache(block.host);
     return { type: "ok" };
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(

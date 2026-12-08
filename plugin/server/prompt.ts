@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { remoteHostOf } from "../shared/remote.js";
 import type { PromptDelivery } from "./harness/types.js";
-import { AgentPromptedResultSchema, type AgentSessionRef } from "./backend/protocol.js";
+import { hashGuardedScreen } from "./backend/guarded-write.js";
+import {
+  AgentPromptedResultSchema,
+  GuardedSendKeysResultSchema,
+  PaneReadResultSchema,
+  type AgentSessionRef,
+} from "./backend/protocol.js";
 import { BackendError } from "./backend/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import { formatPromptWithAttachments, savePromptImages, type ImageAttachmentInput } from "./attachments.js";
@@ -338,14 +344,74 @@ export class PromptController {
                     : "The agent became busy after images were pasted; Enter was not sent",
                 };
               } else {
+                // Capture the verified visible screen and submit Enter via `pane.guarded_send_keys`
+                // so a screen/process change before writing fails safely without sending Enter.
+                let expectedScreenHash: string | null = null;
+                let screenReadError: string | null = null;
                 try {
-                  await session.deps.request("pane.send_keys", { pane_id: preEnterAgent.pane_id, keys: ["enter"] }, { signal: session.signal });
-                  outcome = { type: "accepted" };
+                  const rawRead = await session.deps.request(
+                    "pane.read",
+                    { pane_id: preEnterAgent.pane_id, source: "visible", strip_ansi: true },
+                    { signal: session.signal },
+                  );
+                  const parsedRead = PaneReadResultSchema.safeParse(rawRead);
+                  if (!parsedRead.success) {
+                    screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
+                  } else {
+                    expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
+                  }
                 } catch (error) {
+                  screenReadError = `Could not verify the terminal screen before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
+                }
+                if (!session.current(generation)) {
+                  if (isSteer && !session.isAborted) {
+                    fail("The bound native agent became unavailable after images were pasted; Enter was not sent");
+                  }
+                  return;
+                }
+                if (screenReadError !== null || expectedScreenHash === null) {
                   outcome = {
-                    type: "uncertain",
-                    message: `Images were pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
+                    type: "rejected",
+                    message: screenReadError ?? "Could not verify the terminal screen before submitting images; Enter was not sent",
                   };
+                } else {
+                  try {
+                    const rawWrite = await session.deps.request(
+                      "pane.guarded_send_keys",
+                      {
+                        pane_id: preEnterAgent.pane_id,
+                        keys: ["enter"],
+                        expected_screen_hash: expectedScreenHash,
+                        expected_pid: currentOccupant.pid,
+                        screen: { source: "visible", strip_ansi: true },
+                      },
+                      { signal: session.signal },
+                    );
+                    const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
+                    if (!parsedWrite.success) {
+                      outcome = {
+                        type: "uncertain",
+                        message: "Images were pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply",
+                      };
+                    } else if (parsedWrite.data.type === "rejected") {
+                      outcome = {
+                        type: "rejected",
+                        message:
+                          parsedWrite.data.code === "screen_changed"
+                            ? "The terminal screen changed after images were pasted; Enter was not sent"
+                            : parsedWrite.data.code === "process_changed"
+                              ? "The bound agent changed after images were pasted; Enter was not sent"
+                              : `Could not verify the terminal before submitting images; Enter was not sent: ${parsedWrite.data.message}`,
+                      };
+                    } else {
+                      outcome = { type: "accepted" };
+                    }
+                  } catch (error) {
+                    outcome = {
+                      type: "uncertain",
+                      message: `Images were pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
+                    };
+                  }
                 }
               }
             }

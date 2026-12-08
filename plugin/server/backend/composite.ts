@@ -1,7 +1,15 @@
-import type { BackendMethod, BackendParams, BackendRequestFn } from "./pane-backend.js";
+import type {
+  BackendCapabilities,
+  BackendMethod,
+  BackendParams,
+  BackendRequestFn,
+  GuardedSendKeysOptions,
+  GuardedWriteCapability,
+} from "./pane-backend.js";
 import type { BackendSubscription, ReconnectOptions, RequestOptions, SubscriptionDescriptor } from "./types.js";
 import {
   AgentListResultSchema,
+  GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
   PaneListResultSchema,
   PaneProcessInfoResultSchema,
@@ -10,6 +18,7 @@ import {
   WorkspaceListResultSchema,
   type AgentInfo,
   type AgentListResult,
+  type GuardedSendKeysResult,
   type IntegrationInfo,
   type IntegrationListResult,
   type PaneInfo,
@@ -25,6 +34,13 @@ import { mergeSubscriptions } from "./observer.js";
  * Common structural client contract implemented by `HerdrCoreClient`, `RexClient`, and `TmuxClient`.
  */
 export interface PaneBackendClient {
+  capabilities?(paneId?: string): BackendCapabilities;
+  guardedSendKeys?(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult>;
   request: BackendRequestFn;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
@@ -186,6 +202,13 @@ export interface CompositeBackendClient extends PaneBackendClient {
   readonly herdrCoreEnabled: boolean;
   readonly rexEnabled: boolean;
   readonly tmuxEnabled: boolean;
+  capabilities(paneId?: string): BackendCapabilities;
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult>;
   checkHealth(options?: HealthCheckOptions): Promise<BackendsHealth>;
 }
 
@@ -198,6 +221,24 @@ const LIST_METHODS = new Set([
 ]);
 
 type BackendSlot = "herdr-core" | "rex" | "tmux";
+
+const NONE_CAPABILITIES: BackendCapabilities = {
+  closePane: false,
+  guardedWrite: "none",
+};
+
+const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
+  none: 0,
+  "best-effort": 1,
+  atomic: 2,
+};
+
+function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
+  return {
+    closePane: slot === "rex",
+    guardedWrite: "best-effort",
+  };
+}
 
 /**
  * Multi-backend composite client running **herdr-core + Rex + tmux simultaneously** under
@@ -233,6 +274,74 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     }
     return client;
   };
+
+  function capabilities(paneId?: string): BackendCapabilities {
+    const resolveClientCaps = (slot: BackendSlot, client: PaneBackendClient | null): BackendCapabilities => {
+      if (!client) return NONE_CAPABILITIES;
+      return client.capabilities ? client.capabilities(paneId) : defaultCapabilitiesForSlot(slot);
+    };
+    if (paneId) {
+      if (isHerdrCoreBackendId(paneId)) return resolveClientCaps("herdr-core", herdrCore);
+      if (isRexBackendId(paneId)) return resolveClientCaps("rex", rex);
+      if (isTmuxBackendId(paneId)) return resolveClientCaps("tmux", tmux);
+      const first = enabledBackends()[0];
+      return first ? resolveClientCaps(first.kind, first.client) : NONE_CAPABILITIES;
+    }
+    const enabled = enabledBackends();
+    if (enabled.length === 0) return NONE_CAPABILITIES;
+    const all = enabled.map((entry) => resolveClientCaps(entry.kind, entry.client));
+    let guardedWrite: GuardedWriteCapability = "none";
+    for (const caps of all) {
+      if (GUARDED_WRITE_RANK[caps.guardedWrite] > GUARDED_WRITE_RANK[guardedWrite]) {
+        guardedWrite = caps.guardedWrite;
+      }
+    }
+    return {
+      closePane: all.some((caps) => caps.closePane),
+      guardedWrite,
+    };
+  }
+
+  async function guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    guardOptions?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult> {
+    let owner: PaneBackendClient;
+    if (isHerdrCoreBackendId(paneId)) owner = requireBackend("herdr-core");
+    else if (isRexBackendId(paneId)) owner = requireBackend("rex");
+    else if (isTmuxBackendId(paneId)) owner = requireBackend("tmux");
+    else {
+      const first = enabledBackends()[0];
+      if (!first) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
+      owner = first.client;
+    }
+    if (owner.guardedSendKeys) {
+      return owner.guardedSendKeys(paneId, expectedScreenHash, keys, guardOptions);
+    }
+    const reqParams: BackendParams["pane.guarded_send_keys"] = {
+      pane_id: paneId,
+      keys: [...keys],
+      expected_screen_hash: expectedScreenHash,
+      ...(guardOptions?.expectedPid !== undefined ? { expected_pid: guardOptions.expectedPid } : {}),
+      ...(guardOptions?.screen
+        ? {
+            screen: {
+              ...(guardOptions.screen.source !== undefined ? { source: guardOptions.screen.source } : {}),
+              ...(guardOptions.screen.lines !== undefined ? { lines: guardOptions.screen.lines } : {}),
+              strip_ansi: guardOptions.screen.stripAnsi,
+            },
+          }
+        : {}),
+    };
+    const raw = await owner.request(
+      "pane.guarded_send_keys",
+      reqParams,
+      guardOptions?.signal ? { signal: guardOptions.signal } : undefined,
+    );
+    return GuardedSendKeysResultSchema.parse(raw);
+  }
 
   async function requestList<M extends BackendMethod>(method: M, params: BackendParams[M] | undefined, reqOptions?: RequestOptions): Promise<unknown> {
     const enabled = enabledBackends();
@@ -573,6 +682,8 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     herdrCoreEnabled,
     rexEnabled,
     tmuxEnabled,
+    capabilities,
+    guardedSendKeys,
     request,
     ping,
     integrationList,

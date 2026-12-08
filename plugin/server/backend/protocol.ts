@@ -202,6 +202,30 @@ export const PaneReadResultSchema = z.object({
 });
 export type PaneReadResult = z.infer<typeof PaneReadResultSchema>;
 
+export const GuardedWriteModeSchema = z.enum(["atomic", "best-effort"]);
+export type GuardedWriteMode = z.infer<typeof GuardedWriteModeSchema>;
+
+export const GuardedSendKeysRejectionCodeSchema = z.enum([
+  "screen_changed",
+  "process_changed",
+  "unavailable",
+]);
+export type GuardedSendKeysRejectionCode = z.infer<typeof GuardedSendKeysRejectionCodeSchema>;
+
+export const GuardedSendKeysResultSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("ok"),
+    mode: GuardedWriteModeSchema,
+  }),
+  z.object({
+    type: z.literal("rejected"),
+    mode: GuardedWriteModeSchema,
+    code: GuardedSendKeysRejectionCodeSchema,
+    message: z.string(),
+  }),
+]);
+export type GuardedSendKeysResult = z.infer<typeof GuardedSendKeysResultSchema>;
+
 /* ---- subscription / lifecycle event shapes ---- */
 
 export const paneAgentStatusChangedSchema = z.object({

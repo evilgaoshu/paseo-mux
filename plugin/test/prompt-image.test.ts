@@ -13,6 +13,7 @@ import {
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
@@ -281,6 +282,12 @@ describe("native two-step bracketed-paste image delivery", () => {
         if (method === "pane.process_info") {
           return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] } };
         }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: agent.pane_id, text: "ready > /tmp/pasted.png" } };
+        }
+        if (method === "pane.guarded_send_keys") {
+          return { type: "ok", mode: "best-effort" };
+        }
         return { type: "ok" };
       },
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -319,7 +326,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       reqs.length = 0;
       submitted.length = 0;
 
-      // Image-only: pastes path then sends Enter via pane.send_keys (does NOT call submitPrompt with empty text)
+      // Image-only: pastes path then sends Enter via pane.guarded_send_keys (does NOT call submitPrompt or raw pane.send_keys)
       await session.prompt({
         clientMessageId: "m-img-only",
         delivery: "auto",
@@ -332,8 +339,18 @@ describe("native two-step bracketed-paste image delivery", () => {
         },
       });
       expect(reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-      expect(reqs.filter((r) => r.method === "pane.send_keys")).toEqual([
-        { method: "pane.send_keys", params: { pane_id: "hc:t1", keys: ["enter"] } },
+      expect(reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+      expect(reqs.filter((r) => r.method === "pane.guarded_send_keys")).toEqual([
+        {
+          method: "pane.guarded_send_keys",
+          params: {
+            pane_id: "hc:t1",
+            keys: ["enter"],
+            expected_screen_hash: hashGuardedScreen("ready > /tmp/pasted.png"),
+            expected_pid: 100,
+            screen: { source: "visible", strip_ansi: true },
+          },
+        },
       ]);
       expect(submitted).toEqual([]);
       const pendingAfter = session.state.pending as { text: string } | null;
@@ -499,7 +516,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ setAgent }) => setAgent({ agent_status: "blocked" }),
     });
     expect(blocked.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(blocked.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(blocked.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(blocked.pending).toBeNull();
     expect(blocked.events).toContainEqual(
       expect.objectContaining({
@@ -514,7 +531,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ setProc }) => setProc({ pid: 200, name: "zsh" }),
     });
     expect(exited.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(exited.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(exited.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(exited.outcome).toBe("readonly");
     expect(exited.events).toContainEqual(
       expect.objectContaining({
@@ -529,7 +546,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ setAgent }) => setAgent({ agent_status: "working" }),
     });
     expect(busy.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(busy.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(busy.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(busy.events).toContainEqual(
       expect.objectContaining({
         type: "session.prompt_result",
@@ -543,7 +560,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ throwOnNextProcessInfo }) => throwOnNextProcessInfo(),
     });
     expect(err.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(err.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(err.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(err.events).toContainEqual(
       expect.objectContaining({
         type: "session.prompt_result",
@@ -600,7 +617,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         delivery: "auto",
         input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
       });
-      expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys")).toEqual([]);
+      expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
       expect(events).toContainEqual(
         expect.objectContaining({
           type: "session.prompt_result",
@@ -663,7 +680,7 @@ describe("native two-step bracketed-paste image delivery", () => {
             ],
           },
         });
-        expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys")).toEqual([]);
+        expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
         expect(submitPrompt).not.toHaveBeenCalled();
         expect(events).toContainEqual(
           expect.objectContaining({
