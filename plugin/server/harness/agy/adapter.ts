@@ -3,7 +3,7 @@ import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
-import { readAgyQuotaCache } from "../../quota.js";
+import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
@@ -177,7 +177,14 @@ export const agyAdapter: AgyAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-line",
   listCommands: listAgyCommands,
+  quotaCache: {
+    path: agyQuotaCachePath,
+    read: readAgyQuotaCache,
+  },
   readQuota: ({ host }) => readAgyQuotaCache(host),
+  refreshQuota: (ctx) => refreshAgyQuotaManual({ host: ctx?.host, nowMs: ctx?.nowMs, signal: ctx?.signal }),
+  quotaRefreshCooldownMs: 60_000,
+  legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
   quotaEmptyHint: "Refresh in Mux → Backends",
   ...createTuiApprovalSupport({ label: "Antigravity" }),
   isOccupant: isAgyProcess,

@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { createResolver } from "../server/harness/resolve.js";
@@ -230,7 +231,7 @@ describe("neutral core", () => {
     const serverFiles = (await readdir(serverDir))
       .filter((name) => name.endsWith(".ts"))
       .map((name) => join(serverDir, name));
-    const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts"]
+    const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts", "tui-approvals.ts"]
       .map((name) => join(harnessDir, name));
     const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles];
 
@@ -245,6 +246,55 @@ describe("neutral core", () => {
       for (const pattern of forbiddenPatterns) {
         expect(source, `${file} must stay harness-neutral (matched ${pattern})`).not.toMatch(pattern);
       }
+    }
+  });
+
+  it("neutral core files contain no adapter id string literals (pi, claude, codex, agy, antigravity)", async () => {
+    const ADAPTER_LITERAL_RE = /(?:^|[^a-z0-9])(?:pi|agy)(?:$|[^a-z0-9])|claude|codex|antigravity/i;
+    const findAdapterLiterals = (filePath: string, source: string): Array<{ line: number; text: string }> => {
+      const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
+      const hits: Array<{ line: number; text: string }> = [];
+      const visit = (node: ts.Node) => {
+        if (
+          ts.isStringLiteral(node) ||
+          ts.isNoSubstitutionTemplateLiteral(node) ||
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node)
+        ) {
+          if (ADAPTER_LITERAL_RE.test(node.text)) {
+            const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+            hits.push({ line: line + 1, text: node.text });
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      return hits;
+    };
+
+    // Self-check: real violations must be caught while benign words and comments must not trigger false positives.
+    expect(findAdapterLiterals("violation.ts", 'const a = "agy"; const b = `mux.quota.refresh-agy`; const c = "claude-quota.json"; const d = "codex"; const e = "pi"; const f = "Antigravity";')).toHaveLength(6);
+    expect(findAdapterLiterals("clean.ts", '// claude codex agy pi antigravity\nconst ok = ["api", "pid", "pipe", "rapid", "expired", "ping"];')).toEqual([]);
+
+    const pluginRoot = fileURLToPath(new URL("..", import.meta.url));
+    const serverDir = join(pluginRoot, "server");
+    const harnessDir = join(serverDir, "harness");
+    // `uninstall-cleanup.ts` is the on-disk hook manifest removed on plugin uninstall; every other server core file must be 100% adapter-literal-free.
+    const serverFiles = (await readdir(serverDir))
+      .filter((name) => name.endsWith(".ts") && name !== "uninstall-cleanup.ts")
+      .map((name) => join(serverDir, name));
+    const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts", "tui-approvals.ts"]
+      .map((name) => join(harnessDir, name));
+    const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles];
+
+    for (const file of checkedFiles) {
+      const source = await readFile(file, "utf8");
+      const hits = findAdapterLiterals(file, source);
+      expect(
+        hits,
+        `${file} must not contain adapter-specific string literals: ${hits.map((h) => `L${h.line}:${JSON.stringify(h.text)}`).join(", ")}`,
+      ).toEqual([]);
     }
   });
 
