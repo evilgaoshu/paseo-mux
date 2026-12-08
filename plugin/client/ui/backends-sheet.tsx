@@ -3,7 +3,7 @@ import { Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { muxQuotaRefreshAgyRpc, type MuxConnection, type BackendsHealth } from "../../shared/rpc.js";
+import { muxQuotaRefreshRpc, type MuxConnection, type BackendsHealth } from "../../shared/rpc.js";
 import { describeBackends, errorMessage } from "../helpers.js";
 import { Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Styles } from "./styles.js";
@@ -44,8 +44,8 @@ const handledRefreshKeys = new Set<string>();
 
 /** Antigravity's quota is never polled: it refreshes only when someone asks. */
 function AgyQuota({ refreshKey, styles }: { refreshKey: string | null; styles: Styles }) {
-  const refreshQuota = useRpc(muxQuotaRefreshAgyRpc);
-  const { isPending, error, data, mutate } = useMutation({ mutationFn: () => refreshQuota({}) });
+  const refreshQuota = useRpc(muxQuotaRefreshRpc);
+  const { isPending, error, data, mutate } = useMutation({ mutationFn: () => refreshQuota({ adapterId: "agy" }) });
   useEffect(() => {
     if (!refreshKey || handledRefreshKeys.has(refreshKey)) return;
     handledRefreshKeys.add(refreshKey);
