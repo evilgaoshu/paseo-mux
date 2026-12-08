@@ -128,11 +128,16 @@ export default function contribute(server: PluginServerContext) {
   const boundSessions = new BoundSessions();
   const openSessions = new OpenSessions();
   // Paseo gives every hook the plugin's one PaseoApi, which stays valid until the plugin stops. Provider code has no
-  // other way to reach it, so capture it from the first hook that fires. Our own cards fire permission_requested.
+  // other way to reach it, so capture it from the first hook that fires. `agent.open.before` runs before any session
+  // opens, ensuring `getPaseo()` is already available when activation mirrors metadata.
   const host = new PaseoHost();
-  for (const name of ["agent.permission_requested", "agent.turn_started", "agent.created"] as const) {
-    server.on(name, (_event, context) => { host.capture(context.paseo); });
-  }
+  server.addHook("agent.open.before", async ({ request }, context) => {
+    host.capture(context.paseo);
+    return request;
+  });
+  server.addHook("agent.permission.before", async (_event, context) => { host.capture(context.paseo); });
+  server.addHook("agent.turn.before", async (_event, context) => { host.capture(context.paseo); });
+  server.addHook("agent.create.after", async (_event, context) => { host.capture(context.paseo); });
   for (const adapter of harnesses) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,

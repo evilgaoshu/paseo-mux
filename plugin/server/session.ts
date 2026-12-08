@@ -26,7 +26,9 @@ import { parseHcPaneId } from "./herdr-core/ids.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
 import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
-import type { PermissionResponder } from "./host.js";
+import type { PaseoSessionApi } from "./host.js";
+import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
+import { MUX_METADATA_KEY, MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -50,8 +52,8 @@ export interface SessionDeps {
   modelCache?: ModelCache;
   /** Bind path: fallback wait before re-sending history if the client never calls `flushHistory` (default {@link BIND_HISTORY_FALLBACK_MS}). */
   bindHistoryDelayMs?: number;
-  /** P3.6: the Paseo API handle captured from a lifecycle hook, once one has fired. */
-  getPaseo?: () => PermissionResponder | null;
+  /** Paseo API handle captured from a lifecycle hook, once one has fired. */
+  getPaseo?: () => PaseoSessionApi | null;
   /** Tests: shorten the transcript-mode idle-settle safety valve (default 3000ms). */
   transcriptIdleSettleMs?: number;
   /** Tests: override settle delay after bracketed-paste image delivery (default 150ms / 120ms). */
@@ -138,6 +140,37 @@ function formatTokenCount(tokens: number): string {
 type SessionMetric = { label: string; value: string; tone?: "default" | "ok" | "warning" | "danger" };
 
 
+export function backendOfTerminalId(terminalId: string): MuxAgentMetadata["backend"] | null {
+  if (isHerdrCoreBackendId(terminalId)) return "herdr-core";
+  if (isRexBackendId(terminalId)) return "rex";
+  if (isTmuxBackendId(terminalId)) return "tmux";
+  return null;
+}
+
+/**
+ * Pure builder for the `agent.metadata.mux` payload mirrored onto a Paseo agent.
+ * Intentionally excludes live polled runtime state (`inputReady`, working/idle, `canSteer`, `canRestart`).
+ * Returns `null` when `binding.terminalId` does not carry a recognized backend prefix.
+ */
+export function buildMuxAgentMetadata(
+  binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
+  pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
+  outcome: MuxAgentMetadata["outcome"],
+): MuxAgentMetadata | null {
+  const backend = backendOfTerminalId(binding.terminalId);
+  if (!backend) return null;
+  return {
+    version: MUX_METADATA_VERSION,
+    backend,
+    terminalId: binding.terminalId,
+    paneId: pane?.pane_id || null,
+    workspaceId: pane?.workspace_id || null,
+    harness: binding.harness,
+    outcome,
+    sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
+  };
+}
+
 export class MuxHarnessSession {
   readonly state: SessionState;
   readonly controller = new AbortController();
@@ -167,6 +200,10 @@ export class MuxHarnessSession {
   private quotaError: string | null = null;
   private commandsEmitted = false;
   private degradedNoticeEmitted = false;
+  private lastWrittenMetadataJson: string | null = null;
+  private desiredMetadata: { json: string; payload: MuxAgentMetadata } | null = null;
+  private metadataWriteInFlight = false;
+  private lastMetadataError: string | null = null;
   /** Live view of this session's pane for pane-bound adapters; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
@@ -801,6 +838,7 @@ export class MuxHarnessSession {
     if (!previous || moved || adoptedRef) this.persist();
     if (moved) this.live.paneChanged();
     this.committed = agent;
+    this.syncAgentMetadata();
     return agent;
   }
 
@@ -819,6 +857,55 @@ export class MuxHarnessSession {
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "history-or-agent-unavailable", severity: "warning", title, description,
     } });
+    this.syncAgentMetadata();
+  }
+
+  /**
+   * Best-effort mirror of the session's mux binding onto `agent.metadata.mux`.
+   * Deduplicates against the last successfully written payload and serializes in-flight writes
+   * so an earlier active write can never overwrite a subsequent readonly transition.
+   */
+  private syncAgentMetadata(): void {
+    if (this.isAborted || !this.paseoAgentId) return;
+    const payload = buildMuxAgentMetadata(this.state.binding, this.committed, this.state.outcome);
+    if (!payload) return;
+    const json = JSON.stringify(payload);
+    if (!this.metadataWriteInFlight && json === this.lastWrittenMetadataJson) return;
+    this.desiredMetadata = { json, payload };
+    this.drainMetadataWrites();
+  }
+
+  private drainMetadataWrites(): void {
+    if (this.metadataWriteInFlight) return;
+    this.metadataWriteInFlight = true;
+    void (async () => {
+      try {
+        while (this.desiredMetadata && !this.isAborted) {
+          const next = this.desiredMetadata;
+          this.desiredMetadata = null;
+          if (next.json === this.lastWrittenMetadataJson) continue;
+          const agentId = this.paseoAgentId;
+          const paseo = this.deps.getPaseo?.() ?? null;
+          if (!agentId || !paseo) continue;
+          try {
+            const ref = paseo.agents.ref(agentId);
+            if (typeof ref.setMetadata !== "function") continue;
+            await ref.setMetadata({ [MUX_METADATA_KEY]: next.payload });
+            this.lastWrittenMetadataJson = next.json;
+            this.lastMetadataError = null;
+          } catch (error) {
+            const detail = messageOf(error);
+            if (detail !== this.lastMetadataError) {
+              this.lastMetadataError = detail;
+              console.warn(`[paseo-mux] failed to mirror agent metadata for ${agentId}: ${detail}`);
+            }
+          }
+        }
+      } finally {
+        this.metadataWriteInFlight = false;
+        if (this.desiredMetadata && !this.isAborted) this.drainMetadataWrites();
+      }
+    })();
   }
 
   private applyEffect(effect: TurnEffect): void {
