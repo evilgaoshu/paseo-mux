@@ -63,7 +63,8 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
   const toast = useToast();
   const label = agentLabel(agent);
   const actions = rowActions(agent, { canNavigate: Boolean(navigation) });
-  const readOnly = agent.inputReady === false;
+  const degraded = agent.inputMode === "degraded";
+  const readOnly = !degraded && (agent.inputMode === "readonly" || agent.inputReady === false);
   const idle = agent.status === "idle" || agent.status === "done";
   const { link, open } = useOpenAgent(navigation, onChanged);
   const terminal = useOpenTerminal(navigation);
@@ -128,7 +129,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
     agent.model,
   ].filter(Boolean).join(" · ");
   const openChatLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
-  const canRestart = actions.restart && (!readOnly || idle);
+  const canRestart = actions.restart && ((!readOnly && !degraded) || idle);
 
   return (
     <>
@@ -165,6 +166,15 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
           {piCompanion.text}
         </Banner>
       ) : null}
+      {degraded ? (
+        <Banner tone="warning" title="Degraded input (backend fallback)" styles={styles} theme={theme}>
+          {actions.restart
+            ? (idle
+              ? "Pi's input companion is not active for this process, so Paseo is falling back to raw backend input without terminal draft/dialog guards or live model switching. Unsent text typed in Pi's terminal could be combined with prompts from Paseo. Run /reload in Pi or restart it to enable the companion."
+              : "Pi's input companion is not active for this process, so Paseo is falling back to raw backend input without terminal draft/dialog guards or live model switching. Unsent text typed in Pi's terminal could be combined with prompts from Paseo. Run /reload in Pi or restart once it's idle.")
+            : "Pi's input companion is not active for this process, so Paseo is falling back to raw backend input without terminal draft/dialog guards or live model switching. Unsent text typed in Pi's terminal could be combined with prompts from Paseo."}
+        </Banner>
+      ) : null}
       {readOnly ? (
         <Banner tone="warning" title="Read-only" styles={styles} theme={theme}>
           {actions.restart ? (idle ? "Paseo can't verify live input for this agent. Restart it to enable input." : "Paseo can't verify live input for this agent. Restart becomes available once it's idle.") : "Paseo can't verify live input for this agent."}
@@ -179,7 +189,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
           <Button kind={actions.openAgent ? "secondary" : "primary"} label={terminal.isPending ? "Opening…" : "Open in terminal"} disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })} styles={styles} />
         ) : null}
         {canRestart && !confirmRestart ? (
-          <Button label={readOnly ? "Restart to enable input" : "Restart agent"} disabled={busy} onPress={() => setConfirmRestart(true)} styles={styles} />
+          <Button label={readOnly ? "Restart to enable input" : degraded ? "Restart to enable companion" : "Restart agent"} disabled={busy} onPress={() => setConfirmRestart(true)} styles={styles} />
         ) : null}
         {duplicates.length > 0 ? (
           <Button label={archive.isPending ? "Archiving…" : archiveDuplicatesLabel(duplicates.length)} disabled={busy} onPress={() => archive.mutate()} styles={styles} />
