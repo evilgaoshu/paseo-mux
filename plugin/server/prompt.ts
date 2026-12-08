@@ -294,6 +294,26 @@ export class PromptController {
           } else {
             // Pure-image submission sends a raw Enter key without `agent.prompt`: re-verify occupant and blocked status
             // after the bracketed-paste settle delay so we never press Enter into a shell or an approval prompt.
+            // Capture the visible screen BEFORE re-verifying: the guarded Enter below is then rejected if the
+            // screen changed at any point between this capture and the write, including while the checks ran
+            // (e.g. an approval dialog appearing after the status read).
+            let expectedScreenHash: string | null = null;
+            let screenReadError: string | null = null;
+            try {
+              const rawRead = await session.deps.request(
+                "pane.read",
+                { pane_id: activeAgent.pane_id, source: "visible", strip_ansi: true },
+                { signal: session.signal },
+              );
+              const parsedRead = PaneReadResultSchema.safeParse(rawRead);
+              if (!parsedRead.success) {
+                screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
+              } else {
+                expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
+              }
+            } catch (error) {
+              screenReadError = `Could not verify the terminal screen before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
+            }
             let preEnterError: string | null = null;
             let preEnterAgent: Awaited<ReturnType<typeof session.validateAgent>> = null;
             try {
@@ -344,31 +364,8 @@ export class PromptController {
                     : "The agent became busy after images were pasted; Enter was not sent",
                 };
               } else {
-                // Capture the verified visible screen and submit Enter via `pane.guarded_send_keys`
-                // so a screen/process change before writing fails safely without sending Enter.
-                let expectedScreenHash: string | null = null;
-                let screenReadError: string | null = null;
-                try {
-                  const rawRead = await session.deps.request(
-                    "pane.read",
-                    { pane_id: preEnterAgent.pane_id, source: "visible", strip_ansi: true },
-                    { signal: session.signal },
-                  );
-                  const parsedRead = PaneReadResultSchema.safeParse(rawRead);
-                  if (!parsedRead.success) {
-                    screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
-                  } else {
-                    expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
-                  }
-                } catch (error) {
-                  screenReadError = `Could not verify the terminal screen before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
-                }
-                if (!session.current(generation)) {
-                  if (isSteer && !session.isAborted) {
-                    fail("The bound native agent became unavailable after images were pasted; Enter was not sent");
-                  }
-                  return;
-                }
+                // Submit Enter via `pane.guarded_send_keys` against the screen captured before the checks above,
+                // so a screen/process change while they ran (or before the write) fails safely without sending Enter.
                 if (screenReadError !== null || expectedScreenHash === null) {
                   outcome = {
                     type: "rejected",
