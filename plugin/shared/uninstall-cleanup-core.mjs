@@ -86,21 +86,93 @@ const FORBIDDEN_EXACT_SYSTEM_DIRS = Object.freeze([
   "/root",
 ]);
 
+/**
+ * @typedef {{
+ *   env?: Readonly<Record<string, string | undefined>>;
+ *   home?: string;
+ * }} StateDirSafetyOptions
+ *
+ * @typedef {{
+ *   safe: boolean;
+ *   reason?: string;
+ *   resolved?: string;
+ * }} StateDirSafetyResult
+ *
+ * @typedef {{
+ *   dryRun?: boolean;
+ *   removeIfEmpty?: boolean;
+ * }} ConfigCleanupOptions
+ *
+ * @typedef {"absent" | "skipped-symlink" | "unchanged" | "removed"} ConfigCleanupStatus
+ *
+ * @typedef {{
+ *   env?: Readonly<Record<string, string | undefined>>;
+ *   home?: string;
+ *   dryRun?: boolean;
+ *   log?: (message: string) => void;
+ * }} CleanupStateDirsOptions
+ *
+ * @typedef {{
+ *   removedFiles: string[];
+ *   removedStateDirs: string[];
+ *   skippedPaths: Array<{ path: string; reason: string }>;
+ * }} CleanupStateDirsResult
+ *
+ * @typedef {{
+ *   home: string;
+ *   xdgState: string;
+ *   protectedAncestors: Set<string>;
+ *   tempRoots: Set<string>;
+ *   forbiddenExact: Set<string>;
+ *   forbiddenSubtrees: Set<string>;
+ * }} SafetyContext
+ */
+
+/**
+ * @param {unknown} error
+ * @returns {string | undefined}
+ */
+function errorCode(error) {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+/**
+ * @param {string} value
+ * @param {string} home
+ * @returns {string}
+ */
 export function expandTilde(value, home) {
   if (value === "~") return home;
   if (value.startsWith("~/")) return path.join(home, value.slice(2));
   return value;
 }
 
+/**
+ * @param {string | undefined} configured
+ * @param {string} fallback
+ * @param {string} home
+ * @returns {string}
+ */
 export function resolveDir(configured, fallback, home) {
   const trimmed = typeof configured === "string" ? configured.trim() : "";
   return trimmed ? path.resolve(home, expandTilde(trimmed, home)) : fallback;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
 export function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * @param {string} target
+ * @param {number} fallback
+ * @returns {number}
+ */
 export function existingFileMode(target, fallback) {
   try {
     const stat = fs.lstatSync(target);
@@ -113,6 +185,10 @@ export function existingFileMode(target, fallback) {
 
 /**
  * Atomically write a regular file while refusing to clobber symlinks or non-regular files.
+ * @param {string} target
+ * @param {string} content
+ * @param {number} [mode]
+ * @returns {void}
  */
 export function writeAtomic(target, content, mode = 0o644) {
   try {
@@ -121,7 +197,7 @@ export function writeAtomic(target, content, mode = 0o644) {
       throw new Error(`Refusing to overwrite non-regular file: ${target}`);
     }
   } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
+    if (errorCode(error) !== "ENOENT") throw error;
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
@@ -138,6 +214,10 @@ export function writeAtomic(target, content, mode = 0o644) {
   }
 }
 
+/**
+ * @param {string} dirPath
+ * @returns {boolean}
+ */
 export function tryRmdirIfEmpty(dirPath) {
   try {
     fs.rmdirSync(dirPath);
@@ -147,6 +227,12 @@ export function tryRmdirIfEmpty(dirPath) {
   }
 }
 
+/**
+ * @param {string} filePath
+ * @param {string} marker
+ * @param {boolean} [prefixOnly]
+ * @returns {boolean}
+ */
 export function isManagedFile(filePath, marker, prefixOnly = false) {
   try {
     const stat = fs.lstatSync(filePath);
@@ -158,16 +244,31 @@ export function isManagedFile(filePath, marker, prefixOnly = false) {
   }
 }
 
+/**
+ * @param {string} ancestor
+ * @param {string} descendant
+ * @returns {boolean}
+ */
 function isSameOrAncestor(ancestor, descendant) {
   const rel = path.relative(ancestor, descendant);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+/**
+ * @param {string} ancestor
+ * @param {string} descendant
+ * @returns {boolean}
+ */
 function isStrictDescendant(ancestor, descendant) {
   const rel = path.relative(ancestor, descendant);
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+/**
+ * @param {Set<string>} set
+ * @param {string} candidate
+ * @returns {void}
+ */
 function addResolvedAndReal(set, candidate) {
   if (typeof candidate !== "string" || !candidate.trim()) return;
   const resolved = path.resolve(candidate.trim());
@@ -179,6 +280,11 @@ function addResolvedAndReal(set, candidate) {
   }
 }
 
+/**
+ * @param {string} candidate
+ * @param {SafetyContext} ctx
+ * @returns {{ safe: boolean; reason?: string }}
+ */
 function checkResolvedPathSafety(candidate, ctx) {
   const parsed = path.parse(candidate);
   if (candidate === parsed.root) {
@@ -230,11 +336,16 @@ function checkResolvedPathSafety(candidate, ctx) {
   return { safe: true };
 }
 
+/**
+ * @param {StateDirSafetyOptions} [options]
+ * @returns {SafetyContext}
+ */
 function buildSafetyContext(options = {}) {
   const env = options.env ?? process.env;
   const home = path.resolve(options.home ?? os.homedir());
   const xdgState = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
 
+  /** @type {Set<string>} */
   const protectedAncestors = new Set();
   addResolvedAndReal(protectedAncestors, home);
   try {
@@ -247,6 +358,7 @@ function buildSafetyContext(options = {}) {
   }
   addResolvedAndReal(protectedAncestors, xdgState);
 
+  /** @type {Set<string>} */
   const tempRoots = new Set();
   addResolvedAndReal(tempRoots, "/tmp");
   addResolvedAndReal(tempRoots, "/private/tmp");
@@ -260,6 +372,7 @@ function buildSafetyContext(options = {}) {
     addResolvedAndReal(tempRoots, env.TMPDIR);
   }
 
+  /** @type {Set<string>} */
   const forbiddenExact = new Set();
   for (const dir of FORBIDDEN_EXACT_SYSTEM_DIRS) {
     addResolvedAndReal(forbiddenExact, dir);
@@ -268,6 +381,7 @@ function buildSafetyContext(options = {}) {
     addResolvedAndReal(forbiddenExact, path.join(home, sub));
   }
 
+  /** @type {Set<string>} */
   const forbiddenSubtrees = new Set();
   for (const dir of FORBIDDEN_SYSTEM_SUBTREES) {
     forbiddenSubtrees.add(path.resolve(dir));
@@ -280,6 +394,9 @@ function buildSafetyContext(options = {}) {
  * Validate whether `dirPath` is safe for cleaning known paseo-mux state files and `rmdir` if empty.
  * Rejects `/`, `$HOME`, `/tmp`, `$XDG_STATE_HOME`, ancestors of `$HOME`, system subtrees,
  * shallow paths, symlinks, and paths whose realpath resolves to an unsafe location.
+ * @param {string} dirPath
+ * @param {StateDirSafetyOptions} [options]
+ * @returns {StateDirSafetyResult}
  */
 export function isSafeStateDir(dirPath, options = {}) {
   if (typeof dirPath !== "string" || !dirPath.trim()) {
@@ -305,7 +422,7 @@ export function isSafeStateDir(dirPath, options = {}) {
       }
     }
   } catch (error) {
-    if (error?.code !== "ENOENT") {
+    if (errorCode(error) !== "ENOENT") {
       return { safe: false, reason: "inaccessible directory", resolved };
     }
   }
@@ -313,6 +430,11 @@ export function isSafeStateDir(dirPath, options = {}) {
   return { safe: true, resolved };
 }
 
+/**
+ * @param {unknown} command
+ * @param {string} expectedHookCommand
+ * @returns {boolean}
+ */
 export function isManagedHookCommand(command, expectedHookCommand) {
   if (typeof command !== "string") return false;
   const trimmed = command.trim();
@@ -324,6 +446,11 @@ export function isManagedHookCommand(command, expectedHookCommand) {
   );
 }
 
+/**
+ * @param {unknown} statusLine
+ * @param {string} expectedStatusLineCommand
+ * @returns {boolean}
+ */
 export function isManagedClaudeStatusLine(statusLine, expectedStatusLineCommand) {
   if (!isPlainObject(statusLine)) return false;
   if (statusLine.type !== undefined && statusLine.type !== "command") return false;
@@ -337,12 +464,16 @@ export function isManagedClaudeStatusLine(statusLine, expectedStatusLineCommand)
   );
 }
 
+/**
+ * @param {string} configPath
+ * @returns {{ status: "absent" } | { status: "skipped-symlink" } | { status: "invalid" } | { status: "error"; error: unknown } | { status: "ok"; data: Record<string, unknown> }}
+ */
 function readRegularJsonConfig(configPath) {
   let stat;
   try {
     stat = fs.lstatSync(configPath);
   } catch (error) {
-    if (error?.code === "ENOENT") return { status: "absent" };
+    if (errorCode(error) === "ENOENT") return { status: "absent" };
     return { status: "error", error };
   }
   if (!stat.isFile()) {
@@ -357,6 +488,13 @@ function readRegularJsonConfig(configPath) {
   }
 }
 
+/**
+ * @param {string} configPath
+ * @param {string} hookCommand
+ * @param {string} eventKey
+ * @param {ConfigCleanupOptions} [options]
+ * @returns {ConfigCleanupStatus}
+ */
 export function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, options = {}) {
   const dryRun = Boolean(options.dryRun);
   const removeIfEmpty = Boolean(options.removeIfEmpty);
@@ -372,7 +510,7 @@ export function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, op
   for (const entry of before) {
     if (isPlainObject(entry) && Array.isArray(entry.hooks)) {
       const filteredHooks = entry.hooks.filter(
-        (hook) => !(isPlainObject(hook) && isManagedHookCommand(hook.command, hookCommand)),
+        (/** @type {unknown} */ hook) => !(isPlainObject(hook) && isManagedHookCommand(hook.command, hookCommand)),
       );
       if (filteredHooks.length !== entry.hooks.length) {
         changed = true;
@@ -402,6 +540,11 @@ export function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, op
   return "removed";
 }
 
+/**
+ * @param {string} configPath
+ * @param {ConfigCleanupOptions} [options]
+ * @returns {ConfigCleanupStatus}
+ */
 export function removeAgyHookConfig(configPath, options = {}) {
   const dryRun = Boolean(options.dryRun);
   const read = readRegularJsonConfig(configPath);
@@ -421,6 +564,12 @@ export function removeAgyHookConfig(configPath, options = {}) {
   return "removed";
 }
 
+/**
+ * @param {string} configPath
+ * @param {string} statusLineCommand
+ * @param {ConfigCleanupOptions} [options]
+ * @returns {ConfigCleanupStatus}
+ */
 export function removeClaudeStatusLineConfig(configPath, statusLineCommand, options = {}) {
   const dryRun = Boolean(options.dryRun);
   const read = readRegularJsonConfig(configPath);
@@ -437,6 +586,11 @@ export function removeClaudeStatusLineConfig(configPath, statusLineCommand, opti
   return "removed";
 }
 
+/**
+ * @param {string} name
+ * @param {Iterable<RegExp>} patterns
+ * @returns {boolean}
+ */
 function matchesAny(name, patterns) {
   for (const pattern of patterns) {
     if (pattern.test(name)) return true;
@@ -444,6 +598,17 @@ function matchesAny(name, patterns) {
   return false;
 }
 
+/**
+ * @param {string} dirPath
+ * @param {Iterable<RegExp>} patterns
+ * @param {{
+ *   dryRun: boolean;
+ *   log: ((message: string) => void) | null;
+ *   safetyOptions: StateDirSafetyOptions;
+ *   result: CleanupStateDirsResult;
+ * }} options
+ * @returns {void}
+ */
 function cleanSingleStateDir(dirPath, patterns, options) {
   const { dryRun, log, safetyOptions, result } = options;
   const safety = isSafeStateDir(dirPath, safetyOptions);
@@ -523,6 +688,8 @@ function cleanSingleStateDir(dirPath, patterns, options) {
  * Safely clean known paseo-mux state files and remove empty state directories.
  * Never deletes unknown files, never follows symlinks, never uses recursive `rmSync`,
  * and refuses dangerous or shallow paths.
+ * @param {CleanupStateDirsOptions} [options]
+ * @returns {CleanupStateDirsResult}
  */
 export function cleanupStateDirs(options = {}) {
   const env = options.env ?? process.env;
@@ -530,6 +697,7 @@ export function cleanupStateDirs(options = {}) {
   const dryRun = Boolean(options.dryRun);
   const log = typeof options.log === "function" ? options.log : null;
   const safetyOptions = { env, home };
+  /** @type {CleanupStateDirsResult} */
   const result = {
     removedFiles: [],
     removedStateDirs: [],
@@ -540,7 +708,13 @@ export function cleanupStateDirs(options = {}) {
   const stateBase = path.join(xdgState, STATE_DIR_NAME);
 
   // Build map of candidate dir -> merged set of allowed filename patterns.
+  /** @type {Map<string, Set<RegExp>>} */
   const dirPatterns = new Map();
+  /**
+   * @param {string} dirPath
+   * @param {readonly RegExp[]} patterns
+   * @returns {void}
+   */
   const addCandidate = (dirPath, patterns) => {
     const resolved = path.resolve(dirPath);
     let set = dirPatterns.get(resolved);
@@ -579,6 +753,7 @@ export function cleanupStateDirs(options = {}) {
     addCandidate(path.join(stateBase, "attachments"), ATTACHMENT_PATTERNS);
   }
 
+  /** @type {Array<[string, readonly RegExp[]]>} */
   const envOverrides = [
     ["PASEO_MUX_HC_STATE_DIR", HC_SESSION_PATTERNS],
     ["PASEO_MUX_TMUX_STATE_DIR", TMUX_SESSION_PATTERNS],
@@ -597,6 +772,7 @@ export function cleanupStateDirs(options = {}) {
   }
 
   if (stateBaseIsRealDir) {
+    /** @type {string[]} */
     let entries = [];
     try {
       entries = fs.readdirSync(stateBase);

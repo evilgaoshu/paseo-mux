@@ -12,13 +12,43 @@ export const COMPANION_NAME = "paseo-mux-pi-input.ts";
 const MARKER = "// paseo-mux Pi input companion.";
 const SOURCE = fileURLToPath(new URL("../harness-extension/pi.ts", import.meta.url));
 
+/**
+ * @param {unknown} error
+ * @returns {string | undefined}
+ */
+function errorCode(error) {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string}
+ */
+function errorDetail(error) {
+  const code = errorCode(error);
+  if (code) return code;
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * @param {string} value
+ * @param {string} home
+ * @returns {string}
+ */
 function expandTilde(value, home) {
   if (value === "~") return home;
   if (value.startsWith("~/")) return path.join(home, value.slice(2));
   return value;
 }
 
-/** `$PI_CODING_AGENT_DIR`, else `<home>/.pi/agent`. Mirrors `piAgentDir` in `server/harness/pi/session-path.ts`. */
+/**
+ * `$PI_CODING_AGENT_DIR`, else `<home>/.pi/agent`. Mirrors `piAgentDir` in `server/harness/pi/session-path.ts`.
+ * @param {Readonly<Record<string, string | undefined>>} env
+ * @param {string} home
+ * @returns {string}
+ */
 export function resolvePiAgentDir(env, home) {
   const configured = env.PI_CODING_AGENT_DIR;
   if (!configured) return path.join(home, ".pi", "agent");
@@ -26,7 +56,11 @@ export function resolvePiAgentDir(env, home) {
   return path.resolve(home, expandTilde(configured, home));
 }
 
-/** The real location of `file`, following links in the part that exists. */
+/**
+ * The real location of `file`, following links in the part that exists.
+ * @param {string} file
+ * @returns {string}
+ */
 function realLocation(file) {
   try { return fs.realpathSync(file); }
   catch {
@@ -35,21 +69,39 @@ function realLocation(file) {
   }
 }
 
+/**
+ * @param {string} directory
+ * @param {string} home
+ * @returns {boolean}
+ */
 function insideOmpProfile(directory, home) {
   const relative = path.relative(realLocation(path.join(home, ".omp")), realLocation(directory));
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-/** What sits at `target`: nothing, a regular file's text, or something that cannot be ours (a link, a directory). */
+/**
+ * What sits at `target`: nothing, a regular file's text, or something that cannot be ours (a link, a directory).
+ * @param {string} target
+ * @returns {{ content: string | undefined; ours: boolean; directory: boolean } | null}
+ */
 function inspectTarget(target) {
   let stat;
   try { stat = fs.lstatSync(target); }
-  catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; }
+  catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
   const content = stat.isFile() ? fs.readFileSync(target, "utf8") : undefined;
   return { content, ours: content !== undefined && content.startsWith(MARKER), directory: stat.isDirectory() };
 }
 
-/** Write to a new temp file in the same directory, then rename over the target (which replaces a link, never follows it). */
+/**
+ * Write to a new temp file in the same directory, then rename over the target (which replaces a link, never follows it).
+ * @param {string} target
+ * @param {string} content
+ * @returns {void}
+ */
 function writeAtomic(target, content) {
   const temp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
@@ -61,6 +113,12 @@ function writeAtomic(target, content) {
   }
 }
 
+/**
+ * @param {readonly string[]} argv
+ * @param {Readonly<Record<string, string | undefined>>} env
+ * @param {string} home
+ * @returns {number}
+ */
 export function main(argv, env, home) {
   const known = new Set(["--force", "--uninstall", "--print-path", "--optional"]);
   const unknown = argv.find((arg) => !known.has(arg));
@@ -76,7 +134,7 @@ export function main(argv, env, home) {
     agentDir = resolvePiAgentDir(env, home);
   } catch (error) {
     if (optional && !printPath && !uninstall) {
-      console.error(`Skipped the Pi input companion: invalid PI_CODING_AGENT_DIR (${error.code || error.message}). Generic agents work without it.`);
+      console.error(`Skipped the Pi input companion: invalid PI_CODING_AGENT_DIR (${errorDetail(error)}). Generic agents work without it.`);
       return 0;
     }
     throw error;
@@ -97,7 +155,7 @@ export function main(argv, env, home) {
     current = inspectTarget(target);
   } catch (error) {
     if (optional) {
-      console.error(`Skipped the Pi input companion: could not inspect ${target} (${error.code || error.message}). Generic agents work without it.`);
+      console.error(`Skipped the Pi input companion: could not inspect ${target} (${errorDetail(error)}). Generic agents work without it.`);
       return 0;
     }
     throw error;
@@ -144,7 +202,7 @@ export function main(argv, env, home) {
     writeAtomic(target, source);
   } catch (error) {
     if (optional) {
-      console.error(`Skipped the Pi input companion: could not write ${target} (${error.code || error.message}). Generic agents work without it.`);
+      console.error(`Skipped the Pi input companion: could not write ${target} (${errorDetail(error)}). Generic agents work without it.`);
       return 0;
     }
     throw error;

@@ -2,9 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
 import * as cleanupCore from "../shared/uninstall-cleanup-core.mjs";
-// @ts-expect-error -- plain .mjs installer script without type declarations
 import * as tmuxHooks from "../scripts/install-tmux-hooks.mjs";
-// @ts-expect-error -- plain .mjs installer script without type declarations
 import * as piCompanion from "../scripts/install-pi-companion.mjs";
 
 const read = (rel: string) => readFile(new URL(rel, import.meta.url), "utf8");
