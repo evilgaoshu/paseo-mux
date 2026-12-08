@@ -901,10 +901,52 @@ export class RexClient implements PaneBackend {
       close();
     }
     this.activeSubscriptions.clear();
+    this.customNames.clear();
+    this.revisionByBlock.clear();
+    this.pendingLaunches.clear();
     this.hostSnapshots.clear();
     this.hostInFlight.clear();
+    this.hostGeneration.clear();
+    this.remoteFailureCount.clear();
     this.cachedRemoteHosts = null;
     this.remoteHostsInFlight = null;
+  }
+
+  private pruneHostPaneMaps(host: string | null, livePaneIds: ReadonlySet<string>): void {
+    const nowMs = Date.now();
+    for (const key of this.customNames.keys()) {
+      if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
+        this.customNames.delete(key);
+      }
+    }
+    for (const key of this.revisionByBlock.keys()) {
+      if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
+        this.revisionByBlock.delete(key);
+      }
+    }
+    for (const [key, entry] of this.pendingLaunches) {
+      if (nowMs - entry.startedAt >= 60_000 || (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key))) {
+        this.pendingLaunches.delete(key);
+      }
+    }
+  }
+
+  private pruneRemovedRemoteHosts(liveHosts: ReadonlySet<string>): void {
+    for (const key of this.hostSnapshots.keys()) {
+      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostSnapshots.delete(key);
+    }
+    for (const key of this.remoteFailureCount.keys()) {
+      if (key && !liveHosts.has(key)) this.remoteFailureCount.delete(key);
+    }
+    for (const key of this.hostGeneration.keys()) {
+      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostGeneration.delete(key);
+    }
+    for (const map of [this.customNames, this.revisionByBlock, this.pendingLaunches] as const) {
+      for (const key of map.keys()) {
+        const parsedHost = parseRexPaneTarget(key)?.host;
+        if (parsedHost && !liveHosts.has(parsedHost)) map.delete(key);
+      }
+    }
   }
 
   private async resolveBin(): Promise<string> {
@@ -1364,6 +1406,10 @@ export class RexClient implements PaneBackend {
     await this.runServerFor(block.host, ["block", "close", "-s", block.sessionId, block.id], {
       signal: options.signal,
     });
+    const closedPaneId = toRexPaneId(block.id, block.host);
+    this.customNames.delete(closedPaneId);
+    this.revisionByBlock.delete(closedPaneId);
+    this.pendingLaunches.delete(closedPaneId);
     this.invalidateHostCache(block.host);
     if (!block.host) {
       await clearRexSessionHook(block.id, this.hookOpts);
@@ -1873,9 +1919,12 @@ export class RexClient implements PaneBackend {
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean } = {},
   ): Promise<HostSnapshot> {
-    const sessions = await this.rawListSessionsFor(host, options, behavior);
+    const hostKey = host ?? "";
+    const generation = this.generationOf(hostKey);
+    const listingState = { ok: true };
+    const sessions = await this.rawListSessionsFor(host, options, { ...behavior, listingState });
     const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options, behavior),
+      this.rawListSessionLayoutFor(host, session.id, options, { ...behavior, listingState }),
     );
     const windows: RawRexWindow[] = [];
     const blocks: RawRexBlock[] = [];
@@ -1896,6 +1945,9 @@ export class RexClient implements PaneBackend {
       panes.push(item.pane);
       if (item.agent) agents.push(item.agent);
       processByPaneId.set(item.pane.pane_id, item.proc);
+    }
+    if (listingState.ok && this.generationOf(hostKey) === generation) {
+      this.pruneHostPaneMaps(host, new Set(panes.map((p) => p.pane_id)));
     }
     return {
       host,
@@ -2191,6 +2243,7 @@ export class RexClient implements PaneBackend {
             signal: this.disposeController.signal,
           });
           const hosts = parseRexHostsJson(stdout);
+          this.pruneRemovedRemoteHosts(new Set(hosts));
           if (!this.disposed && this.hostListCacheTtlMs > 0) {
             this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
           }
@@ -2212,7 +2265,7 @@ export class RexClient implements PaneBackend {
   private async rawListSessionsFor(
     host: string | null,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<RawRexSession[]> {
     try {
       const { stdout } = await this.runServerFor(host, ["ls", "--json"], { signal: options.signal });
@@ -2235,6 +2288,7 @@ export class RexClient implements PaneBackend {
       return out;
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null) {
         if (behavior.throwOnRemoteError) throw error;
         return [];
@@ -2330,7 +2384,7 @@ export class RexClient implements PaneBackend {
     host: string | null,
     sessionId: string,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
     if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
     try {
@@ -2338,6 +2392,7 @@ export class RexClient implements PaneBackend {
         signal: options.signal,
       }).catch((error) => {
         if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (behavior.listingState) behavior.listingState.ok = false;
         if (host !== null && behavior.throwOnRemoteError) throw error;
         return { stdout: "", stderr: "" };
       });
@@ -2384,6 +2439,7 @@ export class RexClient implements PaneBackend {
       return { windows, blocks: fallbackBlocks };
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null && behavior.throwOnRemoteError) throw error;
       if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
         return { windows: [], blocks: [] };
