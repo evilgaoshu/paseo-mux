@@ -596,8 +596,10 @@ export class MuxHarnessSession {
   async validateAgent(moveRetry = false, seq = ++this.validationSeq): Promise<AgentInfo | null> {
     const generation = this.state.generation;
     const binding = this.state.binding;
+    const stale = () => seq < this.committedSeq;
     const bindingRemoteHost = herdrCoreMachine(binding.terminalId);
     if (bindingRemoteHost) {
+      if (stale()) return this.committed;
       this.freeze(
         "Remote pane cannot be validated locally",
         `This pane runs on remote host ${bindingRemoteHost}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
@@ -611,6 +613,7 @@ export class MuxHarnessSession {
     const awaitingLazyRef = this.lazySessionRef && binding.sessionRef === null;
     const reportedRef = agent ? sessionRefOf(agent) : null;
     if (agent && (!adapterAcceptsKind(this.adapter, agent.agent) || (nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef)))) {
+      if (stale()) return this.committed;
       const changedSession = adapterAcceptsKind(this.adapter, agent.agent) && nativeRef && !sameRef(reportedRef, binding.sessionRef);
       this.freeze(changedSession ? "The native session changed" : "The bound agent was replaced",
         changedSession ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process." : "The bound foreground agent changed; no input will be sent to its replacement.");
@@ -619,6 +622,7 @@ export class MuxHarnessSession {
     // First validation of a binding (an import or bind never validated): new-work routing decides the adapter.
     // An existing occupant binding keeps `adapterAcceptsKind`, so a saved fallback chat survives a later detection.
     if (agent && !binding.occupant && this.deps.routesNewWork && !this.deps.routesNewWork(agent.agent)) {
+      if (stale()) return this.committed;
       this.freeze(`This pane is handled by another provider`,
         `The terminal backend detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${this.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`);
       return null;
@@ -634,17 +638,20 @@ export class MuxHarnessSession {
         : [];
       // Recovery never trusts a native path alone; require retained process evidence below.
       if (matches.length !== 1 || !binding.occupant) {
+        if (stale()) return this.committed;
         this.freeze(`${this.adapter.label} agent unavailable`, "The bound agent is no longer present or recovery is ambiguous; this conversation is read-only.");
         return null;
       }
       agent = matches[0];
     }
     if (nativeRef && !binding.sessionRef && !this.lazySessionRef) {
+      if (stale()) return this.committed;
       this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
       return null;
     }
     const remoteHost = herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id);
     if (remoteHost) {
+      if (stale()) return this.committed;
       this.freeze(
         "Remote pane cannot be validated locally",
         `This pane runs on remote host ${remoteHost}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
@@ -661,18 +668,20 @@ export class MuxHarnessSession {
       // instead of treating an alias response as a replaced process.
       if (!moveRetry) return this.validateAgent(true, seq);
       // A newer commit already proved the pane reachable: this older observation must not mark it disconnected.
-      if (seq < this.committedSeq) return this.committed;
+      if (stale()) return this.committed;
       this.state.connected = false;
       this.state.tracker.observeConnectivityLost("pane moved during validation");
       this.live.scheduleConnectivityNotice();
       return null;
     }
     if (!pid || !this.adapter.isOccupant(process)) {
+      if (stale()) return this.committed;
       this.freeze("The bound agent was replaced", "The foreground process is not the bound harness; input is disabled.");
       return null;
     }
     const previous = binding.occupant;
     if (previous && (previous.pid !== pid || previous.tty !== (process.tty ?? null))) {
+      if (stale()) return this.committed;
       this.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
       return null;
     }
@@ -680,6 +689,7 @@ export class MuxHarnessSession {
       pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process } }, this.signal);
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     if (identity.pid !== pid || (previous && previous.instanceId !== identity.instanceId)) {
+      if (stale()) return this.committed;
       this.freeze("The bound agent was replaced", "The process-local input identity changed; no input will be sent to the replacement.");
       return null;
     }
