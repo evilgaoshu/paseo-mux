@@ -223,7 +223,17 @@ it("flags agents without an input endpoint and offers an in-place restart", asyn
   const adapter = { ...piAdapter, inputReachable: async (pid: number) => pid !== 41 };
   const { call } = setup({ harnesses: [adapter] });
   const [row] = (await call(muxOverviewRpc, {}, list([]))).workspaces[0].tabs[0].agents;
-  expect(row).toMatchObject({ inputReady: false, canRestart: true });
+  expect(row).toMatchObject({ inputReady: false, inputMode: "readonly", canRestart: true });
+});
+
+it("surfaces degraded fallback inputMode distinctly from companion-ready in mux.overview", async () => {
+  seed();
+  fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: 41, foreground_processes: [{ pid: 41, name: "pi" }] } });
+  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: "/s.jsonl" } }] });
+  const degradedAdapter = { ...piAdapter, inputReachable: async () => "degraded" as const };
+  const { call } = setup({ harnesses: [degradedAdapter] });
+  const [row] = (await call(muxOverviewRpc, {}, list([]))).workspaces[0].tabs[0].agents;
+  expect(row).toMatchObject({ inputReady: false, inputMode: "degraded", canRestart: true });
 });
 
 it("restarts through the injected routine and refuses an agent that is gone", async () => {

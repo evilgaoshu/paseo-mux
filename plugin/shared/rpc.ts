@@ -14,6 +14,9 @@ import { z } from "zod";
 export const agentStatusSchema = z.enum(["idle", "working", "blocked", "done", "unknown"]);
 export type PaneAgentStatus = z.infer<typeof agentStatusSchema>;
 
+export const inputModeSchema = z.enum(["companion", "degraded", "readonly"]);
+export type InputMode = z.infer<typeof inputModeSchema>;
+
 export const backendKindSchema = z.enum(["herdr-core", "tmux", "rex"]);
 export type BackendKind = z.infer<typeof backendKindSchema>;
 
@@ -85,8 +88,16 @@ export const overviewAgentSchema = z.object({
    * daemon can't find the backend's CLI on PATH, or the backend has no attach command (Rex).
    */
   attach: z.object({ command: z.string(), args: z.array(z.string()) }).nullable(),
-  /** Whether the process has its input endpoint (companion); false = read-only until restarted; null = not known. */
+  /** Whether the process has its input endpoint (companion); false = degraded or read-only; null = not known. */
   inputReady: z.boolean().nullable(),
+  /**
+   * Input channel state for companion-backed harnesses:
+   * - `"companion"`: in-process companion socket is reachable (full draft/dialog guards and live configure).
+   * - `"degraded"`: companion socket is absent; falling back to backend keystroke delivery (no draft/dialog guards).
+   * - `"readonly"`: neither companion nor backend fallback is available.
+   * - `null`: not applicable or check failed.
+   */
+  inputMode: inputModeSchema.nullable().default(null),
   /** An in-place restart (same pane and session) is possible for this harness and agent. */
   canRestart: z.boolean(),
   /**
@@ -255,10 +266,15 @@ export const diagnosticsSchema = z.object({
   paseoUsageGuard: paseoUsageGuardSchema.optional(),
   /** Per-backend health (the backend + tmux). */
   backends: backendsHealthSchema.optional(),
-  agents: z.array(z.object({ paneId: z.string(), inputReady: z.boolean().nullable() })),
+  agents: z.array(z.object({
+    paneId: z.string(),
+    inputReady: z.boolean().nullable(),
+    inputMode: inputModeSchema.nullable().optional(),
+  })),
   counts: z.object({
     agents: z.number().int(),
     inputReady: z.number().int(),
+    degraded: z.number().int().optional(),
     readOnly: z.number().int(),
     /** Agents whose input readiness isn't known (not a Pi agent, or the check failed). */
     unknown: z.number().int(),

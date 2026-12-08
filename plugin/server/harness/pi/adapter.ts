@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
+import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
+import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
+import { herdrCoreMachine } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
-import type { HarnessAdapter, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
+import type { HarnessAdapter, InputMode, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
@@ -263,13 +265,93 @@ export function isPiProcess(info: PaneProcessInfo): boolean {
 
 const BACKEND_INSTANCE_PREFIX = "backend:";
 
-/** `herdr-core` (`hc:`), `tmux` (`tmux:`), and `rex` (`rex:`) panes support safe backend prompt delivery even without the Pi input companion. */
+/**
+ * `herdr-core` (`hc:`), `tmux` (`tmux:`), and `rex` (`rex:`) panes can fall back to degraded backend prompt
+ * delivery when the Pi input companion is not active (without companion draft/dialog guards or live configure).
+ */
 function isBackendFallbackPane(id: string | undefined): boolean {
   return Boolean(id && (id.startsWith("hc:") || id.startsWith("tmux:") || id.startsWith("rex:")));
 }
 
+/**
+ * A pane on another machine (`hc:<machine>/…`, `rex:<host>/…`). Its Pi companion socket, if any, lives on that machine, so a
+ * local socket probe with its pid is meaningless (and could hit an unrelated local Pi); input always goes through the backend.
+ */
+function isRemotePane(pane: { paneId?: string; terminalId?: string } | undefined): boolean {
+  return [pane?.terminalId, pane?.paneId].some((id) => id !== undefined && herdrCoreMachine(id) !== null);
+}
+
 function isBackendInstance(instanceId: string | undefined): boolean {
   return Boolean(instanceId && instanceId.startsWith(BACKEND_INSTANCE_PREFIX));
+}
+
+function stripAnsi(text: string): string {
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b[@-_]/g, "");
+}
+
+const PI_EDITOR_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
+const CURSOR_ONLY_RE = /^[█▏▎▍▌▋▊▉\s]*$/;
+const EMPTY_PROMPT_RE = /^(?:pi>|[❯›>])\s*[█▏▎▍▌▋▊▉\s]*$/;
+const DRAFT_PROMPT_RE = /^(?:pi>|[❯›])\s+\S/;
+
+/**
+ * Best-effort draft check over a visible Pi TUI screen when running in degraded backend fallback
+ * (without the Pi input companion). Returns `"draft"` when unsent text is visible in Pi's editor
+ * box or prompt line, `"empty"` when the editor box is clearly empty, or `"unknown"` otherwise.
+ */
+export function detectPiScreenDraft(screenText: string): "draft" | "empty" | "unknown" {
+  const rawLines = stripAnsi(screenText).split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1]!.trim() === "") {
+    rawLines.pop();
+  }
+  if (rawLines.length === 0) return "unknown";
+
+  const tailStart = Math.max(0, rawLines.length - 25);
+  const ruleIndices: number[] = [];
+  for (let i = tailStart; i < rawLines.length; i++) {
+    if (PI_EDITOR_RULE_RE.test(rawLines[i]!.trim())) {
+      ruleIndices.push(i);
+    }
+  }
+  if (ruleIndices.length >= 2) {
+    const bottomIdx = ruleIndices[ruleIndices.length - 1]!;
+    const topIdx = ruleIndices[ruleIndices.length - 2]!;
+    // No limit on lines below the box: Pi draws slash/@file autocomplete under the editor, above the footer.
+    if (bottomIdx - topIdx >= 2 && bottomIdx - topIdx <= 16) {
+      const interior = rawLines.slice(topIdx + 1, bottomIdx);
+      const hasDraft = interior.some((line) => {
+        const trimmed = line.trim();
+        return trimmed.length > 0 && !CURSOR_ONLY_RE.test(trimmed) && !EMPTY_PROMPT_RE.test(trimmed);
+      });
+      return hasDraft ? "draft" : "empty";
+    }
+  }
+
+  const lastLine = rawLines[rawLines.length - 1]!.trim();
+  if (DRAFT_PROMPT_RE.test(lastLine)) return "draft";
+  if (EMPTY_PROMPT_RE.test(lastLine)) return "empty";
+  return "unknown";
+}
+
+async function checkFallbackScreenDraft(
+  request: BackendRequestFn,
+  paneId: string,
+  signal: AbortSignal,
+): Promise<"draft" | "empty" | "unknown"> {
+  if (signal.aborted) return "unknown";
+  try {
+    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
+    const parsed = PaneReadResultSchema.safeParse(
+      await request("pane.read", { pane_id: paneId, source: "visible", lines: 25, strip_ansi: true }, { signal: readSignal }),
+    );
+    if (!parsed.success) return "unknown";
+    return detectPiScreenDraft(parsed.data.read.text);
+  } catch {
+    return "unknown";
+  }
 }
 
 function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
@@ -368,14 +450,48 @@ export const piAdapter: PiAdapter = {
   isOccupant: isPiProcess,
   inspectInput: async ({ pid, ref, pane }, signal) => {
     const paneId = pane?.paneId ?? pane?.terminalId;
+    if (isBackendFallbackPane(paneId) && isRemotePane(pane)) {
+      return {
+        pid,
+        instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}`,
+        degraded: {
+          title: "Remote Pi uses backend input",
+          description:
+            "This Pi runs on another machine, so Paseo delivers prompts through the backend instead of the Pi input companion. " +
+            "Terminal draft and dialog guards, exact Stop, and live model switching are unavailable — unsent text in Pi's terminal could be combined with prompts from Paseo.",
+        },
+      };
+    }
     if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
-      return { pid, instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}` };
+      return {
+        pid,
+        instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}`,
+        degraded: {
+          title: "Pi input companion is not active (degraded fallback)",
+          description:
+            "This Pi process is using degraded backend keystroke delivery because the Pi input companion is not connected. " +
+            "Terminal draft and dialog guards, exact Stop, and live model switching are unavailable — unsent text in Pi's terminal could be combined with prompts from Paseo. " +
+            "Ensure the companion is installed, run /reload in a Pi TUI inside herdr-core, Rex, or tmux (or restart it), and reopen this chat from the Mux screen.",
+        },
+      };
     }
     const { instanceId } = await inspectPiInput(pid, requireRef(ref), signal);
     return { pid, instanceId };
   },
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
-    if (isBackendInstance(target.instanceId) || (isBackendFallbackPane(target.paneId) && !(await piInputReachable(target.pid)))) {
+    if (
+      isBackendInstance(target.instanceId) ||
+      (isBackendFallbackPane(target.paneId) && (isRemotePane(target) || !(await piInputReachable(target.pid))))
+    ) {
+      const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
+      if (draftCheck === "draft") {
+        return {
+          type: "rejected",
+          message:
+            "Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). " +
+            "Send or clear the draft in the terminal, or reload Pi with the input companion so Paseo can protect drafts automatically.",
+        };
+      }
       const expectation = {
         terminalId: target.terminalId,
         sessionRef: target.ref,
@@ -408,28 +524,36 @@ export const piAdapter: PiAdapter = {
   },
   readConfig: ({ pid, ref, instanceId }, signal) => {
     if (isBackendInstance(instanceId)) {
-      return Promise.reject(new Error("Pi input companion is not active for this process."));
+      return Promise.reject(new Error("Pi input companion is not active for this process (degraded backend fallback)."));
     }
     return readPiConfig(pid, ref, instanceId, signal);
   },
   configure: async ({ pid, ref, instanceId }, changes, signal) => {
     if (isBackendInstance(instanceId)) {
+      const installed = await piCompanionInstallStatus().then((status) => status.state === "current", () => false);
       return {
         type: "rejected",
         code: "companion_unavailable",
-        message: "Install the Pi input companion (Install companion on the Mux screen or in Settings → Plugins → Mux) and run /reload in Pi to change model or thinking level from Paseo.",
+        message: installed
+          ? "The Pi input companion is installed but not active for this Pi process (degraded backend fallback). Run /reload in Pi (or restart Pi in a herdr-core, Rex, or tmux pane with HC_TERMINAL_ID, REX_BLOCK, or TMUX_PANE set), then reopen this chat from the Mux screen to change model or thinking level."
+          : "Changing model or thinking level requires the Pi input companion (currently in degraded backend fallback). Install or update it via the Mux screen or Settings → Plugins → Mux, run /reload in a Pi TUI started inside herdr-core, Rex, or tmux (HC_TERMINAL_ID, REX_BLOCK, or TMUX_PANE), then reopen this chat from the Mux screen.",
       };
     }
     return configurePi(pid, ref, instanceId, changes, signal);
   },
   listCommands: listPiCommands,
   resumeArgs,
-  inputReachable: async (pid: number, pane?: { paneId: string; terminalId: string }) =>
-    (await piInputReachable(pid)) || isBackendFallbackPane(pane?.paneId ?? pane?.terminalId),
+  inputReachable: async (pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode | null> => {
+    // Remote: the local daemon can't see the remote companion, and local remedies (install, /reload) can't change it.
+    if (isRemotePane(pane)) return null;
+    if (await piInputReachable(pid)) return "companion";
+    if (isBackendFallbackPane(pane?.paneId ?? pane?.terminalId)) return "degraded";
+    return "readonly";
+  },
   inputCompanionStatus: () => piCompanionDiagnostic(),
   companionStatus: (ctx) => piCompanionInstallStatus(ctx?.env, ctx?.home),
   installCompanion: (ctx, { replace }) => installPiCompanion({ replace, env: ctx?.env, home: ctx?.home }),
-  // Stop goes through `interrupt`; no key is ever sent to Pi.
+  // Stop goes through `interrupt`; companion uses Pi's abort(), degraded backend fallback sends Esc.
   interruptKeys: [],
   promptWhileWorking: "reject",
   supportsSteer: true,
