@@ -630,6 +630,75 @@ describe("native two-step bracketed-paste image delivery", () => {
     }
   });
 
+  it("pure-image Enter is guarded against the screen captured before re-verification, so a change while the checks run blocks Enter", async () => {
+    const stateDir = await makeTempDir("paseo-img-toctou-");
+    process.env.XDG_STATE_HOME = stateDir;
+    const transcript = new FakeTranscript();
+    const base = makeFakeAdapter(transcript);
+    const adapter = {
+      ...base,
+      imagePasteMode: "bracketed-line" as const,
+      submitPrompt: vi.fn(async () => ({ type: "accepted" as const })),
+    };
+    const agent = fakeAgent();
+    let screen = "ready > /tmp/pasted.png";
+    let pasted = false;
+    const sentKeys: string[][] = [];
+    const reqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-img-toctou", bindingOf(agent, adapter), {
+      adapter,
+      imagePasteSettleMs: 0,
+      listAgents: async () => [agent],
+      request: async (method, params) => {
+        reqs.push({ method, params });
+        if (method === "pane.process_info") {
+          // The pre-Enter re-verification runs after the paste: the screen changes while it runs, but the
+          // reported status stays idle, so only the screen guard can catch it.
+          if (pasted) screen = "Allow this command?\n> 1. Yes\n  2. No";
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+          };
+        }
+        if (method === "pane.send_text") pasted = true;
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: agent.pane_id, text: screen } };
+        if (method === "pane.guarded_send_keys") {
+          const guarded = (params ?? {}) as Record<string, unknown>;
+          if (guarded.expected_screen_hash !== hashGuardedScreen(screen)) {
+            return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "The terminal screen changed before keys were sent." };
+          }
+          sentKeys.push([...((guarded.keys as string[]) ?? [])]);
+          return { type: "ok", mode: "best-effort" };
+        }
+        return { type: "ok" };
+      },
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      await session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
+      await session.prompt({
+        clientMessageId: "img-toctou",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
+      });
+      expect(reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
+      expect(reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+      expect(reqs.filter((r) => r.method === "pane.guarded_send_keys")).toHaveLength(1);
+      expect(sentKeys).toEqual([]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "session.prompt_result",
+          clientMessageId: "img-toctou",
+          result: { type: "failed", error: { message: expect.stringMatching(/screen changed.*Enter was not sent/i) } },
+        }),
+      );
+    } finally {
+      session.close();
+    }
+  });
+
   it("rejects local image and uploaded file attachments on remote panes without writing to disk or pasting paths", async () => {
     const stateDir = await makeTempDir("paseo-remote-att-");
     process.env.XDG_STATE_HOME = stateDir;
