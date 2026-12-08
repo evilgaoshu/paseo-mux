@@ -111,6 +111,11 @@ const MAX_REMOTE_STALE_FAILURES = 3;
 const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
 const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CAPTURE_MAX_LINES = 2000;
+/**
+ * `block.event` params up to this size go as a positional argv JSON (works on every Rex CLI); larger ones go via
+ * `-` + stdin so they never hit Linux's per-argument `MAX_ARG_STRLEN` (128 KiB, `E2BIG`).
+ */
+export const REX_BLOCK_EVENT_ARGV_MAX_BYTES = 100 * 1024;
 
 export type RexExecFn = (
   args: readonly string[],
@@ -724,6 +729,90 @@ function posixQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+interface TrackedRexBlockState {
+  status: AgentStatus;
+  stateChangeSeq: number;
+  completionSeq: number | null;
+  /** Bumped on local writes (`startAgent`, `agentPrompt`) so a stale pre-write `inspectBlock` cannot clobber post-write state. */
+  writeEpoch: number;
+}
+
+/**
+ * Maintains monotonic per-block `state_change_seq` and `completion_seq` counters across `inspectBlock`,
+ * `agentPrompt`, and `startAgent` calls so `TurnTracker` status-evidence logic sees reliable counters on Rex
+ * even if a block's PID changes or the block is reconstructed/re-inspected.
+ */
+class RexBlockStateTracker {
+  private readonly states = new Map<string, TrackedRexBlockState>();
+
+  writeEpochOf(paneId: string): number {
+    return this.states.get(paneId)?.writeEpoch ?? 0;
+  }
+
+  observe(paneId: string, status: AgentStatus, startWriteEpoch?: number): TrackedRexBlockState {
+    const prev = this.states.get(paneId);
+    if (prev && startWriteEpoch !== undefined && prev.writeEpoch !== startWriteEpoch) {
+      // A local write (`agentPrompt` / `startAgent`) ran while this inspection was in flight;
+      // preserve the post-write monotonic counters instead of overwriting with stale pre-write state.
+      return prev;
+    }
+
+    const previousStatus: AgentStatus = prev?.status ?? "unknown";
+    const statusChanged = previousStatus !== status;
+
+    let stateChangeSeq = prev?.stateChangeSeq ?? 0;
+    let completionSeq = prev?.completionSeq ?? null;
+
+    if (statusChanged) {
+      stateChangeSeq += 1;
+      const completed =
+        ((previousStatus === "working" || previousStatus === "blocked") && (status === "idle" || status === "done")) ||
+        (previousStatus === "idle" && status === "done");
+      if (completed) {
+        completionSeq = stateChangeSeq;
+      }
+    }
+
+    const next: TrackedRexBlockState = {
+      status,
+      stateChangeSeq,
+      completionSeq,
+      writeEpoch: prev?.writeEpoch ?? 0,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
+
+  recordLaunch(paneId: string): TrackedRexBlockState {
+    const prev = this.states.get(paneId);
+    const next: TrackedRexBlockState = {
+      status: "unknown",
+      stateChangeSeq: (prev?.stateChangeSeq ?? 0) + 1,
+      completionSeq: prev?.completionSeq ?? null,
+      writeEpoch: (prev?.writeEpoch ?? 0) + 1,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
+
+  recordPromptSubmitted(paneId: string, minSeq = 0): TrackedRexBlockState {
+    const prev = this.states.get(paneId);
+    const baseSeq = Math.max(prev?.stateChangeSeq ?? 0, minSeq);
+    // Advance `stateChangeSeq` monotonically without forging `status = "working"`: `prompt.ts` reconciles
+    // immediately after `agent.prompt`, before the agent's PTY emits OSC 7501 `working`. Forging `working`
+    // here would cause that immediate reconcile's pre-turn `idle`/`done` read to look like `working -> idle`
+    // and prematurely complete the turn.
+    const next: TrackedRexBlockState = {
+      status: prev?.status ?? "unknown",
+      stateChangeSeq: baseSeq + 1,
+      completionSeq: prev?.completionSeq ?? null,
+      writeEpoch: (prev?.writeEpoch ?? 0) + 1,
+    };
+    this.states.set(paneId, next);
+    return next;
+  }
+}
+
 /**
  * Superlogical `Rex` CLI backend implementing `PaneBackendClient`.
  * Enforces `--autostart=false` + `REX_AUTOSTART=0` on every call and validates `rex version --json`
@@ -748,6 +837,7 @@ export class RexClient implements PaneBackend {
   private readonly readProcArgv: (pid: number) => Promise<string[] | null>;
   private readonly customNames = new Map<string, string | null>();
   private readonly revisionByBlock = new Map<string, number>();
+  private readonly blockStates = new RexBlockStateTracker();
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private readonly hostSnapshots = new Map<string, HostSnapshot>();
   private readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
@@ -905,6 +995,37 @@ export class RexClient implements PaneBackend {
       timeoutMs,
       env: this.baseEnv,
     });
+  }
+
+  /**
+   * `rex api call block.event`: small params stay a positional JSON argument (supported by every Rex CLI);
+   * params over {@link REX_BLOCK_EVENT_ARGV_MAX_BYTES} are passed as `-` + stdin to avoid `E2BIG`. A Rex CLI
+   * without stdin params support fails that large call with an explicit `payload_too_large` error instead.
+   */
+  private async callBlockEvent(
+    block: { host: string | null; sessionId: string },
+    eventJson: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const bytes = Buffer.byteLength(eventJson, "utf8");
+    if (bytes <= REX_BLOCK_EVENT_ARGV_MAX_BYTES) {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], { signal });
+      return;
+    }
+    try {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", "-"], {
+        stdin: eventJson,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof BackendError) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new BackendError(
+        "payload_too_large",
+        `Rex block.event payload is ${bytes} bytes (over ${REX_BLOCK_EVENT_ARGV_MAX_BYTES}); passing it via stdin failed, ` +
+          `this rex CLI may not support stdin params for \`api call\`: ${detail}`,
+      );
+    }
   }
 
   private warmRemoteHostsInBackground(): void {
@@ -1366,7 +1487,9 @@ export class RexClient implements PaneBackend {
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
     if (!mapped.length) return { type: "ok" };
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...mapped], {
+    // `--` only when needed: a key starting with `-` must not be parsed as a CLI flag; plain key lists keep the original argv.
+    const separator = mapped.some((key) => key.startsWith("-")) ? ["--"] : [];
+    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...separator, ...mapped], {
       signal: options.signal,
     });
     this.invalidateHostCache(block.host);
@@ -1389,9 +1512,7 @@ export class RexClient implements PaneBackend {
         block_id: block.id,
         event: { type: "paste", payload: { text: payload } },
       });
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-        signal: options.signal,
-      });
+      await this.callBlockEvent(block, eventJson, options.signal);
       this.invalidateHostCache(block.host);
       return { type: "ok" };
     }
@@ -1495,6 +1616,7 @@ export class RexClient implements PaneBackend {
       });
       this.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });
       this.invalidateHostCache(block.host);
+      const seqState = this.blockStates.recordLaunch(paneId);
       const agent: AgentInfo = {
         terminal_id: paneId,
         name: agentName,
@@ -1514,8 +1636,8 @@ export class RexClient implements PaneBackend {
         focused: block.focused,
         launch_pending: true,
         interactive_ready: false,
-        state_change_seq: 0,
-        completion_seq: null,
+        state_change_seq: seqState.stateChangeSeq,
+        completion_seq: seqState.completionSeq,
         cwd: pane.cwd ?? params.cwd ?? null,
         foreground_cwd: pane.foreground_cwd ?? pane.cwd ?? params.cwd ?? null,
         revision: this.nextRevision(paneId),
@@ -1570,6 +1692,7 @@ export class RexClient implements PaneBackend {
     if (params.name?.trim()) {
       this.customNames.set(paneId, params.name.trim());
     }
+    const seqState = this.blockStates.recordLaunch(paneId);
     const agent: AgentInfo = {
       terminal_id: paneId,
       name: params.name?.trim() || null,
@@ -1589,8 +1712,8 @@ export class RexClient implements PaneBackend {
       focused: false,
       launch_pending: true,
       interactive_ready: false,
-      state_change_seq: 0,
-      completion_seq: null,
+      state_change_seq: seqState.stateChangeSeq,
+      completion_seq: seqState.completionSeq,
       cwd: params.cwd ?? null,
       foreground_cwd: params.cwd ?? null,
       revision: this.nextRevision(paneId),
@@ -1621,20 +1744,20 @@ export class RexClient implements PaneBackend {
       block_id: block.id,
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
     });
-    await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
-      signal: options.signal,
-    });
+    await this.callBlockEvent(block, eventJson, options.signal);
     await sleepMs(this.promptEnterDelayMs, options.signal);
     await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
     });
     this.invalidateHostCache(block.host);
+    const seqState = this.blockStates.recordPromptSubmitted(agent.pane_id, agent.state_change_seq);
     return {
       type: "agent_prompted",
       agent: {
         ...agent,
         agent_status: "working",
-        state_change_seq: agent.state_change_seq + 1,
+        state_change_seq: seqState.stateChangeSeq,
+        completion_seq: seqState.completionSeq,
         revision: this.nextRevision(agent.pane_id),
       },
     };
@@ -1845,6 +1968,7 @@ export class RexClient implements PaneBackend {
     const paneId = toRexPaneId(block.id, block.host);
     const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
     const tabId = toRexTabId(block.windowId, block.host);
+    const startWriteEpoch = this.blockStates.writeEpochOf(paneId);
 
     const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
       this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
@@ -1906,6 +2030,9 @@ export class RexClient implements PaneBackend {
         ? rawPending
         : (rawPending ? (this.pendingLaunches.delete(paneId), undefined) : undefined);
 
+    const effectiveStatus: AgentStatus = agentKind !== null ? status : "unknown";
+    const seqState = this.blockStates.observe(paneId, effectiveStatus, startWriteEpoch);
+
     const agent: AgentInfo | null = agentKind
       ? {
           terminal_id: paneId,
@@ -1926,8 +2053,8 @@ export class RexClient implements PaneBackend {
           focused: block.focused,
           launch_pending: false,
           interactive_ready: status === "idle" || status === "done",
-          state_change_seq: 0,
-          completion_seq: null,
+          state_change_seq: seqState.stateChangeSeq,
+          completion_seq: seqState.completionSeq,
           cwd,
           foreground_cwd: fgCwd,
           revision,
@@ -1952,8 +2079,8 @@ export class RexClient implements PaneBackend {
             focused: block.focused,
             launch_pending: true,
             interactive_ready: false,
-            state_change_seq: 0,
-            completion_seq: null,
+            state_change_seq: seqState.stateChangeSeq,
+            completion_seq: seqState.completionSeq,
             cwd,
             foreground_cwd: fgCwd,
             revision,
