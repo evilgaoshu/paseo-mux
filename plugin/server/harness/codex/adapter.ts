@@ -177,7 +177,7 @@ export const codexAdapter: CodexAdapter = {
   promptWhileWorking: "reject",
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
-  ...createTuiApprovalSupport({ label: "Codex" }),
+  ...createTuiApprovalSupport({ label: "Codex", harness: "codex" }),
   isOccupant: isCodexProcess,
   blockedHint: "Codex needs approval in the terminal — run: <attach command>",
 };

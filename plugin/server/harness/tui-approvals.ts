@@ -7,8 +7,15 @@ import {
   PaneReadResultSchema,
   type GuardedSendKeysResult,
 } from "../backend/protocol.js";
+import {
+  inferApprovalHarness,
+  parseHarnessApprovalOptions,
+  type ApprovalHarnessId,
+} from "./approval-options.js";
 import type {
   ApprovalContext,
+  ApprovalOptionDescriptor,
+  ApprovalOptionScope,
   ApprovalSnapshot,
   ConfigTarget,
   Decision,
@@ -30,7 +37,6 @@ const PROMPT_TITLE_RE =
 /** Selection cursor drawn in front of the highlighted option by Claude Code (❯), Codex (›) and Antigravity (>). */
 const CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
-const OPTION_NUMBER_RE = /^\d+[.)]\s+/;
 const BRAILLE_SPINNER_RE = /[\u2800-\u28FF]/g;
 /** A highlighted option Allow may confirm: a one-time yes. */
 const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|trust|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
@@ -53,6 +59,10 @@ export interface ParsedDialog {
   key: string | null;
   /** Label of the uniquely selected option (numbering stripped), or `null` when none or multiple cursor lines are visible. */
   highlighted: string | null;
+  /** Structured TUI options parsed by the harness-specific parser (empty when unrecognized or unknown harness). */
+  options: ApprovalOptionDescriptor[];
+  /** Uniquely highlighted option descriptor, or `null` when none or ambiguous. */
+  highlightedOption: ApprovalOptionDescriptor | null;
 }
 
 function normalizeKeyLine(line: string): string {
@@ -170,7 +180,7 @@ function buildAnchoredPreview(
   return (upperLines.length > 0 ? [...upperLines, lowerText].join("\n") : lowerText).trim();
 }
 
-export function parseDialog(screenText: string, label: string): ParsedDialog {
+export function parseDialog(screenText: string, label: string, harness?: ApprovalHarnessId): ParsedDialog {
   const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
 
   let titleIdx = -1;
@@ -186,7 +196,15 @@ export function parseDialog(screenText: string, label: string): ParsedDialog {
     if (preview.length > MAX_DIALOG_CHARS) {
       preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
     }
-    return { title: `${label} needs approval`, preview, fingerprint: hashPreview(preview, label), key: null, highlighted: null };
+    return {
+      title: `${label} needs approval`,
+      preview,
+      fingerprint: hashPreview(preview, label),
+      key: null,
+      highlighted: null,
+      options: [],
+      highlightedOption: null,
+    };
   }
 
   const question = lines[titleIdx]!.match(PROMPT_TITLE_RE)![0].trim().slice(0, 100);
@@ -198,42 +216,38 @@ export function parseDialog(screenText: string, label: string): ParsedDialog {
   }
   const lowerLines: string[] = [lines[titleIdx]!];
   const below: string[] = [];
-  let cursorCount = 0;
-  let candidate: string | null = null;
   let inOptions = false;
   let firstOptionIdx = -1;
-  let boundaryIdx = -1;
   for (let i = titleIdx + 1; i < lines.length; i++) {
     const line = lines[i]!;
     if (isBoundary(line)) {
-      boundaryIdx = i;
       break;
     }
     if (!line.trim()) continue;
-    const isCursor = CURSOR_MARKER_RE.test(line);
-    if (isCursor || NUMBERED_OPTION_RE.test(line)) {
+    if (CURSOR_MARKER_RE.test(line) || NUMBERED_OPTION_RE.test(line)) {
       if (!inOptions) firstOptionIdx = lowerLines.length;
       inOptions = true;
-    }
-    if (isCursor) {
-      cursorCount += 1;
-      candidate = line.replace(CURSOR_MARKER_RE, "").replace(OPTION_NUMBER_RE, "").trim() || null;
     }
     if (!inOptions && below.length < MAX_CONTEXT_LINES) below.push(line);
     lowerLines.push(line);
   }
-  // A border-like line (e.g. `-----` inside a Codex command body) can end the scan before the real
-  // options; a cursor drawn past it must still make the selection ambiguous, never be silently skipped.
-  if (boundaryIdx >= 0) {
-    for (let i = boundaryIdx + 1; i < lines.length; i++) {
-      if (CURSOR_MARKER_RE.test(lines[i]!) && lines[i]!.replace(CURSOR_MARKER_RE, "").trim()) cursorCount += 1;
-    }
-  }
-  const highlighted = cursorCount === 1 ? candidate : null;
+  const resolvedHarness = harness ?? inferApprovalHarness(label);
+  const parsedOptions = parseHarnessApprovalOptions(resolvedHarness, lines.slice(titleIdx + 1), {
+    questionLine: lines[titleIdx],
+  });
+  const highlighted = parsedOptions.highlightedOption?.label ?? null;
   const preview = buildAnchoredPreview(lines, titleIdx, lowerLines, firstOptionIdx);
   const fingerprint = hashPreview(preview, label);
   const key = [...above, lines[titleIdx]!, ...below].map(normalizeKeyLine).filter(Boolean).join("\n");
-  return { title: `${label}: ${question}`, preview, fingerprint, key, highlighted };
+  return {
+    title: `${label}: ${question}`,
+    preview,
+    fingerprint,
+    key,
+    highlighted,
+    options: parsedOptions.options,
+    highlightedOption: parsedOptions.highlightedOption,
+  };
 }
 
 /** True when `option` is a one-time approval (never "always" / "don't ask again" / "for this session"). */
@@ -246,6 +260,8 @@ export function isOneTimeAllowOption(option: string | null): boolean {
 export interface TuiApprovalOptions {
   /** Human-readable harness label shown as the permission card's tool name/title prefix. */
   readonly label: string;
+  /** Explicit harness parser identifier; inferred strictly from `label` when omitted. */
+  readonly harness?: ApprovalHarnessId;
   /** Key(s) sent via `pane.guarded_send_keys` when the user clicks Allow. Defaults to `["enter"]`. */
   readonly approveKeys?: readonly string[];
   /** Key(s) sent via `pane.guarded_send_keys` when the user clicks Deny. Defaults to `["esc"]`. */
@@ -342,7 +358,7 @@ export function createTuiApprovalSupport(
       } catch {
         // Screen preview is best-effort; still show a card while the pane is genuinely blocked.
       }
-      const dialog = parseDialog(screenText, options.label);
+      const dialog = parseDialog(screenText, options.label, options.harness);
       // The dialog we just answered may still be on screen until the TUI redraws.
       if (
         (dialog.key !== null && dialog.key === state.lastResolvedKey) ||
@@ -356,13 +372,21 @@ export function createTuiApprovalSupport(
       if (active && sameDecision) {
         // Same blocked dialog episode (loading frame, spinner, status bar redraw): keep `pending.id` stable.
         const keepTitle = active.key !== null && dialog.key === null;
+        const nextPending: PendingApproval = {
+          ...active.pending,
+          title: keepTitle ? active.pending.title : dialog.title,
+          ...(dialog.preview && !keepTitle ? { reason: dialog.preview } : {}),
+        };
+        if (!keepTitle) {
+          if (dialog.options.length > 0) {
+            nextPending.options = dialog.options;
+          } else {
+            delete nextPending.options;
+          }
+        }
         state.active = {
           key: dialog.key ?? active.key,
-          pending: {
-            ...active.pending,
-            title: keepTitle ? active.pending.title : dialog.title,
-            ...(dialog.preview && !keepTitle ? { reason: dialog.preview } : {}),
-          },
+          pending: nextPending,
         };
         return snapshot();
       }
@@ -374,6 +398,7 @@ export function createTuiApprovalSupport(
           toolName: options.label,
           title: dialog.title,
           ...(dialog.preview ? { reason: dialog.preview } : {}),
+          ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
           createdAt: new Date().toISOString(),
         },
       };
@@ -453,7 +478,7 @@ export function createTuiApprovalSupport(
       let live: ParsedDialog;
       try {
         liveScreenText = await readVisibleScreen(ctx, paneId, signal);
-        live = parseDialog(liveScreenText, options.label);
+        live = parseDialog(liveScreenText, options.label, options.harness);
       } catch (error) {
         return {
           type: "rejected",
@@ -474,14 +499,29 @@ export function createTuiApprovalSupport(
       }
 
       // Live pre-write safety check #4: Allow presses Enter, so the cursor must be on a one-time "yes".
-      if (decision.type === "allow" && !isOneTimeAllowOption(live.highlighted)) {
-        return {
-          type: "rejected",
-          code: "unsafe_selection",
-          message: live.highlighted
-            ? `The terminal has "${live.highlighted.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`
-            : "Could not see which option is selected in the terminal; decide in the terminal.",
-        };
+      if (decision.type === "allow") {
+        const selected = live.highlightedOption;
+        if (!selected) {
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: "Could not see which option is selected in the terminal; decide in the terminal.",
+          };
+        }
+        if (selected.scope === "session" || selected.scope === "persistent") {
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a one-time allow; decide in the terminal.`,
+          };
+        }
+        if (selected.scope !== "once" || selected.readOnly || !isOneTimeAllowOption(selected.label)) {
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: `The terminal has "${selected.label.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`,
+          };
+        }
       }
 
       const keys = decision.type === "allow" ? approveKeys : denyKeys;
@@ -540,12 +580,34 @@ export function createTuiApprovalSupport(
         };
       }
 
+      let optionLabel: string | undefined;
+      let optionScope: ApprovalOptionScope | undefined;
+      let note: string | undefined;
+      if (decision.type === "allow") {
+        optionLabel = live.highlightedOption!.label;
+        optionScope = "once";
+      } else {
+        const denyOpt =
+          live.highlightedOption?.scope === "deny"
+            ? live.highlightedOption
+            : live.options.find((opt) => opt.scope === "deny");
+        optionScope = "deny";
+        if (denyOpt) optionLabel = denyOpt.label;
+        const trimmedFeedback = decision.feedback?.trim();
+        if (trimmedFeedback) {
+          note = `Deny feedback (not sent to terminal): ${trimmedFeedback}`;
+        }
+      }
+
       const outcome: DecisionRecord = {
         seq: ++state.seq,
         id,
         kind: "tool",
         outcome: decision.type === "allow" ? "approved" : "denied",
         source: "paseo",
+        ...(optionLabel ? { optionLabel } : {}),
+        ...(optionScope ? { optionScope } : {}),
+        ...(note ? { note } : {}),
         at: new Date().toISOString(),
       };
       state.outcomes.push(outcome);

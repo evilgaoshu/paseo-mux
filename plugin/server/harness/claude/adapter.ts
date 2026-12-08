@@ -330,7 +330,7 @@ export const claudeAdapter: ClaudeAdapter = {
     read: readClaudeQuotaCache,
   },
   readQuota: ({ host }) => readClaudeQuotaCache(host),
-  ...createTuiApprovalSupport({ label: "Claude Code" }),
+  ...createTuiApprovalSupport({ label: "Claude Code", harness: "claude" }),
   isOccupant: isClaudeProcess,
   blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
 };

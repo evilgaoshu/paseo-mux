@@ -5,7 +5,14 @@ import type {
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { MAX_DECISIONS } from "./binding.js";
-import { DECISION_PLUGIN_ID, DECISION_ROW_KIND, DECISION_ROW_VERSION, type DecisionRowData } from "../shared/decision.js";
+import {
+  DECISION_PLUGIN_ID,
+  DECISION_ROW_KIND,
+  DECISION_ROW_VERSION,
+  type ApprovalOptionDescriptor,
+  type ApprovalOptionScope,
+  type DecisionRowData,
+} from "../shared/decision.js";
 
 /** Approvals need both halves of the adapter contract. */
 export function supportsApprovals(adapter: HarnessAdapter): boolean {
@@ -79,11 +86,62 @@ export function parseAnswer(raw: string, labels: readonly string[], multi: boole
   return { selected, custom: leftover.length ? leftover.join(", ") : undefined };
 }
 
-function describeArgs(args: unknown): string {
+function optionScopeBadge(scope: ApprovalOptionScope | null): string {
+  switch (scope) {
+    case "once": return "Allow once";
+    case "session": return "Session · terminal only";
+    case "persistent": return "Persistent · terminal only";
+    case "deny": return "Deny";
+    case null: return "Read-only · terminal only";
+  }
+}
+
+/** Formats the complete desktop TUI option list and scope labels as read-only context for mobile approval cards. */
+export function formatApprovalOptions(options: readonly ApprovalOptionDescriptor[]): string {
+  if (options.length === 0) return "";
+  const lines = [
+    "Options on terminal (read-only):",
+    ...options.map((opt) => `${opt.highlighted ? "▸" : " "} ${opt.index}. ${opt.label} [${optionScopeBadge(opt.scope)}]`),
+  ];
+  const highlighted = options.filter((opt) => opt.highlighted);
+  if (highlighted.length !== 1 || highlighted[0].scope !== "once") {
+    lines.push('Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.');
+  }
+  return lines.join("\n");
+}
+
+function serializeArgs(args: unknown): string {
   if (args === undefined) return "";
-  let text: string;
-  try { text = typeof args === "string" ? args : JSON.stringify(args, null, 2) ?? ""; } catch { return ""; }
+  try { return typeof args === "string" ? args : JSON.stringify(args, null, 2) ?? ""; } catch { return ""; }
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function describeArgs(args: unknown): string {
+  const text = serializeArgs(args);
   return text.length > MAX_DESCRIPTION_CHARS ? `${text.slice(0, MAX_DESCRIPTION_CHARS)}…` : text;
+}
+
+function buildToolDescription(entry: PendingApproval): string {
+  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options) : "";
+  if (!optionsBlock) {
+    const args = describeArgs(entry.args);
+    return [entry.reason, args].filter((part): part is string => !!part).join("\n\n");
+  }
+  if (optionsBlock.length >= MAX_DESCRIPTION_CHARS) {
+    return truncateText(optionsBlock, MAX_DESCRIPTION_CHARS);
+  }
+  const rawArgs = serializeArgs(entry.args);
+  const prefix = [entry.reason, rawArgs].filter((part): part is string => !!part).join("\n\n");
+  if (!prefix) return optionsBlock;
+  const separator = "\n\n";
+  const maxPrefix = MAX_DESCRIPTION_CHARS - separator.length - optionsBlock.length;
+  if (maxPrefix <= 1) return optionsBlock;
+  return `${truncateText(prefix, maxPrefix)}${separator}${optionsBlock}`;
 }
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -293,9 +351,17 @@ export class ApprovalController {
   }
 
   private toolRequest(entry: PendingApproval): ProviderPermissionRequest {
-    const args = describeArgs(entry.args);
-    const description = [entry.reason, args].filter((part): part is string => !!part).join("\n\n");
+    const description = buildToolDescription(entry);
     const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
+    const options = entry.options?.length
+      ? entry.options.map((opt) => ({
+        index: opt.index,
+        label: opt.label,
+        scope: opt.scope,
+        highlighted: opt.highlighted,
+        readOnly: opt.readOnly,
+      }))
+      : undefined;
     return {
       id: entry.id, name: entry.toolName, kind: "tool", title: entry.title || `Allow tool: ${entry.toolName}`,
       ...(description ? { description } : {}),
@@ -304,7 +370,13 @@ export class ApprovalController {
         { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
         { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
       ],
-      metadata: { mux: { kind: "tool", ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}) } },
+      metadata: {
+        mux: {
+          kind: "tool",
+          ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
+          ...(options ? { options } : {}),
+        },
+      },
     };
   }
 
@@ -365,7 +437,18 @@ export class ApprovalController {
 
   // ---- rows ----------------------------------------------------------------------------------------------------
 
-  private rowOf(card: Card, outcome: DecisionRowData["outcome"], source: DecisionSource, extra: { answer?: QuestionAnswer[]; note?: string; at?: string } = {}): DecisionRowData {
+  private rowOf(
+    card: Card,
+    outcome: DecisionRowData["outcome"],
+    source: DecisionSource,
+    extra: {
+      answer?: QuestionAnswer[];
+      optionLabel?: string;
+      optionScope?: ApprovalOptionScope;
+      note?: string;
+      at?: string;
+    } = {},
+  ): DecisionRowData {
     const native = card.native;
     const answers = extra.answer && native.kind === "question"
       ? extra.answer.flatMap((answer) => {
@@ -374,11 +457,14 @@ export class ApprovalController {
         return [{ header: card.headers[index], selected: [...answer.selectedOptions], ...(answer.customInput ? { custom: answer.customInput } : {}) }];
       })
       : undefined;
+    const optionLabel = extra.optionLabel?.trim();
     return {
       kind: native.kind, outcome, source,
       title: card.request.title ?? native.toolName,
       agentLabel: this.adapter.label,
       ...(answers?.length ? { answers } : {}),
+      ...(optionLabel ? { optionLabel } : {}),
+      ...(extra.optionScope !== undefined ? { optionScope: extra.optionScope } : {}),
       ...(extra.note ? { note: extra.note } : {}),
       at: extra.at ?? new Date().toISOString(),
     };
@@ -432,7 +518,13 @@ export class ApprovalController {
     card.state = "resolved";
     card.hold = 0;
     this.syncConfirmingNotice();
-    this.record(card, this.rowOf(card, record.outcome as DecisionOutcome, record.source, { answer: record.answer, at: record.at }));
+    this.record(card, this.rowOf(card, record.outcome as DecisionOutcome, record.source, {
+      answer: record.answer,
+      optionLabel: record.optionLabel,
+      optionScope: record.optionScope,
+      note: record.note,
+      at: record.at,
+    }));
     if (options.inHandler) { this.emitResolved(card.id, card); return; }
     await this.answerPaseo(card, this.responseFor(card, record));
   }
@@ -443,7 +535,13 @@ export class ApprovalController {
     card.state = "resolved";
     card.hold = 0;
     this.syncConfirmingNotice();
-    this.record(card, this.rowOf(card, record.outcome, record.source, { answer: record.answer, at: record.at }));
+    this.record(card, this.rowOf(card, record.outcome, record.source, {
+      answer: record.answer,
+      optionLabel: record.optionLabel,
+      optionScope: record.optionScope,
+      note: record.note,
+      at: record.at,
+    }));
     this.emitResolved(card.id, card);
   }
 
@@ -481,7 +579,11 @@ export class ApprovalController {
 
   private decisionOf(card: Card, response: ProviderPermissionResponse): Decision | { invalid: string } {
     const native = card.native;
-    if (native.kind === "tool") return { type: response.behavior === "allow" ? "allow" : "deny" };
+    if (native.kind === "tool") {
+      if (response.behavior === "allow") return { type: "allow" };
+      const feedback = typeof response.message === "string" ? response.message.trim() : "";
+      return feedback ? { type: "deny", feedback } : { type: "deny" };
+    }
     if (response.behavior === "deny") return { type: "chat" };
     const raw = response.updatedInput?.answers;
     const given = isPlainObject(raw) ? raw : {};
@@ -527,7 +629,13 @@ export class ApprovalController {
     const seen = card.outcomeSeen;
     if (result.type === "resolved") {
       card.state = "resolved";
-      this.record(card, this.rowOf(card, result.outcome.outcome, result.outcome.source, { answer: result.outcome.answer, at: result.outcome.at }));
+      this.record(card, this.rowOf(card, result.outcome.outcome, result.outcome.source, {
+        answer: result.outcome.answer,
+        optionLabel: result.outcome.optionLabel,
+        optionScope: result.outcome.optionScope,
+        note: result.outcome.note,
+        at: result.outcome.at,
+      }));
       this.emitResolved(permissionId, card);
     } else if (result.type === "rejected" && result.code === "already_resolved" && result.outcome) {
       await this.external(card, result.outcome, { inHandler: true });
