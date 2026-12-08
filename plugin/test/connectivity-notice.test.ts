@@ -154,7 +154,7 @@ describe("session connectivity notice lifecycle", () => {
 
   it("emits one contextual warning for a sustained outage, suppresses flaps in cooldown, and dismisses cleanly on reconnect", async () => {
     let failBackend = false;
-    const agent = makeAgent({ terminal_id: "hc:jpcc/t9", pane_id: "hc:jpcc/t9" });
+    const agent = makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9" });
     const { session, store, events, push } = await openSession({
       agent,
       overrides: {
@@ -172,7 +172,7 @@ describe("session connectivity notice lifecycle", () => {
     await vi.waitFor(() => expect(connectivityNotices(events)).toHaveLength(1), { interval: 5 });
 
     const first = connectivityNotices(events)[0]!;
-    expect(first.title).toBe("Disconnected from herdr-core (jpcc)");
+    expect(first.title).toBe("Disconnected from herdr-core");
     expect(first.description).toBe("Request timed out. Reconnecting automatically; input is paused until restored.");
     expect(first.dismissed).toBeUndefined();
 
@@ -188,7 +188,7 @@ describe("session connectivity notice lifecycle", () => {
     expect(connectivityNotices(events)).toHaveLength(2);
     expect(connectivityNotices(events)[1]).toMatchObject({
       id: "connectivity",
-      title: "Disconnected from herdr-core (jpcc)",
+      title: "Disconnected from herdr-core",
       dismissed: true,
     });
 
