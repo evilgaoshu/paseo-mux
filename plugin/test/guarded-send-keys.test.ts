@@ -367,7 +367,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       // Matching screen + PID -> succeeds with mode: "best-effort" and invokes send-keys once
       const ok = await tmux.client.guardedSendKeys("tmux:%1", freshHash, ["enter"], { expectedPid: 9999 });
       expect(ok).toEqual({ type: "ok", mode: "best-effort" });
-      expect(tmux.commands.filter((cmd) => cmd[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "Enter"]]);
+      expect(tmux.commands.filter((cmd) => cmd[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "--", "Enter"]]);
     });
 
     it("RexClient: sends keys on unchanged screen, rejects screen_changed without calling rex send-key", async () => {
@@ -521,7 +521,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       const card2 = snap2 !== "unsupported" ? snap2.pending[0]! : null;
       const resolved = await support.resolveApproval!(target, card2!.id, { type: "allow" }, controller.signal, ctx);
       expect(resolved).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "approved" } });
-      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "Enter"]]);
+      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "--", "Enter"]]);
     });
 
     it("prompt.ts pure-image submit: rejects cleanly without sending Enter when screen changes between pre-check read and guarded write, and succeeds when unchanged", async () => {
@@ -592,7 +592,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         delivery: "auto",
         input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
       });
-      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "Enter"]]);
+      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "--", "Enter"]]);
       expect(session.state.pending?.text).toBe("[Attached image]");
     });
   });
