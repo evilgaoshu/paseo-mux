@@ -204,6 +204,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneMeta: { flexDirection: "row" as const, alignItems: "center" as const, minWidth: 0 },
       paneMetaLead: { flexShrink: 1, minWidth: 0 },
       paneMetaTail: { flexShrink: 0 },
+      // A pane name is user-set (up to 200 chars): keep it whole when short, but never let it push the tail off the line.
+      paneMetaPin: { flexShrink: 0, maxWidth: "50%" as const },
       glyph: { width: 18, textAlign: "center" as const, fontSize: 14, fontWeight: "700" as const },
       harnessBadge: {
         width: 24,

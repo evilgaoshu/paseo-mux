@@ -259,6 +259,8 @@ describe("PaneRow line 2 truncation protection", () => {
     expect(pinNode.props?.numberOfLines).toBe(1);
     expect(flattenStyle(pinNode.props?.style)).toMatchObject({
       flexShrink: 0,
+      // A user-set pane name can be 200 chars; it is capped so it cannot push the tail off the line.
+      maxWidth: "50%",
       color: THEME.colors.foregroundMuted,
     });
 
