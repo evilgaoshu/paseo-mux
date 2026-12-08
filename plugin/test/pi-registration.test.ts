@@ -26,7 +26,7 @@ describe("Pi cutover", () => {
       registerProvider,
       registerSettings: () => ({ subscribe: () => () => {} }),
       handle: vi.fn(),
-      on: vi.fn(),
+      addHook: vi.fn(),
     } as unknown as PluginServerContext);
     try {
       expect(registerProvider.mock.calls.map(([provider]) => provider.id)).toEqual([

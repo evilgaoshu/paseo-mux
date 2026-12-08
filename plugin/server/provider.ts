@@ -21,7 +21,7 @@ import { MuxHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } 
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { paneClaims } from "./pane-claims.js";
-import type { PermissionResponder } from "./host.js";
+import type { PaseoSessionApi } from "./host.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 
@@ -44,7 +44,7 @@ export interface ProviderHooks {
   /** Shared with the management RPCs so they can reach an open conversation by its Paseo agent id. */
   openSessions?: OpenSessions;
   /** The Paseo API handle captured from a lifecycle hook (null until one has fired). */
-  getPaseo?: () => PermissionResponder | null;
+  getPaseo?: () => PaseoSessionApi | null;
   /**
    * When true, `session.open` with no persistence, no `muxBind`, and no `PASEO_AGENT_ID` in `config.env`
    * is treated as a Paseo 0.19+ `listDraftControls` probe and returns an empty ready session without launching a terminal.

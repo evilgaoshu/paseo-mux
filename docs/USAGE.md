@@ -83,6 +83,29 @@ The plugin reads the **daemon's** environment, not your shell's: set `HC_SOCKET`
 
 `node plugin/scripts/install-tmux-hooks.mjs --optional` installs small hooks that tell Mux exactly which transcript belongs to which pane. Without them Mux matches transcripts by process and folder, which can be ambiguous when several agents share one folder. Restart agents after installing. `node plugin/scripts/uninstall-hooks.mjs` removes every hook, cache and companion the plugin installed.
 
+## For orchestrators: identifying Mux agents
+
+External orchestrators and scripts inspecting Paseo agents (for example via `paseo.agents.list()`) can identify Mux-backed chats from `agent.metadata.mux`.
+
+The plugin writes under the top-level `"mux"` key (`MUX_METADATA_KEY`) with schema `version: 1` (`MUX_METADATA_VERSION`), defined in `plugin/shared/contracts.ts`. Check `agent.metadata?.mux?.version === 1` before reading fields.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | `1` | Schema version (`MUX_METADATA_VERSION`) |
+| `backend` | `"herdr-core" \| "rex" \| "tmux"` | Terminal backend owning the pane |
+| `terminalId` | `string` | Backend-prefixed terminal id (`hc:…`, `rex:…`, `tmux:…`) |
+| `paneId` | `string \| null` | Backend-prefixed pane id (for example `hc:…`, `rex:…`, `tmux:%0`), or `null` when unavailable |
+| `workspaceId` | `string \| null` | Backend-prefixed mux workspace id (for example `hc:ws:…`, `tmux:ws:$0`), or `null` — **not** Paseo's `workspaceId` |
+| `harness` | `string` | Mux adapter id (`claude`, `codex`, `agy`, `pi`, `generic`, …) |
+| `outcome` | `"active" \| "readonly"` | `"active"` once the chat validated its pane; `"readonly"` after the chat froze. Closing or archiving the chat leaves the last value |
+| `sessionRef` | `{ kind: string; value: string } \| null` | Native agent session reference when known, else `null` |
+
+Important semantics:
+
+- **Last value observed by the plugin, not live liveness.** `metadata.mux` is updated when an open chat validates its pane, whenever the session freezes to `"readonly"`, and when `sessionRef` or the bound terminal changes. A closed or archived chat keeps its last value, so `outcome: "active"` alone does not mean a live, bound chat: check Paseo's own agent `status` (and `archivedAt`) for that.
+- **No live polled runtime state.** Transient state such as `inputReady` or working/idle status is intentionally excluded to avoid stale or misleading metadata.
+- **Best-effort mirroring.** Writing `metadata.mux` requires Paseo host support for entity metadata. A failed write is retried a few times with backoff; if the host does not support it, the session continues unaffected and `metadata.mux` may be absent or stale.
+
 ## Limits
 
 - Images, files and text only; no other attachment types.

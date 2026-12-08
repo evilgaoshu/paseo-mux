@@ -303,7 +303,7 @@ describe("client dispose lifecycle (#25 D)", () => {
         const key = typeof def === "string" ? def : def.name;
         handlers.set(key, fn);
       },
-      on: vi.fn(),
+      addHook: vi.fn(),
     } as unknown as PluginServerContext);
     cleanups.push(() => stop());
 

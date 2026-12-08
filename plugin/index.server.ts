@@ -8,7 +8,7 @@ import { createCompositeBackend, type CompositeBackendClient, type PaneBackendCl
 import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./server/herdr-core/client.js";
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
 import { createTmuxClient, tmuxAttachArgs } from "./server/tmux/client.js";
-import { PaseoHost } from "./server/host.js";
+import { PaseoHost, type PaseoSessionApi } from "./server/host.js";
 import { muxSettings, isHarnessEnabled, type BackendMode, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 
@@ -127,11 +127,23 @@ export default function contribute(server: PluginServerContext) {
   };
   const boundSessions = new BoundSessions();
   const openSessions = new OpenSessions();
-  // Paseo gives every hook the plugin's one PaseoApi, which stays valid until the plugin stops. Provider code has no
-  // other way to reach it, so capture it from the first hook that fires. Our own cards fire permission_requested.
+  // Paseo gives every hook and RPC handler the plugin's one PaseoApi, which stays valid until the plugin stops.
+  // Provider code has no other way to reach it, so capture it from whichever fires first: our own cards fire
+  // permission hooks, any agent's turn or creation fires the others, and the Mux screen calls our RPCs. Only
+  // non-blocking hooks: a waiting hook (`agent.open.before`) would delay every agent open in Paseo. Sessions that
+  // open before a capture keep their `agent.metadata.mux` write pending and retry (see metadata-mirror.ts).
   const host = new PaseoHost();
-  for (const name of ["agent.permission_requested", "agent.turn_started", "agent.created"] as const) {
-    server.on(name, (_event, context) => { host.capture(context.paseo); });
+  const capture = async (_event: unknown, context: { paseo: PaseoSessionApi }) => { host.capture(context.paseo); };
+  const lifecycle = server as Partial<Pick<PluginServerContext, "addHook" | "on">>;
+  if (typeof lifecycle.addHook === "function") {
+    for (const name of ["agent.permission.before", "agent.turn.before", "agent.create.after"] as const) {
+      lifecycle.addHook(name, capture);
+    }
+  } else if (typeof lifecycle.on === "function") {
+    // Paseo < 0.20 (the manifest still allows >= 0.13) has only the legacy names.
+    for (const name of ["agent.permission_requested", "agent.turn_started", "agent.created"] as const) {
+      lifecycle.on(name, capture);
+    }
   }
   for (const adapter of harnesses) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
@@ -144,7 +156,14 @@ export default function contribute(server: PluginServerContext) {
       getPaseo: () => host.get(),
     }));
   }
-  const stopRpcs = registerManagementRpcs(server, {
+  const rpcServer: Pick<PluginServerContext, "handle"> = {
+    handle: ((contract: never, handler: (input: unknown, context: { paseo: PaseoSessionApi }) => unknown) =>
+      server.handle(contract, ((input: unknown, context: { paseo: PaseoSessionApi }) => {
+        host.capture(context.paseo);
+        return handler(input, context);
+      }) as never)) as unknown as PluginServerContext["handle"],
+  };
+  const stopRpcs = registerManagementRpcs(rpcServer, {
     statePollMs: STATE_POLL_MS,
     readSettings: readBackendSettings,
     herdrCoreClient: async () => herdrCoreFor((await readSettings()).herdrCoreSocketPath),
