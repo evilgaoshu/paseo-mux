@@ -10,7 +10,7 @@ import contribute from "../index.server.js";
 import { createHerdrCoreClient, HerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient, RexClient } from "../server/rex/client.js";
 import type { RexChildProcess } from "../server/rex/observer.js";
-import { createTmuxClient, TmuxClient } from "../server/tmux/client.js";
+import { createTmuxClient, TMUX_FIELD_SEP, TmuxClient } from "../server/tmux/client.js";
 import { muxSettings } from "../shared/settings.js";
 
 function makeFakeRexChild(): RexChildProcess & { killCalls: number } {
@@ -197,6 +197,57 @@ describe("client dispose lifecycle (#25 D)", () => {
     const callsAtDispose = calls;
     await expect(client.ping()).rejects.toMatchObject({ code: "aborted" });
     expect(calls).toBe(callsAtDispose);
+  });
+
+  it("TmuxClient.dispose() drops the snapshot cache and keeps an in-flight snapshot from repopulating it", async () => {
+    const SEP = TMUX_FIELD_SEP;
+    let listPanesCalls = 0;
+    let gate: PromiseWithResolvers<void> | null = null;
+    const makeClient = () =>
+      createTmuxClient({
+        snapshotCacheTtlMs: 60_000,
+        hookStore: { stateDir: join(tmpdir(), "nonexistent-tmux-hooks"), home: tmpdir(), env: {} },
+        inspectProcess: async (seed) => ({
+          pane_id: seed.paneId, shell_pid: 100, foreground_process_group_id: 100, tty: seed.paneTty,
+          foreground_processes: [{ pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+        }),
+        // Ignores the abort signal on purpose: a command that finishes after dispose() must not refill the cache.
+        execTmux: async (args) => {
+          if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+          if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}main${SEP}1${SEP}1\n`, stderr: "" };
+          if (args[0] === "list-panes") {
+            listPanesCalls++;
+            if (gate) await gate.promise;
+            return {
+              stdout: [`%1`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `zsh`, `shell`].join(SEP) + "\n",
+              stderr: "",
+            };
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+    // 1. A cached snapshot is never served after dispose().
+    const cached = makeClient();
+    expect((await cached.listPanes()).panes).toHaveLength(1);
+    expect((await cached.listPanes()).panes).toHaveLength(1);
+    expect(listPanesCalls).toBe(1);
+    cached.dispose();
+    await expect(cached.listPanes()).rejects.toMatchObject({ code: "aborted" });
+    expect(listPanesCalls).toBe(1);
+
+    // 2. A shared snapshot fetch still in flight at dispose() does not cache its late result.
+    const inflight = makeClient();
+    gate = Promise.withResolvers<void>();
+    const pending = inflight.listPanes();
+    pending.catch(() => undefined);
+    await vi.waitFor(() => expect(listPanesCalls).toBe(2));
+    inflight.dispose();
+    gate.resolve();
+    gate = null;
+    await pending.catch(() => undefined);
+    await expect(inflight.listPanes()).rejects.toMatchObject({ code: "aborted" });
+    expect(listPanesCalls).toBe(2);
   });
 
   it("index.server.ts retires replaced/disabled hc/rex clients and disposes every live one on plugin stop", async () => {
