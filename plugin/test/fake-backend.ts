@@ -162,6 +162,18 @@ export class FakeBackend {
     }
   }
 
+  /**
+   * Resolve once every open subscription socket has handed all pushed data to the OS (real time; bounded by
+   * `timeoutMs`). What is left is at most one kernel socket buffer on its way to the client.
+   */
+  async drained(timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.openSubscriptions.some((stream) => stream.writableLength > 0)) {
+      if (Date.now() > deadline) throw new Error("subscription sockets did not drain");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
   /** Send an `events_lost` error envelope and drop all subscription sockets. */
   eventsLost(message = "event subscription fell behind retained history; resubscribe and resync with session.snapshot"): void {
     for (const stream of [...this.openSubscriptions]) {
