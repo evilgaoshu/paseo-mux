@@ -4,7 +4,7 @@ import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
-import { readClaudeQuotaCache } from "../../quota.js";
+import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import type {
   HarnessAdapter,
   HarnessHostContext,
@@ -21,6 +21,7 @@ import {
   isValidClaudeSessionId,
   normalizeClaudeSessionPath,
   primaryClaudeSessionPath,
+  readClaudePidSessionId,
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
@@ -153,6 +154,9 @@ export const claudeAdapter: ClaudeAdapter = {
   label: "Claude Code",
   settingKey: "enableClaude",
   nativeKinds: ["claude"],
+  appHints: ["claude-code"],
+  readPidSessionId: (pid, ctx) => readClaudePidSessionId(pid, ctx),
+  pidSessionStrategy: "pgrp-first",
   muxIntegration: "claude",
   binding: "native-ref",
   sessionRefTiming: "lazy",
@@ -234,6 +238,10 @@ export const claudeAdapter: ClaudeAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
   listCommands: ({ cwd, host }) => listClaudeCommands({ cwd, home: host?.home, env: host?.env }),
+  quotaCache: {
+    path: claudeQuotaCachePath,
+    read: readClaudeQuotaCache,
+  },
   readQuota: ({ host }) => readClaudeQuotaCache(host),
   ...createTuiApprovalSupport({ label: "Claude Code" }),
   isOccupant: isClaudeProcess,
