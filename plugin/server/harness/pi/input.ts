@@ -22,10 +22,51 @@ type Op = keyof typeof TIMEOUT_MS;
 /** Injectable seams so tests never depend on the real temp directories or `ps`. */
 export interface PiInputDeps {
   socketBases: readonly string[];
+  /**
+   * Extra bases derived from the Pi process's own environment, searched first. The companion picks its base from
+   * Pi's `$XDG_RUNTIME_DIR`/`$TMPDIR`, which can differ from (or be missing in) this daemon's environment.
+   */
+  processSocketBases?(pid: number): Promise<readonly string[]>;
   processIdentity(pid: number): Promise<string>;
   timeoutMs?: number;
 }
-const defaultDeps = (): PiInputDeps => ({ socketBases: [...new Set(["/tmp", os.tmpdir()])], processIdentity: processInstanceId });
+/** Candidate base directories for `pi-input-<pid>/sock`, synchronized with `harness-extension/pi.ts`. */
+export function defaultSocketBases(env: Readonly<Record<string, string | undefined>> = process.env, tmpdir: string = os.tmpdir()): string[] {
+  const xdg = env.XDG_RUNTIME_DIR?.trim();
+  return [...new Set([
+    ...(xdg && path.isAbsolute(xdg) ? [xdg] : []),
+    "/tmp",
+    ...(path.isAbsolute(tmpdir) ? [tmpdir] : []),
+  ])];
+}
+
+/**
+ * The companion's own candidate bases, read from `/proc/<pid>/environ` (Linux; same-user processes only). Mirrors
+ * Node's POSIX `os.tmpdir()` (`TMPDIR`, `TMP`, `TEMP`, else `/tmp`). Any failure yields no extra bases.
+ */
+export async function procEnvironSocketBases(pid: number, read: (file: string) => Promise<Buffer> = (file) => fs.readFile(file)): Promise<string[]> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return [];
+  let raw: Buffer;
+  try { raw = await read(`/proc/${pid}/environ`); } catch { return []; }
+  const env: Record<string, string> = {};
+  for (const entry of raw.toString("utf8").split("\0")) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+  }
+  return defaultSocketBases(env, env.TMPDIR || env.TMP || env.TEMP || "/tmp");
+}
+
+const defaultDeps = (): PiInputDeps => ({
+  socketBases: defaultSocketBases(),
+  ...(process.platform === "linux" ? { processSocketBases: (pid: number) => procEnvironSocketBases(pid) } : {}),
+  processIdentity: processInstanceId,
+});
+
+/** Pi's own bases first (the companion's order), then this daemon's; deduplicated. */
+async function socketBasesFor(pid: number, deps: PiInputDeps): Promise<string[]> {
+  const own = deps.processSocketBases ? await deps.processSocketBases(pid).catch((): readonly string[] => []) : [];
+  return [...new Set([...own, ...deps.socketBases])];
+}
 
 export interface PiLiveState {
   pid: number;
@@ -50,7 +91,7 @@ async function secureSocket(base: string, pid: number): Promise<string | null> {
 
 /** Cheap check, no round trip: some candidate location holds a private endpoint for `pid`. */
 export async function piInputReachable(pid: number, deps: PiInputDeps = defaultDeps()): Promise<boolean> {
-  for (const base of deps.socketBases) if (await secureSocket(base, pid)) return true;
+  for (const base of await socketBasesFor(pid, deps)) if (await secureSocket(base, pid)) return true;
   return false;
 }
 
@@ -105,7 +146,7 @@ async function call(pid: number, op: Op, fields: Record<string, unknown>, signal
   const nonce = randomUUID();
   const payload = `${JSON.stringify({ ...fields, v: PROTOCOL, op, nonce, pid })}\n`;
   let message = "No private Pi input socket was found for this process.";
-  for (const base of deps.socketBases) {
+  for (const base of await socketBasesFor(pid, deps)) {
     const socket = await secureSocket(base, pid);
     if (!socket) continue;
     const result = await exchange(socket, payload, deps.timeoutMs ?? TIMEOUT_MS[op], signal);
