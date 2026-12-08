@@ -1,5 +1,12 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
-import { asCount, asNonEmptyString, asRecord, type AgyEntry, type AgyToolCall } from "./transcript.js";
+import {
+  asCount,
+  asNonEmptyString,
+  asRecord,
+  PendingAgyToolQueue,
+  type AgyEntry,
+  type AgyToolCall,
+} from "./transcript.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
@@ -153,10 +160,11 @@ interface PendingAgyTool {
 /**
  * Convert parsed Antigravity entries into Paseo `ProviderTimelineItem`s.
  *
- * Pairing rule (verified against real Antigravity JSONL):
- * `PLANNER_RESPONSE` emits `N` `tool_calls` with no `tool_call_id`; the subsequent `N` `GENERIC`
- * entries carry their execution results in strict positional FIFO order (with any intervening
- * `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
+ * Pairing rule:
+ * `PLANNER_RESPONSE` emits `N` `tool_calls` and subsequent `GENERIC` entries carry their execution
+ * results (with intervening `SYSTEM_MESSAGE` entries already filtered out by `parseAgyEntries`).
+ * Results are matched to pending tool calls by tool call ID when present, falling back to FIFO
+ * order when IDs are absent on either side.
  */
 export function mapAgyEntriesToProviderItems(
   entries: readonly AgyEntry[],
@@ -164,7 +172,7 @@ export function mapAgyEntriesToProviderItems(
 ): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
   const items: ProviderTimelineItem[] = [];
   const timestamps: Record<string, string> = {};
-  const pendingQueue: PendingAgyTool[] = [];
+  const pendingQueue = new PendingAgyToolQueue<PendingAgyTool>();
 
   for (const entry of entries) {
     const id = (kind: string, index?: number) =>
@@ -216,7 +224,7 @@ export function mapAgyEntriesToProviderItems(
         entry.toolCalls.forEach((call, idx) => {
           const itemId = id("tool", idx);
           const position = items.length;
-          pendingQueue.push({ position, itemId, call });
+          pendingQueue.push({ position, itemId, call }, call.id);
           emit({
             type: "tool_call",
             id: itemId,
@@ -234,7 +242,7 @@ export function mapAgyEntriesToProviderItems(
         break;
       }
       case "GENERIC": {
-        const pending = pendingQueue.shift();
+        const pending = pendingQueue.take(entry.toolCallId);
         const isFailed = entry.status === "ERROR" || Boolean(entry.error);
         const isRunning = !isFailed && entry.status === "RUNNING";
         const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;

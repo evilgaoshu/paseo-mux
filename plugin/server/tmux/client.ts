@@ -743,7 +743,7 @@ export class TmuxClient implements PaneBackend {
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapKeyToTmux);
-    await this.execTmux(["send-keys", "-t", rawPane, ...mapped], { signal: options.signal });
+    await this.execTmux(["send-keys", "-t", rawPane, "--", ...mapped], { signal: options.signal });
     this.invalidateSnapshotCache();
     return { type: "ok" };
   }
@@ -821,7 +821,9 @@ export class TmuxClient implements PaneBackend {
       throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
     }
 
-    const commandLine = `PASEO_MUX_TMUX_PANE=${posixSingleQuote(rawPane)} ${argv.map(posixSingleQuote).join(" ")}`;
+    // Use `env` with a whole-token single-quoted assignment so non-POSIX shells (csh, tcsh, fish, nu, pwsh)
+    // execute it cleanly without failing on POSIX `VAR=... cmd` syntax or keeping literal mid-token quotes.
+    const commandLine = `env ${posixSingleQuote(`PASEO_MUX_TMUX_PANE=${rawPane}`)} ${argv.map(posixSingleQuote).join(" ")}`;
     const agentName = params.name ?? `${params.kind}-${rawPane.slice(1)}`;
     const nsPaneId = toTmuxPaneId(rawPane);
 

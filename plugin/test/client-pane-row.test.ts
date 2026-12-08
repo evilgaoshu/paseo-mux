@@ -2,8 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import { agentLabel } from "../client/helpers.js";
 import { rowTexts } from "../client/row.js";
-import { toneColor, useStyles, type Navigation, type Theme } from "../client/ui/styles.js";
+import type { ThemeColors } from "../client/ui/theme-colors.js";
 import type { FlatAgent } from "../client/view.js";
+
+type TestTheme = { colors: ThemeColors };
+type TestStyles = Record<string, Record<string, unknown>> & { paneMeta: Record<string, unknown>; pressed: { opacity: number } };
+type TestNavigation = { openAgent: ReturnType<typeof vi.fn>; openWorkspace: ReturnType<typeof vi.fn> };
 
 let mockOpenAgentState: {
   link: { isPending: boolean; error: unknown };
@@ -31,6 +35,10 @@ vi.mock("react", async () => {
 
 // Preserve all React Native layout and Pressable props verbatim on rendered elements.
 vi.mock("react-native", () => ({
+  Platform: {
+    OS: "android",
+    select: <T,>(spec: { android?: T; default?: T }) => spec.android ?? spec.default,
+  },
   Pressable: "Pressable",
   Text: "Text",
   View: "View",
@@ -107,7 +115,7 @@ function textContent(node: unknown): string {
   return "";
 }
 
-const THEME = {
+const THEME: TestTheme = {
   colors: {
     surface0: "#181B1A",
     surface1: "#1E2120",
@@ -121,7 +129,7 @@ const THEME = {
     statusWarning: "#c09664",
     statusDanger: "#d8847b",
   },
-} as Theme;
+};
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 
@@ -151,10 +159,19 @@ function makeItem(extra: Partial<OverviewAgent> = {}, tabPanes = 1): FlatAgent {
   };
 }
 
-const NAVIGATION = {
+const NAVIGATION: TestNavigation = {
   openAgent: vi.fn(),
   openWorkspace: vi.fn(),
-} as unknown as Navigation;
+};
+
+async function loadStylesModule() {
+  // Computed specifier: keep react-native ambient types out of server tsconfig.json.
+  const stylesPath = "../client/ui/styles.js";
+  return (await import(stylesPath)) as {
+    toneColor: (theme: TestTheme, tone: string) => string;
+    useStyles: (theme: TestTheme, compact: boolean) => TestStyles;
+  };
+}
 
 async function renderPaneRow(opts: {
   item?: FlatAgent;
@@ -164,10 +181,11 @@ async function renderPaneRow(opts: {
   alert?: boolean;
   speech?: string;
   compact?: boolean;
-  navigation?: Navigation;
+  navigation?: TestNavigation;
 } = {}) {
   const item = opts.item ?? makeItem();
   const compact = opts.compact ?? true;
+  const { toneColor, useStyles } = await loadStylesModule();
   // biome-ignore lint/correctness/useHookAtTopLevel: the test renders PaneRow by calling it as a plain function, outside React.
   const styles = useStyles(THEME, compact);
   const computed = rowTexts(item, agentLabel(item.agent), NOW, { compact, grouped: true });
@@ -191,10 +209,10 @@ async function renderPaneRow(opts: {
     onChanged: vi.fn(),
     onMore: vi.fn(),
   });
-  return { tree, styles };
+  return { tree, styles, toneColor };
 }
 
-function findMetaRow(tree: unknown, styles: ReturnType<typeof useStyles>): ElementNode | undefined {
+function findMetaRow(tree: unknown, styles: TestStyles): ElementNode | undefined {
   return collectElements(tree, (el) => el.type === "View" && el.props?.style === styles.paneMeta)[0];
 }
 
@@ -227,7 +245,7 @@ describe("PaneRow line 2 truncation protection", () => {
       },
     }, 2);
 
-    const { tree, styles } = await renderPaneRow({ item: cooling, compact: true });
+    const { tree, styles, toneColor } = await renderPaneRow({ item: cooling, compact: true });
     const metaRow = findMetaRow(tree, styles);
     expect(metaRow).toBeDefined();
     expect(flattenStyle(metaRow!.props?.style)).toMatchObject({

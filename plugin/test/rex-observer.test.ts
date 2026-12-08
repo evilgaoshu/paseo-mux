@@ -279,4 +279,41 @@ setInterval(() => {}, 1000);
       sub.close();
     }
   });
+
+  it("emits pane.agent_status_changed when state_change_seq or completion_seq advance across same-status snapshots", async () => {
+    const children: FakeRexChild[] = [];
+    let current = makePane("idle");
+
+    const sub = createRexObserver({
+      debounceMs: 0,
+      subscriptions: [{ type: "pane.agent_status_changed", pane_id: "rex:block:b-1" }],
+      snapshot: async () => ({ panes: [current.pane], agents: [current.agent] }),
+      spawnRex: () => {
+        const child = new FakeRexChild();
+        children.push(child);
+        return child;
+      },
+    });
+
+    const iter = sub[Symbol.asyncIterator]();
+    try {
+      expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+      // Simulate a fast turn (idle -> working -> idle) between snapshots: status is idle again, but seq/completion advanced.
+      const next = makePane("idle");
+      next.agent.state_change_seq = 3;
+      next.agent.completion_seq = 3;
+      current = next;
+      children[0]!.stdout.write(
+        JSON.stringify({ type: "block_event", block_id: "block:b-1", name: "program_status_changed" }) + "\n",
+      );
+
+      expect((await iter.next()).value).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "rex:block:b-1", agent_status: "idle", agent: "claude" },
+      });
+    } finally {
+      sub.close();
+    }
+  });
 });
