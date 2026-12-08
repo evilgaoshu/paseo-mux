@@ -4,6 +4,7 @@ import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/s
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const launched = (overrides: Partial<LaunchResult> = {}): LaunchResult => ({
@@ -30,12 +31,12 @@ function setup(options: { launch?: SessionDeps["launch"]; agent?: AgentInfo } = 
   const delivered: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const session = new MuxHarnessSession("created", pendingBinding(adapter, config.cwd), {
     adapter, listAgents: async () => [agent],
-    request: async (method, params) => {
+    request: mockBackendRequest(async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
         pane_id: "pane", foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
       delivered.push({ method, params });
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(ProviderEventSchema.parse(event)),
         launch: options.launch ?? (async () => launched()),

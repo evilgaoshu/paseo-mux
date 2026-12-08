@@ -6,6 +6,7 @@ import { BackendError, type SubscriptionEventEnvelope } from "../server/backend/
 import { classifyPromptDelivery, type PromptExpectation } from "../server/prompt.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 function makeAgent(): AgentInfo {
@@ -32,7 +33,7 @@ async function setup(overrides: Partial<SessionDeps> = {}) {
   let promptError: unknown = null;
   const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [agent],
-    request: async (method, params) => {
+    request: mockBackendRequest(async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
         pane_id: agent.pane_id, foreground_process_group_id: pid, tty: "/dev/pts/fake",
         foreground_processes: [{ pid, name: "fake" }],
@@ -40,7 +41,7 @@ async function setup(overrides: Partial<SessionDeps> = {}) {
       delivered.push({ method, params });
       if (method === "agent.prompt" && promptError) throw promptError;
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event), ...overrides,
   });

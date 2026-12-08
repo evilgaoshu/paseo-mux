@@ -2,12 +2,16 @@ import type {
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
+  AgentStartedResult,
   IntegrationListResult,
+  OkResult,
   PaneListResult,
   PaneProcessInfoResult,
   PaneReadResult,
   PingResult,
+  TabCreatedResult,
   TabListResult,
+  WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "./protocol.js";
 import { BackendError, type RequestOptions } from "./types.js";
@@ -52,12 +56,37 @@ export interface BackendParams {
 
 export type BackendMethod = keyof BackendParams;
 
+/**
+ * Typed reply payload for every {@link BackendMethod}, mapped 1-to-1 with {@link BackendParams}.
+ */
+export interface BackendResults {
+  ping: PingResult;
+  "integration.list": IntegrationListResult;
+  "workspace.list": WorkspaceListResult;
+  "workspace.create": WorkspaceCreatedResult;
+  "workspace.close": OkResult;
+  "tab.list": TabListResult;
+  "tab.create": TabCreatedResult;
+  "tab.close": OkResult;
+  "pane.list": PaneListResult;
+  "pane.close": OkResult;
+  "pane.process_info": PaneProcessInfoResult;
+  "pane.read": PaneReadResult;
+  "pane.send_keys": OkResult;
+  "pane.send_text": OkResult;
+  "agent.list": AgentListResult;
+  "agent.get": AgentInfoResult;
+  "agent.rename": AgentInfoResult;
+  "agent.start": AgentStartedResult;
+  "agent.prompt": AgentPromptedResult;
+}
+
 /** A type-checked request runner: `request("pane.read", { pane_id, source: "visible" })`. */
 export type BackendRequestFn = <M extends BackendMethod>(
   method: M,
   params?: BackendParams[M],
   options?: RequestOptions,
-) => Promise<unknown>;
+) => Promise<BackendResults[M]>;
 
 export interface PaneReadOptions {
   source?: string;
@@ -80,26 +109,31 @@ export interface StartAgentParams {
  * `request()` on each backend is {@link dispatchBackendRequest} over these methods.
  */
 export interface PaneBackend {
+  request<M extends BackendMethod>(
+    method: M,
+    params?: BackendParams[M],
+    options?: RequestOptions,
+  ): Promise<BackendResults[M]>;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
   listWorkspaces(options?: RequestOptions): Promise<WorkspaceListResult>;
-  createWorkspace(params: { cwd?: string; label?: string }, options?: RequestOptions): Promise<unknown>;
-  closeWorkspace(workspaceId: string, options?: RequestOptions): Promise<unknown>;
+  createWorkspace(params: { cwd?: string; label?: string }, options?: RequestOptions): Promise<WorkspaceCreatedResult>;
+  closeWorkspace(workspaceId: string, options?: RequestOptions): Promise<OkResult>;
   listTabs(options?: RequestOptions): Promise<TabListResult>;
-  createTab(params: { workspaceId?: string; cwd?: string; label?: string }, options?: RequestOptions): Promise<unknown>;
-  closeTab(tabId: string, options?: RequestOptions): Promise<unknown>;
+  createTab(params: { workspaceId?: string; cwd?: string; label?: string }, options?: RequestOptions): Promise<TabCreatedResult>;
+  closeTab(tabId: string, options?: RequestOptions): Promise<OkResult>;
   listPanes(options?: RequestOptions): Promise<PaneListResult>;
   /** Optional: backends without a pane-close primitive reject `pane.close` as unknown. */
-  closePane?(paneId: string, options?: RequestOptions): Promise<unknown>;
+  closePane?(paneId: string, options?: RequestOptions): Promise<OkResult>;
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
-  paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown>;
-  sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<unknown>;
+  paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<OkResult>;
+  sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<OkResult>;
   /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. */
   agentList(options?: RequestOptions, terminalId?: string): Promise<AgentListResult>;
   agentGet(target: string, options?: RequestOptions): Promise<AgentInfoResult>;
-  renameAgent(target: string, name: string | null, options?: RequestOptions): Promise<unknown>;
-  startAgent(params: StartAgentParams, options?: RequestOptions): Promise<unknown>;
+  renameAgent(target: string, name: string | null, options?: RequestOptions): Promise<AgentInfoResult>;
+  startAgent(params: StartAgentParams, options?: RequestOptions): Promise<AgentStartedResult>;
   agentPrompt(
     params: { target: string; text: string; allowWorking?: boolean },
     options?: RequestOptions,
@@ -110,88 +144,94 @@ const str = (value: unknown): string | undefined => (typeof value === "string" ?
 
 /**
  * Route one `request(method, params)` call to the matching typed {@link PaneBackend} operation.
- * Params arrive untyped at runtime (composite fan-out, wire replies), so each field is coerced defensively.
+ * Params may arrive untyped at runtime (composite fan-out, wire replies), so each field is coerced defensively.
  */
-export function dispatchBackendRequest(
+export function dispatchBackendRequest<M extends BackendMethod>(
   backend: PaneBackend,
   backendName: string,
-  method: string,
-  params: Record<string, unknown> = {},
+  method: M,
+  params?: BackendParams[M],
   options: RequestOptions = {},
-): Promise<unknown> {
-  switch (method) {
-    case "ping":
-      return backend.ping(options);
-    case "integration.list":
-      return backend.integrationList(options);
-    case "workspace.list":
-      return backend.listWorkspaces(options);
-    case "workspace.create":
-      return backend.createWorkspace({ cwd: str(params.cwd), label: str(params.label) }, options);
-    case "workspace.close":
-      return backend.closeWorkspace(String(params.workspace_id ?? ""), options);
-    case "tab.list":
-      return backend.listTabs(options);
-    case "tab.create":
-      return backend.createTab(
-        { workspaceId: str(params.workspace_id), cwd: str(params.cwd), label: str(params.label) },
-        options,
-      );
-    case "tab.close":
-      return backend.closeTab(String(params.tab_id ?? ""), options);
-    case "pane.list":
-      return backend.listPanes(options);
-    case "pane.close":
-      if (!backend.closePane) break;
-      return backend.closePane(String(params.pane_id ?? ""), options);
-    case "pane.process_info":
-      return backend.paneProcessInfo(String(params.pane_id ?? ""), options, params.cached === true);
-    case "pane.read":
-      return backend.readPane(
-        String(params.pane_id ?? ""),
-        {
-          source: str(params.source),
-          lines: typeof params.lines === "number" ? params.lines : undefined,
-          stripAnsi: typeof params.strip_ansi === "boolean" ? params.strip_ansi : true,
-        },
-        options,
-      );
-    case "pane.send_keys":
-      return backend.paneSendKeys(
-        String(params.pane_id ?? ""),
-        Array.isArray(params.keys) ? params.keys.map(String) : [],
-        options,
-      );
-    case "pane.send_text":
-      return backend.sendText(String(params.pane_id ?? ""), String(params.text ?? ""), options, params.bracketed === true);
-    case "agent.list":
-      return backend.agentList(options, str(params.terminal_id));
-    case "agent.get":
-      return backend.agentGet(String(params.target ?? ""), options);
-    case "agent.rename":
-      return backend.renameAgent(String(params.target ?? ""), str(params.name) ?? null, options);
-    case "agent.start":
-      return backend.startAgent(
-        {
-          name: str(params.name),
-          kind: String(params.kind ?? ""),
-          paneId: str(params.pane_id),
-          workspaceId: str(params.workspace_id),
-          tabId: str(params.tab_id),
-          cwd: str(params.cwd),
-          args: Array.isArray(params.args) ? params.args.map(String) : [],
-        },
-        options,
-      );
-    case "agent.prompt":
-      return backend.agentPrompt(
-        {
-          target: String(params.target ?? ""),
-          text: String(params.text ?? ""),
-          ...(params.allowWorking === true ? { allowWorking: true } : {}),
-        },
-        options,
-      );
-  }
-  return Promise.reject(new BackendError("unknown_method", `${backendName} backend does not implement method: ${method}`));
+): Promise<BackendResults[M]> {
+  const raw = (params ?? {}) as Record<string, unknown>;
+  const dispatch = (): Promise<BackendResults[BackendMethod]> => {
+    switch (method) {
+      case "ping":
+        return backend.ping(options);
+      case "integration.list":
+        return backend.integrationList(options);
+      case "workspace.list":
+        return backend.listWorkspaces(options);
+      case "workspace.create":
+        return backend.createWorkspace({ cwd: str(raw.cwd), label: str(raw.label) }, options);
+      case "workspace.close":
+        return backend.closeWorkspace(String(raw.workspace_id ?? ""), options);
+      case "tab.list":
+        return backend.listTabs(options);
+      case "tab.create":
+        return backend.createTab(
+          { workspaceId: str(raw.workspace_id), cwd: str(raw.cwd), label: str(raw.label) },
+          options,
+        );
+      case "tab.close":
+        return backend.closeTab(String(raw.tab_id ?? ""), options);
+      case "pane.list":
+        return backend.listPanes(options);
+      case "pane.close":
+        if (!backend.closePane) break;
+        return backend.closePane(String(raw.pane_id ?? ""), options);
+      case "pane.process_info":
+        return backend.paneProcessInfo(String(raw.pane_id ?? ""), options, raw.cached === true);
+      case "pane.read":
+        return backend.readPane(
+          String(raw.pane_id ?? ""),
+          {
+            source: str(raw.source),
+            lines: typeof raw.lines === "number" ? raw.lines : undefined,
+            stripAnsi: typeof raw.strip_ansi === "boolean" ? raw.strip_ansi : true,
+          },
+          options,
+        );
+      case "pane.send_keys":
+        return backend.paneSendKeys(
+          String(raw.pane_id ?? ""),
+          Array.isArray(raw.keys) ? raw.keys.map(String) : [],
+          options,
+        );
+      case "pane.send_text":
+        return backend.sendText(String(raw.pane_id ?? ""), String(raw.text ?? ""), options, raw.bracketed === true);
+      case "agent.list":
+        return backend.agentList(options, str(raw.terminal_id));
+      case "agent.get":
+        return backend.agentGet(String(raw.target ?? ""), options);
+      case "agent.rename":
+        return backend.renameAgent(String(raw.target ?? ""), str(raw.name) ?? null, options);
+      case "agent.start":
+        return backend.startAgent(
+          {
+            name: str(raw.name),
+            kind: String(raw.kind ?? ""),
+            paneId: str(raw.pane_id),
+            workspaceId: str(raw.workspace_id),
+            tabId: str(raw.tab_id),
+            cwd: str(raw.cwd),
+            args: Array.isArray(raw.args) ? raw.args.map(String) : [],
+          },
+          options,
+        );
+      case "agent.prompt":
+        return backend.agentPrompt(
+          {
+            target: String(raw.target ?? ""),
+            text: String(raw.text ?? ""),
+            ...(raw.allowWorking === true ? { allowWorking: true } : {}),
+          },
+          options,
+        );
+    }
+    return Promise.reject(
+      new BackendError("unknown_method", `${backendName} backend does not implement method: ${String(method)}`),
+    );
+  };
+  return dispatch() as Promise<BackendResults[M]>;
 }

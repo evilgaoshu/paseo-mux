@@ -29,7 +29,7 @@ export function registerSocketRpcs(server: Pick<PluginServerContext, "handle">, 
   return registerManagementRpcs(server, {
     backend: {
       connect: connect ?? (async () => ({ version: "0.9.3" })),
-      request: request ?? ((method, params) => new SocketBackendClient(socketPath).request(method, params ?? {})),
+      request: request ?? ((method, params, options) => new SocketBackendClient(socketPath).request(method, params, options)),
     },
     ...deps,
   });

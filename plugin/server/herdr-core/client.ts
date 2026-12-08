@@ -1,4 +1,10 @@
-import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import {
+  dispatchBackendRequest,
+  type BackendMethod,
+  type BackendParams,
+  type BackendResults,
+  type PaneBackend,
+} from "../backend/pane-backend.js";
 import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -643,7 +649,11 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   /** Route a `BackendParams` request to the typed operations below. */
-  async request(method: string, params: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<unknown> {
+  request<M extends BackendMethod>(
+    method: M,
+    params?: BackendParams[M],
+    options: RequestOptions = {},
+  ): Promise<BackendResults[M]> {
     return dispatchBackendRequest(this, "herdr-core", method, params, options);
   }
 

@@ -28,6 +28,7 @@ import {
   resolveAgyBinary,
 } from "../server/quota.js";
 import { cleanupHooksIfPluginRemoved } from "../server/uninstall-cleanup.js";
+import { mockBackendRequest } from "./fake-backend.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 
 const sessionConfig: ProviderSessionConfig = {
@@ -80,7 +81,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
       revision: 1,
     });
 
-    const request = async (method: string, params?: Record<string, unknown>) => {
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       if (method === "pane.list") return { type: "pane_list", panes: [] };
       if (method === "workspace.create") {
         return {
@@ -126,7 +127,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
         return { type: "ok" };
       }
       throw new Error(`unexpected ${method}`);
-    };
+    });
 
     // 1. launchAgent must NOT throw LaunchError when agy starts blocked on a startup trust dialog
     const launched = await launchAgent(
@@ -242,7 +243,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
           piEnabled: true,
         }),
         connect: async () => ({ version: "0.9.5" }),
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "agent.list") return { type: "agent_list", agents: [liveAgent] };
           if (method === "pane.list") return { type: "pane_list", panes: [] };
           if (method === "pane.process_info") {
@@ -258,7 +259,7 @@ describe("blocked startup launch + immediate TUI approval card", () => {
             };
           }
           throw new Error(`unexpected ${method}`);
-        },
+        }),
         harnesses: [agyAdapter],
       },
     );
@@ -554,7 +555,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       {
         adapter,
         listAgents: async () => [],
-        request: async () => ({}),
+        request: mockBackendRequest(async () => ({})),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (ev) => events.push(ev),
         negotiatedCapabilities: ["session.metrics"],
@@ -607,7 +608,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       {
         adapter,
         listAgents: async () => [],
-        request: async () => ({}),
+        request: mockBackendRequest(async () => ({})),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (ev) => events.push(ev),
         negotiatedCapabilities: ["session.metrics"],
@@ -863,7 +864,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
         {
           adapter,
           listAgents: async () => [],
-          request: async () => ({}),
+          request: mockBackendRequest(async () => ({})),
           subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
           emit: (ev) => events.push(ev),
           negotiatedCapabilities: ["session.metrics"],
