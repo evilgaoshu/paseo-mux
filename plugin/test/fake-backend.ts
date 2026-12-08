@@ -2,6 +2,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GuardedSendKeysResult } from "../server/backend/protocol.js";
 import type { PaneProcessIdentityResult } from "../server/backend/protocol.js";
 import type { BackendMethod, BackendRequestFn } from "../server/backend/pane-backend.js";
 import type { RequestOptions } from "../server/backend/types.js";
@@ -100,6 +101,33 @@ export class FakeBackend {
   reply(method: string, result: unknown): this {
     return this.handle(method, (request, stream) => {
       stream.end(JSON.stringify({ id: request.id, result }) + "\n");
+    });
+  }
+
+  /** Convenience: reply to `pane.guarded_send_keys` with a typed guarded-write result (or callback). */
+  replyGuardedSendKeys(
+    result:
+      | GuardedSendKeysResult
+      | ((params: {
+          paneId: string;
+          expectedScreenHash: string;
+          keys: string[];
+          expectedPid?: number;
+        }) => GuardedSendKeysResult),
+  ): this {
+    return this.handle("pane.guarded_send_keys", (request, stream) => {
+      const payload =
+        typeof result === "function"
+          ? result({
+              paneId: String(request.params.pane_id ?? ""),
+              expectedScreenHash: String(request.params.expected_screen_hash ?? ""),
+              keys: Array.isArray(request.params.keys) ? request.params.keys.map(String) : [],
+              ...(typeof request.params.expected_pid === "number"
+                ? { expectedPid: request.params.expected_pid }
+                : {}),
+            })
+          : result;
+      stream.end(JSON.stringify({ id: request.id, result: payload }) + "\n");
     });
   }
 

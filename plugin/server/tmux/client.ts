@@ -4,10 +4,12 @@ import {
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import { buildLocalProcessIdentity, type LocalProcessIdentityReader } from "../backend/process-identity.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
@@ -16,6 +18,7 @@ import type {
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
@@ -773,6 +776,15 @@ export class TmuxClient implements PaneBackend {
     await this.execTmux(["send-keys", "-t", rawPane, "--", ...mapped], { signal: options.signal });
     this.invalidateSnapshotCache();
     return { type: "ok" };
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(

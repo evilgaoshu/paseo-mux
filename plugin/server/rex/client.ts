@@ -4,6 +4,7 @@ import {
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import {
@@ -11,6 +12,7 @@ import {
   buildRemoteProcessIdentity,
   type LocalProcessIdentityReader,
 } from "../backend/process-identity.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import { execFile } from "node:child_process";
@@ -26,6 +28,7 @@ import type {
   AgentPromptedResult,
   AgentSessionInfo,
   AgentStatus,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
@@ -1545,6 +1548,15 @@ export class RexClient implements PaneBackend {
     });
     this.invalidateHostCache(block.host);
     return { type: "ok" };
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(

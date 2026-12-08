@@ -1,7 +1,16 @@
-import type { BackendCapabilities, BackendMethod, BackendParams, BackendRequestFn, BackendResults, GuardedWriteCapability } from "./pane-backend.js";
+import type {
+  BackendCapabilities,
+  BackendMethod,
+  BackendParams,
+  BackendRequestFn,
+  BackendResults,
+  GuardedSendKeysOptions,
+  GuardedWriteCapability,
+} from "./pane-backend.js";
 import type { BackendSubscription, ReconnectOptions, RequestOptions, SubscriptionDescriptor } from "./types.js";
 import {
   AgentListResultSchema,
+  GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
   PaneListResultSchema,
   PaneProcessIdentityResultSchema,
@@ -11,6 +20,7 @@ import {
   WorkspaceListResultSchema,
   type AgentInfo,
   type AgentListResult,
+  type GuardedSendKeysResult,
   type IntegrationInfo,
   type IntegrationListResult,
   type PaneInfo,
@@ -27,6 +37,12 @@ import { mergeSubscriptions } from "./observer.js";
  */
 export interface PaneBackendClient {
   capabilities?(paneId?: string): BackendCapabilities;
+  guardedSendKeys?(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult>;
   request: BackendRequestFn;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
@@ -211,6 +227,12 @@ export interface CompositeBackendClient extends PaneBackendClient {
   readonly rexEnabled: boolean;
   readonly tmuxEnabled: boolean;
   capabilities(paneId?: string): BackendCapabilities;
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult>;
   checkHealth(options?: HealthCheckOptions): Promise<BackendsHealth>;
 }
 
@@ -314,6 +336,47 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       },
       guardedWrite,
     };
+  }
+
+  async function guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    guardOptions?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult> {
+    let owner: PaneBackendClient;
+    if (isHerdrCoreBackendId(paneId)) owner = requireBackend("herdr-core");
+    else if (isRexBackendId(paneId)) owner = requireBackend("rex");
+    else if (isTmuxBackendId(paneId)) owner = requireBackend("tmux");
+    else {
+      const first = enabledBackends()[0];
+      if (!first) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
+      owner = first.client;
+    }
+    if (owner.guardedSendKeys) {
+      return owner.guardedSendKeys(paneId, expectedScreenHash, keys, guardOptions);
+    }
+    const reqParams: BackendParams["pane.guarded_send_keys"] = {
+      pane_id: paneId,
+      keys: [...keys],
+      expected_screen_hash: expectedScreenHash,
+      ...(guardOptions?.expectedPid !== undefined ? { expected_pid: guardOptions.expectedPid } : {}),
+      ...(guardOptions?.screen
+        ? {
+            screen: {
+              ...(guardOptions.screen.source !== undefined ? { source: guardOptions.screen.source } : {}),
+              ...(guardOptions.screen.lines !== undefined ? { lines: guardOptions.screen.lines } : {}),
+              strip_ansi: guardOptions.screen.stripAnsi,
+            },
+          }
+        : {}),
+    };
+    const raw = await owner.request(
+      "pane.guarded_send_keys",
+      reqParams,
+      guardOptions?.signal ? { signal: guardOptions.signal } : undefined,
+    );
+    return GuardedSendKeysResultSchema.parse(raw);
   }
 
   async function requestList<M extends ListMethod>(
@@ -677,6 +740,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     rexEnabled,
     tmuxEnabled,
     capabilities,
+    guardedSendKeys,
     request,
     ping,
     integrationList,

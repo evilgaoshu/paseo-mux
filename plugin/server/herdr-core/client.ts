@@ -4,6 +4,7 @@ import {
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
@@ -13,6 +14,7 @@ import {
   type LocalProcessIdentityReader,
 } from "../backend/process-identity.js";
 import { remoteHostOf } from "../../shared/remote.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -33,6 +35,7 @@ import type {
   AgentListResult,
   AgentPromptedResult,
   AgentStatus,
+  GuardedSendKeysResult,
   IntegrationListResult,
   PaneInfo,
   PaneListResult,
@@ -991,6 +994,15 @@ export class HerdrCoreClient implements PaneBackend {
     );
     this.invalidateSnapshotCache();
     return { type: "ok" };
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(

@@ -5,11 +5,13 @@ import type {
   BackendMethod,
   BackendParams,
   BackendResults,
+  GuardedSendKeysOptions,
 } from "../../server/backend/pane-backend.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
   AgentPromptedResultSchema,
+  GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
   PaneProcessIdentityResultSchema,
   PingResultSchema,
@@ -17,6 +19,7 @@ import {
   type AgentListResult,
   type AgentInfoResult,
   type AgentPromptedResult,
+  type GuardedSendKeysResult,
   type IntegrationListResult,
   type PaneProcessIdentityResult,
   type PingResult,
@@ -145,6 +148,34 @@ export class SocketBackendClient {
   /** Send keys to a pane (`pane.send_keys`; used for the interrupt key). */
   paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown> {
     return this.request("pane.send_keys", { pane_id: paneId, keys: [...keys] }, options);
+  }
+
+  /** Send keys guarded by pre-write screen hash verification (`pane.guarded_send_keys`). */
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options?: GuardedSendKeysOptions,
+  ): Promise<GuardedSendKeysResult> {
+    return this.request(
+      "pane.guarded_send_keys",
+      {
+        pane_id: paneId,
+        expected_screen_hash: expectedScreenHash,
+        keys: [...keys],
+        ...(options?.expectedPid !== undefined ? { expected_pid: options.expectedPid } : {}),
+        ...(options?.screen
+          ? {
+              screen: {
+                ...(options.screen.source !== undefined ? { source: options.screen.source } : {}),
+                ...(options.screen.lines !== undefined ? { lines: options.screen.lines } : {}),
+                strip_ansi: options.screen.stripAnsi,
+              },
+            }
+          : {}),
+      },
+      options,
+    ).then((result) => GuardedSendKeysResultSchema.parse(result));
   }
 
   /**
