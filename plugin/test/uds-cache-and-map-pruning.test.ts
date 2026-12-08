@@ -22,6 +22,7 @@ import {
 import { createRexClient } from "../server/rex/client.js";
 import { clearFindOnPathCache, findOnPath, registerManagementRpcs } from "../server/rpc.js";
 import { muxChatReconnectRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -785,13 +786,13 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
         paseoUsageGuard: async () => ({ configPath: "/tmp/c", usageEnabled: false, safe: true, warning: null }),
         backend: {
           connect: async () => ({ version: "1.0.0" }),
-          request: async (method) => {
+          request: mockBackendRequest(async (method) => {
             if (method === "agent.list") return { type: "agent_list", agents };
             if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
             if (method === "tab.list") return { type: "tab_list", tabs: [] };
             if (method === "pane.list") return { type: "pane_list", panes: [] };
             throw new Error(`unexpected ${method}`);
-          },
+          }),
         },
       },
     );
