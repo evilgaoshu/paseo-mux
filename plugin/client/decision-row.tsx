@@ -1,13 +1,14 @@
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { describeDecision, type DecisionRowData } from "../shared/decision.js";
+import { describeDecision, describeDecisionOption, type DecisionRowData } from "../shared/decision.js";
 import {
+  COLLAPSED_OPTION_LINES,
   COLLAPSED_TITLE_LINES,
   decisionColors,
   decisionPresentation,
   formatDecisionTime,
-  isLongDecisionTitle,
+  isLongDecisionContent,
 } from "./decision.js";
 import { paletteFor } from "./ui/styles.js";
 
@@ -20,9 +21,10 @@ export function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<
   const presentation = decisionPresentation(data.outcome);
   const colors = decisionColors(c, palette, presentation.tone);
   const summary = describeDecision(data);
+  const optionText = describeDecisionOption(data);
   const timeText = useMemo(() => formatDecisionTime(data.at, timestamp, Date.now()), [data.at, timestamp]);
-  const mayTruncate = isLongDecisionTitle(data.title);
-  const accessibilityLabel = [summary, timeText, data.title].filter(Boolean).join(", ");
+  const mayTruncate = isLongDecisionContent(data.title, optionText);
+  const accessibilityLabel = [summary, timeText, data.title, optionText].filter(Boolean).join(", ");
 
   return (
     <Pressable
@@ -68,6 +70,15 @@ export function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<
           style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}
         >
           {data.title}
+        </Text>
+      ) : null}
+      {optionText ? (
+        <Text
+          numberOfLines={expanded ? undefined : COLLAPSED_OPTION_LINES}
+          selectable={expanded}
+          style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}
+        >
+          {optionText}
         </Text>
       ) : null}
       {data.note && data.outcome !== "withdrawn" ? (
