@@ -48,6 +48,8 @@ interface FakePaseoControl {
   error: Error | null;
   throwSync: Error | null;
   gate: Promise<void> | null;
+  succeeded: number;
+  onCall: (() => void) | null;
   getPaseo: () => PaseoSessionApi | null;
 }
 
@@ -59,6 +61,8 @@ function createFakePaseo(): FakePaseoControl {
     error: null,
     throwSync: null,
     gate: null,
+    succeeded: 0,
+    onCall: null,
     getPaseo: () => {
       if (!control.present) return null;
       return {
@@ -69,12 +73,14 @@ function createFakePaseo(): FakePaseoControl {
               ? {
                   setMetadata: (patch: AgentMetadataPatch) => {
                     control.calls.push({ agentId, patch });
+                    control.onCall?.();
                     if (control.throwSync) throw control.throwSync;
                     const err = control.error;
                     const gate = control.gate;
                     return (async () => {
                       if (gate) await gate;
                       if (err) throw err;
+                      control.succeeded++;
                     })();
                   },
                 }
@@ -101,6 +107,8 @@ async function setupSession(options: {
   config?: typeof BASE_CONFIG;
   binding?: Binding;
   open?: boolean;
+  metadataRetryBaseMs?: number;
+  paneBound?: boolean;
 } = {}) {
   const agent = options.agent ?? makeAgent();
   const store = new FakeTranscript();
@@ -108,7 +116,7 @@ async function setupSession(options: {
     { id: "u1", kind: "user", text: "hi" },
     { id: "a1", kind: "assistant", text: "hello" },
   ]);
-  const baseAdapter = makeFakeAdapter(store);
+  const baseAdapter = makeFakeAdapter(store, options.paneBound ? { binding: "pane" } : {});
   const adapter = options.lazySessionRef ? { ...baseAdapter, sessionRefTiming: "lazy" as const } : baseAdapter;
   const binding = options.binding ?? bindingOf(agent, adapter);
   const paseo = options.paseo ?? createFakePaseo();
@@ -141,6 +149,7 @@ async function setupSession(options: {
       events.push(ProviderEventSchema.parse(event));
     },
     getPaseo: paseo.getPaseo,
+    ...(options.metadataRetryBaseMs !== undefined ? { metadataRetryBaseMs: options.metadataRetryBaseMs } : {}),
   });
   sessions.push(session);
 
@@ -398,26 +407,27 @@ describe("MuxHarnessSession metadata mirroring", () => {
   it("retries after a failed write and never lets setMetadata errors or missing paseo affect session behavior", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    // 1. Async rejection (e.g. host lacking entityMetadata) does not disrupt session open/reconcile/freeze, and retries once fixed.
+    // 1. Async rejection (e.g. host lacking entityMetadata) does not disrupt the session. It is retried on a backoff
+    // timer, never once per reconcile, and stops being re-sent once a write succeeds.
     const failingPaseo = createFakePaseo();
     failingPaseo.error = new Error("Update the host to use metadata.");
-    const rig1 = await setupSession({ paseo: failingPaseo });
+    const rig1 = await setupSession({ paseo: failingPaseo, metadataRetryBaseMs: 20 });
     expect(rig1.session.state.outcome).toBe("active");
     expect(rig1.events.some((e) => e.type === "session.ready")).toBe(true);
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
-
-    // Repeated identical failures do not spam logs, and failed writes are not cached as written.
+    const afterFirstFailure = failingPaseo.calls.length;
     await rig1.session.live.reconcile();
-    expect(failingPaseo.calls.length).toBeGreaterThanOrEqual(2);
+    await rig1.session.live.reconcile();
+    expect(failingPaseo.calls.length).toBe(afterFirstFailure);
+
+    await vi.waitFor(() => expect(failingPaseo.calls.length).toBeGreaterThan(afterFirstFailure));
     expect(warn).toHaveBeenCalledTimes(1);
 
-    // Once setMetadata recovers, the next reconcile succeeds and dedups afterwards.
     failingPaseo.error = null;
-    const callsBeforeRecovery = failingPaseo.calls.length;
+    await vi.waitFor(() => expect(failingPaseo.succeeded).toBe(1));
+    const afterRecovery = failingPaseo.calls.length;
     await rig1.session.live.reconcile();
-    await vi.waitFor(() => expect(failingPaseo.calls.length).toBe(callsBeforeRecovery + 1));
-    await rig1.session.live.reconcile();
-    expect(failingPaseo.calls.length).toBe(callsBeforeRecovery + 1);
+    expect(failingPaseo.calls.length).toBe(afterRecovery);
 
     // 2. Synchronous throw from setMetadata never disrupts session activation or freeze.
     const syncThrowPaseo = createFakePaseo();
@@ -428,15 +438,14 @@ describe("MuxHarnessSession metadata mirroring", () => {
     rig2.session.freeze("Done", "Stopped");
     expect(rig2.session.state.outcome).toBe("readonly");
 
-    // 3. Null getPaseo() leaves session completely unaffected, and mirrors once paseo becomes available later.
+    // 3. Null getPaseo() leaves session completely unaffected, and the pending write lands once paseo is available.
     const latePaseo = createFakePaseo();
     latePaseo.present = false;
-    const rig3 = await setupSession({ paseo: latePaseo });
+    const rig3 = await setupSession({ paseo: latePaseo, metadataRetryBaseMs: 10 });
     expect(rig3.session.state.outcome).toBe("active");
     expect(rig3.events.some((e) => e.type === "session.ready")).toBe(true);
     expect(latePaseo.calls).toHaveLength(0);
     latePaseo.present = true;
-    await rig3.session.live.reconcile();
     await vi.waitFor(() => expect(latePaseo.calls).toHaveLength(1));
 
     // 4. Paseo ref without setMetadata (older host/fake) leaves session completely unaffected.
@@ -448,6 +457,43 @@ describe("MuxHarnessSession metadata mirroring", () => {
     rig4.session.freeze("Frozen", "Done");
     expect(rig4.session.state.outcome).toBe("readonly");
     expect(noCapPaseo.calls).toHaveLength(0);
+  });
+
+  it("writes the readonly freeze later when it happens while no paseo handle is available", async () => {
+    const paseo = createFakePaseo();
+    paseo.present = false;
+    const rig = await setupSession({ paseo, metadataRetryBaseMs: 10 });
+    rig.session.freeze("Replaced", "Agent exited.");
+    // Frozen sessions never reconcile again; the pending payload must still land.
+    paseo.present = true;
+    await vi.waitFor(() => expect(paseo.calls).toHaveLength(1));
+    expect(paseo.calls[0]?.patch[MUX_METADATA_KEY]).toMatchObject({ outcome: "readonly" });
+  });
+
+  it("still writes a readonly freeze queued behind an in-flight write when the chat closes", async () => {
+    const paseo = createFakePaseo();
+    let releaseFirst!: () => void;
+    paseo.gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const rig = await setupSession({ paseo });
+    expect(paseo.calls).toHaveLength(1);
+    paseo.gate = null;
+    rig.session.freeze("Replaced", "Agent exited.");
+    rig.session.close();
+    releaseFirst();
+    await vi.waitFor(() => expect(paseo.calls).toHaveLength(2));
+    expect(paseo.calls[1]?.patch[MUX_METADATA_KEY]).toMatchObject({ outcome: "readonly" });
+  });
+
+  it("does not write before session.opened on a pane-bound open", async () => {
+    const paseo = createFakePaseo();
+    let openedAtFirstCall: boolean | null = null;
+    const rig = await setupSession({ paseo, open: false, paneBound: true });
+    paseo.onCall = () => {
+      openedAtFirstCall ??= rig.events.some((e) => e.type === "session.opened");
+    };
+    await rig.session.open(BASE_CONFIG, "skip");
+    await vi.waitFor(() => expect(paseo.calls).toHaveLength(1));
+    expect(openedAtFirstCall).toBe(true);
   });
 
   it("mirrors metadata through createMuxProvider when binding via muxBind and on persistence resume", async () => {
