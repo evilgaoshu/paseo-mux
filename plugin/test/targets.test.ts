@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { listPaneTargets, mergePlainPanes, PLAIN_PANE_LABEL } from "../server/backend/targets.js";
 import type { BackendRequestFn } from "../server/harness/types.js";
 import type { PaneInfo } from "../server/backend/protocol.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 function agent(over: Record<string, unknown> = {}) {
   return {
@@ -20,10 +21,10 @@ function agent(over: Record<string, unknown> = {}) {
 
 function rig(agents: unknown[] = [agent()]) {
   const calls: Array<{ method: string; params?: Record<string, unknown>; options?: { signal?: AbortSignal } }> = [];
-  const request: BackendRequestFn = async (method: string, params: Record<string, unknown> = {}, options?: { signal?: AbortSignal }) => {
+  const request: BackendRequestFn = mockBackendRequest(async (method: string, params: Record<string, unknown> = {}, options?: { signal?: AbortSignal }) => {
     calls.push({ method, params, options });
     return { type: "agent_list", agents };
-  };
+  });
   return { request, calls };
 }
 
@@ -47,7 +48,7 @@ describe("listPaneTargets", () => {
   });
 
   it("rejects a reply that is not an agent_list", async () => {
-    const request: BackendRequestFn = async () => ({ type: "pong" });
+    const request: BackendRequestFn = mockBackendRequest(async () => ({ type: "pong" }));
     await expect(listPaneTargets(request)).rejects.toThrow();
   });
 

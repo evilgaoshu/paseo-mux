@@ -1,114 +1,89 @@
 import { BackendError, type RequestOptions } from "../backend/types.js";
-import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
-import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, parseRexPaneTarget } from "./ids.js";
+import type {
+  AgentInfo,
+  PaneInfo,
+  PaneListResult,
+  PaneProcessInfo,
+  TabListResult,
+  WorkspaceListResult,
+} from "../backend/protocol.js";
+import { rollupStatus } from "../backend/shell-quote.js";
+import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, toRexTabId, toRexWorkspaceId } from "./ids.js";
+import type { RexObserverSnapshot } from "./observer.js";
+import { isEnoentBinaryError, isRexServerUnreachable, mapConcurrent, MAX_REMOTE_STALE_FAILURES, raceAbort } from "./transport.js";
 import {
   asNumber,
   asRecord,
   asString,
   emptyHostSnapshot,
+  type HostSnapshot,
   parseJsonSafe,
   parseRexHostsJson,
-  parseWindowsAndEmbeddedBlocks,
-  type HostSnapshot,
   type RawRexBlock,
   type RawRexSession,
   type RawRexWindow,
 } from "./parse.js";
-import { inspectBlock, type RexBlockInspectContext } from "./session-resolve.js";
-import {
-  isEnoentBinaryError,
-  isRexServerUnreachable,
-  MAX_REMOTE_STALE_FAILURES,
-  mapConcurrent,
-  raceAbort,
-  type RexRunServerForFn,
-} from "./transport.js";
+import { RexClientCore } from "./core.js";
 
-export interface RexSnapshotStoreOptions {
-  readonly inspectCtx: RexBlockInspectContext;
-  readonly runServerFor: RexRunServerForFn;
-  readonly effectiveSignal: (signal?: AbortSignal) => AbortSignal;
-  readonly disposeSignal: AbortSignal;
-  readonly isDisposed: () => boolean;
-  readonly includeRemoteHosts: boolean;
-  readonly localCacheTtlMs: number;
-  readonly remoteCacheTtlMs: number;
-  readonly remoteColdWaitMs: number;
-  readonly hostListCacheTtlMs: number;
-}
+/** Host snapshot caching and raw `rex` list queries of `RexClient`. */
+export abstract class RexSnapshotLayer extends RexClientCore {
+  async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
+    const snap = await this.fullSnapshot(options);
 
-export class RexSnapshotStore {
-  private readonly hostSnapshots = new Map<string, HostSnapshot>();
-  private readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
-  /** Bumped by every write to a host so a fetch that started before the write never caches its pre-write result. */
-  private readonly hostGeneration = new Map<string, number>();
-  private readonly remoteFailureCount = new Map<string, number>();
-  private cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
-  private remoteHostsInFlight: Promise<string[]> | null = null;
-
-  constructor(private readonly opts: RexSnapshotStoreOptions) {}
-
-  clearCaches(): void {
-    this.hostSnapshots.clear();
-    this.hostInFlight.clear();
-    this.cachedRemoteHosts = null;
-    this.remoteHostsInFlight = null;
+    const workspaces = snap.sessions.map((session, idx) => {
+      const wsId = toRexWorkspaceId(session.id, session.host);
+      const wsPanes = snap.panes.filter((p) => p.workspace_id === wsId);
+      const wsWindows = snap.windows.filter((w) => w.host === session.host && w.sessionId === session.id);
+      const activeWin = wsWindows.find((w) => w.active) ?? wsWindows[0];
+      return {
+        workspace_id: wsId,
+        number: idx + 1,
+        label: session.label || session.id.slice("session:".length),
+        focused: wsPanes.some((p) => p.focused),
+        pane_count: wsPanes.length,
+        tab_count: wsWindows.length || 1,
+        active_tab_id: activeWin ? toRexTabId(activeWin.id, session.host) : (wsPanes[0]?.tab_id ?? null),
+        agent_status: rollupStatus(wsPanes.map((p) => p.agent_status)),
+      };
+    });
+    return { type: "workspace_list", workspaces };
   }
 
-  invalidateHostCache(host: string | null): void {
-    const key = host ?? "";
-    this.hostSnapshots.delete(key);
-    // Callers arriving after a write must not join a fetch that started before it.
-    this.hostInFlight.delete(key);
-    this.hostGeneration.set(key, this.generationOf(key) + 1);
-    if (host) this.remoteFailureCount.delete(host);
+  async listTabs(options: RequestOptions = {}): Promise<TabListResult> {
+    const snap = await this.fullSnapshot(options);
+    const tabs = snap.windows.map((win) => {
+      const wsId = toRexWorkspaceId(win.sessionId, win.host);
+      const tabId = toRexTabId(win.id, win.host);
+      const tabPanes = snap.panes.filter((p) => p.tab_id === tabId);
+      return {
+        tab_id: tabId,
+        workspace_id: wsId,
+        number: win.index + 1,
+        label: win.label || `Window ${win.index + 1}`,
+        focused: win.active || tabPanes.some((p) => p.focused),
+        pane_count: tabPanes.length,
+        agent_status: rollupStatus(tabPanes.map((p) => p.agent_status)),
+      };
+    });
+    return { type: "tab_list", tabs };
   }
 
-  private generationOf(key: string): number {
-    return this.hostGeneration.get(key) ?? 0;
+  async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
+    const { panes } = await this.snapshotState(options);
+    return { type: "pane_list", panes };
   }
 
-  cachedRemoteCounts(): { sessions: number; blocks: number } {
-    let sessions = 0;
-    let blocks = 0;
-    for (const [key, snap] of this.hostSnapshots) {
-      if (!key) continue;
-      sessions += snap.sessions.length;
-      blocks += snap.blocks.length;
-    }
-    return { sessions, blocks };
+  /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
+  async snapshotState(options: RequestOptions = {}): Promise<RexObserverSnapshot> {
+    const snap = await this.fullSnapshot(options);
+    return { panes: snap.panes, agents: snap.agents };
   }
 
-  getCachedProcessInfo(paneId: string, host: string | null): PaneProcessInfo | null {
-    const key = host ?? "";
-    const ttl = host ? this.opts.remoteCacheTtlMs : this.opts.localCacheTtlMs;
-    const cached = this.hostSnapshots.get(key);
-    if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-      return cached.processByPaneId.get(paneId) ?? null;
-    }
-    return null;
-  }
-
-  warmRemoteHostsInBackground(): void {
-    if (this.opts.isDisposed() || !this.opts.includeRemoteHosts || this.opts.remoteCacheTtlMs <= 0) return;
-    void this.rawListRemoteHosts({ signal: this.opts.disposeSignal })
-      .then((hosts) => {
-        if (this.opts.isDisposed()) return;
-        for (const host of hosts) {
-          const cached = this.hostSnapshots.get(host);
-          if (!cached || Date.now() - cached.fetchedAt >= this.opts.remoteCacheTtlMs) {
-            void this.startRemoteHostFetch(host);
-          }
-        }
-      })
-      .catch(() => undefined);
-  }
-
-  async fullSnapshot(options: RequestOptions): Promise<HostSnapshot> {
+  private async fullSnapshot(options: RequestOptions): Promise<HostSnapshot> {
     const localPromise = this.getHostSnapshot(null, options);
     // Prevent unhandled rejection if `rawListRemoteHosts` aborts/throws before `localPromise` is awaited below.
     localPromise.catch(() => undefined);
-    const remoteHosts = this.opts.includeRemoteHosts ? await this.rawListRemoteHosts(options) : [];
+    const remoteHosts = this.includeRemoteHosts ? await this.rawListRemoteHosts(options) : [];
     const [localSnap, ...remoteSnaps] = await Promise.all([
       localPromise,
       ...remoteHosts.map((host) => this.getHostSnapshot(host, options)),
@@ -139,49 +114,34 @@ export class RexSnapshotStore {
     };
   }
 
-  /**
-   * Live agents for a validation or prompt check: the target block alone when it still holds an agent, otherwise the
-   * whole host (so a moved or restarted agent can be recovered by its native ref). Never served from the cache.
-   */
-  async liveAgentsFor(target: { id: string; host: string | null }, options: RequestOptions): Promise<AgentInfo[]> {
-    const strict = { throwOnRemoteError: true };
-    const blocks = await this.rawListBlocksFor(target.host, options, strict);
-    const block = blocks.find((b) => b.id === target.id);
-    if (block) {
-      const item = await inspectBlock(this.opts.inspectCtx, block, options);
-      if (item.agent) return [item.agent];
-    }
-    return (await this.fetchHostSnapshot(target.host, options, strict)).agents;
-  }
-
-  private startRemoteHostFetch(host: string): Promise<HostSnapshot> {
-    if (this.opts.isDisposed()) return Promise.resolve(emptyHostSnapshot(host));
+  protected startRemoteHostFetch(host: string): Promise<HostSnapshot> {
+    if (this.disposed) return Promise.resolve(emptyHostSnapshot(host));
     const existing = this.hostInFlight.get(host);
     if (existing) return existing;
     const generation = this.generationOf(host);
-    const promise = this.fetchHostSnapshot(host, { signal: this.opts.disposeSignal }, { throwOnRemoteError: true })
+    const promise = this.fetchHostSnapshot(host, { signal: this.disposeController.signal }, { throwOnRemoteError: true })
       .then((snap) => {
-        if (this.opts.isDisposed() || this.generationOf(host) !== generation) return snap;
+        if (this.disposed || this.generationOf(host) !== generation) return snap;
         this.remoteFailureCount.delete(host);
-        if (this.opts.remoteCacheTtlMs > 0) {
+        if (this.remoteCacheTtlMs > 0) {
           this.hostSnapshots.set(host, snap);
         }
         return snap;
       })
       .catch(() => {
-        if (this.opts.isDisposed() || this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+        if (this.disposed || this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
         const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
         this.remoteFailureCount.set(host, failures);
         const prev = this.hostSnapshots.get(host);
         if (prev && failures < MAX_REMOTE_STALE_FAILURES) {
           const preserved: HostSnapshot = { ...prev, fetchedAt: Date.now() };
-          if (this.opts.remoteCacheTtlMs > 0) {
+          if (this.remoteCacheTtlMs > 0) {
             this.hostSnapshots.set(host, preserved);
           }
           return preserved;
         }
         const empty: HostSnapshot = { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
-        if (this.opts.remoteCacheTtlMs > 0) {
+        if (this.remoteCacheTtlMs > 0) {
           this.hostSnapshots.set(host, empty);
         } else {
           this.hostSnapshots.delete(host);
@@ -198,12 +158,12 @@ export class RexSnapshotStore {
   }
 
   private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
-    const effective = this.opts.effectiveSignal(options.signal);
+    const effective = this.effectiveSignal(options.signal);
     if (effective.aborted) {
       throw new BackendError("aborted", "rex request aborted");
     }
     const key = host ?? "";
-    const ttl = host ? this.opts.remoteCacheTtlMs : this.opts.localCacheTtlMs;
+    const ttl = host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
     const cached = this.hostSnapshots.get(key);
     if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
       return cached;
@@ -215,7 +175,7 @@ export class RexSnapshotStore {
       if (cached && ttl > 0) {
         return cached;
       }
-      if (this.opts.remoteColdWaitMs <= 0) {
+      if (this.remoteColdWaitMs <= 0) {
         return emptyHostSnapshot(host);
       }
       // Cold cache: wait up to `remoteColdWaitMs` (or caller/dispose abort), while letting the background fetch finish warming.
@@ -225,7 +185,7 @@ export class RexSnapshotStore {
         return await Promise.race([
           promise,
           new Promise<HostSnapshot>((resolveWait) => {
-            timer = setTimeout(() => resolveWait(emptyHostSnapshot(host)), this.opts.remoteColdWaitMs);
+            timer = setTimeout(() => resolveWait(emptyHostSnapshot(host)), this.remoteColdWaitMs);
             timer.unref?.();
             if (effective.aborted) {
               resolveWait(emptyHostSnapshot(host));
@@ -245,9 +205,9 @@ export class RexSnapshotStore {
     if (!promise) {
       // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
       const generation = this.generationOf(key);
-      const created = this.fetchHostSnapshot(null, { signal: this.opts.disposeSignal })
+      const created = this.fetchHostSnapshot(null, { signal: this.disposeController.signal })
         .then((snap) => {
-          if (!this.opts.isDisposed() && this.opts.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
+          if (!this.disposed && this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
             this.hostSnapshots.set(key, snap);
           }
           return snap;
@@ -264,14 +224,17 @@ export class RexSnapshotStore {
     return raceAbort(promise, effective);
   }
 
-  async fetchHostSnapshot(
+  protected async fetchHostSnapshot(
     host: string | null,
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean } = {},
   ): Promise<HostSnapshot> {
-    const sessions = await this.rawListSessionsFor(host, options, behavior);
+    const hostKey = host ?? "";
+    const generation = this.generationOf(hostKey);
+    const listingState = { ok: true };
+    const sessions = await this.rawListSessionsFor(host, options, { ...behavior, listingState });
     const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options, behavior),
+      this.rawListSessionLayoutFor(host, session.id, options, { ...behavior, listingState }),
     );
     const windows: RawRexWindow[] = [];
     const blocks: RawRexBlock[] = [];
@@ -282,7 +245,7 @@ export class RexSnapshotStore {
 
     const inspected = await mapConcurrent(blocks, host ? 2 : 8, async (block) => {
       if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
-      return inspectBlock(this.opts.inspectCtx, block, options);
+      return this.inspectBlock(block, options);
     });
 
     const panes: PaneInfo[] = [];
@@ -292,6 +255,9 @@ export class RexSnapshotStore {
       panes.push(item.pane);
       if (item.agent) agents.push(item.agent);
       processByPaneId.set(item.pane.pane_id, item.proc);
+    }
+    if (listingState.ok && this.generationOf(hostKey) === generation) {
+      this.pruneHostPaneMaps(host, new Set(panes.map((p) => p.pane_id)));
     }
     return {
       host,
@@ -305,34 +271,12 @@ export class RexSnapshotStore {
     };
   }
 
-  async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
-    const target = parseRexPaneTarget(paneId);
-    if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
-    if (!fresh) {
-      const key = target.host ?? "";
-      const ttl = target.host ? this.opts.remoteCacheTtlMs : this.opts.localCacheTtlMs;
-      const cached = this.hostSnapshots.get(key);
-      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-        const hit = cached.blocks.find((b) => b.id === target.id);
-        if (hit) return hit;
-      }
-    }
-    const blocks = await this.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
-    const match = blocks.find((b) => b.id === target.id);
-    if (!match) throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
-    return match;
-  }
-
-  private async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
-    const effective = this.opts.effectiveSignal(options.signal);
+  protected async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
+    const effective = this.effectiveSignal(options.signal);
     if (effective.aborted) {
       throw new BackendError("aborted", "rex request aborted");
     }
-    if (
-      this.cachedRemoteHosts &&
-      this.opts.hostListCacheTtlMs > 0 &&
-      Date.now() - this.cachedRemoteHosts.fetchedAt < this.opts.hostListCacheTtlMs
-    ) {
+    if (this.cachedRemoteHosts && this.hostListCacheTtlMs > 0 && Date.now() - this.cachedRemoteHosts.fetchedAt < this.hostListCacheTtlMs) {
       return this.cachedRemoteHosts.hosts;
     }
     let promise = this.remoteHostsInFlight;
@@ -340,11 +284,12 @@ export class RexSnapshotStore {
       // Run shared in-flight discovery without a caller-specific signal so one caller aborting cannot cancel another.
       const created = (async () => {
         try {
-          const { stdout } = await this.opts.runServerFor(null, ["hosts", "list", "--json"], {
-            signal: this.opts.disposeSignal,
+          const { stdout } = await this.runServerFor(null, ["hosts", "list", "--json"], {
+            signal: this.disposeController.signal,
           });
           const hosts = parseRexHostsJson(stdout);
-          if (!this.opts.isDisposed() && this.opts.hostListCacheTtlMs > 0) {
+          this.pruneRemovedRemoteHosts(new Set(hosts));
+          if (!this.disposed && this.hostListCacheTtlMs > 0) {
             this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
           }
           return hosts;
@@ -362,13 +307,13 @@ export class RexSnapshotStore {
     return raceAbort(promise, effective);
   }
 
-  async rawListSessionsFor(
+  protected async rawListSessionsFor(
     host: string | null,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<RawRexSession[]> {
     try {
-      const { stdout } = await this.opts.runServerFor(host, ["ls", "--json"], { signal: options.signal });
+      const { stdout } = await this.runServerFor(host, ["ls", "--json"], { signal: options.signal });
       const parsed = parseJsonSafe(stdout);
       const list = Array.isArray(parsed)
         ? parsed
@@ -388,6 +333,7 @@ export class RexSnapshotStore {
       return out;
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null) {
         if (behavior.throwOnRemoteError) throw error;
         return [];
@@ -397,22 +343,94 @@ export class RexSnapshotStore {
     }
   }
 
-  async rawListSessionLayoutFor(
+  private parseWindowsAndEmbeddedBlocks(
+    host: string | null,
+    sessionId: string,
+    stdout: string,
+  ): { windows: RawRexWindow[]; blocks: RawRexBlock[]; hasEmbeddedLayers: boolean; focusedBlockIds: Set<string> } {
+    const parsed = parseJsonSafe(stdout);
+    const root = asRecord(parsed);
+    const activeWindowId = asString(root?.active_window_id) ?? null;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(root?.windows)
+        ? (root.windows as unknown[])
+        : [];
+    const windows: RawRexWindow[] = [];
+    const blocks: RawRexBlock[] = [];
+    const seenBlockIds = new Set<string>();
+    const focusedBlockIds = new Set<string>();
+    let hasEmbeddedLayers = false;
+
+    for (let i = 0; i < list.length; i++) {
+      const rec = asRecord(list[i]);
+      if (!rec) continue;
+      const rawId = asString(rec.window_id) ?? asString(rec.id);
+      if (!rawId) continue;
+      const id = rawId.startsWith("window:") ? rawId : `window:${rawId}`;
+      if (!isValidRexWindowId(id)) continue;
+      const focusedBlock = asString(rec.focused_block_id);
+      if (focusedBlock && (!activeWindowId || id === activeWindowId)) {
+        focusedBlockIds.add(focusedBlock);
+      }
+      windows.push({
+        host,
+        id,
+        sessionId,
+        label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "",
+        index: asNumber(rec.index) ?? i,
+        active: activeWindowId ? id === activeWindowId : (rec.active === true || rec.focused === true),
+      });
+
+      if (Array.isArray(rec.layers)) {
+        hasEmbeddedLayers = true;
+        let blockIdx = 0;
+        for (const layer of rec.layers) {
+          const layerRec = asRecord(layer);
+          const layerBlocks = Array.isArray(layerRec?.blocks) ? (layerRec.blocks as unknown[]) : [];
+          for (const item of layerBlocks) {
+            const bRec = asRecord(item);
+            if (!bRec) continue;
+            const creator = asString(bRec.creator_name) ?? asString(bRec.creator);
+            if (creator && creator !== "com.superlogical.terminal") continue;
+            const rawBlockId = asString(bRec.block_id) ?? asString(bRec.id);
+            if (!rawBlockId) continue;
+            const blockId = rawBlockId.startsWith("block:") ? rawBlockId : `block:${rawBlockId}`;
+            if (!isValidRexBlockId(blockId) || seenBlockIds.has(blockId)) continue;
+            seenBlockIds.add(blockId);
+            blocks.push({
+              host,
+              id: blockId,
+              sessionId,
+              windowId: id,
+              label: asString(bRec.label)?.trim() ?? asString(bRec.title)?.trim() ?? "",
+              index: asNumber(bRec.index) ?? blockIdx++,
+              focused: focusedBlockIds.size > 0 ? focusedBlockIds.has(blockId) : (bRec.focused === true || bRec.active === true),
+            });
+          }
+        }
+      }
+    }
+    return { windows, blocks, hasEmbeddedLayers, focusedBlockIds };
+  }
+
+  protected async rawListSessionLayoutFor(
     host: string | null,
     sessionId: string,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
     if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
     try {
-      const winRes = await this.opts.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
+      const winRes = await this.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
         signal: options.signal,
       }).catch((error) => {
         if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (behavior.listingState) behavior.listingState.ok = false;
         if (host !== null && behavior.throwOnRemoteError) throw error;
         return { stdout: "", stderr: "" };
       });
-      const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = parseWindowsAndEmbeddedBlocks(
+      const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = this.parseWindowsAndEmbeddedBlocks(
         host,
         sessionId,
         winRes.stdout,
@@ -421,7 +439,7 @@ export class RexSnapshotStore {
         return { windows, blocks };
       }
 
-      const blkRes = await this.opts.runServerFor(host, ["block", "ls", "-s", sessionId, "--json"], {
+      const blkRes = await this.runServerFor(host, ["block", "ls", "-s", sessionId, "--json"], {
         signal: options.signal,
       });
       const parsed = parseJsonSafe(blkRes.stdout);
@@ -455,6 +473,7 @@ export class RexSnapshotStore {
       return { windows, blocks: fallbackBlocks };
     } catch (error) {
       if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null && behavior.throwOnRemoteError) throw error;
       if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
         return { windows: [], blocks: [] };
@@ -463,16 +482,16 @@ export class RexSnapshotStore {
     }
   }
 
-  async rawListWindowsFor(host: string | null, options: RequestOptions): Promise<RawRexWindow[]> {
+  protected async rawListWindowsFor(host: string | null, options: RequestOptions): Promise<RawRexWindow[]> {
     const sessions = await this.rawListSessionsFor(host, options);
     const out: RawRexWindow[] = [];
     for (const session of sessions) {
       if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
       try {
-        const { stdout } = await this.opts.runServerFor(host, ["window", "ls", "-s", session.id, "--json"], {
+        const { stdout } = await this.runServerFor(host, ["window", "ls", "-s", session.id, "--json"], {
           signal: options.signal,
         });
-        out.push(...parseWindowsAndEmbeddedBlocks(host, session.id, stdout).windows);
+        out.push(...this.parseWindowsAndEmbeddedBlocks(host, session.id, stdout).windows);
       } catch (error) {
         if (error instanceof BackendError && error.code === "aborted") throw error;
         if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
@@ -481,7 +500,7 @@ export class RexSnapshotStore {
     return out;
   }
 
-  async rawListBlocksFor(
+  protected async rawListBlocksFor(
     host: string | null,
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean } = {},

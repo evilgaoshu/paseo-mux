@@ -6,6 +6,7 @@ import { BackendError } from "../server/backend/types.js";
 import type { TurnEvidence } from "../server/harness/types.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 /**
  * Stop while `agent.prompt` came back uncertain: Paseo does not know whether the agent took the prompt. The backend's status
@@ -35,13 +36,13 @@ async function setup(mode: TurnEvidence) {
   let stall: BackendError | null = null;
   const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
-    request: async (method, params) => {
+    request: mockBackendRequest(async (method, params) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
         foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
       sent.push({ method, params });
       if (method === "agent.prompt" && stall) { const error = stall; stall = null; throw error; }
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
   });

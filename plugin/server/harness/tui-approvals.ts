@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { AgentInfoSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "../backend/protocol.js";
+import { hashGuardedScreen } from "../backend/guarded-write.js";
+import {
+  AgentInfoSchema,
+  GuardedSendKeysResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+  type GuardedSendKeysResult,
+} from "../backend/protocol.js";
 import type {
   ApprovalContext,
   ApprovalSnapshot,
@@ -239,9 +246,9 @@ export function isOneTimeAllowOption(option: string | null): boolean {
 export interface TuiApprovalOptions {
   /** Human-readable harness label shown as the permission card's tool name/title prefix. */
   readonly label: string;
-  /** Key(s) sent via `pane.send_keys` when the user clicks Allow. Defaults to `["enter"]`. */
+  /** Key(s) sent via `pane.guarded_send_keys` when the user clicks Allow. Defaults to `["enter"]`. */
   readonly approveKeys?: readonly string[];
-  /** Key(s) sent via `pane.send_keys` when the user clicks Deny. Defaults to `["esc"]`. */
+  /** Key(s) sent via `pane.guarded_send_keys` when the user clicks Deny. Defaults to `["esc"]`. */
   readonly denyKeys?: readonly string[];
 }
 
@@ -442,9 +449,11 @@ export function createTuiApprovalSupport(
       }
 
       // Live pre-write safety check #3: the dialog on screen must be the one the card showed.
+      let liveScreenText: string;
       let live: ParsedDialog;
       try {
-        live = parseDialog(await readVisibleScreen(ctx, paneId, signal), options.label);
+        liveScreenText = await readVisibleScreen(ctx, paneId, signal);
+        live = parseDialog(liveScreenText, options.label);
       } catch (error) {
         return {
           type: "rejected",
@@ -476,12 +485,58 @@ export function createTuiApprovalSupport(
       }
 
       const keys = decision.type === "allow" ? approveKeys : denyKeys;
+      const expectedScreenHash = hashGuardedScreen(liveScreenText);
+      let writeResult: GuardedSendKeysResult;
       try {
-        await ctx.pane.request("pane.send_keys", { pane_id: paneId, keys }, { signal });
+        const raw = await ctx.pane.request(
+          "pane.guarded_send_keys",
+          {
+            pane_id: paneId,
+            keys,
+            expected_screen_hash: expectedScreenHash,
+            expected_pid: target.pid,
+            screen: { source: "visible", strip_ansi: true },
+          },
+          { signal },
+        );
+        const parsed = GuardedSendKeysResultSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            type: "uncertain",
+            message: "Unexpected pane.guarded_send_keys reply.",
+          };
+        }
+        writeResult = parsed.data;
       } catch (error) {
         return {
           type: "uncertain",
           message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (writeResult.type === "rejected") {
+        if (writeResult.code === "screen_changed") {
+          state.active = null;
+          return {
+            type: "rejected",
+            code: "dialog_changed",
+            mode: writeResult.mode,
+            message: "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.",
+          };
+        }
+        if (writeResult.code === "process_changed") {
+          state.active = null;
+          return {
+            type: "rejected",
+            code: "identity_mismatch",
+            mode: writeResult.mode,
+            message: writeResult.message || "The foreground process in the terminal changed.",
+          };
+        }
+        return {
+          type: "rejected",
+          code: "unavailable",
+          mode: writeResult.mode,
+          message: writeResult.message || "Could not verify the terminal before sending key.",
         };
       }
 
@@ -500,7 +555,7 @@ export function createTuiApprovalSupport(
       state.lastResolvedKey = live.key;
       state.lastResolvedFingerprint = live.fingerprint;
       state.active = null;
-      return { type: "resolved", outcome };
+      return { type: "resolved", outcome, mode: writeResult.mode };
     },
   };
 }

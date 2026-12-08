@@ -1,18 +1,7 @@
-import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BackendError } from "../backend/types.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
-import { isValidRexBlockId, isValidRexHost, isValidRexWindowId } from "./ids.js";
-
-export interface RexStatusInfo {
-  installed: boolean;
-  running: boolean;
-  version: string | null;
-  sessions: number;
-  blocks: number;
-  diagnostic?: string;
-}
+import { isValidRexHost } from "./ids.js";
 
 export interface RawRexSession {
   host: string | null;
@@ -50,19 +39,13 @@ export interface HostSnapshot {
   fetchedAt: number;
 }
 
-export interface RexProgramStatus {
+interface RexProgramStatus {
   app?: string | null;
   state?: string | null;
   kind?: string | null;
   title?: string | null;
   msg?: string | null;
   progress?: number | null;
-}
-
-export interface RexPendingLaunch {
-  name: string;
-  kind: string;
-  startedAt: number;
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
@@ -167,31 +150,42 @@ export function mapRexProgramStatus(status: RexProgramStatus | null | undefined)
   return "unknown";
 }
 
-export function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-export function mapAgentExecutable(kind: string, extraArgs: readonly string[]): string[] {
-  const k = kind.trim().toLowerCase();
-  switch (k) {
-    case "claude":
-    case "claude-code":
-      return ["claude", ...extraArgs];
-    case "codex":
-      return ["codex", ...extraArgs];
-    case "agy":
-    case "antigravity":
-    case "antigravity-cli":
-      return ["agy", ...extraArgs];
-    case "pi":
-      return ["pi", ...extraArgs];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported Rex agent kind: ${kind}`);
-  }
+/** Translate the backend key names to Superlogical Rex `send-key` syntax. */
+export function mapRexKeyName(key: string): string {
+  const raw = key.trim();
+  if (!raw) return raw;
+  const lower = raw.toLowerCase();
+  const parts = lower.split("+");
+  const mapped = parts.map((part, idx) => {
+    const isModifier = idx < parts.length - 1;
+    if (isModifier) {
+      if (part === "control" || part === "ctl") return "ctrl";
+      if (part === "option" || part === "meta") return "alt";
+      return part;
+    }
+    switch (part) {
+      case "esc":
+        return "escape";
+      case "return":
+      case "cr":
+        return "enter";
+      case "pgup":
+      case "page_up":
+        return "pageup";
+      case "pgdn":
+      case "page_down":
+        return "pagedown";
+      case "del":
+        return "delete";
+      case "bs":
+        return "backspace";
+      case "btab":
+        return "shift+tab";
+      default:
+        return part;
+    }
+  });
+  return mapped.join("+");
 }
 
 export function parseProgramStatusPayload(raw: unknown): RexProgramStatus | null {
@@ -301,17 +295,6 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
   };
 }
 
-export async function defaultReadProcArgv(pid: number): Promise<string[] | null> {
-  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const raw = await readFile(`/proc/${pid}/cmdline`);
-    const parts = raw.toString("utf8").split("\0").filter((s) => s.length > 0);
-    return parts.length > 0 ? parts : null;
-  } catch {
-    return null;
-  }
-}
-
 export function emptyHostSnapshot(host: string | null): HostSnapshot {
   return {
     host,
@@ -323,75 +306,4 @@ export function emptyHostSnapshot(host: string | null): HostSnapshot {
     processByPaneId: new Map(),
     fetchedAt: 0,
   };
-}
-
-export function parseWindowsAndEmbeddedBlocks(
-  host: string | null,
-  sessionId: string,
-  stdout: string,
-): { windows: RawRexWindow[]; blocks: RawRexBlock[]; hasEmbeddedLayers: boolean; focusedBlockIds: Set<string> } {
-  const parsed = parseJsonSafe(stdout);
-  const root = asRecord(parsed);
-  const activeWindowId = asString(root?.active_window_id) ?? null;
-  const list = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(root?.windows)
-      ? (root.windows as unknown[])
-      : [];
-  const windows: RawRexWindow[] = [];
-  const blocks: RawRexBlock[] = [];
-  const seenBlockIds = new Set<string>();
-  const focusedBlockIds = new Set<string>();
-  let hasEmbeddedLayers = false;
-
-  for (let i = 0; i < list.length; i++) {
-    const rec = asRecord(list[i]);
-    if (!rec) continue;
-    const rawId = asString(rec.window_id) ?? asString(rec.id);
-    if (!rawId) continue;
-    const id = rawId.startsWith("window:") ? rawId : `window:${rawId}`;
-    if (!isValidRexWindowId(id)) continue;
-    const focusedBlock = asString(rec.focused_block_id);
-    if (focusedBlock && (!activeWindowId || id === activeWindowId)) {
-      focusedBlockIds.add(focusedBlock);
-    }
-    windows.push({
-      host,
-      id,
-      sessionId,
-      label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "",
-      index: asNumber(rec.index) ?? i,
-      active: activeWindowId ? id === activeWindowId : (rec.active === true || rec.focused === true),
-    });
-
-    if (Array.isArray(rec.layers)) {
-      hasEmbeddedLayers = true;
-      let blockIdx = 0;
-      for (const layer of rec.layers) {
-        const layerRec = asRecord(layer);
-        const layerBlocks = Array.isArray(layerRec?.blocks) ? (layerRec.blocks as unknown[]) : [];
-        for (const item of layerBlocks) {
-          const bRec = asRecord(item);
-          if (!bRec) continue;
-          const creator = asString(bRec.creator_name) ?? asString(bRec.creator);
-          if (creator && creator !== "com.superlogical.terminal") continue;
-          const rawBlockId = asString(bRec.block_id) ?? asString(bRec.id);
-          if (!rawBlockId) continue;
-          const blockId = rawBlockId.startsWith("block:") ? rawBlockId : `block:${rawBlockId}`;
-          if (!isValidRexBlockId(blockId) || seenBlockIds.has(blockId)) continue;
-          seenBlockIds.add(blockId);
-          blocks.push({
-            host,
-            id: blockId,
-            sessionId,
-            windowId: id,
-            label: asString(bRec.label)?.trim() ?? asString(bRec.title)?.trim() ?? "",
-            index: asNumber(bRec.index) ?? blockIdx++,
-            focused: focusedBlockIds.size > 0 ? focusedBlockIds.has(blockId) : (bRec.focused === true || bRec.active === true),
-          });
-        }
-      }
-    }
-  }
-  return { windows, blocks, hasEmbeddedLayers, focusedBlockIds };
 }

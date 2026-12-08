@@ -1,0 +1,163 @@
+import { isAbsolute, normalize } from "node:path";
+import { getDefaultAgentProbes, type AgentPidSessionContext, type AgentProbeTable } from "./agent-probes.js";
+import type { AgentSessionInfo, AgentSessionRef, PaneProcessInfo } from "./protocol.js";
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,255}$/;
+const NODE_ARGV0 = new Set(["node", "nodejs"]);
+const argvBaseName = (value: string) => value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
+
+/** Validate a session ID token (no path traversal, no leading flags, 4..256 safe characters). */
+export function sanitizeSessionId(value: string | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!SAFE_SESSION_ID_RE.test(trimmed) || trimmed.includes("..")) return null;
+  return trimmed;
+}
+
+/** Validate and normalize an absolute session file path (rejecting NUL bytes, >4096 chars, or `..` segments). */
+export function sanitizeSessionPath(value: string | undefined): string | null {
+  if (!value || value.length > 4096 || value.includes("\0")) return null;
+  const trimmed = value.trim();
+  if (!isAbsolute(trimmed) || trimmed.split(/[\\/]/).includes("..")) return null;
+  return normalize(trimmed);
+}
+
+function flagValue(argv: readonly string[], names: readonly string[]): string | undefined {
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === "--") break;
+    for (const name of names) {
+      if (token === name && i + 1 < argv.length) {
+        return argv[i + 1];
+      }
+      if (name.startsWith("--") && token.startsWith(`${name}=`)) {
+        return token.slice(name.length + 1);
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extract a sanitized `AgentSessionRef` from a running agent's CLI `argv` (e.g. `agy --conversation <id>`,
+ * `claude --resume <id>`, `codex resume <id>`, `pi --session <path|id>`).
+ */
+export function extractSessionRefFromArgv(
+  agentKind: string,
+  argv: readonly string[] | null | undefined,
+): AgentSessionRef | null {
+  if (!argv || argv.length < 2) return null;
+
+  switch (agentKind) {
+    case "agy": {
+      const val = sanitizeSessionId(flagValue(argv, ["--conversation", "--resume", "-r"]));
+      return val ? { kind: "id", value: val } : null;
+    }
+    case "claude": {
+      const val = sanitizeSessionId(flagValue(argv, ["--resume", "-r", "--session-id"]));
+      return val ? { kind: "id", value: val } : null;
+    }
+    case "codex": {
+      const flagVal = sanitizeSessionId(flagValue(argv, ["--resume", "--session"]));
+      if (flagVal) return { kind: "id", value: flagVal };
+      // `node .../codex.js resume <id>` (npm install): the first positional is the script, not the subcommand.
+      let skipScript = NODE_ARGV0.has(argvBaseName(argv[0] ?? ""));
+      for (let i = 1; i < argv.length - 1; i++) {
+        const token = argv[i]!;
+        if (token.startsWith("-")) continue;
+        if (skipScript) {
+          skipScript = false;
+          continue;
+        }
+        if (token === "resume") {
+          const id = sanitizeSessionId(argv[i + 1]);
+          return id ? { kind: "id", value: id } : null;
+        }
+        break;
+      }
+      return null;
+    }
+    case "pi": {
+      const raw = flagValue(argv, ["--session", "-s"]);
+      if (!raw) return null;
+      const abs = sanitizeSessionPath(raw);
+      if (abs) return { kind: "path", value: abs };
+      const id = sanitizeSessionId(raw);
+      return id ? { kind: "id", value: id } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+export interface LayeredSessionRefOptions {
+  agentKind: string;
+  /** Backend prefix for argv-extracted refs (e.g. `"hc"`, `"rex"`, `"tmux"`). */
+  argvSourcePrefix: string;
+  /** Backend prefix for PID-resolved refs (e.g. `"herdr-core"`, `"rex"`, `"tmux"`). Defaults to `argvSourcePrefix`. */
+  pidSourcePrefix?: string;
+  /** True when the pane runs on the local host (enables Layer 1 hook + Layer 3 PID probes). */
+  isLocal: boolean;
+  /** Layer 1 (local only): hook reader callback. */
+  readHook?: () => Promise<AgentSessionInfo | null>;
+  /** Layer 2: foreground argv inspected for resume/session flags. */
+  foregroundArgv?: readonly string[] | null;
+  /** Layer 3 (local only): explicit foreground PID (takes precedence over `proc` PID strategy). */
+  pid?: number | null;
+  /** Layer 3 (local only): pane process info used with `probes.resolvePidForKind` when `pid` is omitted. */
+  proc?: PaneProcessInfo;
+  /** Host context forwarded to injected PID session readers. */
+  pidContext?: AgentPidSessionContext;
+  /** Probe table supplying PID session readers; defaults to `getDefaultAgentProbes()`. */
+  probes?: AgentProbeTable;
+  /** Layer 4: optional backend-specific fallback (e.g. persisted `terminals.json` or OSC 7577 `program_resume_records`). */
+  readFallback?: () => Promise<AgentSessionInfo | null>;
+  /** When true, skip `readFallback` on remote panes (`!isLocal`). Default: `false`. */
+  fallbackLocalOnly?: boolean;
+}
+
+/**
+ * Resolve `AgentSessionInfo | null` via the standard ordered 4-layer chain:
+ *  1. Hook file (local only)
+ *  2. Foreground CLI argv resume/session flags
+ *  3. Injected native PID session reader from `AgentProbeTable` (local only)
+ *  4. Optional backend-specific fallback (e.g. persisted resume records)
+ */
+export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): Promise<AgentSessionInfo | null> {
+  if (opts.isLocal && opts.readHook) {
+    const fromHook = await opts.readHook();
+    if (fromHook) return fromHook;
+  }
+
+  const fromArgv = extractSessionRefFromArgv(opts.agentKind, opts.foregroundArgv);
+  if (fromArgv) {
+    return { source: `${opts.argvSourcePrefix}:${opts.agentKind}`, agent: opts.agentKind, ...fromArgv };
+  }
+
+  if (opts.isLocal) {
+    const probes = opts.probes ?? getDefaultAgentProbes();
+    const targetPid =
+      typeof opts.pid === "number"
+        ? opts.pid
+        : opts.proc
+          ? probes.resolvePidForKind(opts.agentKind, opts.proc)
+          : null;
+    if (targetPid !== null && probes.hasPidSessionReader(opts.agentKind)) {
+      const pidSessionId = await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext);
+      if (pidSessionId) {
+        const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
+        return {
+          source: `${pidPrefix}:${opts.agentKind}-pid`,
+          agent: opts.agentKind,
+          kind: "id",
+          value: pidSessionId,
+        };
+      }
+    }
+  }
+
+  if (opts.readFallback && (opts.isLocal || !opts.fallbackLocalOnly)) {
+    return opts.readFallback();
+  }
+  return null;
+}

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { createTuiApprovalSupport, isOneTimeAllowOption, parseDialog } from "../server/harness/tui-approvals.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -9,6 +10,7 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
   return {
@@ -69,9 +71,15 @@ describe("createTuiApprovalSupport", () => {
           process_info: { pane_id: "hc:t6", foreground_process_group_id: livePid, tty: "/dev/pts/5", foreground_processes: [{ pid: livePid, name: "claude" }] },
         };
       }
-      if (method === "pane.send_keys") {
+      if (method === "pane.guarded_send_keys") {
+        if (typeof params.expected_pid === "number" && params.expected_pid !== livePid) {
+          return { type: "rejected", mode: "best-effort", code: "process_changed", message: "PID changed" };
+        }
+        if (params.expected_screen_hash !== hashGuardedScreen(screenText)) {
+          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+        }
         sentKeys.push({ pane_id: String(params.pane_id), keys: params.keys as string[] });
-        return { ok: true };
+        return { type: "ok", mode: "best-effort" };
       }
       return {};
     });
@@ -80,7 +88,7 @@ describe("createTuiApprovalSupport", () => {
     const pane: PaneObservation = {
       terminalId: "hc:t6",
       paneId: () => "hc:t6",
-      request,
+      request: mockBackendRequest(request),
       signal: controller.signal,
     };
     const target: ConfigTarget = {
@@ -107,7 +115,7 @@ describe("createTuiApprovalSupport", () => {
 
     // 2. Allow -> verifies live blocked + PID match, sends ["enter"]
     const allowRes = await support.resolveApproval!(target, pending1.id, { type: "allow" }, controller.signal, ctx());
-    expect(allowRes).toMatchObject({ type: "resolved", outcome: { id: pending1.id, outcome: "approved", source: "paseo" } });
+    expect(allowRes).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { id: pending1.id, outcome: "approved", source: "paseo" } });
     expect(sentKeys).toEqual([{ pane_id: "hc:t6", keys: ["enter"] }]);
 
     // 3. Immediate poll before TUI redraws does NOT re-emit the exact same already-resolved dialog
@@ -121,7 +129,7 @@ describe("createTuiApprovalSupport", () => {
     const pending2 = snap2 !== "unsupported" ? snap2.pending[0]! : null;
     expect(pending2!.id).not.toBe(pending1.id);
     const denyRes = await support.resolveApproval!(target, pending2!.id, { type: "deny" }, controller.signal, ctx());
-    expect(denyRes).toMatchObject({ type: "resolved", outcome: { id: pending2!.id, outcome: "denied", source: "paseo" } });
+    expect(denyRes).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { id: pending2!.id, outcome: "denied", source: "paseo" } });
     expect(sentKeys).toEqual([
       { pane_id: "hc:t6", keys: ["enter"] },
       { pane_id: "hc:t6", keys: ["esc"] },
@@ -165,14 +173,14 @@ describe("createTuiApprovalSupport", () => {
     const pane: PaneObservation = {
       terminalId: "hc:t11",
       paneId: () => "hc:t11",
-      request: async (method) => {
+      request: mockBackendRequest(async (method) => {
         if (method === "pane.read") {
           const text = frames[Math.min(frameIndex, frames.length - 1)]!;
           frameIndex += 1;
           return { type: "pane_read", read: { pane_id: "hc:t11", text } };
         }
         return {};
-      },
+      }),
       signal: controller.signal,
     };
     const target: ConfigTarget = { pid: 893877, ref: { kind: "id", value: "pending:hc:t11" }, instanceId: "893877@1" };
@@ -203,18 +211,21 @@ describe("createTuiApprovalSupport", () => {
       const pane: PaneObservation = {
         terminalId: "hc:t9",
         paneId: () => "hc:t9",
-        request: async (method: string, params: Record<string, unknown> = {}) => {
+        request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
           if (method === "agent.get") return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9", agent_status: state.status }) };
           if (method === "pane.process_info") {
             return { type: "pane_process_info", process_info: { pane_id: "hc:t9", foreground_process_group_id: PID, tty: "/dev/pts/9", foreground_processes: [{ pid: PID, name: "claude" }] } };
           }
-          if (method === "pane.send_keys") {
+          if (method === "pane.guarded_send_keys") {
+            if (params.expected_screen_hash !== hashGuardedScreen(state.screen)) {
+              return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+            }
             sentKeys.push(params.keys as string[]);
-            return { ok: true };
+            return { type: "ok", mode: "best-effort" };
           }
           return {};
-        },
+        }),
         signal: controller.signal,
       };
       const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };
@@ -395,8 +406,74 @@ describe("createTuiApprovalSupport", () => {
       ].join("\n");
       const h = harness(screen);
       const [card] = await h.snap();
-      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "approved" } });
       expect(h.sentKeys).toEqual([["enter"]]);
+    });
+
+    it("rejects Allow without sending keys when the screen mutates between pane.read verification and pane.guarded_send_keys (TOCTOU)", async () => {
+      const sentKeys: string[][] = [];
+      let screen = dialog("git status");
+      let readCount = 0;
+      const controller = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: "hc:t9",
+        paneId: () => "hc:t9",
+        request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
+          if (method === "pane.read") {
+            readCount += 1;
+            const current = screen;
+            // Read #1 is snapshotApprovals; Read #2 is resolveApproval pre-check.
+            // Mutate the live screen right after Read #2 to simulate a TOCTOU swap before guarded write!
+            if (readCount === 2) {
+              screen = dialog("rm -rf /");
+            }
+            return { type: "pane_read", read: { pane_id: "hc:t9", text: current } };
+          }
+          if (method === "agent.get") {
+            return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9", agent_status: "blocked" }) };
+          }
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: { pane_id: "hc:t9", foreground_process_group_id: PID, tty: "/dev/pts/9", foreground_processes: [{ pid: PID, name: "claude" }] },
+            };
+          }
+          if (method === "pane.guarded_send_keys") {
+            if (params.expected_screen_hash !== hashGuardedScreen(screen)) {
+              return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "The terminal screen changed before keys were sent." };
+            }
+            sentKeys.push(params.keys as string[]);
+            return { type: "ok", mode: "best-effort" };
+          }
+          if (method === "pane.send_keys") {
+            sentKeys.push(params.keys as string[]);
+            return { type: "ok" };
+          }
+          return {};
+        }),
+        signal: controller.signal,
+      };
+      const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };
+      const support = createTuiApprovalSupport({ label: "Claude Code" });
+      const ctx: ApprovalContext = { pane, status: "blocked" };
+
+      const snap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+      expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+
+      const res = await support.resolveApproval!(target, card!.id, { type: "allow" }, controller.signal, ctx);
+      expect(res).toMatchObject({ type: "rejected", code: "dialog_changed", mode: "best-effort" });
+      expect(sentKeys).toEqual([]);
+    });
+
+    it("preserves PR #39 Deny double-null fail-safe behavior while still using guarded write", async () => {
+      const h = harness("⠋ Loading frame 1");
+      const [card] = await h.snap();
+      // Preview shifts (spinner redraw) while key remains null; Deny must still pass sameDialog and send ["esc"].
+      h.state.screen = "⠙ Loading frame 2";
+      const res = await h.resolve(card!.id, "deny");
+      expect(res).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "denied" } });
+      expect(h.sentKeys).toEqual([["esc"]]);
     });
   });
 
@@ -680,7 +757,7 @@ describe("createTuiApprovalSupport", () => {
     const session = new MuxHarnessSession("s-hc", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
-      request: async (method) => {
+      request: mockBackendRequest(async (method) => {
         if (method === "pane.process_info") {
           return {
             type: "pane_process_info",
@@ -688,7 +765,7 @@ describe("createTuiApprovalSupport", () => {
           };
         }
         return {};
-      },
+      }),
       subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
       emit: (e) => events.push(e),
     });

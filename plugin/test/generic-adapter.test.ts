@@ -12,6 +12,7 @@ import { isShellProcess } from "../server/shell.js";
 import { openScreenReader, promptRowId, screenRowId } from "../server/harness/generic/screen.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { processInstanceId } from "../server/harness/process-identity.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 // Process identity shells out to `ps`; every test drives it through this stub.
 vi.mock("../server/harness/process-identity.js", () => ({ processInstanceId: vi.fn() }));
@@ -35,12 +36,12 @@ beforeEach(() => {
 
 function observationOf(screen: { text: string | Error }, terminalId = "t1"): { observation: PaneObservation; calls: Array<Record<string, unknown>> } {
   const calls: Array<Record<string, unknown>> = [];
-  const request: BackendRequestFn = async (method, params) => {
+  const request: BackendRequestFn = mockBackendRequest(async (method, params) => {
     calls.push(params ?? {});
     if (method === "agent.prompt") return { type: "agent_prompted", agent: agentOf({ terminal_id: terminalId }) };
     if (screen.text instanceof Error) throw screen.text;
     return { type: "pane_read", read: { pane_id: "pane-1", text: screen.text } };
-  };
+  });
   return { observation: { terminalId, paneId: () => "pane-1", request, signal: new AbortController().signal }, calls };
 }
 const screenItem = (snapshot: TranscriptSnapshot) => snapshot.items.find((item) => item.id.endsWith(":screen"));
@@ -80,7 +81,7 @@ describe("generic screen reader", () => {
     const failed = await reader.snapshot();
     expect(failed.items).toEqual(good.items);
     expect(failed.extendsPrevious(good)).toBe(true);
-    const garbage = openScreenReader({ ...observation, request: async () => ({ type: "nope" }) });
+    const garbage = openScreenReader({ ...observation, request: mockBackendRequest(async () => ({ type: "nope" })) });
     expect((await garbage.snapshot()).items).toEqual([]); // nothing good yet: an empty timeline, not a throw
   });
 
@@ -225,7 +226,7 @@ async function world(options: WorldOptions = {}) {
   const state = { process: options.process ?? procOf("grok"), screen: "initial screen" as string | Error, promptError: null as Error | null };
   const log: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const events: ProviderEvent[] = [];
-  const request: BackendRequestFn = async (method, params) => {
+  const request: BackendRequestFn = mockBackendRequest(async (method, params) => {
     log.push({ method, params });
     if (method === "pane.process_info") return { type: "pane_process_info", process_info: structuredClone(state.process) };
     if (method === "pane.read") {
@@ -237,7 +238,7 @@ async function world(options: WorldOptions = {}) {
       return { type: "agent_prompted", agent: structuredClone(agent) };
     }
     return { type: "ok" };
-  };
+  });
   const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)], request,
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
