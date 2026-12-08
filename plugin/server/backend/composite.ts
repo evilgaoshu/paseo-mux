@@ -1,9 +1,10 @@
-import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } from "./pane-backend.js";
+import type { BackendCapabilities, BackendMethod, BackendParams, BackendRequestFn, BackendResults, GuardedWriteCapability } from "./pane-backend.js";
 import type { BackendSubscription, ReconnectOptions, RequestOptions, SubscriptionDescriptor } from "./types.js";
 import {
   AgentListResultSchema,
   IntegrationListResultSchema,
   PaneListResultSchema,
+  PaneProcessIdentityResultSchema,
   PaneProcessInfoResultSchema,
   PingResultSchema,
   TabListResultSchema,
@@ -25,6 +26,7 @@ import { mergeSubscriptions } from "./observer.js";
  * Common structural client contract implemented by `HerdrCoreClient`, `RexClient`, and `TmuxClient`.
  */
 export interface PaneBackendClient {
+  capabilities?(paneId?: string): BackendCapabilities;
   request: BackendRequestFn;
   ping(options?: RequestOptions): Promise<PingResult>;
   integrationList(options?: RequestOptions): Promise<IntegrationListResult>;
@@ -98,8 +100,10 @@ function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo
 const PROC_PROBE_TIMEOUT_MS = 1500;
 
 interface ProcessIdentity {
+  remote: boolean;
   host: string | null;
   pid: number;
+  instanceId: string | null;
   tty: string | null;
 }
 
@@ -108,30 +112,50 @@ async function probeProcessIdentity(
   paneId: string,
   options?: RequestOptions,
 ): Promise<ProcessIdentity | null> {
+  const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   try {
-    const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
-    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const reply = await client.request("pane.process_identity", { pane_id: paneId, cached: true }, { signal });
+    const parsed = PaneProcessIdentityResultSchema.safeParse(reply);
+    if (parsed.success) {
+      const id = parsed.data;
+      if (!id.pid) return null;
+      return {
+        remote: id.remote,
+        host: id.host,
+        pid: id.pid,
+        instanceId: id.instanceId,
+        tty: id.tty?.trim() || null,
+      };
+    }
+  } catch {
+    // Legacy/mock clients that do not implement `pane.process_identity` fall back to `pane.process_info`.
+  }
+  try {
     const reply = await client.request("pane.process_info", { pane_id: paneId, cached: true }, { signal });
     const info: PaneProcessInfo = PaneProcessInfoResultSchema.parse(reply).process_info;
     const pid = info.foreground_process_group_id ?? info.shell_pid;
     if (!pid) return null;
+    const host = remoteHostOf(paneId);
     const tty = info.tty?.trim() || null;
-    return { host: remoteHostOf(paneId), pid, tty };
+    return { remote: host !== null, host, pid, instanceId: null, tty };
   } catch {
     return null;
   }
 }
 
 function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
+  if (a.remote !== b.remote) return false;
   if (a.host !== b.host) return false;
   if (a.pid !== b.pid) return false;
+  if (a.instanceId !== null && b.instanceId !== null && a.instanceId !== b.instanceId) return false;
   return a.tty !== null && b.tty !== null && a.tty === b.tty;
 }
 
 /**
  * Merge panes/agents across backends in priority order (`herdr-core` > `rex` > `tmux`),
- * deduplicating items whose live process (`host + pid + non-null tty`) is already owned
- * by a higher-priority backend.
+ * deduplicating items whose live process (`remote + host + pid + instanceId + non-null tty`)
+ * is already owned by a higher-priority backend.
  */
 async function mergeDeduplicatedItems<T extends { pane_id: string }>(
   groups: ReadonlyArray<{ client: PaneBackendClient; items: readonly T[] }>,
@@ -186,6 +210,7 @@ export interface CompositeBackendClient extends PaneBackendClient {
   readonly herdrCoreEnabled: boolean;
   readonly rexEnabled: boolean;
   readonly tmuxEnabled: boolean;
+  capabilities(paneId?: string): BackendCapabilities;
   checkHealth(options?: HealthCheckOptions): Promise<BackendsHealth>;
 }
 
@@ -204,6 +229,26 @@ function isListMethod(method: BackendMethod): method is ListMethod {
 }
 
 type BackendSlot = "herdr-core" | "rex" | "tmux";
+
+const NONE_CAPABILITIES: BackendCapabilities = {
+  closePane: false,
+  processIdentity: { local: false, remote: false },
+  guardedWrite: "none",
+};
+
+const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
+  none: 0,
+  "best-effort": 1,
+  atomic: 2,
+};
+
+function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
+  return {
+    closePane: slot === "rex",
+    processIdentity: { local: true, remote: false },
+    guardedWrite: "best-effort",
+  };
+}
 
 /**
  * Multi-backend composite client running **herdr-core + Rex + tmux simultaneously** under
@@ -239,6 +284,37 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     }
     return client;
   };
+
+  function capabilities(paneId?: string): BackendCapabilities {
+    const resolveClientCaps = (slot: BackendSlot, client: PaneBackendClient | null): BackendCapabilities => {
+      if (!client) return NONE_CAPABILITIES;
+      return client.capabilities ? client.capabilities(paneId) : defaultCapabilitiesForSlot(slot);
+    };
+    if (paneId) {
+      if (isHerdrCoreBackendId(paneId)) return resolveClientCaps("herdr-core", herdrCore);
+      if (isRexBackendId(paneId)) return resolveClientCaps("rex", rex);
+      if (isTmuxBackendId(paneId)) return resolveClientCaps("tmux", tmux);
+      const first = enabledBackends()[0];
+      return first ? resolveClientCaps(first.kind, first.client) : NONE_CAPABILITIES;
+    }
+    const enabled = enabledBackends();
+    if (enabled.length === 0) return NONE_CAPABILITIES;
+    const all = enabled.map((entry) => resolveClientCaps(entry.kind, entry.client));
+    let guardedWrite: GuardedWriteCapability = "none";
+    for (const caps of all) {
+      if (GUARDED_WRITE_RANK[caps.guardedWrite] > GUARDED_WRITE_RANK[guardedWrite]) {
+        guardedWrite = caps.guardedWrite;
+      }
+    }
+    return {
+      closePane: all.some((c) => c.closePane),
+      processIdentity: {
+        local: all.some((c) => c.processIdentity.local),
+        remote: all.some((c) => c.processIdentity.remote),
+      },
+      guardedWrite,
+    };
+  }
 
   async function requestList<M extends ListMethod>(
     method: M,
@@ -600,6 +676,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     herdrCoreEnabled,
     rexEnabled,
     tmuxEnabled,
+    capabilities,
     request,
     ping,
     integrationList,

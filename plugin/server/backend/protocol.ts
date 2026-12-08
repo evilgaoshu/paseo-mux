@@ -162,6 +162,18 @@ export const PaneProcessInfoResultSchema = z.object({
 });
 export type PaneProcessInfoResult = z.infer<typeof PaneProcessInfoResultSchema>;
 
+export const PaneProcessIdentityResultSchema = z.object({
+  type: z.literal("pane_process_identity"),
+  supported: z.boolean(),
+  remote: z.boolean(),
+  host: z.string().nullable(),
+  pid: z.number().int().nonnegative().nullable(),
+  instanceId: z.string().nullable(),
+  tty: z.string().nullable(),
+  reason: z.string().optional(),
+});
+export type PaneProcessIdentityResult = z.infer<typeof PaneProcessIdentityResultSchema>;
+
 /* ---- create-path (launch) responses; only the fields the launcher needs ---- */
 
 const createdPaneSchema = z.object({
