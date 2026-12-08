@@ -680,7 +680,9 @@ export class MuxHarnessSession {
       return null;
     }
     const previous = binding.occupant;
-    if (previous && (previous.pid !== pid || previous.tty !== (process.tty ?? null))) {
+    const nextTty = process.tty?.trim() || null;
+    const ttyChanged = previous !== undefined && previous.tty !== null && nextTty !== null && previous.tty !== nextTty;
+    if (previous && (previous.pid !== pid || ttyChanged)) {
       if (stale()) return this.committed;
       this.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
       return null;
@@ -693,7 +695,8 @@ export class MuxHarnessSession {
       this.freeze("The bound agent was replaced", "The process-local input identity changed; no input will be sent to the replacement.");
       return null;
     }
-    const committed = this.commitValidated(agent, process, { pid, tty: process.tty ?? null, instanceId: identity.instanceId }, seq);
+    const resolvedTty = nextTty ?? previous?.tty ?? null;
+    const committed = this.commitValidated(agent, process, { pid, tty: resolvedTty, instanceId: identity.instanceId }, seq);
     if (committed && identity.degraded && !this.degradedNoticeEmitted) {
       this.degradedNoticeEmitted = true;
       this.emit({
