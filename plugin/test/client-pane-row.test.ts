@@ -168,6 +168,7 @@ async function renderPaneRow(opts: {
 } = {}) {
   const item = opts.item ?? makeItem();
   const compact = opts.compact ?? true;
+  // biome-ignore lint/correctness/useHookAtTopLevel: the test renders PaneRow by calling it as a plain function, outside React.
   const styles = useStyles(THEME, compact);
   const computed = rowTexts(item, agentLabel(item.agent), NOW, { compact, grouped: true });
   // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves pane-row.tsx at runtime.
