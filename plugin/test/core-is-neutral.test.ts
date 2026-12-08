@@ -1,7 +1,8 @@
 import { registerSocketRpcs } from "./support/socket-backend.js";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -266,11 +267,32 @@ describe("neutral core", () => {
       return files;
     }
 
+    // `from "x"` (import/export), `import("x")`, side-effect `import "x"`, and `require("x")`.
     const importSpecifiers = (source: string): string[] => {
       const specs: string[] = [];
-      for (const match of source.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)) {
+      for (const match of source.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*|^\s*import\s+|\brequire\s*\(\s*)["']([^"']+)["']/gm)) {
         if (match[1]) specs.push(match[1]);
       }
+      return specs;
+    };
+    expect(importSpecifiers('import "../harness/registry.js";\nexport * from "./a.js";\nconst m = require("./b.js");')).toEqual([
+      "../harness/registry.js",
+      "./a.js",
+      "./b.js",
+    ]);
+    const harnessDir = join(serverDir, "harness");
+    const resolveRelative = (from: string, spec: string): string | null => {
+      if (!spec.startsWith(".")) return null;
+      const target = join(dirname(from), spec).replace(/\.js$/, "");
+      for (const candidate of [`${target}.ts`, `${target}.tsx`, join(target, "index.ts")]) {
+        if (existsSync(candidate)) return candidate;
+      }
+      return null;
+    };
+    const specCache = new Map<string, string[]>();
+    const specsOf = async (path: string): Promise<string[]> => {
+      let specs = specCache.get(path);
+      if (!specs) specCache.set(path, (specs = importSpecifiers(await readFile(path, "utf8"))));
       return specs;
     };
 
@@ -290,6 +312,19 @@ describe("neutral core", () => {
                 `${file} must never cross-import driver "${otherDriver}" (found "${spec}")`,
               ).not.toMatch(new RegExp(`(?:^|/)${otherDriver}(?:/|$)`));
             }
+          }
+        }
+        // Transitively, too: a backend file must not reach harness/* through a neutral module (e.g. server/*.ts).
+        const seen = new Set<string>([file]);
+        const queue = [file];
+        while (queue.length > 0) {
+          const current = queue.shift()!;
+          for (const spec of await specsOf(current)) {
+            const next = resolveRelative(current, spec);
+            if (!next || seen.has(next)) continue;
+            expect(next.startsWith(`${harnessDir}/`), `${file} reaches harness/* transitively via ${current} -> "${spec}"`).toBe(false);
+            seen.add(next);
+            queue.push(next);
           }
         }
       }
