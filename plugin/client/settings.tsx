@@ -64,7 +64,7 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
         </Text>
       ) : null}
       <Text style={muted}>
-        Plugin version, backend status (herdr-core / Rex / tmux), input companion state, Paseo usage-guard status and, per agent, its pane and whether input is ready. No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
+        Plugin version, backend status (herdr-core / Rex / tmux), input companion state, Paseo usage-guard status and, per agent, its pane and input mode (companion, degraded fallback, or read-only). No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
       </Text>
       {state.status === "copied" ? <Text style={fg}>Copied to the clipboard.</Text> : null}
       {state.status === "failed" ? (
@@ -102,7 +102,7 @@ function PiCompanion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
       row = <SettingsRow label="Installed and current" hint={status.data.path} />;
       break;
     case "missing":
-      row = <SettingsAction label="Not installed" hint={`Pi agents are read-only without it. Install copies this plugin's companion into Pi's extensions folder${where}. ${reload}`} actionLabel={busy ?? "Install"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
+      row = <SettingsAction label="Not installed" hint={`Without it, Pi panes fall back to degraded backend input (no draft/dialog protection or live model switching) or stay read-only. Install copies this plugin's companion into Pi's extensions folder${where}. ${reload}`} actionLabel={busy ?? "Install"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
       break;
     case "outdated":
       row = <SettingsAction label="Outdated" hint={`Update replaces the file${where} with this plugin's version. ${reload}`} actionLabel={busy ?? "Update"} disabled={install.isPending} onPress={() => install.mutate("install")} />;

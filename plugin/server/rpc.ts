@@ -6,7 +6,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
 type PaseoApi = PluginHandlerContext["paseo"];
-import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshAgyRpc, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type InputMode, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
@@ -608,20 +608,27 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     return null;
   };
 
-  /** Read-only detection: does each harness process have its input endpoint? (one process_info per agent) */
+  const normalizeInputMode = (value: InputMode | boolean | null | undefined): InputMode | null => {
+    if (value === true) return "companion";
+    if (value === false) return "readonly";
+    if (value === "companion" || value === "degraded" || value === "readonly") return value;
+    return null;
+  };
+
+  /** Read-only detection: does each harness process have its input endpoint or degraded fallback? (one process_info per agent) */
   const readInputReady = async (
     req: BackendRequestFn,
     agents: readonly AgentInfo[],
     reconciled: Map<string, ReconciledTerminal>,
     enabled: (adapterId: string) => boolean,
-  ): Promise<Map<string, boolean | null>> =>
-    new Map(await Promise.all(agents.map(async (agent): Promise<[string, boolean | null]> => {
+  ): Promise<Map<string, InputMode | null>> =>
+    new Map(await Promise.all(agents.map(async (agent): Promise<[string, InputMode | null]> => {
       const adapter = ownerAdapter(reconciled, agent, resolver);
       if (!agent.agent || !adapter?.inputReachable || !enabled(adapter.id)) return [agent.terminal_id, null];
       try {
         const process = PaneProcessInfoResultSchema.parse(await req("pane.process_info", { pane_id: agent.pane_id, cached: true })).process_info;
         const pid = process.foreground_process_group_id;
-        return [agent.terminal_id, pid && adapter.isOccupant(process) ? await adapter.inputReachable(pid, { paneId: agent.pane_id, terminalId: agent.terminal_id }) : null];
+        return [agent.terminal_id, pid && adapter.isOccupant(process) ? normalizeInputMode(await adapter.inputReachable(pid, { paneId: agent.pane_id, terminalId: agent.terminal_id })) : null];
       } catch {
         return [agent.terminal_id, null];
       }
@@ -810,7 +817,11 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
                   : isTmux
                     ? (tmuxPath && tmuxArgs ? { command: tmuxPath, args: tmuxArgs } : null)
                     : null,
-                inputReady: inputReady.get(agent.terminal_id) ?? null,
+                inputReady: (() => {
+                  const mode = inputReady.get(agent.terminal_id) ?? null;
+                  return mode === null ? null : mode === "companion";
+                })(),
+                inputMode: inputReady.get(agent.terminal_id) ?? null,
                 canRestart: !plain && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
                 paneNumber: paneNumber.get(agent.pane_id) ?? null,
                 paneLabel: paneLabel.get(agent.pane_id) ?? null,
@@ -862,7 +873,14 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
       const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
       const inputReady = await readInputReady(active.req, listed, reconciled, enabled);
-      agents = listed.map((agent) => ({ paneId: agent.pane_id, inputReady: inputReady.get(agent.terminal_id) ?? null }));
+      agents = listed.map((agent) => {
+        const mode = inputReady.get(agent.terminal_id) ?? null;
+        return {
+          paneId: agent.pane_id,
+          inputReady: mode === null ? null : mode === "companion",
+          inputMode: mode,
+        };
+      });
     } catch (error) {
       const err = error as Error & { backends?: BackendsHealth };
       if (err?.backends) backends = err.backends;
