@@ -569,7 +569,15 @@ export class TurnTracker {
 
   private connectivityGiveUpDeadline(): number | null {
     if (this.disconnectedSince === null || !this.isActive) return null;
-    return this.disconnectedSince + this.thresholds.reconnectGiveUpMs;
+    return this.giveUpClockStart(this.disconnectedSince) + this.thresholds.reconnectGiveUpMs;
+  }
+
+  /**
+   * The give-up window covers the time the open turn spent disconnected: a turn that began during the outage (a
+   * reconcile observes `working` before it restores connectivity) is fresh evidence, not an unreconciled in-flight turn.
+   */
+  private giveUpClockStart(disconnectedSince: number): number {
+    return this.phase.kind === "active" ? Math.max(disconnectedSince, this.phase.since) : disconnectedSince;
   }
 
   /** Earliest timestamp at which an ongoing disconnect needs action (warning notice or in-flight turn give-up), or null. */
@@ -600,7 +608,7 @@ export class TurnTracker {
 
   private failDisconnectedTurnIfExpired(now: number, disconnectedSince: number): void {
     if (this.phase.kind !== "active" && this.phase.kind !== "ending") return;
-    if (now - disconnectedSince < this.thresholds.reconnectGiveUpMs) return;
+    if (now - this.giveUpClockStart(disconnectedSince) < this.thresholds.reconnectGiveUpMs) return;
     const { turnId } = this.phase;
     this.phase = { kind: "idle" };
     this.clearInterrupt();

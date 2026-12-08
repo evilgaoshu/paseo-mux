@@ -533,6 +533,32 @@ describe("TurnTracker", () => {
     expect(delayedNotice.tracker.nextConnectivityNoticeDeadline).toBeNull();
   });
 
+  it("measures the give-up window from the turn start when the turn began during an ongoing disconnect", () => {
+    const { tracker, effects, advance } = makeTracker({
+      thresholds: { connectivityNoticeDelayMs: 5_000, reconnectGiveUpMs: 60_000 },
+    });
+    tracker.observeConnectivityLost("socket closed");
+    advance(120_000);
+    tracker.tickConnectivity();
+    // A reconcile after a long outage observes `working` before it restores connectivity.
+    tracker.observeStatus("working");
+    expect(tracker.nextConnectivityNoticeDeadline).toBe(180_000);
+    tracker.tickConnectivity();
+    expect(turnEvents(effects).map((e) => e.state)).toEqual(["started"]);
+    tracker.observeConnectivityRestored();
+    expect(turnEvents(effects).map((e) => e.state)).toEqual(["started"]);
+    expect(tracker.isActive).toBe(true);
+
+    // The same turn disconnected again for the full window still fails.
+    tracker.observeConnectivityLost();
+    advance(59_999);
+    tracker.tickConnectivity();
+    expect(tracker.isActive).toBe(true);
+    advance(1);
+    tracker.tickConnectivity();
+    expect(turnEvents(effects).map((e) => e.state)).toEqual(["started", "failed"]);
+  });
+
   it("fails an active turn with a binding-loss message on binding loss", () => {
     const { tracker, effects } = makeTracker();
     tracker.observeStatus("working");
