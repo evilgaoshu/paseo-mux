@@ -45,6 +45,7 @@ class FakeHerdrCore {
   readonly calls: RpcCall[] = [];
   readonly frames: ReceivedFrame[] = [];
   readonly subSockets: Socket[] = [];
+  readonly sockets: Socket[] = [];
   private handlers = new Map<string, (params: Record<string, unknown>, socket: Socket) => unknown>();
 
   private constructor(
@@ -60,6 +61,7 @@ class FakeHerdrCore {
     const socketPath = join(dir, "default.sock");
     let fake: FakeHerdrCore;
     const server = createServer((sock) => {
+      fake.sockets.push(sock);
       let rxBuf: Buffer = Buffer.alloc(0);
       let isFramed = false;
       sock.on("error", () => {});
@@ -184,6 +186,7 @@ class FakeHerdrCore {
   }
 
   async close(): Promise<void> {
+    for (const sock of this.sockets) sock.destroy();
     for (const sock of this.subSockets) sock.destroy();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     await rm(this.dir, { recursive: true, force: true });
@@ -834,19 +837,33 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
   it("caps framed stream rxBuf, rejects oversized frame length header before buffering, and caps RPC buffer (#23 A1)", async () => {
     const rawDir = await mkdtemp(join(tmpdir(), "raw-hc-cap-"));
     const rawSocketPath = join(rawDir, "cap.sock");
-    let mode: "oversized-frame-header" | "oversized-hello" | "oversized-rpc" | "normal-rpc" = "oversized-frame-header";
+    let mode: "oversized-frame-header" | "oversized-hello" | "oversized-rpc" | "trickle-rpc" | "normal-rpc" = "oversized-frame-header";
 
     const server = createServer((sock) => {
       let rxBuf = Buffer.alloc(0);
       sock.on("error", () => {});
       sock.on("data", (chunk: Buffer) => {
         rxBuf = Buffer.concat([rxBuf, chunk]);
-        const nl = rxBuf.indexOf(0x0a);
-        if (nl === -1) return;
+        for (let nl = rxBuf.indexOf(0x0a); nl !== -1; nl = rxBuf.indexOf(0x0a)) {
         const line = rxBuf.subarray(0, nl).toString("utf8");
         rxBuf = rxBuf.subarray(nl + 1);
         const req = JSON.parse(line) as RpcCall;
-        if (req.method === "hello") {
+        if (req.method !== "hello") {
+          // RPC on an established (possibly reused) connection: answer by the request's own id.
+          if (mode === "oversized-rpc") {
+            sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { blob: "a".repeat(600) } })}\n`);
+          } else if (mode === "trickle-rpc") {
+            // An unterminated response that keeps growing across several writes must not be buffered past the cap.
+            const body = `{"jsonrpc":"2.0","id":${req.id},"result":{"blob":"${"b".repeat(600)}`;
+            for (let i = 0; i < body.length; i += 100) sock.write(body.slice(i, i + 100));
+          } else {
+            sock.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { address: "t1", cols: 80, rows: 24, state: "live" } })}\n`,
+            );
+          }
+          continue;
+        }
+        {
           if (mode === "oversized-hello") {
             // Send a giant line without newline exceeding maxBufferBytes
             sock.write("x".repeat(600));
@@ -875,18 +892,15 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
               result: { generation: 1, version: "0.1.23", framed: false, features: [] },
             }) + "\n",
           );
-          if (mode === "oversized-rpc") {
-            sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, result: { blob: "a".repeat(600) } })}\n`);
-          } else {
-            sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, result: { address: "t1", cols: 80, rows: 24, state: "live" } })}\n`);
-          }
+        }
         }
       });
     });
 
     await new Promise<void>((resolve) => server.listen(rawSocketPath, resolve));
+    let client: ReturnType<typeof createHerdrCoreClient> | undefined;
     try {
-      const client = createHerdrCoreClient({
+      client = createHerdrCoreClient({
         socketPath: rawSocketPath,
         home: tempDir,
         env: {},
@@ -904,35 +918,47 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       const ok = await client.ping();
       expect(ok.type).toBe("pong");
 
+      // 2b. An unterminated response trickling in past the cap on the reused connection also fails with
+      // hc_buffer_overflow, and the client reconnects for the next request.
+      mode = "trickle-rpc";
+      await expect(client.request("pane.read", { pane_id: "hc:t1" })).rejects.toMatchObject({
+        code: "hc_buffer_overflow",
+      });
+      mode = "normal-rpc";
+      expect((await client.ping()).type).toBe("pong");
+
       // 3. Framed paste rejects oversized 9-byte length header immediately before buffering payload
       // First call inside sendText(bracketed) is terminal.get (normal-rpc), then framed connect sees oversized header.
-      let connIndex = 0;
       const framedDir = await mkdtemp(join(tmpdir(), "raw-hc-framed-"));
       const framedSock = join(framedDir, "framed.sock");
       let framedMode: "oversized-header" | "oversized-hello" = "oversized-header";
       const framedServer = createServer((sock) => {
         let rxBuf = Buffer.alloc(0);
-        const myConn = ++connIndex;
         sock.on("error", () => {});
         sock.on("data", (chunk: Buffer) => {
           rxBuf = Buffer.concat([rxBuf, chunk]);
-          const nl = rxBuf.indexOf(0x0a);
-          if (nl === -1) return;
+          for (let nl = rxBuf.indexOf(0x0a); nl !== -1; nl = rxBuf.indexOf(0x0a)) {
           const line = rxBuf.subarray(0, nl).toString("utf8");
           rxBuf = rxBuf.subarray(nl + 1);
-          const req = JSON.parse(line) as RpcCall;
-          if (req.method === "hello" && myConn % 2 === 1) {
-            sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { generation: 1, version: "0.1.23" } }) + "\n");
+          const req = JSON.parse(line) as RpcCall & { params?: { framed?: boolean } };
+          const framedHello = req.method === "hello" && req.params?.framed === true;
+          if (req.method === "hello" && !framedHello) {
+            // Plain (persistent, reusable) RPC connection.
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { generation: 1, version: "0.1.23" } }) + "\n");
+            continue;
+          }
+          if (!framedHello) {
+            // terminal.get etc. on the RPC connection
             sock.write(
               JSON.stringify({
                 jsonrpc: "2.0",
-                id: 2,
+                id: req.id,
                 result: { address: "t1", cols: 80, rows: 24, state: "live" },
               }) + "\n",
             );
-            return;
+            continue;
           }
-          if (req.method === "hello") {
+          {
             if (framedMode === "oversized-hello") {
               sock.write("y".repeat(600));
               return;
@@ -949,12 +975,15 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
             hdr.writeUInt8(HC_FRAME_KIND.DATA, 4);
             hdr.writeUInt32LE(10 * 1024 * 1024, 5);
             sock.write(hdr);
+            return;
+          }
           }
         });
       });
       await new Promise<void>((resolve) => framedServer.listen(framedSock, resolve));
+      let framedClient: ReturnType<typeof createHerdrCoreClient> | undefined;
       try {
-        const framedClient = createHerdrCoreClient({
+        framedClient = createHerdrCoreClient({
           socketPath: framedSock,
           home: tempDir,
           env: {},
@@ -970,10 +999,13 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
           framedClient.request("pane.send_text", { pane_id: "hc:t1", text: "hi", bracketed: true }),
         ).rejects.toMatchObject({ code: "hc_buffer_overflow" });
       } finally {
+        // The RPC connection is persistent: drop it, or server.close() waits for it forever.
+        framedClient?.dispose();
         await new Promise<void>((resolve) => framedServer.close(() => resolve()));
         await rm(framedDir, { recursive: true, force: true });
       }
     } finally {
+      client?.dispose();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(rawDir, { recursive: true, force: true });
     }
