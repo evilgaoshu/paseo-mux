@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { DecisionRowData } from "../shared/decision.js";
 import {
+  COLLAPSED_OPTION_LINES,
   COLLAPSED_TITLE_LINES,
   decisionColors,
   decisionPresentation,
   formatDecisionTime,
+  isLongDecisionContent,
+  isLongDecisionOption,
   isLongDecisionTitle,
 } from "../client/decision.js";
 import { contrastRatio, derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
@@ -149,6 +152,17 @@ describe("decision presentation helpers", () => {
     expect(isLongDecisionTitle("a\nb\nc\nd\ne")).toBe(true);
     expect(isLongDecisionTitle("x".repeat(141))).toBe(true);
   });
+
+  it("detects long or multi-line decision options and combined decision content", () => {
+    expect(isLongDecisionOption(null)).toBe(false);
+    expect(isLongDecisionOption("Yes (Allow once)")).toBe(false);
+    expect(isLongDecisionOption("line1\nline2")).toBe(false);
+    expect(isLongDecisionOption("line1\nline2\nline3")).toBe(true);
+    expect(isLongDecisionOption("x".repeat(81))).toBe(true);
+    expect(isLongDecisionContent("Short title", "Short option")).toBe(false);
+    expect(isLongDecisionContent("Short title", "x".repeat(81))).toBe(true);
+    expect(isLongDecisionContent("x".repeat(141), "Short option")).toBe(true);
+  });
 });
 
 describe("DecisionRow component", () => {
@@ -286,5 +300,83 @@ describe("DecisionRow component", () => {
     const texts = collectElements(tree, (el) => el.type === "Text").map(textContent);
     expect(texts).toContain(formatDecisionTime(null, fallbackTs, NOW)!);
     expect(texts).toContain("Auto-selected default");
+  });
+
+  it("renders optionLabel and optionScope cleanly, includes them in accessibilityLabel, and stays unchanged when absent", async () => {
+    const base: DecisionRowData = {
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "Claude Code: Do you want to proceed?",
+      at: "2026-11-12T13:10:00.000Z",
+    };
+
+    const withoutOption = await renderDecisionRow(base);
+    const withoutTexts = collectElements(withoutOption, (el) => el.type === "Text").map(textContent);
+    expect(withoutTexts).not.toContain("Show more");
+    expect(String(withoutOption.props?.accessibilityLabel)).not.toContain("Allow once");
+
+    resetHooks();
+    const withBoth = await renderDecisionRow({
+      ...base,
+      optionLabel: "Yes, proceed (y)",
+      optionScope: "once",
+    });
+    const withBothTexts = collectElements(withBoth, (el) => el.type === "Text");
+    const optionNode = withBothTexts.find((el) => textContent(el) === "Yes, proceed (y) (Allow once)");
+    expect(optionNode).toBeDefined();
+    expect(optionNode!.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
+    expect(optionNode!.props?.selectable).toBe(false);
+    expect(withBothTexts.map(textContent)).not.toContain("Show more");
+    expect(String(withBoth.props?.accessibilityLabel)).toContain("Yes, proceed (y) (Allow once)");
+    // Exactly one extra Text node compared to absent optionLabel/optionScope.
+    expect(withBothTexts.length).toBe(withoutTexts.length + 1);
+
+    resetHooks();
+    const scopeOnly = await renderDecisionRow({
+      ...base,
+      outcome: "denied",
+      optionScope: "deny",
+    });
+    expect(collectElements(scopeOnly, (el) => el.type === "Text").map(textContent)).toContain("Deny");
+    expect(String(scopeOnly.props?.accessibilityLabel)).toContain("Deny");
+  });
+
+  it("collapses long option labels to COLLAPSED_OPTION_LINES and toggles full selectable content on press", async () => {
+    const longOption = "Yes, and don't ask again for `npm run build --workspace=packages/core --verbose --strict` in this repo";
+    const expectedOptionText = `${longOption} (Persistent)`;
+    const data: DecisionRowData = {
+      kind: "tool",
+      outcome: "approved",
+      source: "terminal",
+      title: "Codex: Would you like to run the following command?",
+      optionLabel: longOption,
+      optionScope: "persistent",
+      at: "2026-11-12T13:10:00.000Z",
+    };
+
+    const collapsed = await renderDecisionRow(data);
+    const collapsedTexts = collectElements(collapsed, (el) => el.type === "Text");
+    const collapsedOption = collapsedTexts.find((el) => textContent(el) === expectedOptionText)!;
+    expect(collapsedOption).toBeDefined();
+    expect(collapsedOption.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
+    expect(collapsedOption.props?.selectable).toBe(false);
+    expect(collapsedTexts.map(textContent)).toContain("Show more");
+    expect(String(collapsed.props?.accessibilityLabel)).toContain(expectedOptionText);
+
+    (collapsed.props!.onPress as () => void)();
+    const expanded = await renderDecisionRow(data);
+    const expandedTexts = collectElements(expanded, (el) => el.type === "Text");
+    const expandedOption = expandedTexts.find((el) => textContent(el) === expectedOptionText)!;
+    expect(expandedOption.props?.numberOfLines).toBeUndefined();
+    expect(expandedOption.props?.selectable).toBe(true);
+    expect(expandedTexts.map(textContent)).toContain("Show less");
+
+    (expanded.props!.onPress as () => void)();
+    const collapsedAgain = await renderDecisionRow(data);
+    const collapsedAgainOption = collectElements(collapsedAgain, (el) => el.type === "Text").find(
+      (el) => textContent(el) === expectedOptionText,
+    )!;
+    expect(collapsedAgainOption.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
   });
 });
