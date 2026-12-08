@@ -11,6 +11,9 @@
   "homepage": "https://github.com/evilgaoshu/paseo-mux#readme",
   "bugs": "https://github.com/evilgaoshu/paseo-mux/issues",
   "private": true,
+  "engines": {
+    "node": "^22.13.0 || >=24.3.0"
+  },
   "type": "module",
   "files": [
     "paseo-plugin.json",
