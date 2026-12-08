@@ -1,6 +1,9 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
+import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
+
+export type { InputMode };
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
 
@@ -306,7 +309,12 @@ export interface HarnessAdapter {
   nativeSessionKey(ref: AgentSessionRef): string;
   openTranscript(locator: TranscriptLocator): TranscriptReader;
   /** Process-local input endpoint; identity survives pane moves, not process replacement. */
-  inspectInput(target: InputTarget, signal?: AbortSignal): Promise<{ pid: number; instanceId: string }>;
+  inspectInput(target: InputTarget, signal?: AbortSignal): Promise<{
+    pid: number;
+    instanceId: string;
+    /** Present when input is running in a degraded fallback mode (e.g. without an active companion). */
+    degraded?: { title?: string; description: string };
+  }>;
   submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: PromptDeliveryContext): Promise<PromptDelivery>;
   readonly interruptKeys: readonly string[];
   /**
@@ -344,8 +352,12 @@ export interface HarnessAdapter {
   readonly quotaEmptyHint?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */
   resumeArgs?(ref: AgentSessionRef): string[];
-  /** Optional: cheap check (no round trip) that process `pid` has its input endpoint; false means it started without the companion. */
-  inputReachable?(pid: number, pane?: { paneId: string; terminalId: string }): Promise<boolean>;
+  /**
+   * Optional: cheap check (no round trip) for process `pid`'s input channel state:
+   * `"companion"` (or `true`), `"degraded"` (backend fallback without companion), `"readonly"` (or `false`), or null when
+   * this host can't tell (e.g. a remote pane).
+   */
+  inputReachable?(pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode | boolean | null>;
   /**
    * Optional: a turn Paseo submitted was aborted before the harness recorded it, and the harness may have put the prompt
    * text back into its input box. Clear it only if the box holds exactly `text`; never touch anything else. Called at most
