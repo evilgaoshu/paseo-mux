@@ -758,4 +758,53 @@ describe("TmuxClient (mocked tmux runner)", () => {
     });
     expect(byPane.get("tmux:%13")).toBeNull();
   });
+
+  it("resolves argv sessions through the macOS ps path: untruncated args, leader only, npm codex wrapper (#25 E)", async () => {
+    const psCalls: string[][] = [];
+    const psByTty: Record<string, string> = {
+      ttys001: [
+        "100 100 Ss -zsh -zsh",
+        "101 101 S+ claude claude --resume 11111111-2222-3333-4444-555555555555",
+        "102 101 S+ grep grep -r some-folder",
+      ].join("\n"),
+      ttys002: [
+        "200 200 Ss -zsh -zsh",
+        "201 201 S+ node node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js resume codex-session-9876",
+        "202 201 S+ codex /opt/homebrew/lib/node_modules/@openai/codex/vendor/codex resume codex-session-9876",
+      ].join("\n"),
+    };
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "ps-hooks"), home: dir, env: {} },
+      processDeps: {
+        platform: "darwin",
+        execFile: async (_file, args) => {
+          psCalls.push(args);
+          return { stdout: psByTty[args[args.indexOf("-t") + 1]!] ?? "" };
+        },
+      },
+      execTmux: async (args) => {
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}agents${SEP}1${SEP}2\n`, stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              [`%1`, `$0`, `dev`, `@0`, `agents`, `0`, `1`, `/repo`, `100`, `/dev/ttys001`, `claude`, `claude`].join(SEP),
+              [`%2`, `$0`, `dev`, `@0`, `agents`, `1`, `0`, `/repo`, `200`, `/dev/ttys002`, `node`, `codex`].join(SEP),
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "❯ \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    const byPane = new Map(agents.agents.map((a) => [a.pane_id, a.agent_session]));
+    expect(byPane.get("tmux:%1")).toEqual({ source: "tmux:claude", agent: "claude", kind: "id", value: "11111111-2222-3333-4444-555555555555" });
+    expect(byPane.get("tmux:%2")).toEqual({ source: "tmux:codex", agent: "codex", kind: "id", value: "codex-session-9876" });
+    // `$COLUMNS` must not be able to cut the args column (and with it a resume id) short.
+    expect(psCalls.length).toBeGreaterThan(0);
+    for (const args of psCalls) expect(args).toContain("-ww");
+  });
 });
