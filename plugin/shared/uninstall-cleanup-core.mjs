@@ -1,0 +1,636 @@
+// Shared, synchronous, fail-closed uninstall & cleanup primitives used by both:
+// 1. Server automatic uninstall cleanup (`server/uninstall-cleanup.ts`)
+// 2. CLI installer/uninstaller (`scripts/install-tmux-hooks.mjs`)
+//
+// Security invariants:
+// - Never follow or overwrite symlinks (lstat + isFile / isDirectory everywhere).
+// - Never recursively delete directories (`rmSync(..., { recursive: true })` is forbidden).
+// - Only remove known paseo-mux file patterns, then `rmdirSync` empty directories.
+// - Reject dangerous or shallow state directory paths (`/`, `$HOME`, `/tmp`, `$XDG_STATE_HOME`, etc.).
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const STATE_DIR_NAME = "paseo-mux";
+export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
+export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
+export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
+
+export const KNOWN_STATE_FILES = Object.freeze(["claude-quota.json", "agy-quota.json"]);
+
+const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
+  /^claude-quota\.json$/,
+  /^agy-quota\.json$/,
+  /^\.claude-quota-[A-Za-z0-9._-]+\.tmp$/,
+  // Orphaned atomic-write temp files from the server's quota cache writer (`server/quota.ts`).
+  /^(?:claude|agy)-quota\.json\.\d+\.[0-9a-f]+\.tmp$/,
+]);
+
+const TMUX_SESSION_PATTERNS = Object.freeze([
+  /^pane-\d+\.json$/,
+  /^pane-\d+\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
+  /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
+]);
+
+const HC_SESSION_PATTERNS = Object.freeze([
+  /^addr-[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?\.json$/,
+  /^addr-[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
+  /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
+]);
+
+const REX_SESSION_PATTERNS = Object.freeze([
+  /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/,
+  /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
+  /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
+  // Orphaned atomic-write temp files from the server's Rex hook writer (`server/rex/hooks.ts`).
+  /^\.rex-\d+-[0-9a-f]+\.tmp$/,
+]);
+
+const LEGACY_HOOK_STATE_PATTERNS = Object.freeze([
+  ...TMUX_SESSION_PATTERNS,
+  ...HC_SESSION_PATTERNS,
+  ...REX_SESSION_PATTERNS,
+]);
+
+const ATTACHMENT_PATTERNS = Object.freeze([
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpg|webp|gif)$/i,
+]);
+
+const FORBIDDEN_SYSTEM_SUBTREES = Object.freeze([
+  "/etc",
+  "/usr",
+  "/opt",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/run",
+  "/System",
+  "/Library",
+  "/Applications",
+]);
+
+const FORBIDDEN_EXACT_SYSTEM_DIRS = Object.freeze([
+  "/var",
+  "/var/tmp",
+  "/tmp",
+  "/private",
+  "/private/tmp",
+  "/private/var",
+  "/home",
+  "/Users",
+  "/root",
+]);
+
+export function expandTilde(value, home) {
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return path.join(home, value.slice(2));
+  return value;
+}
+
+export function resolveDir(configured, fallback, home) {
+  const trimmed = typeof configured === "string" ? configured.trim() : "";
+  return trimmed ? path.resolve(home, expandTilde(trimmed, home)) : fallback;
+}
+
+export function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function existingFileMode(target, fallback) {
+  try {
+    const stat = fs.lstatSync(target);
+    if (stat.isFile()) return stat.mode & 0o777;
+  } catch {
+    // Ignore missing file.
+  }
+  return fallback;
+}
+
+/**
+ * Atomically write a regular file while refusing to clobber symlinks or non-regular files.
+ */
+export function writeAtomic(target, content, mode = 0o644) {
+  try {
+    const stat = fs.lstatSync(target);
+    if (!stat.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular file: ${target}`);
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { flag: "wx", mode });
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Ignore cleanup error.
+    }
+    throw error;
+  }
+}
+
+export function tryRmdirIfEmpty(dirPath) {
+  try {
+    fs.rmdirSync(dirPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isManagedFile(filePath, marker, prefixOnly = false) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile()) return false;
+    const text = fs.readFileSync(filePath, "utf8");
+    return prefixOnly ? text.startsWith(marker) : text.includes(marker);
+  } catch {
+    return false;
+  }
+}
+
+function isSameOrAncestor(ancestor, descendant) {
+  const rel = path.relative(ancestor, descendant);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isStrictDescendant(ancestor, descendant) {
+  const rel = path.relative(ancestor, descendant);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function addResolvedAndReal(set, candidate) {
+  if (typeof candidate !== "string" || !candidate.trim()) return;
+  const resolved = path.resolve(candidate.trim());
+  set.add(resolved);
+  try {
+    set.add(fs.realpathSync(resolved));
+  } catch {
+    // Path may not exist; lexical check still applies.
+  }
+}
+
+function checkResolvedPathSafety(candidate, ctx) {
+  const parsed = path.parse(candidate);
+  if (candidate === parsed.root) {
+    return { safe: false, reason: "filesystem root is forbidden" };
+  }
+
+  for (const exact of ctx.forbiddenExact) {
+    if (candidate === exact) {
+      return { safe: false, reason: `protected directory (${exact})` };
+    }
+  }
+
+  for (const ancestorTarget of ctx.protectedAncestors) {
+    if (isSameOrAncestor(candidate, ancestorTarget)) {
+      return { safe: false, reason: `protected home/state directory or ancestor (${ancestorTarget})` };
+    }
+  }
+
+  for (const tmpRoot of ctx.tempRoots) {
+    if (isSameOrAncestor(candidate, tmpRoot)) {
+      return { safe: false, reason: `protected temp directory (${tmpRoot})` };
+    }
+  }
+
+  for (const sysRoot of ctx.forbiddenSubtrees) {
+    if (isSameOrAncestor(sysRoot, candidate)) {
+      return { safe: false, reason: `protected system subtree (${sysRoot})` };
+    }
+  }
+
+  const rel = candidate.slice(parsed.root.length);
+  const segments = rel.split(path.sep).filter(Boolean);
+  if (segments.length < 2) {
+    return { safe: false, reason: "path is too shallow" };
+  }
+  if (segments.length === 2) {
+    let underTemp = false;
+    for (const tmpRoot of ctx.tempRoots) {
+      if (isStrictDescendant(tmpRoot, candidate)) {
+        underTemp = true;
+        break;
+      }
+    }
+    if (!underTemp) {
+      return { safe: false, reason: "path is too shallow" };
+    }
+  }
+
+  return { safe: true };
+}
+
+function buildSafetyContext(options = {}) {
+  const env = options.env ?? process.env;
+  const home = path.resolve(options.home ?? os.homedir());
+  const xdgState = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
+
+  const protectedAncestors = new Set();
+  addResolvedAndReal(protectedAncestors, home);
+  try {
+    addResolvedAndReal(protectedAncestors, os.homedir());
+  } catch {
+    // Ignore if os.homedir() fails.
+  }
+  if (typeof env.HOME === "string" && env.HOME.trim()) {
+    addResolvedAndReal(protectedAncestors, env.HOME);
+  }
+  addResolvedAndReal(protectedAncestors, xdgState);
+
+  const tempRoots = new Set();
+  addResolvedAndReal(tempRoots, "/tmp");
+  addResolvedAndReal(tempRoots, "/private/tmp");
+  addResolvedAndReal(tempRoots, "/var/tmp");
+  try {
+    addResolvedAndReal(tempRoots, os.tmpdir());
+  } catch {
+    // Ignore.
+  }
+  if (typeof env.TMPDIR === "string" && env.TMPDIR.trim()) {
+    addResolvedAndReal(tempRoots, env.TMPDIR);
+  }
+
+  const forbiddenExact = new Set();
+  for (const dir of FORBIDDEN_EXACT_SYSTEM_DIRS) {
+    addResolvedAndReal(forbiddenExact, dir);
+  }
+  for (const sub of [".local", ".config", ".cache"]) {
+    addResolvedAndReal(forbiddenExact, path.join(home, sub));
+  }
+
+  const forbiddenSubtrees = new Set();
+  for (const dir of FORBIDDEN_SYSTEM_SUBTREES) {
+    forbiddenSubtrees.add(path.resolve(dir));
+  }
+
+  return { home, xdgState, protectedAncestors, tempRoots, forbiddenExact, forbiddenSubtrees };
+}
+
+/**
+ * Validate whether `dirPath` is safe for cleaning known paseo-mux state files and `rmdir` if empty.
+ * Rejects `/`, `$HOME`, `/tmp`, `$XDG_STATE_HOME`, ancestors of `$HOME`, system subtrees,
+ * shallow paths, symlinks, and paths whose realpath resolves to an unsafe location.
+ */
+export function isSafeStateDir(dirPath, options = {}) {
+  if (typeof dirPath !== "string" || !dirPath.trim()) {
+    return { safe: false, reason: "empty path" };
+  }
+  const ctx = buildSafetyContext(options);
+  const resolved = path.resolve(ctx.home, expandTilde(dirPath.trim(), ctx.home));
+  const lexical = checkResolvedPathSafety(resolved, ctx);
+  if (!lexical.safe) {
+    return { safe: false, reason: lexical.reason, resolved };
+  }
+
+  try {
+    const stat = fs.lstatSync(resolved);
+    if (!stat.isDirectory()) {
+      return { safe: false, reason: "not a regular directory (symlink or file)", resolved };
+    }
+    const real = fs.realpathSync(resolved);
+    if (real !== resolved) {
+      const realCheck = checkResolvedPathSafety(real, ctx);
+      if (!realCheck.safe) {
+        return { safe: false, reason: `realpath unsafe: ${realCheck.reason}`, resolved };
+      }
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      return { safe: false, reason: "inaccessible directory", resolved };
+    }
+  }
+
+  return { safe: true, resolved };
+}
+
+export function isManagedHookCommand(command, expectedHookCommand) {
+  if (typeof command !== "string") return false;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed === expectedHookCommand ||
+    trimmed.endsWith(`/${HOOK_SCRIPT_NAME}`) ||
+    trimmed.endsWith(`\\${HOOK_SCRIPT_NAME}`)
+  );
+}
+
+export function isManagedClaudeStatusLine(statusLine, expectedStatusLineCommand) {
+  if (!isPlainObject(statusLine)) return false;
+  if (statusLine.type !== undefined && statusLine.type !== "command") return false;
+  if (typeof statusLine.command !== "string") return false;
+  const trimmed = statusLine.command.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed === expectedStatusLineCommand ||
+    trimmed.endsWith(`/${CLAUDE_STATUSLINE_SCRIPT_NAME}`) ||
+    trimmed.endsWith(`\\${CLAUDE_STATUSLINE_SCRIPT_NAME}`)
+  );
+}
+
+function readRegularJsonConfig(configPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(configPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") return { status: "absent" };
+    return { status: "error", error };
+  }
+  if (!stat.isFile()) {
+    return { status: "skipped-symlink" };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (!isPlainObject(parsed)) return { status: "invalid" };
+    return { status: "ok", data: parsed };
+  } catch (error) {
+    return { status: "error", error };
+  }
+}
+
+export function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const removeIfEmpty = Boolean(options.removeIfEmpty);
+  const read = readRegularJsonConfig(configPath);
+  if (read.status !== "ok") return read.status === "skipped-symlink" ? "skipped-symlink" : "absent";
+
+  const raw = read.data;
+  if (!isPlainObject(raw.hooks) || !Array.isArray(raw.hooks[eventKey])) return "unchanged";
+
+  const before = raw.hooks[eventKey];
+  let changed = false;
+  const after = [];
+  for (const entry of before) {
+    if (isPlainObject(entry) && Array.isArray(entry.hooks)) {
+      const filteredHooks = entry.hooks.filter(
+        (hook) => !(isPlainObject(hook) && isManagedHookCommand(hook.command, hookCommand)),
+      );
+      if (filteredHooks.length !== entry.hooks.length) {
+        changed = true;
+        if (filteredHooks.length > 0) after.push({ ...entry, hooks: filteredHooks });
+        continue;
+      }
+    }
+    after.push(entry);
+  }
+  if (!changed) return "unchanged";
+
+  const nextHooks = { ...raw.hooks };
+  if (after.length > 0) nextHooks[eventKey] = after;
+  else delete nextHooks[eventKey];
+
+  const next = { ...raw };
+  if (Object.keys(nextHooks).length > 0) next.hooks = nextHooks;
+  else delete next.hooks;
+
+  if (!dryRun) {
+    if (removeIfEmpty && Object.keys(next).length === 0) {
+      fs.rmSync(configPath, { force: true });
+    } else {
+      writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o644));
+    }
+  }
+  return "removed";
+}
+
+export function removeAgyHookConfig(configPath, options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const read = readRegularJsonConfig(configPath);
+  if (read.status !== "ok") return read.status === "skipped-symlink" ? "skipped-symlink" : "absent";
+
+  const raw = read.data;
+  if (!Object.hasOwn(raw, LEGACY_HOOKS_ENTRY)) return "unchanged";
+  const next = { ...raw };
+  delete next[LEGACY_HOOKS_ENTRY];
+  if (!dryRun) {
+    if (Object.keys(next).length === 0) {
+      fs.rmSync(configPath, { force: true });
+    } else {
+      writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o644));
+    }
+  }
+  return "removed";
+}
+
+export function removeClaudeStatusLineConfig(configPath, statusLineCommand, options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const read = readRegularJsonConfig(configPath);
+  if (read.status !== "ok") return read.status === "skipped-symlink" ? "skipped-symlink" : "absent";
+
+  const raw = read.data;
+  if (!isManagedClaudeStatusLine(raw.statusLine, statusLineCommand)) return "unchanged";
+
+  const next = { ...raw };
+  delete next.statusLine;
+  if (!dryRun) {
+    writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o600));
+  }
+  return "removed";
+}
+
+function matchesAny(name, patterns) {
+  for (const pattern of patterns) {
+    if (pattern.test(name)) return true;
+  }
+  return false;
+}
+
+function cleanSingleStateDir(dirPath, patterns, options) {
+  const { dryRun, log, safetyOptions, result } = options;
+  const safety = isSafeStateDir(dirPath, safetyOptions);
+  if (!safety.safe) {
+    // Only record/log skips for paths that actually exist or were rejected as unsafe paths.
+    result.skippedPaths.push({ path: dirPath, reason: safety.reason ?? "unsafe path" });
+    log?.(`skipped unsafe state dir (${safety.reason ?? "unsafe path"}): ${dirPath}`);
+    return;
+  }
+
+  let stat;
+  try {
+    stat = fs.lstatSync(dirPath);
+  } catch {
+    return;
+  }
+  if (!stat.isDirectory()) {
+    result.skippedPaths.push({ path: dirPath, reason: "not a regular directory" });
+    log?.(`skipped non-directory state path: ${dirPath}`);
+    return;
+  }
+
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath);
+  } catch {
+    return;
+  }
+
+  let preservedEntries = 0;
+  for (const name of entries) {
+    if (!matchesAny(name, patterns)) {
+      preservedEntries += 1;
+      continue;
+    }
+    const fullPath = path.join(dirPath, name);
+    let entryStat;
+    try {
+      entryStat = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!entryStat.isFile()) {
+      preservedEntries += 1;
+      log?.(`skipped non-file state entry: ${fullPath}`);
+      continue;
+    }
+    if (!dryRun) {
+      try {
+        fs.unlinkSync(fullPath);
+        result.removedFiles.push(fullPath);
+      } catch {
+        preservedEntries += 1;
+        continue;
+      }
+    }
+    log?.(`${dryRun ? "[dry-run] would remove state file" : "removed state file"}: ${fullPath}`);
+  }
+
+  if (preservedEntries > 0) {
+    log?.(`kept non-empty state dir (preserved ${preservedEntries} unknown/non-file entries): ${dirPath}`);
+    return;
+  }
+
+  if (dryRun) {
+    log?.(`[dry-run] would remove empty state dir: ${dirPath}`);
+    return;
+  }
+
+  if (tryRmdirIfEmpty(dirPath)) {
+    result.removedStateDirs.push(dirPath);
+    log?.(`removed state dir: ${dirPath}`);
+  }
+}
+
+/**
+ * Safely clean known paseo-mux state files and remove empty state directories.
+ * Never deletes unknown files, never follows symlinks, never uses recursive `rmSync`,
+ * and refuses dangerous or shallow paths.
+ */
+export function cleanupStateDirs(options = {}) {
+  const env = options.env ?? process.env;
+  const home = options.home ?? os.homedir();
+  const dryRun = Boolean(options.dryRun);
+  const log = typeof options.log === "function" ? options.log : null;
+  const safetyOptions = { env, home };
+  const result = {
+    removedFiles: [],
+    removedStateDirs: [],
+    skippedPaths: [],
+  };
+
+  const xdgState = resolveDir(env.XDG_STATE_HOME, path.join(home, ".local", "state"), home);
+  const stateBase = path.join(xdgState, STATE_DIR_NAME);
+
+  // Build map of candidate dir -> merged set of allowed filename patterns.
+  const dirPatterns = new Map();
+  const addCandidate = (dirPath, patterns) => {
+    const resolved = path.resolve(dirPath);
+    let set = dirPatterns.get(resolved);
+    if (!set) {
+      set = new Set();
+      dirPatterns.set(resolved, set);
+    }
+    for (const p of patterns) set.add(p);
+  };
+
+  // Only inspect default subdirectories inside stateBase when stateBase itself is a real, safe directory.
+  let stateBaseIsRealDir = false;
+  const stateBaseSafety = isSafeStateDir(stateBase, safetyOptions);
+  if (stateBaseSafety.safe) {
+    try {
+      const stat = fs.lstatSync(stateBase);
+      if (stat.isDirectory()) {
+        stateBaseIsRealDir = true;
+      } else {
+        result.skippedPaths.push({ path: stateBase, reason: "not a regular directory" });
+        log?.(`skipped non-directory state base: ${stateBase}`);
+      }
+    } catch {
+      // stateBase absent; still check explicit env overrides below.
+    }
+  } else {
+    result.skippedPaths.push({ path: stateBase, reason: stateBaseSafety.reason ?? "unsafe path" });
+    log?.(`skipped unsafe state base (${stateBaseSafety.reason ?? "unsafe path"}): ${stateBase}`);
+  }
+
+  if (stateBaseIsRealDir) {
+    addCandidate(path.join(stateBase, "hc-sessions"), HC_SESSION_PATTERNS);
+    addCandidate(path.join(stateBase, "tmux-sessions"), TMUX_SESSION_PATTERNS);
+    addCandidate(path.join(stateBase, "rex-sessions"), REX_SESSION_PATTERNS);
+    addCandidate(path.join(stateBase, "hooks"), LEGACY_HOOK_STATE_PATTERNS);
+    addCandidate(path.join(stateBase, "attachments"), ATTACHMENT_PATTERNS);
+  }
+
+  const envOverrides = [
+    ["PASEO_MUX_HC_STATE_DIR", HC_SESSION_PATTERNS],
+    ["PASEO_MUX_TMUX_STATE_DIR", TMUX_SESSION_PATTERNS],
+    ["PASEO_MUX_REX_STATE_DIR", REX_SESSION_PATTERNS],
+  ];
+  for (const [key, patterns] of envOverrides) {
+    const configured = env[key];
+    if (typeof configured === "string" && configured.trim()) {
+      const resolved = path.resolve(home, expandTilde(configured.trim(), home));
+      addCandidate(resolved, patterns);
+    }
+  }
+
+  for (const [dirPath, patterns] of dirPatterns.entries()) {
+    cleanSingleStateDir(dirPath, patterns, { dryRun, log, safetyOptions, result });
+  }
+
+  if (stateBaseIsRealDir) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(stateBase);
+    } catch {
+      entries = [];
+    }
+    for (const name of entries) {
+      if (!matchesAny(name, KNOWN_STATE_BASE_PATTERNS)) continue;
+      const filePath = path.join(stateBase, name);
+      let stat;
+      try {
+        stat = fs.lstatSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) {
+        result.skippedPaths.push({ path: filePath, reason: "not a regular file" });
+        log?.(`skipped non-file state path: ${filePath}`);
+        continue;
+      }
+      if (!dryRun) {
+        try {
+          fs.unlinkSync(filePath);
+          result.removedFiles.push(filePath);
+        } catch {
+          continue;
+        }
+      }
+      log?.(`${dryRun ? "[dry-run] would remove state file" : "removed state file"}: ${filePath}`);
+    }
+    if (!dryRun) {
+      tryRmdirIfEmpty(stateBase);
+    }
+  }
+
+  return result;
+}

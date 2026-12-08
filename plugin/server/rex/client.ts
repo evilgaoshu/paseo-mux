@@ -29,6 +29,7 @@ import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
 import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
 import { mapHcAppToAgentKind } from "../herdr-core/client.js";
+import { isShellForeground } from "../shell.js";
 import { detectTmuxAgentKind, stripAnsi } from "../tmux/detect.js";
 import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
@@ -1381,9 +1382,9 @@ export class RexClient implements PaneBackend {
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
       const block = await this.resolveBlockTarget(params.paneId, options);
-      const { pane } = await this.inspectBlock(block, options);
-      if (pane.agent !== null) {
-        throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is already running an agent`);
+      const { pane, proc } = await this.inspectBlock(block, options);
+      if (pane.agent !== null || !isShellForeground(proc)) {
+        throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
       const paneId = toRexPaneId(block.id, block.host);
       const wsId = toRexWorkspaceId(block.sessionId, block.host);

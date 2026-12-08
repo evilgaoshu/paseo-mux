@@ -22,6 +22,7 @@ import type {
 } from "../backend/protocol.js";
 import { readAgyPidSessionId } from "../harness/agy/paths.js";
 import { readClaudePidSessionId } from "../harness/claude/paths.js";
+import { isShellForeground } from "../shell.js";
 import { detectTmuxAgentKind, stripAnsi, TmuxStateTracker, type TmuxDetectedAgentKind } from "./detect.js";
 import { listTmuxHookIntegrations, readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import {
@@ -66,22 +67,6 @@ const AGENT_EXECUTABLE: Record<TmuxDetectedAgentKind, string> = {
   agy: "agy",
   pi: "pi",
 };
-
-const COMMAND_SHELLS = new Set([
-  "bash",
-  "zsh",
-  "fish",
-  "sh",
-  "dash",
-  "ash",
-  "ksh",
-  "csh",
-  "tcsh",
-  "nu",
-  "pwsh",
-  "xonsh",
-  "elvish",
-]);
 
 export type TmuxExecFn = (
   args: readonly string[],
@@ -252,15 +237,6 @@ function rollupAgentStatus(statuses: readonly AgentStatus[]): AgentStatus {
 
 function isKnownAgentKind(kind: string): kind is TmuxDetectedAgentKind {
   return kind === "claude" || kind === "codex" || kind === "agy" || kind === "pi";
-}
-
-function isShellForeground(proc: PaneProcessInfo): boolean {
-  const pgid = proc.foreground_process_group_id;
-  if (!pgid) return false;
-  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
-  if (!leader) return false;
-  const base = leader.name.replace(/^.*\//, "").replace(/^-/, "");
-  return COMMAND_SHELLS.has(base);
 }
 
 /**

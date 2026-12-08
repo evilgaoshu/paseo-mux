@@ -5,6 +5,7 @@ import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnve
 import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
 
 export const DEFAULT_REX_DEBOUNCE_MS = 80;
+export const DEFAULT_REX_MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
 
@@ -38,6 +39,8 @@ export interface RexObserverOptions {
   debounceMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  /** Maximum UTF-8 byte length of a single NDJSON line before disconnecting and reconnecting (default 4 MiB). */
+  maxLineBytes?: number;
 }
 
 interface WatchedPaneState {
@@ -117,7 +120,7 @@ function defaultSpawnRex(rexBin: string): RexSpawnFn {
   return (args, options) =>
     spawn(rexBin, [...args], {
       env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "ignore"],
     });
 }
 
@@ -132,6 +135,7 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS);
   const reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
   const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
+  const maxLineBytes = Math.max(1, options.maxLineBytes ?? DEFAULT_REX_MAX_LINE_BYTES);
   const baseEnv: NodeJS.ProcessEnv = { ...(options.env ?? process.env), REX_AUTOSTART: "0" };
 
   let closed = false;
@@ -398,14 +402,46 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
         }
 
         let buf = "";
+        let bufBytes = 0;
+        const failOversizedLine = () => {
+          buf = "";
+          bufBytes = 0;
+          streamError = `rex events line exceeded ${maxLineBytes} bytes`;
+          streamEnded = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Ignore.
+          }
+          notifyQueue();
+        };
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
-          buf += chunk;
-          let nl = buf.indexOf("\n");
-          while (nl !== -1) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            nl = buf.indexOf("\n");
+          if (closed || streamEnded) return;
+          let offset = 0;
+          while (offset < chunk.length) {
+            const nl = chunk.indexOf("\n", offset);
+            if (nl === -1) {
+              const tail = chunk.slice(offset);
+              const tailBytes = Buffer.byteLength(tail, "utf8");
+              if (bufBytes + tailBytes > maxLineBytes) {
+                failOversizedLine();
+                return;
+              }
+              buf += tail;
+              bufBytes += tailBytes;
+              return;
+            }
+            const part = chunk.slice(offset, nl);
+            offset = nl + 1;
+            const partBytes = Buffer.byteLength(part, "utf8");
+            if (bufBytes + partBytes > maxLineBytes) {
+              failOversizedLine();
+              return;
+            }
+            const line = (buf + part).trim();
+            buf = "";
+            bufBytes = 0;
             if (!line) continue;
             try {
               const parsed = JSON.parse(line) as unknown;
