@@ -45,6 +45,7 @@ class FakeHerdrCore {
   readonly calls: RpcCall[] = [];
   readonly frames: ReceivedFrame[] = [];
   readonly subSockets: Socket[] = [];
+  readonly sockets: Socket[] = [];
   private handlers = new Map<string, (params: Record<string, unknown>, socket: Socket) => unknown>();
 
   private constructor(
@@ -60,6 +61,7 @@ class FakeHerdrCore {
     const socketPath = join(dir, "default.sock");
     let fake: FakeHerdrCore;
     const server = createServer((sock) => {
+      fake.sockets.push(sock);
       let rxBuf: Buffer = Buffer.alloc(0);
       let isFramed = false;
       sock.on("error", () => {});
@@ -184,6 +186,7 @@ class FakeHerdrCore {
   }
 
   async close(): Promise<void> {
+    for (const sock of this.sockets) sock.destroy();
     for (const sock of this.subSockets) sock.destroy();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     await rm(this.dir, { recursive: true, force: true });

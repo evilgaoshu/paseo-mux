@@ -640,7 +640,9 @@ describe("Issue #16: remote pane PID isolation", () => {
         foreground: { pid: collisionPid, name: "claude", argv: ["claude"], cwd: "/remote" },
       };
 
+      const serverSockets: Array<{ destroy(): void }> = [];
       const server = createServer((sock) => {
+        serverSockets.push(sock);
         let buf = "";
         sock.setEncoding("utf8");
         sock.on("error", () => {});
@@ -666,6 +668,7 @@ describe("Issue #16: remote pane PID isolation", () => {
       });
       await new Promise<void>((resolve) => server.listen(socketPath, resolve));
       cleanups.push(async () => {
+        for (const s of serverSockets) s.destroy();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         await rm(dir, { recursive: true, force: true });
       });
