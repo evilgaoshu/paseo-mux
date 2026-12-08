@@ -1320,7 +1320,7 @@ export class RexClient implements PaneBackend {
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
     if (!mapped.length) return { type: "ok" };
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...mapped], {
+    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "--", ...mapped], {
       signal: options.signal,
     });
     this.invalidateHostCache(block.host);
@@ -1339,11 +1339,13 @@ export class RexClient implements PaneBackend {
     if (!payload) return { type: "ok" };
     if (bracketed) {
       // `block.event` with `type: "paste"` delivers a genuine bracketed paste (without Enter) when the TUI enables mode 2004.
+      // Pass `-` and pipe JSON via stdin to avoid ARG_MAX (E2BIG) on large pastes and keep payloads out of /proc/<pid>/cmdline.
       const eventJson = JSON.stringify({
         block_id: block.id,
         event: { type: "paste", payload: { text: payload } },
       });
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
+      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", "-"], {
+        stdin: eventJson,
         signal: options.signal,
       });
       this.invalidateHostCache(block.host);
@@ -1575,7 +1577,8 @@ export class RexClient implements PaneBackend {
       block_id: block.id,
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
     });
-    await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], {
+    await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", "-"], {
+      stdin: eventJson,
       signal: options.signal,
     });
     await sleepMs(this.promptEnterDelayMs, options.signal);

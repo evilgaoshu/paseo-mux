@@ -64,6 +64,10 @@ const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
 /** Default TTL (ms) for caching `HerdrCoreClient` snapshots and serving `pane.process_info({ cached: true })`. */
 export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
+/** Default maximum bytes buffered for a single `herdr-core` line/frame stream before disconnecting cleanly. */
+export const DEFAULT_HC_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+/** Default maximum queued lines in a `herdr-core` event subscription before disconnecting to resync cleanly. */
+export const DEFAULT_HC_MAX_EVENT_QUEUE = 1024;
 const DEFAULT_SPACE_ID = "default";
 const DEFAULT_TAB_ID = "main";
 const DEFAULT_ATTACH_COLS = 200;
@@ -171,6 +175,10 @@ export interface HerdrCoreClientOptions {
   /** Subscription reconnect timing overrides (for tests). */
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+  /** Maximum bytes buffered in socket stream/frame readers before failing or reconnecting (default 4 MiB). */
+  maxBufferBytes?: number;
+  /** Maximum queued lines in an event subscription before disconnecting and reconnecting (default 1024). */
+  maxEventQueue?: number;
 }
 
 interface HerdrCoreSnapshot {
@@ -477,6 +485,8 @@ export class HerdrCoreClient implements PaneBackend {
   private readonly now: () => number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly maxBufferBytes: number;
+  private readonly maxEventQueue: number;
   private readonly revisionByAddr = new Map<string, number>();
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private disposed = false;
@@ -512,6 +522,8 @@ export class HerdrCoreClient implements PaneBackend {
     this.now = options.now ?? Date.now;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.maxBufferBytes = Math.max(1, options.maxBufferBytes ?? DEFAULT_HC_MAX_BUFFER_BYTES);
+    this.maxEventQueue = Math.max(1, options.maxEventQueue ?? DEFAULT_HC_MAX_EVENT_QUEUE);
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -993,6 +1005,16 @@ export class HerdrCoreClient implements PaneBackend {
           const channel = rxBuf.readUInt32LE(0);
           const kind = rxBuf.readUInt8(4);
           const len = rxBuf.readUInt32LE(5);
+          if (9 + len > this.maxBufferBytes) {
+            rxBuf = Buffer.alloc(0);
+            finish(
+              new BackendError(
+                "hc_frame_too_large",
+                `herdr-core frame payload length (${len} bytes) exceeded limit (${this.maxBufferBytes} bytes)`,
+              ),
+            );
+            return;
+          }
           if (rxBuf.length < 9 + len) return;
           const payload = rxBuf.subarray(9, 9 + len);
           rxBuf = rxBuf.subarray(9 + len);
@@ -1045,6 +1067,12 @@ export class HerdrCoreClient implements PaneBackend {
       });
 
       sock.on("data", (chunk: Buffer) => {
+        if (settled || closingCleanly) return;
+        if (rxBuf.length + chunk.length > this.maxBufferBytes) {
+          rxBuf = Buffer.alloc(0);
+          finish(new BackendError("hc_buffer_overflow", `herdr-core framed stream exceeded ${this.maxBufferBytes} bytes`));
+          return;
+        }
         rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
         if (!framed) {
           const nl = rxBuf.indexOf(0x0a);
@@ -1413,19 +1441,76 @@ export class HerdrCoreClient implements PaneBackend {
               const s = connect({ path: self.socketPath });
               activeSocket = s;
               let settled = false;
+              let streamFailed = false;
               let buf = "";
+              let bufBytes = 0;
+              const failStream = (err: Error) => {
+                if (streamFailed) return;
+                streamFailed = true;
+                buf = "";
+                bufBytes = 0;
+                queue.length = 0;
+                s.destroy();
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                } else {
+                  pushItem({ error: err });
+                }
+              };
               s.setEncoding("utf8");
               s.on("data", (chunk: string) => {
-                buf += chunk;
-                let nl = buf.indexOf("\n");
-                while (nl !== -1) {
-                  const line = buf.slice(0, nl);
-                  buf = buf.slice(nl + 1);
-                  if (line.trim()) pushItem({ line });
-                  nl = buf.indexOf("\n");
+                if (streamFailed) return;
+                let offset = 0;
+                while (offset < chunk.length) {
+                  const nl = chunk.indexOf("\n", offset);
+                  if (nl === -1) {
+                    const tail = chunk.slice(offset);
+                    const tailBytes = Buffer.byteLength(tail, "utf8");
+                    if (bufBytes + tailBytes > self.maxBufferBytes) {
+                      failStream(
+                        new BackendError(
+                          "hc_buffer_overflow",
+                          `herdr-core subscription line exceeded ${self.maxBufferBytes} bytes`,
+                        ),
+                      );
+                      return;
+                    }
+                    buf += tail;
+                    bufBytes += tailBytes;
+                    return;
+                  }
+                  const part = chunk.slice(offset, nl);
+                  offset = nl + 1;
+                  const partBytes = Buffer.byteLength(part, "utf8");
+                  if (bufBytes + partBytes > self.maxBufferBytes) {
+                    failStream(
+                      new BackendError(
+                        "hc_buffer_overflow",
+                        `herdr-core subscription line exceeded ${self.maxBufferBytes} bytes`,
+                      ),
+                    );
+                    return;
+                  }
+                  const line = buf + part;
+                  buf = "";
+                  bufBytes = 0;
+                  if (line.trim()) {
+                    if (queue.length >= self.maxEventQueue) {
+                      failStream(
+                        new BackendError(
+                          "hc_queue_overflow",
+                          `herdr-core subscription queue exceeded ${self.maxEventQueue} items`,
+                        ),
+                      );
+                      return;
+                    }
+                    pushItem({ line });
+                  }
                 }
               });
               s.on("error", (err) => {
+                if (streamFailed) return;
                 if (!settled) {
                   settled = true;
                   reject(err);
@@ -1434,6 +1519,7 @@ export class HerdrCoreClient implements PaneBackend {
                 }
               });
               s.on("close", () => {
+                if (streamFailed) return;
                 if (!settled) {
                   settled = true;
                   reject(new BackendError("aborted", "herdr-core socket closed before connect"));
@@ -1894,6 +1980,7 @@ export class HerdrCoreClient implements PaneBackend {
     return new Promise<unknown>((resolve, reject) => {
       const sock = connect({ path: this.socketPath });
       let buffer = "";
+      let bufferBytes = 0;
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
 
@@ -1927,12 +2014,45 @@ export class HerdrCoreClient implements PaneBackend {
         sock.write(`${helloLine}\n${callLine}\n`);
       });
       sock.on("data", (chunk: string) => {
-        buffer += chunk;
-        let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          nl = buffer.indexOf("\n");
+        if (settled) return;
+        let offset = 0;
+        while (offset < chunk.length) {
+          const nl = chunk.indexOf("\n", offset);
+          if (nl === -1) {
+            const tail = chunk.slice(offset);
+            const tailBytes = Buffer.byteLength(tail, "utf8");
+            if (bufferBytes + tailBytes > this.maxBufferBytes) {
+              buffer = "";
+              bufferBytes = 0;
+              fail(
+                new BackendError(
+                  "hc_buffer_overflow",
+                  `herdr-core RPC response exceeded ${this.maxBufferBytes} bytes`,
+                ),
+              );
+              return;
+            }
+            buffer += tail;
+            bufferBytes += tailBytes;
+            return;
+          }
+          const part = chunk.slice(offset, nl);
+          offset = nl + 1;
+          const partBytes = Buffer.byteLength(part, "utf8");
+          if (bufferBytes + partBytes > this.maxBufferBytes) {
+            buffer = "";
+            bufferBytes = 0;
+            fail(
+              new BackendError(
+                "hc_buffer_overflow",
+                `herdr-core RPC response exceeded ${this.maxBufferBytes} bytes`,
+              ),
+            );
+            return;
+          }
+          const line = buffer + part;
+          buffer = "";
+          bufferBytes = 0;
           if (!line.trim()) continue;
           let msg: JsonRpcResponse;
           try {
