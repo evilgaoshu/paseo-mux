@@ -38,7 +38,8 @@ export const OVERVIEW_SCREEN_ID = "mux-overview";
 
 export const OVERVIEW_QUERY_KEY = ["mux", "overview"] as const;
 export const TARGET_QUERY_KEY = ["mux", "target"] as const;
-export const OVERVIEW_REFETCH_MS = 4000;
+export const OVERVIEW_REFETCH_MS = 10_000;
+export const OVERVIEW_STALE_MS = 5_000;
 
 const STATUS_LABELS: Record<PaneAgentStatus, string> = {
   idle: "Idle",

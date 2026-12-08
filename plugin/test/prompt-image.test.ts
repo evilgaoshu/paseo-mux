@@ -422,4 +422,268 @@ describe("native two-step bracketed-paste image delivery", () => {
       session.close();
     }
   });
+
+  it("re-checks occupant and blocked status before pure-image Enter and refuses Enter when agent becomes blocked, busy, or replaced", async () => {
+    const stateDir = await makeTempDir("paseo-recheck-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    // Helper to run one pure-image prompt where `onPaste` mutates agent/process state after paste and before Enter.
+    async function runPureImageScenario(opts: {
+      onPaste: (ctx: {
+        setAgent: (patch: Partial<AgentInfo>) => void;
+        setProc: (patch: { pid: number; name: string }) => void;
+        throwOnNextProcessInfo: () => void;
+      }) => void;
+    }) {
+      const transcript = new FakeTranscript();
+      const base = makeFakeAdapter(transcript);
+      const adapter = {
+        ...base,
+        imagePasteMode: "bracketed-line" as const,
+        submitPrompt: vi.fn(async () => ({ type: "accepted" as const })),
+      };
+      let currentAgent = fakeAgent();
+      let currentProc = { pid: 100, name: "fake" };
+      let failProcessInfo = false;
+      const reqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const events: ProviderEvent[] = [];
+      const binding = bindingOf(currentAgent, adapter);
+      const session = new MuxHarnessSession("s-recheck", binding, {
+        adapter,
+        imagePasteSettleMs: 0,
+        listAgents: async () => [currentAgent],
+        request: async (method, params) => {
+          reqs.push({ method, params });
+          if (method === "pane.process_info") {
+            if (failProcessInfo) throw new Error("backend unreachable");
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: currentAgent.pane_id,
+                foreground_process_group_id: currentProc.pid,
+                tty: "/dev/pts/1",
+                foreground_processes: [{ pid: currentProc.pid, name: currentProc.name }],
+              },
+            };
+          }
+          if (method === "pane.send_text") {
+            opts.onPaste({
+              setAgent: (patch) => { currentAgent = { ...currentAgent, ...patch }; },
+              setProc: (patch) => { currentProc = patch; },
+              throwOnNextProcessInfo: () => { failProcessInfo = true; },
+            });
+          }
+          return { type: "ok" };
+        },
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: (event) => events.push(event),
+      });
+      const cfg: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
+      try {
+        await session.open(cfg, "replay");
+        reqs.length = 0;
+        events.length = 0;
+        await session.prompt({
+          clientMessageId: "img-guard",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
+        });
+        return { reqs, events, outcome: session.state.outcome, pending: session.state.pending };
+      } finally {
+        session.close();
+      }
+    }
+
+    // 1. Agent becomes blocked on an approval prompt after paste -> Enter MUST NOT be sent.
+    const blocked = await runPureImageScenario({
+      onPaste: ({ setAgent }) => setAgent({ agent_status: "blocked" }),
+    });
+    expect(blocked.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
+    expect(blocked.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(blocked.pending).toBeNull();
+    expect(blocked.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.prompt_result",
+        clientMessageId: "img-guard",
+        result: { type: "failed", error: { message: expect.stringMatching(/approval.*Enter was not sent/i) } },
+      }),
+    );
+
+    // 2. Occupant exits to shell after paste -> Enter MUST NOT be sent and session freezes.
+    const exited = await runPureImageScenario({
+      onPaste: ({ setProc }) => setProc({ pid: 200, name: "zsh" }),
+    });
+    expect(exited.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
+    expect(exited.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(exited.outcome).toBe("readonly");
+    expect(exited.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.prompt_result",
+        clientMessageId: "img-guard",
+        result: { type: "failed", error: { message: expect.any(String) } },
+      }),
+    );
+
+    // 3. Agent becomes busy (working) after paste -> Enter MUST NOT be sent.
+    const busy = await runPureImageScenario({
+      onPaste: ({ setAgent }) => setAgent({ agent_status: "working" }),
+    });
+    expect(busy.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
+    expect(busy.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(busy.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.prompt_result",
+        clientMessageId: "img-guard",
+        result: { type: "failed", error: { message: expect.stringMatching(/busy.*Enter was not sent/i) } },
+      }),
+    );
+
+    // 4. Re-verification fails with transport error -> Enter MUST NOT be sent.
+    const err = await runPureImageScenario({
+      onPaste: ({ throwOnNextProcessInfo }) => throwOnNextProcessInfo(),
+    });
+    expect(err.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
+    expect(err.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(err.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.prompt_result",
+        clientMessageId: "img-guard",
+        result: { type: "failed", error: { message: expect.stringMatching(/re-verify.*Enter was not sent/i) } },
+      }),
+    );
+
+    // 5. Agent becomes blocked while saving images to disk (before paste) -> neither paste nor Enter is sent.
+    const transcript = new FakeTranscript();
+    const base = makeFakeAdapter(transcript);
+    const adapter = {
+      ...base,
+      imagePasteMode: "bracketed-line" as const,
+      submitPrompt: vi.fn(async () => ({ type: "accepted" as const })),
+    };
+    let agent = fakeAgent();
+    let listCalls = 0;
+    const reqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-post-save-blocked", bindingOf(agent, adapter), {
+      adapter,
+      imagePasteSettleMs: 0,
+      listAgents: async () => {
+        listCalls++;
+        // Call 1: open(), Call 2: initial admit() validateAgent(), Call 3: post-save validateAgent() -> now blocked!
+        if (listCalls >= 3) agent = { ...agent, agent_status: "blocked" };
+        return [agent];
+      },
+      request: async (method, params) => {
+        reqs.push({ method, params });
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        return { type: "ok" };
+      },
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      await session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
+      reqs.length = 0;
+      events.length = 0;
+      await session.prompt({
+        clientMessageId: "post-save-blocked",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
+      });
+      expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys")).toEqual([]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "session.prompt_result",
+          clientMessageId: "post-save-blocked",
+          result: { type: "failed", error: { message: expect.stringMatching(/Waiting for approval/i) } },
+        }),
+      );
+    } finally {
+      session.close();
+    }
+  });
+
+  it("rejects local image and uploaded file attachments on remote panes without writing to disk or pasting paths", async () => {
+    const stateDir = await makeTempDir("paseo-remote-att-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    for (const remoteId of ["hc:prod-box/t9", "rex:yue@100.112.26.64/block:b-1"]) {
+      const transcript = new FakeTranscript();
+      const base = makeFakeAdapter(transcript);
+      const submitPrompt = vi.fn(async () => ({ type: "accepted" as const }));
+      const adapter = { ...base, imagePasteMode: "bracketed-line" as const, submitPrompt };
+      const remoteAgent = fakeAgent({ terminal_id: remoteId, pane_id: remoteId });
+      const binding = bindingOf(remoteAgent, adapter);
+      const reqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const events: ProviderEvent[] = [];
+      const session = new MuxHarnessSession(`s-remote-${remoteId}`, binding, {
+        adapter,
+        listAgents: async () => [remoteAgent],
+        request: async (method, params) => {
+          reqs.push({ method, params });
+          return { type: "ok" };
+        },
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: (event) => events.push(event),
+      });
+      // Force active + connected to verify PromptController's own remote-pane guard directly (defense in depth).
+      session.state.outcome = "active";
+      session.state.connected = true;
+      session.state.paneId = remoteId;
+      try {
+        await session.prompt({
+          clientMessageId: "remote-img",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
+        });
+        await session.prompt({
+          clientMessageId: "remote-file",
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [
+              {
+                type: "uploaded_file",
+                id: "up-1",
+                fileName: "local-upload.txt",
+                mimeType: "text/plain",
+                size: 12,
+                path: "/tmp/local-upload.txt",
+              },
+            ],
+          },
+        });
+        expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys")).toEqual([]);
+        expect(submitPrompt).not.toHaveBeenCalled();
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "session.prompt_result",
+            clientMessageId: "remote-img",
+            result: { type: "failed", error: { message: expect.stringMatching(/remote terminal pane/i) } },
+          }),
+        );
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "session.prompt_result",
+            clientMessageId: "remote-file",
+            result: { type: "failed", error: { message: expect.stringMatching(/remote terminal pane/i) } },
+          }),
+        );
+        // No local attachment files were written to disk.
+        await expect(fs.readdir(path.join(stateDir, "paseo-mux", "attachments"))).rejects.toThrow();
+      } finally {
+        session.close();
+      }
+    }
+  });
 });

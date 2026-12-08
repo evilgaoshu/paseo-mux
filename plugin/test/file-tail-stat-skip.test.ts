@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, open as realOpen, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, open as realOpen, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       counts.stat++;
       return actual.stat(...args);
     }) as typeof actual.stat,
+    lstat: (async (...args: Parameters<typeof actual.lstat>) => {
+      counts.stat++;
+      return actual.lstat(...args);
+    }) as typeof actual.lstat,
   };
 });
 
@@ -210,5 +214,40 @@ describe("FileTail stat-based skip and stat-gated polling (#18-1, #18-3)", () =>
     } finally {
       unsubscribe();
     }
+  });
+
+  it("caches unusable oversized and symlinked files without re-opening or spin-notifying", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mux-file-tail-unusable-skip-"));
+    roots.push(root);
+    const past = new Date(Date.now() - 60_000);
+
+    // 1. Oversized file (> maxBytes) never opens at all and stays silent across poll ticks.
+    const bigPath = join(root, "big.jsonl");
+    await writeFile(bigPath, "a".repeat(2048) + "\n");
+    await utimes(bigPath, past, past);
+    const bigTail = new FileTail(bigPath, { pollMs: 50, maxBytes: 1024 });
+    tails.push(bigTail);
+
+    counts.open = 0;
+    const u1 = await bigTail.snapshot();
+    const u2 = await bigTail.snapshot();
+    expect(u1.unusable).toBe("oversized");
+    expect(u2).toBe(u1);
+    expect(counts.open).toBe(0);
+
+    // 2. Symlink never opens and caches its unsafe snapshot.
+    const targetPath = join(root, "target.jsonl");
+    await writeFile(targetPath, "ok\n");
+    const linkPath = join(root, "link.jsonl");
+    await symlink(targetPath, linkPath);
+    const linkTail = new FileTail(linkPath, { pollMs: 50 });
+    tails.push(linkTail);
+
+    counts.open = 0;
+    const s1 = await linkTail.snapshot();
+    const s2 = await linkTail.snapshot();
+    expect(s1.unusable).toBe("unsafe");
+    expect(s2).toBe(s1);
+    expect(counts.open).toBe(0);
   });
 });

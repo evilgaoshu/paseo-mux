@@ -340,3 +340,60 @@ describe("backend filter", () => {
     expect(matchesQuery(byId("tmux:%1"), "rex")).toBe(false);
   });
 });
+
+describe("backendSummary", () => {
+  const nowMs = Date.parse("2026-11-12T12:00:00Z");
+  const fiveMinAgo = Date.parse("2026-11-12T11:55:00Z");
+  const yesterday = Date.parse("2026-11-11T11:55:00Z");
+
+  it("shows stale warning with last successful update time instead of Connected when a refresh error occurs", () => {
+    expect(
+      backendSummary({ status: "connected" }, undefined, {
+        error: new Error("timeout"),
+        lastUpdatedAt: fiveMinAgo,
+        nowMs,
+        timeZone: "UTC",
+      }),
+    ).toEqual({ tone: "warning", text: "May be stale · updated 11:55" });
+
+    expect(
+      backendSummary({ status: "connected" }, undefined, {
+        error: new Error("timeout"),
+        lastUpdatedAt: yesterday,
+        nowMs,
+        timeZone: "UTC",
+      }),
+    ).toEqual({ tone: "warning", text: "May be stale · updated 11 Nov 11:55" });
+
+    expect(
+      backendSummary({ status: "connected" }, undefined, {
+        error: new Error("timeout"),
+        lastUpdatedAt: 0,
+        nowMs,
+        timeZone: "UTC",
+      }),
+    ).toEqual({ tone: "warning", text: "May be stale" });
+  });
+
+  it("shows danger tone on error when previously unavailable or never loaded", () => {
+    expect(
+      backendSummary({ status: "unavailable" }, undefined, {
+        error: new Error("offline"),
+        lastUpdatedAt: fiveMinAgo,
+        nowMs,
+        timeZone: "UTC",
+      }),
+    ).toEqual({ tone: "danger", text: "May be stale · updated 11:55" });
+
+    expect(backendSummary(undefined, undefined, { error: new Error("offline"), nowMs })).toEqual({
+      tone: "danger",
+      text: "Connection error",
+    });
+  });
+
+  it("preserves healthy summary when there is no error", () => {
+    expect(backendSummary(undefined, undefined)).toEqual({ tone: "muted", text: "Connecting…" });
+    expect(backendSummary({ status: "connected" }, undefined)).toEqual({ tone: "success", text: "Connected" });
+    expect(backendSummary({ status: "unavailable" }, undefined)).toEqual({ tone: "danger", text: "No backend reachable" });
+  });
+});
