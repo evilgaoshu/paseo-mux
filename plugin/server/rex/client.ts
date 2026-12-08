@@ -25,13 +25,17 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { readAgyPidSessionId } from "../harness/agy/paths.js";
-import { readClaudePidSessionId } from "../harness/claude/paths.js";
-import { extractSessionRefFromArgv } from "../herdr-core/session-resolve.js";
-import { mapHcAppToAgentKind } from "../herdr-core/client.js";
+import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { listHookIntegrations } from "../backend/hook-store.js";
+import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../backend/session-ref.js";
+import {
+  mapAgentExecutable,
+  posixQuote,
+  rollupStatus,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { isShellForeground } from "../shell.js";
-import { detectTmuxAgentKind, stripAnsi } from "../tmux/detect.js";
-import { listTmuxHookIntegrations } from "../tmux/hooks.js";
 import {
   clearRexSessionHook,
   readRexSessionHook,
@@ -159,6 +163,8 @@ export interface RexClientOptions {
   promptEnterDelayMs?: number;
   /** Optional `/proc/<pid>/cmdline` argv enricher (injectable for deterministic tests). */
   readProcArgv?: (pid: number) => Promise<string[] | null>;
+  /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
+  probes?: AgentProbeTable;
 }
 
 export interface ResolveRexBinOptions {
@@ -466,33 +472,6 @@ export function mapRexKeyName(key: string): string {
   return mapped.join("+");
 }
 
-function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
-  if (statuses.includes("blocked")) return "blocked";
-  if (statuses.includes("working")) return "working";
-  if (statuses.includes("done")) return "done";
-  if (statuses.includes("idle")) return "idle";
-  return "unknown";
-}
-
-function mapAgentExecutable(kind: string, extraArgs: readonly string[]): string[] {
-  const k = kind.trim().toLowerCase();
-  switch (k) {
-    case "claude":
-    case "claude-code":
-      return ["claude", ...extraArgs];
-    case "codex":
-      return ["codex", ...extraArgs];
-    case "agy":
-    case "antigravity":
-    case "antigravity-cli":
-      return ["agy", ...extraArgs];
-    case "pi":
-      return ["pi", ...extraArgs];
-    default:
-      throw new BackendError("unsupported_agent_kind", `Unsupported Rex agent kind: ${kind}`);
-  }
-}
-
 function parseProgramStatusPayload(raw: unknown): RexProgramStatus | null {
   if (!raw) return null;
   if (Array.isArray(raw)) {
@@ -720,15 +699,6 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-function sanitizeBracketedText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
-}
-
-function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 interface TrackedRexBlockState {
   status: AgentStatus;
   stateChangeSeq: number;
@@ -835,6 +805,7 @@ export class RexClient implements PaneBackend {
   private readonly debounceMs: number;
   private readonly promptEnterDelayMs: number;
   private readonly readProcArgv: (pid: number) => Promise<string[] | null>;
+  private readonly explicitProbes?: AgentProbeTable;
   private readonly customNames = new Map<string, string | null>();
   private readonly revisionByBlock = new Map<string, number>();
   private readonly blockStates = new RexBlockStateTracker();
@@ -886,6 +857,11 @@ export class RexClient implements PaneBackend {
     this.debounceMs = options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS;
     this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
     this.readProcArgv = options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv);
+    this.explicitProbes = options.probes;
+  }
+
+  private getProbes(): AgentProbeTable {
+    return this.explicitProbes ?? getDefaultAgentProbes();
   }
 
   private effectiveSignal(signal?: AbortSignal): AbortSignal {
@@ -1144,16 +1120,13 @@ export class RexClient implements PaneBackend {
 
   /** Report status of installed lightweight session hooks (Rex natively supports OSC 7501/7577 too). */
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
-    const integrations = await listTmuxHookIntegrations({
+    const integrations = await listHookIntegrations("rex", {
       home: this.hookOpts.home,
       env: this.hookOpts.env,
     });
     return {
       type: "integration_list",
-      integrations: integrations.map((item) => ({
-        ...item,
-        label: item.label.replace("(tmux hook)", "(rex)"),
-      })),
+      integrations,
     };
   }
 
@@ -1591,7 +1564,10 @@ export class RexClient implements PaneBackend {
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
-    const argv = mapAgentExecutable(params.kind, extraArgs);
+    const argv = mapAgentExecutable(params.kind, extraArgs, {
+      backendLabel: "Rex",
+      allowAliases: true,
+    });
 
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
@@ -1982,8 +1958,9 @@ export class RexClient implements PaneBackend {
       await this.enrichProcessArgv(proc);
     }
     const progStatus = parseProgramStatusPayload(progStatusRaw);
-    const agentFromStatus = mapHcAppToAgentKind(progStatus?.app);
-    const agentKind = agentFromStatus ?? detectTmuxAgentKind(proc);
+    const probes = this.getProbes();
+    const agentFromStatus = probes.mapAppHint(progStatus?.app);
+    const agentKind = agentFromStatus ?? probes.detectFromProcess(proc);
     const status = mapRexProgramStatus(progStatus);
 
     let agentSession: AgentSessionInfo | null = null;
@@ -2096,52 +2073,27 @@ export class RexClient implements PaneBackend {
     proc: PaneProcessInfo,
     options: RequestOptions,
   ): Promise<AgentSessionInfo | null> {
-    // Layer 1 (local only): Lightweight `$REX_BLOCK` hook file
-    if (!block.host) {
-      const fromHook = await readRexSessionHook(block.id, agentKind, this.hookOpts);
-      if (fromHook) return fromHook;
-    }
-
-    // Layer 2: Foreground process argv resume flags
     const fgProc = proc.foreground_processes[0];
-    const fromArgv = extractSessionRefFromArgv(agentKind, fgProc?.argv);
-    if (fromArgv) return { source: `rex:${agentKind}`, agent: agentKind, ...fromArgv };
-
-    // Layer 3 (local only): Native PID session records (Claude `~/.claude/sessions/<fgPid>.json`, Antigravity `/proc/<fgPid>/fd/*` lock)
-    if (!block.host) {
-      if (agentKind === "claude") {
-        const fgPid = proc.foreground_process_group_id ?? fgProc?.pid ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readClaudePidSessionId(fgPid, {
-            home: this.hookOpts.home,
-            env: this.hookOpts.env,
-          });
-          if (pidSessionId) {
-            return { source: "rex:claude-pid", agent: "claude", kind: "id", value: pidSessionId };
-          }
+    return resolveLayeredSessionRef({
+      agentKind,
+      argvSourcePrefix: "rex",
+      isLocal: !block.host,
+      readHook: () => readRexSessionHook(block.id, agentKind, this.hookOpts),
+      foregroundArgv: fgProc?.argv,
+      proc,
+      pidContext: { home: this.hookOpts.home, env: this.hookOpts.env },
+      probes: this.getProbes(),
+      readFallback: async () => {
+        // Layer 4: Native OSC 7577 `program_resume_records`
+        const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
+        for (const argv of extractResumeArgvs(resumeRaw)) {
+          const ref = extractSessionRefFromArgv(agentKind, argv);
+          if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
         }
-      }
-      if (agentKind === "agy") {
-        const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
-        if (fgPid !== null) {
-          const pidSessionId = await readAgyPidSessionId(fgPid, {
-            home: this.hookOpts.home,
-            env: this.hookOpts.env,
-          });
-          if (pidSessionId) {
-            return { source: "rex:agy-pid", agent: "agy", kind: "id", value: pidSessionId };
-          }
-        }
-      }
-    }
-
-    // Layer 4: Native OSC 7577 `program_resume_records`
-    const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
-    for (const argv of extractResumeArgvs(resumeRaw)) {
-      const ref = extractSessionRefFromArgv(agentKind, argv);
-      if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
-    }
-    return null;
+        return null;
+      },
+      fallbackLocalOnly: false,
+    });
   }
 
   private async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
