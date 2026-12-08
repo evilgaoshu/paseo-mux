@@ -509,8 +509,8 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       expect(listed.panes.map((p) => p.pane_id)).toEqual(["rex:remote-box/block:rb1", "tmux:%1"]);
       // Remote backend MUST NEVER have called local processInstanceId!
       expect(remoteReadId).not.toHaveBeenCalled();
-      // Local backend DID resolve local identity
-      expect(localReadId).toHaveBeenCalledWith(collisionPid);
+      // Dedup probes are cached: pid + tty + host already separate the panes, so no start time is read at all.
+      expect(localReadId).not.toHaveBeenCalled();
     });
 
     it("restart.ts and mux.agent.restart refuse local kill and never touch local /proc when pane.process_identity reports remote: true even for non-prefixed pane IDs colliding with process.pid", async () => {
