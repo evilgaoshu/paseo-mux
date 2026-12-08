@@ -418,7 +418,7 @@ describe("createTuiApprovalSupport", () => {
       const pane: PaneObservation = {
         terminalId: "hc:t9",
         paneId: () => "hc:t9",
-        request: async (method: string, params: Record<string, unknown> = {}) => {
+        request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
           if (method === "pane.read") {
             readCount += 1;
             const current = screen;
@@ -450,7 +450,7 @@ describe("createTuiApprovalSupport", () => {
             return { type: "ok" };
           }
           return {};
-        },
+        }),
         signal: controller.signal,
       };
       const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };

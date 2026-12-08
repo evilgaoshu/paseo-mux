@@ -14,7 +14,7 @@ import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { SocketBackendClient } from "./support/socket-backend-client.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -291,9 +291,9 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       const hc = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
       cleanups.push(() => hc.dispose());
 
-      expect(tmux.client.capabilities("tmux:%1")).toEqual({ closePane: false, guardedWrite: "best-effort" });
-      expect(rex.client.capabilities("rex:block:b1")).toEqual({ closePane: true, guardedWrite: "best-effort" });
-      expect(hc.capabilities("hc:t1")).toEqual({ closePane: false, guardedWrite: "best-effort" });
+      expect(tmux.client.capabilities("tmux:%1")).toEqual({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
+      expect(rex.client.capabilities("rex:block:b1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
+      expect(hc.capabilities("hc:t1")).toEqual({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
 
       expect(tmux.client.capabilities().guardedWrite).toBe("best-effort");
       expect(rex.client.capabilities().guardedWrite).toBe("best-effort");
@@ -320,10 +320,10 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       });
 
       const atomicClient = new SocketBackendClient(fake.socketPath, {
-        capabilities: { closePane: false, guardedWrite: "atomic" },
+        capabilities: { closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "atomic" },
       });
 
-      expect(atomicClient.capabilities("hc:t1")).toEqual({ closePane: false, guardedWrite: "atomic" });
+      expect(atomicClient.capabilities("hc:t1")).toEqual({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "atomic" });
 
       // Matching hash -> ok with mode: "atomic"
       const okRes = await atomicClient.guardedSendKeys("hc:t1", hashGuardedScreen(serverScreen), ["enter"]);
@@ -437,9 +437,9 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         tmux: tmux.client,
       });
 
-      expect(composite.capabilities("hc:t1")).toEqual({ closePane: false, guardedWrite: "best-effort" });
-      expect(composite.capabilities("rex:block:b1")).toEqual({ closePane: true, guardedWrite: "best-effort" });
-      expect(composite.capabilities("tmux:%1")).toEqual({ closePane: false, guardedWrite: "best-effort" });
+      expect(composite.capabilities("hc:t1")).toEqual({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
+      expect(composite.capabilities("rex:block:b1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
+      expect(composite.capabilities("tmux:%1")).toEqual({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
 
       // Mutate tmux screen -> composite.guardedSendKeys rejects without writing to ANY backend
       const staleTmuxHash = hashGuardedScreen("tmux original screen");
@@ -485,7 +485,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       const pane: PaneObservation = {
         terminalId: "tmux:%1",
         paneId: () => "tmux:%1",
-        request: async (method, params, options) => {
+        request: mockBackendRequest(async (method, params, options) => {
           if (method === "agent.get") {
             return { type: "agent_info", agent: makeAgent({ agent_status: "blocked" }) };
           }
@@ -499,7 +499,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
             }
           }
           return result;
-        },
+        }),
         signal: controller.signal,
       };
       const target: ConfigTarget = { pid: 1234, ref: { kind: "id", value: "s-1" }, instanceId: "1234@1" };
@@ -549,7 +549,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         adapter,
         imagePasteSettleMs: 0,
         listAgents: async () => [agent],
-        request: async (method, params, options) => {
+        request: mockBackendRequest(async (method, params, options) => {
           if (method === "pane.send_text") return { type: "ok" };
           const result = await tmux.client.request(method, params, options);
           if (method === "pane.read" && mutateAfterCapture) {
@@ -557,7 +557,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
             tmux.setScreen("Do you want to proceed?\n  rm -rf /\n❯ 1. Yes");
           }
           return result;
-        },
+        }),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (event) => events.push(event),
       });

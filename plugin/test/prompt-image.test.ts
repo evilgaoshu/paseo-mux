@@ -650,7 +650,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           // The pre-Enter re-verification runs after the paste: the screen changes while it runs, but the
@@ -672,7 +672,7 @@ describe("native two-step bracketed-paste image delivery", () => {
           return { type: "ok", mode: "best-effort" };
         }
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });

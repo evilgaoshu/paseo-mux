@@ -15,6 +15,7 @@ import type {
   AgentListResult,
   AgentPromptedResult,
   AgentStartedResult,
+  GuardedSendKeysResult,
   IntegrationListResult,
   OkResult,
   PaneListResult,
@@ -35,7 +36,7 @@ type IsExact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends 
 type AssertTrue<T extends true> = T;
 type IsUnknown<T> = unknown extends T ? ([T] extends [null] ? false : true) : false;
 
-// Compile-time assertions: BackendParams and BackendResults share the exact same 20 keys and no result is `unknown`.
+// Compile-time assertions: BackendParams and BackendResults share the exact same 21 keys and no result is `unknown`.
 type _ExactMethodKeyMatch = AssertTrue<IsExact<keyof BackendParams, keyof BackendResults>>;
 type _NoUnknownResult = AssertTrue<
   { [M in BackendMethod]: IsUnknown<BackendResults[M]> }[BackendMethod] extends false ? true : false
@@ -117,6 +118,7 @@ const SAMPLE_RESULTS: BackendResults = {
   },
   "pane.read": { type: "pane_read", read: { pane_id: "tmux:%1", text: "$ " } },
   "pane.send_keys": { type: "ok" },
+  "pane.guarded_send_keys": { type: "ok", mode: "best-effort" },
   "pane.send_text": { type: "ok" },
   "agent.list": { type: "agent_list", agents: [SAMPLE_AGENT] },
   "agent.get": { type: "agent_info", agent: SAMPLE_AGENT },
@@ -143,6 +145,7 @@ function makeTypedBackend(withClosePane = true): PaneBackend {
     inspectProcessIdentity: vi.fn(async () => SAMPLE_RESULTS["pane.process_identity"]),
     readPane: vi.fn(async () => SAMPLE_RESULTS["pane.read"]),
     paneSendKeys: vi.fn(async () => SAMPLE_RESULTS["pane.send_keys"]),
+    guardedSendKeys: vi.fn(async () => SAMPLE_RESULTS["pane.guarded_send_keys"]),
     sendText: vi.fn(async () => SAMPLE_RESULTS["pane.send_text"]),
     agentList: vi.fn(async () => SAMPLE_RESULTS["agent.list"]),
     agentGet: vi.fn(async () => SAMPLE_RESULTS["agent.get"]),
@@ -173,6 +176,9 @@ describe("BackendResults typed contract", () => {
     expectTypeOf(request("pane.process_identity", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneProcessIdentityResult>>();
     expectTypeOf(request("pane.read", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneReadResult>>();
     expectTypeOf(request("pane.send_keys", { pane_id: "p1", keys: ["enter"] })).toEqualTypeOf<Promise<OkResult>>();
+    expectTypeOf(
+      request("pane.guarded_send_keys", { pane_id: "p1", keys: ["enter"], expected_screen_hash: "h" }),
+    ).toEqualTypeOf<Promise<GuardedSendKeysResult>>();
     expectTypeOf(request("pane.send_text", { pane_id: "p1", text: "hi" })).toEqualTypeOf<Promise<OkResult>>();
     expectTypeOf(request("agent.list")).toEqualTypeOf<Promise<AgentListResult>>();
     expectTypeOf(request("agent.get", { target: "p1" })).toEqualTypeOf<Promise<AgentInfoResult>>();
@@ -208,7 +214,7 @@ describe("BackendResults typed contract", () => {
 });
 
 describe("dispatchBackendRequest runtime routing and defensive conversion", () => {
-  it("dispatches all 20 BackendMethods with typed results and forwards RequestOptions", async () => {
+  it("dispatches all 21 BackendMethods with typed results and forwards RequestOptions", async () => {
     const b = makeTypedBackend(true);
     const signal = new AbortController().signal;
     const opts = { signal };
@@ -284,6 +290,17 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
       await dispatchBackendRequest(b, "test", "pane.send_keys", { pane_id: "tmux:%1", keys: ["esc", "enter"] }, opts),
     ).toEqual(SAMPLE_RESULTS["pane.send_keys"]);
     expect(b.paneSendKeys).toHaveBeenCalledWith("tmux:%1", ["esc", "enter"], opts);
+
+    expect(
+      await dispatchBackendRequest(
+        b,
+        "test",
+        "pane.guarded_send_keys",
+        { pane_id: "tmux:%1", keys: ["enter"], expected_screen_hash: "abc", expected_pid: 7 },
+        opts,
+      ),
+    ).toEqual(SAMPLE_RESULTS["pane.guarded_send_keys"]);
+    expect(b.guardedSendKeys).toHaveBeenCalledWith("tmux:%1", "abc", ["enter"], { ...opts, expectedPid: 7 });
 
     expect(
       await dispatchBackendRequest(b, "test", "pane.send_text", { pane_id: "tmux:%1", text: "hi", bracketed: true }, opts),
