@@ -192,7 +192,9 @@ describe("Pi transcript reader", () => {
     const unsubscribe = reader.subscribe(listener);
     try {
       await writeFile(path, await fixture("plain-chat"));
-      await vi.waitFor(() => expect(listener).toHaveBeenCalled());
+      // macOS FSEvents starts asynchronously and can miss a write made right after watch(); the 2s stat poll is the
+      // backstop, so allow for it.
+      await vi.waitFor(() => expect(listener).toHaveBeenCalled(), { timeout: 5_000 });
       expect((await reader.snapshot()).lastTurnEnd).toBe("completed");
     } finally {
       unsubscribe();
