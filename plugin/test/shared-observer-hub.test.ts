@@ -17,6 +17,7 @@ import { createRexClient } from "../server/rex/client.js";
 import type { RexChildProcess } from "../server/rex/observer.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
+import { mockBackendRequest } from "./fake-backend.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 
 function controlledUpstream() {
@@ -709,7 +710,7 @@ describe("SharedObserverHub (#18-5)", () => {
     const session = new MuxHarnessSession("live-30s", bindingOf(agent, adapter), {
       adapter,
       listAgents,
-      request,
+      request: mockBackendRequest(request),
       subscribe: async () => stream.subscription,
       emit: (ev) => events.push(ev),
     });
