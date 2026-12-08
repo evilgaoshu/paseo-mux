@@ -16,7 +16,7 @@ import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { isShellProcess } from "./shell.js";
-import { listPaneTargets } from "./backend/targets.js";
+import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
 import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, IntegrationListResultSchema, PaneProcessInfoResultSchema, PaneListResultSchema, PingResultSchema, TabListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext, QuotaSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind, createResolver, type AdapterResolver } from "./harness/resolve.js";
@@ -247,10 +247,12 @@ async function paneProcesses(
   })));
 }
 
-/** The same replacement test the session applies on validation: not the harness, another pid, or another tty. */
+/** The same replacement test the session applies on validation: not the harness, another pid, or another known tty. */
 function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<MuxChat["occupant"]>, info: PaneProcessInfo): boolean {
   const pid = info.foreground_process_group_id;
-  return !pid || !adapter.isOccupant(info) || pid !== occupant.pid || (info.tty ?? null) !== occupant.tty;
+  const nextTty = info.tty?.trim() || null;
+  const ttyChanged = occupant.tty !== null && nextTty !== null && occupant.tty !== nextTty;
+  return !pid || !adapter.isOccupant(info) || pid !== occupant.pid || ttyChanged;
 }
 
 /** A terminal can host a new native conversation after /new; keep its older chats separate. */
@@ -729,13 +731,14 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         deps.herdrCoreClient ? findHerdrCoreBinary() : Promise.resolve(null),
         deps.tmuxClient ? findTmuxBinary() : Promise.resolve(null),
       ]);
-      const [workspaces, tabs, panes, agents] = await Promise.all([
+      const [workspaces, tabs, panes, rawAgents] = await Promise.all([
         active.req("workspace.list", {}).then((r) => WorkspaceListResultSchema.parse(r).workspaces),
         active.req("tab.list", {}).then((r) => TabListResultSchema.parse(r).tabs),
         active.req("pane.list", {}).then((r) => PaneListResultSchema.parse(r).panes),
-        // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
-        listPaneTargets(active.req, { includePlain: true }),
+        listPaneTargets(active.req),
       ]);
+      // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
+      const agents = mergePlainPanes(rawAgents, panes);
       const isPlain = (agent: AgentInfo) => !agent.agent;
       const programs = await readPrograms(active.req, agents.filter(isPlain));
       const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));

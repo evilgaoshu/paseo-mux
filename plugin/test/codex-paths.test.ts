@@ -10,7 +10,7 @@ import {
   normalizeCodexPath,
   resolveCodexSessionFile,
 } from "../server/harness/codex/paths.js";
-import { openCodexTranscript, resolveCodexTranscript } from "../server/harness/codex/adapter.js";
+import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../server/harness/codex/adapter.js";
 
 const dirs: string[] = [];
 
@@ -50,7 +50,7 @@ describe("codex paths", () => {
     expect(normalizeCodexPath("/tmp/bad\0.jsonl")).toBeNull();
   });
 
-  it("rejects symlinked rollout files for both id and path refs", async () => {
+  it("rejects symlinked, escaping, and out-of-root rollout files for both id and path refs", async () => {
     const root = await makeTempDir();
     const id = "symlink-1234-5678-90ab-cdef01234567";
     const dayDir = join(root, "sessions", "2026", "12", "06");
@@ -60,9 +60,45 @@ describe("codex paths", () => {
     const linkPath = join(dayDir, `rollout-2026-12-06T09-00-00-${id}.jsonl`);
     await symlink(outsideTarget, linkPath);
 
-    expect(await findCodexRolloutFile(id, { home: root, env: { CODEX_HOME: root } })).toBeNull();
-    expect(await resolveCodexSessionFile({ kind: "path", value: linkPath }, { home: root, env: { CODEX_HOME: root } })).toBeNull();
-    expect(await resolveCodexSessionFile({ kind: "path", value: outsideTarget }, { home: root, env: { CODEX_HOME: root } })).toBe(outsideTarget);
+    const ctx = { home: root, env: { CODEX_HOME: root } };
+    expect(await findCodexRolloutFile(id, ctx)).toBeNull();
+    expect(await resolveCodexSessionFile({ kind: "path", value: linkPath }, ctx)).toBeNull();
+    expect(await resolveCodexTranscript({ kind: "path", value: linkPath }, ctx)).toBeNull();
+
+    // Outside-root regular file is rejected.
+    expect(await resolveCodexSessionFile({ kind: "path", value: outsideTarget }, ctx)).toBeNull();
+    expect(await resolveCodexTranscript({ kind: "path", value: outsideTarget }, ctx)).toBeNull();
+    expect(await codexAdapter.resolveTranscript({ kind: "path", value: outsideTarget }, { cwd: root, ...ctx })).toBeNull();
+
+    // Regular file inside sessions root is accepted.
+    const validFile = join(dayDir, "rollout-2026-12-06T10-00-00-valid.jsonl");
+    await writeFile(validFile, "{}\n", "utf8");
+    expect(await resolveCodexSessionFile({ kind: "path", value: validFile }, ctx)).toBe(validFile);
+    expect(await resolveCodexTranscript({ kind: "path", value: validFile }, ctx)).toMatchObject({
+      path: validFile,
+      nativeSessionKey: validFile,
+    });
+    expect(await codexAdapter.resolveTranscript({ kind: "path", value: validFile }, { cwd: root, ...ctx })).toMatchObject({
+      path: validFile,
+    });
+
+    // Regular file inside a symlinked directory escaping sessions root is rejected.
+    const escapeDir = join(root, "escape-dir");
+    await mkdir(escapeDir, { recursive: true });
+    await writeFile(join(escapeDir, "stolen.jsonl"), "{}\n", "utf8");
+    await symlink(escapeDir, join(root, "sessions", "link-out"));
+    const escaped = join(root, "sessions", "link-out", "stolen.jsonl");
+    expect(await resolveCodexSessionFile({ kind: "path", value: escaped }, ctx)).toBeNull();
+    expect(await resolveCodexTranscript({ kind: "path", value: escaped }, ctx)).toBeNull();
+
+    // Default ~/.codex/sessions remains allowed when CODEX_HOME points elsewhere (env mismatch resilience).
+    const defaultDayDir = join(root, ".codex", "sessions", "2026", "12", "06");
+    await mkdir(defaultDayDir, { recursive: true });
+    const defaultFile = join(defaultDayDir, "rollout-default.jsonl");
+    await writeFile(defaultFile, "{}\n", "utf8");
+    expect(await resolveCodexTranscript({ kind: "path", value: defaultFile }, ctx)).toMatchObject({
+      path: defaultFile,
+    });
   });
 
   it("finds nested YYYY/MM/DD rollout files newest-first", async () => {
