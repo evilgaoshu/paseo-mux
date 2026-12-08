@@ -137,7 +137,7 @@ describe("codexAdapter", () => {
     expect(lazyAccepted).toEqual({ type: "accepted" });
   });
 
-  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock the backend", async () => {
+  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock backend", async () => {
     const events: ProviderEvent[] = [];
     const sent: { method: string; params?: Record<string, unknown> }[] = [];
     let currentAgent = sampleAgent({ agent_status: "idle", agent_session: null });

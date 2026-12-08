@@ -218,7 +218,7 @@ afterEach(() => { for (const session of sessions.splice(0)) session.close(); });
 
 interface WorldOptions { adapter?: HarnessAdapter; agent?: Partial<AgentInfo>; process?: PaneProcessInfo; routesNewWork?: (kind: string | null | undefined) => boolean }
 
-/** One the backend stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
+/** One backend stand-in: a mutable agent, foreground process and screen, plus a log of every request. */
 async function world(options: WorldOptions = {}) {
   const agent = agentOf(options.agent);
   const adapter = options.adapter ?? genericAdapter;

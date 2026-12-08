@@ -18,7 +18,7 @@ import {
 } from "./protocol.js";
 import type { BackendMode } from "../../shared/settings.js";
 import type { BackendsHealth } from "../../shared/rpc.js";
-import { herdrCoreMachine } from "../../shared/remote.js";
+import { remoteHostOf } from "../../shared/remote.js";
 import { mergeSubscriptions } from "./observer.js";
 
 /**
@@ -115,7 +115,7 @@ async function probeProcessIdentity(
     const pid = info.foreground_process_group_id ?? info.shell_pid;
     if (!pid) return null;
     const tty = info.tty?.trim() || null;
-    return { host: herdrCoreMachine(paneId), pid, tty };
+    return { host: remoteHostOf(paneId), pid, tty };
   } catch {
     return null;
   }
