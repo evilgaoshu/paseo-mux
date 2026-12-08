@@ -20,6 +20,7 @@ vi.mock("react", async () => {
 
 vi.mock("react-native", () => ({
   Pressable: "Pressable",
+  RefreshControl: "RefreshControl",
   Text: "Text",
   View: "View",
 }));
@@ -123,11 +124,15 @@ const theme = {
   },
 };
 
-async function renderOverview(data: Record<string, unknown> | undefined, error?: unknown) {
+async function renderOverview(
+  data: Record<string, unknown> | undefined,
+  error?: unknown,
+  opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean } = {},
+) {
   mockOverviewState = {
-    query: { data, error, dataUpdatedAt: Date.now() },
-    refresh: () => {},
-    refreshing: false,
+    query: { data, error, dataUpdatedAt: opts.dataUpdatedAt ?? Date.now() },
+    refresh: opts.refresh ?? (() => {}),
+    refreshing: opts.refreshing ?? false,
   };
   // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves overview.tsx at runtime.
   const modPath = "../client/overview.js";
@@ -263,5 +268,56 @@ describe("MuxOverviewScreen banners", () => {
         expect(icon.props?.color).toBe(theme.colors.foregroundMuted);
       }
     }
+  });
+
+  it("stops showing stale Connected and shows warning status + Retry action when overview refresh fails", async () => {
+    const refresh = vi.fn();
+    const updatedAt = Date.now() - 120_000;
+    const tree = await renderOverview(
+      {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:t1", { status: "idle" })]),
+      },
+      new Error("network offline"),
+      { dataUpdatedAt: updatedAt, refresh },
+    );
+
+    const badges = collectElements(tree, (el) => el.type === Badge);
+    expect(badges).toHaveLength(1);
+    expect(badges[0]!.props?.tone).toBe("warning");
+    expect(String(badges[0]!.props?.label)).toMatch(/^May be stale · updated /);
+    expect(String(badges[0]!.props?.label)).not.toContain("Connected");
+
+    const errorBanner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Couldn't load Mux")[0];
+    expect(errorBanner).toBeDefined();
+    const retryAction = errorBanner!.props?.action as ElementNode | undefined;
+    expect(retryAction?.type).toBe(Button);
+    expect(retryAction?.props?.label).toBe("Retry");
+    (retryAction?.props?.onPress as (() => void) | undefined)?.();
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("wires pull-to-refresh RefreshControl on ScrollView to refreshing and refresh", async () => {
+    const refresh = vi.fn();
+    const tree = (await renderOverview(
+      {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:t1", { status: "idle" })]),
+      },
+      undefined,
+      { refresh, refreshing: true },
+    )) as ElementNode;
+
+    expect(tree.type).toBe("ScrollView");
+    const refreshControl = tree.props?.refreshControl as ElementNode | undefined;
+    expect(refreshControl?.type).toBe("RefreshControl");
+    expect(refreshControl?.props?.refreshing).toBe(true);
+    expect(refreshControl?.props?.onRefresh).toBe(refresh);
+    (refreshControl?.props?.onRefresh as (() => void) | undefined)?.();
+    expect(refresh).toHaveBeenCalledOnce();
   });
 });

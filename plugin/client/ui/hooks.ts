@@ -1,26 +1,90 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { muxChatReadyRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat, openMuxTerminal, type ResolveHome } from "../actions.js";
-import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, type CompanionAction } from "../helpers.js";
+import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS, type CompanionAction } from "../helpers.js";
 import type { Navigation } from "./styles.js";
 
-/** The overview, refetched every few seconds, plus a manual refresh whose spinner lasts until that fetch lands. */
+interface VisibilityDocument {
+  visibilityState?: string;
+  addEventListener?(type: "visibilitychange", listener: () => void): void;
+  removeEventListener?(type: "visibilitychange", listener: () => void): void;
+}
+
+function getVisibilityDocument(): VisibilityDocument | undefined {
+  return (globalThis as { document?: VisibilityDocument }).document;
+}
+
+/** True when the app is active (RN AppState) and the page is not hidden (Web visibilityState). */
+export function isForegroundState(
+  appState: string | undefined = AppState.currentState,
+  visibilityState: string | undefined = getVisibilityDocument()?.visibilityState,
+): boolean {
+  const appActive = appState === "active" || appState === undefined;
+  const docVisible = visibilityState !== "hidden";
+  return appActive && docVisible;
+}
+
+/** Tracks whether the app/page is in the foreground across React Native (`AppState`) and Web (`visibilitychange`). */
+export function useAppForeground(): boolean {
+  const [foreground, setForeground] = useState(() => isForegroundState());
+  useEffect(() => {
+    let appState: string | undefined = AppState.currentState;
+    const sync = () => setForeground(isForegroundState(appState));
+    sync();
+    const subscription = AppState.addEventListener?.("change", (next) => {
+      appState = next;
+      sync();
+    });
+    const doc = getVisibilityDocument();
+    doc?.addEventListener?.("visibilitychange", sync);
+    return () => {
+      subscription?.remove?.();
+      doc?.removeEventListener?.("visibilitychange", sync);
+    };
+  }, []);
+  return foreground;
+}
+
+/** Query options for `useOverview`: pauses polling when backgrounded/hidden and keeps short `staleTime`. */
+export function overviewQueryOptions(foreground: boolean) {
+  return {
+    queryKey: OVERVIEW_QUERY_KEY,
+    enabled: foreground,
+    refetchInterval: foreground ? OVERVIEW_REFETCH_MS : (false as const),
+    refetchIntervalInBackground: false,
+    staleTime: OVERVIEW_STALE_MS,
+  };
+}
+
+/** The overview, refetched while in the foreground, plus a manual refresh whose spinner lasts until that fetch lands. */
 export function useOverview() {
   const fetchOverview = useRpc(muxOverviewRpc);
-  const queryClient = useQueryClient();
-  const query = useQuery({ queryKey: OVERVIEW_QUERY_KEY, queryFn: () => fetchOverview({}), refetchInterval: OVERVIEW_REFETCH_MS });
+  const foreground = useAppForeground();
+  const query = useQuery({
+    ...overviewQueryOptions(foreground),
+    queryFn: () => fetchOverview({}),
+  });
   const [manual, setManual] = useState(false);
+  const mounted = useRef(true);
+  const manualSeq = useRef(0);
   useEffect(() => {
-    if (!query.isFetching && manual) setManual(false);
-  }, [query.isFetching, manual]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const { refetch } = query;
   const refresh = useCallback(() => {
+    const seq = ++manualSeq.current;
     setManual(true);
-    void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
-  }, [queryClient]);
+    void Promise.resolve(refetch())
+      .catch(() => undefined)
+      .finally(() => {
+        if (mounted.current && manualSeq.current === seq) setManual(false);
+      });
+  }, [refetch]);
   return { query, refresh, refreshing: manual };
 }
 
@@ -82,17 +146,22 @@ export function useOpenTerminal(navigation: Navigation) {
  */
 export function useTick(intervalMs: number): number {
   const [tick, setTick] = useState(0);
+  const foreground = useAppForeground();
+  const paused = useRef(false);
   useEffect(() => {
+    if (!foreground) {
+      paused.current = true;
+      return;
+    }
+    if (paused.current) {
+      paused.current = false;
+      setTick((n) => n + 1);
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = () => { timer = setTimeout(() => { setTick((n) => n + 1); arm(); }, intervalMs); };
-    const stop = () => { if (timer) clearTimeout(timer); timer = undefined; };
-    if (AppState.currentState === "active" || AppState.currentState === undefined) arm();
-    const subscription = AppState.addEventListener("change", (next) => {
-      stop();
-      if (next === "active") { setTick((n) => n + 1); arm(); }
-    });
-    return () => { stop(); subscription.remove(); };
-  }, [intervalMs]);
+    arm();
+    return () => { if (timer) clearTimeout(timer); };
+  }, [intervalMs, foreground]);
   return tick;
 }
 
