@@ -249,6 +249,42 @@ describe("HerdrCoreClient persistent UDS connection reuse (#17-4)", () => {
     await expect(client.ping()).rejects.toMatchObject({ code: "aborted" });
     expect(srv.getConnectionCount()).toBe(3);
   });
+
+  it("never resends a non-idempotent write after a transport failure on a reused connection", async () => {
+    const srv = await startMockHcServer((method, _params, sock) => {
+      if (method === "server.status") return { version: "0.1.23", live: srv.getConnectionCount() };
+      if (method === "terminal.keys") {
+        // The daemon may have applied the keystrokes before the socket died: the client must not replay them.
+        sock.destroy();
+        return {};
+      }
+      return {};
+    });
+
+    const client = createHerdrCoreClient({ socketPath: srv.socketPath, snapshotCacheTtlMs: 0 });
+    cleanups.push(() => client.dispose());
+    const keysCalls = () => srv.calls.filter((c) => c.method === "terminal.keys").length;
+
+    // 1. Write reaches the daemon, then the reused socket dies without a reply: reject, no replay, no new socket.
+    expect((await client.hcStatus()).liveTerminals).toBe(1);
+    await expect(client.paneSendKeys("hc:t1", ["a"])).rejects.toThrow(/socket closed|ECONNRESET|EPIPE/);
+    expect(keysCalls()).toBe(1);
+    expect(srv.getConnectionCount()).toBe(1);
+
+    // 2. Same-tick close race on a reused socket: the write fails rather than being retried on a fresh connection.
+    expect((await client.hcStatus()).liveTerminals).toBe(2);
+    srv.sockets[1]!.destroy();
+    await expect(client.paneSendKeys("hc:t1", ["b"])).rejects.toThrow(/socket closed|ECONNRESET|EPIPE/);
+    expect(keysCalls()).toBe(1);
+    expect(srv.getConnectionCount()).toBe(2);
+
+    // 3. The same race for an idempotent read is retried exactly once on a fresh connection.
+    expect((await client.hcStatus()).liveTerminals).toBe(3);
+    srv.sockets[2]!.destroy();
+    expect((await client.hcStatus()).liveTerminals).toBe(4);
+    expect(srv.getConnectionCount()).toBe(4);
+    expect(keysCalls()).toBe(1);
+  });
 });
 
 describe("TTL and mtime/size caches (#17-5)", () => {
