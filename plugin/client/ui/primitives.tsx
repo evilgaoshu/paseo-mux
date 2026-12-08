@@ -82,7 +82,7 @@ export function IconButton({ glyph, label, onPress, styles, disabled }: {
   );
 }
 
-export function Chip({ label, count, selected, tone, icon, onPress, styles, theme, disabled }: {
+export function Chip({ label, count, selected, tone, icon, onPress, styles, theme, disabled, accessibilityRole = "button" }: {
   label: string;
   count?: number;
   selected: boolean;
@@ -93,6 +93,7 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
   styles: Styles;
   theme: Theme;
   disabled?: boolean;
+  accessibilityRole?: "button" | "tab";
 }) {
   const countStyle = useMemo(
     () => (selected ? styles.chipCountOn : tone && count ? [styles.chipCount, { color: toneColor(theme, tone), fontWeight: "600" as const }] : styles.chipCount),
@@ -101,7 +102,7 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
   const baseStyle = selected ? styles.chipOn : styles.chip;
   return (
     <Pressable
-      accessibilityRole="button"
+      accessibilityRole={accessibilityRole}
       accessibilityState={{ selected, disabled: Boolean(disabled) }}
       accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
       disabled={disabled}
