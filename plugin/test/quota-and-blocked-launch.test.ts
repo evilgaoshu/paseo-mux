@@ -1055,7 +1055,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
         {
           adapter,
           listAgents: async () => [],
-          request: async () => ({}),
+          request: mockBackendRequest(async () => ({})),
           subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
           emit: (ev) => events.push(ev),
           negotiatedCapabilities: ["session.metrics"],
