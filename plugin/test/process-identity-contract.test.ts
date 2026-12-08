@@ -17,7 +17,7 @@ import { createRexClient } from "../server/rex/client.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { muxAgentRestartRpc } from "../shared/rpc.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { registerSocketRpcs } from "./support/socket-backend.js";
 import { SocketBackendClient } from "./support/socket-backend-client.js";
@@ -103,7 +103,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
           processIdentity: { local: true, remote: true },
           guardedWrite: "atomic",
         }),
-        request: async () => ({ type: "ok" }),
+        request: mockBackendRequest(async () => ({ type: "ok" })),
         ping: async () => ({ type: "pong", version: "1.0.1", protocol: 1 }),
         integrationList: async () => ({ type: "integration_list", integrations: [] }),
         subscribe: emptySubscription,
@@ -348,6 +348,8 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         home: dir,
         env: {},
       });
+      // The RPC connection is persistent (#50): drop it before the server closes, or server.close() never resolves.
+      cleanups.push(() => client.dispose());
 
       // 1. Remote terminal without foreground token -> supported: false, NEVER reads local /proc or resolveTty
       const remoteUnsupported = await client.inspectProcessIdentity("hc:m/t1");
@@ -519,7 +521,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         restartAgent(
           {
             signal: signalSpy,
-            request: async (method) => {
+            request: mockBackendRequest(async (method) => {
               if (method === "agent.list") return { type: "agent_list", agents: [agent] };
               if (method === "pane.process_info") {
                 return {
@@ -543,7 +545,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
                 };
               }
               throw new Error(`unexpected ${method}`);
-            },
+            }),
           },
           adapter,
           { terminalId: "custom:t1", paneId: "custom:p1" },
@@ -612,7 +614,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         adapter: claudeAdapter,
         capabilities: () => REMOTE_CAPABLE,
         listAgents: async () => [agent],
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
@@ -636,7 +638,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
             } satisfies PaneProcessIdentityResult;
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => emptySubscription(),
         emit: (ev) => events.push(ev),
       });
@@ -686,7 +688,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
           adapter: claudeAdapter,
           capabilities: () => caps,
           listAgents: async () => [agent],
-          request: async (method) => {
+          request: mockBackendRequest(async (method) => {
             if (method === "pane.process_info") {
               return {
                 type: "pane_process_info",
@@ -711,7 +713,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
               } satisfies PaneProcessIdentityResult;
             }
             return { type: "ok" };
-          },
+          }),
           subscribe: async () => emptySubscription(),
           emit: (ev) => events.push(ev),
         });
@@ -748,7 +750,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         adapter: realPiAdapter,
         capabilities: () => REMOTE_CAPABLE,
         listAgents: async () => [fallbackAgent],
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
@@ -772,7 +774,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
             } satisfies PaneProcessIdentityResult;
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => emptySubscription(),
         emit: (ev) => events1.push(ev),
       });
@@ -801,7 +803,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         adapter: realPiAdapter,
         capabilities: () => REMOTE_CAPABLE,
         listAgents: async () => [nonFallbackAgent],
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
@@ -825,7 +827,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
             } satisfies PaneProcessIdentityResult;
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => emptySubscription(),
         emit: (ev) => events2.push(ev),
       });
@@ -850,7 +852,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         adapter,
         capabilities: () => REMOTE_CAPABLE,
         listAgents: async () => [agent],
-        request: async (method) => {
+        request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
@@ -874,7 +876,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
             } satisfies PaneProcessIdentityResult;
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => emptySubscription(),
         emit: () => {},
       });

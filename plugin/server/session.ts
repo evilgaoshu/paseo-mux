@@ -693,10 +693,11 @@ export class MuxHarnessSession {
       return null;
     }
     const previous = binding.occupant;
-    // Local panes keep the single `pane.process_info` probe: the adapter reads the local start time itself, and
-    // asking the backend too would probe the pane twice per validation. Remote panes must use the contract.
+    // Remote panes must use the contract. A backend that can identify remote processes is also asked about panes
+    // whose id carries no host (it may still report them remote). Otherwise local panes keep the single
+    // `pane.process_info` probe: the adapter reads the local start time itself, so asking too would probe twice.
     let procIdentity: PaneProcessIdentityResult | null = null;
-    if (remoteHost !== null) {
+    if (remoteHost !== null || remoteIdentityCapable(agent.pane_id)) {
       procIdentity = PaneProcessIdentityResultSchema.parse(
         await this.deps.request("pane.process_identity", { pane_id: agent.pane_id }, { signal: this.signal }),
       );
