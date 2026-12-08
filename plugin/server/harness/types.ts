@@ -1,10 +1,11 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { AgentPidSessionContext } from "../backend/agent-probes.js";
 import type { AgentSessionRef, AgentStatus, GuardedWriteMode, PaneProcessIdentityResult, PaneProcessInfo } from "../backend/protocol.js";
+import type { ApprovalOptionDescriptor, ApprovalOptionScope } from "../../shared/decision.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 
-export type { InputMode };
+export type { ApprovalOptionDescriptor, ApprovalOptionScope, InputMode };
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
 
@@ -195,6 +196,8 @@ export interface PendingApproval {
   /** Tool arguments; `{ truncated: true }` when too large to ship. */
   args?: unknown;
   approvalMode?: string;
+  /** Structured TUI options observed for this approval, when available. */
+  options?: readonly ApprovalOptionDescriptor[];
   createdAt: string;
 }
 export interface PendingQuestionItem {
@@ -224,6 +227,9 @@ export interface DecisionRecord {
   outcome: DecisionOutcome;
   source: DecisionSource;
   answer?: QuestionAnswer[];
+  optionLabel?: string;
+  optionScope?: ApprovalOptionScope;
+  note?: string;
   at: string;
 }
 export interface ApprovalSnapshot {
@@ -235,7 +241,7 @@ export interface ApprovalSnapshot {
 }
 export type Decision =
   | { type: "allow" }
-  | { type: "deny" }
+  | { type: "deny"; feedback?: string }
   | { type: "answer"; answers: QuestionAnswer[] }
   | { type: "chat" };
 export type ResolveResult =

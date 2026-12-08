@@ -9,11 +9,11 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
-import { supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
+import { formatApprovalOptions, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
 import type { PermissionResponder } from "../server/host.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
-import type { PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
-import { DecisionRowSchema, describeDecision } from "../shared/decision.js";
+import type { ApprovalOptionDescriptor, PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
+import { DecisionRowSchema, describeDecision, describeDecisionOption, formatOptionScope } from "../shared/decision.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
@@ -180,7 +180,7 @@ it("maps a Paseo Allow and a Paseo Deny to the harness and records the decision"
   await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
   await rig.session.approvals.respond("t1", { behavior: "allow", selectedActionId: "allow" });
   await rig.session.approvals.respond("t2", { behavior: "deny", selectedActionId: "deny", message: "no" });
-  expect(rig.approvals.resolveCalls).toEqual([{ id: "t1", decision: { type: "allow" } }, { id: "t2", decision: { type: "deny" } }]);
+  expect(rig.approvals.resolveCalls).toEqual([{ id: "t1", decision: { type: "allow" } }, { id: "t2", decision: { type: "deny", feedback: "no" } }]);
   expect(resolvedIds(rig.events)).toEqual(["t1", "t2"]);
   expect(rows(rig.events).map((row) => [row.id, row.data.outcome, row.data.source])).toEqual([["t1", "approved", "paseo"], ["t2", "denied", "paseo"]]);
   expect(rows(rig.events)[0]).toMatchObject({ pluginId: "paseo-mux", kind: "mux-decision", version: 1 });
@@ -617,4 +617,170 @@ it("uses the session's Paseo agent id and the provider routes session.permission
     if (server) await new Promise<void>((resolve) => server?.close(() => resolve()));
     if (directory) await rm(directory, { recursive: true, force: true });
   }
+});
+
+it("displays read-only options and scopes in approval card description and metadata.mux.options while keeping binary Allow/Deny actions", async () => {
+  const options: ApprovalOptionDescriptor[] = [
+    { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: false, readOnly: false },
+    { index: 2, scope: "session", label: "Yes, allow all edits during this session", keySequence: ["2"], highlighted: true, readOnly: true },
+    { index: 3, scope: "persistent", label: "Yes, and don't ask again", keySequence: ["3"], highlighted: false, readOnly: true },
+    { index: 4, scope: null, label: "Custom policy hook", keySequence: null, highlighted: false, readOnly: true },
+    { index: 5, scope: "deny", label: "No", keySequence: ["5"], highlighted: false, readOnly: false },
+  ];
+
+  const formatted = formatApprovalOptions(options);
+  expect(formatted).toContain("Options on terminal (read-only):");
+  expect(formatted).toContain("  1. Yes [Allow once]");
+  expect(formatted).toContain("▸ 2. Yes, allow all edits during this session [Session · terminal only]");
+  expect(formatted).toContain("  3. Yes, and don't ask again [Persistent · terminal only]");
+  expect(formatted).toContain("  4. Custom policy hook [Read-only · terminal only]");
+  expect(formatted).toContain("  5. No [Deny]");
+  expect(formatted).toContain('Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.');
+
+  // When a unique "once" option is highlighted, omit the extra warning line.
+  const onceHighlighted = formatApprovalOptions([
+    { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
+    { index: 2, scope: "deny", label: "No", keySequence: ["2"], highlighted: false, readOnly: false },
+  ]);
+  expect(onceHighlighted).toContain("▸ 1. Yes [Allow once]");
+  expect(onceHighlighted).not.toContain("Select non-once options in the terminal");
+
+  const rig = await setup();
+  rig.approvals.add(tool("t-opts", { reason: "x".repeat(2500), options }));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+  const card = permissions(rig.events)[0]!;
+  expect(card.actions).toEqual([
+    { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect(card.description!.length).toBeLessThanOrEqual(2048);
+  expect(card.description).toContain("Options on terminal (read-only):");
+  expect(card.description).toContain("▸ 2. Yes, allow all edits during this session [Session · terminal only]");
+  expect(card.metadata).toEqual({
+    mux: {
+      kind: "tool",
+      approvalMode: "always-ask",
+      options: [
+        { index: 1, label: "Yes", scope: "once", highlighted: false, readOnly: false },
+        { index: 2, label: "Yes, allow all edits during this session", scope: "session", highlighted: true, readOnly: true },
+        { index: 3, label: "Yes, and don't ask again", scope: "persistent", highlighted: false, readOnly: true },
+        { index: 4, label: "Custom policy hook", scope: null, highlighted: false, readOnly: true },
+        { index: 5, label: "No", scope: "deny", highlighted: false, readOnly: false },
+      ],
+    },
+  });
+});
+
+it("persists optionLabel, optionScope, and note into DecisionRowData while keeping legacy rows backward-compatible", async () => {
+  expect(formatOptionScope("once")).toBe("Allow once");
+  expect(formatOptionScope("session")).toBe("Session");
+  expect(formatOptionScope("persistent")).toBe("Persistent");
+  expect(formatOptionScope("deny")).toBe("Deny");
+  expect(formatOptionScope(null)).toBe("Read-only (terminal only)");
+  expect(describeDecisionOption({ optionLabel: "Yes", optionScope: "once" })).toBe("Yes (Allow once)");
+  expect(describeDecisionOption({ optionLabel: "  Yes  " })).toBe("Yes");
+  expect(describeDecisionOption({ optionScope: "persistent" })).toBe("Persistent");
+  expect(describeDecisionOption({ optionLabel: "   " })).toBeNull();
+
+  // Legacy DecisionRowData without optionLabel / optionScope still parses cleanly.
+  const legacy = DecisionRowSchema.parse({
+    kind: "tool",
+    outcome: "approved",
+    source: "paseo",
+    title: "Allow tool: bash",
+    at: AT,
+  });
+  expect(legacy.optionLabel).toBeUndefined();
+  expect(legacy.optionScope).toBeUndefined();
+
+  const rig = await setup();
+  rig.approvals.add(tool("t-allow"));
+  rig.approvals.add(tool("t-deny"));
+  rig.approvals.add(tool("t-ext"));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(3));
+
+  // Paseo allow with optionLabel & optionScope returned by harness
+  rig.approvals.resolveOverride = {
+    type: "resolved",
+    outcome: {
+      seq: 10,
+      id: "t-allow",
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      optionLabel: "Yes, proceed (y)",
+      optionScope: "once",
+      at: AT,
+    },
+  };
+  await rig.session.approvals.respond("t-allow", { behavior: "allow", selectedActionId: "allow" });
+
+  // Paseo deny forwards trimmed feedback (and omits feedback when blank)
+  rig.approvals.resolveOverride = {
+    type: "resolved",
+    outcome: {
+      seq: 11,
+      id: "t-deny",
+      kind: "tool",
+      outcome: "denied",
+      source: "paseo",
+      optionLabel: "No",
+      optionScope: "deny",
+      note: "Deny feedback (not sent to terminal): Use safe flags",
+      at: AT,
+    },
+  };
+  await rig.session.approvals.respond("t-deny", { behavior: "deny", selectedActionId: "deny", message: "  Use safe flags  " });
+  expect(rig.approvals.resolveCalls[1]).toEqual({ id: "t-deny", decision: { type: "deny", feedback: "Use safe flags" } });
+
+  // External terminal decision with optionLabel & optionScope
+  rig.approvals.resolveOverride = null;
+  const extRecord = rig.approvals.decide("t-ext", "approved", "terminal");
+  extRecord.optionLabel = "Yes, and don't ask again";
+  extRecord.optionScope = "persistent";
+  await rig.release(1);
+  await vi.waitFor(() => expect(rows(rig.events)).toHaveLength(3));
+
+  const emitted = Object.fromEntries(rows(rig.events).map((r) => [r.id, r.data]));
+  expect(emitted["t-allow"]).toMatchObject({ optionLabel: "Yes, proceed (y)", optionScope: "once" });
+  expect(emitted["t-deny"]).toMatchObject({
+    optionLabel: "No",
+    optionScope: "deny",
+    note: "Deny feedback (not sent to terminal): Use safe flags",
+  });
+  expect(emitted["t-ext"]).toMatchObject({ optionLabel: "Yes, and don't ask again", optionScope: "persistent" });
+
+  // Persisted decisions round-trip cleanly through persistenceOf / parseBinding alongside legacy rows.
+  const binding = bindingOf(makeAgent(), makeFakeAdapter());
+  binding.decisions = [
+    { id: "legacy", data: legacy },
+    { id: "t-allow", data: emitted["t-allow"]! },
+    { id: "t-deny", data: emitted["t-deny"]! },
+  ];
+  const reparsed = parseBinding(persistenceOf(binding), makeFakeAdapter());
+  expect(reparsed.decisions).toHaveLength(3);
+  expect(reparsed.decisions?.[0]?.data).toEqual(legacy);
+  expect(reparsed.decisions?.[1]?.data).toMatchObject({ optionLabel: "Yes, proceed (y)", optionScope: "once" });
+  expect(reparsed.decisions?.[2]?.data).toMatchObject({
+    optionLabel: "No",
+    optionScope: "deny",
+    note: "Deny feedback (not sent to terminal): Use safe flags",
+  });
+});
+
+it("omits feedback on deny when ProviderPermissionResponse.message is absent or whitespace-only", async () => {
+  const rig = await setup();
+  rig.approvals.add(tool("t-blank"));
+  rig.approvals.add(tool("t-none"));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+
+  await rig.session.approvals.respond("t-blank", { behavior: "deny", selectedActionId: "deny", message: "   \n\t  " });
+  await rig.session.approvals.respond("t-none", { behavior: "deny", selectedActionId: "deny" });
+  expect(rig.approvals.resolveCalls).toEqual([
+    { id: "t-blank", decision: { type: "deny" } },
+    { id: "t-none", decision: { type: "deny" } },
+  ]);
 });

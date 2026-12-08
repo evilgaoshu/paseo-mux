@@ -8,7 +8,8 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
-import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
+import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
+import type { ApprovalContext, ConfigTarget, Decision, PaneObservation } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
@@ -204,14 +205,16 @@ describe("createTuiApprovalSupport", () => {
 
   describe("review regressions", () => {
     const PID = 4242;
-    function harness(initial: string) {
+    function harness(initial: string, opts: { label?: string; harness?: ApprovalHarnessId } = {}) {
       const sentKeys: string[][] = [];
+      const rawCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
       const state = { screen: initial, status: "blocked" as AgentStatus };
       const controller = new AbortController();
       const pane: PaneObservation = {
         terminalId: "hc:t9",
         paneId: () => "hc:t9",
         request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
+          rawCalls.push({ method, params });
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
           if (method === "agent.get") return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9", agent_status: state.status }) };
           if (method === "pane.process_info") {
@@ -229,16 +232,25 @@ describe("createTuiApprovalSupport", () => {
         signal: controller.signal,
       };
       const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };
-      const support = createTuiApprovalSupport({ label: "Claude Code" });
+      const support = createTuiApprovalSupport({
+        label: opts.label ?? "Claude Code",
+        ...(opts.harness ? { harness: opts.harness } : {}),
+      });
       const ctx = (): ApprovalContext => ({ pane, status: state.status });
       const snap = async () => {
         const result = await support.snapshotApprovals!(target, null, controller.signal, ctx());
         if (result === "unsupported") throw new Error("unsupported");
         return result.pending;
       };
-      const resolve = (id: string, type: "allow" | "deny") =>
-        support.resolveApproval!(target, id, { type }, controller.signal, ctx());
-      return { state, sentKeys, snap, resolve };
+      const resolve = (id: string, typeOrDecision: "allow" | "deny" | Decision) =>
+        support.resolveApproval!(
+          target,
+          id,
+          typeof typeOrDecision === "string" ? { type: typeOrDecision } : typeOrDecision,
+          controller.signal,
+          ctx(),
+        );
+      return { state, sentKeys, rawCalls, snap, resolve };
     }
     const dialog = (command: string, options = ["❯ 1. Yes", "  2. No"]) =>
       ["────────────────", "Bash command", `  ${command}`, "Do you want to proceed?", ...options, "Esc to cancel"].join("\n");
@@ -404,10 +416,169 @@ describe("createTuiApprovalSupport", () => {
         "  No, exit",
         "  ↑/↓ Navigate · enter Confirm",
       ].join("\n");
-      const h = harness(screen);
+      const h = harness(screen, { label: "Antigravity", harness: "agy" });
       const [card] = await h.snap();
       expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "approved" } });
       expect(h.sentKeys).toEqual([["enter"]]);
+    });
+
+    it("refuses Allow on Claude Code when only a bare '>' cursor is present (cross-harness leak guard)", async () => {
+      for (const screen of [
+        [
+          "Accessing workspace:",
+          "/home/alice",
+          "Do you trust the contents of this project?",
+          "> Yes, I trust this folder",
+          "  No, exit",
+        ].join("\n"),
+        dialog("npm test", ["> 1. Yes", "  2. No"]),
+      ]) {
+        const h = harness(screen, { label: "Claude Code", harness: "claude" });
+        const [card] = await h.snap();
+        expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        expect(h.sentKeys).toEqual([]);
+      }
+    });
+
+    it("populates structured PendingApproval.options on snapshot for Claude, Codex, and Antigravity", async () => {
+      const claude = harness(
+        dialog("npm test", [
+          "❯ 1. Yes",
+          "  2. Yes, allow all edits during this session (shift+tab)",
+          "  3. Yes, and don't ask again for npm",
+          "  4. No",
+        ]),
+        { label: "Claude Code", harness: "claude" },
+      );
+      const [claudeCard] = await claude.snap();
+      expect(claudeCard?.kind).toBe("tool");
+      if (claudeCard?.kind === "tool") {
+        expect(claudeCard.options?.map((o) => [o.index, o.scope, o.highlighted, o.readOnly])).toEqual([
+          [1, "once", true, false],
+          [2, "session", false, true],
+          [3, "persistent", false, true],
+          [4, "deny", false, false],
+        ]);
+      }
+
+      const codex = harness(
+        [
+          "Would you like to run the following command?",
+          "  $ cargo test",
+          "› 1. Yes, proceed (y)",
+          "  2. Yes, and don't ask again for `cargo test`",
+          "  3. No, and tell Codex what to do differently (esc)",
+        ].join("\n"),
+        { label: "Codex", harness: "codex" },
+      );
+      const [codexCard] = await codex.snap();
+      expect(codexCard?.kind).toBe("tool");
+      if (codexCard?.kind === "tool") {
+        expect(codexCard.options?.map((o) => [o.index, o.scope, o.highlighted, o.readOnly])).toEqual([
+          [1, "once", true, false],
+          [2, "persistent", false, true],
+          [3, "deny", false, false],
+        ]);
+      }
+
+      const agy = harness(
+        [
+          "Do you trust the contents of this project?",
+          "> Yes, I trust this folder",
+          "  No, exit",
+          "  ↑/↓ Navigate · enter Confirm",
+        ].join("\n"),
+        { label: "Antigravity", harness: "agy" },
+      );
+      const [agyCard] = await agy.snap();
+      expect(agyCard?.kind).toBe("tool");
+      if (agyCard?.kind === "tool") {
+        expect(agyCard.options?.map((o) => [o.index, o.scope, o.highlighted, o.readOnly])).toEqual([
+          [1, "once", true, false],
+          [2, "deny", false, false],
+        ]);
+      }
+    });
+
+    it("rejects Allow on session, persistent, deny, and unrecognized (scope: null) highlighted options with zero keys written", async () => {
+      const cases: Array<{ name: string; options: string[]; expectReadOnlyMessage?: boolean }> = [
+        {
+          name: "session",
+          options: ["  1. Yes", "❯ 2. Yes, allow all edits during this session (shift+tab)", "  3. No"],
+          expectReadOnlyMessage: true,
+        },
+        {
+          name: "persistent",
+          options: ["  1. Yes", "❯ 2. Yes, and don't ask again for npm", "  3. No"],
+          expectReadOnlyMessage: true,
+        },
+        {
+          name: "deny",
+          options: ["  1. Yes", "❯ 2. No"],
+        },
+        {
+          name: "unrecognized",
+          options: ["  1. Yes", "❯ 2. Delegate to custom policy", "  3. No"],
+        },
+      ];
+
+      for (const tc of cases) {
+        const h = harness(dialog("npm test", tc.options), { label: "Claude Code", harness: "claude" });
+        const [card] = await h.snap();
+        const res = await h.resolve(card!.id, "allow");
+        expect(res, tc.name).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        if (tc.expectReadOnlyMessage && res.type === "rejected") {
+          expect(res.message).toContain("read-only on mobile");
+        }
+        expect(h.sentKeys, tc.name).toEqual([]);
+      }
+    });
+
+    it("records optionLabel and optionScope on DecisionRecord for allow and deny, and preserves deny feedback as note without sending raw text", async () => {
+      const allowHarness = harness(
+        [
+          "Would you like to run the following command?",
+          "  $ cargo test",
+          "› 1. Yes, proceed (y)",
+          "  2. No, and tell Codex what to do differently (esc)",
+        ].join("\n"),
+        { label: "Codex", harness: "codex" },
+      );
+      const [allowCard] = await allowHarness.snap();
+      const allowRes = await allowHarness.resolve(allowCard!.id, "allow");
+      expect(allowRes).toMatchObject({
+        type: "resolved",
+        outcome: {
+          outcome: "approved",
+          source: "paseo",
+          optionLabel: "Yes, proceed (y)",
+          optionScope: "once",
+        },
+      });
+      expect(allowHarness.sentKeys).toEqual([["enter"]]);
+
+      const denyHarness = harness(
+        dialog("rm -rf dist", ["❯ 1. Yes", "  2. No, cancel this command"]),
+        { label: "Claude Code", harness: "claude" },
+      );
+      const [denyCard] = await denyHarness.snap();
+      const denyRes = await denyHarness.resolve(denyCard!.id, {
+        type: "deny",
+        feedback: "  Please keep dist/ intact  ",
+      });
+      expect(denyRes).toMatchObject({
+        type: "resolved",
+        outcome: {
+          outcome: "denied",
+          source: "paseo",
+          optionLabel: "No, cancel this command",
+          optionScope: "deny",
+          note: "Deny feedback (not sent to terminal): Please keep dist/ intact",
+        },
+      });
+      expect(denyHarness.sentKeys).toEqual([["esc"]]);
+      expect(denyHarness.rawCalls.some((c) => c.method === "pane.send_keys")).toBe(false);
+      expect(JSON.stringify(denyHarness.sentKeys)).not.toContain("dist");
     });
 
     it("rejects Allow without sending keys when the screen mutates between pane.read verification and pane.guarded_send_keys (TOCTOU)", async () => {
