@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { AgentSessionRef } from "../../backend/protocol.js";
+import { ancestorConfinedToRoots, confinedRegularSessionPath, lexicallyInside } from "../../activity.js";
 import type { HarnessHostContext } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -42,6 +43,18 @@ export function agyDataDir(ctx: AgyPathContext = {}): string {
 /** Root directory holding Antigravity per-conversation brain directories. */
 export function agyBrainRoot(ctx: AgyPathContext = {}): string {
   return join(agyDataDir(ctx), "brain");
+}
+
+/**
+ * Directories under which Antigravity JSONL transcripts may reside.
+ * Includes both `$AGY_DATA_DIR/brain` (when set) and the default `~/.gemini/antigravity-cli/brain`
+ * so a daemon/pane env mismatch does not falsely reject default-location sessions.
+ */
+export function agySessionRoots(ctx: AgyPathContext = {}): string[] {
+  const primary = agyBrainRoot(ctx);
+  const home = ctx.home ?? homedir();
+  const fallback = join(home, ".gemini", "antigravity-cli", "brain");
+  return primary === fallback ? [primary] : [primary, fallback];
 }
 
 /** Validate an Antigravity conversation ID against path traversal and CLI flag injection. */
@@ -123,12 +136,27 @@ export async function resolveAgyTranscriptPath(
   if (ref.kind === "path") {
     const normalized = normalizeAgyTranscriptPath(ref.value);
     if (!normalized) return null;
-    if (basename(normalized) === TRANSCRIPT_COMPACT) {
-      const siblingFull = join(dirname(normalized), TRANSCRIPT_FULL);
-      if (await isRegularFile(siblingFull, options.signal)) return siblingFull;
+    const roots = agySessionRoots(ctx);
+    const lexical = lexicallyInside(normalized, roots);
+    if (!lexical) return null;
+    if (basename(lexical) === TRANSCRIPT_COMPACT) {
+      const siblingFull = join(dirname(lexical), TRANSCRIPT_FULL);
+      const confinedFull = await confinedRegularSessionPath(siblingFull, roots);
+      options.signal?.throwIfAborted();
+      if (confinedFull) return confinedFull;
     }
-    if (!options.requireExists) return normalized;
-    return (await isRegularFile(normalized, options.signal)) ? normalized : null;
+    const confined = await confinedRegularSessionPath(lexical, roots);
+    options.signal?.throwIfAborted();
+    if (confined) return confined;
+    if (!options.requireExists) {
+      const missingLeaf = await lstat(lexical).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+      );
+      options.signal?.throwIfAborted();
+      if (missingLeaf && (await ancestorConfinedToRoots(lexical, roots))) return lexical;
+    }
+    return null;
   }
 
   const candidates = agyTranscriptCandidates(ref.value, ctx);

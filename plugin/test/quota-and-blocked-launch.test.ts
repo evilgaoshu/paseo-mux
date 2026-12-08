@@ -1,8 +1,12 @@
+import { execFile } from "node:child_process";
 import { registerSocketRpcs } from "./support/socket-backend.js";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const execFileAsync = promisify(execFile);
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
@@ -15,6 +19,7 @@ import {
   claudeQuotaCachePath,
   clearQuotaCachesForTests,
   formatQuotaMetrics,
+  MAX_ROLLOUT_TAIL_BYTES,
   parseAgyUsageOutput,
   readAgyQuotaCache,
   readClaudeQuotaCache,
@@ -385,6 +390,86 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       weekly: { usedPercent: 17, resetsAt: reset7dSec * 1000 },
       updatedAt: new Date(now).toISOString(),
     });
+  });
+
+  it("reads only the tail window of large Codex rollout files via safe fd and rejects symlinks/FIFOs", async () => {
+    const codexHome = join(dir, ".codex-tail");
+    const dayDir = join(codexHome, "sessions", "2026", "12", "07");
+    await mkdir(dayDir, { recursive: true });
+    const now = Date.UTC(2026, 11, 7, 10, 0, 0);
+    const reset5hSec = Math.floor((now + 3 * 3600_000) / 1000);
+    const reset7dSec = Math.floor((now + 5 * 86400_000) / 1000);
+
+    const earlyRateLine = JSON.stringify({
+      type: "event_msg",
+      timestamp: new Date(now - 60_000).toISOString(),
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          primary: { used_percent: 11, window_minutes: 300, resets_at: reset5hSec },
+        },
+      },
+    });
+    // Use multi-byte UTF-8 filler so the tail cut lands mid-line / mid-character.
+    const fillerLine = JSON.stringify({ type: "event_msg", payload: { type: "noise", text: "你好世界".repeat(250) } });
+    const fillerCount = Math.ceil((MAX_ROLLOUT_TAIL_BYTES + 64 * 1024) / (Buffer.byteLength(fillerLine) + 1));
+    const filler = Array.from({ length: fillerCount }, () => fillerLine).join("\n");
+
+    const rolloutPath = join(dayDir, "rollout-2026-12-07T09-00-00-large.jsonl");
+
+    // 1. rate_limits ONLY at offset 0 (> 256 KiB before EOF) -> NOT seen because only the tail is read.
+    await writeFile(rolloutPath, `${earlyRateLine}\n${filler}\n`, "utf8");
+    clearQuotaCachesForTests();
+    expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toBeNull();
+
+    // 2. rate_limits appended to the tail of a > 300 KiB file -> found accurately across UTF-8 boundary.
+    const tailRateLine = JSON.stringify({
+      type: "event_msg",
+      timestamp: new Date(now).toISOString(),
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          primary: { used_percent: 63, window_minutes: 300, resets_at: reset5hSec },
+          secondary: { used_percent: 29, window_minutes: 10080, resets_at: reset7dSec },
+        },
+      },
+    });
+    await writeFile(rolloutPath, `${earlyRateLine}\n${filler}\n${tailRateLine}\n`, "utf8");
+    clearQuotaCachesForTests();
+    expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toEqual({
+      fiveHour: { usedPercent: 63, resetsAt: reset5hSec * 1000 },
+      weekly: { usedPercent: 29, resetsAt: reset7dSec * 1000 },
+      updatedAt: new Date(now).toISOString(),
+    });
+
+    // 2b. A window that starts exactly on a line boundary keeps that first whole line.
+    const windowHead = `${tailRateLine}\n`;
+    const windowRest = `${"y".repeat(MAX_ROLLOUT_TAIL_BYTES - Buffer.byteLength(windowHead) - 1)}\n`;
+    await writeFile(rolloutPath, `${"x".repeat(100)}\n${windowHead}${windowRest}`, "utf8");
+    clearQuotaCachesForTests();
+    expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toMatchObject({
+      fiveHour: { usedPercent: 63, resetsAt: reset5hSec * 1000 },
+    });
+
+    // 3. Symlinked rollout file and FIFO are rejected cleanly without blocking.
+    await rm(rolloutPath);
+    const outside = join(dir, "outside-rollout.jsonl");
+    await writeFile(outside, `${tailRateLine}\n`, "utf8");
+    await symlink(outside, rolloutPath);
+    clearQuotaCachesForTests();
+    expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toBeNull();
+
+    await rm(rolloutPath);
+    await execFileAsync("mkfifo", [rolloutPath]);
+    clearQuotaCachesForTests();
+    expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toBeNull();
+
+    // 4. Claude quota cache also rejects a FIFO without blocking.
+    const host = { home: dir, env: { XDG_STATE_HOME: join(dir, "state-fifo") } };
+    const claudeCache = claudeQuotaCachePath(host);
+    await mkdir(join(dir, "state-fifo", "paseo-mux"), { recursive: true });
+    await execFileAsync("mkfifo", [claudeCache]);
+    expect(await readClaudeQuotaCache(host, now)).toBeNull();
   });
 
   it("parses and caches manual Antigravity `/usage` output (never auto-invoked) and cleans up caches + statusLine on uninstall", async () => {

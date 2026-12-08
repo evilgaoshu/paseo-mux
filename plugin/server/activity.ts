@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, open, readlink, realpath, type FileHandle } from "node:fs/promises";
-import { isAbsolute, resolve, sep } from "node:path";
+import { dirname, isAbsolute, resolve, sep } from "node:path";
 import type { AgentStatus } from "./backend/protocol.js";
 import type { TranscriptLineFolder, TranscriptRead, TranscriptSummary } from "./harness/types.js";
 
@@ -171,6 +171,51 @@ export async function confinedSessionPath(path: string, roots: readonly string[]
     // Missing or unreadable: no facts.
   }
   return null;
+}
+
+/**
+ * Like {@link confinedSessionPath}, and additionally requires the final path itself to be a regular file
+ * (not a symlink, FIFO, or directory), matching `O_NOFOLLOW` + `stat.isFile()` transcript reads.
+ */
+export async function confinedRegularSessionPath(path: string, roots: readonly string[]): Promise<string | null> {
+  const normal = lexicallyInside(path, roots);
+  if (!normal) return null;
+  try {
+    const st = await lstat(normal);
+    if (!st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  return confinedSessionPath(normal, roots);
+}
+
+/**
+ * For a path that is already lexically inside one of `roots` but does not exist yet, verify that no existing
+ * ancestor directory inside that root is a symlink escaping the root.
+ */
+export async function ancestorConfinedToRoots(path: string, roots: readonly string[]): Promise<boolean> {
+  const normal = lexicallyInside(path, roots);
+  if (!normal) return false;
+  for (const root of roots) {
+    const base = resolve(root);
+    const prefix = base.endsWith(sep) ? base : base + sep;
+    if (!normal.startsWith(prefix)) continue;
+    const realRoot = await realpath(base).catch(() => null);
+    if (!realRoot) return true;
+    const realPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+    let cur = dirname(normal);
+    while (cur.startsWith(prefix)) {
+      const realCur = await realpath(cur).catch(() => null);
+      if (realCur !== null) {
+        return realCur === realRoot || realCur.startsWith(realPrefix);
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return true;
+  }
+  return false;
 }
 
 /** Whether an already-resolved path lies inside one of `roots` once those are resolved too. */
