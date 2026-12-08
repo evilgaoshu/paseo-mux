@@ -13,7 +13,7 @@ import { observePiBranch, parsePiTranscript, piModelContextWindow } from "../ser
 import { listPiCommands } from "../server/harness/pi/commands.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const baseConfig: ProviderSessionConfig = {
   cwd: "/work",
@@ -231,7 +231,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
     const session = new MuxHarnessSession("s-cache", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
-      request: async (method) => {
+      request: mockBackendRequest(async (method) => {
         if (method === "pane.process_info") {
           return {
             type: "pane_process_info",
@@ -239,7 +239,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
           };
         }
         return {};
-      },
+      }),
       subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
       emit: (e) => events.push(e),
       modelCache,

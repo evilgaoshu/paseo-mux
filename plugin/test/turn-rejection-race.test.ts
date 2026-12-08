@@ -7,6 +7,7 @@ import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import type { RestoredPromptOutcome } from "../server/harness/types.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 /**
  * F5: a status observation made while `submitPrompt` is still pending must not accept the reservation, or a later
@@ -33,7 +34,7 @@ async function setup(options: { discard?: (text: string) => Promise<RestoredProm
   let rejection: string | null = null;
   const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [structuredClone(agent)],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "pane",
         foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } };
       if (method === "agent.prompt") {
@@ -44,7 +45,7 @@ async function setup(options: { discard?: (text: string) => Promise<RestoredProm
         if (reject) throw new BackendError("agent_not_ready", reject);
       }
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
   });

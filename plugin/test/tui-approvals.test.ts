@@ -9,6 +9,7 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
   return {
@@ -80,7 +81,7 @@ describe("createTuiApprovalSupport", () => {
     const pane: PaneObservation = {
       terminalId: "hc:t6",
       paneId: () => "hc:t6",
-      request,
+      request: mockBackendRequest(request),
       signal: controller.signal,
     };
     const target: ConfigTarget = {
@@ -165,14 +166,14 @@ describe("createTuiApprovalSupport", () => {
     const pane: PaneObservation = {
       terminalId: "hc:t11",
       paneId: () => "hc:t11",
-      request: async (method) => {
+      request: mockBackendRequest(async (method) => {
         if (method === "pane.read") {
           const text = frames[Math.min(frameIndex, frames.length - 1)]!;
           frameIndex += 1;
           return { type: "pane_read", read: { pane_id: "hc:t11", text } };
         }
         return {};
-      },
+      }),
       signal: controller.signal,
     };
     const target: ConfigTarget = { pid: 893877, ref: { kind: "id", value: "pending:hc:t11" }, instanceId: "893877@1" };
@@ -203,7 +204,7 @@ describe("createTuiApprovalSupport", () => {
       const pane: PaneObservation = {
         terminalId: "hc:t9",
         paneId: () => "hc:t9",
-        request: async (method: string, params: Record<string, unknown> = {}) => {
+        request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
           if (method === "agent.get") return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9", agent_status: state.status }) };
           if (method === "pane.process_info") {
@@ -214,7 +215,7 @@ describe("createTuiApprovalSupport", () => {
             return { ok: true };
           }
           return {};
-        },
+        }),
         signal: controller.signal,
       };
       const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };
@@ -680,7 +681,7 @@ describe("createTuiApprovalSupport", () => {
     const session = new MuxHarnessSession("s-hc", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
-      request: async (method) => {
+      request: mockBackendRequest(async (method) => {
         if (method === "pane.process_info") {
           return {
             type: "pane_process_info",
@@ -688,7 +689,7 @@ describe("createTuiApprovalSupport", () => {
           };
         }
         return {};
-      },
+      }),
       subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
       emit: (e) => events.push(e),
     });

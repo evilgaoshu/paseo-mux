@@ -4,6 +4,7 @@ import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const config = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 function makeAgent(): AgentInfo {
@@ -32,13 +33,13 @@ async function setup(options: { withConfig?: boolean; open?: boolean; agent?: Pa
   const delivered: string[] = [];
   const session = new MuxHarnessSession("local", bindingOf(agent, adapter), {
     adapter, listAgents: async () => [agent],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
         pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/fake",
         foreground_processes: [{ pid: 100, name: "fake" }] } };
       delivered.push(method);
       return { type: "agent_prompted", agent };
-    },
+    }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(ProviderEventSchema.parse(event)),
   });
