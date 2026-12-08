@@ -202,12 +202,14 @@ export class FileTail {
     mtimeMs: number,
     updatedAt: string,
     statKey: string,
+    header: Buffer<ArrayBuffer> = Buffer.alloc(0),
   ): FileTailSnapshot {
     if (this.exists && this.unusable === reason && this.cachedSnapshot && this.observedStatKey === statKey) {
       this.cachedRacy = isRacy(mtimeMs);
       return this.cachedSnapshot;
     }
     this.reset();
+    this.header = header;
     this.exists = true;
     this.unusable = reason;
     this.identity = identity;
@@ -293,6 +295,17 @@ export class FileTail {
         if (this.closed) throw new Error("File tail is closed");
         return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
       }
+      // Over a line cap mid-read: keep the first line so later appends, which can only keep it over, are recognised cheaply.
+      const oversized = () =>
+        this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey, this.header);
+      if (this.exists && this.unusable === "oversized" && this.header.length && this.identity === identity && size >= this.fileSize) {
+        const prefix = Buffer.alloc(this.header.length);
+        const { bytesRead } = await file.read(prefix, 0, prefix.length, 0);
+        if (bytesRead === prefix.length && prefix.equals(this.header)) {
+          if (this.closed) throw new Error("File tail is closed");
+          return oversized();
+        }
+      }
       const unchangedStat =
         this.exists &&
         this.unusable === null &&
@@ -326,18 +339,18 @@ export class FileTail {
         if (firstNl === -1) {
           if (this.partial.length + chunk.length > this.maxLineBytes) {
             if (this.closed) throw new Error("File tail is closed");
-            return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+            return oversized();
           }
           this.partial = this.partial.length ? Buffer.concat([this.partial, chunk]) : Buffer.from(chunk);
           continue;
         }
         if (this.partial.length + firstNl > this.maxLineBytes) {
           if (this.closed) throw new Error("File tail is closed");
-          return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+          return oversized();
         }
         if (this.maxLines !== undefined && this.lines.length >= this.maxLines) {
           if (this.closed) throw new Error("File tail is closed");
-          return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+          return oversized();
         }
         const firstBuf = this.partial.length
           ? Buffer.concat([this.partial, chunk.subarray(0, firstNl)])
@@ -348,11 +361,11 @@ export class FileTail {
         for (let end = chunk.indexOf(10, start); end !== -1; end = chunk.indexOf(10, start)) {
           if (end - start > this.maxLineBytes) {
             if (this.closed) throw new Error("File tail is closed");
-            return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+            return oversized();
           }
           if (this.maxLines !== undefined && this.lines.length >= this.maxLines) {
             if (this.closed) throw new Error("File tail is closed");
-            return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+            return oversized();
           }
           this.lines.push(chunk.subarray(start, end).toString("utf8").replace(/\r$/, ""));
           start = end + 1;
@@ -360,7 +373,7 @@ export class FileTail {
         const remainder = chunk.subarray(start);
         if (remainder.length > this.maxLineBytes) {
           if (this.closed) throw new Error("File tail is closed");
-          return this.markUnusable("oversized", identity, size, fileStat.mtimeNs, fileStat.ctimeNs, mtimeMs, updatedAt, statKey);
+          return oversized();
         }
         this.partial = remainder.length ? Buffer.from(remainder) : Buffer.alloc(0);
       }

@@ -187,8 +187,9 @@ async function readSafeFileTail(filePath: string, maxBytes: number): Promise<str
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size === 0) return null;
-    const start = Math.max(0, stat.size - maxBytes);
-    const toRead = Math.min(stat.size, maxBytes);
+    // One extra leading byte when seeking: if it is a newline, the window starts on a whole line that must be kept.
+    const start = Math.max(0, stat.size - maxBytes - 1);
+    const toRead = stat.size - start;
     const buf = Buffer.alloc(toRead);
     let totalRead = 0;
     while (totalRead < toRead) {

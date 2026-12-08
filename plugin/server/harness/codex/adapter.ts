@@ -75,7 +75,7 @@ export async function resolveCodexTranscript(
     if (!normalized) return null;
     const confined = await confinedRegularSessionPath(normalized, codexSessionRoots(ctx));
     if (!confined) return null;
-    return { path: confined, nativeSessionKey: confined, pathContext: ctx };
+    return { path: confined, nativeSessionKey: normalized, pathContext: ctx };
   }
   if (!isSafeCodexSessionId(ref.value)) return null;
   const existing = await findCodexRolloutFile(ref.value, ctx, ctx.signal);

@@ -442,6 +442,15 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       updatedAt: new Date(now).toISOString(),
     });
 
+    // 2b. A window that starts exactly on a line boundary keeps that first whole line.
+    const windowHead = `${tailRateLine}\n`;
+    const windowRest = `${"y".repeat(MAX_ROLLOUT_TAIL_BYTES - Buffer.byteLength(windowHead) - 1)}\n`;
+    await writeFile(rolloutPath, `${"x".repeat(100)}\n${windowHead}${windowRest}`, "utf8");
+    clearQuotaCachesForTests();
+    expect(await readCodexLatestQuota({ home: dir, env: { CODEX_HOME: codexHome } }, now)).toMatchObject({
+      fiveHour: { usedPercent: 63, resetsAt: reset5hSec * 1000 },
+    });
+
     // 3. Symlinked rollout file and FIFO are rejected cleanly without blocking.
     await rm(rolloutPath);
     const outside = join(dir, "outside-rollout.jsonl");
