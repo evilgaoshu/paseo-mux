@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { lstat } from "node:fs/promises";
+import { lstat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
@@ -26,7 +26,18 @@ import {
   type PiSessionRef,
 } from "./session-path.js";
 import { mapPiBranchToProviderItems } from "./to-provider-items.js";
-import { activePiBranch, MAX_PI_ENTRIES, observePiBranch, parsePiTranscript, piTitle, record, type PiUsageEstimate } from "./transcript.js";
+import {
+  activePiBranchFromMap,
+  MAX_PI_ENTRIES,
+  observePiBranch,
+  parsePiEntryLine,
+  parsePiHeader,
+  piEntryTitleUpdate,
+  record,
+  type PiEntry,
+  type PiSessionHeader,
+  type PiUsageEstimate,
+} from "./transcript.js";
 
 export interface PiTranscriptLocator extends TranscriptLocator {
   /** The bound native ref, for the live-leaf handshake. */
@@ -69,6 +80,143 @@ function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): PiTra
 }
 
 const EMPTY_IDLE_SNAPSHOT = emptySnapshot("idle");
+const PI_READ_CHUNK_BYTES = 64 * 1024;
+const PI_TAIL_VERIFY_BYTES = 64;
+const NEWLINE_BUF = Buffer.from([10]);
+
+interface PiIncrementalReadState {
+  identity: string;
+  offset: number;
+  headerBytes: Buffer;
+  tailBytes: Buffer;
+  partial: Buffer;
+  lineCount: number;
+  header: PiSessionHeader;
+  entries: PiEntry[];
+  byId: Map<string, PiEntry>;
+  lineDigests: Map<number, string>;
+  title: string | undefined;
+  invalid: boolean;
+}
+
+type PiChunkReadResult =
+  | { status: "short_read" }
+  | { status: "header_too_large" }
+  | { status: "header_incomplete" }
+  | { status: "too_many_lines" }
+  | {
+      status: "ok";
+      offset: number;
+      headerBytes?: Buffer;
+      headerLine?: string;
+      newLines: string[];
+      startLineIndex: number;
+      lineCount: number;
+      partial: Buffer;
+      tailBytes: Buffer;
+    };
+
+function appendTailWindow(previous: Buffer, chunk: Buffer): Buffer {
+  if (chunk.length >= PI_TAIL_VERIFY_BYTES) {
+    return Buffer.from(chunk.subarray(chunk.length - PI_TAIL_VERIFY_BYTES));
+  }
+  const combined = previous.length ? Buffer.concat([previous, chunk]) : chunk;
+  return combined.length > PI_TAIL_VERIFY_BYTES
+    ? Buffer.from(combined.subarray(combined.length - PI_TAIL_VERIFY_BYTES))
+    : Buffer.from(combined);
+}
+
+async function readPiChunks(
+  file: FileHandle,
+  startOffset: number,
+  endOffset: number,
+  initialPartial: Buffer,
+  initialLineCount: number,
+  initialTailBytes: Buffer,
+  signal?: AbortSignal,
+): Promise<PiChunkReadResult> {
+  const maxTotalLines = MAX_PI_ENTRIES + 1;
+  let pos = startOffset;
+  let partial = initialPartial;
+  let lineCount = initialLineCount;
+  let tailBytes = initialTailBytes;
+  let headerBytes: Buffer | undefined;
+  let headerLine: string | undefined;
+  const startLineIndex = initialLineCount;
+  const newLines: string[] = [];
+
+  if (endOffset > startOffset) {
+    const buffer = Buffer.alloc(Math.min(PI_READ_CHUNK_BYTES, endOffset - startOffset));
+    while (pos < endOffset) {
+      signal?.throwIfAborted();
+      const toRead = Math.min(buffer.length, endOffset - pos);
+      const { bytesRead } = await file.read(buffer, 0, toRead, pos);
+      if (!bytesRead) return { status: "short_read" };
+      pos += bytesRead;
+      const chunk = buffer.subarray(0, bytesRead);
+      tailBytes = appendTailWindow(tailBytes, chunk);
+
+      let cursor = 0;
+      while (cursor < chunk.length) {
+        const nl = chunk.indexOf(10, cursor);
+        if (nl === -1) {
+          const piece = chunk.subarray(cursor);
+          if (lineCount === 0 && partial.length + piece.length >= MAX_PI_HEADER_BYTES) {
+            return { status: "header_too_large" };
+          }
+          partial = partial.length ? Buffer.concat([partial, piece]) : Buffer.from(piece);
+          break;
+        }
+        const segment = chunk.subarray(cursor, nl);
+        const lineBuf = partial.length ? Buffer.concat([partial, segment]) : segment;
+        partial = Buffer.alloc(0);
+
+        if (lineCount === 0) {
+          if (lineBuf.length >= MAX_PI_HEADER_BYTES) return { status: "header_too_large" };
+          headerBytes = Buffer.concat([lineBuf, NEWLINE_BUF]);
+          headerLine = lineBuf.toString("utf8");
+          lineCount = 1;
+        } else {
+          if (lineCount >= maxTotalLines) return { status: "too_many_lines" };
+          newLines.push(lineBuf.toString("utf8"));
+          lineCount++;
+        }
+        cursor = nl + 1;
+      }
+    }
+  }
+
+  if (pos !== endOffset) return { status: "short_read" };
+  if (lineCount === 0) {
+    if (endOffset >= MAX_PI_HEADER_BYTES) return { status: "header_too_large" };
+    return { status: "header_incomplete" };
+  }
+  return {
+    status: "ok",
+    offset: pos,
+    headerBytes,
+    headerLine,
+    newLines,
+    startLineIndex,
+    lineCount,
+    partial,
+    tailBytes,
+  };
+}
+
+async function matchesFileRange(file: FileHandle, expected: Buffer, position: number, signal?: AbortSignal): Promise<boolean> {
+  if (!expected.length) return true;
+  signal?.throwIfAborted();
+  const actual = Buffer.alloc(expected.length);
+  let readTotal = 0;
+  while (readTotal < expected.length) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await file.read(actual, readTotal, expected.length - readTotal, position + readTotal);
+    if (!bytesRead) return false;
+    readTotal += bytesRead;
+  }
+  return actual.equals(expected);
+}
 
 /**
  * `liveLeaf` supplies the identity-verified in-memory leaf (null = an empty live branch). It is asked after the file
@@ -85,6 +233,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
   let observedStatKey: string | null = null;
   let polling = false;
   let cached: { fileRevision: string; leaf: string | null | undefined; snapshot: PiTranscriptSnapshot; racy: boolean } | undefined;
+  let readState: PiIncrementalReadState | undefined;
 
   function notify() {
     for (const listener of listeners) listener();
@@ -139,13 +288,23 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     timer = undefined;
   }
 
-  async function snapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
+  // `readState` is mutated across awaits, so overlapping snapshots must run one at a time: two concurrent appends
+  // from the same offset would otherwise stage the same entries twice and poison the state as duplicate ids.
+  let reads: Promise<unknown> = Promise.resolve();
+  function snapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
+    const read = reads.then(() => readSnapshot(signal));
+    reads = read.catch(() => {});
+    return read;
+  }
+
+  async function readSnapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
     signal?.throwIfAborted();
     if (closed) throw new Error("Pi transcript reader is closed");
     if (!path) return emptySnapshot("unknown");
     const opened = await openSafePiFile(path, MAX_PI_TRANSCRIPT_BYTES).catch(() => undefined);
     if (!opened) {
       cached = undefined;
+      readState = undefined;
       const state = await safePathState(path, "file");
       // An unusable file that still exists (oversized, symlinked ancestor) keeps the poll's own stat key; marking it
       // "missing" would make every poll tick look like a change and re-notify forever.
@@ -160,44 +319,168 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       if (closed) throw new Error("Pi transcript reader is closed");
       const leaf = await options.liveLeaf?.();
       if (cached?.fileRevision === fileRevision && cached.leaf === leaf && !cached.racy) return cached.snapshot;
-      // Read at most the size sampled at open. Concurrent appends are read on the next snapshot.
-      const bytes = Buffer.alloc(size);
-      let offset = 0;
-      while (offset < size) {
-        signal?.throwIfAborted();
-        const { bytesRead } = await file.read(bytes, offset, size - offset, offset);
-        if (!bytesRead) break;
-        offset += bytesRead;
+
+      const fileUnchangedForLeafSwitch =
+        cached !== undefined &&
+        cached.fileRevision === fileRevision &&
+        !cached.racy &&
+        readState !== undefined &&
+        readState.identity === identity &&
+        !readState.invalid;
+
+      if (!fileUnchangedForLeafSwitch) {
+        let didIncrementalAppend = false;
+
+        if (
+          readState !== undefined &&
+          readState.identity === identity &&
+          size > readState.offset &&
+          readState.headerBytes.length > 0
+        ) {
+          const headerMatches = await matchesFileRange(file, readState.headerBytes, 0, signal);
+          const tailMatches =
+            headerMatches &&
+            (await matchesFileRange(
+              file,
+              readState.tailBytes,
+              readState.offset - readState.tailBytes.length,
+              signal,
+            ));
+          signal?.throwIfAborted();
+          if (closed) throw new Error("Pi transcript reader is closed");
+          if (headerMatches && tailMatches) {
+            if (readState.invalid) {
+              return emptySnapshot("unknown", updatedAt);
+            }
+            const appended = await readPiChunks(
+              file,
+              readState.offset,
+              size,
+              readState.partial,
+              readState.lineCount,
+              readState.tailBytes,
+              signal,
+            );
+            signal?.throwIfAborted();
+            if (closed) throw new Error("Pi transcript reader is closed");
+            if (appended.status === "short_read") {
+              readState = undefined;
+              return emptySnapshot("unknown", updatedAt);
+            }
+            if (appended.status === "too_many_lines") {
+              readState.invalid = true;
+              return emptySnapshot("unknown", updatedAt);
+            }
+            if (appended.status !== "ok") {
+              readState = undefined;
+              return emptySnapshot("unknown", updatedAt);
+            }
+
+            // Stage newly appended entries and compute SHA-256 ONLY for newly appended entries.
+            const stagedEntries: PiEntry[] = [];
+            const stagedDigests: string[] = [];
+            const stagedIds = new Set<string>();
+            for (let i = 0; i < appended.newLines.length; i++) {
+              const line = appended.newLines[i]!;
+              const lineIndex = appended.startLineIndex + i;
+              const entry = parsePiEntryLine(line, lineIndex);
+              if (!entry) continue;
+              if (readState.byId.has(entry.id) || stagedIds.has(entry.id)) {
+                readState.invalid = true;
+                return emptySnapshot("unknown", updatedAt);
+              }
+              stagedIds.add(entry.id);
+              stagedEntries.push(entry);
+              stagedDigests.push(createHash("sha256").update(line).digest("base64"));
+            }
+
+            readState.offset = appended.offset;
+            readState.partial = appended.partial;
+            readState.tailBytes = appended.tailBytes;
+            readState.lineCount = appended.lineCount;
+            for (let i = 0; i < stagedEntries.length; i++) {
+              const entry = stagedEntries[i]!;
+              readState.entries.push(entry);
+              readState.byId.set(entry.id, entry);
+              readState.lineDigests.set(entry.lineIndex, stagedDigests[i]!);
+              const titleUpdate = piEntryTitleUpdate(entry);
+              if (titleUpdate.hasUpdate) readState.title = titleUpdate.title;
+            }
+            didIncrementalAppend = true;
+          }
+        }
+
+        if (!didIncrementalAppend) {
+          // Full bounded chunked re-read (initial load, truncation, rotation, inode/header mismatch, or racy same-size check).
+          const full = await readPiChunks(file, 0, size, Buffer.alloc(0), 0, Buffer.alloc(0), signal);
+          signal?.throwIfAborted();
+          if (closed) throw new Error("Pi transcript reader is closed");
+          if (full.status === "header_incomplete") {
+            readState = undefined;
+            return emptySnapshot("idle", updatedAt);
+          }
+          if (full.status !== "ok" || !full.headerBytes || full.headerLine === undefined) {
+            readState = undefined;
+            return emptySnapshot("unknown", updatedAt);
+          }
+          const header = parsePiHeader(full.headerLine);
+          if (!header || (locator.expectedSessionId && header.id !== locator.expectedSessionId)) {
+            readState = undefined;
+            return emptySnapshot("unknown", updatedAt);
+          }
+
+          const entries: PiEntry[] = [];
+          const byId = new Map<string, PiEntry>();
+          const lineDigests = new Map<number, string>();
+          let title: string | undefined;
+
+          for (let i = 0; i < full.newLines.length; i++) {
+            const line = full.newLines[i]!;
+            const lineIndex = i + 1;
+            const entry = parsePiEntryLine(line, lineIndex);
+            if (!entry) continue;
+            if (byId.has(entry.id)) {
+              readState = undefined;
+              return emptySnapshot("unknown", updatedAt);
+            }
+            entries.push(entry);
+            byId.set(entry.id, entry);
+            lineDigests.set(entry.lineIndex, createHash("sha256").update(line).digest("base64"));
+            const titleUpdate = piEntryTitleUpdate(entry);
+            if (titleUpdate.hasUpdate) title = titleUpdate.title;
+          }
+
+          readState = {
+            identity,
+            offset: full.offset,
+            headerBytes: full.headerBytes,
+            tailBytes: full.tailBytes,
+            partial: full.partial,
+            lineCount: full.lineCount,
+            header,
+            entries,
+            byId,
+            lineDigests,
+            title,
+            invalid: false,
+          };
+        }
       }
-      signal?.throwIfAborted();
-      if (closed) throw new Error("Pi transcript reader is closed");
-      if (offset !== size) return emptySnapshot("unknown", updatedAt);
-      const headerEnd = bytes.indexOf(10);
-      if (headerEnd >= MAX_PI_HEADER_BYTES || (headerEnd < 0 && size >= MAX_PI_HEADER_BYTES)) {
-        return emptySnapshot("unknown", updatedAt);
-      }
-      if (headerEnd < 0) return emptySnapshot("idle", updatedAt);
-      const lines: string[] = [];
-      for (let start = 0, end = headerEnd; end >= 0; end = bytes.indexOf(10, start)) {
-        if (lines.length >= MAX_PI_ENTRIES + 1) return emptySnapshot("unknown", updatedAt);
-        lines.push(bytes.toString("utf8", start, end));
-        start = end + 1;
-      }
-      const transcript = parsePiTranscript(lines);
-      if (!transcript || (locator.expectedSessionId && transcript.header.id !== locator.expectedSessionId)) {
-        return emptySnapshot("unknown", updatedAt);
-      }
-      const persisted = typeof leaf === "string" && !transcript.entries.some((entry) => entry.id === leaf) ? undefined : leaf;
-      const branch = activePiBranch(transcript.entries, persisted);
+
+      const activeState = readState!;
+      const persisted = typeof leaf === "string" && !activeState.byId.has(leaf) ? undefined : leaf;
+      const effectiveLeaf = persisted === undefined ? (activeState.entries.at(-1)?.id ?? null) : persisted;
+      const branch = activePiBranchFromMap(activeState.byId, activeState.entries.length, effectiveLeaf);
       if (!branch) return emptySnapshot("unknown", updatedAt);
+
       const { items, timestamps } = mapPiBranchToProviderItems(branch, `pi:${locator.nativeSessionKey}`);
       const chainIds = branch.map((entry) => entry.id);
       const revision: SnapshotRevision = {
         identity,
-        sessionId: transcript.header.id,
-        entryDigests: branch.map((entry) => createHash("sha256").update(lines[entry.lineIndex]).digest("base64")),
+        sessionId: activeState.header.id,
+        entryDigests: branch.map((entry) => activeState.lineDigests.get(entry.lineIndex)!),
       };
-      const title = piTitle(transcript.entries);
+      const title = activeState.title;
       const earlier = cached && cached.fileRevision === fileRevision && cached.leaf === leaf
         ? revisions.get(cached.snapshot)
         : undefined;
@@ -268,6 +551,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     close() {
       closed = true;
       cached = undefined;
+      readState = undefined;
       observedStatKey = null;
       listeners.clear();
       stopWatching();
@@ -504,10 +788,32 @@ export const piAdapter: PiAdapter = {
     return findPiForks(locator, effectiveSignal, context ? { ...context, officialRefs } : undefined);
   },
   isOccupant: isPiProcess,
-  inspectInput: async ({ pid, ref, pane }, signal) => {
+  inspectInput: async ({ pid, ref, pane, processIdentity }, signal) => {
     const paneId = pane?.paneId ?? pane?.terminalId;
-    if (isBackendFallbackPane(paneId) && isRemotePane(pane)) {
-      // Never read local /proc (or ps) with a remote pid: it names an unrelated local process, if any (#16).
+    const isRemote = processIdentity?.remote === true || isRemotePane(pane);
+    if (isRemote) {
+      // Never read local /proc, ps, or local companion socket with a remote pid (#16).
+      if (processIdentity) {
+        if (!processIdentity.supported || !processIdentity.instanceId || processIdentity.pid !== pid) {
+          throw new Error(processIdentity.reason ?? "Remote Pi pane cannot be validated without remote process identity");
+        }
+        if (!isBackendFallbackPane(paneId)) {
+          throw new Error("Remote Pi pane requires a local input companion, which is unavailable on remote hosts");
+        }
+        return {
+          pid,
+          instanceId: `${BACKEND_INSTANCE_PREFIX}${processIdentity.instanceId}`,
+          degraded: {
+            title: "Remote Pi uses backend input",
+            description:
+              "This Pi runs on another machine, so Paseo delivers prompts through the backend instead of the Pi input companion. " +
+              "Terminal draft and dialog guards, exact Stop, and live model switching are unavailable — unsent text in Pi's terminal could be combined with prompts from Paseo.",
+          },
+        };
+      }
+      if (!isBackendFallbackPane(paneId)) {
+        throw new Error("Remote Pi pane requires a local input companion, which is unavailable on remote hosts");
+      }
       const host = remoteHostOf(pane?.terminalId ?? "") ?? remoteHostOf(pane?.paneId ?? "");
       return {
         pid,
@@ -521,9 +827,13 @@ export const piAdapter: PiAdapter = {
       };
     }
     if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
+      const localInstanceId =
+        processIdentity?.supported && !processIdentity.remote && processIdentity.instanceId && processIdentity.pid === pid
+          ? processIdentity.instanceId
+          : await processInstanceId(pid);
       return {
         pid,
-        instanceId: `${BACKEND_INSTANCE_PREFIX}${await processInstanceId(pid)}`,
+        instanceId: `${BACKEND_INSTANCE_PREFIX}${localInstanceId}`,
         degraded: {
           title: "Pi input companion is not active (degraded fallback)",
           description:

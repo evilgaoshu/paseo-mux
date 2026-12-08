@@ -5,6 +5,7 @@ import { bindingOf } from "../server/binding.js";
 import type { HarnessAdapter, InputTarget, PaneObservation } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 /**
  * Pane-bound sessions (adapter `binding: "pane"`): no native session ref, a screen reader that needs the validated pane,
@@ -43,7 +44,7 @@ function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] |
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession(id, bindingOf(agent, adapter), {
       adapter, listAgents: async () => agents.map((candidate) => structuredClone(candidate)),
-      request: async (method: string, params?: Record<string, unknown>) => {
+      request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
         if (method === "pane.process_info") {
           const paneId = String(params?.pane_id);
           const owner = agents.find((candidate) => candidate.pane_id === paneId)!;
@@ -54,7 +55,7 @@ function world(agents: AgentInfo[], options: { nativeKinds?: readonly string[] |
         if (method === "agent.prompt") { const held = promptGate; promptGate = null; await held; }
         sent.push({ method, params });
         return { type: "agent_prompted", agent: agents.find((candidate) => candidate.pane_id === params?.target) ?? agent };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });

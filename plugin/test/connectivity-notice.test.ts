@@ -13,6 +13,7 @@ import {
   type SessionDeps,
 } from "../server/session.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const baseConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
 const sessions: MuxHarnessSession[] = [];
@@ -87,7 +88,7 @@ async function openSession(options: {
   const session = new MuxHarnessSession("sess-conn", bindingOf(agent, adapter), {
     adapter,
     listAgents: async () => [agent],
-    request: async (method) => {
+    request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") {
         return {
           type: "pane_process_info",
@@ -100,7 +101,7 @@ async function openSession(options: {
         };
       }
       return { type: "ok" };
-    },
+    }),
     subscribe: async () => stream.subscription,
     emit: (event) => events.push(event),
     ...options.overrides,
@@ -374,7 +375,7 @@ describe("composite backend session scoping", () => {
   }): PaneBackendClient {
     const req = handlers.request ?? (async () => ({ type: "ok" }));
     return {
-      request: (method, params) => req(method, params as Record<string, unknown> | undefined),
+      request: mockBackendRequest((method, params) => req(method, params)),
       ping: async () => ({ type: "pong", version: "1.0.0", protocol: 1 }),
       integrationList: async () => ({ type: "integration_list", integrations: [] }),
       subscribe: handlers.subscribe ?? (() => ({ [Symbol.asyncIterator]: async function* () {}, close() {} })),

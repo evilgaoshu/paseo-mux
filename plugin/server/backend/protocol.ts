@@ -107,6 +107,11 @@ export const PaneProcessInfoSchema = z.object({
 });
 export type PaneProcessInfo = z.infer<typeof PaneProcessInfoSchema>;
 
+export const OkResultSchema = z.object({
+  type: z.literal("ok"),
+});
+export type OkResult = z.infer<typeof OkResultSchema>;
+
 export const PingResultSchema = z.object({
   type: z.literal("pong"),
   version: z.string(),
@@ -157,6 +162,18 @@ export const PaneProcessInfoResultSchema = z.object({
 });
 export type PaneProcessInfoResult = z.infer<typeof PaneProcessInfoResultSchema>;
 
+export const PaneProcessIdentityResultSchema = z.object({
+  type: z.literal("pane_process_identity"),
+  supported: z.boolean(),
+  remote: z.boolean(),
+  host: z.string().nullable(),
+  pid: z.number().int().nonnegative().nullable(),
+  instanceId: z.string().nullable(),
+  tty: z.string().nullable(),
+  reason: z.string().optional(),
+});
+export type PaneProcessIdentityResult = z.infer<typeof PaneProcessIdentityResultSchema>;
+
 /* ---- create-path (launch) responses; only the fields the launcher needs ---- */
 
 const createdPaneSchema = z.object({
@@ -201,6 +218,30 @@ export const PaneReadResultSchema = z.object({
   read: z.object({ pane_id: z.string(), text: z.string() }),
 });
 export type PaneReadResult = z.infer<typeof PaneReadResultSchema>;
+
+export const GuardedWriteModeSchema = z.enum(["atomic", "best-effort"]);
+export type GuardedWriteMode = z.infer<typeof GuardedWriteModeSchema>;
+
+export const GuardedSendKeysRejectionCodeSchema = z.enum([
+  "screen_changed",
+  "process_changed",
+  "unavailable",
+]);
+export type GuardedSendKeysRejectionCode = z.infer<typeof GuardedSendKeysRejectionCodeSchema>;
+
+export const GuardedSendKeysResultSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("ok"),
+    mode: GuardedWriteModeSchema,
+  }),
+  z.object({
+    type: z.literal("rejected"),
+    mode: GuardedWriteModeSchema,
+    code: GuardedSendKeysRejectionCodeSchema,
+    message: z.string(),
+  }),
+]);
+export type GuardedSendKeysResult = z.infer<typeof GuardedSendKeysResultSchema>;
 
 /* ---- subscription / lifecycle event shapes ---- */
 

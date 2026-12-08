@@ -2,6 +2,7 @@ import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReade
 import type { PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { looksLikeShell, programName } from "../../shell.js";
+import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { openScreenReader, recordSubmittedPrompt } from "./screen.js";
 
@@ -40,7 +41,7 @@ export const genericAdapter: HarnessAdapter = {
    * Identity is pid + process start time. A `ps` failure throws and means "cannot validate": the core rejects the
    * prompt (or disconnects), it never reads the failure as "the process was replaced".
    */
-  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   submitPrompt: async (target, text, { signal, request, clientMessageId }): Promise<PromptDelivery> => {
     // Only the agent kind seen at validation counts: a reply naming another kind is not this pane's agent.
     const expectation = { terminalId: target.terminalId, sessionRef: null, accepts: (kind: string | null | undefined) => (kind ?? null) === (target.agentKind ?? null) };

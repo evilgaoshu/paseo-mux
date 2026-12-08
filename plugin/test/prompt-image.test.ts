@@ -13,11 +13,12 @@ import {
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 const TINY_PNG_B64 =
@@ -132,10 +133,10 @@ describe("prompt.image session integration & shell rejection", () => {
     const session = new MuxHarnessSession("s1", binding, {
       adapter,
       listAgents: async () => [agent],
-      request: async () => ({
+      request: mockBackendRequest(async () => ({
         type: "pane_process_info",
         process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
-      }),
+      })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -174,10 +175,10 @@ describe("transcript-mode idle-settle safety valve", () => {
       adapter,
       transcriptIdleSettleMs: 40,
       listAgents: async () => [currentAgent],
-      request: async () => ({
+      request: mockBackendRequest(async () => ({
         type: "pane_process_info",
         process_info: { pane_id: currentAgent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
-      }),
+      })),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -276,13 +277,19 @@ describe("native two-step bracketed-paste image delivery", () => {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] } };
         }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: agent.pane_id, text: "ready > /tmp/pasted.png" } };
+        }
+        if (method === "pane.guarded_send_keys") {
+          return { type: "ok", mode: "best-effort" };
+        }
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: () => {},
     });
@@ -319,7 +326,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       reqs.length = 0;
       submitted.length = 0;
 
-      // Image-only: pastes path then sends Enter via pane.send_keys (does NOT call submitPrompt with empty text)
+      // Image-only: pastes path then sends Enter via pane.guarded_send_keys (does NOT call submitPrompt or raw pane.send_keys)
       await session.prompt({
         clientMessageId: "m-img-only",
         delivery: "auto",
@@ -332,8 +339,18 @@ describe("native two-step bracketed-paste image delivery", () => {
         },
       });
       expect(reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-      expect(reqs.filter((r) => r.method === "pane.send_keys")).toEqual([
-        { method: "pane.send_keys", params: { pane_id: "hc:t1", keys: ["enter"] } },
+      expect(reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+      expect(reqs.filter((r) => r.method === "pane.guarded_send_keys")).toEqual([
+        {
+          method: "pane.guarded_send_keys",
+          params: {
+            pane_id: "hc:t1",
+            keys: ["enter"],
+            expected_screen_hash: hashGuardedScreen("ready > /tmp/pasted.png"),
+            expected_pid: 100,
+            screen: { source: "visible", strip_ansi: true },
+          },
+        },
       ]);
       expect(submitted).toEqual([]);
       const pendingAfter = session.state.pending as { text: string } | null;
@@ -366,14 +383,14 @@ describe("native two-step bracketed-paste image delivery", () => {
       adapter,
       imagePasteSettleMs: 0,
       listAgents: async () => [agent],
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] } };
         }
         if (method === "pane.send_text" && failPaste) throw new Error("bracketed paste unsupported");
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: () => {},
     });
@@ -452,7 +469,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         adapter,
         imagePasteSettleMs: 0,
         listAgents: async () => [currentAgent],
-        request: async (method, params) => {
+        request: mockBackendRequest(async (method, params) => {
           reqs.push({ method, params });
           if (method === "pane.process_info") {
             if (failProcessInfo) throw new Error("backend unreachable");
@@ -474,7 +491,7 @@ describe("native two-step bracketed-paste image delivery", () => {
             });
           }
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (event) => events.push(event),
       });
@@ -499,7 +516,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ setAgent }) => setAgent({ agent_status: "blocked" }),
     });
     expect(blocked.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(blocked.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(blocked.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(blocked.pending).toBeNull();
     expect(blocked.events).toContainEqual(
       expect.objectContaining({
@@ -514,7 +531,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ setProc }) => setProc({ pid: 200, name: "zsh" }),
     });
     expect(exited.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(exited.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(exited.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(exited.outcome).toBe("readonly");
     expect(exited.events).toContainEqual(
       expect.objectContaining({
@@ -529,7 +546,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ setAgent }) => setAgent({ agent_status: "working" }),
     });
     expect(busy.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(busy.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(busy.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(busy.events).toContainEqual(
       expect.objectContaining({
         type: "session.prompt_result",
@@ -543,7 +560,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       onPaste: ({ throwOnNextProcessInfo }) => throwOnNextProcessInfo(),
     });
     expect(err.reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
-    expect(err.reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+    expect(err.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
     expect(err.events).toContainEqual(
       expect.objectContaining({
         type: "session.prompt_result",
@@ -573,7 +590,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         if (listCalls >= 3) agent = { ...agent, agent_status: "blocked" };
         return [agent];
       },
-      request: async (method, params) => {
+      request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
           return {
@@ -587,7 +604,7 @@ describe("native two-step bracketed-paste image delivery", () => {
           };
         }
         return { type: "ok" };
-      },
+      }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
       emit: (event) => events.push(event),
     });
@@ -600,12 +617,81 @@ describe("native two-step bracketed-paste image delivery", () => {
         delivery: "auto",
         input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
       });
-      expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys")).toEqual([]);
+      expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
       expect(events).toContainEqual(
         expect.objectContaining({
           type: "session.prompt_result",
           clientMessageId: "post-save-blocked",
           result: { type: "failed", error: { message: expect.stringMatching(/Waiting for approval/i) } },
+        }),
+      );
+    } finally {
+      session.close();
+    }
+  });
+
+  it("pure-image Enter is guarded against the screen captured before re-verification, so a change while the checks run blocks Enter", async () => {
+    const stateDir = await makeTempDir("paseo-img-toctou-");
+    process.env.XDG_STATE_HOME = stateDir;
+    const transcript = new FakeTranscript();
+    const base = makeFakeAdapter(transcript);
+    const adapter = {
+      ...base,
+      imagePasteMode: "bracketed-line" as const,
+      submitPrompt: vi.fn(async () => ({ type: "accepted" as const })),
+    };
+    const agent = fakeAgent();
+    let screen = "ready > /tmp/pasted.png";
+    let pasted = false;
+    const sentKeys: string[][] = [];
+    const reqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-img-toctou", bindingOf(agent, adapter), {
+      adapter,
+      imagePasteSettleMs: 0,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async (method, params) => {
+        reqs.push({ method, params });
+        if (method === "pane.process_info") {
+          // The pre-Enter re-verification runs after the paste: the screen changes while it runs, but the
+          // reported status stays idle, so only the screen guard can catch it.
+          if (pasted) screen = "Allow this command?\n> 1. Yes\n  2. No";
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+          };
+        }
+        if (method === "pane.send_text") pasted = true;
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: agent.pane_id, text: screen } };
+        if (method === "pane.guarded_send_keys") {
+          const guarded = (params ?? {}) as Record<string, unknown>;
+          if (guarded.expected_screen_hash !== hashGuardedScreen(screen)) {
+            return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "The terminal screen changed before keys were sent." };
+          }
+          sentKeys.push([...((guarded.keys as string[]) ?? [])]);
+          return { type: "ok", mode: "best-effort" };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      await session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
+      await session.prompt({
+        clientMessageId: "img-toctou",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" }] },
+      });
+      expect(reqs.filter((r) => r.method === "pane.send_text")).toHaveLength(1);
+      expect(reqs.filter((r) => r.method === "pane.send_keys")).toEqual([]);
+      expect(reqs.filter((r) => r.method === "pane.guarded_send_keys")).toHaveLength(1);
+      expect(sentKeys).toEqual([]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "session.prompt_result",
+          clientMessageId: "img-toctou",
+          result: { type: "failed", error: { message: expect.stringMatching(/screen changed.*Enter was not sent/i) } },
         }),
       );
     } finally {
@@ -629,10 +715,10 @@ describe("native two-step bracketed-paste image delivery", () => {
       const session = new MuxHarnessSession(`s-remote-${remoteId}`, binding, {
         adapter,
         listAgents: async () => [remoteAgent],
-        request: async (method, params) => {
+        request: mockBackendRequest(async (method, params) => {
           reqs.push({ method, params });
           return { type: "ok" };
-        },
+        }),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
         emit: (event) => events.push(event),
       });
@@ -663,7 +749,7 @@ describe("native two-step bracketed-paste image delivery", () => {
             ],
           },
         });
-        expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys")).toEqual([]);
+        expect(reqs.filter((r) => r.method === "pane.send_text" || r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
         expect(submitPrompt).not.toHaveBeenCalled();
         expect(events).toContainEqual(
           expect.objectContaining({

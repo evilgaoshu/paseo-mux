@@ -10,8 +10,11 @@ import { ForkWatcher } from "./forks.js";
  */
 const NOTIFY_MIN_INTERVAL_MS = 250;
 
-/** Fallback reconcile interval when event streams and file watchers are quiet. */
-export const RECONCILE_FALLBACK_INTERVAL_MS = 10_000;
+/** Fallback reconcile interval when healthy-connected and event streams/file watchers are quiet. */
+export const RECONCILE_FALLBACK_INTERVAL_MS = 30_000;
+
+/** Retry reconcile interval while disconnected from the backend. */
+export const RECONCILE_DISCONNECTED_INTERVAL_MS = 10_000;
 
 const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
 
@@ -69,12 +72,26 @@ export class LiveSession {
   private get statusEvidence(): boolean {
     return this.session.state.tracker.evidenceMode !== "transcript";
   }
+  private armFallbackTimer(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (!this.running || this.session.isAborted) return;
+    const delayMs = this.session.state.connected
+      ? RECONCILE_FALLBACK_INTERVAL_MS
+      : RECONCILE_DISCONNECTED_INTERVAL_MS;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (!this.running || this.session.isAborted) return;
+      this.armFallbackTimer();
+      void this.reconcile();
+    }, delayMs);
+  }
   start(): void {
     if (this.running || this.session.isAborted) return;
     this.running = true;
     this.readerUnsubscribe = this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null;
     this.subscribePane();
-    this.timer = setInterval(() => { void this.reconcile(); }, RECONCILE_FALLBACK_INTERVAL_MS);
+    this.armFallbackTimer();
     this.forks.start();
     void this.reconcile();
   }
@@ -85,7 +102,7 @@ export class LiveSession {
     this.streamController = null;
     this.readerUnsubscribe?.();
     this.readerUnsubscribe = null;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = undefined;
     clearTimeout(this.notifyTimer);
     this.notifyTimer = undefined;
@@ -156,9 +173,11 @@ export class LiveSession {
 
   private disconnected(reason?: string): void {
     if (this.session.isAborted || this.session.state.outcome !== "active") return;
+    const wasConnected = this.session.state.connected;
     this.session.state.connected = false;
     this.session.state.tracker.observeConnectivityLost(reason);
     this.scheduleConnectivityNotice();
+    if (wasConnected && this.running) this.armFallbackTimer();
   }
 
   private async onEvent(event: SubscriptionEventEnvelope, subscribedPane: string): Promise<void> {
@@ -272,6 +291,7 @@ export class LiveSession {
           state.tracker.setEvidenceMode(session.adapter.turnEvidence);
         }
         state.connected = true;
+        if (!wasConnected && this.running) this.armFallbackTimer();
         clearTimeout(this.connectivityNoticeTimer);
         this.connectivityNoticeTimer = undefined;
         state.tracker.observeConnectivityRestored();

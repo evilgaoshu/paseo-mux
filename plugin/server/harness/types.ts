@@ -1,5 +1,6 @@
 import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import type { AgentSessionRef, AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
+import type { AgentPidSessionContext } from "../backend/agent-probes.js";
+import type { AgentSessionRef, AgentStatus, GuardedWriteMode, PaneProcessIdentityResult, PaneProcessInfo } from "../backend/protocol.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 
@@ -110,9 +111,22 @@ export interface QuotaGroup {
 export interface QuotaSnapshot {
   fiveHour?: QuotaWindow;
   weekly?: QuotaWindow;
-  /** Per-model-group quota windows when the harness reports multiple groups (e.g. Antigravity). */
+  /** Per-model-group quota windows when the harness reports multiple groups. */
   groups?: QuotaGroup[];
   updatedAt?: string;
+}
+
+export interface QuotaRefreshContext {
+  host?: HarnessHostContext;
+  nowMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface QuotaCacheCapability {
+  /** Absolute path to this harness's local quota cache file. */
+  path(host?: HarnessHostContext): string;
+  /** Passively read the local quota cache file (symlink/FIFO-safe, expired windows dropped). */
+  read(host?: HarnessHostContext, nowMs?: number): Promise<QuotaSnapshot | null>;
 }
 
 export interface HarnessCommand {
@@ -225,8 +239,8 @@ export type Decision =
   | { type: "answer"; answers: QuestionAnswer[] }
   | { type: "chat" };
 export type ResolveResult =
-  | { type: "resolved"; outcome: DecisionRecord }
-  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord }
+  | { type: "resolved"; outcome: DecisionRecord; mode?: GuardedWriteMode }
+  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode }
   | { type: "uncertain"; message: string };
 /** Session observation context passed to approval adapters that interact via the terminal backend. */
 export interface ApprovalContext {
@@ -261,6 +275,8 @@ export interface InputTarget {
   agentKind?: string | null;
   /** Present for pane-bound sessions; process info as last validated. */
   pane?: { paneId: string; terminalId: string; process: PaneProcessInfo };
+  /** Backend-supplied process identity from `pane.process_identity` when available (avoids local `/proc` reads). */
+  processIdentity?: PaneProcessIdentityResult;
 }
 export interface PromptDeliveryContext {
   /** Correlates an accepted prompt echo with the Paseo optimistic user row. */
@@ -287,6 +303,12 @@ export interface HarnessAdapter {
   readonly icon?: string;
   /** The backend `agent` values this adapter claims for new work; "any" = the fallback adapter. */
   readonly nativeKinds: readonly string[] | "any";
+  /** Optional: extra OSC/status app names (e.g. `"claude-code"`, `"antigravity-cli"`) normalized to this adapter's native kind. */
+  readonly appHints?: readonly string[];
+  /** Optional: local Layer-3 PID-to-session-ID reader injected into backend drivers via `AgentProbeTable`. */
+  readPidSessionId?(pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
+  /** Optional: which foreground PID from `PaneProcessInfo` to pass to `readPidSessionId` (`"pgrp-first"` default, or `"fg-first"`). */
+  readonly pidSessionStrategy?: "pgrp-first" | "fg-first";
   /** The backend integration this adapter requires; null = no integration required. */
   readonly muxIntegration: string | null;
   /** Launch description; absent = import/bind only. */
@@ -346,10 +368,18 @@ export interface HarnessAdapter {
   configure?(target: ConfigTarget, changes: { model?: string; thinkingLevel?: string }, signal?: AbortSignal): Promise<ConfigureResult>;
   /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
   listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
+  /** Optional: local quota cache path and safe passive reader owned by this harness. */
+  readonly quotaCache?: QuotaCacheCapability;
   /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */
   readQuota?(ctx: { snapshot: TranscriptSnapshot | null; host?: HarnessHostContext }): Promise<QuotaSnapshot | null> | QuotaSnapshot | null;
+  /** Optional: manual-only quota refresh invoked strictly on explicit user RPC request (never polled). */
+  refreshQuota?(ctx?: QuotaRefreshContext): Promise<QuotaSnapshot>;
+  /** Optional: minimum server-side cooldown between manual quota refreshes, in ms (defaults to 60s). */
+  readonly quotaRefreshCooldownMs?: number;
   /** Optional: short hint shown as `{ label: "Quota", value }` in `session.metrics` when `readQuota` returns null. */
   readonly quotaEmptyHint?: string;
+  /** Optional: legacy single-harness quota refresh RPC name routed to this adapter for backwards compatibility. */
+  readonly legacyQuotaRefreshRpc?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */
   resumeArgs?(ref: AgentSessionRef): string[];
   /**

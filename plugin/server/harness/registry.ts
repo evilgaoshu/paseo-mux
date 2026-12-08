@@ -4,6 +4,12 @@ import { claudeAdapter } from "./claude/adapter.js";
 import { codexAdapter } from "./codex/adapter.js";
 import { agyAdapter } from "./agy/adapter.js";
 import { genericAdapter } from "./generic/adapter.js";
+import {
+  createAgentProbeTable,
+  registerDefaultAgentProbes,
+  type AgentProbeTable,
+  type AgentProcessProbe,
+} from "../backend/agent-probes.js";
 
 export { createResolver, adapterAcceptsKind, type AdapterResolver } from "./resolve.js";
 
@@ -17,3 +23,27 @@ export const harnessById: Readonly<Record<string, HarnessAdapter>> = Object.from
 export function getHarness(id: string): HarnessAdapter | undefined {
   return harnessById[id];
 }
+
+/**
+ * Build a neutral `AgentProbeTable` from registered dedicated `HarnessAdapter`s
+ * (skipping `"any"` fallback adapters such as `genericAdapter`).
+ */
+export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): AgentProbeTable {
+  const entries: AgentProcessProbe[] = [];
+  for (const adapter of adapters) {
+    if (!Array.isArray(adapter.nativeKinds) || adapter.nativeKinds.length === 0) continue;
+    const kind = adapter.nativeKinds[0]!;
+    entries.push({
+      kind,
+      appHints: [...adapter.nativeKinds, ...(adapter.appHints ?? [])],
+      isProcess: (proc) => adapter.isOccupant(proc),
+      ...(adapter.readPidSessionId ? { readPidSessionId: adapter.readPidSessionId.bind(adapter) } : {}),
+      ...(adapter.pidSessionStrategy ? { pidStrategy: adapter.pidSessionStrategy } : {}),
+    });
+  }
+  return createAgentProbeTable(entries);
+}
+
+/** Default probe table derived from the built-in harness registry and registered for backend drivers. */
+export const defaultAgentProbes: AgentProbeTable = buildAgentProbeTable(harnesses);
+registerDefaultAgentProbes(defaultAgentProbes);

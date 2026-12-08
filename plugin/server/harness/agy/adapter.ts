@@ -1,9 +1,10 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
-import { openJsonlTranscript } from "../jsonl-tail.js";
+import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
-import { readAgyQuotaCache } from "../../quota.js";
+import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
@@ -12,12 +13,25 @@ import {
   agyTranscriptCandidates,
   extractAgyConversationIdFromPath,
   normalizeAgyTranscriptPath,
+  readAgyPidSessionId,
   resolveAgyTranscriptPath,
   sanitizeAgySessionId,
   type AgyPathContext,
 } from "./paths.js";
-import { mapAgyEntriesToProviderItems } from "./to-provider-items.js";
-import { observeAgyEntries, parseAgyEntries } from "./transcript.js";
+import {
+  createAgyTimelineState,
+  foldAgyTimeline,
+  mapAgyEntriesToProviderItems,
+  type AgyTimelineState,
+} from "./to-provider-items.js";
+import {
+  agyObservationFromState,
+  createAgyObservationState,
+  foldAgyObservation,
+  observeAgyEntries,
+  parseAgyEntries,
+  type AgyObservationState,
+} from "./transcript.js";
 
 export interface AgyTranscriptLocator extends TranscriptLocator {
   readonly agyRef?: AgentSessionRef;
@@ -56,6 +70,73 @@ export function agyResumeArgs(ref: AgentSessionRef): string[] {
   return ["--conversation", id];
 }
 
+export interface AgyIncrementalState {
+  readonly timeline: AgyTimelineState;
+  readonly observation: AgyObservationState;
+  readonly chainIds: string[];
+}
+
+export function parseAgySnapshot(
+  lines: readonly string[],
+  namespace: string,
+  updatedAt?: string,
+): ParsedJsonlSnapshot {
+  const entries = parseAgyEntries(lines);
+  const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
+  const observed = observeAgyEntries(entries);
+  const chainIds = entries.map((entry) => `${entry.stepIndex}:${entry.type}`);
+  return {
+    items,
+    timestamps,
+    updatedAt,
+    chainHead: chainIds.at(-1) ?? null,
+    chainIds,
+    turnState: observed.turnState,
+    lastTurnEnd: observed.lastTurnEnd,
+    lastTurnEndId: observed.lastTurnEndId,
+    ...(observed.model ? { model: observed.model } : {}),
+    ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
+    ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
+  };
+}
+
+export function createAgyIncrementalParser(namespace: string): IncrementalJsonlParser<AgyIncrementalState> {
+  return {
+    createState: () => ({
+      timeline: createAgyTimelineState(namespace),
+      observation: createAgyObservationState(),
+      chainIds: [],
+    }),
+    fold(state, newLines, startLineIndex) {
+      const entries = parseAgyEntries(newLines, startLineIndex);
+      if (!entries.length) return;
+      foldAgyTimeline(state.timeline, entries);
+      foldAgyObservation(state.observation, entries);
+      for (const entry of entries) {
+        state.chainIds.push(`${entry.stepIndex}:${entry.type}`);
+      }
+    },
+    chainGeneration: () => 0,
+    toSnapshot(state, { updatedAt }) {
+      const observed = agyObservationFromState(state.observation);
+      const chainIds = [...state.chainIds];
+      return {
+        items: [...state.timeline.items],
+        timestamps: { ...state.timeline.timestamps },
+        updatedAt,
+        chainHead: chainIds.at(-1) ?? null,
+        chainIds,
+        turnState: observed.turnState,
+        lastTurnEnd: observed.lastTurnEnd,
+        lastTurnEndId: observed.lastTurnEndId,
+        ...(observed.model ? { model: observed.model } : {}),
+        ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
+        ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
+      };
+    },
+  };
+}
+
 /** Open a live JSONL transcript reader for an Antigravity conversation (supports lazy creation & full/compact fallback). */
 export function openAgyTranscript(
   locator: AgyTranscriptLocator,
@@ -68,25 +149,8 @@ export function openAgyTranscript(
   return openJsonlTranscript({
     resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
     pollMs: options.pollMs,
-    parseSnapshot(lines, { updatedAt }) {
-      const entries = parseAgyEntries(lines);
-      const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
-      const observed = observeAgyEntries(entries);
-      const chainIds = entries.map((entry) => `${entry.stepIndex}:${entry.type}`);
-      return {
-        items,
-        timestamps,
-        updatedAt,
-        chainHead: chainIds.at(-1) ?? null,
-        chainIds,
-        turnState: observed.turnState,
-        lastTurnEnd: observed.lastTurnEnd,
-        lastTurnEndId: observed.lastTurnEndId,
-        ...(observed.model ? { model: observed.model } : {}),
-        ...(observed.thinkingLevel !== undefined ? { thinkingLevel: observed.thinkingLevel } : {}),
-        ...(observed.transcriptUsage ? { usage: observed.transcriptUsage } : {}),
-      };
-    },
+    parseSnapshot: (lines, { updatedAt }) => parseAgySnapshot(lines, namespace, updatedAt),
+    incremental: createAgyIncrementalParser(namespace),
   });
 }
 
@@ -102,6 +166,9 @@ export const agyAdapter: AgyAdapter = {
   label: "Antigravity",
   settingKey: "enableAgy",
   nativeKinds: ["agy"],
+  appHints: ["antigravity", "antigravity-cli"],
+  readPidSessionId: (pid, ctx) => readAgyPidSessionId(pid, ctx),
+  pidSessionStrategy: "fg-first",
   muxIntegration: "antigravity-cli",
   binding: "native-ref",
   sessionRefTiming: "lazy",
@@ -151,7 +218,7 @@ export const agyAdapter: AgyAdapter = {
     };
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
-  inspectInput: async ({ pid }) => ({ pid, instanceId: await processInstanceId(pid) }),
+  inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
     const expectation = {
       terminalId: target.terminalId,
@@ -177,7 +244,14 @@ export const agyAdapter: AgyAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-line",
   listCommands: listAgyCommands,
+  quotaCache: {
+    path: agyQuotaCachePath,
+    read: readAgyQuotaCache,
+  },
   readQuota: ({ host }) => readAgyQuotaCache(host),
+  refreshQuota: (ctx) => refreshAgyQuotaManual({ host: ctx?.host, nowMs: ctx?.nowMs, signal: ctx?.signal }),
+  quotaRefreshCooldownMs: 60_000,
+  legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
   quotaEmptyHint: "Refresh in Mux → Backends",
   ...createTuiApprovalSupport({ label: "Antigravity" }),
   isOccupant: isAgyProcess,

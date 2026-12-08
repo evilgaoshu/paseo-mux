@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { SocketBackendClient } from "./support/socket-backend-client.js";
@@ -134,14 +134,14 @@ class Sim {
 
   deps(over: Partial<LaunchDeps> = {}): LaunchDeps {
     return {
-      request: async (method: string, params: Record<string, unknown> = {}, options?: { signal?: AbortSignal }) => {
+      request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}, options?: { signal?: AbortSignal }) => {
         if (options?.signal?.aborted) throw new BackendError("aborted", "aborted");
         this.calls.push({ method, params, at: this.t });
         this.t += 50;
         const handler = this.handlers.get(method);
         if (!handler) throw new BackendError("unknown_method", method);
         return handler(params, this);
-      },
+      }),
       now: () => this.t,
       sleep: async (ms) => {
         this.sleeps += 1;

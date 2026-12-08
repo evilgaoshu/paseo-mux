@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, constants } from "node:fs/promises";
+import { access, constants, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { BackendError } from "../backend/types.js";
@@ -14,6 +14,11 @@ export const MAX_REMOTE_STALE_FAILURES = 3;
 export const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
 export const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_CAPTURE_MAX_LINES = 2000;
+/**
+ * `block.event` params up to this size go as a positional argv JSON (works on every Rex CLI); larger ones go via
+ * `-` + stdin so they never hit Linux's per-argument `MAX_ARG_STRLEN` (128 KiB, `E2BIG`).
+ */
+export const REX_BLOCK_EVENT_ARGV_MAX_BYTES = 100 * 1024;
 
 export type RexExecFn = (
   args: readonly string[],
@@ -34,13 +39,7 @@ export interface ResolveRexBinOptions {
   isExecutable?: (candidate: string) => Promise<boolean>;
 }
 
-export type RexRunServerForFn = (
-  host: string | null,
-  args: readonly string[],
-  options?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
-) => Promise<{ stdout: string; stderr: string }>;
-
-export function isAbortError(error: unknown): boolean {
+function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || (error as NodeJS.ErrnoException).code === "ABORT_ERR");
 }
 
@@ -143,51 +142,24 @@ export async function resolveRexBin(options: ResolveRexBinOptions = {}): Promise
   return null;
 }
 
-/** Translate the backend key names to Superlogical Rex `send-key` syntax. */
-export function mapRexKeyName(key: string): string {
-  const raw = key.trim();
-  if (!raw) return raw;
-  const lower = raw.toLowerCase();
-  const parts = lower.split("+");
-  const mapped = parts.map((part, idx) => {
-    const isModifier = idx < parts.length - 1;
-    if (isModifier) {
-      if (part === "control" || part === "ctl") return "ctrl";
-      if (part === "option" || part === "meta") return "alt";
-      return part;
-    }
-    switch (part) {
-      case "esc":
-        return "escape";
-      case "return":
-      case "cr":
-        return "enter";
-      case "pgup":
-      case "page_up":
-        return "pageup";
-      case "pgdn":
-      case "page_down":
-        return "pagedown";
-      case "del":
-        return "delete";
-      case "bs":
-        return "backspace";
-      case "btab":
-        return "shift+tab";
-      default:
-        return part;
-    }
-  });
-  return mapped.join("+");
+export async function defaultReadProcArgv(pid: number): Promise<string[] | null> {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = await readFile(`/proc/${pid}/cmdline`);
+    const parts = raw.toString("utf8").split("\0").filter((s) => s.length > 0);
+    return parts.length > 0 ? parts : null;
+  } catch {
+    return null;
+  }
 }
 
 export function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise((resolvePromise) => {
+  return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", done);
-      resolvePromise();
+      resolve();
     };
     const timer = setTimeout(done, ms);
     timer.unref?.();
@@ -243,22 +215,6 @@ export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => vo
   };
 }
 
-export function runRexServerFor(
-  execRex: RexExecFn,
-  baseEnv: NodeJS.ProcessEnv,
-  host: string | null,
-  args: readonly string[],
-  options?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
-): Promise<{ stdout: string; stderr: string }> {
-  const prefix = host ? ["--autostart=false", "-S", host] : ["--autostart=false"];
-  const timeoutMs = options?.timeoutMs ?? (host ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REX_TIMEOUT_MS);
-  return execRex([...prefix, ...args], {
-    ...options,
-    timeoutMs,
-    env: baseEnv,
-  });
-}
-
 export async function mapConcurrent<T, R>(
   items: readonly T[],
   limit: number,
@@ -291,13 +247,4 @@ export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   ]).finally(() => {
     if (onAbort) signal.removeEventListener("abort", onAbort);
   });
-}
-
-export function sanitizeBracketedText(text: string): string {
-  return text.replace(/\x1b\[20[01]~|\0/g, "");
-}
-
-export function posixQuote(value: string): string {
-  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
