@@ -167,8 +167,8 @@ function parseMedia(raw: unknown): AgyMediaRef[] | undefined {
  * - `SYSTEM_MESSAGE` entries are filtered out so internal envelopes never leak into chat timelines
  *   or disrupt `PLANNER_RESPONSE` <-> `GENERIC` pairing.
  */
-export function parseAgyEntries(lines: readonly string[]): AgyEntry[] {
-  const records = parseJsonlRecords(lines);
+export function parseAgyEntries(lines: readonly string[], startLineIndex = 0): AgyEntry[] {
+  const records = parseJsonlRecords(lines, startLineIndex);
   const entries: AgyEntry[] = [];
 
   for (const { lineIndex, value } of records) {
@@ -304,72 +304,82 @@ const TERMINAL_WAIT_TOOLS = new Set(["swarm_wait"]);
  *   if `error` is present or `status === "ERROR"`).
  * - `ERROR_MESSAGE` settles the turn with `idle` + `lastTurnEnd: "error"`.
  */
-export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation {
-  let model: string | undefined;
-  const usage: AgyUsageTotals = { input: 0, output: 0, cacheRead: 0 };
-  let sawUsage = false;
-  let latestContextUsed: number | undefined;
-  let turnState: TranscriptSnapshot["turnState"] = "idle";
-  let lastTurnEnd: NativeTurnEnd | undefined;
-  let lastTurnEndId: string | undefined;
-  const pendingTools = new PendingAgyToolQueue<string>();
-  let completedTerminalWaitInBatch = false;
+export interface AgyObservationState {
+  model?: string;
+  usage: AgyUsageTotals;
+  sawUsage: boolean;
+  latestContextUsed?: number;
+  turnState: TranscriptSnapshot["turnState"];
+  lastTurnEnd?: NativeTurnEnd;
+  lastTurnEndId?: string;
+  readonly pendingTools: PendingAgyToolQueue<string>;
+  completedTerminalWaitInBatch: boolean;
+}
 
+export function createAgyObservationState(): AgyObservationState {
+  return {
+    usage: { input: 0, output: 0, cacheRead: 0 },
+    sawUsage: false,
+    turnState: "idle",
+    pendingTools: new PendingAgyToolQueue<string>(),
+    completedTerminalWaitInBatch: false,
+  };
+}
+
+export function foldAgyObservation(state: AgyObservationState, entries: readonly AgyEntry[]): void {
+  const { pendingTools } = state;
   for (const entry of entries) {
     const stepId = String(entry.stepIndex);
     switch (entry.type) {
       case "USER_INPUT": {
         pendingTools.clear();
-        completedTerminalWaitInBatch = false;
-        turnState = "working";
-        lastTurnEnd = undefined;
-        lastTurnEndId = undefined;
-        break;
+        state.completedTerminalWaitInBatch = false;
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;        break;
       }
       case "PLANNER_RESPONSE": {
-        if (entry.model) model = entry.model;
+        if (entry.model) state.model = entry.model;
         if (entry.inputTokens !== undefined) {
-          usage.input += entry.inputTokens;
-          sawUsage = true;
+          state.usage.input += entry.inputTokens;
+          state.sawUsage = true;
         }
         if (entry.outputTokens !== undefined) {
-          usage.output += entry.outputTokens;
-          sawUsage = true;
+          state.usage.output += entry.outputTokens;
+          state.sawUsage = true;
         }
         if (entry.cacheReadTokens !== undefined) {
-          usage.cacheRead += entry.cacheReadTokens;
-          sawUsage = true;
+          state.usage.cacheRead += entry.cacheReadTokens;
+          state.sawUsage = true;
         }
         if (entry.inputTokens !== undefined || entry.cacheReadTokens !== undefined) {
-          latestContextUsed = (entry.inputTokens ?? 0) + (entry.cacheReadTokens ?? 0);
+          state.latestContextUsed = (entry.inputTokens ?? 0) + (entry.cacheReadTokens ?? 0);
         }
 
         if (entry.toolCalls.length > 0) {
-          completedTerminalWaitInBatch = false;
+          state.completedTerminalWaitInBatch = false;
           for (const call of entry.toolCalls) pendingTools.push(call.name, call.id);
-          turnState = "working";
-          lastTurnEnd = undefined;
-          lastTurnEndId = undefined;
+          state.turnState = "working";
+          state.lastTurnEnd = undefined;
+          state.lastTurnEndId = undefined;
         } else if (entry.error || entry.status === "ERROR") {
           pendingTools.clear();
-          completedTerminalWaitInBatch = false;
-          turnState = "idle";
-          lastTurnEnd = "error";
-          lastTurnEndId = stepId;
-        } else if (entry.status === "RUNNING") {
-          turnState = "working";
-          lastTurnEnd = undefined;
-          lastTurnEndId = undefined;
+          state.completedTerminalWaitInBatch = false;
+          state.turnState = "idle";
+          state.lastTurnEnd = "error";
+          state.lastTurnEndId = stepId;        } else if (entry.status === "RUNNING") {
+          state.turnState = "working";
+          state.lastTurnEnd = undefined;
+          state.lastTurnEndId = undefined;
         } else if (entry.status === "DONE") {
           pendingTools.clear();
-          completedTerminalWaitInBatch = false;
-          turnState = "idle";
-          lastTurnEnd = "completed";
-          lastTurnEndId = stepId;
-        } else {
-          turnState = "unknown";
-          lastTurnEnd = undefined;
-          lastTurnEndId = undefined;
+          state.completedTerminalWaitInBatch = false;
+          state.turnState = "idle";
+          state.lastTurnEnd = "completed";
+          state.lastTurnEndId = stepId;        } else {
+          state.turnState = "unknown";
+          state.lastTurnEnd = undefined;
+          state.lastTurnEndId = undefined;
         }
         break;
       }
@@ -377,49 +387,55 @@ export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation 
         const completedTool = pendingTools.take(entry.toolCallId);
         const isCleanDone = entry.status === "DONE" && !entry.error;
         if (completedTool !== undefined && TERMINAL_WAIT_TOOLS.has(completedTool) && isCleanDone) {
-          completedTerminalWaitInBatch = true;
+          state.completedTerminalWaitInBatch = true;
         }
-        if (completedTool !== undefined && completedTerminalWaitInBatch && isCleanDone && pendingTools.size === 0) {
-          completedTerminalWaitInBatch = false;
-          turnState = "idle";
-          lastTurnEnd = "completed";
-          lastTurnEndId = stepId;
+        if (completedTool !== undefined && state.completedTerminalWaitInBatch && isCleanDone && pendingTools.size === 0) {
+          state.completedTerminalWaitInBatch = false;
+          state.turnState = "idle";
+          state.lastTurnEnd = "completed";
+          state.lastTurnEndId = stepId;
         } else {
-          if (pendingTools.size === 0) completedTerminalWaitInBatch = false;
-          turnState = "working";
-          lastTurnEnd = undefined;
-          lastTurnEndId = undefined;
-        }
+          if (pendingTools.size === 0) state.completedTerminalWaitInBatch = false;
+          state.turnState = "working";
+          state.lastTurnEnd = undefined;
+          state.lastTurnEndId = undefined;        }
         break;
       }
       case "ERROR_MESSAGE": {
         pendingTools.clear();
-        completedTerminalWaitInBatch = false;
-        turnState = "idle";
-        lastTurnEnd = "error";
-        lastTurnEndId = stepId;
-        break;
+        state.completedTerminalWaitInBatch = false;
+        state.turnState = "idle";
+        state.lastTurnEnd = "error";
+        state.lastTurnEndId = stepId;        break;
       }
     }
   }
+}
 
-  if (pendingTools.size > 0) {
-    turnState = "working";
-    lastTurnEnd = undefined;
-    lastTurnEndId = undefined;
-  }
+export function agyObservationFromState(state: AgyObservationState): AgyObservation {
+  const hasPending = state.pendingTools.size > 0;
+  const turnState: TranscriptSnapshot["turnState"] = hasPending ? "working" : state.turnState;
+  const lastTurnEnd: NativeTurnEnd | undefined = hasPending ? undefined : state.lastTurnEnd;
+  const lastTurnEndId: string | undefined = hasPending ? undefined : state.lastTurnEndId;
 
-  const thinkingLevel = extractAgyThinkingLevel(model);
-  const maxTokens = agyContextWindowMaxTokens(model);
-  const transcriptUsage: TranscriptUsage | undefined = sawUsage
+  const thinkingLevel = extractAgyThinkingLevel(state.model);
+  const maxTokens = agyContextWindowMaxTokens(state.model);
+  const usage: AgyUsageTotals = { ...state.usage };
+  const transcriptUsage: TranscriptUsage | undefined = state.sawUsage
     ? {
         inputTokens: usage.input,
         cachedInputTokens: usage.cacheRead,
         outputTokens: usage.output,
-        ...(latestContextUsed !== undefined ? { contextWindowUsedTokens: latestContextUsed } : {}),
+        ...(state.latestContextUsed !== undefined ? { contextWindowUsedTokens: state.latestContextUsed } : {}),
         ...(maxTokens !== undefined ? { contextWindowMaxTokens: maxTokens } : {}),
       }
     : undefined;
 
-  return { model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
+  return { model: state.model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
+}
+
+export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation {
+  const state = createAgyObservationState();
+  foldAgyObservation(state, entries);
+  return agyObservationFromState(state);
 }
