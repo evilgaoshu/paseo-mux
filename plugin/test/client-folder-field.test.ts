@@ -99,6 +99,10 @@ vi.mock("react", async () => {
 });
 
 vi.mock("react-native", () => ({
+  Platform: {
+    OS: "android",
+    select: <T,>(spec: { android?: T; default?: T }) => spec.android ?? spec.default,
+  },
   Pressable: RN_PRESSABLE,
   Text: RN_TEXT,
   View: RN_VIEW,
