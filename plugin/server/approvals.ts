@@ -100,6 +100,12 @@ export class ApprovalController {
   private closed = false;
   private queue: Promise<void> = Promise.resolve();
   private readonly notices = new Set<string>();
+  private confirmingNoticeActive = false;
+
+  private static readonly CONFIRMING_NOTICE_ID = "approval-confirming";
+  private static readonly CONFIRMING_NOTICE_TITLE = "Confirming your decision";
+  private static readonly CONFIRMING_NOTICE_DESCRIPTION =
+    "Checking whether your decision reached the agent. If it did not go through, the card will reappear shortly.";
 
   constructor(private readonly session: MuxHarnessSession) {
     this.enabled = supportsApprovals(session.adapter) ? "unknown" : "off";
@@ -162,12 +168,17 @@ export class ApprovalController {
   close(): void {
     this.closed = true;
     this.cards.clear();
+    this.confirmingNoticeActive = false;
   }
 
   // ---- polling -------------------------------------------------------------------------------------------------
 
   private hasOpenCards(): boolean {
     for (const card of this.cards.values()) if (card.state === "open" || card.state === "resolving") return true;
+    return false;
+  }
+  private hasHeldCards(): boolean {
+    for (const card of this.cards.values()) if (card.state === "open" && !card.visible && card.hold > 0) return true;
     return false;
   }
   private active(): boolean { return !this.closed && !this.session.isAborted && this.session.state.outcome === "active"; }
@@ -310,6 +321,7 @@ export class ApprovalController {
     card.visible = true;
     card.hold = 0;
     card.resolvedEmitted = false;
+    this.syncConfirmingNotice();
     this.session.emit({ type: "session.permission", sessionId: this.sessionId, request: card.request });
   }
 
@@ -325,6 +337,30 @@ export class ApprovalController {
     if (this.notices.has(id)) return;
     this.notices.add(id);
     this.notice(id, "info", title, description);
+  }
+  private showConfirmingNotice(): void {
+    if (this.confirmingNoticeActive) return;
+    this.confirmingNoticeActive = true;
+    this.notice(
+      ApprovalController.CONFIRMING_NOTICE_ID,
+      "info",
+      ApprovalController.CONFIRMING_NOTICE_TITLE,
+      ApprovalController.CONFIRMING_NOTICE_DESCRIPTION,
+    );
+  }
+  private syncConfirmingNotice(): void {
+    if (!this.confirmingNoticeActive || this.hasHeldCards()) return;
+    this.confirmingNoticeActive = false;
+    this.session.emit({
+      type: "session.notice",
+      sessionId: this.sessionId,
+      notice: {
+        id: ApprovalController.CONFIRMING_NOTICE_ID,
+        severity: "info",
+        title: ApprovalController.CONFIRMING_NOTICE_TITLE,
+        dismissed: true,
+      },
+    });
   }
 
   // ---- rows ----------------------------------------------------------------------------------------------------
@@ -394,6 +430,8 @@ export class ApprovalController {
   private async external(card: Card, record: DecisionRecord, options: { inHandler?: boolean } = {}): Promise<void> {
     if (card.state === "resolved" || card.state === "withdrawn") return;
     card.state = "resolved";
+    card.hold = 0;
+    this.syncConfirmingNotice();
     this.record(card, this.rowOf(card, record.outcome as DecisionOutcome, record.source, { answer: record.answer, at: record.at }));
     if (options.inHandler) { this.emitResolved(card.id, card); return; }
     await this.answerPaseo(card, this.responseFor(card, record));
@@ -403,6 +441,8 @@ export class ApprovalController {
   private async settleOwn(card: Card, record: DecisionRecord): Promise<void> {
     if (card.state === "resolved" || card.state === "withdrawn") return;
     card.state = "resolved";
+    card.hold = 0;
+    this.syncConfirmingNotice();
     this.record(card, this.rowOf(card, record.outcome, record.source, { answer: record.answer, at: record.at }));
     this.emitResolved(card.id, card);
   }
@@ -411,6 +451,8 @@ export class ApprovalController {
     if (card.state === "resolved" || card.state === "withdrawn") return;
     const wasVisible = card.visible;
     card.state = "withdrawn";
+    card.hold = 0;
+    this.syncConfirmingNotice();
     this.record(card, this.rowOf(card, "withdrawn", "system", { note }));
     if (options.inHandler || !wasVisible) { this.emitResolved(card.id, card); return; }
     await this.answerPaseo(card, { behavior: "deny", message });
@@ -472,6 +514,8 @@ export class ApprovalController {
     const target = this.target();
     const resolve = this.adapter.resolveApproval;
     card.state = "resolving";
+    card.hold = 0;
+    this.syncConfirmingNotice();
     let result: ResolveResult;
     if (!target || !resolve) result = { type: "rejected", code: "unavailable", message: "The agent cannot be reached right now." };
     else {
@@ -515,6 +559,7 @@ export class ApprovalController {
       card.state = "open";
       card.visible = false;
       card.hold = UNCERTAIN_POLLS;
+      this.showConfirmingNotice();
       this.startLoop();
     }
   }
