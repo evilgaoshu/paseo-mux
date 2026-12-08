@@ -22,7 +22,7 @@ import type { AgentStatus } from "./backend/protocol.js";
  * - How a turn ends is the adapter's `turnEvidence` (the mode pinned at
  *   construction). "transcript": only a known `NativeTurnEnd` from a final
  *   transcript re-read following `idle`/`done` ends a turn (an interrupt can
- *   race natural completion). "status": The backend's counters are the evidence — a
+ *   race natural completion). "status": the backend's counters are the evidence — a
  *   `completion_seq` advance ends at once, and otherwise `idle`/`done` held
  *   past a settle window ends the turn (with an info notice when no activity
  *   was ever observed).
@@ -89,7 +89,7 @@ export interface TurnBaseline {
   completionSeq: number | null;
 }
 
-/** One status-evidence observation: The backend's status plus the counters that prove pane activity. */
+/** One status-evidence observation: the backend's status plus the counters that prove pane activity. */
 export interface StatusEvidence {
   status: AgentStatus;
   /** Per-pane state-change counter; any advance is activity. */
@@ -312,7 +312,7 @@ export class TurnTracker {
     this.emit({ type: "turn", turnId, state: "failed", error: UNCERTAIN_FAILURE });
   }
 
-  /** A fresh the backend status observation. */
+  /** A fresh backend status observation. */
   observeStatus(status: AgentStatus): void {
     const now = this.now();
     this.lastStatus = status;

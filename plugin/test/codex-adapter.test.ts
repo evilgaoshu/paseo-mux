@@ -113,7 +113,7 @@ describe("codexAdapter", () => {
     expect(accepted).toEqual({ type: "accepted" });
     expect(calls).toEqual([{ method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } }]);
 
-    // Definite the backend pre-write rejection (e.g. blocked on approval)
+    // Definite backend pre-write rejection (e.g. blocked on approval)
     const rejected = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
       request: async () => {
@@ -137,7 +137,7 @@ describe("codexAdapter", () => {
     expect(lazyAccepted).toEqual({ type: "accepted" });
   });
 
-  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock the backend", async () => {
+  it("sends Esc via pane.send_keys on interrupt through MuxHarnessSession with mock backend", async () => {
     const events: ProviderEvent[] = [];
     const sent: { method: string; params?: Record<string, unknown> }[] = [];
     let currentAgent = sampleAgent({ agent_status: "idle", agent_session: null });

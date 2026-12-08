@@ -5,7 +5,7 @@ import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutc
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import { PaneProcessInfoResultSchema, type AgentInfo, type AgentStatus, type PaneProcessInfo, type PaneProcessInfoResult } from "./backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
@@ -597,7 +597,7 @@ export class MuxHarnessSession {
     const generation = this.state.generation;
     const binding = this.state.binding;
     const stale = () => seq < this.committedSeq;
-    const bindingRemoteHost = herdrCoreMachine(binding.terminalId);
+    const bindingRemoteHost = remoteHostOf(binding.terminalId);
     if (bindingRemoteHost) {
       if (stale()) return this.committed;
       this.freeze(
@@ -631,8 +631,8 @@ export class MuxHarnessSession {
       // Recovery by native ref only exists for native-ref bindings with a known ref; a null ref cannot disambiguate panes.
       const matches = nativeRef && binding.sessionRef !== null
         ? agents.filter((candidate) =>
-          herdrCoreMachine(candidate.terminal_id) === null &&
-          herdrCoreMachine(candidate.pane_id) === null &&
+          remoteHostOf(candidate.terminal_id) === null &&
+          remoteHostOf(candidate.pane_id) === null &&
           adapterAcceptsKind(this.adapter, candidate.agent) &&
           sameRef(sessionRefOf(candidate), binding.sessionRef))
         : [];
@@ -649,7 +649,7 @@ export class MuxHarnessSession {
       this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
       return null;
     }
-    const remoteHost = herdrCoreMachine(agent.terminal_id) ?? herdrCoreMachine(agent.pane_id);
+    const remoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
     if (remoteHost) {
       if (stale()) return this.committed;
       this.freeze(

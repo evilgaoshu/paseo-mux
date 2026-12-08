@@ -5,7 +5,7 @@
  *
  * Shared so the screen and the daemon agree on which panes are remote.
  */
-export function herdrCoreMachine(terminalId: string): string | null {
+export function remoteHostOf(terminalId: string): string | null {
   let raw: string;
   if (terminalId.startsWith("hc:")) {
     raw = terminalId.slice(3);

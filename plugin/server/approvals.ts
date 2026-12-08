@@ -145,7 +145,7 @@ export class ApprovalController {
     await this.pollSerial();
   }
 
-  /** Every the backend status observation (also repeated ones). */
+  /** Every backend status observation (also repeated ones). */
   observeStatus(status: string): void {
     if (this.enabled === "off" || this.closed) return;
     const blocked = status === "blocked";

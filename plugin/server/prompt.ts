@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { herdrCoreMachine } from "../shared/remote.js";
+import { remoteHostOf } from "../shared/remote.js";
 import type { PromptDelivery } from "./harness/types.js";
 import { AgentPromptedResultSchema, type AgentSessionRef } from "./backend/protocol.js";
 import { BackendError } from "./backend/types.js";
@@ -13,7 +13,7 @@ const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
 
 function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
-  return ids.some((id) => typeof id === "string" && herdrCoreMachine(id) !== null);
+  return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
