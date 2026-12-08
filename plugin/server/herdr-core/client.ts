@@ -1,4 +1,5 @@
 import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
+import { SharedObserverHub } from "../backend/observer-hub.js";
 import { readlink } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -437,32 +438,6 @@ function mapAgentExecutable(kind: string, args: readonly string[]): string[] {
   }
 }
 
-function matchesSubscription(
-  event: SubscriptionEventEnvelope,
-  subscriptions: readonly SubscriptionDescriptor[],
-): boolean {
-  if (!subscriptions.length || event.event.startsWith("observer.")) return true;
-  const data = (event.data && typeof event.data === "object" ? event.data : {}) as Record<string, unknown>;
-  const paneObj = (data.pane && typeof data.pane === "object" ? data.pane : undefined) as
-    | Record<string, unknown>
-    | undefined;
-  const eventPaneId =
-    typeof data.pane_id === "string"
-      ? data.pane_id
-      : typeof paneObj?.pane_id === "string"
-        ? paneObj.pane_id
-        : undefined;
-  const eventStatus = typeof data.agent_status === "string" ? data.agent_status : undefined;
-
-  for (const sub of subscriptions) {
-    if (sub.type !== event.event) continue;
-    if (typeof sub.pane_id === "string" && eventPaneId && sub.pane_id !== eventPaneId) continue;
-    if (typeof sub.agent_status === "string" && eventStatus && sub.agent_status !== eventStatus) continue;
-    return true;
-  }
-  return false;
-}
-
 /**
  * Native JSON-RPC 2.0 NDJSON client for `herdr-core` (`hc 0.1.x`).
  * Implements `PaneBackendClient` (`request`, `ping`, `integrationList`, `subscribe`) so `CompositeBackend`
@@ -481,7 +456,7 @@ export class HerdrCoreClient implements PaneBackend {
   private readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   private disposed = false;
   private readonly disposeController = new AbortController();
-  private readonly activeSubscriptions = new Set<() => void>();
+  private readonly observerHub = new SharedObserverHub();
   private readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
   private snapshotCache: HerdrCoreSnapshot | null = null;
   private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
@@ -523,10 +498,7 @@ export class HerdrCoreClient implements PaneBackend {
     if (this.disposed) return;
     this.disposed = true;
     this.disposeController.abort(new BackendError("aborted", "herdr-core client disposed"));
-    for (const close of [...this.activeSubscriptions]) {
-      close();
-    }
-    this.activeSubscriptions.clear();
+    this.observerHub.dispose();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
     this.invalidateSnapshotCache();
     this.lastTtyByAddr.clear();
@@ -1321,7 +1293,7 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   /**
-   * Open a long-lived JSON-RPC 2.0 `events.subscribe` stream on the `herdr-core` socket.
+   * Open (or join) the shared ref-counted JSON-RPC 2.0 `events.subscribe` stream on the `herdr-core` socket.
    * Translates `created`/`status`/`turn`/`title`/`labels`/`finished`/`removed`/`missed` notifications
    * into `SubscriptionEventEnvelope`s matching `SocketBackendClient.subscribe`.
    */
@@ -1333,7 +1305,15 @@ export class HerdrCoreClient implements PaneBackend {
       const empty = (async function* (): AsyncGenerator<SubscriptionEventEnvelope> {})();
       return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
-    const signal = options.signal;
+    return this.observerHub.subscribe(
+      "local",
+      subscriptions,
+      (upstreamSignal) => this.createUpstreamSubscription(upstreamSignal),
+      { signal: this.effectiveSignal(options.signal) },
+    );
+  }
+
+  private createUpstreamSubscription(signal?: AbortSignal): BackendSubscription {
     const self = this;
     let closed = false;
     let activeSocket: Socket | null = null;
@@ -1351,7 +1331,6 @@ export class HerdrCoreClient implements PaneBackend {
     const close = () => {
       if (closed) return;
       closed = true;
-      self.activeSubscriptions.delete(close);
       signal?.removeEventListener("abort", close);
       destroySocket();
       if (retryTimer) {
@@ -1364,7 +1343,6 @@ export class HerdrCoreClient implements PaneBackend {
       wakeQueue = null;
     };
 
-    this.activeSubscriptions.add(close);
     if (signal) {
       if (signal.aborted) close();
       else signal.addEventListener("abort", close, { once: true });
@@ -1510,7 +1488,7 @@ export class HerdrCoreClient implements PaneBackend {
               const translated = await self.translateNotification(msg.params, knownTerminals);
               for (const ev of translated) {
                 if (closed) return;
-                if (matchesSubscription(ev, subscriptions)) yield ev;
+                yield ev;
               }
             }
           } catch (error) {

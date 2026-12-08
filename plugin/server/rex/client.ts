@@ -1,5 +1,6 @@
 import { dispatchBackendRequest, type PaneBackend } from "../backend/pane-backend.js";
 import { mergeSubscriptions } from "../backend/observer.js";
+import { SharedObserverHub } from "../backend/observer-hub.js";
 import { execFile } from "node:child_process";
 import { access, constants, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -759,6 +760,7 @@ export class RexClient implements PaneBackend {
   private disposed = false;
   private readonly disposeController = new AbortController();
   private readonly activeSubscriptions = new Set<() => void>();
+  private readonly observerHub = new SharedObserverHub();
 
   constructor(options: RexClientOptions = {}) {
     this.homeDir = options.home ?? homedir();
@@ -807,6 +809,7 @@ export class RexClient implements PaneBackend {
     if (this.disposed) return;
     this.disposed = true;
     this.disposeController.abort(new BackendError("aborted", "rex client disposed"));
+    this.observerHub.dispose();
     for (const close of [...this.activeSubscriptions]) {
       close();
     }
@@ -1047,20 +1050,26 @@ export class RexClient implements PaneBackend {
   }
 
   private observeHost(server: string | null, subscriptions: SubscriptionDescriptor[], signal?: AbortSignal): BackendSubscription {
-    return createRexObserver({
-      rexBin: this.explicitRexBin ?? "rex",
-      resolveRexBin: this.spawnRex ? undefined : () => this.resolveBin(),
-      server,
-      env: this.baseEnv,
-      spawnRex: this.spawnRex,
-      snapshot: (snapSignal) =>
-        server
-          ? this.fetchHostSnapshot(server, { signal: snapSignal }).then((snap) => ({ panes: snap.panes, agents: snap.agents }))
-          : this.snapshotState({ signal: snapSignal }),
+    const key = server ? `host:${server}` : "local";
+    return this.observerHub.subscribe(
+      key,
       subscriptions,
-      signal,
-      debounceMs: this.debounceMs,
-    });
+      (upstreamSignal) =>
+        createRexObserver({
+          rexBin: this.explicitRexBin ?? "rex",
+          resolveRexBin: this.spawnRex ? undefined : () => this.resolveBin(),
+          server,
+          env: this.baseEnv,
+          spawnRex: this.spawnRex,
+          snapshot: (snapSignal) =>
+            server
+              ? this.fetchHostSnapshot(server, { signal: snapSignal }).then((snap) => ({ panes: snap.panes, agents: snap.agents }))
+              : this.snapshotState({ signal: snapSignal }),
+          signal: upstreamSignal,
+          debounceMs: this.debounceMs,
+        }),
+      { signal },
+    );
   }
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
