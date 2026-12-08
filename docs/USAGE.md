@@ -97,14 +97,14 @@ The plugin writes under the top-level `"mux"` key (`MUX_METADATA_KEY`) with sche
 | `paneId` | `string \| null` | Backend-prefixed pane id (for example `hc:…`, `rex:…`, `tmux:%0`), or `null` when unavailable |
 | `workspaceId` | `string \| null` | Backend-prefixed mux workspace id (for example `hc:ws:…`, `tmux:ws:$0`), or `null` — **not** Paseo's `workspaceId` |
 | `harness` | `string` | Mux adapter id (`claude`, `codex`, `agy`, `pi`, `generic`, …) |
-| `outcome` | `"active" \| "readonly"` | `"active"` while bound; `"readonly"` after the chat freezes |
+| `outcome` | `"active" \| "readonly"` | `"active"` once the chat validated its pane; `"readonly"` after the chat froze. Closing or archiving the chat leaves the last value |
 | `sessionRef` | `{ kind: string; value: string } \| null` | Native agent session reference when known, else `null` |
 
 Important semantics:
 
-- **Last value observed by the plugin, not live liveness.** `metadata.mux` is updated when pane validation activates a session, whenever the session freezes to `"readonly"`, and when `sessionRef` or the bound terminal changes. It does not guarantee the underlying process is currently alive — use Paseo's own agent `status` for liveness.
+- **Last value observed by the plugin, not live liveness.** `metadata.mux` is updated when an open chat validates its pane, whenever the session freezes to `"readonly"`, and when `sessionRef` or the bound terminal changes. A closed or archived chat keeps its last value, so `outcome: "active"` alone does not mean a live, bound chat: check Paseo's own agent `status` (and `archivedAt`) for that.
 - **No live polled runtime state.** Transient state such as `inputReady` or working/idle status is intentionally excluded to avoid stale or misleading metadata.
-- **Best-effort mirroring.** Writing `metadata.mux` requires Paseo host support for entity metadata; if unsupported or if a write fails, the session continues unaffected and `metadata.mux` may be absent.
+- **Best-effort mirroring.** Writing `metadata.mux` requires Paseo host support for entity metadata. A failed write is retried a few times with backoff; if the host does not support it, the session continues unaffected and `metadata.mux` may be absent or stale.
 
 ## Limits
 
