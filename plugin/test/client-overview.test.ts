@@ -7,11 +7,28 @@ let mockOverviewState: {
   refreshing: boolean;
 };
 
+let stateSlots: unknown[] = [];
+let stateCursor = 0;
+
+function resetHooks(): void {
+  stateSlots = [];
+  stateCursor = 0;
+}
+
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
   return {
     ...actual,
-    useState: <T,>(init: T | (() => T)) => [typeof init === "function" ? (init as () => T)() : init, () => {}] as const,
+    useState: <T,>(init: T | (() => T)) => {
+      const idx = stateCursor++;
+      if (!(idx in stateSlots)) {
+        stateSlots[idx] = typeof init === "function" ? (init as () => T)() : init;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateSlots[idx] as T) : next;
+      };
+      return [stateSlots[idx] as T, setState] as const;
+    },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
     useEffect: () => {},
@@ -127,8 +144,9 @@ const theme = {
 async function renderOverview(
   data: Record<string, unknown> | undefined,
   error?: unknown,
-  opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean } = {},
+  opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean; compact?: boolean } = {},
 ) {
+  stateCursor = 0;
   mockOverviewState = {
     query: { data, error, dataUpdatedAt: opts.dataUpdatedAt ?? Date.now() },
     refresh: opts.refresh ?? (() => {}),
@@ -139,11 +157,12 @@ async function renderOverview(
   const { MuxOverviewScreen } = (await import(modPath)) as {
     MuxOverviewScreen: (props: Record<string, unknown>) => unknown;
   };
-  return MuxOverviewScreen({ theme, layout: { compact: false }, navigation: {} });
+  return MuxOverviewScreen({ theme, layout: { compact: opts.compact ?? false }, navigation: {} });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetHooks();
 });
 
 describe("MuxOverviewScreen banners", () => {
@@ -319,5 +338,78 @@ describe("MuxOverviewScreen banners", () => {
     expect(refreshControl?.props?.onRefresh).toBe(refresh);
     (refreshControl?.props?.onRefresh as (() => void) | undefined)?.();
     expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("renders a cross-platform search clear button when query is non-empty and disables iOS-only clearButtonMode", async () => {
+    const overviewData = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t1", { status: "idle" })]),
+    };
+
+    // Empty search: no clear button, native iOS clearButtonMode disabled to avoid double clear buttons.
+    const emptyTree = await renderOverview(overviewData, undefined, { compact: true });
+    const emptyInput = collectElements(emptyTree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0];
+    expect(emptyInput).toBeDefined();
+    expect(emptyInput!.props?.value).toBe("");
+    expect(emptyInput!.props?.clearButtonMode).toBe("never");
+    expect(collectElements(emptyTree, (el) => el.type === IconButton && el.props?.label === "Clear search")).toEqual([]);
+
+    // Non-empty search: explicit clear IconButton appears and clears search on press.
+    (emptyInput!.props!.onChangeText as (value: string) => void)("pi");
+    const populatedTree = await renderOverview(overviewData, undefined, { compact: true });
+    const populatedInput = collectElements(populatedTree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0];
+    expect(populatedInput!.props?.value).toBe("pi");
+    const clearButtons = collectElements(populatedTree, (el) => el.type === IconButton && el.props?.label === "Clear search");
+    expect(clearButtons).toHaveLength(1);
+    expect(clearButtons[0]!.props?.glyph).toBe("×");
+
+    (clearButtons[0]!.props!.onPress as () => void)();
+    const clearedTree = await renderOverview(overviewData, undefined, { compact: true });
+    const clearedInput = collectElements(clearedTree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0];
+    expect(clearedInput!.props?.value).toBe("");
+    expect(collectElements(clearedTree, (el) => el.type === IconButton && el.props?.label === "Clear search")).toEqual([]);
+  });
+
+  it("aligns tablist container roles with tab roles on all Status, Host, and Backend filter Chips", async () => {
+    const tree = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      backends: {
+        herdrCore: { enabled: true, status: "connected" },
+        tmux: { enabled: true, status: "connected" },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: [
+        ...workspaceWith([
+          piAgent("hc:t1", { status: "idle" }),
+          piAgent("hc:homelab/t2", { status: "working" }),
+        ]),
+        {
+          workspaceId: "tmux:ws:2",
+          number: 2,
+          label: "tmux-ws",
+          focused: false,
+          cwd: "/repo2",
+          status: "idle",
+          tabs: [{ tabId: "tmux:tab:1", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("tmux:%1", { status: "idle" })] }],
+        },
+      ],
+    });
+
+    const tablists = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityRole === "tablist");
+    expect(tablists).toHaveLength(3);
+    expect(tablists.map((el) => el.props?.accessibilityLabel)).toEqual(["Status", "Host", "Backend"]);
+
+    for (const tablist of tablists) {
+      const chips = collectElements(tablist, (el) => el.type === Chip);
+      expect(chips.length).toBeGreaterThanOrEqual(2);
+      for (const chip of chips) {
+        expect(chip.props?.accessibilityRole).toBe("tab");
+        expect(typeof chip.props?.selected).toBe("boolean");
+      }
+      expect(chips.filter((chip) => chip.props?.selected === true)).toHaveLength(1);
+    }
   });
 });
