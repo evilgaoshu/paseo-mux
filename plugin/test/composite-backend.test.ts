@@ -886,6 +886,12 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(remoteIdentity.instanceId.startsWith("backend:")).toBe(true);
     expect(remoteIdentity.degraded?.description).toMatch(/another machine/);
     expect(remoteIdentity.degraded?.description).not.toMatch(/\/reload/);
+    // A remote pid is never looked up in local /proc: one with no local process still validates, one colliding with a local pid
+    // gets no local start time.
+    const absentPid = 2_147_483_000;
+    const absentIdentity = await piAdapter.inspectInput({ pid: absentPid, ref, pane: { paneId: "rex:host/block:b7", terminalId: "rex:host/block:b7", process: { ...procInfo, pane_id: "rex:host/block:b7" } } });
+    expect(absentIdentity).toMatchObject({ pid: absentPid, instanceId: `backend:remote:host:${absentPid}` });
+    expect(remoteIdentity.instanceId).toBe(`backend:remote:box:${pid}`);
     await expect(
       piAdapter.inspectInput({ pid, ref, pane: { paneId: "pane-1", terminalId: "term-1", process: { ...procInfo, pane_id: "pane-1" } } }),
     ).rejects.toThrow(/No private Pi input socket/i);
