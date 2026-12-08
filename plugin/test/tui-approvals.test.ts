@@ -350,6 +350,40 @@ describe("createTuiApprovalSupport", () => {
       expect(h.sentKeys).toEqual([]);
     });
 
+    it("fails closed on Allow when a border-like line in the command body hides the real cursor below it", async () => {
+      const screen = [
+        "Would you like to run the following command?",
+        "  $ cat <<EOF",
+        "  > Yes",
+        "  -----",
+        "  EOF",
+        "  1. Yes, proceed (y)",
+        "› 2. Yes, and don't ask again for `cat`",
+        "  3. No",
+      ].join("\n");
+      expect(parseDialog(screen, "Codex").highlighted).toBeNull();
+      const h = harness(screen);
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+    });
+
+    it("still permits Allow when the options end at a bottom border followed by a non-cursor footer", async () => {
+      const screen = [
+        "Bash command",
+        "  npm test",
+        "Do you want to proceed?",
+        "❯ 1. Yes",
+        "  2. No",
+        "────────────────",
+        "  status footer",
+      ].join("\n");
+      const h = harness(screen);
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+      expect(h.sentKeys).toEqual([["enter"]]);
+    });
+
     it("still permits Allow on Antigravity bare '>' unnumbered options when uniquely highlighted", async () => {
       const screen = [
         "Accessing workspace:",

@@ -195,9 +195,13 @@ export function parseDialog(screenText: string, label: string): ParsedDialog {
   let candidate: string | null = null;
   let inOptions = false;
   let firstOptionIdx = -1;
+  let boundaryIdx = -1;
   for (let i = titleIdx + 1; i < lines.length; i++) {
     const line = lines[i]!;
-    if (isBoundary(line)) break;
+    if (isBoundary(line)) {
+      boundaryIdx = i;
+      break;
+    }
     if (!line.trim()) continue;
     const isCursor = CURSOR_MARKER_RE.test(line);
     if (isCursor || NUMBERED_OPTION_RE.test(line)) {
@@ -210,6 +214,13 @@ export function parseDialog(screenText: string, label: string): ParsedDialog {
     }
     if (!inOptions && below.length < MAX_CONTEXT_LINES) below.push(line);
     lowerLines.push(line);
+  }
+  // A border-like line (e.g. `-----` inside a Codex command body) can end the scan before the real
+  // options; a cursor drawn past it must still make the selection ambiguous, never be silently skipped.
+  if (boundaryIdx >= 0) {
+    for (let i = boundaryIdx + 1; i < lines.length; i++) {
+      if (CURSOR_MARKER_RE.test(lines[i]!) && lines[i]!.replace(CURSOR_MARKER_RE, "").trim()) cursorCount += 1;
+    }
   }
   const highlighted = cursorCount === 1 ? candidate : null;
   const preview = buildAnchoredPreview(lines, titleIdx, lowerLines, firstOptionIdx);
