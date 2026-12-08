@@ -1,5 +1,5 @@
 import { AgentInfoSchema, AgentListResultSchema, PaneListResultSchema, type AgentInfo, type PaneInfo } from "./protocol.js";
-import type { BackendRequestFn } from "../harness/types.js";
+import type { BackendRequestFn } from "./pane-backend.js";
 
 export interface ListPaneTargetsOptions {
   /** Abort the in-flight `agent.list` request. */

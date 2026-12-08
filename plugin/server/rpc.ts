@@ -99,15 +99,67 @@ export interface ManagementDeps {
   reconnectCooldownMs?: number;
   /** Minimum cooldown between manual quota refreshes per adapter, in ms. Overrides adapter default (60s). */
   quotaRefreshCooldownMs?: number;
+  /** Tests: a reconnect cooldown map to inspect; defaults to a fresh one. */
+  reconnectLastAttempt?: Map<string, number>;
+}
+
+/** Default TTL (ms) for caching `findOnPath` executable lookups. */
+export const DEFAULT_FIND_ON_PATH_TTL_MS = 30_000;
+const FIND_ON_PATH_CACHE_MAX_ENTRIES = 128;
+
+interface PathLookupCacheEntry {
+  value: string | null;
+  fetchedAt: number;
+}
+
+const findOnPathCache = new Map<string, PathLookupCacheEntry>();
+
+/** Clear the process-wide `findOnPath` TTL cache (for test isolation). */
+export function clearFindOnPathCache(): void {
+  findOnPathCache.clear();
 }
 
 /** First executable `name` on PATH. Paseo terminals run commands without a shell, so pass an absolute path. */
-export async function findOnPath(name: string, env: Readonly<Record<string, string | undefined>> = process.env): Promise<string | null> {
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    const candidate = join(dir, name);
-    if (await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate;
+export async function findOnPath(
+  name: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { ttlMs?: number; now?: () => number } = {},
+): Promise<string | null> {
+  const ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_FIND_ON_PATH_TTL_MS);
+  const clock = options.now ?? Date.now;
+  const pathEnv = env.PATH ?? "";
+  const cacheKey = `${name}\0${pathEnv}`;
+  if (ttlMs > 0) {
+    const cached = findOnPathCache.get(cacheKey);
+    if (cached) {
+      const age = clock() - cached.fetchedAt;
+      if (age >= 0 && age < ttlMs) return cached.value;
+      findOnPathCache.delete(cacheKey);
+    }
   }
-  return null;
+  let found: string | null = null;
+  for (const dir of pathEnv.split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, name);
+    if (await access(candidate, constants.X_OK).then(() => true, () => false)) {
+      found = candidate;
+      break;
+    }
+  }
+  if (ttlMs > 0) {
+    if (findOnPathCache.size >= FIND_ON_PATH_CACHE_MAX_ENTRIES) {
+      const currentNow = clock();
+      for (const [key, entry] of findOnPathCache) {
+        const age = currentNow - entry.fetchedAt;
+        if (age < 0 || age >= ttlMs) findOnPathCache.delete(key);
+      }
+      if (findOnPathCache.size >= FIND_ON_PATH_CACHE_MAX_ENTRIES) {
+        const oldest = findOnPathCache.keys().next().value;
+        if (oldest !== undefined) findOnPathCache.delete(oldest);
+      }
+    }
+    findOnPathCache.set(cacheKey, { value: found, fetchedAt: clock() });
+  }
+  return found;
 }
 
 /** Longest the overview waits for one agent's session-file facts; past it the row simply has none (the read carries on in the background). */
@@ -360,7 +412,16 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const now = deps.now ?? Date.now;
   const reconnectCooldownMs = deps.reconnectCooldownMs ?? 20_000;
   const reconnectInFlight = new Set<string>();
-  const reconnectLastAttempt = new Map<string, number>();
+  const reconnectLastAttempt = deps.reconnectLastAttempt ?? new Map<string, number>();
+  const pruneReconnectAttempts = (liveChatIds?: ReadonlySet<string>): void => {
+    const currentNow = now();
+    for (const [id, attemptedAt] of reconnectLastAttempt) {
+      if (reconnectInFlight.has(id)) continue;
+      if (currentNow - attemptedAt >= reconnectCooldownMs || (liveChatIds !== undefined && !liveChatIds.has(id))) {
+        reconnectLastAttempt.delete(id);
+      }
+    }
+  };
   const transcripts = deps.transcripts ?? new TranscriptSummaryCache();
   const stamper = new StateStamper();
   const hostContext = (): HarnessHostContext => ({ home: home(), env: deps.env ?? process.env });
@@ -570,9 +631,9 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     }
   };
   const findTmuxBinary = (): Promise<string | null> =>
-    deps.findTmux ? deps.findTmux() : findOnPath("tmux", deps.env);
+    deps.findTmux ? deps.findTmux() : findOnPath("tmux", deps.env, { now });
   const findHerdrCoreBinary = (): Promise<string | null> =>
-    deps.findHerdrCore ? deps.findHerdrCore() : findOnPath("herdr-core", deps.env);
+    deps.findHerdrCore ? deps.findHerdrCore() : findOnPath("herdr-core", deps.env, { now });
   const safeHcArgsFor = (terminalId: string): string[] | null => {
     try {
       return deps.hcAttachArgs ? deps.hcAttachArgs(terminalId) : defaultHcAttachArgs(terminalId);
@@ -711,6 +772,11 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       resolveActiveBackend(backendMode),
     ]);
     const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
+    if (chatResult.status === "fulfilled") {
+      pruneReconnectAttempts(new Set(chats.map((chat) => chat.agentId)));
+    } else {
+      pruneReconnectAttempts();
+    }
     const chatError = chatResult.status === "rejected" ? errorMessage(chatResult.reason) : null;
     const [{ companion, companions }, paseoUsageGuard] = await Promise.all([readCompanions(), readUsageGuard()]);
     const enabledHarnesses = enabledMap(enabled);
@@ -978,6 +1044,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     initialSkipped: readonly string[] = [],
     options: { force?: boolean } = {},
   ): Promise<{ reconnected: string[]; skipped: string[] }> => {
+    pruneReconnectAttempts();
     const reconnected: string[] = [];
     const skipped: string[] = [...initialSkipped];
     for (const id of candidateIds) {
@@ -1027,6 +1094,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       listPaneTargets(active.req, { includePlain: true }),
       muxChats(paseo, deps.harnesses),
     ]);
+    pruneReconnectAttempts(new Set(chats.map((chat) => chat.agentId)));
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const processes = await paneProcesses(chats, live, resolver, active.req);
     const reconciled = reconcileChats(chats, live, resolver, processes);
@@ -1183,5 +1251,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     stopped = true;
     stopStatePoll();
     cachedComposite = null;
+    reconnectLastAttempt.clear();
   };
 }

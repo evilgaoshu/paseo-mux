@@ -259,7 +259,12 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
         }
       }
 
-      if (prev.pane.agent_status !== pane.agent_status || prev.pane.agent !== pane.agent) {
+      if (
+        prev.pane.agent_status !== pane.agent_status ||
+        prev.pane.agent !== pane.agent ||
+        prev.agent?.state_change_seq !== agent?.state_change_seq ||
+        prev.agent?.completion_seq !== agent?.completion_seq
+      ) {
         if (wantsEvent(options.subscriptions, "pane.agent_status_changed", pane.pane_id, pane.workspace_id)) {
           out.push({
             event: "pane.agent_status_changed",
