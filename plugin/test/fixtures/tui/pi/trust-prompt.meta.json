@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "trust-prompt",
+  "description": "Project-local .pi folder trust confirmation dialog on startup (isolated --agent-dir)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "1.8.0",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--no-session",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-09T01:40:44.530Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd",
+    "temp_parent"
+  ],
+  "screenSha256": "edb9221972b0369e3d114553d4a9317977e2c4bb7943f9a2542fc806487ba3a5"
+}

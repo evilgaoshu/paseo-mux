@@ -1,0 +1,23 @@
+{
+  "id": "api-call-block-event-stdin-probe",
+  "category": "api",
+  "mutating": true,
+  "description": "Explicit probe of whether `rex api call -s <session> block.event -` accepts JSON via stdin",
+  "argv": [
+    "--autostart=false",
+    "api",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "block.event",
+    "-"
+  ],
+  "stdinBytes": 119,
+  "stdinPreview": "{\"block_id\":\"block:fixture-b1\",\"event\":{\"type\":\"paste\",\"payload\":{\"text\":\"pmx-stdin-probe\"}}}",
+  "stdinSha256": "6d4003b348470f57202c80ce5245e5bb7ac5e6dd7ddd47c42627b06664694030",
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{}\n",
+  "stderr": "",
+  "parsed": {}
+}

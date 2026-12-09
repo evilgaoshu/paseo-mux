@@ -19,8 +19,7 @@ import { HerdrCoreClientCore } from "./core.js";
 export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
   /**
    * Deliver a standalone bracketed paste (`\x1b[200~...\x1b[201~`) without pressing Enter via
-   * `herdr-core`'s framed `terminal.attach` channel (`resumed: true` so existing viewer size is
-   * untouched; uses `AUTOMATIC_INPUT` kind 6 when negotiated so `draft_wait` is not triggered).
+   * `herdr-core`'s framed `terminal.attach` channel.
    */
   protected async sendFramedBracketedPaste(
     addr: string,
@@ -28,9 +27,24 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const effective = this.effectiveSignal(signal);
     const safeText = sanitizeBracketedText(text);
     if (!safeText) return;
+    await this.sendFramedInput(addr, Buffer.from(`\x1b[200~${safeText}\x1b[201~`, "utf8"), timeoutMs, signal);
+  }
+
+  /**
+   * Deliver raw bytes without pressing Enter via `herdr-core`'s framed `terminal.attach` channel
+   * (`resumed: true` so existing viewer size is untouched; uses `AUTOMATIC_INPUT` kind 6 when
+   * negotiated so `draft_wait` is not triggered).
+   */
+  protected async sendFramedInput(
+    addr: string,
+    payloadBytes: Buffer,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const effective = this.effectiveSignal(signal);
+    if (payloadBytes.byteLength === 0) return;
     const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
     const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
     const rows = typeof term?.rows === "number" && term.rows > 0 ? term.rows : DEFAULT_ATTACH_ROWS;
@@ -63,7 +77,7 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
       effective.addEventListener("abort", onAbort, { once: true });
 
       const timer = setTimeout(() => {
-        finish(new BackendError("hc_timeout", `herdr-core framed paste timed out after ${timeoutMs}ms`));
+        finish(new BackendError("hc_timeout", `herdr-core framed input timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
 
@@ -103,10 +117,9 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
             finish(new BackendError("hc_error", "herdr-core terminal.attach reply missing channel"));
             return;
           }
-          const pastePayload = Buffer.from(`\x1b[200~${safeText}\x1b[201~`, "utf8");
           const inputKind = result.automatic_input ? HC_FRAME_KIND.AUTOMATIC_INPUT : HC_FRAME_KIND.DATA;
           const combined = Buffer.concat([
-            encodeHcFrame(result.channel, inputKind, pastePayload),
+            encodeHcFrame(result.channel, inputKind, payloadBytes),
             encodeHcFrame(result.channel, HC_FRAME_KIND.CLOSE),
           ]);
           closingCleanly = true;
@@ -128,7 +141,7 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
           if (closingCleanly) {
             finish();
           } else {
-            finish(new BackendError("hc_closed", "herdr-core socket closed before framed paste completed"));
+            finish(new BackendError("hc_closed", "herdr-core socket closed before framed input completed"));
           }
         }
       });

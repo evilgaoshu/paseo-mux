@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "idle",
+  "description": "Idle startup screen in a clean non-git temp folder (isolated CODEX_HOME, no API calls)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.174.0",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-09T01:40:41.050Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "8fb1d2d713e96f4ced3af68b00754e7936fa0c1cd79089db2a66e1c9f93f372e"
+}

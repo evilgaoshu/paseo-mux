@@ -1,0 +1,26 @@
+{
+  "id": "block-call-program-resume-records",
+  "category": "inspect",
+  "mutating": false,
+  "description": "Inspect OSC 7577 program resume records (`block call ... program_resume_records`)",
+  "argv": [
+    "--autostart=false",
+    "block",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1",
+    "program_resume_records"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"records\": []\n}\n",
+  "stderr": "",
+  "parsed": {
+    "records": []
+  }
+}

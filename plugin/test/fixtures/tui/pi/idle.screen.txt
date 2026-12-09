@@ -1,0 +1,40 @@
+
+ ▀▀█  v1.8.0
+ █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ Press ctrl+o to show full startup help and loaded resources.
+
+ Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.
+
+
+ Warning: No models available. Use /login to log into a provider via OAuth or API key. See:
+
+ /opt/homebrew/Cellar/pi-coding-agent/1.8.0/libexec/lib/node_modules/@earendil-works/pi-coding-agent/docs/providers.md
+   /opt/homebrew/Cellar/pi-coding-agent/1.8.0/libexec/lib/node_modules/@earendil-works/pi-coding-agent/docs/models.md
+
+ Warning: tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf
+ and restart tmux.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/tmp/pmx-workspace
+0.0%/0 (auto)                                                                                                    unknown

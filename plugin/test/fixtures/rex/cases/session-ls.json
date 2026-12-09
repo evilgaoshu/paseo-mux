@@ -1,0 +1,26 @@
+{
+  "id": "session-ls",
+  "category": "discovery",
+  "mutating": false,
+  "description": "Session listing (`rex --autostart=false ls --json`) filtered to the ephemeral fixture session",
+  "argv": [
+    "--autostart=false",
+    "ls",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"sessions\": [\n    {\n      \"session_id\": \"session:fixture-s1\",\n      \"label\": \"pmx-fixture-session\"\n    }\n  ]\n}\n",
+  "stderr": "",
+  "parsed": {
+    "sessions": [
+      {
+        "session_id": "session:fixture-s1",
+        "label": "pmx-fixture-session"
+      }
+    ]
+  }
+}

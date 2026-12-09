@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "trust-prompt",
+  "description": "Workspace trust confirmation dialog on startup in an untrusted folder (isolated CLAUDE_CONFIG_DIR)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.332 (Claude Code)",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--bare"
+  ],
+  "capturedAt": "2026-12-09T01:40:31.101Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "5e8b708f82f1178380c018cb8ca50640d590adc27042d8acef75996e4aa8bb08"
+}

@@ -1,0 +1,23 @@
+{
+  "id": "api-call-block-event-argv",
+  "category": "api",
+  "mutating": true,
+  "description": "Small positional JSON `api call block.event` (`<= 100 KiB`, used for standard pastes/prompts)",
+  "argv": [
+    "--autostart=false",
+    "api",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "block.event",
+    "{\"block_id\":\"block:fixture-b1\",\"event\":{\"type\":\"paste\",\"payload\":{\"text\":\"pmx-small-paste\"}}}"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{}\n",
+  "stderr": "",
+  "parsed": {}
+}

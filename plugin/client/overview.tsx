@@ -109,6 +109,12 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
   const companionBanner = showCompanionBanner(data?.companion, companion, companionOnRows) ? companion : null;
   const degradedBanner = useMemo(() => degradedInputNotice(items, data?.companion), [items, data?.companion]);
   const installCompanion = useInstallCompanion();
+  const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
+  const replacingCompanion = companionBanner?.action === "replace";
+  const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
+  useEffect(() => {
+    if (!replacingCompanion) setConfirmReplaceCompanion(false);
+  }, [replacingCompanion]);
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
@@ -164,16 +170,47 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
       ) : null}
       {companionBanner ? (
         <Banner tone="warning" title={companionBanner.title} styles={styles} theme={theme}
-          action={companionBanner.action && companionBanner.actionLabel ? (
+          action={companionBanner.action && companionBanner.actionLabel && !confirmingReplaceCompanion ? (
             <Button
-              kind={companionBanner.action === "replace" ? "destructive" : "primary"}
-              label={installCompanion.isPending ? "Installing…" : companionBanner.actionLabel}
+              kind={replacingCompanion ? "destructive" : "primary"}
+              label={installCompanion.isPending ? (replacingCompanion ? "Replacing…" : "Installing…") : companionBanner.actionLabel}
               disabled={installCompanion.isPending}
-              onPress={() => installCompanion.mutate(companionBanner.action!)}
+              onPress={replacingCompanion ? () => setConfirmReplaceCompanion(true) : () => installCompanion.mutate(companionBanner.action!)}
               styles={styles}
             />
           ) : undefined}>
           {companionBanner.text}
+        </Banner>
+      ) : null}
+      {confirmingReplaceCompanion ? (
+        <Banner
+          tone="danger"
+          title="Replace existing file?"
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button
+                kind="destructive"
+                label={installCompanion.isPending ? "Replacing…" : "Replace"}
+                disabled={installCompanion.isPending}
+                onPress={() => {
+                  if (installCompanion.isPending) return;
+                  installCompanion.mutate("replace", { onSuccess: () => setConfirmReplaceCompanion(false) });
+                }}
+                styles={styles}
+              />
+              <Button
+                kind="outline"
+                label="Cancel"
+                disabled={installCompanion.isPending}
+                onPress={() => setConfirmReplaceCompanion(false)}
+                styles={styles}
+              />
+            </>
+          )}
+        >
+          {`This overwrites the existing file${data?.companion?.path ? ` at ${data.companion.path}` : ""} with this plugin's Pi input companion. Any custom contents in that file will be lost.`}
         </Banner>
       ) : null}
       {degradedBanner ? (
