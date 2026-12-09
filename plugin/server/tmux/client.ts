@@ -76,7 +76,8 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_TMUX_TIMEOUT_MS = 5000;
 const DEFAULT_PROMPT_ENTER_DELAY_MS = 120;
 /** Default TTL (ms) for caching full `TmuxClient.snapshotState()` results and serving `pane.process_info({ cached: true })`. */
-export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1200;
+export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1500;
+const SNAPSHOT_PANE_CONCURRENCY = 8;
 /** Tab delimiter used in `tmux -F` format strings (`tmux` octal-escapes non-tab C0 control chars like `\x1f`). */
 export const TMUX_FIELD_SEP = "\t";
 const DEFAULT_SESSION_NAME = "paseo";
@@ -103,7 +104,7 @@ export interface TmuxClientOptions {
   promptEnterDelayMs?: number;
   /** Observer poll interval in ms (default 1500ms). */
   observerPollMs?: number;
-  /** TTL in ms for caching `snapshotState()` results (default 1200ms; `0` disables caching). */
+  /** TTL in ms for caching `snapshotState()` results (default 1500ms; `0` disables caching). */
   snapshotCacheTtlMs?: number;
   /** Clock in ms (for tests). Defaults to `Date.now`. */
   now?: () => number;
@@ -192,6 +193,23 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
       },
     );
   });
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 function isNoServerError(error: unknown): boolean {
@@ -1037,16 +1055,13 @@ export class TmuxClient implements PaneBackend {
     const liveIds = new Set(rawPanes.map((p) => toTmuxPaneId(p.id)));
     this.tracker.prune(liveIds);
 
-    const panes: PaneInfo[] = [];
-    const agents: AgentInfo[] = [];
-    const processByPaneId = new Map<string, PaneProcessInfo>();
+    const probes = this.getProbes();
 
-    for (const raw of rawPanes) {
+    // Inspect every pane's foreground processes first with bounded concurrency so all panes share
+    // a single `/proc` or `ps` table scan before any `capture-pane` latency can age out the table TTL.
+    const inspected = await mapWithConcurrency(rawPanes, SNAPSHOT_PANE_CONCURRENCY, async (raw) => {
       if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
       const nsPaneId = toTmuxPaneId(raw.id);
-      const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
-      const nsTabId = toTmuxTabId(raw.windowId);
-
       const proc = await this.inspectProcess({
         paneId: nsPaneId,
         panePid: raw.pid,
@@ -1054,38 +1069,51 @@ export class TmuxClient implements PaneBackend {
         paneCurrentCommand: raw.command,
         paneCurrentPath: raw.cwd,
       });
-      processByPaneId.set(nsPaneId, proc);
-      const probes = this.getProbes();
       const detectedKind = detectTmuxAgentKind(proc, probes);
+      return { raw, nsPaneId, proc, detectedKind };
+    });
 
-      let screenText: string | null = null;
-      if (detectedKind !== null) {
-        screenText = await this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
-          .then(({ stdout }) => stdout)
-          .catch(() => null);
+    const enriched = await mapWithConcurrency(inspected, SNAPSHOT_PANE_CONCURRENCY, async (entry) => {
+      if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
+      const { raw, proc, detectedKind } = entry;
+      if (detectedKind === null) {
+        return { ...entry, screenText: null as string | null, agentSession: null };
       }
-
-      const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
       const leaderProc =
         (proc.foreground_process_group_id != null
           ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
           : undefined) ?? proc.foreground_processes[0];
-      const agentSession =
-        detectedKind !== null
-          ? await resolveLayeredSessionRef({
-              agentKind: detectedKind,
-              argvSourcePrefix: "tmux",
-              isLocal: true,
-              readHook: async () => {
-                const hookSession = await readTmuxSessionHook(raw.id, this.hookStore);
-                return hookSession && hookSession.agent === detectedKind ? hookSession : null;
-              },
-              foregroundArgv: leaderProc?.argv,
-              proc,
-              pidContext: { home: this.hookStore.home, env: this.hookStore.env },
-              probes,
-            })
-          : null;
+      const [screenText, agentSession] = await Promise.all([
+        this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
+          .then(({ stdout }) => stdout)
+          .catch(() => null),
+        resolveLayeredSessionRef({
+          agentKind: detectedKind,
+          argvSourcePrefix: "tmux",
+          isLocal: true,
+          readHook: async () => {
+            const hookSession = await readTmuxSessionHook(raw.id, this.hookStore);
+            return hookSession && hookSession.agent === detectedKind ? hookSession : null;
+          },
+          foregroundArgv: leaderProc?.argv,
+          proc,
+          pidContext: { home: this.hookStore.home, env: this.hookStore.env },
+          probes,
+        }),
+      ]);
+      return { ...entry, screenText, agentSession };
+    });
+
+    const panes: PaneInfo[] = [];
+    const agents: AgentInfo[] = [];
+    const processByPaneId = new Map<string, PaneProcessInfo>();
+
+    for (const { raw, nsPaneId, proc, detectedKind, screenText, agentSession } of enriched) {
+      const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
+      const nsTabId = toTmuxTabId(raw.windowId);
+      processByPaneId.set(nsPaneId, proc);
+
+      const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
       const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
       const title = raw.title || raw.windowName || null;
 
