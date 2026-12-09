@@ -2,12 +2,17 @@ import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import {
   DEFAULT_VIEWER_LEASE_TTL_MS,
   FinishedUnseenStore,
   paneSessionKey,
 } from "../server/finished-unseen.js";
-import type { AgentSessionRef } from "../server/backend/protocol.js";
+import type { AgentInfo, AgentSessionRef, AgentStatus } from "../server/backend/protocol.js";
+import { bindingOf } from "../server/binding.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 const dirs: string[] = [];
 async function makeTempDir(): Promise<string> {
@@ -484,5 +489,164 @@ describe("FinishedUnseenStore atomic persistence and safety", () => {
     await verify.load();
     expect(verify.isUnseen("hc:t1", ref1)).toBe(false);
     expect(verify.isUnseen("hc:t2", ref1)).toBe(true);
+  });
+});
+
+describe("MuxHarnessSession finishedUnseen wiring", () => {
+  const openSessions: MuxHarnessSession[] = [];
+  afterEach(() => {
+    for (const s of openSessions.splice(0)) s.close();
+  });
+
+  const makeAgent = (status: AgentStatus = "idle", overrides: Partial<AgentInfo> = {}): AgentInfo => ({
+    terminal_id: "hc:term-1",
+    pane_id: "hc:pane-1",
+    agent: "fake",
+    name: "demo",
+    agent_status: status,
+    agent_session: { source: "herdr:fake", agent: "fake", kind: "id", value: "sess-1" },
+    workspace_id: "hc:w1",
+    tab_id: "hc:tab1",
+    focused: false,
+    screen_detection_skipped: false,
+    state_labels: {},
+    tokens: {},
+    launch_pending: false,
+    interactive_ready: true,
+    state_change_seq: 0,
+    completion_seq: null,
+    cwd: "/work",
+    revision: 0,
+    ...overrides,
+  });
+
+  const promptMsg = (id: string, text = "hello"): ProviderPrompt => ({
+    clientMessageId: id,
+    delivery: "auto",
+    input: { type: "message", content: [{ type: "text", text }] },
+  });
+
+  const baseConfig = {
+    cwd: "/work",
+    env: { PASEO_AGENT_ID: "paseo-chat-1" },
+    mcpServers: {},
+    settings: {},
+    persist: true,
+  };
+
+  function createSessionFixture(options: {
+    agent?: AgentInfo;
+    finishedUnseen: FinishedUnseenStore;
+    launchTerminalId?: string;
+  }) {
+    const agent = options.agent ?? makeAgent("idle");
+    const transcript = new FakeTranscript();
+    transcript.set([
+      { id: "u0", kind: "user", text: "old" },
+      { id: "a0", kind: "assistant", text: "old reply" },
+    ]);
+    const adapter = makeFakeAdapter(transcript, { turnEvidence: "status" });
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("local-1", bindingOf(agent, adapter), {
+      adapter,
+      finishedUnseen: options.finishedUnseen,
+      listAgents: async () => [structuredClone(agent)],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/fake",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        return { type: "agent_prompted", agent };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+      ...(options.launchTerminalId
+        ? {
+            launch: async () => ({
+              terminalId: options.launchTerminalId!,
+              paneId: "hc:pane-1",
+              tabId: "hc:tab1",
+              workspaceId: "hc:w1",
+              createdWorkspace: false,
+              agentName: "demo",
+              sessionRef: { kind: "id" as const, value: "sess-1" },
+              cwd: "/work",
+            }),
+          }
+        : {}),
+    });
+    openSessions.push(session);
+    return { session, agent, transcript, events };
+  }
+
+  it("persisted open does NOT clear unseen, while bind, create, and prompt DO clear unseen", async () => {
+    const store = new FinishedUnseenStore();
+    const sessionRef: AgentSessionRef = { kind: "id", value: "sess-1" };
+
+    // 1. Persisted open (reconnect/reload) must NOT clear an already-unseen pane.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    const reopened = createSessionFixture({ finishedUnseen: store });
+    await reopened.session.open(baseConfig, "skip");
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(true);
+
+    // 2. prompt() clears unseen for the bound terminal.
+    await reopened.session.prompt(promptMsg("m1"));
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    // 3. bind() clears unseen for the bound terminal.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    const bound = createSessionFixture({ finishedUnseen: store });
+    await bound.session.bind(baseConfig);
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    // 4. create() clears unseen for the launched terminal.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    const created = createSessionFixture({ finishedUnseen: store, launchTerminalId: "hc:term-1" });
+    await created.session.create(baseConfig, "skip");
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+  });
+
+  it("marks unseen on live turn completed, clears on turn started, and suppresses while viewer lease is active for paseoAgentId", async () => {
+    const store = new FinishedUnseenStore();
+    const sessionRef: AgentSessionRef = { kind: "id", value: "sess-1" };
+    const { session, agent, events } = createSessionFixture({ finishedUnseen: store });
+    await session.open(baseConfig, "skip");
+    await session.live.reconcile();
+
+    // Background turn starts (external terminal activity) -> clears any prior unseen.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    agent.agent_status = "working";
+    agent.state_change_seq = 1;
+    await session.live.reconcile();
+    expect(events.some((e) => e.type === "session.turn" && e.state === "started")).toBe(true);
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    // Background turn completes while nobody is viewing -> marks unseen.
+    agent.agent_status = "idle";
+    agent.state_change_seq = 2;
+    agent.completion_seq = 1;
+    await session.live.reconcile();
+    expect(events.some((e) => e.type === "session.turn" && e.state === "completed")).toBe(true);
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(true);
+
+    // Viewer opens the chat (keyed by paseoAgentId only) -> clears unseen and suppresses next completion.
+    store.setViewing({ agentId: "paseo-chat-1", viewerId: "desktop", viewing: true });
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    agent.agent_status = "working";
+    agent.state_change_seq = 3;
+    await session.live.reconcile();
+    agent.agent_status = "idle";
+    agent.state_change_seq = 4;
+    agent.completion_seq = 2;
+    await session.live.reconcile();
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
   });
 });

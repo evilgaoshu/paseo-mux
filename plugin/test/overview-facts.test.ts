@@ -1,14 +1,16 @@
 import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
+import type { PaneBackendClient } from "../server/backend/composite.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
+import { registerManagementRpcs } from "../server/rpc.js";
 import { muxOverviewRpc, muxPaneSeenRpc } from "../shared/rpc.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
-import { FakeBackend } from "./fake-backend.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 let fake: FakeBackend;
 let dir: string;
@@ -413,5 +415,245 @@ describe("overview finishedUnseen integration", () => {
       status: "unknown",
       finishedUnseen: false,
     });
+  });
+
+  it("does not emit a fake green dot when an initial transcript read fails/times out and succeeds on the next poll", async () => {
+    const sessionPath = await writeSession("unseen-read-fail.jsonl", [
+      header,
+      { type: "message", id: "a1", parentId: null, timestamp: "2026-11-12T10:00:00.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-x" } },
+    ]);
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })]);
+    const transcripts = new TranscriptSummaryCache();
+    const realReadWithin = transcripts.readWithin.bind(transcripts);
+    let failRead = true;
+    transcripts.readWithin = (path, roots, ms, fold) =>
+      failRead ? Promise.resolve(null) : realReadWithin(path, roots, ms, fold);
+
+    const { overview } = setup({ transcripts });
+
+    // Poll 1: transcript read fails/times out (returns null) -> baseline must keep lastAssistantAt=undefined, not null.
+    expect(agents(await overview())[0]).toMatchObject({ status: "idle", lastAssistantAt: null, finishedUnseen: false });
+
+    // Poll 2: transcript read succeeds and sees the pre-existing reply -> establishes baseline without false unseen.
+    failRead = false;
+    expect(agents(await overview())[0]).toMatchObject({
+      status: "idle",
+      lastAssistantAt: "2026-11-12T10:00:00.000Z",
+      finishedUnseen: false,
+    });
+
+    // Poll 3: a genuinely new assistant reply arrives -> NOW marks finishedUnseen.
+    await appendFile(
+      sessionPath,
+      line({ type: "message", id: "a2", parentId: "a1", timestamp: "2026-11-12T10:05:00.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-x" } }) + "\n",
+    );
+    expect(agents(await overview())[0]).toMatchObject({
+      status: "idle",
+      lastAssistantAt: "2026-11-12T10:05:00.000Z",
+      finishedUnseen: true,
+    });
+  });
+
+  it("does not emit a fake green dot when an adapter is enabled after idle panes were already observed", async () => {
+    const sessionPath = await writeSession("unseen-adapter-enable.jsonl", [
+      header,
+      { type: "message", id: "a1", parentId: null, timestamp: "2026-11-12T10:00:00.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-x" } },
+    ]);
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })]);
+    let piEnabled = false;
+    const { overview } = setup({
+      readSettings: async () => ({ piEnabled, enabled: () => piEnabled }),
+    });
+
+    // Poll 1: adapter disabled -> transcript not read.
+    expect(agents(await overview())[0]).toMatchObject({ status: "idle", lastAssistantAt: null, finishedUnseen: false });
+
+    // Poll 2: user enables adapter -> transcript read succeeds for the first time; must NOT falsely mark unseen.
+    piEnabled = true;
+    expect(agents(await overview())[0]).toMatchObject({
+      status: "idle",
+      lastAssistantAt: "2026-11-12T10:00:00.000Z",
+      finishedUnseen: false,
+    });
+  });
+
+  it("preserves unseen entries and disk state when one backend transiently times out on agent.list while cached health is green", async () => {
+    const sessionPath = await writeSession("unseen-partial-outage.jsonl", [header]);
+    const stateFile = join(dir, "finished-unseen.json");
+    let clock = Date.parse("2026-11-12T12:00:00.000Z");
+    const store = new FinishedUnseenStore({ filePath: stateFile, now: () => clock });
+
+    let hcStatus: "working" | "idle" = "working";
+    let hcAgentListError: Error | null = null;
+    let hcGone = false;
+
+    const makeHcClient = (): PaneBackendClient => ({
+      ping: async () => ({ type: "pong", version: "0.9.3", protocol: 1 }),
+      integrationList: async () => ({ type: "integration_list", integrations: [] }),
+      subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      request: mockBackendRequest(async (method) => {
+        if (method === "workspace.list") {
+          return { type: "workspace_list", workspaces: [{ workspace_id: "hc:w1", number: 1, label: "hc-ws", focused: true, agent_status: hcStatus }] };
+        }
+        if (method === "tab.list") {
+          return { type: "tab_list", tabs: [{ tab_id: "hc:tab1", workspace_id: "hc:w1", number: 1, label: "one", focused: true, agent_status: hcStatus }] };
+        }
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: hcGone ? [] : [pane("hc:p1", { terminal_id: "hc:t1", workspace_id: "hc:w1", tab_id: "hc:tab1", agent_status: hcStatus })],
+          };
+        }
+        if (method === "agent.list") {
+          if (hcAgentListError) throw hcAgentListError;
+          return {
+            type: "agent_list",
+            agents: hcGone
+              ? []
+              : [agent("hc:p1", { terminal_id: "hc:t1", workspace_id: "hc:w1", tab_id: "hc:tab1", ...sessionOf(sessionPath), agent_status: hcStatus })],
+          };
+        }
+        throw new Error(`unexpected hc method ${method}`);
+      }),
+    });
+
+    const makeTmuxClient = (): PaneBackendClient => ({
+      ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+      integrationList: async () => ({ type: "integration_list", integrations: [] }),
+      subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      request: mockBackendRequest(async (method) => {
+        if (method === "workspace.list") {
+          return { type: "workspace_list", workspaces: [{ workspace_id: "tmux:ws:1", number: 1, label: "tmux-ws", focused: false, agent_status: "idle" }] };
+        }
+        if (method === "tab.list") {
+          return { type: "tab_list", tabs: [{ tab_id: "tmux:tab:1", workspace_id: "tmux:ws:1", number: 1, label: "t1", focused: false, agent_status: "idle" }] };
+        }
+        if (method === "pane.list") {
+          return { type: "pane_list", panes: [pane("tmux:%1", { terminal_id: "tmux:%1", workspace_id: "tmux:ws:1", tab_id: "tmux:tab:1", agent_status: "idle" })] };
+        }
+        if (method === "agent.list") {
+          return { type: "agent_list", agents: [agent("tmux:%1", { terminal_id: "tmux:%1", workspace_id: "tmux:ws:1", tab_id: "tmux:tab:1", agent_status: "idle" })] };
+        }
+        throw new Error(`unexpected tmux method ${method}`);
+      }),
+    });
+
+    const handlers = new Map<string, Handler>();
+    const stop = registerManagementRpcs(
+      { handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never },
+      {
+        readSettings: async () => ({ piEnabled: true, backendMode: "auto" }),
+        herdrCoreClient: makeHcClient(),
+        tmuxClient: makeTmuxClient(),
+        harnesses: [piAdapter],
+        sessionRoots: () => [dir],
+        companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
+        finishedUnseen: store,
+        healthCacheTtlMs: 60_000,
+        now: () => clock,
+      },
+    );
+    stops.push(stop);
+
+    const runOverview = async () => muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats }));
+    const allAgents = (res: Awaited<ReturnType<typeof runOverview>>) =>
+      res.workspaces.flatMap((ws) => ws.tabs.flatMap((tab) => tab.agents));
+
+    // Poll 1 (working) -> Poll 2 (idle): hc:t1 is marked finishedUnseen and persisted to disk.
+    await runOverview();
+    hcStatus = "idle";
+    const afterDone = allAgents(await runOverview());
+    expect(afterDone.find((a) => a.terminalId === "hc:t1")).toMatchObject({ finishedUnseen: true });
+    await store.flush();
+    expect(JSON.parse(await readFile(stateFile, "utf8")).entries).toHaveLength(1);
+
+    // Poll 3: herdr-core transiently times out on agent.list while cached health still reports herdr-core available.
+    clock += 1_000;
+    hcAgentListError = new Error("herdr-core agent.list timed out");
+    const duringOutage = await runOverview();
+    expect(duringOutage.connection.status).toBe("connected");
+    expect(duringOutage.backends?.herdrCore?.available).toBe(true);
+    await store.flush();
+    // Unseen entry and persisted disk file MUST NOT be wiped!
+    expect(store.isUnseen("hc:t1", { kind: "path", value: sessionPath })).toBe(true);
+    expect(JSON.parse(await readFile(stateFile, "utf8")).entries).toHaveLength(1);
+
+    // Poll 4: herdr-core recovers with hc:t1 still idle -> finishedUnseen is preserved!
+    hcAgentListError = null;
+    const afterRecovery = allAgents(await runOverview());
+    expect(afterRecovery.find((a) => a.terminalId === "hc:t1")).toMatchObject({ finishedUnseen: true });
+
+    // Poll 5: herdr-core succeeds and confirms hc:t1 is genuinely gone -> NOW it is pruned.
+    hcGone = true;
+    await runOverview();
+    await store.flush();
+    expect(store.isUnseen("hc:t1", { kind: "path", value: sessionPath })).toBe(false);
+    expect(JSON.parse(await readFile(stateFile, "utf8")).entries).toHaveLength(0);
+  });
+
+  it("preserves unseen entries in sampleStates background polling when one backend transiently fails agent.list", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const sessionPath = await writeSession("unseen-poll-outage.jsonl", [header]);
+      const store = new FinishedUnseenStore();
+      store.markTurnCompleted("hc:t1", { kind: "path", value: sessionPath });
+
+      let hcFailAgentList = false;
+      const hcClient: PaneBackendClient = {
+        ping: async () => ({ type: "pong", version: "0.9.3", protocol: 1 }),
+        integrationList: async () => ({ type: "integration_list", integrations: [] }),
+        subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        request: mockBackendRequest(async (method) => {
+          if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "hc:w1", number: 1, label: "hc", focused: true, agent_status: "idle" }] };
+          if (method === "tab.list") return { type: "tab_list", tabs: [{ tab_id: "hc:tab1", workspace_id: "hc:w1", number: 1, label: "t1", focused: true, agent_status: "idle" }] };
+          if (method === "pane.list") return { type: "pane_list", panes: [pane("hc:p1", { terminal_id: "hc:t1", workspace_id: "hc:w1", tab_id: "hc:tab1" })] };
+          if (method === "agent.list") {
+            if (hcFailAgentList) throw new Error("transient timeout");
+            return { type: "agent_list", agents: [agent("hc:p1", { terminal_id: "hc:t1", workspace_id: "hc:w1", tab_id: "hc:tab1", ...sessionOf(sessionPath), agent_status: "idle" })] };
+          }
+          throw new Error(`unexpected ${method}`);
+        }),
+      };
+      const tmuxClient: PaneBackendClient = {
+        ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+        integrationList: async () => ({ type: "integration_list", integrations: [] }),
+        subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        request: mockBackendRequest(async (method) => {
+          if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+          if (method === "tab.list") return { type: "tab_list", tabs: [] };
+          if (method === "pane.list") return { type: "pane_list", panes: [] };
+          if (method === "agent.list") return { type: "agent_list", agents: [] };
+          throw new Error(`unexpected ${method}`);
+        }),
+      };
+
+      const handlers = new Map<string, Handler>();
+      const stop = registerManagementRpcs(
+        { handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never },
+        {
+          readSettings: async () => ({ piEnabled: true, backendMode: "auto" }),
+          herdrCoreClient: hcClient,
+          tmuxClient,
+          harnesses: [piAdapter],
+          sessionRoots: () => [dir],
+          companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
+          finishedUnseen: store,
+          statePollMs: 5_000,
+          healthCacheTtlMs: 60_000,
+        },
+      );
+      stops.push(stop);
+
+      // Initial overview starts statePoll loop and warms health cache (both backends available).
+      await handlers.get("mux.overview")!({}, { paseo: noChats });
+      expect(store.isUnseen("hc:t1", { kind: "path", value: sessionPath })).toBe(true);
+
+      // Next background sampleStates tick: herdr-core agent.list fails while tmux returns [] -> hc:t1 MUST survive.
+      hcFailAgentList = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.isUnseen("hc:t1", { kind: "path", value: sessionPath })).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

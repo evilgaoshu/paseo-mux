@@ -7,6 +7,8 @@ type EffectEntry = {
   effect: () => (() => void) | void;
 };
 
+let stateValues: unknown[] = [];
+let stateIdx = 0;
 let refValues: { current: unknown }[] = [];
 let refIdx = 0;
 let effectEntries: EffectEntry[] = [];
@@ -15,6 +17,8 @@ let pendingEffects: number[] = [];
 
 function resetHookRuntime() {
   for (const entry of effectEntries) entry.cleanup?.();
+  stateValues = [];
+  stateIdx = 0;
   refValues = [];
   refIdx = 0;
   effectEntries = [];
@@ -28,6 +32,7 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
 }
 
 function renderComponent<T>(fn: () => T): T {
+  stateIdx = 0;
   refIdx = 0;
   effectIdx = 0;
   pendingEffects = [];
@@ -48,6 +53,16 @@ vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
   return {
     ...actual,
+    useState: <T,>(init: T | (() => T)) => {
+      const idx = stateIdx++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? (init as () => T)() : init;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        stateValues[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateValues[idx] as T) : next;
+      };
+      return [stateValues[idx] as T, setState] as const;
+    },
     useRef: <T,>(init: T) => {
       const idx = refIdx++;
       if (!(idx in refValues)) refValues[idx] = { current: init };
@@ -172,6 +187,58 @@ describe("MuxChatViewer", () => {
     expect(() => renderComponent(() => MuxChatViewer({ agentId: "agent-pi", workspaceId: "ws-1" }))).not.toThrow();
     await Promise.resolve();
     expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the viewer lease when the desktop/web window blurs and re-acquires on focus", async () => {
+    const listeners = new Map<string, Set<() => void>>();
+    let hasFocus = false;
+    const origDoc = (globalThis as { document?: unknown }).document;
+    const origWin = (globalThis as { window?: unknown }).window;
+    (globalThis as { document?: unknown }).document = { hasFocus: () => hasFocus };
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, fn: () => void) => {
+        const set = listeners.get(type) ?? new Set<() => void>();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    try {
+      const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
+      // Initially unfocused desktop window: must NOT acquire viewer lease.
+      renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      // Window gains focus -> acquires lease.
+      hasFocus = true;
+      for (const fn of listeners.get("focus") ?? []) fn();
+      renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      const viewerId = mockMarkSeen.mock.calls[0]![0].viewerId as string;
+      expect(mockMarkSeen.mock.calls[0]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId });
+
+      // Window blurs (user switches apps) -> releases lease and stops renewing.
+      hasFocus = false;
+      for (const fn of listeners.get("blur") ?? []) fn();
+      renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
+
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+
+      // Unmount cleans up window listeners cleanly.
+      resetHookRuntime();
+      expect(listeners.get("focus")?.size ?? 0).toBe(0);
+      expect(listeners.get("blur")?.size ?? 0).toBe(0);
+    } finally {
+      if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = origDoc;
+      if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = origWin;
+    }
   });
 });
 
