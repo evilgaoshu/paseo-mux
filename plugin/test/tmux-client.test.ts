@@ -863,4 +863,72 @@ describe("TmuxClient (mocked tmux runner)", () => {
       ]);
     }
   });
+
+  it("passes -e to tmux capture-pane when stripAnsi is false and marks prompt submitted on guardedSendKeys ok", async () => {
+    const captureCalls: string[][] = [];
+    let currentScreen = "\u001b[39m❯\u00a0hello\n";
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "ansi-guarded-hooks"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%9`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/9`, `claude`, `claude`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          captureCalls.push([...args]);
+          return { stdout: args.includes("-e") ? currentScreen : currentScreen.replace(/\u001b\[[0-9;]*m/g, ""), stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 222,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 222, name: "claude", argv0: "claude", argv: ["claude"], cwd: "/repo" }],
+      }),
+    });
+
+    const before = await client.agentList();
+    expect(before.agents[0]?.agent_status).toBe("idle");
+    const seqBefore = before.agents[0]!.state_change_seq;
+
+    const ansiRead = await client.readPane("tmux:%9", { source: "visible", stripAnsi: false });
+    expect(ansiRead.read.text).toContain("\u001b[39m");
+    expect(captureCalls.at(-1)).toEqual(["capture-pane", "-p", "-e", "-t", "%9"]);
+
+    const plainRead = await client.readPane("tmux:%9", { source: "visible", stripAnsi: true });
+    expect(plainRead.read.text).not.toContain("\u001b[");
+    expect(captureCalls.at(-1)).toEqual(["capture-pane", "-p", "-t", "%9"]);
+
+    const rejected = await client.request("pane.guarded_send_keys", {
+      pane_id: "tmux:%9",
+      keys: ["enter"],
+      expected_screen_hash: "0".repeat(64),
+      expected_pid: 222,
+      screen: { source: "visible", strip_ansi: true },
+      mark_prompt_submitted: true,
+    });
+    expect(rejected.type).toBe("rejected");
+    const afterReject = await client.agentList();
+    expect(afterReject.agents[0]?.state_change_seq).toBe(seqBefore);
+
+    const { hashGuardedScreen } = await import("../server/backend/guarded-write.js");
+    const ok = await client.request("pane.guarded_send_keys", {
+      pane_id: "tmux:%9",
+      keys: ["enter"],
+      expected_screen_hash: hashGuardedScreen(plainRead.read.text),
+      expected_pid: 222,
+      screen: { source: "visible", strip_ansi: true },
+      mark_prompt_submitted: true,
+    });
+    expect(ok).toEqual({ type: "ok", mode: "best-effort" });
+
+    currentScreen = "\u001b[39m❯\u00a0\n? for shortcuts\n";
+    const afterFastTurn = await client.agentList();
+    expect(afterFastTurn.agents[0]?.agent_status).toBe("idle");
+    expect(afterFastTurn.agents[0]?.completion_seq).toBeGreaterThan(seqBefore);
+  });
 });

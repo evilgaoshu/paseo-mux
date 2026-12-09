@@ -49,6 +49,8 @@ export interface BackendParams {
     expected_pid?: number;
     /** Screen read options matching how `expected_screen_hash` was computed. */
     screen?: { source?: string; lines?: number; strip_ansi?: boolean };
+    /** When true and the guarded write succeeds, record prompt submission in backend state tracking (e.g. tmux). */
+    mark_prompt_submitted?: boolean;
   };
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
   "agent.list": { terminal_id?: string };
@@ -115,6 +117,8 @@ export interface GuardedSendKeysOptions extends RequestOptions {
   expectedPid?: number;
   /** Screen read options matching how `expectedScreenHash` was computed. */
   screen?: PaneReadOptions;
+  /** When true and the guarded write succeeds, mark the pane as having submitted a prompt. */
+  markPromptSubmitted?: boolean;
 }
 
 export interface StartAgentParams {
@@ -275,6 +279,7 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             ...options,
             ...(expectedPid !== undefined ? { expectedPid } : {}),
             ...(screen ? { screen } : {}),
+            ...(raw.mark_prompt_submitted === true ? { markPromptSubmitted: true } : {}),
           },
         );
       }

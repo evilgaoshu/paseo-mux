@@ -38,9 +38,9 @@ const CLAUDE_EMPTY_SCREEN = [
 const CLAUDE_DRAFT_SCREEN = [
   "Claude Code v2.1",
   "",
-  "────────────────────────────────────────────────",
-  "❯ half-typed terminal note",
-  "────────────────────────────────────────────────",
+  "\x1b[38;5;244m────────────────────────────────────────────────\x1b[39m",
+  "\x1b[39m❯\u00a0half-typed terminal note",
+  "\x1b[38;5;244m────────────────────────────────────────────────\x1b[39m",
   "  ? for shortcuts",
 ].join("\n");
 
@@ -73,22 +73,22 @@ const CODEX_EMPTY_SCREEN = [
 const CODEX_DRAFT_SCREEN = [
   "Codex CLI",
   "",
-  "› finish refactor",
+  "\x1b[1m\x1b[39m›\x1b[0m finish refactor",
   "  ? for shortcuts · 95% context left",
 ].join("\n");
 
 const AGY_EMPTY_SCREEN = [
   "Antigravity",
-  "╭──────────────────────────────────────────────╮",
-  "│ > Ask anything...                            │",
-  "╰──────────────────────────────────────────────╯",
+  "\x1b[38;5;244m╭──────────────────────────────────────────────╮\x1b[39m",
+  "\x1b[38;5;244m│\x1b[39m > \x1b[2mAsk anything...\x1b[0m                            \x1b[38;5;244m│\x1b[39m",
+  "\x1b[38;5;244m╰──────────────────────────────────────────────╯\x1b[39m",
 ].join("\n");
 
 const AGY_DRAFT_SCREEN = [
   "Antigravity",
-  "╭──────────────────────────────────────────────╮",
-  "│ > draft in progress                          │",
-  "╰──────────────────────────────────────────────╯",
+  "\x1b[38;5;244m╭──────────────────────────────────────────────╮\x1b[39m",
+  "\x1b[38;5;244m│\x1b[39m > draft in progress                          \x1b[38;5;244m│\x1b[39m",
+  "\x1b[38;5;244m╰──────────────────────────────────────────────╯\x1b[39m",
 ].join("\n");
 
 function claudeScreenWith(inputLine: string, below: readonly string[] = ["  ? for shortcuts"]): string {
@@ -709,7 +709,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     expect(result).toEqual({ type: "accepted" });
     expect(calls).toEqual([
-      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
+      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: false } },
       { method: "pane.send_text", params: { pane_id: "tmux:%1", text: promptText, bracketed: false } },
       { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
       {
@@ -720,6 +720,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
           expected_screen_hash: hashGuardedScreen(postScreen),
           expected_pid: 4242,
           screen: { source: "visible", strip_ansi: true },
+          mark_prompt_submitted: true,
         },
       },
     ]);
@@ -755,15 +756,44 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true }]);
   });
 
-  it("returns written_not_submitted without Enter when @word opens a completion popup after paste", async () => {
-    let readCount = 0;
-    const calls: string[] = [];
-
-    const result = await claudeAdapter.submitPrompt(makeTarget(), "inspect @foo", {
+  it("refuses trailing @word and leading ! BEFORE writing even on tmux with an empty input box (Point 7)", async () => {
+    const atCalls: string[] = [];
+    const atResult = await claudeAdapter.submitPrompt(makeTarget(), "inspect @foo", {
       signal: new AbortController().signal,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
-        calls.push(method);
+        atCalls.push(method);
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        throw new Error(`must not write: ${method}`);
+      }),
+    });
+    expect(atResult.type).toBe("rejected");
+    if (atResult.type === "rejected") expect(atResult.message).toContain("@foo");
+    expect(atCalls).toEqual(["pane.read"]);
+
+    const bangCalls: string[] = [];
+    const bangResult = await claudeAdapter.submitPrompt(makeTarget(), "!git status", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        bangCalls.push(method);
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        throw new Error(`must not write: ${method}`);
+      }),
+    });
+    expect(bangResult.type).toBe("rejected");
+    if (bangResult.type === "rejected") expect(bangResult.message).toContain("bash/shell mode");
+    expect(bangCalls).toEqual(["pane.read"]);
+  });
+
+  it("returns written_not_submitted without Enter when an unexpected completion popup or bash mode opens after paste", async () => {
+    let readCount = 0;
+    const popupCalls: string[] = [];
+    const popupResult = await claudeAdapter.submitPrompt(makeTarget(), "open picker", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        popupCalls.push(method);
         if (method === "pane.read") {
           readCount += 1;
           return {
@@ -775,42 +805,111 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
         throw new Error(`Enter must not be sent: ${method}`);
       }),
     });
-
-    expect(result).toEqual({
+    expect(popupResult).toEqual({
       type: "written_not_submitted",
       message:
         "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
     });
-    expect(calls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
-  });
+    expect(popupCalls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
 
-  it("returns written_not_submitted without Enter when ! activates bash mode after paste", async () => {
-    let readCount = 0;
-    const calls: string[] = [];
-
-    const result = await claudeAdapter.submitPrompt(makeTarget(), "!git status", {
+    let bashReadCount = 0;
+    const bashCalls: string[] = [];
+    const bashResult = await claudeAdapter.submitPrompt(makeTarget(), "run shell", {
       signal: new AbortController().signal,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
-        calls.push(method);
+        bashCalls.push(method);
         if (method === "pane.read") {
-          readCount += 1;
+          bashReadCount += 1;
           return {
             type: "pane_read",
-            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : CLAUDE_BASH_SCREEN },
+            read: { pane_id: "tmux:%1", text: bashReadCount === 1 ? CLAUDE_EMPTY_SCREEN : CLAUDE_BASH_SCREEN },
           };
         }
         if (method === "pane.send_text") return { type: "ok" };
         throw new Error(`Enter must not be sent: ${method}`);
       }),
     });
-
-    expect(result).toEqual({
+    expect(bashResult).toEqual({
       type: "written_not_submitted",
       message:
         "Prompt text is sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear it in the terminal.",
     });
-    expect(calls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
+    expect(bashCalls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
+  });
+
+  it("allows standalone /cost on tmux even when Claude's above-box slash popup opens after paste (Point 5a)", async () => {
+    let readCount = 0;
+    const postScreen = [
+      "▎ https://code.claude.com/docs/en/permission-modes",
+      "  ❯ /usage (cost)               Show session cost, plan usage, and activity stats",
+      "    /context                    Show what fills the context",
+      "────────────────────────────────────────────────",
+      "❯\u00a0/cost",
+      "────────────────────────────────────────────────",
+      "  ⏸ manual mode on",
+    ].join("\n");
+    const calls: string[] = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), "/cost", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") {
+          readCount += 1;
+          return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen } };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({ type: "accepted" });
+    expect(calls).toEqual(["pane.read", "pane.send_text", "pane.read", "pane.guarded_send_keys"]);
+  });
+
+  it("returns written_not_submitted (never rejected) if follow-up send_text fails after images were pasted (Point 4) or if leftover draft precedes text (Point 2)", async () => {
+    const errRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: claudeScreenWith("❯ [Image #1]") } };
+        if (method === "pane.send_text") throw new BackendError("pane_not_found", "pane disappeared");
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(errRes.type).toBe("written_not_submitted");
+
+    // Leftover draft prefix before follow-up text MUST fail with written_not_submitted (Point 2).
+    let readCount = 0;
+    const leftoverRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: {
+              pane_id: "tmux:%1",
+              text:
+                readCount === 1
+                  ? claudeScreenWith("❯ [Image #1]")
+                  : claudeScreenWith("❯ [Image #1] leftover draft describe image"),
+            },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+    expect(leftoverRes.type).toBe("written_not_submitted");
   });
 
   it("returns written_not_submitted without Enter when interleaved typing causes a text mismatch", async () => {
@@ -1229,7 +1328,7 @@ describe("regression tests for review P1/P2 fixes", () => {
     });
     expect(okRes).toEqual({ type: "accepted" });
     expect(calls).toEqual([
-      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
+      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: false } },
       { method: "agent.prompt", params: { target: "tmux:%1", text: "focus on unit tests", allowWorking: true } },
     ]);
   });

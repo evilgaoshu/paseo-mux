@@ -185,7 +185,7 @@ describe("TmuxClient real tmux integration smoke", () => {
     expect(finalStatus).toMatchObject({ installed: true, running: false, sessions: 0 });
   }, 20_000);
 
-  it("guards prompt delivery against drafts and @word completion popups against real tmux", async () => {
+  it("guards prompt delivery against drafts, dim placeholders, lexical hazards, popups, and /cost against real tmux", async () => {
     const client = createTmuxClient({
       hookStore: { stateDir: join(smokeRoot, "hooks-guards"), home: smokeRoot, env: {} },
       observerPollMs: 100,
@@ -201,14 +201,16 @@ describe("TmuxClient real tmux integration smoke", () => {
         'import { appendFileSync } from "node:fs";',
         "const logFile = process.argv[2];",
         'let buf = "";',
-        'const rule = "─".repeat(48);',
+        'const rule = "\\x1b[38;5;244m" + "─".repeat(48) + "\\x1b[39m";',
         "const render = () => {",
-        '  const lines = ["Fake Claude Code TUI", "", rule, `❯ ${buf}`, rule];',
-        "  if (/(?:^|\\s)@[A-Za-z0-9._/-]+$/.test(buf)) {",
-        '    lines.push("❯ src/foo.ts", "  src/foobar.ts");',
-        "  } else {",
-        '    lines.push("  ? for shortcuts");',
+        '  const above = ["Fake Claude Code TUI", ""];',
+        '  if (buf === "/cost") {',
+        '    above.push("  ❯ /usage (cost)   Show session cost and usage", "    /context        Show context usage");',
+        "  } else if (buf.includes(\"#popup\")) {",
+        '    above.push("    + src/foo.ts", "    + src/foobar.ts");',
         "  }",
+        '  const inputLine = buf.length === 0 ? "\\x1b[39m❯ \\x1b[2mReview uncommitted changes for edge cases\\x1b[0m" : `\\x1b[39m❯ ${buf}`;',
+        '  const lines = [...above, rule, inputLine, rule, "  ? for shortcuts"];',
         '  process.stdout.write("\\x1b[2J\\x1b[H" + lines.join("\\n") + "\\n");',
         "};",
         "process.stdin.setRawMode(true);",
@@ -244,6 +246,8 @@ describe("TmuxClient real tmux integration smoke", () => {
 
       const readyScreen = await waitForOutput(readVisible, "? for shortcuts");
       expect(readyScreen).toContain("Fake Claude Code TUI");
+      // Confirm the arbitrary dim placeholder is visible on screen (must be treated as empty via `capture-pane -p -e`).
+      expect(readyScreen).toContain("Review uncommitted changes for edge cases");
 
       // Wait until pane process info reports our foreground node process group PID.
       let fgPid = 0;
@@ -270,7 +274,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const signal = new AbortController().signal;
       const request = client.request.bind(client);
 
-      // 1. Draft present in tmux pane -> rejected, nothing written
+      // 1. ANSI-styled real draft present in tmux pane -> rejected, nothing written
       await client.sendText(paneId, "leftover draft", {}, false);
       await waitForOutput(readVisible, "leftover draft");
 
@@ -288,16 +292,25 @@ describe("TmuxClient real tmux integration smoke", () => {
       expect(afterDraftScreen).not.toContain("should not write");
       expect(await readFile(logPath, "utf8")).toBe("");
 
-      // Clear draft with Ctrl+U
+      // Clear draft with Ctrl+U -> arbitrary dim placeholder returns
       await client.paneSendKeys(paneId, ["ctrl+u"]);
-      const clearedDeadline = Date.now() + 5000;
-      while (Date.now() < clearedDeadline) {
-        if (!(await readVisible()).includes("leftover draft")) break;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
+      await waitForOutput(readVisible, "Review uncommitted changes for edge cases");
 
-      // 2. Empty input box + prompt ending in @foo -> popup opens -> written_not_submitted, NO Enter sent
-      const popupResult = await claudeAdapter.submitPrompt(target, "inspect @foo", {
+      // 2. Trailing @word on tmux -> rejected pre-send via lexical check (nothing written!)
+      const atResult = await claudeAdapter.submitPrompt(target, "inspect @foo", {
+        signal,
+        request,
+        promptSettleMs: 150,
+      });
+      expect(atResult.type).toBe("rejected");
+      if (atResult.type === "rejected") {
+        expect(atResult.message).toContain("@foo");
+      }
+      expect(await readVisible()).not.toContain("inspect @foo");
+      expect(await readFile(logPath, "utf8")).toBe("");
+
+      // 3. Post-paste unexpected completion popup -> written_not_submitted, NO Enter sent
+      const popupResult = await claudeAdapter.submitPrompt(target, "trigger #popup", {
         signal,
         request,
         promptSettleMs: 150,
@@ -307,20 +320,25 @@ describe("TmuxClient real tmux integration smoke", () => {
         expect(popupResult.message).toContain("completion menu");
       }
       const afterPopupScreen = await readVisible();
-      expect(afterPopupScreen).toContain("inspect @foo");
+      expect(afterPopupScreen).toContain("trigger #popup");
       expect(afterPopupScreen).toContain("src/foo.ts");
       expect(await readFile(logPath, "utf8")).toBe("");
 
       // Clear unsent text with Ctrl+U
       await client.paneSendKeys(paneId, ["ctrl+u"]);
-      const clearPopupDeadline = Date.now() + 5000;
-      while (Date.now() < clearPopupDeadline) {
-        const text = await readVisible();
-        if (!text.includes("inspect @foo") && text.includes("? for shortcuts")) break;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
+      await waitForOutput(readVisible, "Review uncommitted changes for edge cases");
 
-      // 3. Empty input box + normal prompt -> accepted, Enter sent via pane.guarded_send_keys
+      // 4. Standalone /cost with above-box slash popup -> accepted & submitted!
+      const costResult = await claudeAdapter.submitPrompt(target, "/cost", {
+        signal,
+        request,
+        promptSettleMs: 150,
+      });
+      expect(costResult).toEqual({ type: "accepted" });
+      await waitForOutput(() => readFile(logPath, "utf8"), "/cost");
+      await waitForOutput(readVisible, "Review uncommitted changes for edge cases");
+
+      // 5. Empty input box (with arbitrary dim placeholder) + normal prompt -> accepted via pane.guarded_send_keys
       const okResult = await claudeAdapter.submitPrompt(target, "hello from smoke", {
         signal,
         request,
@@ -329,7 +347,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       expect(okResult).toEqual({ type: "accepted" });
 
       const submittedLog = await waitForOutput(() => readFile(logPath, "utf8"), "hello from smoke");
-      expect(submittedLog.trim().split("\n")).toEqual(["hello from smoke"]);
+      expect(submittedLog.trim().split("\n")).toEqual(["/cost", "hello from smoke"]);
     } finally {
       await client.closeWorkspace(workspaceId).catch(() => undefined);
       client.dispose();

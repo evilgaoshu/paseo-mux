@@ -775,7 +775,7 @@ export class TmuxClient implements PaneBackend {
   ): Promise<PaneReadResult> {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
-    const args = ["capture-pane", "-p", "-t", rawPane];
+    const args = ["capture-pane", "-p", ...(params.stripAnsi === false ? ["-e"] : []), "-t", rawPane];
     if (params.source === "recent" || params.source === "recent-unwrapped") {
       const lineCount = Math.max(1, Math.min(params.lines ?? 80, 2000));
       args.push("-S", `-${lineCount}`);
@@ -805,13 +805,18 @@ export class TmuxClient implements PaneBackend {
     return { type: "ok" };
   }
 
-  guardedSendKeys(
+  async guardedSendKeys(
     paneId: string,
     expectedScreenHash: string,
     keys: readonly string[],
     options: GuardedSendKeysOptions = {},
   ): Promise<GuardedSendKeysResult> {
-    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
+    const result = await runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
+    if (result.type === "ok" && options.markPromptSubmitted) {
+      this.tracker.markPromptSubmitted(paneId);
+      this.invalidateSnapshotCache();
+    }
+    return result;
   }
 
   async sendText(
