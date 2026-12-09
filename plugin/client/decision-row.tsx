@@ -12,8 +12,7 @@ import {
 } from "./decision.js";
 import { HIT, paletteFor } from "./ui/styles.js";
 
-/** Timeline row for a decided approval or question: outcome tone/glyph, decision time, and expandable request title. */
-export const DecisionRow = memo(function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<DecisionRowData>) {
+const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<DecisionRowData>) {
   const [expanded, setExpanded] = useState(false);
   const c = theme.colors;
   const data = item.data;
@@ -96,3 +95,12 @@ export const DecisionRow = memo(function DecisionRow({ item, theme, timestamp }:
     </Pressable>
   );
 });
+
+/**
+ * Timeline row for a decided approval or question: outcome tone/glyph, decision time, and expandable request title.
+ * Exported as a plain function component because Paseo's plugin loader requires `typeof Component === "function"`
+ * and rejects `React.memo` exotic component objects directly.
+ */
+export function DecisionRow(props: PluginTimelineItemProps<DecisionRowData>) {
+  return <MemoDecisionRow {...props} />;
+}
