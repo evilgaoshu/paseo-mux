@@ -336,6 +336,31 @@ describe("real captured TUI screen fixtures", () => {
     expect(detectTmuxScreenStatus("codex", codexBrailleBannerIdle)).toBe("idle");
     expect(detectTmuxScreenStatus("codex", "⠋ Thinking about your request...\n› ")).toBe("working");
   });
+
+  it("does not treat generic picker footers as blocked dialogs", () => {
+    // pi-tui SelectList (/model, /resume, /settings, /tree) shares its footer with the trust prompt.
+    const piModelPicker = [
+      "────────────────────────────────────────",
+      " Select model",
+      " → claude-sonnet-5-5",
+      "   claude-opus-5-5",
+      "   gpt-6.2",
+      "",
+      " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+      "────────────────────────────────────────",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("pi", piModelPicker)).not.toBe("blocked");
+    // Claude's unnumbered pickers use the same footer as its trust prompt.
+    const claudePicker = [
+      " Select model",
+      " ❯ Default (recommended)",
+      "   Opus",
+      "   Haiku",
+      "",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("claude", claudePicker)).not.toBe("blocked");
+  });
 });
 
 describe("capture-tui-fixtures script helpers", () => {

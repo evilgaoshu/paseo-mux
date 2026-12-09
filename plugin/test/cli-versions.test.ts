@@ -111,7 +111,7 @@ describe("probeCliVersions", () => {
 
     expect(seen.map((t) => [t.id, t.command, t.args])).toEqual([
       ["herdrCore", "herdr-core", ["--version"]],
-      ["rex", "rex", ["version"]],
+      ["rex", "rex", ["--autostart=false", "version"]],
       ["tmux", "tmux", ["-V"]],
       ["agy", "agy", ["--version"]],
       ["claude", "claude", ["--version"]],
@@ -275,12 +275,12 @@ describe("probeCliVersions", () => {
       run: async (target) => {
         if (target.id !== "rex") return null;
         rexArgsTried.push(target.args);
-        if (target.args[0] === "version") return null;
-        if (target.args[0] === "--version") return "rex 0.9.9-legacy";
+        if (target.args[1] === "version") return null;
+        if (target.args[1] === "--version") return "rex 0.9.9-legacy";
         return null;
       },
     });
-    expect(rexArgsTried).toEqual([["version"], ["--version"]]);
+    expect(rexArgsTried).toEqual([["--autostart=false", "version"], ["--autostart=false", "--version"]]);
     expect(res.backends.rex).toBe("rex 0.9.9-legacy");
 
     // When `version` succeeds, `--version` is not invoked.
@@ -295,7 +295,7 @@ describe("probeCliVersions", () => {
         return "rex 1.0.1\ncommit: abc123";
       },
     });
-    expect(primaryOnly).toEqual([["version"]]);
+    expect(primaryOnly).toEqual([["--autostart=false", "version"]]);
     expect(res2.backends.rex).toBe("rex 1.0.1");
   });
 
@@ -331,14 +331,14 @@ describe("probeCliVersions", () => {
 });
 
 describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
-  it("captures stdout, falls back to stderr, closes stdin immediately, and passes REX_AUTOSTART=0", async () => {
+  it("captures stdout, falls back to stderr, closes stdin immediately, and passes --autostart=false + REX_AUTOSTART=0", async () => {
     const binDir = await makeTempDir();
     await writeExecScript(binDir, "herdr-core", 'printf "hc 0.1.23\\n"');
-    // Mimics real Superlogical `rex 1.0.1` which supports `rex version` and rejects `--version` with exit 2:
+    // Mimics real Superlogical `rex 1.0.1` which supports `rex --autostart=false version` and rejects `--version` with exit 2:
     await writeExecScript(
       binDir,
       "rex",
-      'if [ "$1" = "version" ]; then printf "rex 1.0.1 autostart=%s\\ncommit: abc123\\n" "$REX_AUTOSTART"; exit 0; fi; printf "Error: unknown flag: %s\\n" "$1" >&2; exit 2',
+      'if [ "$1" = "--autostart=false" ] && [ "$2" = "version" ]; then printf "rex 1.0.1 autostart=%s\\ncommit: abc123\\n" "$REX_AUTOSTART"; exit 0; fi; printf "Error: unknown flag: %s\\n" "$2" >&2; exit 2',
     );
     await writeExecScript(binDir, "tmux", 'printf "tmux 3.5a\\n" >&2');
     // Mimics `agy --version` reading stdin until EOF before emitting version (using Node directly so minimal PATH works):
@@ -381,7 +381,7 @@ describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
     await writeExecScript(
       binDir,
       "rex",
-      'if [ "$1" = "--version" ]; then printf "rex 0.9.0\\n"; exit 0; fi; exit 2',
+      'if [ "$1" = "--autostart=false" ] && [ "$2" = "--version" ]; then printf "rex 0.9.0\\n"; exit 0; fi; exit 2',
     );
 
     const res = await probeCliVersions({
