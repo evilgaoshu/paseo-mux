@@ -910,6 +910,73 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       }),
     });
     expect(leftoverRes.type).toBe("written_not_submitted");
+
+    // Fallback to agent.prompt after images were already pasted must convert backend rejection into written_not_submitted.
+    const fallbackRejectedRes = await claudeAdapter.submitPrompt(
+      makeTarget({ paneId: "hc:t1", terminalId: "hc:t1" }),
+      "describe image",
+      {
+        signal: new AbortController().signal,
+        hasPastedAttachments: true,
+        expectedAttachmentPaths: ["/tmp/img.png"],
+        request: mockBackendRequest(async (method) => {
+          if (method === "agent.prompt") {
+            throw new BackendError("agent_blocked", "agent hc:t1 is blocked");
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      },
+    );
+    expect(fallbackRejectedRes.type).toBe("written_not_submitted");
+    if (fallbackRejectedRes.type === "written_not_submitted") {
+      expect(fallbackRejectedRes.message).toContain("agent hc:t1 is blocked");
+    }
+  });
+
+  it("runs tmux split post-paste verify on unstyled (NO_COLOR) recognised boxes to catch drafts while allowing placeholders", async () => {
+    const unstyledPreScreen = claudeScreenWith("❯ some unstyled text");
+
+    // Case 1: unstyled text was a placeholder -> pasting replaces it -> exact match -> accepted!
+    let readCount1 = 0;
+    const okRes = await claudeAdapter.submitPrompt(makeTarget(), "hello world", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") {
+          readCount1 += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount1 === 1 ? unstyledPreScreen : claudeScreenWith("❯ hello world") },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(okRes).toEqual({ type: "accepted" });
+
+    // Case 2: unstyled text was a real draft -> pasting appends -> mismatch -> written_not_submitted, NO Enter!
+    let readCount2 = 0;
+    const mismatchRes = await claudeAdapter.submitPrompt(makeTarget(), "hello world", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") {
+          readCount2 += 1;
+          return {
+            type: "pane_read",
+            read: {
+              pane_id: "tmux:%1",
+              text: readCount2 === 1 ? unstyledPreScreen : claudeScreenWith("❯ some unstyled texthello world"),
+            },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+    expect(mismatchRes.type).toBe("written_not_submitted");
   });
 
   it("returns written_not_submitted without Enter when interleaved typing causes a text mismatch", async () => {
