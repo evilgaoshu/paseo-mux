@@ -3,7 +3,7 @@ import { AppState } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { muxChatReadyRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, type OverviewAgent } from "../../shared/rpc.js";
+import { muxChatReadyRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxPaneSeenRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat, openMuxTerminal, type ResolveHome } from "../actions.js";
 import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS, type CompanionAction } from "../helpers.js";
 import type { Navigation } from "./styles.js";
@@ -92,6 +92,65 @@ export function useOverview() {
   return { query, refresh, refreshing: manual };
 }
 
+type OverviewCache = {
+  workspaces?: readonly {
+    tabs: readonly {
+      agents: readonly OverviewAgent[];
+    }[];
+  }[];
+};
+
+/** Pure cache update: clears `finishedUnseen` for matching agents without mutating unaffected objects. */
+export function clearFinishedUnseenInOverview<T extends OverviewCache | undefined>(
+  data: T,
+  match: { terminalId?: string; agentId?: string },
+): T {
+  if (!data?.workspaces) return data;
+  let changed = false;
+  const workspaces = data.workspaces.map((workspace) => {
+    let wsChanged = false;
+    const tabs = workspace.tabs.map((tab) => {
+      let tabChanged = false;
+      const agents = tab.agents.map((agent) => {
+        if (!agent.finishedUnseen) return agent;
+        const hit =
+          (match.terminalId !== undefined && agent.terminalId === match.terminalId) ||
+          (match.agentId !== undefined && agent.paseoAgentId === match.agentId);
+        if (!hit) return agent;
+        tabChanged = true;
+        return { ...agent, finishedUnseen: false };
+      });
+      if (!tabChanged) return tab;
+      wsChanged = true;
+      return { ...tab, agents };
+    });
+    if (!wsChanged) return workspace;
+    changed = true;
+    return { ...workspace, tabs };
+  });
+  return changed ? ({ ...data, workspaces } as T) : data;
+}
+
+/** Optimistically clears `finishedUnseen` in the overview cache and notifies the daemon (best-effort for older daemons). */
+export function useMarkPaneSeen() {
+  const queryClient = useQueryClient();
+  const markSeen = useRpc(muxPaneSeenRpc);
+  return useCallback(
+    (input: { terminalId?: string; agentId?: string }) => {
+      if (!input.terminalId && !input.agentId) return;
+      queryClient.setQueryData<OverviewCache | undefined>(OVERVIEW_QUERY_KEY, (prev) =>
+        clearFinishedUnseenInOverview(prev, input),
+      );
+      try {
+        void Promise.resolve(markSeen(input)).catch(() => undefined);
+      } catch {
+        // Older daemons without `mux.pane.seen`: ignore cleanly.
+      }
+    },
+    [queryClient, markSeen],
+  );
+}
+
 /**
  * Opens an agent's Paseo chat. An agent with none gets a chat bound to the running process (nothing new is started),
  * which then opens.
@@ -99,18 +158,24 @@ export function useOverview() {
 export function useOpenAgent(navigation: Navigation, onChanged: () => void) {
   const paseo = usePaseo();
   const ready = useRpc(muxChatReadyRpc);
+  const markPaneSeen = useMarkPaneSeen();
   const link = useMutation({
     mutationFn: ({ agent, label }: { agent: OverviewAgent; label: string }) => bindMuxChat(paseo, ready, agent, label),
-    onSuccess: (agentId) => {
+    onSuccess: (agentId, { agent }) => {
+      markPaneSeen({ terminalId: agent.terminalId });
       onChanged();
       navigation?.openAgent({ agentId });
     },
   });
   const { mutate, isPending } = link;
   const open = useCallback((agent: OverviewAgent, label: string) => {
-    if (agent.paseoAgentId) navigation?.openAgent({ agentId: agent.paseoAgentId });
-    else if (!isPending) mutate({ agent, label });
-  }, [navigation, isPending, mutate]);
+    if (agent.paseoAgentId) {
+      markPaneSeen({ terminalId: agent.terminalId });
+      navigation?.openAgent({ agentId: agent.paseoAgentId });
+    } else if (!isPending) {
+      mutate({ agent, label });
+    }
+  }, [navigation, isPending, mutate, markPaneSeen]);
   return { link, open };
 }
 
@@ -137,10 +202,14 @@ export function useCopyText() {
 export function useOpenTerminal(navigation: Navigation) {
   const paseo = usePaseo();
   const resolveHome = useResolveHome();
+  const markPaneSeen = useMarkPaneSeen();
   return useMutation({
     mutationFn: ({ agent, label, workspaceId }: { agent: OverviewAgent; label: string; workspaceId?: string }) =>
       openMuxTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${backendLabel(backendOf(agent))}: ${label}`, terminalId: agent.terminalId, workspaceId }, resolveHome),
-    onSuccess: (workspaceId) => navigation?.openWorkspace({ workspaceId }),
+    onSuccess: (workspaceId, { agent }) => {
+      markPaneSeen({ terminalId: agent.terminalId });
+      navigation?.openWorkspace({ workspaceId });
+    },
   });
 }
 

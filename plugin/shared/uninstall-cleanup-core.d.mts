@@ -1,4 +1,5 @@
 export declare const STATE_DIR_NAME: string;
+export declare const FINISHED_UNSEEN_STATE_FILE: string;
 export declare const HOOK_SCRIPT_NAME: string;
 export declare const CLAUDE_STATUSLINE_SCRIPT_NAME: string;
 export declare const LEGACY_HOOKS_ENTRY: string;

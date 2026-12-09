@@ -296,3 +296,39 @@ describe("names that only repeat the row", () => {
     expect(texts.pin).toBe("logs");
   });
 });
+
+describe("finished-unseen wording", () => {
+  it("shows Finished in compact status head and speaks finished, unseen for idle/done unseen agents", () => {
+    for (const status of ["idle", "done"] as const) {
+      const unseen = item({ status, finishedUnseen: true });
+      const compactRow = rowTexts(unseen, "Refactor", NOW, { compact: true, grouped: true });
+      expect(compactRow.place).toBe("Finished · one");
+      expect(compactRow.speech).toContain("Refactor, finished, unseen");
+
+      const expandedRow = rowTexts(unseen, "Refactor", NOW, { compact: true, grouped: true, expanded: true });
+      expect(expandedRow.place).toBe("Finished · one");
+      expect(expandedRow.speech).toContain("finished, unseen");
+    }
+  });
+
+  it("keeps raw status wording when seen, working, blocked, or plain", () => {
+    const seen = item({ status: "done", finishedUnseen: false });
+    const seenRow = rowTexts(seen, "Refactor", NOW, { compact: true, grouped: true });
+    expect(seenRow.place).toBe("Done · one");
+    expect(seenRow.speech).not.toContain("finished, unseen");
+
+    const working = item({ status: "working", finishedUnseen: true });
+    const workingRow = rowTexts(working, "Refactor", NOW, { compact: true, grouped: true });
+    expect(workingRow.place).toBe("Working · one");
+    expect(workingRow.speech).not.toContain("finished, unseen");
+
+    const blocked = item({ status: "blocked", finishedUnseen: true });
+    const blockedRow = rowTexts(blocked, "Refactor", NOW, { compact: true, grouped: true });
+    expect(blockedRow.place).toBe("Blocked · one");
+    expect(blockedRow.speech).not.toContain("finished, unseen");
+
+    const plainRow = rowTexts(plain({ finishedUnseen: true }), "zsh", NOW, { compact: true, grouped: true });
+    expect(plainRow.place).toBe("Shell · one");
+    expect(plainRow.speech).not.toContain("finished, unseen");
+  });
+});

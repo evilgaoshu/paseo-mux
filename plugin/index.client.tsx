@@ -2,6 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { MuxOverviewScreen } from "./client/overview";
 import { MuxSettings } from "./client/settings";
 import { MuxSidebarItem } from "./client/sidebar";
+import { MuxChatViewer } from "./client/chat-viewer";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
 import { DecisionRow } from "./client/decision-row";
@@ -45,6 +46,9 @@ export default function contribute(client: PluginClientContext) {
       onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID, params: { sheet: "backends", refreshQuota: String(Date.now()) } }),
     }),
   ];
+  if (typeof client.addComposerPillItem === "function") {
+    cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
+  }
   return () => {
     for (const cleanup of cleanups) cleanup();
   };

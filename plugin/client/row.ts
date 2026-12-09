@@ -1,5 +1,5 @@
 import type { FlatAgent } from "./view.js";
-import { agentSpeech, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
+import { agentSpeech, isFinishedUnseen, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
 import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, type CacheState } from "./time.js";
 
 /**
@@ -79,6 +79,7 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
   const pane = addedName(paneText(agent, item.tabPanes), item, label);
   const tab = addedName(tabText(item.tab), item, label);
   const cacheAlert = isCacheAlert(state, agent.status);
+  const statusWord = isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status);
   let place: string;
   let times: string[];
   if (!expanded) {
@@ -86,7 +87,7 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
     // keep it in head (like expanded-narrow) instead of repeating the status word on line 3.
     const inlineStateDur = opts.compact && !inputAlert && !(cacheAlert && cache) && !active && Boolean(stateDur);
     if (opts.compact) {
-      const head = agent.plain ? plainState(agent) : `${statusLabel(agent.status)}${inlineStateDur ? ` ${stateDur}` : ""}`;
+      const head = agent.plain ? plainState(agent) : `${statusWord}${inlineStateDur ? ` ${stateDur}` : ""}`;
       place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     } else {
       place = grouped(item, opts.grouped, tab);
@@ -94,7 +95,7 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
     const one = inlineStateDur ? "" : compactTimeFact(agent, state, active, stateDur, started, cache, opts.compact);
     times = one ? [one] : [];
   } else if (opts.compact) {
-    const head = agent.plain ? plainState(agent) : `${statusLabel(agent.status)}${stateDur ? ` ${stateDur}` : ""}`;
+    const head = agent.plain ? plainState(agent) : `${statusWord}${stateDur ? ` ${stateDur}` : ""}`;
     place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     times = [active ? `active ${stripAgo(active)}` : null, cache].filter((part): part is string => Boolean(part));
   } else {

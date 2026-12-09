@@ -1,9 +1,14 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { FINISHED_UNSEEN_STATE_FILE } from "./shared/persisted-names.js";
 import { defaultAgentProbes, harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
 import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
+import { FinishedUnseenStore } from "./server/finished-unseen.js";
+import { pluginStateBase } from "./server/quota.js";
 import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./server/backend/composite.js";
 import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./server/herdr-core/client.js";
 import { createRexClient, rexFocusArgs, type RexClient } from "./server/rex/client.js";
@@ -127,6 +132,13 @@ export default function contribute(server: PluginServerContext) {
   };
   const boundSessions = new BoundSessions();
   const openSessions = new OpenSessions();
+  const finishedUnseenFilePath = env.VITEST
+    ? undefined
+    : join(pluginStateBase({ home: homedir(), env }), FINISHED_UNSEEN_STATE_FILE);
+  const finishedUnseen = new FinishedUnseenStore(
+    finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
+  );
+  if (finishedUnseenFilePath) void finishedUnseen.load();
   // Paseo gives every hook and RPC handler the plugin's one PaseoApi, which stays valid until the plugin stops.
   // Provider code has no other way to reach it, so capture it from whichever fires first: our own cards fire
   // permission hooks, any agent's turn or creation fires the others, and the Mux screen calls our RPCs. Only
@@ -153,6 +165,7 @@ export default function contribute(server: PluginServerContext) {
       resolver,
       boundSessions,
       openSessions,
+      finishedUnseen,
       getPaseo: () => host.get(),
     }));
   }
@@ -175,6 +188,7 @@ export default function contribute(server: PluginServerContext) {
     harnesses,
     boundSessions,
     openSessions,
+    finishedUnseen,
     resolver,
   });
   return () => {
