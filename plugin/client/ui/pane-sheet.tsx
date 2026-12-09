@@ -1,8 +1,8 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Modal, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { muxAgentRestartRpc, muxChatReadyRpc, muxDuplicatesArchiveRpc, muxOverviewRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
 import {
@@ -34,10 +34,10 @@ import type { Navigation, Styles, Theme } from "./styles.js";
  * Everything about one pane that the row doesn't show: its facts, the attach command, and the less common actions
  * (open in terminal, restart, archive duplicate chats). Restart is the one destructive step, so it asks first, in place.
  */
-export function PaneSheet({ item, onClose, nowMs, companion, theme, styles, navigation, onChanged }: {
+export function PaneSheet({ item, onClose, skewMs, companion, theme, styles, navigation, onChanged }: {
   item: FlatAgent | null;
   onClose(): void;
-  nowMs: number;
+  skewMs: number;
   companion?: CompanionNotice | null;
   theme: Theme;
   styles: Styles;
@@ -49,15 +49,15 @@ export function PaneSheet({ item, onClose, nowMs, companion, theme, styles, navi
     <Modal title={item ? agentLabel(item.agent) : ""} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
         {item ? (
-          <PaneSheetBody key={item.agent.terminalId} item={item} nowMs={nowMs} companion={companion ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
+          <PaneSheetBody key={item.agent.terminalId} item={item} skewMs={skewMs} companion={companion ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
         ) : null}
       </Modal.Content>
     </Modal>
   );
 }
 
-function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onChanged, onClose }: {
-  item: FlatAgent; nowMs: number; companion: CompanionNotice | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
+function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onChanged, onClose }: {
+  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -69,13 +69,16 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
   const idle = agent.status === "idle" || agent.status === "done";
   const { link, open } = useOpenAgent(navigation, onChanged);
   const terminal = useOpenTerminal(navigation);
-  const details = useMemo(() => detailLines(item, nowMs), [item, nowMs]);
+  const details = useMemo(() => detailLines(item, Date.now() + skewMs), [item, skewMs]);
   const [confirmRestart, setConfirmRestart] = useState(false);
+  const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
 
   const ready = useRpc(muxChatReadyRpc);
   const restartRpc = useRpc(muxAgentRestartRpc);
   const markPaneSeen = useMarkPaneSeen();
+  const restartMutationKey = useMemo(() => ["mux", "restart", agent.terminalId] as const, [agent.terminalId]);
   const restart = useMutation({
+    mutationKey: restartMutationKey,
     mutationFn: () => restartRpc({ terminalId: agent.terminalId, paneId: agent.paneId }),
     onSuccess: async () => {
       markPaneSeen({ terminalId: agent.terminalId });
@@ -93,7 +96,11 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
       }
       onClose();
     },
+    // The toast is the only restart error surface: it still shows if the sheet was closed while restarting.
+    onError: (error) => toast.error(errorMessage(error)),
   });
+  const restartInFlight = useIsMutating({ mutationKey: restartMutationKey }) > 0;
+  const restarting = restart.isPending || restartInFlight;
 
   const duplicates = duplicateChatsToArchive(agent);
   const fetchOverview = useRpc(muxOverviewRpc);
@@ -123,7 +130,12 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
 
   const remoteMachine = remoteHostOf(agent.terminalId);
   const piCompanion = isLocalPiAgent(agent) ? companion : null;
-  const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending || installCompanion.isPending;
+  const replacingCompanion = piCompanion?.action === "replace";
+  const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
+  useEffect(() => {
+    if (!replacingCompanion) setConfirmReplaceCompanion(false);
+  }, [replacingCompanion, agent.terminalId]);
+  const busy = link.isPending || terminal.isPending || restarting || archive.isPending || installCompanion.isPending;
   const summary = [
     agent.plain ? plainState(agent) : isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status),
     agent.harness,
@@ -156,17 +168,48 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
           title={piCompanion.title}
           styles={styles}
           theme={theme}
-          action={piCompanion.action && piCompanion.actionLabel ? (
+          action={piCompanion.action && piCompanion.actionLabel && !confirmingReplaceCompanion ? (
             <Button
-              kind={piCompanion.action === "replace" ? "destructive" : "primary"}
-              label={installCompanion.isPending ? "Installing…" : piCompanion.actionLabel}
+              kind={replacingCompanion ? "destructive" : "primary"}
+              label={installCompanion.isPending ? (replacingCompanion ? "Replacing…" : "Installing…") : piCompanion.actionLabel}
               disabled={busy}
-              onPress={() => installCompanion.mutate(piCompanion.action!)}
+              onPress={replacingCompanion ? () => setConfirmReplaceCompanion(true) : () => installCompanion.mutate(piCompanion.action!)}
               styles={styles}
             />
           ) : undefined}
         >
           {piCompanion.text}
+        </Banner>
+      ) : null}
+      {confirmingReplaceCompanion ? (
+        <Banner
+          tone="danger"
+          title="Replace existing file?"
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button
+                kind="destructive"
+                label={installCompanion.isPending ? "Replacing…" : "Replace"}
+                disabled={busy}
+                onPress={() => {
+                  if (busy) return;
+                  installCompanion.mutate("replace", { onSuccess: () => setConfirmReplaceCompanion(false) });
+                }}
+                styles={styles}
+              />
+              <Button
+                kind="outline"
+                label="Cancel"
+                disabled={installCompanion.isPending}
+                onPress={() => setConfirmReplaceCompanion(false)}
+                styles={styles}
+              />
+            </>
+          )}
+        >
+          {"This overwrites the existing file in Pi's extensions folder with this plugin's input companion. Any custom contents in that file will be lost."}
         </Banner>
       ) : null}
       {degraded ? (
@@ -192,7 +235,15 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
           <Button kind={actions.openAgent ? "secondary" : "primary"} label={terminal.isPending ? "Opening…" : "Open in terminal"} disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })} styles={styles} />
         ) : null}
         {canRestart && !confirmRestart ? (
-          <Button label={readOnly ? "Restart to enable input" : degraded ? "Restart to enable companion" : "Restart agent"} disabled={busy} onPress={() => setConfirmRestart(true)} styles={styles} />
+          <Button
+            label={restarting ? "Restarting…" : readOnly ? "Restart to enable input" : degraded ? "Restart to enable companion" : "Restart agent"}
+            disabled={busy}
+            onPress={() => {
+              if (restarting) return;
+              setConfirmRestart(true);
+            }}
+            styles={styles}
+          />
         ) : null}
         {duplicates.length > 0 ? (
           <Button label={archive.isPending ? "Archiving…" : archiveDuplicatesLabel(duplicates.length)} disabled={busy} onPress={() => archive.mutate()} styles={styles} />
@@ -203,8 +254,17 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
         <Banner tone="danger" title={`Restart ${label}?`} styles={styles} theme={theme}
           action={(
             <>
-              <Button kind="destructive" label={restart.isPending ? "Restarting…" : "Restart"} disabled={restart.isPending} onPress={() => restart.mutate()} styles={styles} />
-              <Button kind="outline" label="Cancel" disabled={restart.isPending} onPress={() => setConfirmRestart(false)} styles={styles} />
+              <Button
+                kind="destructive"
+                label={restarting ? "Restarting…" : "Restart"}
+                disabled={restarting}
+                onPress={() => {
+                  if (restarting) return;
+                  restart.mutate();
+                }}
+                styles={styles}
+              />
+              <Button kind="outline" label="Cancel" disabled={restarting} onPress={() => setConfirmRestart(false)} styles={styles} />
             </>
           )}
         >
@@ -214,7 +274,6 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
 
       <ErrorText error={link.error ? `Couldn't open a chat: ${errorMessage(link.error)}` : null} styles={styles} />
       <ErrorText error={terminal.error ? errorMessage(terminal.error) : null} styles={styles} />
-      <ErrorText error={restart.error ? errorMessage(restart.error) : null} styles={styles} />
 
       {agent.attachCommand ? (
         <SheetSection label="Attach from any terminal" styles={styles}>

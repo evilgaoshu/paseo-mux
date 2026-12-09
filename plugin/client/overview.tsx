@@ -4,7 +4,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, degradedInputNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
-import { classifyCache, clockSkewMs, tickIntervalMs } from "./time.js";
+import { clockSkewMs } from "./time.js";
 import {
   availableBackends,
   availableHosts,
@@ -26,7 +26,7 @@ import {
   type PaneFilter,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { useInstallCompanion, useOverview, useTick } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
@@ -89,28 +89,32 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
   );
   const launchAgents = useMemo(() => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled), [data?.enabledHarnesses, data?.piEnabled]);
 
-  // One clock for the whole screen, corrected by the daemon's; fast only while a cache countdown is close.
+  // Daemon clock offset passed down to leaf clocks so ticking never re-renders the screen or unchanged sections.
   const skew = useMemo(() => clockSkewMs(data?.serverNow, query.dataUpdatedAt), [data?.serverNow, query.dataUpdatedAt]);
-  const tick = useTick(tickIntervalMs(items.map((item) => classifyCache(item.agent.cache, item.agent.status, Date.now() + skew))));
-  const nowMs = useMemo(() => Date.now() + skew, [skew, tick, data]);
 
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const status = backendSummary(data?.connection, data?.backends, {
     error: query.error,
     lastUpdatedAt: query.dataUpdatedAt,
-    nowMs: nowMs - skew,
   });
   const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
+  // Compact rows move inline action chips into PaneSheet, so outdated/foreign companion banners stay on the overview.
   const companionOnRows = useMemo(
-    () => sections.some((section) => section.items.some(({ agent }) => offersPiInputEnable(agent, companion))),
-    [sections, companion],
+    () => !compact && sections.some((section) => section.items.some(({ agent }) => offersPiInputEnable(agent, companion))),
+    [compact, sections, companion],
   );
   const companionBanner = showCompanionBanner(data?.companion, companion, companionOnRows) ? companion : null;
   const degradedBanner = useMemo(() => degradedInputNotice(items, data?.companion), [items, data?.companion]);
   const installCompanion = useInstallCompanion();
+  const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
+  const replacingCompanion = companionBanner?.action === "replace";
+  const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
+  useEffect(() => {
+    if (!replacingCompanion) setConfirmReplaceCompanion(false);
+  }, [replacingCompanion]);
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
@@ -166,16 +170,47 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
       ) : null}
       {companionBanner ? (
         <Banner tone="warning" title={companionBanner.title} styles={styles} theme={theme}
-          action={companionBanner.action && companionBanner.actionLabel ? (
+          action={companionBanner.action && companionBanner.actionLabel && !confirmingReplaceCompanion ? (
             <Button
-              kind={companionBanner.action === "replace" ? "destructive" : "primary"}
-              label={installCompanion.isPending ? "Installing…" : companionBanner.actionLabel}
+              kind={replacingCompanion ? "destructive" : "primary"}
+              label={installCompanion.isPending ? (replacingCompanion ? "Replacing…" : "Installing…") : companionBanner.actionLabel}
               disabled={installCompanion.isPending}
-              onPress={() => installCompanion.mutate(companionBanner.action!)}
+              onPress={replacingCompanion ? () => setConfirmReplaceCompanion(true) : () => installCompanion.mutate(companionBanner.action!)}
               styles={styles}
             />
           ) : undefined}>
           {companionBanner.text}
+        </Banner>
+      ) : null}
+      {confirmingReplaceCompanion ? (
+        <Banner
+          tone="danger"
+          title="Replace existing file?"
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button
+                kind="destructive"
+                label={installCompanion.isPending ? "Replacing…" : "Replace"}
+                disabled={installCompanion.isPending}
+                onPress={() => {
+                  if (installCompanion.isPending) return;
+                  installCompanion.mutate("replace", { onSuccess: () => setConfirmReplaceCompanion(false) });
+                }}
+                styles={styles}
+              />
+              <Button
+                kind="outline"
+                label="Cancel"
+                disabled={installCompanion.isPending}
+                onPress={() => setConfirmReplaceCompanion(false)}
+                styles={styles}
+              />
+            </>
+          )}
+        >
+          {`This overwrites the existing file${data?.companion?.path ? ` at ${data.companion.path}` : ""} with this plugin's Pi input companion. Any custom contents in that file will be lost.`}
         </Banner>
       ) : null}
       {degradedBanner ? (
@@ -300,7 +335,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
         <WorkspaceSection
           key={section.workspace.id}
           section={section}
-          nowMs={nowMs}
+          skewMs={skew}
           multiHost={multiHost}
           canEnablePiInput={canEnablePiInput}
           compact={compact}
@@ -314,7 +349,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
         />
       ))}
 
-      <PaneSheet item={sheetItem} onClose={closeSheet} nowMs={nowMs} companion={companion} theme={theme} styles={styles} navigation={navigation} onChanged={refresh} />
+      <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} theme={theme} styles={styles} navigation={navigation} onChanged={refresh} />
       <NewSheet
         open={sheet?.kind === "new"}
         initialWorkspaceId={sheet?.kind === "new" ? sheet.workspaceId : null}

@@ -431,6 +431,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const now = deps.now ?? Date.now;
   const reconnectCooldownMs = deps.reconnectCooldownMs ?? 20_000;
   const reconnectInFlight = new Set<string>();
+  const restartInFlight = new Map<string, Promise<{ pid: number }>>();
   const reconnectLastAttempt = deps.reconnectLastAttempt ?? new Map<string, number>();
   const pruneReconnectAttempts = (liveChatIds?: ReadonlySet<string>): void => {
     const currentNow = now();
@@ -795,11 +796,16 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const readUsageGuard = (): Promise<PaseoUsageGuard> =>
     deps.paseoUsageGuard ? deps.paseoUsageGuard() : checkPaseoUsageGuard(hostContext());
 
-  const readCliVersions = async (rexBin?: string): Promise<CliVersions | undefined> => {
+  const readCliVersions = async (
+    rexBin: string | undefined,
+    enabled: (adapterId: string) => boolean,
+  ): Promise<CliVersions | undefined> => {
     try {
       if (deps.cliVersions) return await deps.cliVersions();
+      // Disabled adapters are left out entirely: turning one off in Settings means we never spawn its binary.
       const agents = deps.harnesses
-        .filter((adapter): adapter is HarnessAdapter & { cliVersion: NonNullable<HarnessAdapter["cliVersion"]> } => Boolean(adapter.cliVersion))
+        .filter((adapter): adapter is HarnessAdapter & { cliVersion: NonNullable<HarnessAdapter["cliVersion"]> } =>
+          Boolean(adapter.cliVersion) && enabled(adapter.id))
         .map((adapter) => ({
           id: adapter.id,
           command: adapter.cliVersion.command,
@@ -1057,7 +1063,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
     const { piEnabled, backendMode, rexBin, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
-    const cliVersionsPromise = readCliVersions(rexBin);
+    const cliVersionsPromise = readCliVersions(rexBin, enabled);
     const [{ companion, companions }, paseoUsageGuard] = await Promise.all([readCompanions(), readUsageGuard()]);
     let backend: DiagnosticsInput["backend"] = { connected: false, version: null, error: null };
     let backends: BackendsHealth | undefined;
@@ -1131,41 +1137,52 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     if (remoteHost) {
       throw new RestartError(`Agents on remote host ${remoteHost} can't be restarted from this Paseo daemon.`);
     }
-    const { backendMode, enabled: enabledFor } = await deps.readSettings();
-    const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
-    const agents = await listPaneTargets(active.req);
-    const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
-    if (!agent) throw new Error("The agent is no longer running in its terminal.");
-    const liveRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
-    if (liveRemoteHost) {
-      throw new RestartError(`Agents on remote host ${liveRemoteHost} can't be restarted from this Paseo daemon.`);
+    if (restartInFlight.has(terminalId)) {
+      throw new RestartError("A restart is already in progress for this agent.");
     }
-    let restartIdentity: PaneProcessIdentityResult | null = null;
+    const run = Promise.resolve().then(async (): Promise<{ pid: number }> => {
+      const { backendMode, enabled: enabledFor } = await deps.readSettings();
+      const active = await resolveActiveBackend(backendMode, { recheckUnavailable: true });
+      const agents = await listPaneTargets(active.req);
+      const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
+      if (!agent) throw new Error("The agent is no longer running in its terminal.");
+      const liveRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
+      if (liveRemoteHost) {
+        throw new RestartError(`Agents on remote host ${liveRemoteHost} can't be restarted from this Paseo daemon.`);
+      }
+      let restartIdentity: PaneProcessIdentityResult | null = null;
+      try {
+        const raw = await active.req("pane.process_identity", { pane_id: agent.pane_id });
+        const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+        if (parsed.success) restartIdentity = parsed.data;
+      } catch (error) {
+        // A backend without the identity contract falls back to the prefix check above; anything else aborts the restart.
+        if (!(error instanceof BackendError && error.code === "unknown_method")) throw error;
+      }
+      if (restartIdentity && (restartIdentity.remote || restartIdentity.host !== null)) {
+        throw new RestartError(`Agents on remote host ${restartIdentity.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
+      }
+      // Same routing as the overview row: the owner chat's adapter if one exists, else new-work routing.
+      // Without the chat list the owner is unknown and `select` could pick a different adapter than the
+      // overview offered, so a failed listing refuses the restart instead of guessing.
+      let chats: MuxChat[];
+      try { chats = await muxChats(paseo, deps.harnesses); }
+      catch (error) { throw new Error(`Can't restart this agent: Paseo's chat list is unavailable (${errorMessage(error)}), so the adapter that owns it is unknown. Try again.`); }
+      const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
+      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+      const adapter = ownerAdapter(reconciled, agent, resolver);
+      if (!adapter) throw new Error("The agent is no longer running in its terminal.");
+      // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
+      if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
+      // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
+      return (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
+    });
+    restartInFlight.set(terminalId, run);
     try {
-      const raw = await active.req("pane.process_identity", { pane_id: agent.pane_id });
-      const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
-      if (parsed.success) restartIdentity = parsed.data;
-    } catch (error) {
-      // A backend without the identity contract falls back to the prefix check above; anything else aborts the restart.
-      if (!(error instanceof BackendError && error.code === "unknown_method")) throw error;
+      return await run;
+    } finally {
+      if (restartInFlight.get(terminalId) === run) restartInFlight.delete(terminalId);
     }
-    if (restartIdentity && (restartIdentity.remote || restartIdentity.host !== null)) {
-      throw new RestartError(`Agents on remote host ${restartIdentity.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
-    }
-    // Same routing as the overview row: the owner chat's adapter if one exists, else new-work routing.
-    // Without the chat list the owner is unknown and `select` could pick a different adapter than the
-    // overview offered, so a failed listing refuses the restart instead of guessing.
-    let chats: MuxChat[];
-    try { chats = await muxChats(paseo, deps.harnesses); }
-    catch (error) { throw new Error(`Can't restart this agent: Paseo's chat list is unavailable (${errorMessage(error)}), so the adapter that owns it is unknown. Try again.`); }
-    const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
-    const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
-    const adapter = ownerAdapter(reconciled, agent, resolver);
-    if (!adapter) throw new Error("The agent is no longer running in its terminal.");
-    // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
-    if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
-    // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
-    return (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
   });
 
   const reloadPaseoAgent = async (paseo: PaseoApi, agentId: string): Promise<boolean> => {
@@ -1174,6 +1191,17 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     if (typeof ref?.reload !== "function") return false;
     await ref.reload();
     return true;
+  };
+
+  const shouldSkipReconnect = (id: string, options: { force?: boolean } = {}): boolean => {
+    // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed/reloaded;
+    // only skip when an active session is already open for this chat.
+    const hasActiveSession = (deps.openSessions?.byAgentId(id) ?? []).some(
+      (session) => session.state?.outcome !== "readonly",
+    );
+    if (stopped || hasActiveSession || reconnectInFlight.has(id)) return true;
+    const last = reconnectLastAttempt.get(id);
+    return !options.force && last !== undefined && now() - last < reconnectCooldownMs;
   };
 
   const reconnectCandidates = async (
@@ -1186,17 +1214,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     const reconnected: string[] = [];
     const skipped: string[] = [...initialSkipped];
     for (const id of candidateIds) {
-      // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed/reloaded;
-      // only skip when an active session is already open for this chat.
-      const hasActiveSession = (deps.openSessions?.byAgentId(id) ?? []).some(
-        (session) => session.state?.outcome !== "readonly",
-      );
-      if (stopped || hasActiveSession || reconnectInFlight.has(id)) {
-        skipped.push(id);
-        continue;
-      }
-      const last = reconnectLastAttempt.get(id);
-      if (!options.force && last !== undefined && now() - last < reconnectCooldownMs) {
+      if (shouldSkipReconnect(id, options)) {
         skipped.push(id);
         continue;
       }
@@ -1254,6 +1272,12 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   });
 
   server.handle(muxChatReconnectRpc, async ({ agentId, force }, { paseo }) => {
+    if (agentId) {
+      pruneReconnectAttempts();
+      if (shouldSkipReconnect(agentId, { force })) {
+        return { reconnected: [], skipped: [agentId] };
+      }
+    }
     const { backendMode } = await deps.readSettings();
     let active: Awaited<ReturnType<typeof resolveActiveBackend>>;
     try {

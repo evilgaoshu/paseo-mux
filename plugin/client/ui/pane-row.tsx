@@ -1,29 +1,124 @@
-import { memo } from "react";
+import { memo, useCallback, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
+import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
+import { rowTexts, rowTickIntervalMs } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useOpenAgent, useOpenTerminal } from "./hooks.js";
+import { useOpenAgent, useOpenTerminal, useTick } from "./hooks.js";
 import { Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 /**
- * One backend pane. Tapping it does the obvious thing (an agent: open its chat, attaching one if needed; a terminal: open
- * it), and "⋯" opens the pane's sheet with everything else. The open actions also sit in the row as small buttons: wide
- * rows show each available one (the tap's own tinted in accent), compact rows only the one the tap doesn't do, so the
- * row stays one line. Memoised on plain strings: the screen's clock re-renders every row, and only one whose text changed
- * repaints.
+ * Leaf clock for one visible pane row: owns `useTick` (one timer per active row, none for static/empty/filtered rows)
+ * and renders the row's main `Pressable` (with its live screen-reader `accessibilityLabel`) plus line-2 metadata.
+ * Keeping static leading/title elements as props lets ticks update both visible times and VoiceOver announcements
+ * without re-rendering `PaneRow`, `WorkspaceSection`, or `MuxOverviewScreen`.
  */
-export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, speech, first, showRowHost = false, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore }: {
+export const PaneRowContent = memo(function PaneRowContent({
+  item,
+  label,
+  remoteMachine,
+  skewMs,
+  compact,
+  head,
+  pending,
+  primary,
+  busy,
+  pressDisabled,
+  actionHint,
+  onPress,
+  leading,
+  titleRow,
+  theme,
+  styles,
+}: {
   item: FlatAgent;
-  place: string;
-  pin: string;
-  times: string;
-  alert: boolean;
-  speech: string;
+  label: string;
+  remoteMachine: string | null;
+  skewMs: number;
+  compact: boolean;
+  head: string | null;
+  pending: string | null;
+  primary: PrimaryRowAction;
+  busy: boolean;
+  pressDisabled: boolean;
+  actionHint: string | undefined;
+  onPress(): void;
+  leading: ReactNode;
+  titleRow: ReactNode;
+  theme: Theme;
+  styles: Styles;
+}) {
+  const nowMs = Date.now() + skewMs;
+  const intervalMs = pending ? null : rowTickIntervalMs(item.agent, nowMs, compact);
+  useTick(intervalMs);
+  const { place, pin, times, alert, speech } = rowTexts(item, label, nowMs, { compact, grouped: true });
+  const line2Lead = [compact ? null : head, place].filter(Boolean).join(" · ");
+  const line2Pin = pin || null;
+  const line2Tail = pending ?? (times || null);
+  const hasLine2 = Boolean(line2Lead || line2Pin || line2Tail);
+  return (
+    <Pressable
+      accessibilityRole={primary ? "button" : "text"}
+      accessibilityState={primary ? { busy, disabled: busy } : undefined}
+      accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
+      accessibilityHint={actionHint}
+      disabled={pressDisabled}
+      onPress={onPress}
+      style={({ pressed }) => [styles.row, styles.grow, { gap: 10 }, pressed && !pressDisabled && styles.pressed]}
+    >
+      {leading}
+      <View style={styles.paneMain}>
+        {titleRow}
+        {hasLine2 ? (
+          <View style={styles.paneMeta}>
+            {line2Lead ? (
+              <Text style={[styles.muted, styles.paneMetaLead]} numberOfLines={1}>
+                {line2Lead}
+              </Text>
+            ) : null}
+            {line2Pin ? (
+              <>
+                {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
+                  {line2Pin}
+                </Text>
+              </>
+            ) : null}
+            {line2Tail ? (
+              <>
+                {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                <Text
+                  style={[
+                    styles.muted,
+                    styles.paneMetaTail,
+                    !pending && alert ? { color: toneColor(theme, "warning") } : undefined,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {line2Tail}
+                </Text>
+              </>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+});
+
+/**
+ * One backend pane. Tapping it does the obvious thing (an agent: open its chat, attaching one if needed; a terminal: open
+ * it), and "⋯" opens the pane's sheet with everything else. Wide rows also show inline action buttons; compact rows move
+ * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
+ * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
+ */
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore }: {
+  item: FlatAgent;
+  skewMs: number;
   first: boolean;
   showRowHost?: boolean;
   canEnablePiInput?: boolean;
@@ -55,17 +150,18 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
     },
   });
   const busy = link.isPending || terminal.isPending || importInstead.isPending;
-  const press = () => {
+  const openTerminal = terminal.mutate;
+  const press = useCallback(() => {
     if (busy) return;
     if (primary === "openAgent") open(agent, label);
-    else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
-  };
+    else if (primary === "openTerminal") openTerminal({ agent, label, workspaceId: item.workspace.id });
+  }, [busy, primary, open, agent, label, openTerminal, item.workspace.id]);
   const remoteMachine = remoteHostOf(agent.terminalId);
-  const showEnableInput = canEnablePiInput && (agent.inputMode === "degraded" || agent.inputReady === false) && isLocalPiAgent(agent);
+  const showEnableInput = !compact && canEnablePiInput && (agent.inputMode === "degraded" || agent.inputReady === false) && isLocalPiAgent(agent);
   const enableInputButton = showEnableInput ? (
     <RowButton
       key="enable-input"
-      label={compact ? "Input" : "Enable input"}
+      label="Enable input"
       accessibilityLabel={`Enable input for ${label}`}
       warn
       disabled={busy}
@@ -73,10 +169,10 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
       styles={styles}
     />
   ) : null;
-  const chatButton = actions.openAgent ? (
+  const chatButton = !compact && actions.openAgent ? (
     <RowButton
       key="chat"
-      label={link.isPending ? "Opening…" : compact ? "Chat" : actions.openAgent === "bind" ? "Attach chat" : "Open chat"}
+      label={link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat"}
       accessibilityLabel={`${actions.openAgent === "bind" ? "Attach a chat to" : "Open chat for"} ${label}`}
       on={primary === "openAgent"}
       disabled={busy}
@@ -84,10 +180,10 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
       styles={styles}
     />
   ) : null;
-  const terminalButton = actions.openTerminal ? (
+  const terminalButton = !compact && actions.openTerminal ? (
     <RowButton
       key="terminal"
-      label={terminal.isPending ? "Opening…" : compact ? "Terminal" : "Open terminal"}
+      label={terminal.isPending ? "Opening…" : "Open terminal"}
       accessibilityLabel={`Open ${label} in a terminal`}
       on={primary === "openTerminal"}
       disabled={busy}
@@ -95,9 +191,7 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
       styles={styles}
     />
   ) : null;
-  const inline = compact
-    ? [enableInputButton, primary === "openAgent" ? null : chatButton, primary === "openTerminal" ? null : terminalButton]
-    : [enableInputButton, chatButton, terminalButton];
+  const inline = compact ? [] : [enableInputButton, chatButton, terminalButton];
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
@@ -107,71 +201,47 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const finishedUnseen = isFinishedUnseen(agent);
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
-  const line2Lead = [compact ? null : head, place].filter(Boolean).join(" · ");
-  const line2Pin = pin || null;
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
-  const line2Tail = pending ?? (times || null);
-  const hasLine2 = Boolean(line2Lead || line2Pin || line2Tail);
   const pressDisabled = !primary || busy;
   const actionHint = primary === "openAgent" ? (agent.paseoAgentId ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
+  const leading = (
+    <>
+      <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
+      <HarnessBadge agent={agent} styles={styles} theme={theme} />
+    </>
+  );
+  const titleRow = (
+    <View style={styles.paneTitleRow}>
+      {finishedUnseen ? (
+        <View style={styles.unseenDot} testID="mux-unseen-dot" accessibilityElementsHidden importantForAccessibility="no" />
+      ) : null}
+      <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
+      {harness ? <Text style={styles.paneHarness} numberOfLines={1}>{harness}</Text> : null}
+      {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
+    </View>
+  );
 
   return (
     <View style={first ? undefined : styles.paneRowDivider}>
       <View style={styles.paneRow}>
-        <Pressable
-          accessibilityRole={primary ? "button" : "text"}
-          accessibilityState={primary ? { busy, disabled: busy } : undefined}
-          accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
-          accessibilityHint={actionHint}
-          disabled={pressDisabled}
+        <PaneRowContent
+          item={item}
+          label={label}
+          remoteMachine={remoteMachine}
+          skewMs={skewMs}
+          compact={compact}
+          head={head}
+          pending={pending}
+          primary={primary}
+          busy={busy}
+          pressDisabled={pressDisabled}
+          actionHint={actionHint}
           onPress={press}
-          style={({ pressed }) => [styles.row, styles.grow, { gap: 10 }, pressed && !pressDisabled && styles.pressed]}
-        >
-          <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
-          <HarnessBadge agent={agent} styles={styles} theme={theme} />
-          <View style={styles.paneMain}>
-            <View style={styles.row}>
-              {finishedUnseen ? (
-                <View style={styles.unseenDot} testID="mux-unseen-dot" accessibilityElementsHidden importantForAccessibility="no" />
-              ) : null}
-              <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
-              {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
-              {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} /> : null}
-            </View>
-            {hasLine2 ? (
-              <View style={styles.paneMeta}>
-                {line2Lead ? (
-                  <Text style={[styles.muted, styles.paneMetaLead]} numberOfLines={1}>
-                    {line2Lead}
-                  </Text>
-                ) : null}
-                {line2Pin ? (
-                  <>
-                    {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
-                    <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
-                      {line2Pin}
-                    </Text>
-                  </>
-                ) : null}
-                {line2Tail ? (
-                  <>
-                    {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
-                    <Text
-                      style={[
-                        styles.muted,
-                        styles.paneMetaTail,
-                        !pending && alert ? { color: toneColor(theme, "warning") } : undefined,
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {line2Tail}
-                    </Text>
-                  </>
-                ) : null}
-              </View>
-            ) : null}
-          </View>
-        </Pressable>
+          leading={leading}
+          titleRow={titleRow}
+          theme={theme}
+          styles={styles}
+        />
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
         <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { environmentManager, focusManager, QueryClient, QueryObserver } from "@tanstack/query-core";
 import { OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS } from "../client/helpers.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
@@ -165,7 +166,8 @@ vi.mock("../client/row.js", () => ({
   rowTexts: (...args: unknown[]) => rowTextsSpy(...args),
 }));
 
-vi.mock("../client/ui/pane-row.js", () => ({ PaneRow: () => null }));
+const PaneRowMock = () => null;
+vi.mock("../client/ui/pane-row.js", () => ({ PaneRow: PaneRowMock }));
 vi.mock("../client/ui/primitives.js", () => ({
   Badge: () => null,
   HostBadge: () => null,
@@ -192,9 +194,23 @@ async function loadHooks() {
   // Computed specifier: keep react-native ambient types out of server tsconfig.json.
   const modPath = "../client/ui/hooks.js";
   return (await import(modPath)) as {
+    OVERVIEW_ERROR_REFETCH_MAX_MS: number;
+    overviewErrorRefetchMs: (consecutiveErrors: number) => number;
     isForegroundState: (appState?: string, visibilityState?: string) => boolean;
-    overviewQueryOptions: (foreground: boolean) => Record<string, unknown>;
+    overviewQueryOptions: (foreground: boolean) => {
+      queryKey: readonly string[];
+      enabled: boolean;
+      retry: number;
+      retryDelay: (attempt: number) => number;
+      refetchInterval:
+        | false
+        | ((query: { state: { status: string; errorUpdateCount?: number; dataUpdateCount?: number } }) => number | false);
+      refetchIntervalInBackground: boolean;
+      staleTime: number;
+    };
+    useAppForeground: (enabled?: boolean) => boolean;
     useOverview: () => { query: Record<string, unknown>; refresh: () => void; refreshing: boolean };
+    useTick: (intervalMs: number | null) => number;
   };
 }
 
@@ -217,23 +233,179 @@ describe("overview polling interval & background pause", () => {
     expect(isForegroundState("unknown", "visible")).toBe(true);
     expect(isForegroundState("extension", undefined)).toBe(true);
 
-    expect(overviewQueryOptions(true)).toEqual({
+    const fg = overviewQueryOptions(true);
+    expect(fg).toMatchObject({
       queryKey: OVERVIEW_QUERY_KEY,
       enabled: true,
-      refetchInterval: OVERVIEW_REFETCH_MS,
+      retry: 1,
       refetchIntervalInBackground: false,
       staleTime: OVERVIEW_STALE_MS,
     });
-    expect(overviewQueryOptions(false)).toEqual({
+    expect(typeof fg.retryDelay).toBe("function");
+    const retryDelay = fg.retryDelay as (attempt: number) => number;
+    expect(retryDelay(0)).toBe(1_000);
+    expect(retryDelay(1)).toBe(2_000);
+    expect(retryDelay(2)).toBe(4_000);
+    expect(retryDelay(5)).toBe(30_000);
+
+    expect(typeof fg.refetchInterval).toBe("function");
+    const refetchInterval = fg.refetchInterval as (query: {
+      state: { status: string; errorUpdateCount?: number; dataUpdateCount?: number };
+    }) => number | false;
+    expect(refetchInterval({ state: { status: "success", dataUpdateCount: 1, errorUpdateCount: 0 } })).toBe(OVERVIEW_REFETCH_MS);
+    expect(refetchInterval({ state: { status: "pending", dataUpdateCount: 0, errorUpdateCount: 0 } })).toBe(OVERVIEW_REFETCH_MS);
+    expect(refetchInterval({ state: { status: "error", dataUpdateCount: 0, errorUpdateCount: 1 } })).toBe(OVERVIEW_REFETCH_MS * 2);
+
+    const bg = overviewQueryOptions(false);
+    expect(bg).toMatchObject({
       queryKey: OVERVIEW_QUERY_KEY,
       enabled: false,
+      retry: 1,
       refetchInterval: false,
       refetchIntervalInBackground: false,
       staleTime: OVERVIEW_STALE_MS,
     });
+    expect(bg.retryDelay).toBe(fg.retryDelay);
   });
 
-  it("pauses useOverview polling on AppState background and document hidden, and resumes in foreground", async () => {
+  it("backs off overview polling exponentially on consecutive foreground errors, stays idempotent, and resets on recovery", async () => {
+    const { OVERVIEW_ERROR_REFETCH_MAX_MS, overviewQueryOptions } = await loadHooks();
+    const refetchInterval = overviewQueryOptions(true).refetchInterval as (query: {
+      state: { status: string; errorUpdateCount: number; dataUpdateCount: number };
+    }) => number | false;
+
+    const query = {
+      state: { status: "pending", dataUpdateCount: 0, errorUpdateCount: 0 },
+    };
+
+    // Normal pending and success states poll at OVERVIEW_REFETCH_MS.
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS);
+    query.state = { status: "success", dataUpdateCount: 1, errorUpdateCount: 0 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS);
+
+    // Consecutive errors back off exponentially (2x, 4x, capped at OVERVIEW_ERROR_REFETCH_MAX_MS).
+    query.state = { status: "error", dataUpdateCount: 1, errorUpdateCount: 1 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 2);
+    // Idempotent: repeated observer reads on the same error state must not advance the step.
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 2);
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 2);
+
+    query.state = { status: "error", dataUpdateCount: 1, errorUpdateCount: 2 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 4);
+
+    query.state = { status: "error", dataUpdateCount: 1, errorUpdateCount: 3 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_ERROR_REFETCH_MAX_MS);
+
+    query.state = { status: "error", dataUpdateCount: 1, errorUpdateCount: 10 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_ERROR_REFETCH_MAX_MS);
+
+    // Recovery resets immediately to OVERVIEW_REFETCH_MS, and a later outage restarts at step 1 (not the cap).
+    query.state = { status: "success", dataUpdateCount: 2, errorUpdateCount: 10 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS);
+
+    query.state = { status: "error", dataUpdateCount: 2, errorUpdateCount: 11 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 2);
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 2);
+
+    query.state = { status: "error", dataUpdateCount: 2, errorUpdateCount: 12 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 4);
+
+    // Even if a recovery happened while unobserved (e.g. backgrounded) before a new error, dataUpdateCount advancing resets the streak.
+    query.state = { status: "error", dataUpdateCount: 3, errorUpdateCount: 13 };
+    expect(refetchInterval(query)).toBe(OVERVIEW_REFETCH_MS * 2);
+
+    // Initial-load retry (dataUpdateCount === 0): TanStack temporarily flips status to "pending" while fetching;
+    // keep the current backoff interval and do not reset errorBaseline mid-flight.
+    const coldQuery = {
+      state: { status: "error", dataUpdateCount: 0, errorUpdateCount: 1 },
+    };
+    expect(refetchInterval(coldQuery)).toBe(OVERVIEW_REFETCH_MS * 2);
+    coldQuery.state = { status: "pending", dataUpdateCount: 0, errorUpdateCount: 1 };
+    expect(refetchInterval(coldQuery)).toBe(OVERVIEW_REFETCH_MS * 2);
+    coldQuery.state = { status: "error", dataUpdateCount: 0, errorUpdateCount: 2 };
+    expect(refetchInterval(coldQuery)).toBe(OVERVIEW_REFETCH_MS * 4);
+
+    // Backgrounded query never polls even on error.
+    expect(overviewQueryOptions(false).refetchInterval).toBe(false);
+  });
+
+  it("reschedules and auto-recovers through a real TanStack QueryObserver after daemon outages", async () => {
+    vi.useFakeTimers();
+    const prevIsServer = environmentManager.isServer();
+    const prevFocused = focusManager.isFocused();
+    environmentManager.setIsServer(() => false);
+    focusManager.setFocused(true);
+    const queryClient = new QueryClient();
+    let unsubscribe: (() => void) | undefined;
+
+    try {
+      const { overviewQueryOptions } = await loadHooks();
+      let calls = 0;
+      let shouldFail = true;
+      const queryFn = vi.fn(async () => {
+        calls += 1;
+        if (shouldFail) throw new Error(`daemon down #${calls}`);
+        return { ok: true, calls };
+      });
+
+      const observer = new QueryObserver(queryClient, {
+        ...overviewQueryOptions(true),
+        queryFn,
+      });
+      unsubscribe = observer.subscribe(() => {});
+
+      // Outage #1, attempt 1: initial fetch + 1 retry (at +1s) both fail -> errorUpdateCount === 1 (backoff = 20s).
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(queryFn).toHaveBeenCalledTimes(2);
+      expect(observer.getCurrentResult().status).toBe("error");
+
+      // Does not fire at the normal 10s interval; waits the full 20s backoff.
+      await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS * 2 - 1);
+      expect(queryFn).toHaveBeenCalledTimes(2);
+
+      // Outage #1, attempt 2 at +20s: fetch + 1 retry (+1s) fail -> errorUpdateCount === 2 (backoff = 40s).
+      await vi.advanceTimersByTimeAsync(1 + 1_000);
+      expect(queryFn).toHaveBeenCalledTimes(4);
+      expect(observer.getCurrentResult().status).toBe("error");
+
+      // Waits the full 40s backoff before attempting again.
+      await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS * 4 - 1);
+      expect(queryFn).toHaveBeenCalledTimes(4);
+
+      // Daemon comes back before +40s tick -> auto-recovers without manual Retry!
+      shouldFail = false;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(queryFn).toHaveBeenCalledTimes(5);
+      expect(observer.getCurrentResult().status).toBe("success");
+
+      // Normal polling resumes at OVERVIEW_REFETCH_MS (10s).
+      await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS);
+      expect(queryFn).toHaveBeenCalledTimes(6);
+      expect(observer.getCurrentResult().status).toBe("success");
+
+      // Outage #2 starts after recovery: next 10s poll + 1s retry fail -> backoff restarts at 20s (not 60s cap).
+      shouldFail = true;
+      await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS + 1_000);
+      expect(queryFn).toHaveBeenCalledTimes(8);
+      expect(observer.getCurrentResult().status).toBe("error");
+
+      await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS * 2 - 1);
+      expect(queryFn).toHaveBeenCalledTimes(8);
+
+      shouldFail = false;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(queryFn).toHaveBeenCalledTimes(9);
+      expect(observer.getCurrentResult().status).toBe("success");
+    } finally {
+      unsubscribe?.();
+      queryClient.clear();
+      focusManager.setFocused(prevFocused);
+      environmentManager.setIsServer(() => prevIsServer);
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses useOverview polling on AppState background and document hidden, backs off on error, and resumes in foreground", async () => {
     const visibilityListeners = new Set<() => void>();
     const fakeDocument = {
       visibilityState: "visible",
@@ -244,15 +416,21 @@ describe("overview polling interval & background pause", () => {
 
     const { useOverview } = await loadHooks();
 
-    // Foreground mount -> enabled and polling at OVERVIEW_REFETCH_MS
+    // Foreground mount -> enabled and polling at OVERVIEW_REFETCH_MS (backing off on error)
     renderHook(() => useOverview());
     expect(lastUseQueryOptions).toMatchObject({
       queryKey: OVERVIEW_QUERY_KEY,
       enabled: true,
-      refetchInterval: OVERVIEW_REFETCH_MS,
+      retry: 1,
       refetchIntervalInBackground: false,
       staleTime: OVERVIEW_STALE_MS,
     });
+    expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+    const fgInterval = lastUseQueryOptions?.refetchInterval as (query: {
+      state: { status: string; errorUpdateCount?: number; dataUpdateCount?: number };
+    }) => number | false;
+    expect(fgInterval({ state: { status: "success", dataUpdateCount: 1, errorUpdateCount: 0 } })).toBe(OVERVIEW_REFETCH_MS);
+    expect(fgInterval({ state: { status: "error", dataUpdateCount: 0, errorUpdateCount: 1 } })).toBe(OVERVIEW_REFETCH_MS * 2);
     expect(appStateListeners.size).toBe(1);
     expect(visibilityListeners.size).toBe(1);
 
@@ -266,7 +444,9 @@ describe("overview polling interval & background pause", () => {
     appStateMock.currentState = "active";
     for (const listener of appStateListeners) listener("active");
     renderHook(() => useOverview());
-    expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: OVERVIEW_REFETCH_MS });
+    expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+    const resumedInterval = lastUseQueryOptions!.refetchInterval as (q: { state: { status: string } }) => number | false;
+    expect(resumedInterval({ state: { status: "success" } })).toBe(OVERVIEW_REFETCH_MS);
 
     // Web page becomes hidden -> polling pauses even if AppState stays active
     fakeDocument.visibilityState = "hidden";
@@ -278,7 +458,9 @@ describe("overview polling interval & background pause", () => {
     fakeDocument.visibilityState = "visible";
     for (const listener of visibilityListeners) listener();
     renderHook(() => useOverview());
-    expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: OVERVIEW_REFETCH_MS });
+    expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+    const visibleInterval = lastUseQueryOptions!.refetchInterval as (q: { state: { status: string } }) => number | false;
+    expect(visibleInterval({ state: { status: "success" } })).toBe(OVERVIEW_REFETCH_MS);
 
     // Unmount cleans up both AppState and visibilitychange listeners
     resetHookRuntime();
@@ -316,9 +498,49 @@ describe("overview polling interval & background pause", () => {
     await Promise.resolve();
     expect(renderHook(() => useOverview()).refreshing).toBe(false);
   });
+
+  it("shares a single AppState/visibilitychange subscription across multiple leaves and skips timers/listeners when useTick(null)", async () => {
+    vi.useFakeTimers();
+    try {
+      const visibilityListeners = new Set<() => void>();
+      const fakeDocument = {
+        visibilityState: "visible",
+        addEventListener: vi.fn((_type: string, cb: () => void) => { visibilityListeners.add(cb); }),
+        removeEventListener: vi.fn((_type: string, cb: () => void) => { visibilityListeners.delete(cb); }),
+      };
+      Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true, writable: true });
+
+      const { useAppForeground, useTick } = await loadHooks();
+
+      // Null interval schedules zero timers and registers zero platform listeners.
+      renderHook(() => useTick(null));
+      expect(vi.getTimerCount()).toBe(0);
+      expect(appStateListeners.size).toBe(0);
+      expect(visibilityListeners.size).toBe(0);
+
+      // Multiple active hooks share exactly 1 AppState listener and 1 visibilitychange listener.
+      resetHookRuntime();
+      renderHook(() => {
+        useAppForeground();
+        useTick(1000);
+        useTick(15000);
+      });
+      expect(appStateListeners.size).toBe(1);
+      expect(visibilityListeners.size).toBe(1);
+      expect(vi.getTimerCount()).toBe(2);
+
+      // Cleanup detaches the shared listeners once the last caller unmounts.
+      resetHookRuntime();
+      expect(appStateListeners.size).toBe(0);
+      expect(visibilityListeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
-describe("WorkspaceSection memoization", () => {
+describe("WorkspaceSection memoization and hidden-terminal touch target", () => {
   function sampleAgent(id: string): OverviewAgent {
     return overviewAgentSchema.parse({
       terminalId: id,
@@ -339,7 +561,26 @@ describe("WorkspaceSection memoization", () => {
     });
   }
 
-  it("wraps WorkspaceSection in React.memo and memoizes rowTexts across unrelated re-renders", async () => {
+  interface ElementNode {
+    type: unknown;
+    props?: Record<string, unknown>;
+  }
+
+  function collectElements(node: unknown, predicate: (el: ElementNode) => boolean, out: ElementNode[] = []): ElementNode[] {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectElements(child, predicate, out);
+      return out;
+    }
+    const el = node as ElementNode;
+    if ("type" in el) {
+      if (predicate(el)) out.push(el);
+      if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+    }
+    return out;
+  }
+
+  it("wraps WorkspaceSection in React.memo, passes skewMs to PaneRow without calling rowTexts, and keeps hidden-terminal row >= 44pt", async () => {
     const modPath = "../client/ui/workspace-section.js";
     const { WorkspaceSection } = (await import(modPath)) as {
       WorkspaceSection: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
@@ -347,6 +588,22 @@ describe("WorkspaceSection memoization", () => {
 
     expect(WorkspaceSection.$$typeof).toBe(Symbol.for("react.memo"));
 
+    const styles = {
+      footnoteButton: { minHeight: 44, justifyContent: "center", borderTopWidth: 1, paddingVertical: 8 },
+      pressed: { opacity: 0.85 },
+      section: {},
+      sectionHeader: {},
+      headerTitleRow: {},
+      h2: {},
+      card: {},
+      footnote: {},
+      row: {},
+      muted: {},
+      grow: {},
+      small: {},
+      wrap: {},
+      hostSlash: {},
+    };
     const section = {
       workspace: { id: "hc:ws:1", number: 1, label: "main", cwd: "/repo" },
       items: [
@@ -357,18 +614,18 @@ describe("WorkspaceSection memoization", () => {
           tabPanes: 1,
         },
       ],
-      hiddenTerminals: 0,
+      hiddenTerminals: 2,
       remoteMachines: [],
       hosts: ["local"],
     };
     const baseProps = {
       section,
-      nowMs: 1_700_000_000_000,
+      skewMs: 2500,
       multiHost: false,
       canEnablePiInput: false,
-      compact: false,
+      compact: true,
       theme: { colors: { foregroundMuted: "#999" } },
-      styles: new Proxy({}, { get: () => ({}) }),
+      styles,
       navigation: undefined,
       onChanged: () => {},
       onMore: () => {},
@@ -376,19 +633,26 @@ describe("WorkspaceSection memoization", () => {
       onShowTerminals: () => {},
     };
 
-    // Initial render computes rowTexts once per item
-    renderHook(() => WorkspaceSection.type(baseProps));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(1);
+    const tree = renderHook(() => WorkspaceSection.type(baseProps));
+    // Section no longer runs rowTexts on every tick; leaf PaneRowMeta owns clock ticks.
+    expect(rowTextsSpy).not.toHaveBeenCalled();
 
-    // Unrelated prop change (multiHost / theme) reuses memoized rowTexts without recomputing
-    renderHook(() => WorkspaceSection.type({ ...baseProps, multiHost: true, theme: { colors: { foregroundMuted: "#aaa" } } }));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(1);
+    const paneRows = collectElements(tree, (el) => el.type === PaneRowMock);
+    expect(paneRows).toHaveLength(1);
+    expect(paneRows[0]!.props?.skewMs).toBe(2500);
+    expect("nowMs" in (paneRows[0]!.props ?? {})).toBe(false);
 
-    // Changing nowMs or compact recomputes rowTexts
-    renderHook(() => WorkspaceSection.type({ ...baseProps, nowMs: baseProps.nowMs + 1000 }));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(2);
+    // Hidden-terminal button uses footnoteButton (>= 44pt) + pressed state, both with and without agent rows.
+    const hiddenBtn = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Show 2 terminals")[0];
+    expect(hiddenBtn).toBeDefined();
+    const styleFn = hiddenBtn!.props?.style as (state: { pressed: boolean }) => unknown[];
+    expect(styleFn({ pressed: false })).toEqual([styles.footnoteButton, false, false]);
+    expect(styleFn({ pressed: true })).toEqual([styles.footnoteButton, false, styles.pressed]);
 
-    renderHook(() => WorkspaceSection.type({ ...baseProps, nowMs: baseProps.nowMs + 1000, compact: true }));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(3);
+    const emptyItemsTree = renderHook(() => WorkspaceSection.type({ ...baseProps, section: { ...section, items: [] } }));
+    const emptyHiddenBtn = collectElements(emptyItemsTree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Show 2 terminals")[0];
+    const emptyStyleFn = emptyHiddenBtn!.props?.style as (state: { pressed: boolean }) => unknown[];
+    // Strips borderTopWidth without collapsing paddingTop / minHeight.
+    expect(emptyStyleFn({ pressed: false })).toEqual([styles.footnoteButton, { borderTopWidth: 0 }, false]);
   });
 });
