@@ -1,0 +1,17 @@
+{
+  "id": "version-text",
+  "category": "probe",
+  "mutating": false,
+  "description": "Human-readable CLI version subcommand (`rex version`)",
+  "argv": [
+    "version"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "rex 1.0.1\ncommit: fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0\nbuilt: 2026-12-03T16:21:45Z\napi: revision 31 (supports 0 to 31)\n",
+  "stderr": "",
+  "parsed": null
+}

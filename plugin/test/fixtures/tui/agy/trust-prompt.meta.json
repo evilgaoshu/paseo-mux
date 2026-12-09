@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "trust-prompt",
+  "description": "Workspace trust confirmation dialog on startup in an untrusted folder (never confirmed; host config untouched)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.27",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy"
+  ],
+  "capturedAt": "2026-12-09T01:40:46.402Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "6089f76eb1543bdc946b3ff53519946d6283ac6191a1fd469ab12c99bf16ea11"
+}

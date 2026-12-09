@@ -1,0 +1,24 @@
+{
+  "id": "error-missing-block",
+  "category": "error",
+  "mutating": false,
+  "description": "Error response when calling a block method on a nonexistent block ID",
+  "argv": [
+    "--autostart=false",
+    "block",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:pmx-fixture-nonexistent",
+    "process"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 3,
+  "signal": null,
+  "stdout": "",
+  "stderr": "Error: block target \"block:pmx-fixture-nonexistent\" not found: \"block:pmx-fixture-nonexistent\" is not a valid block ID\n",
+  "parsed": null
+}

@@ -1,0 +1,26 @@
+{
+  "id": "block-call-title",
+  "category": "inspect",
+  "mutating": false,
+  "description": "Inspect block terminal title (`block call ... title`)",
+  "argv": [
+    "--autostart=false",
+    "block",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1",
+    "title"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"title\": \"\"\n}\n",
+  "stderr": "",
+  "parsed": {
+    "title": ""
+  }
+}

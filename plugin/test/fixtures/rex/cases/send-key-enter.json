@@ -1,0 +1,23 @@
+{
+  "id": "send-key-enter",
+  "category": "input",
+  "mutating": true,
+  "description": "Send Enter key (`rex --autostart=false send-key -s <session> -b <block> enter`)",
+  "argv": [
+    "--autostart=false",
+    "send-key",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1",
+    "enter"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "",
+  "stderr": "",
+  "parsed": null
+}

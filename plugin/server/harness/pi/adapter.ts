@@ -25,7 +25,7 @@ import {
   type PiPathContext,
   type PiSessionRef,
 } from "./session-path.js";
-import { mapPiBranchToProviderItems } from "./to-provider-items.js";
+import { createPiTimelineState, foldPiTimeline, type PiTimelineState } from "./to-provider-items.js";
 import {
   activePiBranchFromMap,
   MAX_PI_ENTRIES,
@@ -97,6 +97,10 @@ interface PiIncrementalReadState {
   lineDigests: Map<number, string>;
   title: string | undefined;
   invalid: boolean;
+  branchCache?: {
+    branchIds: string[];
+    timeline: PiTimelineState;
+  };
 }
 
 type PiChunkReadResult =
@@ -473,7 +477,37 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       const branch = activePiBranchFromMap(activeState.byId, activeState.entries.length, effectiveLeaf);
       if (!branch) return emptySnapshot("unknown", updatedAt);
 
-      const { items, timestamps } = mapPiBranchToProviderItems(branch, `pi:${locator.nativeSessionKey}`);
+      const namespace = `pi:${locator.nativeSessionKey}`;
+      const prevBranchCache = activeState.branchCache;
+      let canExtendBranch =
+        prevBranchCache !== undefined &&
+        branch.length >= prevBranchCache.branchIds.length;
+      if (canExtendBranch) {
+        for (let i = 0; i < prevBranchCache!.branchIds.length; i++) {
+          if (branch[i]!.id !== prevBranchCache!.branchIds[i]) {
+            canExtendBranch = false;
+            break;
+          }
+        }
+      }
+      let timelineState: PiTimelineState;
+      if (canExtendBranch) {
+        timelineState = prevBranchCache!.timeline;
+        const delta = branch.slice(prevBranchCache!.branchIds.length);
+        if (delta.length > 0) {
+          foldPiTimeline(timelineState, delta);
+          for (const entry of delta) prevBranchCache!.branchIds.push(entry.id);
+        }
+      } else {
+        timelineState = createPiTimelineState(namespace);
+        foldPiTimeline(timelineState, branch);
+        activeState.branchCache = {
+          branchIds: branch.map((entry) => entry.id),
+          timeline: timelineState,
+        };
+      }
+      const items = [...timelineState.items];
+      const timestamps = { ...timelineState.timestamps };
       const chainIds = branch.map((entry) => entry.id);
       const revision: SnapshotRevision = {
         identity,
@@ -769,6 +803,7 @@ export const piAdapter: PiAdapter = {
       return args;
     },
   },
+  cliVersion: { command: "pi", args: ["--version"] },
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {
     const { pane, ...pathContext } = context;

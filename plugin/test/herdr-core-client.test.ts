@@ -525,6 +525,122 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     expect(received[2]).toEqual({ event: "observer.resync", data: undefined });
   });
 
+  it("translates real herdr-core 0.1.23 { seq, terminal, type, data } observer notifications", async () => {
+    fake.on("events.subscribe", () => ({ seq: 0, terminals: [] }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const sub = client.subscribe([
+      { type: "pane.agent_status_changed" },
+      { type: "pane.updated" },
+      { type: "pane.agent_detected" },
+    ]);
+
+    const iter = sub[Symbol.asyncIterator]();
+    expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+    // Real herdr-core 0.1.23 notifications wrap payloads inside `data` and use `type` instead of `kind`.
+    fake.pushNotification("event", {
+      seq: 1,
+      terminal: "t1",
+      type: "created",
+      data: {
+        address: "t1",
+        pid: 400,
+        cwd: "/repo",
+        state: "live",
+        turn: 0,
+        reported: false,
+        title: "",
+        labels: { "herdr.space": "smoke", "herdr.tab": "main" },
+        status: null,
+      },
+    });
+    fake.pushNotification("event", {
+      seq: 2,
+      terminal: "t1",
+      type: "title",
+      data: { title: "hc-title" },
+    });
+    fake.pushNotification("event", {
+      seq: 3,
+      terminal: "t1",
+      type: "status",
+      data: {
+        records: {},
+        reported: true,
+        status: { app: "claude", state: "working", title: "hc-obs" },
+        status_ms: 1700000000000,
+      },
+    });
+    fake.pushNotification("event", {
+      seq: 4,
+      terminal: "t1",
+      type: "finished",
+      data: { exit_code: 0, finished_ms: 1700000001000, reason: "exited", signal: null },
+    });
+
+    const events: SubscriptionEventEnvelope[] = [];
+    for (let i = 0; i < 5; i++) {
+      const next = await iter.next();
+      if (next.value) events.push(next.value);
+    }
+    sub.close();
+
+    // title -> pane.updated
+    expect(events[0]).toMatchObject({
+      event: "pane.updated",
+      data: { type: "pane_updated", pane: { pane_id: "hc:t1", workspace_id: "hc:ws:smoke", title: "hc-title" } },
+    });
+    // status (first time app=claude) -> pane.agent_detected + pane.agent_status_changed + pane.updated
+    expect(events[1]).toMatchObject({
+      event: "pane.agent_detected",
+      data: { type: "pane_agent_detected", pane_id: "hc:t1", agent: "claude", released: false },
+    });
+    expect(events[2]).toMatchObject({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "hc:t1", workspace_id: "hc:ws:smoke", agent: "claude", agent_status: "working", title: "hc-obs" },
+    });
+    expect(events[3]).toMatchObject({
+      event: "pane.updated",
+      data: { type: "pane_updated", pane: { pane_id: "hc:t1", agent: "claude", agent_status: "working" } },
+    });
+    // finished -> pane.agent_detected (released: true)
+    expect(events[4]).toMatchObject({
+      event: "pane.agent_detected",
+      data: { type: "pane_agent_detected", pane_id: "hc:t1", agent: null, released: true },
+    });
+  });
+
+  it("delivers literal sendText (bracketed: false) with punctuation as raw bytes via framed terminal.attach", async () => {
+    fake
+      .on("terminal.get", () => ({
+        address: "t6",
+        cols: 160,
+        rows: 48,
+        state: "live",
+        labels: {},
+      }))
+      .on("terminal.attach", () => ({
+        channel: 9,
+        automatic_input: true,
+        resize_notifications: false,
+        terminal: { address: "t6", cols: 160, rows: 48, state: "live", labels: {} },
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    await client.request("pane.send_text", {
+      pane_id: "hc:t6",
+      text: "printf '%s%s\\n' PASEO_HC_ LITERAL_OK",
+      bracketed: false,
+    });
+
+    const ch9Frames = fake.frames.filter((f) => f.channel === 9);
+    expect(ch9Frames).toHaveLength(2);
+    expect(ch9Frames[0]?.kind).toBe(HC_FRAME_KIND.AUTOMATIC_INPUT);
+    expect(ch9Frames[0]?.payload.toString("utf8")).toBe("printf '%s%s\\n' PASEO_HC_ LITERAL_OK");
+    expect(ch9Frames[1]?.kind).toBe(HC_FRAME_KIND.CLOSE);
+  });
+
   it("delivers standalone bracketed paste without Enter via framed terminal.attach (AUTOMATIC_INPUT + DATA fallback)", async () => {
     let supportAutoInput = true;
     fake

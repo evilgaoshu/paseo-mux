@@ -1,4 +1,5 @@
 import type { HarnessAdapter } from "./types.js";
+import type { AgentCliVersionTarget } from "../cli-versions.js";
 import { piAdapter } from "./pi/adapter.js";
 import { claudeAdapter } from "./claude/adapter.js";
 import { codexAdapter } from "./codex/adapter.js";
@@ -23,6 +24,24 @@ export const harnessById: Readonly<Record<string, HarnessAdapter>> = Object.from
 export function getHarness(id: string): HarnessAdapter | undefined {
   return harnessById[id];
 }
+
+/** Derive allowlisted agent CLI version probe targets from registered adapters declaring `cliVersion`. */
+export function buildAgentCliVersionTargets(adapters: readonly HarnessAdapter[] = harnesses): AgentCliVersionTarget[] {
+  const targets: AgentCliVersionTarget[] = [];
+  for (const adapter of adapters) {
+    if (!adapter.cliVersion) continue;
+    targets.push({
+      id: adapter.id,
+      command: adapter.cliVersion.command,
+      args: adapter.cliVersion.args,
+      ...(adapter.cliVersion.fallbackArgs ? { fallbackArgs: adapter.cliVersion.fallbackArgs } : {}),
+    });
+  }
+  return targets;
+}
+
+/** Default agent CLI version targets derived from the built-in harness registry. */
+export const defaultAgentCliVersionTargets: readonly AgentCliVersionTarget[] = buildAgentCliVersionTargets(harnesses);
 
 /**
  * Build a neutral `AgentProbeTable` from registered dedicated `HarnessAdapter`s
