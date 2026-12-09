@@ -20,6 +20,7 @@ import { launchAgent } from "./launch.js";
 import { MuxHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } from "./session.js";
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
+import type { FinishedUnseenStore } from "./finished-unseen.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -43,6 +44,8 @@ export interface ProviderHooks {
   boundSessions?: BoundSessions;
   /** Shared with the management RPCs so they can reach an open conversation by its Paseo agent id. */
   openSessions?: OpenSessions;
+  /** Shared finished-unseen state store (cleared on bind/create/prompt; updated on live turn events). */
+  finishedUnseen?: FinishedUnseenStore;
   /** The Paseo API handle captured from a lifecycle hook (null until one has fired). */
   getPaseo?: () => PaseoSessionApi | null;
   /**
@@ -133,6 +136,7 @@ export function createMuxProvider(
           modelCache,
           negotiatedCapabilities: capabilities,
           ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
+          ...(hooks.finishedUnseen ? { finishedUnseen: hooks.finishedUnseen } : {}),
           ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
           routesNewWork: (kind) => resolver.select(kind) === adapter,
           ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),

@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
+import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal } from "./hooks.js";
@@ -105,7 +105,8 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
   const harnessLabel = harnessBadgeSpec(agent)?.label ?? null;
   const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
-  const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : statusLabel(agent.status);
+  const finishedUnseen = isFinishedUnseen(agent);
+  const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
   const line2Lead = [compact ? null : head, place].filter(Boolean).join(" · ");
   const line2Pin = pin || null;
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
@@ -130,6 +131,9 @@ export const PaneRow = memo(function PaneRow({ item, place, pin, times, alert, s
           <HarnessBadge agent={agent} styles={styles} theme={theme} />
           <View style={styles.paneMain}>
             <View style={styles.row}>
+              {finishedUnseen ? (
+                <View style={styles.unseenDot} testID="mux-unseen-dot" accessibilityElementsHidden importantForAccessibility="no" />
+              ) : null}
               <Text style={[styles.strong, { flexShrink: 1 }]} numberOfLines={1}>{title}</Text>
               {harness ? <Text style={styles.small} numberOfLines={1}>{harness}</Text> : null}
               {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} /> : null}

@@ -412,4 +412,36 @@ describe("MuxOverviewScreen banners", () => {
       expect(chips.filter((chip) => chip.props?.selected === true)).toHaveLength(1);
     }
   });
+
+  it("shows the Finished chip with success tone when finished-unseen agents exist and hides it when empty", async () => {
+    const withUnseen = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", { status: "blocked" }),
+        piAgent("hc:t2", { status: "idle", finishedUnseen: true }),
+        piAgent("hc:t3", { status: "done", finishedUnseen: false }),
+      ]),
+    });
+    const statusTablist = collectElements(withUnseen, (el) => el.type === "View" && el.props?.accessibilityLabel === "Status")[0];
+    const chips = collectElements(statusTablist, (el) => el.type === Chip);
+    expect(chips.map((c) => [c.props?.label, c.props?.count, c.props?.tone])).toEqual([
+      ["All", 3, undefined],
+      ["Needs you", 1, "warning"],
+      ["Finished", 1, "success"],
+      ["Idle", 1, undefined],
+    ]);
+
+    resetHooks();
+    const withoutUnseen = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t3", { status: "done", finishedUnseen: false })]),
+    });
+    const statusTablist2 = collectElements(withoutUnseen, (el) => el.type === "View" && el.props?.accessibilityLabel === "Status")[0];
+    const chips2 = collectElements(statusTablist2, (el) => el.type === Chip);
+    expect(chips2.map((c) => c.props?.label)).not.toContain("Finished");
+  });
 });

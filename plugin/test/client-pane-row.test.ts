@@ -411,3 +411,53 @@ describe("PaneRow Pressable pressed state", () => {
     expect(flattenStyle(nonNavStyleFn({ pressed: true })).opacity).toBeUndefined();
   });
 });
+
+describe("PaneRow finished-unseen indicator", () => {
+  it("renders mux-unseen-dot immediately before the title and shows Finished in wide line 2 when idle/done and unseen", async () => {
+    for (const status of ["idle", "done"] as const) {
+      const { tree, styles, toneColor } = await renderPaneRow({
+        item: makeItem({ status, finishedUnseen: true }),
+        compact: false,
+      });
+      const dots = collectElements(tree, (el) => el.props?.testID === "mux-unseen-dot");
+      expect(dots).toHaveLength(1);
+      expect(dots[0]!.props?.accessibilityElementsHidden).toBe(true);
+      expect(dots[0]!.props?.importantForAccessibility).toBe("no");
+      expect(flattenStyle(dots[0]!.props?.style)).toMatchObject({
+        width: 8,
+        height: 8,
+        backgroundColor: toneColor(THEME, "success"),
+        flexShrink: 0,
+      });
+
+      const titleRow = collectElements(
+        tree,
+        (el) => el.type === "View" && el.props?.style === styles.row && Array.isArray(el.props?.children) && collectElements(el, (c) => c.props?.testID === "mux-unseen-dot").length === 1,
+      )[0];
+      expect(titleRow).toBeDefined();
+      const visibleChildren = (titleRow!.props!.children as unknown[]).filter(Boolean) as ElementNode[];
+      expect(visibleChildren[0]!.props?.testID).toBe("mux-unseen-dot");
+      expect(visibleChildren[1]!.type).toBe("Text");
+      expect(textContent(visibleChildren[1])).toBe("Fix mobile layout");
+
+      const metaRow = findMetaRow(tree, styles);
+      const texts = collectElements(metaRow, (el) => el.type === "Text");
+      expect(textContent(texts[0])).toBe("Finished · very-long-tab-name");
+    }
+  });
+
+  it("omits mux-unseen-dot when seen, working, blocked, unknown, or plain", async () => {
+    const cases: Array<Partial<OverviewAgent>> = [
+      { status: "idle", finishedUnseen: false },
+      { status: "done", finishedUnseen: false },
+      { status: "working", finishedUnseen: true },
+      { status: "blocked", finishedUnseen: true },
+      { status: "unknown", finishedUnseen: true },
+      { status: "idle", plain: true, finishedUnseen: true, kind: null, harness: null, provider: null, program: "zsh", isShell: true },
+    ];
+    for (const extra of cases) {
+      const { tree } = await renderPaneRow({ item: makeItem(extra), compact: false });
+      expect(collectElements(tree, (el) => el.props?.testID === "mux-unseen-dot")).toEqual([]);
+    }
+  });
+});

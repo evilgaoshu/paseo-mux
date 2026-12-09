@@ -142,6 +142,8 @@ export const overviewAgentSchema = z.object({
     ttlSec: z.number().int().positive(),
     ttlKnown: z.boolean(),
   }).nullable().default(null),
+  /** True when the agent finished a turn while the user was not viewing this pane or its chat. */
+  finishedUnseen: z.boolean().default(false),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 
@@ -476,3 +478,20 @@ export const muxQuotaRefreshAgyRpc = defineRpc({
 
 /** Legacy single-harness quota refresh RPC aliases exported neutrally for server registration. */
 export const legacyQuotaRefreshRpcs = [muxQuotaRefreshAgyRpc] as const;
+
+/**
+ * Mark a pane or its bound Paseo chat as seen (clearing `finishedUnseen`), and optionally maintain an
+ * active-viewer lease while the user is viewing that chat so completions during active viewing are not marked unseen.
+ */
+export const muxPaneSeenRpc = defineRpc({
+  name: "mux.pane.seen",
+  input: z.object({
+    terminalId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+    viewing: z.boolean().optional(),
+    viewerId: z.string().min(1).max(64).optional(),
+  }),
+  output: z.object({
+    cleared: z.boolean(),
+  }),
+});

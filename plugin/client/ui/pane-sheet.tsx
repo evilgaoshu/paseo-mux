@@ -15,6 +15,7 @@ import {
   duplicateChatsToArchive,
   errorMessage,
   freshDuplicatesToArchive,
+  isFinishedUnseen,
   remoteHostOf,
   PASEO_MUX_INSTALL_COMMAND,
   isLocalPiAgent,
@@ -25,7 +26,7 @@ import {
 } from "../helpers.js";
 import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useCopyText, useInstallCompanion, useOpenAgent, useOpenTerminal } from "./hooks.js";
+import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenTerminal } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
@@ -73,9 +74,11 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
 
   const ready = useRpc(muxChatReadyRpc);
   const restartRpc = useRpc(muxAgentRestartRpc);
+  const markPaneSeen = useMarkPaneSeen();
   const restart = useMutation({
     mutationFn: () => restartRpc({ terminalId: agent.terminalId, paneId: agent.paneId }),
     onSuccess: async () => {
+      markPaneSeen({ terminalId: agent.terminalId });
       toast.show("Restarted; input is enabled", { variant: "success" });
       onChanged();
       // The old chat stays read-only (it was frozen): open a fresh one on the same conversation and archive the old one.
@@ -122,7 +125,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
   const piCompanion = isLocalPiAgent(agent) ? companion : null;
   const busy = link.isPending || terminal.isPending || restart.isPending || archive.isPending || installCompanion.isPending;
   const summary = [
-    agent.plain ? plainState(agent) : statusLabel(agent.status),
+    agent.plain ? plainState(agent) : isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status),
     agent.harness,
     backendLabel(backendOf(agent)),
     remoteMachine ? `on ${remoteMachine}` : null,

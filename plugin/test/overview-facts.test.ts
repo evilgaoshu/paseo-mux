@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { muxOverviewRpc } from "../shared/rpc.js";
+import { muxOverviewRpc, muxPaneSeenRpc } from "../shared/rpc.js";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { FakeBackend } from "./fake-backend.js";
 
 let fake: FakeBackend;
@@ -27,11 +28,14 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
     ...overrides,
   });
   stops.push(stop);
-  const overview = async (paseo: unknown = noChats) => {
-    const result = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo }));
+  const overview = async (paseo: unknown = noChats, input: { noAutoStart?: boolean } = {}) => {
+    const result = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!(input, { paseo }));
     return result;
   };
-  return { overview, stop };
+  const paneSeen = async (input: { terminalId?: string; agentId?: string; viewing?: boolean; viewerId?: string }, paseo: unknown = noChats) => {
+    return muxPaneSeenRpc.output.parse(await handlers.get("mux.pane.seen")!(input, { paseo }));
+  };
+  return { overview, paneSeen, stop };
 }
 const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
 
@@ -244,5 +248,170 @@ describe("overview facts", () => {
     const again = Date.now();
     await overview();
     expect(Date.now() - again).toBeLessThan(500);
+  });
+});
+
+describe("overview finishedUnseen integration", () => {
+  const boundChat = (agentId: string, terminalId: string, sessionPath: string, extra: object = {}) => ({
+    agent: {
+      id: agentId,
+      provider: "mux-pi",
+      title: "Chat",
+      cwd: "/a",
+      updatedAt: "2026-11-12T12:00:00.000Z",
+      lastUserMessageAt: "2026-11-12T12:00:00.000Z",
+      archivedAt: null,
+      persistence: {
+        sessionId: `plugin:${JSON.stringify({
+          version: 1,
+          data: {
+            harness: "pi",
+            terminalId,
+            agentName: null,
+            cwd: "/a",
+            sessionRef: { kind: "path", value: sessionPath },
+            submittedMessages: {},
+          },
+        })}`,
+      },
+      ...extra,
+    },
+  });
+
+  const paseoWith = (entries: object[]) => ({
+    agents: {
+      list: async () => ({ entries, pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }),
+    },
+  });
+
+  it("sets finishedUnseen on working -> idle, clears via mux.pane.seen, and keeps plain panes false", async () => {
+    const sessionPath = await writeSession("unseen-1.jsonl", [header]);
+    seed([pane("p1"), pane("p2")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);
+    fake.reply("pane.process_info", {
+      type: "pane_process_info",
+      process_info: { pane_id: "p2", shell_pid: 100, foreground_process_group_id: 100, tty: "ttys1", foreground_processes: [{ pid: 100, name: "zsh" }] },
+    });
+    const { overview, paneSeen } = setup();
+
+    // First sight while working: not unseen.
+    expect(agents(await overview())[0]).toMatchObject({ paneId: "p1", status: "working", finishedUnseen: false });
+
+    // Transitions to idle: marked finishedUnseen; plain pane stays false.
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    const rows = agents(await overview());
+    expect(rows[0]).toMatchObject({ paneId: "p1", status: "idle", finishedUnseen: true });
+    expect(rows[1]).toMatchObject({ paneId: "p2", plain: true, finishedUnseen: false });
+
+    // One-shot clear by terminalId.
+    expect(await paneSeen({ terminalId: "t-p1" })).toEqual({ cleared: true });
+    expect(await paneSeen({ terminalId: "t-p1" })).toEqual({ cleared: false });
+    expect(agents(await overview())[0]).toMatchObject({ paneId: "p1", finishedUnseen: false });
+  });
+
+  it("clears via mux.pane.seen by agentId and suppresses completion while viewing lease is active", async () => {
+    const sessionPath = await writeSession("unseen-2.jsonl", [header]);
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);
+    const paseo = paseoWith([boundChat("chat-1", "t-p1", sessionPath)]);
+    let clock = Date.parse("2026-11-12T12:00:00.000Z");
+    const { overview, paneSeen } = setup({ now: () => clock });
+
+    // Working -> idle sets finishedUnseen.
+    await overview(paseo);
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview(paseo))[0]).toMatchObject({ paseoAgentId: "chat-1", finishedUnseen: true });
+
+    // Active viewing by agentId clears unseen and holds a viewing lease.
+    expect(await paneSeen({ agentId: "chat-1", viewing: true, viewerId: "desktop" }, paseo)).toEqual({ cleared: true });
+    expect(agents(await overview(paseo))[0]).toMatchObject({ finishedUnseen: false });
+
+    // Next turn completes while actively viewing -> suppressed (remains false).
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })] });
+    await overview(paseo);
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview(paseo))[0]).toMatchObject({ finishedUnseen: false });
+
+    // Stop viewing -> subsequent turn completion marks finishedUnseen again.
+    expect(await paneSeen({ agentId: "chat-1", viewing: false, viewerId: "desktop" }, paseo)).toEqual({ cleared: false });
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })] });
+    await overview(paseo);
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview(paseo))[0]).toMatchObject({ finishedUnseen: true });
+  });
+
+  it("clears finishedUnseen when a bound chat transitions requiresAttention true -> false", async () => {
+    const sessionPath = await writeSession("unseen-3.jsonl", [header]);
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);
+    const { overview } = setup();
+
+    // Turn finishes with requiresAttention: true.
+    await overview(paseoWith([boundChat("chat-1", "t-p1", sessionPath, { requiresAttention: false })]));
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview(paseoWith([boundChat("chat-1", "t-p1", sessionPath, { requiresAttention: true })])))[0]).toMatchObject({
+      finishedUnseen: true,
+    });
+
+    // Paseo clears requiresAttention (true -> false) when the user opens the chat -> clears finishedUnseen.
+    expect(agents(await overview(paseoWith([boundChat("chat-1", "t-p1", sessionPath, { requiresAttention: false })])))[0]).toMatchObject({
+      finishedUnseen: false,
+    });
+  });
+
+  it("prunes vanished panes from the FinishedUnseenStore on overview", async () => {
+    const sessionPath = await writeSession("unseen-4.jsonl", [header]);
+    const store = new FinishedUnseenStore();
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);
+    const { overview } = setup({ finishedUnseen: store });
+
+    await overview();
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview())[0]).toMatchObject({ finishedUnseen: true });
+    expect(store.listEntries()).toHaveLength(1);
+
+    // Pane disappears from backend -> pruned on next overview.
+    seed([], []);
+    await overview();
+    expect(store.listEntries()).toHaveLength(0);
+  });
+
+  it("does not falsely mark finishedUnseen after leaving an actively viewed chat whose turn finished", async () => {
+    const sessionPath = await writeSession("unseen-5.jsonl", [
+      header,
+      { type: "message", id: "a1", parentId: null, timestamp: "2026-11-12T10:00:00.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-x" } },
+    ]);
+    const store = new FinishedUnseenStore();
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle", completion_seq: 5 })]);
+    const paseo = paseoWith([boundChat("chat-1", "t-p1", sessionPath)]);
+    const { overview, paneSeen } = setup({ finishedUnseen: store });
+
+    // Initial overview records T0 and completion_seq 5.
+    expect(agents(await overview(paseo))[0]).toMatchObject({ finishedUnseen: false });
+
+    // User views the chat, turn completes while viewing (transcript advances to T1 and completion_seq to 6).
+    await paneSeen({ agentId: "chat-1", viewing: true, viewerId: "desktop" }, paseo);
+    store.markTurnCompleted("t-p1", { kind: "path", value: sessionPath }, "chat-1");
+    await appendFile(
+      sessionPath,
+      line({ type: "message", id: "a2", parentId: "a1", timestamp: "2026-11-12T10:05:00.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-x" } }) + "\n",
+    );
+    fake.reply("agent.list", {
+      type: "agent_list",
+      agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle", completion_seq: 6 })],
+    });
+
+    // User leaves chat and returns to overview -> MUST stay finishedUnseen: false.
+    await paneSeen({ agentId: "chat-1", viewing: false, viewerId: "desktop" }, paseo);
+    expect(agents(await overview(paseo))[0]).toMatchObject({ finishedUnseen: false });
+  });
+
+  it("emits finishedUnseen: false for unknown status even on noAutoStart read-only overview", async () => {
+    const sessionPath = await writeSession("unseen-6.jsonl", [header]);
+    const store = new FinishedUnseenStore();
+    store.markTurnCompleted("t-p1", { kind: "path", value: sessionPath });
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "unknown" })]);
+    const { overview } = setup({ finishedUnseen: store });
+    expect(agents(await overview(noChats, { noAutoStart: true }))[0]).toMatchObject({
+      status: "unknown",
+      finishedUnseen: false,
+    });
   });
 });
