@@ -136,9 +136,11 @@ export class LiveSession {
       try {
         handle = await session.deps.subscribe([
           { type: "pane.agent_status_changed", pane_id: paneId },
-          { type: "pane.updated", pane_id: paneId },
+          // Lifecycle events stay unscoped at the hub: a terminal can reappear under a new pane id (backend restart,
+          // renumbering), and only shouldHandlePaneEvent can match it by terminal identity. It drops foreign panes.
+          { type: "pane.updated" },
           { type: "pane.moved" },
-          { type: "pane.agent_detected", pane_id: paneId },
+          { type: "pane.agent_detected" },
         ], { signal: controller.signal });
         if (controller.signal.aborted || epoch !== this.streamEpoch) return;
         for await (const event of handle) {

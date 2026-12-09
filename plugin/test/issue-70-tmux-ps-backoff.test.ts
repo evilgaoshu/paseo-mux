@@ -468,4 +468,59 @@ describe("createTmuxObserver adaptive idle backoff (#70 item 3)", () => {
     sub.close();
     await pump;
   });
+
+  it("local activity resets idle backoff and cuts a backed-off sleep down to pollMs", async () => {
+    vi.useFakeTimers();
+
+    const pollTimes: number[] = [];
+    const snap: TmuxObserverSnapshot = {
+      panes: [makePane({ agent_status: "idle", title: "idle-1" })],
+      agents: [makeAgent({ agent_status: "idle", title: "idle-1" })],
+    };
+    const listeners = new Set<() => void>();
+    const sub = createTmuxObserver(
+      {
+        snapshotState: async () => {
+          pollTimes.push(Date.now());
+          return snap;
+        },
+      },
+      {
+        pollMs: DEFAULT_TMUX_POLL_MS,
+        maxPollMs: DEFAULT_TMUX_MAX_POLL_MS,
+        onActivity: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+    );
+    const pump = (async () => {
+      for await (const _ of sub) { /* drain */ }
+    })();
+
+    // Back off to the 6000ms cap: initial poll + 4 idle polls at 1500 + one at 3000.
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(pollTimes).toHaveLength(6);
+    const sleepStart = Date.now();
+
+    // 500ms into the 6000ms sleep Paseo sends input: the next poll lands 1500ms later, not 5500ms later.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listeners.size).toBe(1);
+    for (const listener of listeners) listener();
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(pollTimes).toHaveLength(6);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pollTimes).toHaveLength(7);
+    expect(pollTimes[6]! - sleepStart).toBe(2000);
+
+    // The streak restarted too: the following idle polls are back at the 1500ms base.
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pollTimes).toHaveLength(8);
+
+    sub.close();
+    await pump;
+    expect(listeners.size).toBe(0);
+  });
 });

@@ -24,6 +24,12 @@ export interface TmuxObserverOptions {
   pollMs?: number;
   /** Upper bound (ms) for idle backoff; defaults to `DEFAULT_TMUX_MAX_POLL_MS` (or `4 * pollMs` when `pollMs` is custom). */
   maxPollMs?: number;
+  /**
+   * Registers a listener fired on local activity (Paseo writing to tmux: prompts, keys, launches). The observer drops
+   * idle backoff back to `pollMs` and shortens a backed-off sleep, so the reaction to our own input is never delayed
+   * by the idle interval. Returns an unregister function.
+   */
+  onActivity?: (listener: () => void) => () => void;
 }
 
 interface PaneFingerprint {
@@ -71,12 +77,34 @@ export function createTmuxObserver(
 
   let closed = false;
   let sleepTimer: NodeJS.Timeout | undefined;
+  let sleepDeadline = 0;
   let wakeSleep: (() => void) | undefined;
   let activePollController: AbortController | null = null;
+  let unchangedStreak = 0;
+  let currentPollMs = pollMs;
+
+  const resetBackoff = () => {
+    unchangedStreak = 0;
+    currentPollMs = pollMs;
+  };
+
+  const onActivity = () => {
+    if (closed) return;
+    resetBackoff();
+    // A sleep armed with a backed-off interval is cut down to at most `pollMs` from now.
+    const done = wakeSleep;
+    if (!sleepTimer || !done || sleepDeadline - Date.now() <= pollMs) return;
+    clearTimeout(sleepTimer);
+    sleepDeadline = Date.now() + pollMs;
+    sleepTimer = setTimeout(done, pollMs);
+    sleepTimer.unref?.();
+  };
+  const unregisterActivity = options.onActivity?.(onActivity);
 
   const close = () => {
     if (closed) return;
     closed = true;
+    unregisterActivity?.();
     signal?.removeEventListener("abort", close);
     activePollController?.abort();
     activePollController = null;
@@ -105,6 +133,7 @@ export function createTmuxObserver(
         resolve();
       };
       wakeSleep = done;
+      sleepDeadline = Date.now() + ms;
       sleepTimer = setTimeout(done, ms);
       sleepTimer.unref?.();
     });
@@ -113,8 +142,6 @@ export function createTmuxObserver(
   async function* run(): AsyncGenerator<SubscriptionEventEnvelope> {
     let connected = false;
     let previous = new Map<string, PaneFingerprint>();
-    let unchangedStreak = 0;
-    let currentPollMs = pollMs;
 
     try {
       while (!closed) {
@@ -127,8 +154,7 @@ export function createTmuxObserver(
           const wasConnected = connected;
           if (!connected) {
             connected = true;
-            unchangedStreak = 0;
-            currentPollMs = pollMs;
+            resetBackoff();
             yield { event: "observer.connected", data: undefined };
             if (closed) return;
           }
@@ -225,8 +251,7 @@ export function createTmuxObserver(
             snap.agents.some((a) => a.agent_status === "working" || a.agent_status === "blocked" || a.launch_pending) ||
             snap.panes.some((p) => p.agent_status === "working" || p.agent_status === "blocked");
           if (!wasConnected || events.length > 0 || hasActiveAgent) {
-            unchangedStreak = 0;
-            currentPollMs = pollMs;
+            resetBackoff();
           } else {
             unchangedStreak++;
             if (unchangedStreak >= IDLE_BACKOFF_STREAK) {
@@ -242,8 +267,7 @@ export function createTmuxObserver(
           }
         } catch (error) {
           if (closed) return;
-          unchangedStreak = 0;
-          currentPollMs = pollMs;
+          resetBackoff();
           if (connected) {
             connected = false;
             const reason = error instanceof Error ? error.message : String(error);
