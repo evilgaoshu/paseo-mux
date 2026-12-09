@@ -1,14 +1,17 @@
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
+import { listPaneTargets } from "../server/backend/targets.js";
 import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
-import { createRexClient } from "../server/rex/client.js";
+import { createRexClient, type RexChildProcess } from "../server/rex/client.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient, TMUX_FIELD_SEP as SEP } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -30,6 +33,24 @@ afterEach(async () => {
     await fn();
   }
 });
+
+class FakeRexChild extends EventEmitter implements RexChildProcess {
+  readonly stdout = new PassThrough();
+  killed = false;
+
+  pushEvent(obj: unknown): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  kill(): boolean {
+    if (!this.killed) {
+      this.killed = true;
+      this.stdout.end();
+      this.emit("exit", 0, "SIGTERM");
+    }
+    return true;
+  }
+}
 
 function controlledSubscription() {
   const queue: SubscriptionEventEnvelope[] = [];
@@ -122,7 +143,7 @@ function openTrackedSession(options: { agent?: AgentInfo; remoteIdentity?: boole
   const baseAdapter = makeFakeAdapter();
   const adapter = { ...baseAdapter, submitPrompt, configure, readConfig, interrupt };
 
-  const listAgents = vi.fn(async (_signal?: AbortSignal, _terminalId?: string, _cached?: boolean) => [{ ...agent }]);
+  const listAgents = vi.fn(async (_signal?: AbortSignal, _terminalId?: string) => [{ ...agent }]);
   const requestSpy = vi.fn(async (method: string, params?: Record<string, unknown>) => {
     if (method === "pane.process_info") {
       return {
@@ -173,7 +194,7 @@ function openTrackedSession(options: { agent?: AgentInfo; remoteIdentity?: boole
   return { session, agent, events, stream, subscribedDescriptors, listAgents, requestSpy, submitPrompt, configure, interrupt };
 }
 
-describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse", () => {
+describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validation", () => {
   it("scopes pane.updated and pane.agent_detected to pane_id and ignores foreign-pane lifecycle events in onEvent", async () => {
     vi.useFakeTimers();
     const { session, agent, stream, subscribedDescriptors, listAgents, requestSpy } = openTrackedSession();
@@ -219,26 +240,28 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
     expect(validateSpy).toHaveBeenCalledTimes(0);
     expect(listAgents).toHaveBeenCalledTimes(0);
 
-    // Own-pane pane.updated (nested `data.pane.pane_id` shape from real backends) DOES wake reconcile.
+    // Own-pane pane.updated (nested `data.pane.pane_id` shape from real backends) DOES wake live reconcile.
     stream.push({
       event: "pane.updated",
       data: { type: "pane_updated", pane: { pane_id: "pane-1", terminal_id: "term-1", title: "new title" } },
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(validateSpy).toHaveBeenCalledTimes(1);
-    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1", true);
+    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1");
 
-    // Own-pane pane.agent_detected wakes reconcile.
+    // Own-pane pane.agent_detected wakes live reconcile.
     await vi.advanceTimersByTimeAsync(300);
     validateSpy.mockClear();
+    listAgents.mockClear();
     stream.push({
       event: "pane.agent_detected",
       data: { type: "pane_agent_detected", pane_id: "pane-1", agent: "fake", released: false },
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(validateSpy).toHaveBeenCalledTimes(1);
+    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1");
 
-    // pane.moved referencing our old_pane_id or terminal_id wakes with fresh (uncached) validation.
+    // pane.moved referencing our old_pane_id or terminal_id wakes with live validation.
     await vi.advanceTimersByTimeAsync(300);
     validateSpy.mockClear();
     listAgents.mockClear();
@@ -250,7 +273,7 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(validateSpy).toHaveBeenCalledTimes(1);
-    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1", undefined);
+    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1");
     expect(requestSpy).toHaveBeenCalledWith(
       "pane.process_info",
       { pane_id: "pane-9" },
@@ -258,90 +281,83 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
     );
     expect(session.state.paneId).toBe("pane-9");
 
-    // Payload-less pane.moved still triggers defensive fresh re-resolve.
+    // Payload-less pane.moved still triggers defensive live re-resolve.
     await vi.advanceTimersByTimeAsync(300);
     validateSpy.mockClear();
     listAgents.mockClear();
     stream.push({ event: "pane.moved", data: undefined });
     await vi.advanceTimersByTimeAsync(0);
     expect(validateSpy).toHaveBeenCalledTimes(1);
-    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1", undefined);
+    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1");
   });
 
-  it("reuses short-TTL cache on steady-state reconcile while keeping open/prompt/interrupt/configure/reconnect/resync strictly live", async () => {
+  it("routine validateAgent always queries live agent.list, pane.process_info, and pane.process_identity (never cached)", async () => {
     vi.useFakeTimers();
     const { session, agent, stream, listAgents, requestSpy } = openTrackedSession({ remoteIdentity: true });
 
-    // 1. open() validates strictly live (cached omitted).
-    await session.open(sessionConfig, "skip");
-    expect(listAgents).toHaveBeenNthCalledWith(1, expect.any(AbortSignal), "term-1", undefined);
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_info",
-      { pane_id: "pane-1" },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_identity",
-      { pane_id: "pane-1" },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    const assertLiveValidationCalls = () => {
+      expect(listAgents).toHaveBeenCalled();
+      for (const call of listAgents.mock.calls) {
+        expect(call).toEqual([expect.any(AbortSignal), "term-1"]);
+      }
+      const processInfoCalls = requestSpy.mock.calls.filter(([method]) => method === "pane.process_info");
+      const processIdentityCalls = requestSpy.mock.calls.filter(([method]) => method === "pane.process_identity");
+      expect(processInfoCalls.length).toBeGreaterThan(0);
+      expect(processIdentityCalls.length).toBeGreaterThan(0);
+      for (const [, params] of [...processInfoCalls, ...processIdentityCalls]) {
+        expect(params).toEqual({ pane_id: "pane-1" });
+        expect(params).not.toHaveProperty("cached");
+      }
+    };
 
-    // 2. Steady-state reconcile() passes cached: true to listAgents, pane.process_info, and pane.process_identity.
+    // 1. open() validates strictly live.
+    await session.open(sessionConfig, "skip");
+    assertLiveValidationCalls();
+
+    // 2. Steady-state routine reconcile() also validates strictly live (never cached).
     listAgents.mockClear();
     requestSpy.mockClear();
     await session.live.reconcile();
-    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1", true);
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_info",
-      { pane_id: "pane-1", cached: true },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_identity",
-      { pane_id: "pane-1", cached: true },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    assertLiveValidationCalls();
 
-    // 3. observer.connected and observer.resync force fresh (uncached) validation.
+    // 3. Pushed pane events (status change, agent_detected, updated) validate strictly live.
+    for (const pushed of [
+      { event: "pane.agent_status_changed", data: { pane_id: "pane-1", agent_status: "working" } },
+      { event: "pane.agent_detected", data: { type: "pane_agent_detected", pane_id: "pane-1", agent: "fake", released: false } },
+      { event: "pane.updated", data: { type: "pane_updated", pane: { pane_id: "pane-1", terminal_id: "term-1" } } },
+    ] as const) {
+      await vi.advanceTimersByTimeAsync(300);
+      listAgents.mockClear();
+      requestSpy.mockClear();
+      stream.push(pushed);
+      await vi.advanceTimersByTimeAsync(0);
+      assertLiveValidationCalls();
+    }
+
+    // 4. observer.connected, observer.resync, and disconnected fallback retry validate strictly live.
     for (const ev of ["observer.connected", "observer.resync"] as const) {
       listAgents.mockClear();
       requestSpy.mockClear();
       stream.push({ event: ev, data: undefined });
       await vi.advanceTimersByTimeAsync(0);
-      expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1", undefined);
-      expect(requestSpy).toHaveBeenCalledWith(
-        "pane.process_info",
-        { pane_id: "pane-1" },
-        expect.objectContaining({ signal: expect.any(AbortSignal) }),
-      );
+      assertLiveValidationCalls();
     }
 
-    // 4. Disconnected fallback retry forces fresh validation.
     stream.push({ event: "observer.disconnected", data: { reason: "socket closed" } });
     await vi.advanceTimersByTimeAsync(0);
     expect(session.state.connected).toBe(false);
     listAgents.mockClear();
     requestSpy.mockClear();
     await session.live.reconcile();
-    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1", undefined);
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_info",
-      { pane_id: "pane-1" },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    assertLiveValidationCalls();
     expect(session.state.connected).toBe(true);
 
-    // 5. configure(), prompt(), and interrupt() ALWAYS validate live (cached omitted).
+    // 5. configure(), prompt(), and interrupt() validate strictly live.
     agent.agent_status = "idle";
     listAgents.mockClear();
     requestSpy.mockClear();
     await session.configure("req-cfg", { model: "fake/m2" });
-    expect(listAgents).toHaveBeenCalledWith(expect.any(AbortSignal), "term-1", undefined);
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_info",
-      { pane_id: "pane-1" },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    assertLiveValidationCalls();
 
     listAgents.mockClear();
     requestSpy.mockClear();
@@ -350,22 +366,361 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
       delivery: "auto",
       input: { type: "message", content: [{ type: "text", text: "hi" }] },
     });
-    expect(listAgents.mock.calls[0]).toEqual([expect.any(AbortSignal), "term-1", undefined]);
-    expect(requestSpy).toHaveBeenCalledWith(
-      "pane.process_info",
-      { pane_id: "pane-1" },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    assertLiveValidationCalls();
 
     listAgents.mockClear();
     requestSpy.mockClear();
     await session.interrupt("req-int");
-    expect(listAgents).toHaveBeenCalledWith(expect.any(AbortSignal), "term-1", undefined);
+    assertLiveValidationCalls();
   });
 
-  it("TmuxClient: cached targeted agent.list reuses TTL snapshot and foreign pane.updated does not wake subscriber", async () => {
+  it("pushed status and agent_detected events observe idle immediately when herdr-core snapshot cache is still warm with working", async () => {
+    let hcClock = 20_000;
+    let hcStatus: "working" | "idle" = "working";
+    let hcTurn = 1;
+    let hcListCalls = 0;
+    const hcDir = await mkdtemp(join(tmpdir(), "hc-issue70-stale-"));
+    const hcSockPath = join(hcDir, "hc.sock");
+    const hcSockets = new Set<Socket>();
+    const hcServer = createServer((sock) => {
+      hcSockets.add(sock);
+      sock.on("close", () => hcSockets.delete(sock));
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("error", () => {});
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const req = JSON.parse(line) as { id: number; method: string };
+          const term = {
+            address: "t1",
+            pid: 100,
+            cwd: "/repo",
+            title: "fake",
+            state: "live",
+            turn: hcTurn,
+            labels: { "herdr.space": "default", "herdr.tab": "1" },
+            foreground: { pid: 101, name: "claude", argv: ["claude"], cwd: "/repo" },
+            status: { app: "claude-code", state: hcStatus },
+          };
+          if (req.method === "hello") {
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { generation: 1, version: "0.1.23" } }) + "\n");
+          } else if (req.method === "terminal.list") {
+            hcListCalls++;
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { terminals: [term] } }) + "\n");
+          } else if (req.method === "terminal.get") {
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: term }) + "\n");
+          } else if (req.method === "doc.get") {
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { value: { spaces: [] } } }) + "\n");
+          } else {
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\n");
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => hcServer.listen(hcSockPath, resolve));
+    cleanups.push(async () => {
+      for (const s of hcSockets) s.destroy();
+      await new Promise<void>((resolve) => hcServer.close(() => resolve()));
+      await rm(hcDir, { recursive: true, force: true });
+    });
+
+    const hcClient = createHerdrCoreClient({
+      socketPath: hcSockPath,
+      now: () => hcClock,
+      snapshotCacheTtlMs: 1200,
+      resolveTty: async () => "/dev/pts/1",
+      readProcessInstanceId: async (pid) => `${pid}@start`,
+      home: tmpdir(),
+    });
+    cleanups.push(() => hcClient.dispose());
+
+    const stream = controlledSubscription();
+    const baseAdapter = makeFakeAdapter(undefined, {
+      id: "claude",
+      binding: "pane",
+      turnEvidence: "status",
+      paneReader: () => "hi",
+    });
+    const adapter = {
+      ...baseAdapter,
+      isOccupant: (proc: PaneProcessInfo) => proc.foreground_processes.some((p) => p.name === "claude"),
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}@start` }),
+    };
+
+    const request = hcClient.request.bind(hcClient);
+    const initialAgents = await listPaneTargets(request);
+    expect(initialAgents).toHaveLength(1);
+    expect(initialAgents[0]!.agent_status).toBe("working");
+
+    const session = new MuxHarnessSession("s-hc-status", bindingOf(initialAgents[0]!, adapter), {
+      adapter,
+      listAgents: (signal, terminalId) => listPaneTargets(request, { signal, ...(terminalId ? { terminalId } : {}) }),
+      request,
+      capabilities: (paneId) => hcClient.capabilities(paneId),
+      subscribe: async () => stream.subscription,
+      emit: () => {},
+    });
+    cleanups.push(() => session.close());
+
+    await session.open(sessionConfig, "skip");
+    await session.live.reconcile();
+    expect(session.state.status).toBe("working");
+
+    // Warm the overview snapshot cache with `working`, then advance clock well inside the 1.2s TTL.
+    await hcClient.request("agent.list", {});
+    hcClock += 200;
+    const callsBeforeIdleEvent = hcListCalls;
+
+    // Backend transitions from working -> idle while the snapshot cache STILL holds `working`.
+    hcStatus = "idle";
+    hcTurn = 2;
+
+    // Overview cache itself still serves stale `working` within TTL (simulating a backend cache not refreshed by push).
+    const cachedOverview = await hcClient.request("agent.list", {});
+    expect(cachedOverview.agents[0]!.agent_status).toBe("working");
+    expect(hcListCalls).toBe(callsBeforeIdleEvent);
+
+    // Pushed `pane.agent_status_changed` MUST observe live `idle` immediately without waiting for TTL or 30s fallback.
+    stream.push({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "hc:t1", agent_status: "idle" },
+    });
+    await vi.waitFor(() => expect(session.state.status).toBe("idle"));
+    expect(hcListCalls).toBeGreaterThan(callsBeforeIdleEvent);
+
+    // Repeat the same warm-cache check for `pane.agent_detected`.
+    hcStatus = "working";
+    hcTurn = 3;
+    await session.live.reconcile();
+    expect(session.state.status).toBe("working");
+
+    // Cache is now warm with `working`; transition back to `idle` within the 1.2s TTL.
+    hcClock += 200;
+    hcStatus = "idle";
+    hcTurn = 4;
+    expect((await hcClient.request("agent.list", {})).agents[0]!.agent_status).toBe("working");
+
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    stream.push({
+      event: "pane.agent_detected",
+      data: { type: "pane_agent_detected", pane_id: "hc:t1", agent: "claude", released: false },
+    });
+    await vi.waitFor(() => expect(session.state.status).toBe("idle"));
+  });
+
+  it("RexClient: pushed local block_event within localCacheTtlMs immediately emits idle instead of reading stale working cache", async () => {
+    let rexStatus: "working" | "done" = "working";
+    const spawned: FakeRexChild[] = [];
+
+    const client = createRexClient({
+      includeRemoteHosts: false,
+      localCacheTtlMs: 1500,
+      debounceMs: 0,
+      home: tmpdir(),
+      hookStateDir: join(tmpdir(), "nonexistent-rex-push-70"),
+      spawnRex: () => {
+        const child = new FakeRexChild();
+        spawned.push(child);
+        return child;
+      },
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w1",
+                  label: "main",
+                  focused_block_id: "block:b1",
+                  layers: [{ blocks: [{ block_id: "block:b1", creator_name: "com.superlogical.terminal", label: "claude" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://localhost/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ state: rexStatus, app: "claude-code" }] }), stderr: "" };
+          }
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 300, name: "bash" },
+                foreground: { pid: 301, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    cleanups.push(() => client.dispose());
+
+    // Warm the local overview snapshot cache with `working` (1.5s TTL).
+    const warmed = await client.request("agent.list", {});
+    expect(warmed.agents[0]!.agent_status).toBe("working");
+
+    const sub = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:block:b1" }]);
+    cleanups.push(() => sub.close());
+    const iter = sub[Symbol.asyncIterator]();
+    expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+    expect(spawned).toHaveLength(1);
+
+    // Transition to done/idle well inside the 1.5s local cache TTL and push a Rex block_event.
+    rexStatus = "done";
+    spawned[0]!.pushEvent({ type: "block_event", block_id: "block:b1" });
+
+    const next = await iter.next();
+    expect(next.value).toMatchObject({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "rex:block:b1", agent_status: "done" },
+    });
+  });
+
+  it("RexClient + validateAgent: warm stale sessionRef never falsely freezes after restart, and process replacement within TTL freezes immediately", async () => {
+    let liveSessionId = "session-old";
+    let livePid = 301;
+
+    const rexClient = createRexClient({
+      includeRemoteHosts: false,
+      localCacheTtlMs: 60_000,
+      home: tmpdir(),
+      hookStateDir: join(tmpdir(), "nonexistent-rex-identity-70"),
+      readProcessInstanceId: async (pid) => `${pid}@instance`,
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w1",
+                  label: "main",
+                  focused_block_id: "block:b1",
+                  layers: [{ blocks: [{ block_id: "block:b1", creator_name: "com.superlogical.terminal", label: "claude" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://localhost/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ state: "done", app: "claude-code" }] }), stderr: "" };
+          }
+          if (method === "program_resume_records") {
+            return {
+              stdout: JSON.stringify({ records: [{ argv: ["claude", "--resume", liveSessionId] }] }),
+              stderr: "",
+            };
+          }
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 300, name: "bash" },
+                foreground: {
+                  pid: livePid,
+                  name: "claude",
+                  argv0: "claude",
+                  argv: ["claude", "--resume", liveSessionId],
+                  cwd: "/repo",
+                },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    cleanups.push(() => rexClient.dispose());
+
+    // 1. Warm the overview snapshot cache while the pane holds the OLD pre-restart session & PID.
+    const staleOverview = await rexClient.request("agent.list", {});
+    expect(staleOverview.agents[0]!.agent_session?.value).toBe("session-old");
+
+    // 2. Agent restarts with a NEW sessionRef and PID while the overview cache STILL holds `session-old` / pid 301.
+    liveSessionId = "session-new";
+    livePid = 302;
+    expect((await rexClient.request("agent.list", {})).agents[0]!.agent_session?.value).toBe("session-old");
+
+    const request = rexClient.request.bind(rexClient);
+    const liveAgents = await listPaneTargets(request, { terminalId: "rex:block:b1" });
+    expect(liveAgents[0]!.agent_session?.value).toBe("session-new");
+
+    const baseAdapter = makeFakeAdapter(undefined, { id: "claude", binding: "native-ref" });
+    const adapter = {
+      ...baseAdapter,
+      isOccupant: (proc: PaneProcessInfo) => proc.foreground_processes.some((p) => p.name === "claude"),
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}@instance` }),
+    };
+
+    const stream = controlledSubscription();
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-rex-id", bindingOf(liveAgents[0]!, adapter), {
+      adapter,
+      listAgents: (signal, terminalId) => listPaneTargets(request, { signal, ...(terminalId ? { terminalId } : {}) }),
+      request,
+      capabilities: (paneId) => rexClient.capabilities(paneId),
+      subscribe: async () => stream.subscription,
+      emit: (ev) => events.push(ev),
+    });
+    cleanups.push(() => session.close());
+
+    await session.open(sessionConfig, "skip");
+    // Routine reconcile while overview cache STILL holds `session-old` / pid 301 MUST stay active (no false freeze!).
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.binding.occupant?.pid).toBe(302);
+    expect(session.state.binding.sessionRef?.value).toBe("session-new");
+
+    // 3. Same-harness process replacement within cache TTL (same sessionRef, new PID) MUST freeze immediately
+    // via live `pane.process_info` / `pane.process_identity`, even when the overview cache still holds the old PID.
+    (rexClient as unknown as { invalidateHostCache(host: string | null): void }).invalidateHostCache(null);
+    const rewarmed = await rexClient.request("agent.list", {});
+    expect(rewarmed.agents[0]!.agent_session?.value).toBe("session-new");
+    expect((await rexClient.request("pane.process_info", { pane_id: "rex:block:b1", cached: true })).process_info.foreground_process_group_id).toBe(302);
+
+    livePid = 999;
+    // Overview cache still serves the pre-replacement PID 302.
+    expect((await rexClient.request("pane.process_info", { pane_id: "rex:block:b1", cached: true })).process_info.foreground_process_group_id).toBe(302);
+
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("readonly");
+    expect(
+      events.some(
+        (ev) =>
+          ev.type === "session.notice" &&
+          ev.notice.title === "The bound agent was replaced",
+      ),
+    ).toBe(true);
+  });
+
+  it("TmuxClient: untargeted overview reuses TTL snapshot, targeted agent.list stays live, and foreign pane.updated does not wake subscriber", async () => {
     let clock = 10_000;
     let listPanesCalls = 0;
+    let pane1Screen = "Working... (esc to interrupt)\n";
     let pane2Title = "spinner-1";
 
     const client = createTmuxClient({
@@ -384,7 +739,10 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
             stderr: "",
           };
         }
-        if (args[0] === "capture-pane") return { stdout: "Ready\n", stderr: "" };
+        if (args[0] === "capture-pane") {
+          const target = args[args.indexOf("-t") + 1];
+          return { stdout: target === "%1" ? pane1Screen : "Ready\n", stderr: "" };
+        }
         return { stdout: "", stderr: "" };
       },
       inspectProcess: async (seed): Promise<PaneProcessInfo> => ({
@@ -402,23 +760,20 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
     // Populate snapshot cache.
     const initial = await client.request("agent.list", {});
     expect(initial.agents).toHaveLength(2);
+    expect(initial.agents.find((a) => a.terminal_id === "tmux:%1")?.agent_status).toBe("working");
     expect(listPanesCalls).toBe(1);
 
-    // Targeted read-path agent.list with cached: true reuses the fresh snapshot (0 extra list-panes).
+    // Untargeted overview read reuses the warm TTL snapshot.
     clock += 400;
-    const cachedTargeted = await client.request("agent.list", { terminal_id: "tmux:%1", cached: true });
-    expect(cachedTargeted.agents.map((a) => a.terminal_id)).toEqual(["tmux:%1", "tmux:%2"]);
+    pane1Screen = "❯ \n";
+    const overviewHit = await client.request("agent.list", {});
+    expect(overviewHit.agents.find((a) => a.terminal_id === "tmux:%1")?.agent_status).toBe("working");
     expect(listPanesCalls).toBe(1);
 
-    // Warm cache missing a newly started terminal_id falls through to live lookup instead of returning a stale miss.
-    const staleMiss = await client.request("agent.list", { terminal_id: "tmux:%99", cached: true });
-    expect(staleMiss.agents.map((a) => a.terminal_id)).toEqual(["tmux:%1", "tmux:%2"]);
-    expect(listPanesCalls).toBe(2);
-
-    // Targeted live agent.list (cached omitted) still forces a fresh snapshot.
+    // Targeted validation read (`terminal_id`) ALWAYS bypasses cache and observes live idle immediately within TTL.
     const liveTargeted = await client.request("agent.list", { terminal_id: "tmux:%1" });
-    expect(liveTargeted.agents).toHaveLength(2);
-    expect(listPanesCalls).toBe(3);
+    expect(liveTargeted.agents.find((a) => a.terminal_id === "tmux:%1")?.agent_status).toBe("idle");
+    expect(listPanesCalls).toBe(2);
 
     // Scoped subscription for pane %1 receives observer.connected, never foreign pane %2's pane.updated flicker.
     const sub = client.subscribe([
@@ -455,189 +810,8 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
     expect(race.kind).toBe("timeout");
   });
 
-  it("HerdrCoreClient & RexClient: cached targeted agent.list reuses fresh snapshot while live bypasses cache", async () => {
-    // 1. HerdrCoreClient
-    let hcClock = 20_000;
-    let hcListCalls = 0;
-    const hcDir = await mkdtemp(join(tmpdir(), "hc-issue70-"));
-    const hcSockPath = join(hcDir, "hc.sock");
-    const hcSockets = new Set<Socket>();
-    const hcServer = createServer((sock) => {
-      hcSockets.add(sock);
-      sock.on("close", () => hcSockets.delete(sock));
-      let buf = "";
-      sock.setEncoding("utf8");
-      sock.on("error", () => {});
-      sock.on("data", (chunk: string) => {
-        buf += chunk;
-        let nl: number;
-        while ((nl = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          const req = JSON.parse(line) as { id: number; method: string };
-          if (req.method === "hello") {
-            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { generation: 1, version: "0.1.23" } }) + "\n");
-          } else if (req.method === "terminal.list") {
-            hcListCalls++;
-            sock.write(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: req.id,
-                result: {
-                  terminals: [
-                    {
-                      address: "t1",
-                      pid: 100,
-                      cwd: "/repo",
-                      title: "claude",
-                      state: "live",
-                      labels: { "herdr.space": "default", "herdr.tab": "1" },
-                      foreground: { pid: 101, name: "claude", argv: ["claude"], cwd: "/repo" },
-                      status: { app: "claude-code", state: "idle" },
-                    },
-                  ],
-                },
-              }) + "\n",
-            );
-          } else if (req.method === "doc.get") {
-            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { value: { spaces: [] } } }) + "\n");
-          } else {
-            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\n");
-          }
-        }
-      });
-    });
-    await new Promise<void>((resolve) => hcServer.listen(hcSockPath, resolve));
-    cleanups.push(async () => {
-      for (const s of hcSockets) s.destroy();
-      await new Promise<void>((resolve) => hcServer.close(() => resolve()));
-      await rm(hcDir, { recursive: true, force: true });
-    });
-
-    const hcClient = createHerdrCoreClient({
-      socketPath: hcSockPath,
-      now: () => hcClock,
-      snapshotCacheTtlMs: 1200,
-      resolveTty: async () => "/dev/pts/1",
-      home: tmpdir(),
-    });
-    cleanups.push(() => hcClient.dispose());
-
-    await hcClient.request("agent.list", {});
-    expect(hcListCalls).toBe(1);
-
-    hcClock += 500;
-    const hcCached = await hcClient.request("agent.list", { terminal_id: "hc:t1", cached: true });
-    expect(hcCached.agents.map((a) => a.terminal_id)).toEqual(["hc:t1"]);
-    expect(hcListCalls).toBe(1);
-
-    // Warm cache missing a newly started terminal_id falls through to live lookup instead of returning a stale miss.
-    await hcClient.request("agent.list", { terminal_id: "hc:t-new", cached: true });
-    expect(hcListCalls).toBe(2);
-
-    await hcClient.request("agent.list", { terminal_id: "hc:t1" });
-    expect(hcListCalls).toBe(3);
-
-    // 2. RexClient — realistic CLI responses (`ls`, `window ls`, `block ls`, `block call`)
-    let rexBlockIds = ["block:b1"];
-    let rexLsCalls = 0;
-    let rexBlockCallCount = 0;
-    const rexClient = createRexClient({
-      includeRemoteHosts: false,
-      localCacheTtlMs: 1500,
-      home: tmpdir(),
-      hookStateDir: join(tmpdir(), "nonexistent-rex-hooks-70"),
-      execRex: async (args) => {
-        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
-        const cmd = rest[0];
-        if (cmd === "ls") {
-          rexLsCalls++;
-          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }), stderr: "" };
-        }
-        if (cmd === "window" && rest[1] === "ls") {
-          return {
-            stdout: JSON.stringify({
-              revision: 1,
-              session_id: "session:s1",
-              label: "dev",
-              active_window_id: "window:w1",
-              windows: [{ window_id: "window:w1", label: "main", focused_block_id: "block:b1" }],
-            }),
-            stderr: "",
-          };
-        }
-        if (cmd === "block" && rest[1] === "ls") {
-          return {
-            stdout: JSON.stringify({
-              blocks: rexBlockIds.map((id) => ({
-                block_id: id,
-                window_id: "window:w1",
-                creator_name: "com.superlogical.terminal",
-                label: "claude",
-                placement: "placed",
-              })),
-            }),
-            stderr: "",
-          };
-        }
-        if (cmd === "block" && rest[1] === "call") {
-          rexBlockCallCount++;
-          const bIdx = rest.indexOf("-b");
-          const blockId = rest[bIdx + 1]!;
-          const method = rest[bIdx + 2]!;
-          if (method === "pwd") return { stdout: JSON.stringify("file://localhost/repo"), stderr: "" };
-          if (method === "title") return { stdout: JSON.stringify({ title: blockId }), stderr: "" };
-          if (method === "program_status") {
-            return { stdout: JSON.stringify({ records: [{ state: "done", app: "claude-code" }] }), stderr: "" };
-          }
-          if (method === "program_resume_records") {
-            return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
-          if (method === "process") {
-            return {
-              stdout: JSON.stringify({
-                child: { pid: 300, name: "bash" },
-                foreground: { pid: 301, name: "claude", argv0: "claude", cwd: "/repo" },
-              }),
-              stderr: "",
-            };
-          }
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-    cleanups.push(() => rexClient.dispose());
-
-    const warmed = await rexClient.request("agent.list", {});
-    expect(warmed.agents.map((a) => a.terminal_id)).toEqual(["rex:block:b1"]);
-    const lsAfterWarm = rexLsCalls;
-    const callsAfterWarm = rexBlockCallCount;
-    expect(lsAfterWarm).toBe(1);
-    expect(callsAfterWarm).toBeGreaterThan(0);
-
-    // Targeted read-path agent.list with cached: true reuses the fresh local host snapshot when terminal_id is present.
-    const rexCached = await rexClient.request("agent.list", { terminal_id: "rex:block:b1", cached: true });
-    expect(rexCached.agents.map((a) => a.terminal_id)).toEqual(["rex:block:b1"]);
-    expect(rexLsCalls).toBe(lsAfterWarm);
-    expect(rexBlockCallCount).toBe(callsAfterWarm);
-
-    // Warm cache missing a newly started Rex block falls through to liveAgentsFor instead of returning stale list.
-    rexBlockIds = ["block:b1", "block:b2"];
-    const rexNewBlock = await rexClient.request("agent.list", { terminal_id: "rex:block:b2", cached: true });
-    expect(rexNewBlock.agents.map((a) => a.terminal_id)).toEqual(["rex:block:b2"]);
-    expect(rexLsCalls).toBeGreaterThan(lsAfterWarm);
-
-    // Targeted live agent.list (cached omitted) bypasses the cache and queries live.
-    const lsBeforeLive = rexLsCalls;
-    const rexLive = await rexClient.request("agent.list", { terminal_id: "rex:block:b1" });
-    expect(rexLive.agents.map((a) => a.terminal_id)).toEqual(["rex:block:b1"]);
-    expect(rexLsCalls).toBeGreaterThan(lsBeforeLive);
-  });
-
-  it("RexClient: remote outage cached empty snapshot still throws via liveAgentsFor on cached targeted agent.list", async () => {
+  it("RexClient: targeted remote agent.list always throws on remote outage via strict liveAgentsFor", async () => {
     let remoteDown = false;
-    let remoteCalls = 0;
 
     const client = createRexClient({
       includeRemoteHosts: true,
@@ -654,11 +828,8 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
         }
         const isRemote = rest[0] === "-S" && rest[1] === "devbox";
         const sub = isRemote ? rest.slice(2) : rest;
-        if (isRemote) {
-          remoteCalls++;
-          if (remoteDown) {
-            throw Object.assign(new Error("ssh connection refused"), { code: 255 });
-          }
+        if (isRemote && remoteDown) {
+          throw Object.assign(new Error("ssh connection refused"), { code: 255 });
         }
         if (sub[0] === "ls") {
           if (!isRemote) return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
@@ -720,21 +891,15 @@ describe("Issue #70 Item 1: cross-pane wakeups & read-path snapshot cache reuse"
     const initial = await client.request("agent.list", {});
     expect(initial.agents.map((a) => a.terminal_id)).toEqual(["rex:devbox/block:rb1"]);
 
-    // Healthy cached targeted read hits remote host cache without extra SSH calls.
-    const callsBeforeHit = remoteCalls;
-    const cachedHit = await client.request("agent.list", { terminal_id: "rex:devbox/block:rb1", cached: true });
-    expect(cachedHit.agents.map((a) => a.terminal_id)).toEqual(["rex:devbox/block:rb1"]);
-    expect(remoteCalls).toBe(callsBeforeHit);
-
     // Simulate persistent remote outage so `startRemoteHostFetch` records failure count / empty snapshot in `hostSnapshots`.
     remoteDown = true;
     for (let i = 0; i < 3; i++) {
       await (client as unknown as { startRemoteHostFetch(host: string): Promise<unknown> }).startRemoteHostFetch("devbox");
     }
 
-    // Even with cached: true, a failing remote host MUST fall through to strict liveAgentsFor and throw (disconnect, never freeze).
+    // Targeted agent.list MUST query strict liveAgentsFor and throw (disconnect, never freeze).
     await expect(
-      client.request("agent.list", { terminal_id: "rex:devbox/block:rb1", cached: true }),
+      client.request("agent.list", { terminal_id: "rex:devbox/block:rb1" }),
     ).rejects.toThrow(/ssh connection refused/i);
   });
 });

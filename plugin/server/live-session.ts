@@ -48,9 +48,7 @@ export class LiveSession {
   private queue: Promise<void> = Promise.resolve();
   /** The one reconcile that is queued behind the running work and has not started yet. */
   private queuedReconcile: Promise<void> | null = null;
-  private queuedFresh = false;
   private notifyTimer: NodeJS.Timeout | undefined;
-  private notifyFresh = false;
   private lastNotifyAt = 0;
   /** Status-evidence mode: one reconcile timer armed for the tracker's next deadline. */
   private deadlineTimer: NodeJS.Timeout | undefined;
@@ -108,8 +106,6 @@ export class LiveSession {
     this.timer = undefined;
     clearTimeout(this.notifyTimer);
     this.notifyTimer = undefined;
-    this.notifyFresh = false;
-    this.queuedFresh = false;
     clearTimeout(this.deadlineTimer);
     this.deadlineTimer = undefined;
     clearTimeout(this.connectivityNoticeTimer);
@@ -200,14 +196,13 @@ export class LiveSession {
     // Even a valid socket acknowledgement is not a validated native session. A resync marker means notifications were
     // dropped locally (see the client's queue bounds): one fresh snapshot recovers whatever they carried.
     if (event.event === "observer.connected" || event.event === "observer.resync") {
-      await this.reconcile({ fresh: true });
+      await this.reconcile();
       return;
     }
     if (!this.shouldHandlePaneEvent(event, subscribedPane)) return;
     // Lifecycle events are deliberately re-resolved by terminal identity. Never
     // mutate our native ref from a global event for another pane.
-    const isMove = event.event === "pane.moved" || event.event === "pane_moved";
-    this.notify(isMove ? { fresh: true } : undefined);
+    this.notify();
   }
 
   /**
@@ -250,19 +245,15 @@ export class LiveSession {
   readTranscript(): Promise<void> { return this.serialize(() => this.doReadTranscript()); }
 
   /** Ask for a refresh without waiting for it; bursts are spaced by NOTIFY_MIN_INTERVAL_MS. */
-  private notify(options: { fresh?: boolean } = {}): void {
-    if (!this.running) return;
-    if (options.fresh) this.notifyFresh = true;
-    if (this.notifyTimer) return;
+  private notify(): void {
+    if (!this.running || this.notifyTimer) return;
     const now = Date.now();
     const wait = Math.min(NOTIFY_MIN_INTERVAL_MS, this.lastNotifyAt + NOTIFY_MIN_INTERVAL_MS - now);
     const run = () => {
       this.notifyTimer = undefined;
-      const fresh = this.notifyFresh;
-      this.notifyFresh = false;
       if (!this.running) return;
       this.lastNotifyAt = Date.now();
-      void this.reconcile(fresh ? { fresh: true } : undefined);
+      void this.reconcile();
     };
     if (wait <= 0) run();
     else this.notifyTimer = setTimeout(run, wait);
@@ -272,19 +263,16 @@ export class LiveSession {
    * At most one reconcile waits behind the running work. It reads the state when it starts, so a caller that joins it
    * observes state at least as new as its own call: the latest state wins and a burst never grows the queue.
    */
-  reconcile(options: { fresh?: boolean } = {}): Promise<void> {
-    if (options.fresh) this.queuedFresh = true;
+  reconcile(): Promise<void> {
     if (this.queuedReconcile) return this.queuedReconcile;
     const next = this.serialize(async () => {
-      const fresh = this.queuedFresh;
-      this.queuedFresh = false;
       this.queuedReconcile = null;
       const session = this.session;
       if (session.isAborted || session.state.outcome !== "active") return;
       const generation = session.state.generation;
       const wasConnected = session.state.connected;
       try {
-        const agent = await session.validateAgent(false, undefined, { cached: wasConnected && !fresh });
+        const agent = await session.validateAgent();
         if (!agent || !session.current(generation)) return;
         const state = session.state;
         if (this.statusEvidence) {
