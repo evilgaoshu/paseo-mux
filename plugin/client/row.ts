@@ -1,10 +1,10 @@
 import type { FlatAgent } from "./view.js";
 import { agentSpeech, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
-import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, type CacheState } from "./time.js";
+import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, TICK_SLOW_MS, tickIntervalMs, type CacheState } from "./time.js";
 
 /**
- * The strings one agent row shows, built from plain values so the row component can be memoised on them: the screen's
- * tick re-renders every row, and only a row whose text actually changed repaints.
+ * The strings one agent row shows, built from plain values for `PaneRowMeta` (the row's leaf clock): only visible rows
+ * with live time/cache facts tick, leaving `WorkspaceSection` and `PaneRow` memoised across ticks.
  */
 export interface RowTexts {
   /** Line 2: where the agent is (and its folder when that adds something). */
@@ -60,6 +60,28 @@ function compactTimeFact(
   if (started) return `started ${narrow ? stripAgo(started) : started}`;
   if (cache) return cache;
   return "";
+}
+
+/**
+ * Tick interval for one visible non-expanded row's leaf clock, or null when nothing on its line 2 changes over time
+ * (plain terminals without timestamps, degraded/read-only rows, static cache states, or agents with no times).
+ * Uses 1 Hz only while the row is actively displaying a cache countdown under two minutes.
+ */
+export function rowTickIntervalMs(agent: FlatAgent["agent"], nowMs: number, compact = false): number | null {
+  const degraded = agent.inputMode === "degraded";
+  const readOnly = !degraded && agent.inputReady === false;
+  if (degraded || readOnly) return null;
+  const state = classifyCache(agent.cache, agent.status, nowMs);
+  const cache = cacheText(state, compact);
+  if (isCacheAlert(state, agent.status) && cache) return tickIntervalMs([state]);
+  if (agoText(agent.lastActivityAt, nowMs) !== null) return TICK_SLOW_MS;
+  if (!agent.plain && stateDurationText(agent.stateChangedAt, agent.stateChangedExact, nowMs) !== null) return TICK_SLOW_MS;
+  if (agoText(agent.sessionStartedAt, nowMs, false) !== null) return TICK_SLOW_MS;
+  if (cache !== null) {
+    if (state.kind === "warm" || state.kind === "cooling") return tickIntervalMs([state]);
+    if (state.kind === "cold" && !compact) return TICK_SLOW_MS;
+  }
+  return null;
 }
 
 export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { compact: boolean; grouped: boolean; expanded?: boolean }): RowTexts {

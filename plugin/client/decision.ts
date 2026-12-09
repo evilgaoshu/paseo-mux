@@ -34,7 +34,7 @@ export function decisionPresentation(outcome: DecisionRowData["outcome"]): Decis
     case "withdrawn":
       return { tone: "warning", glyph: "!" };
     case "chat":
-      return { tone: "muted", glyph: "↩" };
+      return { tone: "muted", glyph: "↩\uFE0E" };
   }
 }
 

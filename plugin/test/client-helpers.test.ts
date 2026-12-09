@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, degradedInputNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, degradedInputNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
-  it("labels and tones statuses", () => {
+  it("labels, tones, and text-selector glyphs for statuses", () => {
     expect(statusLabel("blocked")).toBe("Blocked");
     expect(statusTone("working")).toBe("accent");
     expect(statusTone("unknown")).toBe("muted");
+    expect(statusGlyph("working")).toBe("▶\uFE0E");
   });
   it("resolves harness badge specs and skips plain terminals", () => {
     expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: "mux-generic" })).toBeNull();
