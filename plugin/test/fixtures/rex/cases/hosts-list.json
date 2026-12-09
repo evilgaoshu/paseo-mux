@@ -1,0 +1,56 @@
+{
+  "id": "hosts-list",
+  "category": "discovery",
+  "mutating": false,
+  "description": "Remote Rex host discovery (`rex --autostart=false hosts list --json`)",
+  "argv": [
+    "--autostart=false",
+    "hosts",
+    "list",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"home\": {\n    \"label\": \"\",\n    \"endpoint\": \"unix://<HOME>/Library/Application%20Support/rex/server.sock\",\n    \"this_machine\": true,\n    \"reached\": true\n  },\n  \"hosts\": [\n    {\n      \"host\": {\n        \"endpoints\": [\n          \"ssh://fixture-host-1.example\"\n        ],\n        \"icon\": \"globe\",\n        \"id\": \"host:fixture-1\",\n        \"label\": \"fixture-host-1.example\",\n        \"updated_at\": \"<TIMESTAMP>\"\n      },\n      \"from\": \"home\",\n      \"held\": false\n    },\n    {\n      \"host\": {\n        \"endpoints\": [\n          \"ssh://fixture-host-2.example\"\n        ],\n        \"icon\": \"globe\",\n        \"id\": \"host:fixture-2\",\n        \"label\": \"fixture-host-2.example\",\n        \"updated_at\": \"<TIMESTAMP>\"\n      },\n      \"from\": \"home\",\n      \"held\": false\n    }\n  ],\n  \"warnings\": []\n}\n",
+  "stderr": "",
+  "parsed": {
+    "home": {
+      "label": "",
+      "endpoint": "unix://<HOME>/Library/Application%20Support/rex/server.sock",
+      "this_machine": true,
+      "reached": true
+    },
+    "hosts": [
+      {
+        "host": {
+          "endpoints": [
+            "ssh://fixture-host-1.example"
+          ],
+          "icon": "globe",
+          "id": "host:fixture-1",
+          "label": "fixture-host-1.example",
+          "updated_at": "<TIMESTAMP>"
+        },
+        "from": "home",
+        "held": false
+      },
+      {
+        "host": {
+          "endpoints": [
+            "ssh://fixture-host-2.example"
+          ],
+          "icon": "globe",
+          "id": "host:fixture-2",
+          "label": "fixture-host-2.example",
+          "updated_at": "<TIMESTAMP>"
+        },
+        "from": "home",
+        "held": false
+      }
+    ],
+    "warnings": []
+  }
+}

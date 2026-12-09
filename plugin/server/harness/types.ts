@@ -299,6 +299,17 @@ export interface LaunchSpec {
   readonly kind: string;
   args(config: ProviderSessionConfig): string[];
 }
+
+/** Fixed allowlisted CLI version probe declared by a harness adapter for `mux.diagnostics`. */
+export interface CliVersionProbeSpec {
+  /** Executable name or absolute path. */
+  readonly command: string;
+  /** Primary version arguments (e.g. `["--version"]`). */
+  readonly args: readonly string[];
+  /** Optional fallback argument vectors tried only when `args` yields no version. */
+  readonly fallbackArgs?: readonly (readonly string[])[];
+}
+
 export interface HarnessAdapter {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
@@ -319,6 +330,8 @@ export interface HarnessAdapter {
   readonly muxIntegration: string | null;
   /** Launch description; absent = import/bind only. */
   readonly launch?: LaunchSpec;
+  /** Optional: allowlisted CLI version probe surfaced in `mux.diagnostics`. */
+  readonly cliVersion?: CliVersionProbeSpec;
   /** How sessions bind to their agent: a native session ref, or the pane itself. */
   readonly binding: BindingMode;
   /** When `agent_session` arrives for a `native-ref` binding; defaults to `"immediate"`. */

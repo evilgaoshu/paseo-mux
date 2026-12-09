@@ -1,6 +1,6 @@
 import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
-import { diffTimeline, hashItem } from "./timeline.js";
+import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 
@@ -136,7 +136,11 @@ export class LiveSession {
       try {
         handle = await session.deps.subscribe([
           { type: "pane.agent_status_changed", pane_id: paneId },
-          { type: "pane.updated" }, { type: "pane.moved" }, { type: "pane.agent_detected" },
+          // Lifecycle events stay unscoped at the hub: a terminal can reappear under a new pane id (backend restart,
+          // renumbering), and only shouldHandlePaneEvent can match it by terminal identity. It drops foreign panes.
+          { type: "pane.updated" },
+          { type: "pane.moved" },
+          { type: "pane.agent_detected" },
         ], { signal: controller.signal });
         if (controller.signal.aborted || epoch !== this.streamEpoch) return;
         for await (const event of handle) {
@@ -193,15 +197,46 @@ export class LiveSession {
     }
     // Even a valid socket acknowledgement is not a validated native session. A resync marker means notifications were
     // dropped locally (see the client's queue bounds): one fresh snapshot recovers whatever they carried.
-    if (event.event === "observer.connected" || event.event === "observer.resync") { await this.reconcile(); return; }
-    const data = event.data as Record<string, unknown> | undefined;
-    if (event.event === "pane.agent_status_changed" || event.event === "pane_agent_status_changed") {
-      const paneId = typeof data?.pane_id === "string" ? data.pane_id : subscribedPane;
-      if (paneId !== this.session.state.paneId) return;
+    if (event.event === "observer.connected" || event.event === "observer.resync") {
+      await this.reconcile();
+      return;
     }
+    if (!this.shouldHandlePaneEvent(event, subscribedPane)) return;
     // Lifecycle events are deliberately re-resolved by terminal identity. Never
     // mutate our native ref from a global event for another pane.
     this.notify();
+  }
+
+  /**
+   * Drop pane lifecycle events that explicitly belong to another pane/terminal so one noisy pane cannot wake every
+   * open session on the same backend. Events without any pane or terminal id (e.g. a bare `pane.moved`) still trigger
+   * a full re-resolve defensively.
+   */
+  private shouldHandlePaneEvent(event: SubscriptionEventEnvelope, subscribedPane: string): boolean {
+    const data = event.data && typeof event.data === "object"
+      ? (event.data as Record<string, unknown>)
+      : undefined;
+    const ownPaneId = this.session.state.paneId;
+    if (event.event === "pane.agent_status_changed" || event.event === "pane_agent_status_changed") {
+      const paneId = typeof data?.pane_id === "string" ? data.pane_id : subscribedPane;
+      return paneId === ownPaneId;
+    }
+    const paneObj = data?.pane && typeof data.pane === "object"
+      ? (data.pane as Record<string, unknown>)
+      : undefined;
+    const paneIds: string[] = [];
+    for (const candidate of [data?.pane_id, paneObj?.pane_id, data?.old_pane_id, data?.previous_pane_id]) {
+      if (typeof candidate === "string" && candidate.length > 0) paneIds.push(candidate);
+    }
+    const terminalIds: string[] = [];
+    for (const candidate of [data?.terminal_id, paneObj?.terminal_id]) {
+      if (typeof candidate === "string" && candidate.length > 0) terminalIds.push(candidate);
+    }
+    const ownTerminalId = this.session.state.binding.terminalId;
+    if (ownTerminalId && terminalIds.includes(ownTerminalId)) return true;
+    if (paneIds.length > 0) return ownPaneId !== null && paneIds.includes(ownPaneId);
+    if (terminalIds.length > 0) return false;
+    return true;
   }
 
   private serialize(work: () => Promise<void>): Promise<void> {
@@ -552,8 +587,11 @@ export class LiveSession {
       state.tracker.observeStatus(state.status);
     }
     const sampledScreen = snapshot.screen;
-    const rows = diffTimeline(snapshot, state.timeline, state.binding.submittedMessages)
-      .filter((row) => row.item.id !== sampledScreen?.itemId);
+    const updatedEntries: Array<{ id: string; entry: TimelineEntry }> = [];
+    const rows = diffTimeline(snapshot, state.timeline, state.binding.submittedMessages, {
+      excludeId: sampledScreen?.itemId,
+      onEntry: (id, entry) => { updatedEntries.push({ id, entry }); },
+    });
     if (sampledScreen?.fresh && this.screenTurn && !state.tracker.activeTurn) {
       const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
       if (screen) {
@@ -561,15 +599,13 @@ export class LiveSession {
         this.screenTurn = null;
       }
     }
-    const nextTimeline = new Map(state.timeline);
-    const rawById = new Map(snapshot.items.map((item) => [item.id, item]));
     for (const row of rows) {
       session.emit({ type: "timeline.item", sessionId: session.sessionId, item: row.item, timestamp: row.timestamp });
-      const raw = rawById.get(row.item.id);
-      if (raw) nextTimeline.set(raw.id, hashItem(raw));
+    }
+    for (const { id, entry } of updatedEntries) {
+      state.timeline.set(id, entry);
     }
     if (rows.length > 0) state.tracker.noteConversationActivity();
-    state.timeline = nextTimeline;
     state.snapshot = snapshot;
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;
     this.lastTelemetrySnapshot = snapshot;

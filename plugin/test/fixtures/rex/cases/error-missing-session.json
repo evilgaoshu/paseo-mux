@@ -1,0 +1,22 @@
+{
+  "id": "error-missing-session",
+  "category": "error",
+  "mutating": false,
+  "description": "Error response when listing windows for a nonexistent session",
+  "argv": [
+    "--autostart=false",
+    "window",
+    "ls",
+    "-s",
+    "session:pmx-fixture-nonexistent",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 3,
+  "signal": null,
+  "stdout": "",
+  "stderr": "Error: session target \"session:pmx-fixture-nonexistent\" not found: \"session:pmx-fixture-nonexistent\" is not a valid session ID\n",
+  "parsed": null
+}

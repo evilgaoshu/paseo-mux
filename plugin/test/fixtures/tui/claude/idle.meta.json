@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "idle",
+  "description": "Idle startup prompt in a pre-trusted isolated temp folder (isolated CLAUDE_CONFIG_DIR, no API calls)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.332 (Claude Code)",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--bare"
+  ],
+  "capturedAt": "2026-12-09T01:40:35.119Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "1534629b31881095836021fd4fee105c53b987eb5e36c1629f7d01e47e097b37"
+}

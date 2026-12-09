@@ -1,0 +1,64 @@
+{
+  "id": "window-ls",
+  "category": "discovery",
+  "mutating": false,
+  "description": "Window and embedded layer/block listing (`rex --autostart=false window ls -s <session> --json`)",
+  "argv": [
+    "--autostart=false",
+    "window",
+    "ls",
+    "-s",
+    "session:fixture-s1",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"revision\": 1,\n  \"session_id\": \"session:fixture-s1\",\n  \"label\": \"pmx-fixture-session\",\n  \"active_window_id\": \"window:fixture-w1\",\n  \"windows\": [\n    {\n      \"window_id\": \"window:fixture-w1\",\n      \"label\": \"Window fixture1\",\n      \"focused_block_id\": \"block:fixture-b1\",\n      \"layers\": [\n        {\n          \"layer_id\": \"layer:fixture-l1\",\n          \"kind\": \"tiled\",\n          \"bounds\": [\n            0,\n            0,\n            1,\n            1\n          ],\n          \"layout\": {\n            \"rect\": [\n              0,\n              0,\n              1,\n              1\n            ],\n            \"block_id\": \"block:fixture-b1\"\n          },\n          \"blocks\": [\n            {\n              \"block_id\": \"block:fixture-b1\",\n              \"label\": \"shell\",\n              \"creator_name\": \"com.superlogical.terminal\",\n              \"flavor\": \"com.superlogical.terminal.shell\",\n              \"host_id\": \"00000000-0000-0000-0000-000000000001\"\n            }\n          ]\n        }\n      ]\n    }\n  ]\n}\n",
+  "stderr": "",
+  "parsed": {
+    "revision": 1,
+    "session_id": "session:fixture-s1",
+    "label": "pmx-fixture-session",
+    "active_window_id": "window:fixture-w1",
+    "windows": [
+      {
+        "window_id": "window:fixture-w1",
+        "label": "Window fixture1",
+        "focused_block_id": "block:fixture-b1",
+        "layers": [
+          {
+            "layer_id": "layer:fixture-l1",
+            "kind": "tiled",
+            "bounds": [
+              0,
+              0,
+              1,
+              1
+            ],
+            "layout": {
+              "rect": [
+                0,
+                0,
+                1,
+                1
+              ],
+              "block_id": "block:fixture-b1"
+            },
+            "blocks": [
+              {
+                "block_id": "block:fixture-b1",
+                "label": "shell",
+                "creator_name": "com.superlogical.terminal",
+                "flavor": "com.superlogical.terminal.shell",
+                "host_id": "00000000-0000-0000-0000-000000000001"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

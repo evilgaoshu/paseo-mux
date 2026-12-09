@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text } from "react-native";
 import { useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
 import {
@@ -16,7 +16,8 @@ import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../sha
 import { muxSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
 import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner } from "./helpers.js";
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
-import { paletteFor } from "./ui/styles.js";
+import { Banner, Button } from "./ui/primitives.js";
+import { paletteFor, useStyles } from "./ui/styles.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
@@ -87,12 +88,19 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
  * The Pi input companion's state, with the one action that fixes it. Installing is always this explicit press (or the
  * same button on the Mux screen); the plugin never installs it by itself.
  */
-function PiCompanion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
+function PiCompanion({ theme, compact }: { theme: PluginSurfaceProps["theme"]; compact: boolean }) {
   const fetchStatus = useRpc(muxCompanionRpc);
   const status = useQuery({ queryKey: PI_COMPANION_QUERY_KEY, queryFn: () => fetchStatus({ action: "status" }) });
   const install = useInstallCompanion();
+  const styles = useStyles(theme, compact);
   const palette = paletteFor(theme);
   const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  const isForeign = status.data?.state === "foreign";
+  const confirmingReplace = isForeign && confirmReplace;
+  useEffect(() => {
+    if (!isForeign) setConfirmReplace(false);
+  }, [isForeign]);
   const where = status.data?.path ? ` (${status.data.path})` : "";
   const reload = "Afterwards, run /reload in Pi agents or restart them.";
   const busy = install.isPending ? "Installing…" : null;
@@ -111,7 +119,22 @@ function PiCompanion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
       row = <SettingsAction label="Outdated" hint={`Update replaces the file${where} with this plugin's version. ${reload}`} actionLabel={busy ?? "Update"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
       break;
     case "foreign":
-      row = <SettingsAction label="Another file is in its place" hint={`A file that isn't this plugin's companion is there${where}. Inspect it first: Replace overwrites it.`} actionLabel={busy ?? "Replace"} disabled={install.isPending} onPress={() => install.mutate("replace")} />;
+      row = (
+        <SettingsRow
+          label="Another file is in its place"
+          hint={`A file that isn't this plugin's companion is there${where}. Inspect it first: Replace overwrites it.`}
+        >
+          {!confirmingReplace ? (
+            <Button
+              kind="destructive"
+              label={install.isPending ? "Replacing…" : "Replace"}
+              disabled={install.isPending}
+              onPress={() => setConfirmReplace(true)}
+              styles={styles}
+            />
+          ) : null}
+        </SettingsRow>
+      );
       break;
     case "unknown":
       row = <SettingsRow label="Couldn't check" hint="See Troubleshooting for help." />;
@@ -120,6 +143,37 @@ function PiCompanion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
   return (
     <SettingsSection title="Pi input companion">
       <SettingsCard>{row}</SettingsCard>
+      {confirmingReplace ? (
+        <Banner
+          tone="danger"
+          title="Replace existing file?"
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button
+                kind="destructive"
+                label={install.isPending ? "Replacing…" : "Replace"}
+                disabled={install.isPending}
+                onPress={() => {
+                  if (install.isPending) return;
+                  install.mutate("replace", { onSuccess: () => setConfirmReplace(false) });
+                }}
+                styles={styles}
+              />
+              <Button
+                kind="outline"
+                label="Cancel"
+                disabled={install.isPending}
+                onPress={() => setConfirmReplace(false)}
+                styles={styles}
+              />
+            </>
+          )}
+        >
+          {`This overwrites the existing file${where} with this plugin's Pi input companion. Any custom contents in that file will be lost.`}
+        </Banner>
+      ) : null}
       {install.error ? <Text accessibilityRole="alert" style={danger}>{errorMessage(install.error)}</Text> : null}
     </SettingsSection>
   );
@@ -139,7 +193,7 @@ const HARNESS_TOGGLES: readonly { key: HarnessSettingKey; label: string; hint: s
   { key: "enablePi", label: "Pi", hint: "Off: no new Pi discovery, import or launch. Open chats keep working." },
 ];
 
-function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSurfaceProps["theme"] }) {
+function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme: PluginSurfaceProps["theme"]; compact: boolean }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(() => ({
     herdrCoreSocket: settings.values.herdrCoreSocketPath,
@@ -234,13 +288,13 @@ function MuxSettingsForm({ settings, theme }: { settings: Ready; theme: PluginSu
           ))}
         </SettingsCard>
       </SettingsSection>
-      {settings.values.enablePi ? <PiCompanion theme={theme} /> : null}
+      {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
       <CopyDiagnostics theme={theme} />
     </>
   );
 }
 
-export function MuxSettings({ theme }: PluginSurfaceProps) {
+export function MuxSettings({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(muxSettings);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   if (settings.status === "loading") return <Text style={fg}>Loading settings…</Text>;
@@ -254,5 +308,5 @@ export function MuxSettings({ theme }: PluginSurfaceProps) {
         ) : null}
       </SettingsSection>
     );
-  return <MuxSettingsForm settings={settings} theme={theme} />;
+  return <MuxSettingsForm settings={settings} theme={theme} compact={layout?.compact ?? false} />;
 }

@@ -17,7 +17,7 @@ beforeEach(async () => { fake = await FakeBackend.create(); dir = await mkdtemp(
 afterEach(async () => { await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
 const TOP_KEYS = ["agents", "backend", "companion", "counts", "piEnabled", "pluginVersion"];
-const RPC_TOP_KEYS = ["agents", "backend", "companion", "companions", "counts", "enabledHarnesses", "paseoUsageGuard", "piEnabled", "pluginVersion"];
+const RPC_TOP_KEYS = ["agents", "backend", "cliVersions", "companion", "companions", "counts", "enabledHarnesses", "paseoUsageGuard", "piEnabled", "pluginVersion"];
 
 const safeGuard = (configPath: string) => ({ configPath, usageEnabled: false as const, safe: true, warning: null });
 
@@ -61,6 +61,7 @@ it("mux.diagnostics returns the bug-report shape with backend version, companion
     companion: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") },
     companions: { pi: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") } },
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
+    cliVersions: { backends: { herdrCore: null, rex: null, tmux: null }, agents: { pi: null } },
     agents: [{ paneId: "p1", inputReady: null, inputMode: null }, { paneId: "p2", inputReady: null, inputMode: null }],
     counts: { agents: 2, inputReady: 0, degraded: 0, readOnly: 0, unknown: 2 },
   });
@@ -213,6 +214,62 @@ it("buildDiagnostics abbreviates paseoUsageGuard.configPath and companions paths
   });
   expect(JSON.stringify(out)).not.toContain("bob");
   expect(JSON.stringify(out)).not.toContain("oauth-secret");
+});
+
+it("mux.diagnostics records installed cliVersions even when every backend daemon is unreachable, and degrades cleanly on probe failure", async () => {
+  const withVersions = await setup({
+    connect: async () => { throw new Error("All daemons stopped"); },
+    cliVersions: async () => ({
+      backends: { herdrCore: "hc 0.1.23", rex: "rex 0.4.2", tmux: "tmux 3.5a" },
+      agents: { claude: "2.1.332 (Claude Code)", codex: "codex-cli 0.174.0", pi: "1.8.0", agy: "1.5.25" },
+    }),
+  })();
+  expect(diagnosticsSchema.parse(withVersions)).toMatchObject({
+    backend: { connected: false, version: null, error: "All daemons stopped" },
+    cliVersions: {
+      backends: { herdrCore: "hc 0.1.23", rex: "rex 0.4.2", tmux: "tmux 3.5a" },
+      agents: { claude: "2.1.332 (Claude Code)", codex: "codex-cli 0.174.0", pi: "1.8.0", agy: "1.5.25" },
+    },
+  });
+
+  const probeFailed = await setup({
+    connect: async () => { throw new Error("down"); },
+    cliVersions: async () => { throw new Error("probe crashed /secret/path"); },
+  })();
+  expect(diagnosticsSchema.parse(probeFailed).cliVersions).toBeUndefined();
+  expect(JSON.stringify(probeFailed)).not.toContain("/secret/path");
+});
+
+it("buildDiagnostics allowlists and sanitizes cliVersions, abbreviating home paths and stripping unknown/invalid keys", () => {
+  const out = buildDiagnostics(homeInput({
+    cliVersions: {
+      backends: {
+        herdrCore: "\u001b[32mhc 0.1.23\u001b[0m\nextra line",
+        rex: "/Users/bob/.local/bin/rex 0.4.0",
+        tmux: "x".repeat(200),
+        ...({ secretBackend: "leak-backend" } as object),
+      },
+      agents: {
+        claude: "2.1.332 (Claude Code)",
+        pi: "   \n  ",
+        ...({ "Invalid Key!": "leak-invalid-key", leakedObj: { secret: "leak-obj" } } as object),
+      },
+      ...({ extraTop: "leak-top" } as object),
+    } as DiagnosticsInput["cliVersions"],
+  }));
+  expect(out.cliVersions).toEqual({
+    backends: {
+      herdrCore: "hc 0.1.23",
+      rex: "~/.local/bin/rex 0.4.0",
+      tmux: "x".repeat(120),
+    },
+    agents: {
+      claude: "2.1.332 (Claude Code)",
+      pi: null,
+    },
+  });
+  expect(JSON.stringify(out)).not.toContain("bob");
+  expect(JSON.stringify(out)).not.toContain("leak-");
 });
 
 it("diagnosticsText is pretty-printed JSON that round-trips", () => {

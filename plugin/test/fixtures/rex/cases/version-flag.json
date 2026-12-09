@@ -1,0 +1,17 @@
+{
+  "id": "version-flag",
+  "category": "probe",
+  "mutating": false,
+  "description": "CLI `--version` flag probe (`rex --version`)",
+  "argv": [
+    "--version"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 2,
+  "signal": null,
+  "stdout": "",
+  "stderr": "Error: unknown flag: --version\n\nUsage:\n  rex [command] [flags]\n\nRun \"rex --help\" for more information.\n",
+  "parsed": null
+}

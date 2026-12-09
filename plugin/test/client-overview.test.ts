@@ -7,12 +7,27 @@ let mockOverviewState: {
   refreshing: boolean;
 };
 
+let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
+
+type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
+
 let stateSlots: unknown[] = [];
 let stateCursor = 0;
+let effectSlots: EffectEntry[] = [];
+let effectCursor = 0;
+let pendingEffects: number[] = [];
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return next.some((v, i) => !Object.is(v, prev[i]));
+}
 
 function resetHooks(): void {
   stateSlots = [];
   stateCursor = 0;
+  effectSlots = [];
+  effectCursor = 0;
+  pendingEffects = [];
 }
 
 vi.mock("react", async () => {
@@ -31,7 +46,14 @@ vi.mock("react", async () => {
     },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
-    useEffect: () => {},
+    useEffect: (effect: () => void, deps?: readonly unknown[]) => {
+      const idx = effectCursor++;
+      const prev = effectSlots[idx];
+      if (!prev || deps === undefined || depsChanged(prev.deps, deps)) {
+        effectSlots[idx] = { deps, effect };
+        pendingEffects.push(idx);
+      }
+    },
   };
 });
 
@@ -50,7 +72,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 const useTickSpy = vi.fn(() => 0);
 
 vi.mock("../client/ui/hooks.js", () => ({
-  useInstallCompanion: () => ({ isPending: false, mutate: () => {} }),
+  useInstallCompanion: () => mockInstallCompanion,
   useOverview: () => mockOverviewState,
   useTick: useTickSpy,
 }));
@@ -149,6 +171,8 @@ async function renderOverview(
   opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean; compact?: boolean } = {},
 ) {
   stateCursor = 0;
+  effectCursor = 0;
+  pendingEffects = [];
   mockOverviewState = {
     query: { data, error, dataUpdatedAt: opts.dataUpdatedAt ?? Date.now() },
     refresh: opts.refresh ?? (() => {}),
@@ -159,12 +183,15 @@ async function renderOverview(
   const { MuxOverviewScreen } = (await import(modPath)) as {
     MuxOverviewScreen: (props: Record<string, unknown>) => unknown;
   };
-  return MuxOverviewScreen({ theme, layout: { compact: opts.compact ?? false }, navigation: {} });
+  const tree = MuxOverviewScreen({ theme, layout: { compact: opts.compact ?? false }, navigation: {} });
+  for (const idx of pendingEffects) effectSlots[idx]!.effect();
+  return tree;
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   resetHooks();
+  mockInstallCompanion = { isPending: false, mutate: vi.fn() };
 });
 
 describe("MuxOverviewScreen banners", () => {
@@ -462,5 +489,96 @@ describe("MuxOverviewScreen banners", () => {
       const titles = collectElements(tree, (el) => el.type === Banner).map((b) => b.props?.title);
       expect(titles).toContain(title);
     }
+  });
+
+  it("requires inline confirmation before replacing a foreign companion file, while keeping Update one-tap", async () => {
+    const path = "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts";
+    const foreignData = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      companion: { state: "foreign", path },
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t1", { inputReady: null })]),
+    };
+
+    // First tap on "Replace file" only reveals the inline danger confirmation banner (no mutation yet).
+    const initialTree = await renderOverview(foreignData);
+    const warningBanner = collectElements(initialTree, (el) => el.type === Banner && el.props?.title === "Another file is in the companion's place")[0];
+    expect(warningBanner).toBeDefined();
+    const triggerButton = warningBanner!.props?.action as ElementNode | undefined;
+    expect(triggerButton?.type).toBe(Button);
+    expect(triggerButton?.props).toMatchObject({ kind: "destructive", label: "Replace file" });
+
+    (triggerButton!.props!.onPress as () => void)();
+    expect(mockInstallCompanion.mutate).not.toHaveBeenCalled();
+
+    const confirmTree = await renderOverview(foreignData);
+    const warningWhileConfirming = collectElements(confirmTree, (el) => el.type === Banner && el.props?.title === "Another file is in the companion's place")[0];
+    expect(warningWhileConfirming?.props?.action).toBeUndefined();
+
+    const confirmBanner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Replace existing file?")[0];
+    expect(confirmBanner).toBeDefined();
+    expect(String(confirmBanner!.props?.children)).toContain(path);
+    const confirmButtons = collectElements(confirmBanner!.props?.action, (el) => el.type === Button);
+    const replaceBtn = confirmButtons.find((b) => b.props?.label === "Replace");
+    const cancelBtn = confirmButtons.find((b) => b.props?.label === "Cancel");
+    expect(replaceBtn?.props?.kind).toBe("destructive");
+    expect(cancelBtn?.props?.kind).toBe("outline");
+
+    // Cancel resets confirmation without mutating.
+    (cancelBtn!.props!.onPress as () => void)();
+    const afterCancelTree = await renderOverview(foreignData);
+    expect(collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
+    expect(mockInstallCompanion.mutate).not.toHaveBeenCalled();
+
+    // Confirm again -> pending state shows "Replacing…" and disables button; pressing while idle mutates with "replace".
+    const reopenTrigger = collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === "Another file is in the companion's place")[0]!.props!.action as ElementNode;
+    (reopenTrigger.props!.onPress as () => void)();
+
+    mockInstallCompanion.isPending = true;
+    const pendingTree = await renderOverview(foreignData);
+    const pendingBanner = collectElements(pendingTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")[0];
+    const pendingButtons = collectElements(pendingBanner!.props?.action, (el) => el.type === Button);
+    const replacingBtn = pendingButtons.find((b) => b.props?.label === "Replacing…");
+    expect(replacingBtn?.props).toMatchObject({ kind: "destructive", disabled: true });
+    (replacingBtn!.props!.onPress as () => void)();
+    expect(mockInstallCompanion.mutate).not.toHaveBeenCalled();
+
+    mockInstallCompanion.isPending = false;
+    const readyConfirmTree = await renderOverview(foreignData);
+    const readyButtons = collectElements(
+      collectElements(readyConfirmTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")[0]!.props?.action,
+      (el) => el.type === Button,
+    );
+    (readyButtons.find((b) => b.props?.label === "Replace")!.props!.onPress as () => void)();
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledTimes(1);
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledWith("replace", expect.objectContaining({ onSuccess: expect.any(Function) }));
+
+    // Completing replace (onSuccess) resets confirmation state.
+    const mutateOpts = mockInstallCompanion.mutate.mock.calls[0]![1] as { onSuccess?: () => void };
+    mutateOpts.onSuccess?.();
+    const afterSuccessTree = await renderOverview(foreignData);
+    expect(collectElements(afterSuccessTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
+
+    // Switching away from "foreign" also resets confirmation state even if "foreign" returns later.
+    const reTrigger = collectElements(afterSuccessTree, (el) => el.type === Banner && el.props?.title === "Another file is in the companion's place")[0]!.props!.action as ElementNode;
+    (reTrigger.props!.onPress as () => void)();
+    await renderOverview({ ...foreignData, companion: { state: "current", path } });
+    const returnedForeignTree = await renderOverview(foreignData);
+    expect(collectElements(returnedForeignTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
+
+    // Outdated ("Update companion") remains one-tap without any confirmation banner.
+    mockInstallCompanion.mutate.mockClear();
+    const outdatedTree = await renderOverview({
+      ...foreignData,
+      companion: { state: "outdated", path },
+    });
+    const outdatedBanner = collectElements(outdatedTree, (el) => el.type === Banner && el.props?.title === "The Pi input companion is outdated")[0];
+    const updateBtn = outdatedBanner!.props?.action as ElementNode;
+    expect(updateBtn.props).toMatchObject({ kind: "primary", label: "Update companion" });
+    (updateBtn.props!.onPress as () => void)();
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledOnce();
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledWith("install");
+    expect(collectElements(outdatedTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
   });
 });
