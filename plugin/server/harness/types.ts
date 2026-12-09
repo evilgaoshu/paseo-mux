@@ -270,6 +270,7 @@ export type InterruptResult =
 export type PromptDelivery =
   | { type: "accepted" }
   | { type: "rejected"; message: string }
+  | { type: "written_not_submitted"; message: string }
   | { type: "uncertain"; message: string };
 /** "unknown" = the harness could not tell (transport failure, identity mismatch, unrecognized reply). */
 export type RestoredPromptOutcome = "cleared" | "kept" | "unknown" | "unsupported";
@@ -289,6 +290,10 @@ export interface PromptDeliveryContext {
   clientMessageId?: string;
   /** `"auto"` (default) starts a new turn while idle; `"steer"` sends mid-turn guidance while working. */
   delivery?: "auto" | "steer";
+  /** True when image attachments were just pasted into the input box before submitting follow-up text. */
+  hasPastedAttachments?: boolean;
+  /** Tests: override settle delay between pasting prompt text and verifying the terminal screen before Enter. */
+  promptSettleMs?: number;
   signal: AbortSignal;
   request: BackendRequestFn;
 }
@@ -356,6 +361,15 @@ export interface HarnessAdapter {
     /** Present when input is running in a degraded fallback mode (e.g. without an active companion). */
     degraded?: { title?: string; description: string };
   }>;
+  /**
+   * Optional pre-send terminal input check run before pasting attachments (so images/files do not merge with a
+   * leftover terminal draft). Returns a definite rejection when unsafe, or null when safe / unrecognisable.
+   */
+  checkPromptInput?(
+    target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+    text: string,
+    ctx: PromptDeliveryContext,
+  ): Promise<{ type: "rejected"; message: string } | null>;
   submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: PromptDeliveryContext): Promise<PromptDelivery>;
   readonly interruptKeys: readonly string[];
   /**

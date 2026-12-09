@@ -37,11 +37,11 @@ Folder fields suggest folders the backends and Paseo already know, then subdirec
 
 ## Chatting
 
-- **Sending.** A message is accepted while the agent is idle. While it is working, Claude Code, Codex, Antigravity and Pi take a **steer** (Paseo's send-while-running) and Mux types it into the running turn.
+- **Sending.** A message is accepted while the agent is idle. While it is working, Claude Code, Codex, Antigravity and Pi take a **steer** (Paseo's send-while-running) and Mux types it into the running turn. Before writing to Claude Code, Codex or Antigravity, Mux checks the terminal input box and refuses if a draft, shell/bash mode or completion menu is already open; if the box can't be recognised (or on herdr-core/Rex), a lexical pre-check refuses prompts that would trigger a completion menu (`@word`) or bash mode (leading `!` on Claude Code/Codex).
 - **Images and files.** Images are pasted into Claude Code, Codex and Antigravity the way their TUIs accept them; uploaded files are sent as paths.
 - **Approvals.** When Claude Code, Codex or Antigravity stops on a confirmation dialog, Paseo shows `[Allow]`/`[Deny]`. Before pressing anything Mux re-reads the screen: if the dialog changed, or the highlighted option isn't a one-time yes, it refuses and you answer in the terminal. Pi and Generic leave dialogs in the terminal and show a "needs approval" notice.
 - **Stop** sends `Esc` (Pi: the companion aborts the turn). Pi keeps running either way.
-- **Delivery.** If Mux can't confirm a message arrived, it says so and never sends it again. Check the terminal.
+- **Delivery.** On tmux, Mux pastes the text and re-reads the screen before pressing Enter, refusing to submit if a completion menu or bash mode opened or the input box changed; the text stays unsent in the terminal for you to submit or clear. Whenever submission is refused after pasting or delivery is uncertain, Mux says so and never sends the message again.
 - **Terminal to Paseo.** Messages you type in the terminal show up in the chat as the agent records them. Replies arrive a message at a time, not token by token.
 
 ### Generic screen samples
@@ -109,6 +109,6 @@ Important semantics:
 ## Limits
 
 - Images, files and text only; no other attachment types.
-- Typing in the terminal at the same moment Paseo sends can interleave.
+- Leftover terminal drafts are caught before sending and tmux verifies pasted text before pressing Enter (refusing completion menus or bash mode), though typing in the terminal mid-send can still interleave on herdr-core and Rex.
 - Generic shows screen samples, not a transcript.
 - Context-cache estimates are for Anthropic models only and are always marked "est.".

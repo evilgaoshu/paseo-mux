@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { remoteHostOf } from "../shared/remote.js";
-import type { PromptDelivery } from "./harness/types.js";
+import type { PromptDelivery, PromptDeliveryContext } from "./harness/types.js";
 import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
@@ -244,15 +244,23 @@ export class PromptController {
       const target = { pid: occupant.pid, ref, instanceId: occupant.instanceId,
         paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, agentKind: activeAgent.agent ?? null,
         pane: { paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, process: processInfo } };
-      const ctx = {
+      const ctx: PromptDeliveryContext = {
         clientMessageId: prompt.clientMessageId,
         delivery: prompt.delivery,
+        ...(session.deps.promptSettleMs !== undefined ? { promptSettleMs: session.deps.promptSettleMs } : {}),
         signal: session.signal,
         request: session.deps.request,
       };
 
+      const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
       let outcome: PromptDelivery;
-      if (wantsBracketedPaste) {
+      const preCheck = wantsBracketedPaste && session.adapter.checkPromptInput
+        ? await session.adapter.checkPromptInput(target, followUpText, ctx)
+        : null;
+      if (!session.current(generation)) return;
+      if (preCheck) {
+        outcome = preCheck;
+      } else if (wantsBracketedPaste) {
         const useSingleLine = pasteMode === "bracketed-line" && savedImagePaths.every((p) => !/\s/.test(p));
         const payloads = useSingleLine ? [savedImagePaths.join(" ")] : savedImagePaths;
         const settleMs =
@@ -285,12 +293,11 @@ export class PromptController {
             };
           }
         } else {
-          const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
           const imageOnlyLabel = savedImagePaths.length === 1 ? "[Attached image]" : `[Attached ${savedImagePaths.length} images]`;
           deliveredLabel = followUpText.trim() ? followUpText : imageOnlyLabel;
           if (!isSteer && state.pending) state.pending.text = deliveredLabel;
           if (followUpText.trim()) {
-            outcome = await session.adapter.submitPrompt(target, followUpText, ctx);
+            outcome = await session.adapter.submitPrompt(target, followUpText, { ...ctx, hasPastedAttachments: true });
           } else {
             // Pure-image submission sends a raw Enter key without `agent.prompt`: re-verify occupant and blocked status
             // after the bracketed-paste settle delay so we never press Enter into a shell or an approval prompt.
@@ -443,9 +450,10 @@ export class PromptController {
         return;
       }
       if (!session.current(generation)) return;
-      if (outcome.type === "rejected") {
-        // A definite rejection starts no terminal turn here: the tracker cannot see the stale-`working` echo guard, so
-        // the reconcile below lets the backend's real status decide whether the pane is busy with someone else's work.
+      if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+        // A definite rejection or unsubmitted paste starts no terminal turn here: the tracker cannot see the
+        // stale-`working` echo guard, so the reconcile below lets the backend's real status decide whether the
+        // pane is busy with someone else's work.
         state.tracker.rejectPending(outcome.message, { startTerminalTurn: false });
         state.workingSeen = false;
         state.pending = null;

@@ -19,7 +19,7 @@ Paseo daemon
 | Seam | What crosses it | Code |
 |---|---|---|
 | Paseo plugin API | Provider protocol (`session.*`, `timeline.item`, `permission.requested`, `prompt.steer`, `session.usage`/`metrics`), settings, RPCs, screens | `index.server.ts`, `index.client.tsx`, `server/provider.ts`, `server/rpc.ts`, `shared/rpc.ts` |
-| Pane backend | `agent.list`, `agent.start`, `agent.prompt`, `pane.list`, `pane.process_info`, `pane.send_text`/`send_keys`, `workspace.*`, `tab.*`, `events.subscribe` | `server/backend/`, `server/{herdr-core,rex,tmux}/` |
+| Pane backend | `agent.list`, `agent.start`, `agent.prompt`, `pane.list`, `pane.process_info`, `pane.send_text`/`send_keys`/`guarded_send_keys`, `workspace.*`, `tab.*`, `events.subscribe` | `server/backend/`, `server/{herdr-core,rex,tmux}/` |
 | Pi companion | `inspect`, `submit`, `steer`, `configure`, `abort` | `server/harness/pi/input.ts`, `harness-extension/pi.ts` |
 
 Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `request(method, params)` is type-checked against `BackendParams` and routed by one dispatcher. The composite merges lists from all enabled backends, deduplicates a process seen twice (herdr-core > Rex > tmux), routes by id prefix, and falls back herdr-core → Rex → tmux for creation.
@@ -67,7 +67,10 @@ Chats are **created** (`launchAgent`, then open), **bound** (`muxBind` option: a
 ## Turn lifecycle
 
 1. **Admission** — active, connected, no running turn (or a steer into one), agent idle/done; then revalidate and reserve a turn.
-2. **Delivery** — `accepted`, `rejected` (nothing written), or `uncertain` (never resent).
+2. **Delivery** — four outcomes: `accepted`, `rejected` (nothing written; turn released), `written_not_submitted` (text pasted into the terminal, Enter refused, turn released, never resent), or `uncertain` (never resent). For TUI adapters (`claude`, `codex`, `agy`), delivery runs three guards:
+   - *Pre-send draft check (all backends)*: reads the visible terminal screen and parses the adapter's input box; rejects if a draft, shell/bash mode, or open completion menu is already present. If the input box cannot be recognised, it never blocks blindly and falls through to the lexical pre-check.
+   - *Lexical pre-check (fallback when the input box is unrecognisable, and on herdr-core / Rex where `agent.prompt` is atomic)*: rejects prompts ending in `@word` (`claude`, `codex`, `agy`) or starting with `!` (`claude`, `codex`); `/command` prompts stay allowed.
+   - *Paste → verify → Enter (tmux)*: writes text first, settles, re-reads the visible screen, and sends Enter via `pane.guarded_send_keys` (pinned to the post-paste screen hash and expected foreground PID) only when the input box holds the exact pasted text, no completion menu is visible, and bash/shell mode is not active. Any post-paste or guarded-Enter refusal returns `written_not_submitted` and reports that the text is sitting unsent in the terminal. Mid-turn `steer` on tmux uses the pre-send draft check, lexical pre-check, and `agent.prompt` instead (since the terminal screen is actively streaming while working). herdr-core and Rex implement `agent.prompt` themselves and currently use the pre-send draft check and lexical pre-check only.
 3. **Observation** — backend events + poll + transcript changes trigger `reconcile`, which feeds the tracker and emits changed timeline rows.
 4. **End** — transcript evidence: backend idle and a new, known turn end in the transcript. Status evidence: backend idle/done held for the settle window.
 5. **Stop** — Pi aborts through the companion; others send `Esc`.
