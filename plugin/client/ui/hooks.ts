@@ -32,24 +32,53 @@ export function isForegroundState(
   return appActive && docVisible;
 }
 
-/** Tracks whether the app/page is in the foreground across React Native (`AppState`) and Web (`visibilitychange`). */
-export function useAppForeground(): boolean {
+type ForegroundListener = (foreground: boolean) => void;
+
+const foregroundListeners = new Set<ForegroundListener>();
+let sharedAppState: string | undefined;
+let detachForegroundSources: (() => void) | null = null;
+
+function attachForegroundSources(): void {
+  if (detachForegroundSources) return;
+  sharedAppState = AppState.currentState;
+  const notify = () => {
+    const next = isForegroundState(sharedAppState);
+    for (const listener of foregroundListeners) listener(next);
+  };
+  const subscription = AppState.addEventListener?.("change", (next) => {
+    sharedAppState = next;
+    notify();
+  });
+  const doc = getVisibilityDocument();
+  doc?.addEventListener?.("visibilitychange", notify);
+  detachForegroundSources = () => {
+    subscription?.remove?.();
+    doc?.removeEventListener?.("visibilitychange", notify);
+    detachForegroundSources = null;
+  };
+}
+
+function subscribeForeground(listener: ForegroundListener): () => void {
+  foregroundListeners.add(listener);
+  attachForegroundSources();
+  return () => {
+    foregroundListeners.delete(listener);
+    if (foregroundListeners.size === 0) detachForegroundSources?.();
+  };
+}
+
+/**
+ * Tracks whether the app/page is in the foreground across React Native (`AppState`) and Web (`visibilitychange`).
+ * Shares a single pair of platform listeners across all mounted callers; pass `enabled = false` to avoid subscribing.
+ */
+export function useAppForeground(enabled = true): boolean {
   const [foreground, setForeground] = useState(() => isForegroundState());
   useEffect(() => {
-    let appState: string | undefined = AppState.currentState;
-    const sync = () => setForeground(isForegroundState(appState));
-    sync();
-    const subscription = AppState.addEventListener?.("change", (next) => {
-      appState = next;
-      sync();
-    });
-    const doc = getVisibilityDocument();
-    doc?.addEventListener?.("visibilitychange", sync);
-    return () => {
-      subscription?.remove?.();
-      doc?.removeEventListener?.("visibilitychange", sync);
-    };
-  }, []);
+    if (!enabled) return;
+    const unsubscribe = subscribeForeground(setForeground);
+    setForeground(isForegroundState(sharedAppState));
+    return unsubscribe;
+  }, [enabled]);
   return foreground;
 }
 
@@ -209,14 +238,18 @@ export function useOpenTerminal(navigation: Navigation) {
 }
 
 /**
- * The screen's one clock. It re-arms after each tick with `intervalMs` (fast while a cache countdown is close, else slow)
- * and stops while the app is in the background.
+ * A leaf clock that re-arms after each tick with `intervalMs`, schedules no timer when `intervalMs` is null,
+ * and pauses while the app is in the background.
  */
-export function useTick(intervalMs: number): number {
+export function useTick(intervalMs: number | null): number {
   const [tick, setTick] = useState(0);
-  const foreground = useAppForeground();
+  const foreground = useAppForeground(intervalMs !== null);
   const paused = useRef(false);
   useEffect(() => {
+    if (intervalMs === null) {
+      paused.current = false;
+      return;
+    }
     if (!foreground) {
       paused.current = true;
       return;
@@ -225,10 +258,21 @@ export function useTick(intervalMs: number): number {
       paused.current = false;
       setTick((n) => n + 1);
     }
+    let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const arm = () => { timer = setTimeout(() => { setTick((n) => n + 1); arm(); }, intervalMs); };
+    const arm = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        setTick((n) => n + 1);
+        arm();
+      }, intervalMs);
+    };
     arm();
-    return () => { if (timer) clearTimeout(timer); };
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [intervalMs, foreground]);
   return tick;
 }

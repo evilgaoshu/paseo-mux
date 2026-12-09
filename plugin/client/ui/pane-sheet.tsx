@@ -33,10 +33,10 @@ import type { Navigation, Styles, Theme } from "./styles.js";
  * Everything about one pane that the row doesn't show: its facts, the attach command, and the less common actions
  * (open in terminal, restart, archive duplicate chats). Restart is the one destructive step, so it asks first, in place.
  */
-export function PaneSheet({ item, onClose, nowMs, companion, theme, styles, navigation, onChanged }: {
+export function PaneSheet({ item, onClose, skewMs, companion, theme, styles, navigation, onChanged }: {
   item: FlatAgent | null;
   onClose(): void;
-  nowMs: number;
+  skewMs: number;
   companion?: CompanionNotice | null;
   theme: Theme;
   styles: Styles;
@@ -48,15 +48,15 @@ export function PaneSheet({ item, onClose, nowMs, companion, theme, styles, navi
     <Modal title={item ? agentLabel(item.agent) : ""} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
         {item ? (
-          <PaneSheetBody key={item.agent.terminalId} item={item} nowMs={nowMs} companion={companion ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
+          <PaneSheetBody key={item.agent.terminalId} item={item} skewMs={skewMs} companion={companion ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
         ) : null}
       </Modal.Content>
     </Modal>
   );
 }
 
-function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onChanged, onClose }: {
-  item: FlatAgent; nowMs: number; companion: CompanionNotice | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
+function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onChanged, onClose }: {
+  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -68,7 +68,7 @@ function PaneSheetBody({ item, nowMs, companion, theme, styles, navigation, onCh
   const idle = agent.status === "idle" || agent.status === "done";
   const { link, open } = useOpenAgent(navigation, onChanged);
   const terminal = useOpenTerminal(navigation);
-  const details = useMemo(() => detailLines(item, nowMs), [item, nowMs]);
+  const details = useMemo(() => detailLines(item, Date.now() + skewMs), [item, skewMs]);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
 

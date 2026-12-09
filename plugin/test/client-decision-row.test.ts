@@ -113,7 +113,7 @@ describe("decision presentation helpers", () => {
     expect(decisionPresentation("cancelled")).toEqual({ tone: "danger", glyph: "✕" });
     expect(decisionPresentation("timed_out")).toEqual({ tone: "warning", glyph: "!" });
     expect(decisionPresentation("withdrawn")).toEqual({ tone: "warning", glyph: "!" });
-    expect(decisionPresentation("chat")).toEqual({ tone: "muted", glyph: "↩" });
+    expect(decisionPresentation("chat")).toEqual({ tone: "muted", glyph: "↩\uFE0E" });
   });
 
   it("derives distinct, WCAG AA readable semantic colors for light and dark themes", () => {
@@ -183,9 +183,9 @@ describe("DecisionRow component", () => {
     stateCursor = 0;
     const modPath = "../client/decision-row.js";
     const { DecisionRow } = (await import(modPath)) as {
-      DecisionRow: (props: Record<string, unknown>) => ElementNode;
+      DecisionRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => ElementNode };
     };
-    return DecisionRow({
+    return DecisionRow.type({
       agentId: "agent-1",
       item: { type: "plugin", kind: "mux-decision", version: 1, data },
       theme: opts.theme ?? darkTheme,
@@ -194,6 +194,24 @@ describe("DecisionRow component", () => {
       layout: { compact: true, platform: "ios" },
     });
   }
+
+  it("wraps DecisionRow in React.memo and enforces a >= 44pt minimum touch target even on single-line rows", async () => {
+    const modPath = "../client/decision-row.js";
+    const { DecisionRow } = (await import(modPath)) as {
+      DecisionRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => ElementNode };
+    };
+    expect(DecisionRow.$$typeof).toBe(Symbol.for("react.memo"));
+
+    const singleLine = await renderDecisionRow({
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "",
+      at: "2026-11-12T13:10:00.000Z",
+    });
+    const styles = (singleLine.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
+    expect(styles[0]).toMatchObject({ minHeight: 44, justifyContent: "center" });
+  });
 
   it("applies semantic palette colors, status glyph, and formatted data.at time per outcome", async () => {
     const palette = derivePalette(DARK_COLORS);
@@ -240,7 +258,7 @@ describe("DecisionRow component", () => {
     const chatTree = await renderDecisionRow({ ...base, kind: "question", outcome: "chat" }, { theme: lightTheme });
     const chatStyles = (chatTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
     expect(chatStyles[0]).toMatchObject({ borderLeftColor: LIGHT_COLORS.border });
-    expect(collectElements(chatTree, (el) => el.type === "Text").map(textContent)).toContain("↩");
+    expect(collectElements(chatTree, (el) => el.type === "Text").map(textContent)).toContain("↩\uFE0E");
   });
 
   it("relaxes numberOfLines to 4 when collapsed and toggles full selectable content on press", async () => {

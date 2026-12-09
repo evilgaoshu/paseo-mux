@@ -65,6 +65,7 @@ async function loadStyles() {
 async function loadPrimitives() {
   const primitivesPath = "../client/ui/primitives.js";
   return (await import(primitivesPath)) as {
+    Badge: (props: Record<string, unknown>) => ElementNode;
     Chip: (props: Record<string, unknown>) => ElementNode;
     IconButton: (props: Record<string, unknown>) => ElementNode;
   };
@@ -171,5 +172,60 @@ describe("client styles & primitives (Issue #21 P3)", () => {
       accessibilityRole: "button",
       accessibilityState: { selected: false, disabled: false },
     });
+  });
+
+  it("enforces >= 44pt touch targets on Chip and footnoteButton, and truncates long Chip/Badge/PaneRow labels", async () => {
+    const { HIT, useStyles } = await loadStyles();
+    const { Badge, Chip } = await loadPrimitives();
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const compactStyles = useStyles(THEME, true);
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const wideStyles = useStyles(THEME, false);
+
+    // Chip: hitSlop lifts 30-32pt pill to >= 44pt effective touch height in both compact and wide layouts.
+    const chip = Chip({
+      label: "very-long-remote-host-name.internal.example",
+      count: 12,
+      selected: false,
+      onPress: vi.fn(),
+      styles: compactStyles,
+      theme: THEME,
+    });
+    const hitSlop = chip.props?.hitSlop as { top: number; bottom: number; left: number; right: number };
+    expect(hitSlop).toBeDefined();
+    expect((compactStyles.chip.minHeight as number) + hitSlop.top + hitSlop.bottom).toBeGreaterThanOrEqual(HIT);
+    expect((wideStyles.chip.minHeight as number) + hitSlop.top + hitSlop.bottom).toBeGreaterThanOrEqual(HIT);
+
+    // Chip truncation: pill shrinks within 100%, label truncates, count never collapses.
+    expect(compactStyles.chip).toMatchObject({ maxWidth: "100%", flexShrink: 1 });
+    expect(compactStyles.chipOn).toMatchObject({ maxWidth: "100%", flexShrink: 1 });
+    expect(compactStyles.chipText).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    expect(compactStyles.chipTextOn).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    expect(compactStyles.chipCount).toMatchObject({ flexShrink: 0 });
+    expect(compactStyles.chipCountOn).toMatchObject({ flexShrink: 0 });
+
+    // Badge truncation + custom style passthrough.
+    expect(compactStyles.badge).toMatchObject({ flexShrink: 1, minWidth: 0, maxWidth: "100%" });
+    expect(compactStyles.badgeText).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    expect(compactStyles.badgeDot).toMatchObject({ flexShrink: 0 });
+    const badge = Badge({
+      label: "homelab-very-long-hostname",
+      tone: "accent",
+      size: "xs",
+      styles: compactStyles,
+      style: compactStyles.paneHostBadge,
+    });
+    expect(badge.props?.style).toEqual(expect.arrayContaining([compactStyles.badge, compactStyles.paneHostBadge]));
+
+    // PaneRow line 1 priorities: title shrinks least, harness and host badge shrink more and cap width.
+    expect(compactStyles.paneTitleRow).toMatchObject({ flexDirection: "row", minWidth: 0 });
+    expect(compactStyles.paneTitle).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    expect(compactStyles.paneHarness).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+    expect(compactStyles.paneHostBadge).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+
+    // Hidden-terminal footnote button meets 44pt minimum touch height.
+    expect(compactStyles.footnoteButton).toMatchObject({ minHeight: HIT, justifyContent: "center" });
+    expect(wideStyles.footnoteButton).toMatchObject({ minHeight: HIT, justifyContent: "center" });
   });
 });

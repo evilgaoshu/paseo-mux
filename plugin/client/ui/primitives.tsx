@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PaneAgentStatus } from "../../shared/rpc.js";
@@ -107,6 +107,7 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
       accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
       disabled={disabled}
       onPress={onPress}
+      hitSlop={{ top: 7, bottom: 7, left: 2, right: 2 }}
       style={({ pressed }) => [baseStyle, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
     >
       {icon}
@@ -117,13 +118,14 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
 }
 
 /** Paseo-native pill badge for status, host, and metadata tags. */
-export function Badge({ label, tone = "muted", size = "sm", dot, icon, styles }: {
+export function Badge({ label, tone = "muted", size = "sm", dot, icon, styles, style }: {
   label: string;
   tone?: StatusTone;
   size?: "sm" | "xs";
   dot?: boolean;
   icon?: ReactNode;
   styles: Styles;
+  style?: StyleProp<ViewStyle>;
 }) {
   const toneBox =
     tone === "success"
@@ -156,7 +158,7 @@ export function Badge({ label, tone = "muted", size = "sm", dot, icon, styles }:
             ? styles.badgeDotAccent
             : styles.badgeDotMuted;
   return (
-    <View style={[styles.badge, size === "xs" && styles.badgeXs, toneBox]}>
+    <View style={[styles.badge, size === "xs" && styles.badgeXs, toneBox, style]}>
       {dot ? <View style={[styles.badgeDot, toneDot]} /> : null}
       {icon}
       <Text style={[styles.badgeText, size === "xs" && styles.badgeTextXs, toneText]} numberOfLines={1}>{label}</Text>

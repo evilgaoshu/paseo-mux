@@ -69,10 +69,12 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   TextInput: "TextInput",
 }));
 
+const useTickSpy = vi.fn(() => 0);
+
 vi.mock("../client/ui/hooks.js", () => ({
   useInstallCompanion: () => mockInstallCompanion,
   useOverview: () => mockOverviewState,
-  useTick: () => 0,
+  useTick: useTickSpy,
 }));
 
 vi.mock("../client/ui/styles.js", () => ({
@@ -437,6 +439,55 @@ describe("MuxOverviewScreen banners", () => {
         expect(typeof chip.props?.selected).toBe("boolean");
       }
       expect(chips.filter((chip) => chip.props?.selected === true)).toHaveLength(1);
+    }
+  });
+
+  it("removes screen-level useTick and passes skewMs (not nowMs) to WorkspaceSection and PaneSheet", async () => {
+    const serverNow = "2026-11-12T12:00:05.000Z";
+    const dataUpdatedAt = Date.parse("2026-11-12T12:00:00.000Z");
+    const tree = await renderOverview(
+      {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        serverNow,
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:t1", { status: "blocked" })]),
+      },
+      undefined,
+      { dataUpdatedAt },
+    );
+
+    expect(useTickSpy).not.toHaveBeenCalled();
+    const sections = collectElements(tree, (el) => el.type === WorkspaceSection);
+    expect(sections).toHaveLength(1);
+    expect(sections[0]!.props?.skewMs).toBe(5000);
+    expect("nowMs" in (sections[0]!.props ?? {})).toBe(false);
+
+    const sheets = collectElements(tree, (el) => el.type === PaneSheet);
+    expect(sheets).toHaveLength(1);
+    expect(sheets[0]!.props?.skewMs).toBe(5000);
+    expect("nowMs" in (sheets[0]!.props ?? {})).toBe(false);
+  });
+
+  it("keeps outdated and foreign companion banners visible in compact mode even with read-only/degraded local Pi rows", async () => {
+    const path = "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts";
+    for (const [state, title] of [
+      ["outdated", "The Pi input companion is outdated"],
+      ["foreign", "Another file is in the companion's place"],
+    ] as const) {
+      const tree = await renderOverview(
+        {
+          connection: { status: "connected", version: "0.1.0", autoStarted: false },
+          piEnabled: true,
+          companion: { state, path },
+          chatError: null,
+          workspaces: workspaceWith([piAgent("hc:t1", { inputReady: false })]),
+        },
+        undefined,
+        { compact: true },
+      );
+      const titles = collectElements(tree, (el) => el.type === Banner).map((b) => b.props?.title);
+      expect(titles).toContain(title);
     }
   });
 

@@ -120,10 +120,10 @@ describe("classifyCache", () => {
 describe("cacheText", () => {
   it("every visible estimate says est.", () => {
     expect(cacheText({ kind: "warm", secondsLeft: 180 }, false)).toBe("cache cold in 3m (est.)");
-    expect(cacheText({ kind: "cooling", secondsLeft: 45 }, false)).toBe("cache cold in 45s ⚠ (est.)");
+    expect(cacheText({ kind: "cooling", secondsLeft: 45 }, false)).toBe("cache cold in 45s ⚠\uFE0E (est.)");
     expect(cacheText({ kind: "cold", secondsLeft: -420 }, false)).toBe("cache cold 7m ago (est.)");
     expect(cacheText({ kind: "in-use" }, false)).toBe("cache in use");
-    expect(cacheText({ kind: "cooling", secondsLeft: 45 }, true)).toBe("cache 45s⚠ est.");
+    expect(cacheText({ kind: "cooling", secondsLeft: 45 }, true)).toBe("cache 45s⚠\uFE0E est.");
     expect(cacheText({ kind: "warm", secondsLeft: 180 }, true)).toContain("est.");
     expect(cacheText({ kind: "cold", secondsLeft: -5 }, true)).toContain("est.");
   });
@@ -138,10 +138,10 @@ describe("isCacheAlert", () => {
 });
 
 describe("tickIntervalMs", () => {
-  it("1 s while any countdown is under two minutes, else 15 s", () => {
+  it("1 s while any countdown is under two minutes, 15 s otherwise, and null when empty", () => {
     expect(tickIntervalMs([{ kind: "warm", secondsLeft: 110 }])).toBe(1000);
     expect(tickIntervalMs([{ kind: "cooling", secondsLeft: 20 }])).toBe(1000);
     expect(tickIntervalMs([{ kind: "warm", secondsLeft: 200 }, { kind: "cold", secondsLeft: -10 }, { kind: "in-use" }])).toBe(15000);
-    expect(tickIntervalMs([])).toBe(15000);
+    expect(tickIntervalMs([])).toBeNull();
   });
 });
