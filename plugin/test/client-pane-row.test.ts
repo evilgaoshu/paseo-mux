@@ -189,9 +189,9 @@ async function renderPaneRow(opts: {
   const styles = useStyles(THEME, compact);
   // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves pane-row.tsx at runtime.
   const modPath = "../client/ui/pane-row.js";
-  const { PaneRow, PaneRowMeta } = (await import(modPath)) as {
+  const { PaneRow, PaneRowContent } = (await import(modPath)) as {
     PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
-    PaneRowMeta: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
+    PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
   };
   const tree = PaneRow.type({
     item,
@@ -206,9 +206,9 @@ async function renderPaneRow(opts: {
     onChanged: vi.fn(),
     onMore: vi.fn(),
   });
-  const metaNode = collectElements(tree, (el) => el.type === PaneRowMeta)[0];
-  const metaTree = metaNode?.props ? PaneRowMeta.type(metaNode.props) : null;
-  return { tree, metaTree, styles, toneColor };
+  const contentNode = collectElements(tree, (el) => el.type === PaneRowContent)[0];
+  const metaTree = contentNode?.props ? PaneRowContent.type(contentNode.props) : null;
+  return { tree, metaTree, contentNode, PaneRowContent, styles, toneColor };
 }
 
 function findMetaRow(metaTree: unknown, styles: TestStyles): ElementNode | undefined {
@@ -423,8 +423,8 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
       harness: "Claude Code",
       provider: "mux-claude",
     });
-    const { tree, styles } = await renderPaneRow({ item: remoteClaude, compact: true, showRowHost: true });
-    const titleRow = collectElements(tree, (el) => el.type === "View" && el.props?.style === styles.paneTitleRow)[0];
+    const { metaTree, styles } = await renderPaneRow({ item: remoteClaude, compact: true, showRowHost: true });
+    const titleRow = collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneTitleRow)[0];
     expect(titleRow).toBeDefined();
 
     const texts = collectElements(titleRow, (el) => el.type === "Text");
@@ -439,10 +439,10 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
   });
 });
 
-describe("PaneRow Pressable pressed state", () => {
+describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
   it("applies styles.pressed when pressed on an actionable row and not when unpressed", async () => {
-    const { tree, styles } = await renderPaneRow({ compact: true });
-    const pressables = collectElements(tree, (el) => el.type === "Pressable");
+    const { metaTree, styles } = await renderPaneRow({ compact: true });
+    const pressables = collectElements(metaTree, (el) => el.type === "Pressable");
     expect(pressables).toHaveLength(1);
 
     const pressable = pressables[0]!;
@@ -460,10 +460,29 @@ describe("PaneRow Pressable pressed state", () => {
     expect(pressed).toMatchObject({ flexDirection: "row", flex: 1, minWidth: 0, gap: 10, opacity: styles.pressed.opacity });
   });
 
+  it("updates Pressable accessibilityLabel inside the ticking leaf as time advances without re-rendering PaneRow", async () => {
+    const activeItem = makeItem({
+      terminalId: "hc:homelab/t1",
+      status: "idle",
+      lastActivityAt: new Date(NOW - 60_000).toISOString(),
+    });
+    const { metaTree, contentNode, PaneRowContent } = await renderPaneRow({ item: activeItem, compact: true });
+    const initialPressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(String(initialPressable.props?.accessibilityLabel)).toContain("active 1 minute ago");
+    expect(String(initialPressable.props?.accessibilityLabel)).toContain("on homelab");
+
+    // Advance clock by 1 minute and re-render ONLY the leaf PaneRowContent with identical props.
+    vi.setSystemTime(NOW + 60_000);
+    const laterTree = PaneRowContent.type(contentNode!.props!);
+    const laterPressable = collectElements(laterTree, (el) => el.type === "Pressable")[0]!;
+    expect(String(laterPressable.props?.accessibilityLabel)).toContain("active 2 minutes ago");
+    expect(String(laterPressable.props?.accessibilityLabel)).toContain("on homelab");
+  });
+
   it("suppresses pressed state when busy or when the row has no primary action", async () => {
     mockOpenAgentState.link.isPending = true;
     const busyRender = await renderPaneRow({ compact: true });
-    const busyPressable = collectElements(busyRender.tree, (el) => el.type === "Pressable")[0]!;
+    const busyPressable = collectElements(busyRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(busyPressable.props?.disabled).toBe(true);
     expect(busyPressable.props?.accessibilityState).toEqual({ busy: true, disabled: true });
     const busyStyleFn = busyPressable.props?.style as (state: { pressed: boolean }) => unknown;
@@ -471,7 +490,7 @@ describe("PaneRow Pressable pressed state", () => {
 
     mockOpenAgentState.link.isPending = false;
     const nonNavRender = await renderPaneRow({ compact: true, navigation: undefined });
-    const nonNavPressable = collectElements(nonNavRender.tree, (el) => el.type === "Pressable")[0]!;
+    const nonNavPressable = collectElements(nonNavRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(nonNavPressable.props?.disabled).toBe(true);
     expect(nonNavPressable.props?.accessibilityRole).toBe("text");
     expect(nonNavPressable.props?.accessibilityState).toBeUndefined();

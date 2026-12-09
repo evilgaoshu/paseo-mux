@@ -1,88 +1,120 @@
-import { memo } from "react";
+import { memo, useCallback, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, agentSpeech, errorMessage, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel } from "../helpers.js";
+import { agentLabel, errorMessage, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
-import { classifyCache } from "../time.js";
 import type { FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenTerminal, useTick } from "./hooks.js";
 import { Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 /**
- * Leaf clock for one visible pane row's metadata line (place, pinned pane name, and live time/cache fact).
- * Owns `useTick` for this row only, so ticks repaint only this leaf and never re-render `PaneRow`,
- * `WorkspaceSection`, or `MuxOverviewScreen`; static rows and off-screen/filtered rows schedule no timers.
+ * Leaf clock for one visible pane row: owns `useTick` (one timer per active row, none for static/empty/filtered rows)
+ * and renders the row's main `Pressable` (with its live screen-reader `accessibilityLabel`) plus line-2 metadata.
+ * Keeping static leading/title elements as props lets ticks update both visible times and VoiceOver announcements
+ * without re-rendering `PaneRow`, `WorkspaceSection`, or `MuxOverviewScreen`.
  */
-export const PaneRowMeta = memo(function PaneRowMeta({
+export const PaneRowContent = memo(function PaneRowContent({
   item,
   label,
+  remoteMachine,
   skewMs,
   compact,
   head,
   pending,
+  primary,
+  busy,
+  pressDisabled,
+  actionHint,
+  onPress,
+  leading,
+  titleRow,
   theme,
   styles,
 }: {
   item: FlatAgent;
   label: string;
+  remoteMachine: string | null;
   skewMs: number;
   compact: boolean;
   head: string | null;
   pending: string | null;
+  primary: PrimaryRowAction;
+  busy: boolean;
+  pressDisabled: boolean;
+  actionHint: string | undefined;
+  onPress(): void;
+  leading: ReactNode;
+  titleRow: ReactNode;
   theme: Theme;
   styles: Styles;
 }) {
   const nowMs = Date.now() + skewMs;
   const intervalMs = pending ? null : rowTickIntervalMs(item.agent, nowMs, compact);
   useTick(intervalMs);
-  const { place, pin, times, alert } = rowTexts(item, label, nowMs, { compact, grouped: true });
+  const { place, pin, times, alert, speech } = rowTexts(item, label, nowMs, { compact, grouped: true });
   const line2Lead = [compact ? null : head, place].filter(Boolean).join(" · ");
   const line2Pin = pin || null;
   const line2Tail = pending ?? (times || null);
-  if (!line2Lead && !line2Pin && !line2Tail) return null;
+  const hasLine2 = Boolean(line2Lead || line2Pin || line2Tail);
   return (
-    <View style={styles.paneMeta}>
-      {line2Lead ? (
-        <Text style={[styles.muted, styles.paneMetaLead]} numberOfLines={1}>
-          {line2Lead}
-        </Text>
-      ) : null}
-      {line2Pin ? (
-        <>
-          {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
-          <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
-            {line2Pin}
-          </Text>
-        </>
-      ) : null}
-      {line2Tail ? (
-        <>
-          {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
-          <Text
-            style={[
-              styles.muted,
-              styles.paneMetaTail,
-              !pending && alert ? { color: toneColor(theme, "warning") } : undefined,
-            ]}
-            numberOfLines={1}
-          >
-            {line2Tail}
-          </Text>
-        </>
-      ) : null}
-    </View>
+    <Pressable
+      accessibilityRole={primary ? "button" : "text"}
+      accessibilityState={primary ? { busy, disabled: busy } : undefined}
+      accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
+      accessibilityHint={actionHint}
+      disabled={pressDisabled}
+      onPress={onPress}
+      style={({ pressed }) => [styles.row, styles.grow, { gap: 10 }, pressed && !pressDisabled && styles.pressed]}
+    >
+      {leading}
+      <View style={styles.paneMain}>
+        {titleRow}
+        {hasLine2 ? (
+          <View style={styles.paneMeta}>
+            {line2Lead ? (
+              <Text style={[styles.muted, styles.paneMetaLead]} numberOfLines={1}>
+                {line2Lead}
+              </Text>
+            ) : null}
+            {line2Pin ? (
+              <>
+                {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
+                  {line2Pin}
+                </Text>
+              </>
+            ) : null}
+            {line2Tail ? (
+              <>
+                {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                <Text
+                  style={[
+                    styles.muted,
+                    styles.paneMetaTail,
+                    !pending && alert ? { color: toneColor(theme, "warning") } : undefined,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {line2Tail}
+                </Text>
+              </>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
   );
 });
 
 /**
  * One backend pane. Tapping it does the obvious thing (an agent: open its chat, attaching one if needed; a terminal: open
  * it), and "⋯" opens the pane's sheet with everything else. Wide rows also show inline action buttons; compact rows move
- * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache updates run inside the
- * memoised `PaneRowMeta` leaf so clock ticks do not re-render the row or its section.
+ * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
+ * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
 export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore }: {
   item: FlatAgent;
@@ -118,11 +150,12 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     },
   });
   const busy = link.isPending || terminal.isPending || importInstead.isPending;
-  const press = () => {
+  const openTerminal = terminal.mutate;
+  const press = useCallback(() => {
     if (busy) return;
     if (primary === "openAgent") open(agent, label);
-    else if (primary === "openTerminal") terminal.mutate({ agent, label, workspaceId: item.workspace.id });
-  };
+    else if (primary === "openTerminal") openTerminal({ agent, label, workspaceId: item.workspace.id });
+  }, [busy, primary, open, agent, label, openTerminal, item.workspace.id]);
   const remoteMachine = remoteHostOf(agent.terminalId);
   const showEnableInput = !compact && canEnablePiInput && (agent.inputMode === "degraded" || agent.inputReady === false) && isLocalPiAgent(agent);
   const enableInputButton = showEnableInput ? (
@@ -168,43 +201,43 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : statusLabel(agent.status);
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
-  const speechNow = Math.floor((Date.now() + skewMs) / 60_000) * 60_000;
-  const speech = agentSpeech(item, label, classifyCache(agent.cache, agent.status, speechNow), speechNow);
   const pressDisabled = !primary || busy;
   const actionHint = primary === "openAgent" ? (agent.paseoAgentId ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
+  const leading = (
+    <>
+      <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
+      <HarnessBadge agent={agent} styles={styles} theme={theme} />
+    </>
+  );
+  const titleRow = (
+    <View style={styles.paneTitleRow}>
+      <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
+      {harness ? <Text style={styles.paneHarness} numberOfLines={1}>{harness}</Text> : null}
+      {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
+    </View>
+  );
 
   return (
     <View style={first ? undefined : styles.paneRowDivider}>
       <View style={styles.paneRow}>
-        <Pressable
-          accessibilityRole={primary ? "button" : "text"}
-          accessibilityState={primary ? { busy, disabled: busy } : undefined}
-          accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
-          accessibilityHint={actionHint}
-          disabled={pressDisabled}
+        <PaneRowContent
+          item={item}
+          label={label}
+          remoteMachine={remoteMachine}
+          skewMs={skewMs}
+          compact={compact}
+          head={head}
+          pending={pending}
+          primary={primary}
+          busy={busy}
+          pressDisabled={pressDisabled}
+          actionHint={actionHint}
           onPress={press}
-          style={({ pressed }) => [styles.row, styles.grow, { gap: 10 }, pressed && !pressDisabled && styles.pressed]}
-        >
-          <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
-          <HarnessBadge agent={agent} styles={styles} theme={theme} />
-          <View style={styles.paneMain}>
-            <View style={styles.paneTitleRow}>
-              <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
-              {harness ? <Text style={styles.paneHarness} numberOfLines={1}>{harness}</Text> : null}
-              {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
-            </View>
-            <PaneRowMeta
-              item={item}
-              label={label}
-              skewMs={skewMs}
-              compact={compact}
-              head={head}
-              pending={pending}
-              theme={theme}
-              styles={styles}
-            />
-          </View>
-        </Pressable>
+          leading={leading}
+          titleRow={titleRow}
+          theme={theme}
+          styles={styles}
+        />
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
         <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>
