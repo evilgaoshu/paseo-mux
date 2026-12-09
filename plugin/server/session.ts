@@ -16,7 +16,7 @@ import { chatTitle } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
-import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
+import { emptyTimelineState, seedTimeline, type TimelineRow, type TimelineState } from "./timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
@@ -90,7 +90,7 @@ export interface SessionState {
   /** Foreground process of the pane as last validated; the pane half of an adapter's input target. */
   process: PaneProcessInfo | null;
   reader: TranscriptReader | null;
-  timeline: ReadonlyMap<string, string>;
+  timeline: TimelineState;
   snapshot: TranscriptSnapshot | null;
   outcome: "active" | "readonly";
   connected: boolean;
@@ -649,7 +649,11 @@ export class MuxHarnessSession {
     this.state.tracker.close();
   }
 
-  /** Refresh terminal, native session, foreground leader and process-local nonce. */
+  /**
+   * Refresh terminal, native session, foreground leader and process-local nonce.
+   * Always queries live backend state (never cached) so a stale pre-restart `sessionRef`
+   * or `pid` can never falsely freeze the chat or hide a process replacement.
+   */
   async validateAgent(moveRetry = false, seq = ++this.validationSeq): Promise<AgentInfo | null> {
     const generation = this.state.generation;
     const binding = this.state.binding;
@@ -718,7 +722,9 @@ export class MuxHarnessSession {
     if (remoteHost && !remoteIdentityCapable(agent.pane_id)) {
       return freezeRemote(remoteHost);
     }
-    const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(await this.deps.request("pane.process_info", { pane_id: agent.pane_id }, { signal: this.signal }));
+    const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(
+      await this.deps.request("pane.process_info", { pane_id: agent.pane_id }, { signal: this.signal }),
+    );
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     const process = result.process_info;
     const pid = process.foreground_process_group_id;

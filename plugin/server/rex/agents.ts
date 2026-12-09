@@ -260,12 +260,14 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
 
   /**
    * With `terminalId` (a session validating its bound pane) the list is read live from the pane's own host, bypassing
-   * the overview cache, and a remote host that cannot be reached throws instead of yielding an empty list: an outage
-   * must surface as a disconnect, never as "agent unavailable".
+   * the overview cache. A remote host that cannot be reached throws instead of yielding an empty list: an outage must
+   * surface as a disconnect, never as "agent unavailable".
    */
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
     const target = terminalId ? parseRexPaneTarget(terminalId) : null;
-    if (target) return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
+    if (target) {
+      return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
+    }
     const { agents } = await this.snapshotState(options);
     return { type: "agent_list", agents };
   }

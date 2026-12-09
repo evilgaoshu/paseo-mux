@@ -86,11 +86,25 @@ function shellExecution(id: string, message: Record<string, unknown>): ToolItem 
     { ...row, status: "completed", error: null };
 }
 
-export function mapPiBranchToProviderItems(branch: readonly PiEntry[], namespace: string) {
-  const items: ProviderTimelineItem[] = [];
-  const timestamps: Record<string, string> = {};
+export interface PiTimelineState {
+  readonly namespace: string;
+  items: ProviderTimelineItem[];
+  timestamps: Record<string, string>;
   // A stack per native ID pairs each result with the nearest still-unresolved call.
-  const pending = new Map<string, { position: number; name: string; input: unknown }[]>();
+  pending: Map<string, { position: number; name: string; input: unknown }[]>;
+}
+
+export function createPiTimelineState(namespace: string): PiTimelineState {
+  return {
+    namespace,
+    items: [],
+    timestamps: {},
+    pending: new Map(),
+  };
+}
+
+export function foldPiTimeline(state: PiTimelineState, branch: readonly PiEntry[]): void {
+  const { namespace, items, timestamps, pending } = state;
   for (const entry of branch) {
     const id = (kind: string, index = 0) => `${namespace}:${JSON.stringify([entry.id, kind, index])}`;
     const emit = (item: ProviderTimelineItem) => {
@@ -170,5 +184,10 @@ export function mapPiBranchToProviderItems(branch: readonly PiEntry[], namespace
         break;
     }
   }
-  return { items, timestamps };
+}
+
+export function mapPiBranchToProviderItems(branch: readonly PiEntry[], namespace: string) {
+  const state = createPiTimelineState(namespace);
+  foldPiTimeline(state, branch);
+  return { items: state.items, timestamps: state.timestamps };
 }
