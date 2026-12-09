@@ -24,7 +24,7 @@ Paseo can run Claude Code, Codex, Antigravity, Pi and others itself: the daemon 
 | Approvals | Paseo's permission prompts | The terminal's own dialog as an `[Allow]`/`[Deny]` card; Allow confirms one time only |
 | Model, mode, thinking | Picked in Paseo, saved in agent profiles | Set in the terminal (Pi: live model and thinking controls) |
 | Overview | Paseo's workspaces | The **Mux** screen: every pane across backends, who needs you, search and filters |
-| Caveats | | Typing in the terminal while Paseo sends can interleave; images, files and text only |
+| Caveats | | Leftover terminal drafts are caught before sending on tmux and Rex (on herdr-core, `terminal.read` strips ANSI colors so single-line drafts can't be distinguished from placeholder hints and are not blocked — multi-line drafts, bash mode and open menus are still caught), and tmux verifies pasted text before pressing Enter; typing mid-send can still interleave on herdr-core/Rex; images, files and text only |
 
 Use the built-in agents when the work starts and stays in Paseo. Use Mux when you live in a terminal multiplexer and want to watch, answer and steer those same agents from your desktop or phone.
 

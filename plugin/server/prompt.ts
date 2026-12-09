@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { remoteHostOf } from "../shared/remote.js";
-import type { PromptDelivery } from "./harness/types.js";
+import type { PromptDelivery, PromptDeliveryContext } from "./harness/types.js";
 import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
@@ -244,15 +244,23 @@ export class PromptController {
       const target = { pid: occupant.pid, ref, instanceId: occupant.instanceId,
         paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, agentKind: activeAgent.agent ?? null,
         pane: { paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, process: processInfo } };
-      const ctx = {
+      const ctx: PromptDeliveryContext = {
         clientMessageId: prompt.clientMessageId,
         delivery: prompt.delivery,
+        ...(session.deps.promptSettleMs !== undefined ? { promptSettleMs: session.deps.promptSettleMs } : {}),
         signal: session.signal,
         request: session.deps.request,
       };
 
+      const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
       let outcome: PromptDelivery;
-      if (wantsBracketedPaste) {
+      const preCheck = wantsBracketedPaste && session.adapter.checkPromptInput
+        ? await session.adapter.checkPromptInput(target, followUpText, ctx)
+        : null;
+      if (!session.current(generation)) return;
+      if (preCheck) {
+        outcome = preCheck;
+      } else if (wantsBracketedPaste) {
         const useSingleLine = pasteMode === "bracketed-line" && savedImagePaths.every((p) => !/\s/.test(p));
         const payloads = useSingleLine ? [savedImagePaths.join(" ")] : savedImagePaths;
         const settleMs =
@@ -285,12 +293,15 @@ export class PromptController {
             };
           }
         } else {
-          const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
           const imageOnlyLabel = savedImagePaths.length === 1 ? "[Attached image]" : `[Attached ${savedImagePaths.length} images]`;
           deliveredLabel = followUpText.trim() ? followUpText : imageOnlyLabel;
           if (!isSteer && state.pending) state.pending.text = deliveredLabel;
           if (followUpText.trim()) {
-            outcome = await session.adapter.submitPrompt(target, followUpText, ctx);
+            outcome = await session.adapter.submitPrompt(target, followUpText, {
+              ...ctx,
+              hasPastedAttachments: true,
+              expectedAttachmentPaths: savedImagePaths,
+            });
           } else {
             // Pure-image submission sends a raw Enter key without `agent.prompt`: re-verify occupant and blocked status
             // after the bracketed-paste settle delay so we never press Enter into a shell or an approval prompt.
@@ -328,10 +339,10 @@ export class PromptController {
               return;
             }
             if (preEnterError !== null) {
-              outcome = { type: "rejected", message: preEnterError };
+              outcome = { type: "written_not_submitted", message: preEnterError };
             } else if (!preEnterAgent || !state.connected || state.outcome !== "active") {
               outcome = {
-                type: "rejected",
+                type: "written_not_submitted",
                 message: "The bound native agent became unavailable after images were pasted; Enter was not sent",
               };
             } else {
@@ -344,12 +355,12 @@ export class PromptController {
                 preEnterAgent.terminal_id !== activeAgent.terminal_id
               ) {
                 outcome = {
-                  type: "rejected",
+                  type: "written_not_submitted",
                   message: "The bound agent changed after images were pasted; Enter was not sent",
                 };
               } else if (preEnterAgent.agent_status === "blocked") {
                 outcome = {
-                  type: "rejected",
+                  type: "written_not_submitted",
                   message: "The agent is waiting for approval after images were pasted; Enter was not sent",
                 };
               } else if (
@@ -358,7 +369,7 @@ export class PromptController {
                   : preEnterAgent.agent_status !== "idle" && preEnterAgent.agent_status !== "done"
               ) {
                 outcome = {
-                  type: "rejected",
+                  type: "written_not_submitted",
                   message: isSteer
                     ? "The active turn ended after images were pasted; Enter was not sent"
                     : "The agent became busy after images were pasted; Enter was not sent",
@@ -368,7 +379,7 @@ export class PromptController {
                 // so a screen/process change while they ran (or before the write) fails safely without sending Enter.
                 if (screenReadError !== null || expectedScreenHash === null) {
                   outcome = {
-                    type: "rejected",
+                    type: "written_not_submitted",
                     message: screenReadError ?? "Could not verify the terminal screen before submitting images; Enter was not sent",
                   };
                 } else {
@@ -381,6 +392,7 @@ export class PromptController {
                         expected_screen_hash: expectedScreenHash,
                         expected_pid: currentOccupant.pid,
                         screen: { source: "visible", strip_ansi: true },
+                        mark_prompt_submitted: true,
                       },
                       { signal: session.signal },
                     );
@@ -392,7 +404,7 @@ export class PromptController {
                       };
                     } else if (parsedWrite.data.type === "rejected") {
                       outcome = {
-                        type: "rejected",
+                        type: "written_not_submitted",
                         message:
                           parsedWrite.data.code === "screen_changed"
                             ? "The terminal screen changed after images were pasted; Enter was not sent"
@@ -443,9 +455,10 @@ export class PromptController {
         return;
       }
       if (!session.current(generation)) return;
-      if (outcome.type === "rejected") {
-        // A definite rejection starts no terminal turn here: the tracker cannot see the stale-`working` echo guard, so
-        // the reconcile below lets the backend's real status decide whether the pane is busy with someone else's work.
+      if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+        // A definite rejection or unsubmitted paste starts no terminal turn here: the tracker cannot see the
+        // stale-`working` echo guard, so the reconcile below lets the backend's real status decide whether the
+        // pane is busy with someone else's work.
         state.tracker.rejectPending(outcome.message, { startTerminalTurn: false });
         state.workingSeen = false;
         state.pending = null;

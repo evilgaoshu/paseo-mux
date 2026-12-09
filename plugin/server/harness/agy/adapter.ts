@@ -1,11 +1,11 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
-import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
+import { createTuiPromptSupport } from "../tui-prompt.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
-import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
+import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
 import {
@@ -220,26 +220,7 @@ export const agyAdapter: AgyAdapter = {
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
-    const expectation = {
-      terminalId: target.terminalId,
-      sessionRef: target.ref,
-      accepts: (kind: string | null | undefined) => kind === "agy",
-    };
-    try {
-      return classifyPromptDelivery(
-        await request(
-          "agent.prompt",
-          { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
-          { signal },
-        ),
-        undefined,
-        expectation,
-      );
-    } catch (error) {
-      return classifyPromptDelivery(undefined, error, expectation);
-    }
-  },
+  ...createTuiPromptSupport({ harness: "agy", label: "Antigravity", nativeKind: "agy" }),
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,
