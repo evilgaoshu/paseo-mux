@@ -113,7 +113,7 @@ describe("codexAdapter", () => {
     });
     expect(accepted).toEqual({ type: "accepted" });
     expect(calls).toEqual([
-      { method: "pane.read", params: { pane_id: "pane-1", source: "visible", strip_ansi: true } },
+      { method: "pane.read", params: { pane_id: "pane-1", source: "visible", strip_ansi: false } },
       { method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } },
     ]);
 

@@ -349,6 +349,7 @@ describe("native two-step bracketed-paste image delivery", () => {
             expected_screen_hash: hashGuardedScreen("ready > /tmp/pasted.png"),
             expected_pid: 100,
             screen: { source: "visible", strip_ansi: true },
+            mark_prompt_submitted: true,
           },
         },
       ]);

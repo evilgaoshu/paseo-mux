@@ -292,6 +292,8 @@ export interface PromptDeliveryContext {
   delivery?: "auto" | "steer";
   /** True when image attachments were just pasted into the input box before submitting follow-up text. */
   hasPastedAttachments?: boolean;
+  /** Exact saved attachment paths already pasted before follow-up text (strictly allowlisted in leading prefix checks). */
+  expectedAttachmentPaths?: readonly string[];
   /** Tests: override settle delay between pasting prompt text and verifying the terminal screen before Enter. */
   promptSettleMs?: number;
   signal: AbortSignal;

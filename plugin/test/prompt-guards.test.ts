@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   checkLexicalPromptHazard,
@@ -9,10 +12,16 @@ import {
   verifyPastedInput,
 } from "../server/harness/prompt-guards.js";
 
+const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 const RULE = "─".repeat(72);
+const ANSI_RULE = `\x1b[38;5;244m${RULE}\x1b[39m`;
 
 function claudeRuled(interior: string[], below: string[] = ["  ? for shortcuts"], above: string[] = []): string {
   return [...above, RULE, ...interior, RULE, ...below].join("\n");
+}
+
+function claudeAnsiRuled(interior: string[], below: string[] = ["  ? for shortcuts"], above: string[] = []): string {
+  return [...above, ANSI_RULE, ...interior, ANSI_RULE, ...below].join("\n");
 }
 
 function boxed(interior: string[], below: string[] = [], above: string[] = []): string {
@@ -20,6 +29,14 @@ function boxed(interior: string[], below: string[] = [], above: string[] = []): 
   const top = `╭${"─".repeat(width)}╮`;
   const bottom = `╰${"─".repeat(width)}╯`;
   const body = interior.map((line) => `│ ${line.padEnd(width - 2)} │`);
+  return [...above, top, ...body, bottom, ...below].join("\n");
+}
+
+function ansiBoxed(interior: string[], below: string[] = [], above: string[] = []): string {
+  const width = 72;
+  const top = `\x1b[38;5;244m╭${"─".repeat(width)}╮\x1b[39m`;
+  const bottom = `\x1b[38;5;244m╰${"─".repeat(width)}╯\x1b[39m`;
+  const body = interior.map((line) => `\x1b[38;5;244m│\x1b[39m ${line} \x1b[38;5;244m│\x1b[39m`);
   return [...above, top, ...body, bottom, ...below].join("\n");
 }
 
@@ -69,15 +86,35 @@ describe("parseInputBox (claude)", () => {
     ];
     for (const below of footers) {
       expect(parseInputBox("claude", claudeRuled(["❯ "], below)), below.join(" | ")).toEqual({ kind: "empty" });
-      expect(parseInputBox("claude", claudeRuled(["❯ hello world"], below)), below.join(" | ")).toEqual({
+      expect(parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ hello world"], below)), below.join(" | ")).toEqual({
         kind: "draft",
         text: "hello world",
       });
     }
   });
 
-  it("extracts single-line and multi-line/wrapped drafts cleanly", () => {
-    expect(parseInputBox("claude", claudeRuled(["❯ refactor auth middleware█"]))).toEqual({
+  it("distinguishes ANSI dim/gray placeholders & post-reply suggestions from real drafts, and returns unknown when unstyled", () => {
+    // Arbitrary Claude post-reply gray suggestion (not matching `Try "..."`) rendered with SGR 2 dim -> empty.
+    const postReplySuggestion = claudeAnsiRuled(
+      ["\x1b[39m❯\u00a0\x1b[2mrun the unit tests and fix any failures\x1b[0m"],
+      ["  \x1b[38;5;246m⏸ manual mode on · ? for shortcuts · ← for agents\x1b[39m"],
+    );
+    expect(parseInputBox("claude", postReplySuggestion)).toEqual({ kind: "empty" });
+
+    // Muted 256-color gray placeholder -> empty.
+    const gray256Placeholder = claudeAnsiRuled(["\x1b[39m❯ \x1b[38;5;244mWrite a migration plan\x1b[39m"]);
+    expect(parseInputBox("claude", gray256Placeholder)).toEqual({ kind: "empty" });
+
+    // Real user draft with inline dim autocomplete suffix -> draft containing only the typed prefix.
+    const draftWithInlineGhost = claudeAnsiRuled(["\x1b[39m❯\u00a0refactor\x1b[2m the auth middleware\x1b[0m"]);
+    expect(parseInputBox("claude", draftWithInlineGhost)).toEqual({ kind: "draft", text: "refactor" });
+
+    // Unrecognised single-line text with NO ANSI color attributes -> unknown (never false-blocks on gray suggestions).
+    expect(parseInputBox("claude", claudeRuled(["❯ run the unit tests"]))).toEqual({ kind: "unknown" });
+  });
+
+  it("extracts single-line (ANSI-styled) and multi-line/wrapped drafts cleanly", () => {
+    expect(parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ refactor auth middleware█"]))).toEqual({
       kind: "draft",
       text: "refactor auth middleware",
     });
@@ -102,16 +139,16 @@ describe("parseInputBox (claude)", () => {
     });
 
     // Normal user prompt containing approval-like wording must NOT be misclassified as an approval dialog.
-    const questionDraft = claudeRuled([
-      "❯ Should we allow empty strings in parseConfig?",
+    const questionDraft = claudeAnsiRuled([
+      "\x1b[39m❯ Should we allow empty strings in parseConfig?",
     ]);
     expect(parseInputBox("claude", questionDraft)).toEqual({
       kind: "draft",
       text: "Should we allow empty strings in parseConfig?",
     });
 
-    const trustQuestionDraft = claudeRuled([
-      "❯ Do you want to trust the proxy header in middleware?",
+    const trustQuestionDraft = claudeAnsiRuled([
+      "\x1b[39m❯ Do you want to trust the proxy header in middleware?",
     ]);
     expect(parseInputBox("claude", trustQuestionDraft)).toEqual({
       kind: "draft",
@@ -134,7 +171,7 @@ describe("parseInputBox (claude)", () => {
     });
   });
 
-  it("detects @ file and / slash command completion overlays below the input box", () => {
+  it("detects @ file and / slash command completion overlays above and below the input box", () => {
     const atWithCursor = claudeRuled(
       ["❯ inspect @server/har"],
       [
@@ -145,6 +182,7 @@ describe("parseInputBox (claude)", () => {
     );
     expect(parseInputBox("claude", atWithCursor)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "inspect @server/har",
     });
 
@@ -158,6 +196,7 @@ describe("parseInputBox (claude)", () => {
     );
     expect(parseInputBox("claude", atNoCursor)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "check @package",
     });
 
@@ -168,6 +207,7 @@ describe("parseInputBox (claude)", () => {
     );
     expect(parseInputBox("claude", atSingle)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "check @package.json",
     });
 
@@ -178,6 +218,7 @@ describe("parseInputBox (claude)", () => {
     );
     expect(parseInputBox("claude", atWithDot)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "inspect @src/pr",
     });
 
@@ -188,10 +229,11 @@ describe("parseInputBox (claude)", () => {
     );
     expect(parseInputBox("claude", hintPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "@README",
     });
 
-    // Slash command completion rows.
+    // Slash command completion rows below box.
     const slashPopup = claudeRuled(
       ["❯ /comp"],
       [
@@ -201,7 +243,41 @@ describe("parseInputBox (claude)", () => {
     );
     expect(parseInputBox("claude", slashPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "slash",
       text: "/comp",
+    });
+
+    // Real Claude Code 2.1.332 `@foo` popup rendered ABOVE the top rule (`+ path` rows).
+    const realClaudeAtAbove = claudeRuled(
+      ["❯\u00a0check @foo"],
+      ["  ⏸ manual mode on"],
+      [
+        "▎ https://code.claude.com/docs/en/permission-modes",
+        "    + foo.txt",
+        "    + .codex-home/skills/.system/openai-docs/references/official-docs.md",
+      ],
+    );
+    expect(parseInputBox("claude", realClaudeAtAbove)).toEqual({
+      kind: "completion_menu",
+      menuKind: "mention",
+      text: "check @foo",
+    });
+
+    // Real Claude Code 2.1.332 `/cost` popup rendered ABOVE the top rule (`❯ /usage (cost)`).
+    const realClaudeCostAbove = claudeRuled(
+      ["❯\u00a0/cost"],
+      ["  ⏸ manual mode on"],
+      [
+        "▎ https://code.claude.com/docs/en/permission-modes",
+        "  ❯ /usage (cost)               Show session cost, plan usage, and activity stats",
+        "    /context                    Show what fills the context",
+        "    /resume                     Resume a previous session",
+      ],
+    );
+    expect(parseInputBox("claude", realClaudeCostAbove)).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      text: "/cost",
     });
   });
 
@@ -320,11 +396,29 @@ describe("parseInputBox (codex)", () => {
       ["  v0.42.0", "  ? for shortcuts   87% context left"],
     );
     expect(parseInputBox("codex", framedPlaceholderWithVersionFooter)).toEqual({ kind: "empty" });
+
+    // Real Codex 0.174.0 ANSI `-e` screen with an arbitrary per-session random placeholder in SGR 2 dim -> empty.
+    const codexRandomDimPlaceholder = [
+      `\x1b[38;2;128;128;128m${RULE}`,
+      `\x1b[1m\x1b[39m›\x1b[0m \x1b[2mReview my uncommitted git diff for race conditions\x1b[0m`,
+      `\x1b[38;2;128;128;128m${RULE}`,
+      `\x1b[39m  \x1b[38;2;246;226;183mGPT-6.2-Sol default\x1b[39m · /tmp/pmx-workspace`,
+    ].join("\n");
+    expect(parseInputBox("codex", codexRandomDimPlaceholder)).toEqual({ kind: "empty" });
+
+    // Same arbitrary random placeholder WITHOUT ANSI -> returns `unknown` (never locks user out as a false draft).
+    const codexRandomUnstyled = [
+      RULE,
+      "› Review my uncommitted git diff for race conditions",
+      RULE,
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(parseInputBox("codex", codexRandomUnstyled)).toEqual({ kind: "unknown" });
   });
 
   it("extracts drafts (including drafts mentioning codex/gpt/o3 and wrapped multi-line drafts)", () => {
     const draftMentioningModel = [
-      "› Ask codex to compare gpt-5.4 and o3 on this benchmark",
+      "\x1b[1m\x1b[39m›\x1b[0m Ask codex to compare gpt-5.4 and o3 on this benchmark",
       "",
       "  ? for shortcuts                                         85% context left",
     ].join("\n");
@@ -433,7 +527,7 @@ describe("parseInputBox (codex)", () => {
     ).toEqual({ kind: "bash_mode", text: "npm test" });
   });
 
-  it("detects Codex completion popups (slash commands, @ files, second › cursor, bordered)", () => {
+  it("detects Codex completion popups (above and below: slash commands, @ files, second › cursor, bordered)", () => {
     const slashIndented = [
       "› /mo",
       "  /model          choose what model and reasoning effort to use",
@@ -443,6 +537,7 @@ describe("parseInputBox (codex)", () => {
     ].join("\n");
     expect(parseInputBox("codex", slashIndented)).toEqual({
       kind: "completion_menu",
+      menuKind: "slash",
       text: "/mo",
     });
 
@@ -455,6 +550,7 @@ describe("parseInputBox (codex)", () => {
     ].join("\n");
     expect(parseInputBox("codex", slashSecondCursorFirst)).toEqual({
       kind: "completion_menu",
+      menuKind: "slash",
       text: "/mo",
     });
 
@@ -468,6 +564,7 @@ describe("parseInputBox (codex)", () => {
     ].join("\n");
     expect(parseInputBox("codex", slashSecondCursorMiddle)).toEqual({
       kind: "completion_menu",
+      menuKind: "slash",
       text: "/m",
     });
 
@@ -480,6 +577,7 @@ describe("parseInputBox (codex)", () => {
     ].join("\n");
     expect(parseInputBox("codex", atFilePopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "inspect @src/ser",
     });
 
@@ -492,6 +590,7 @@ describe("parseInputBox (codex)", () => {
     ].join("\n");
     expect(parseInputBox("codex", multilineAtPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "Please check the auth flow\nand inspect @package.json",
     });
 
@@ -502,7 +601,39 @@ describe("parseInputBox (codex)", () => {
     );
     expect(parseInputBox("codex", borderedPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "check @src/",
+    });
+
+    // Real Codex 0.174.0 `@foo` popup rendered ABOVE the top horizontal rule.
+    const realCodexAtAbove = [
+      "  official-docs.md           .codex-home/skills/.system/openai-docs/references/     File",
+      "  model-selection.md         .codex-home/skills/.system/openai-docs/references/     File",
+      "  enter/tab insert · esc close · ↑/↓ select · ←/→ filter",
+      RULE,
+      "› check @foo",
+      RULE,
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(parseInputBox("codex", realCodexAtAbove)).toEqual({
+      kind: "completion_menu",
+      menuKind: "mention",
+      text: "check @foo",
+    });
+
+    // Real Codex 0.174.0 `/status` popup rendered ABOVE the top horizontal rule.
+    const realCodexStatusAbove = [
+      "› /status      show current session configuration and token usage",
+      "  /statusline  configure which items appear in the status line",
+      RULE,
+      "› /status",
+      RULE,
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(parseInputBox("codex", realCodexStatusAbove)).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      text: "/status",
     });
   });
 
@@ -528,30 +659,31 @@ describe("parseInputBox (codex)", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseInputBox (agy)", () => {
-  it("recognizes empty boxed/ruled Antigravity input boxes and common placeholders", () => {
-    const placeholders = [
-      "",
-      "█",
-      "Ask anything...",
-      "Ask anything…",
-      "Type your message...",
-      "Type a message...",
-      "Send a message...",
-    ];
-    for (const placeholder of placeholders) {
-      expect(
-        parseInputBox("agy", boxed([`> ${placeholder}`], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"])),
-        `placeholder="${placeholder}"`,
-      ).toEqual({ kind: "empty" });
-    }
-
-    expect(parseInputBox("agy", [RULE, "❯ Ask anything...", RULE, "  Auto · Gemini 2.5 Pro"].join("\n"))).toEqual({
+  it("recognizes empty boxed/ruled Antigravity input boxes, ANSI dim placeholders, and returns unknown for unstyled guesses", () => {
+    expect(parseInputBox("agy", boxed(["> "], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"]))).toEqual({
+      kind: "empty",
+    });
+    expect(parseInputBox("agy", boxed(["> █"], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"]))).toEqual({
       kind: "empty",
     });
     expect(parseInputBox("agy", boxed(["› "]))).toEqual({ kind: "empty" });
+
+    // Any ANSI dim/gray placeholder -> empty without needing a hardcoded phrase list.
+    expect(
+      parseInputBox("agy", ansiBoxed(["> \x1b[2mAsk anything or type / for commands\x1b[0m"], ["  Auto · Gemini 2.5 Pro"])),
+    ).toEqual({ kind: "empty" });
+
+    // Without ANSI attributes, unrecognised single-line text returns `unknown` (never falsely rejects as a draft).
+    expect(parseInputBox("agy", boxed(["> Ask anything..."], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"]))).toEqual({
+      kind: "unknown",
+    });
   });
 
-  it("extracts drafts and shell mode inside Antigravity input box", () => {
+  it("extracts ANSI-styled single-line drafts, multi-line drafts, and shell mode inside Antigravity input box", () => {
+    expect(
+      parseInputBox("agy", ansiBoxed(["> explain reconnect backoff"], ["  Gemini 2.5 Pro · Auto"])),
+    ).toEqual({ kind: "draft", text: "explain reconnect backoff" });
+
     expect(
       parseInputBox(
         "agy",
@@ -585,6 +717,7 @@ describe("parseInputBox (agy)", () => {
     );
     expect(parseInputBox("agy", belowPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "inspect @plugin/server/",
     });
 
@@ -599,6 +732,7 @@ describe("parseInputBox (agy)", () => {
     );
     expect(parseInputBox("agy", abovePlainPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "mention",
       text: "inspect @src/ser",
     });
 
@@ -611,23 +745,25 @@ describe("parseInputBox (agy)", () => {
     ].join("\n");
     expect(parseInputBox("agy", aboveBoxedSlashPopup)).toEqual({
       kind: "completion_menu",
+      menuKind: "slash",
       text: "/co",
     });
 
-    // Placeholder text must never leak into completion_menu.text when a popup is open over an empty box.
-    const popupOverPlaceholder = boxed(
-      ["> Ask anything..."],
+    // ANSI dim placeholder text must never leak into completion_menu.text when a popup is open over an empty box.
+    const popupOverPlaceholder = ansiBoxed(
+      ["> \x1b[2mAsk anything...\x1b[0m"],
       ["  ↑/↓ to select · tab to autocomplete"],
     );
     expect(parseInputBox("agy", popupOverPlaceholder)).toEqual({
       kind: "completion_menu",
+      menuKind: "other",
       text: "",
     });
   });
 
   it("does not misclassify normal assistant output or markdown blockquotes above an idle box", () => {
-    const screen = boxed(
-      ["> Ask anything..."],
+    const screen = ansiBoxed(
+      ["> \x1b[2mAsk anything...\x1b[0m"],
       ["  Gemini 2.5 Pro · Auto"],
       [
         "  Here is the note from ARCHITECTURE.md:",
@@ -663,6 +799,18 @@ describe("parseInputBox (agy)", () => {
 
     expect(parseInputBox("agy", "⠋ Thinking…")).toEqual({ kind: "unknown" });
     expect(parseInputBox("agy", "$ echo hello\nhello\n$ ")).toEqual({ kind: "unknown" });
+  });
+  it("runs parseInputBox against all checked-in real TUI fixtures in test/fixtures/tui", () => {
+    const readFixture = (rel: string) => fs.readFileSync(path.join(FIXTURES_DIR, rel), "utf8");
+
+    expect(parseInputBox("claude", readFixture("claude/idle.screen.txt"))).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", readFixture("claude/trust-prompt.screen.txt"))).toEqual({ kind: "unknown" });
+
+    expect(parseInputBox("codex", readFixture("codex/idle.screen.txt"))).toEqual({ kind: "empty" });
+    expect(parseInputBox("codex", readFixture("codex/trust-prompt.screen.txt"))).toEqual({ kind: "unknown" });
+
+    expect(parseInputBox("agy", readFixture("agy/trust-prompt.screen.txt"))).toEqual({ kind: "unknown" });
+    expect(parseInputBox("agy", readFixture("agy/login-prompt.screen.txt"))).toEqual({ kind: "unknown" });
   });
 });
 
@@ -729,7 +877,7 @@ describe("verifyPastedInput", () => {
     expect(verifyPastedInput("codex", codexMultiPara, "Para 1\n\nPara 2")).toEqual({ ok: true });
   });
 
-  it("accepts Claude Code collapsed multi-line paste badges only when expectedText has newlines", () => {
+  it("accepts Claude Code & Codex collapsed paste badges and long (>20-line) prompts", () => {
     const badgeScreen = claudeRuled(["❯ [Pasted text #1 +12 lines]"]);
     expect(verifyPastedInput("claude", badgeScreen, "line 1\nline 2\nline 3")).toEqual({ ok: true });
     expect(verifyPastedInput("claude", badgeScreen, "single line text")).toEqual({
@@ -739,9 +887,58 @@ describe("verifyPastedInput", () => {
 
     const singleLineBadge = claudeRuled(["❯ [Pasted text #2 +1 line]"]);
     expect(verifyPastedInput("claude", singleLineBadge, "a\nb")).toEqual({ ok: true });
+
+    // Codex collapses >1000-char pastes into `[Pasted Content N chars]`.
+    const longSingleLine = "x".repeat(1234);
+    const codexCollapsed = [
+      RULE,
+      "› [Pasted Content 1234 chars]",
+      RULE,
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(verifyPastedInput("codex", codexCollapsed, longSingleLine)).toEqual({ ok: true });
+    expect(verifyPastedInput("codex", codexCollapsed, "short text")).toEqual({ ok: false, reason: "mismatch" });
+
+    // Tall prompt (>20 lines inside the input box) must still be recognised and verified.
+    const thirtyLines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
+    const tallScreen = claudeRuled([`❯ ${thirtyLines[0]}`, ...thirtyLines.slice(1).map((l) => `  ${l}`)]);
+    expect(verifyPastedInput("claude", tallScreen, thirtyLines.join("\n"))).toEqual({ ok: true });
   });
 
-  it("supports allowLeadingAttachments while still rejecting trailing garbage or partial word suffix", () => {
+  it("allows standalone slash commands (/cost, /status) even when a slash-command popup is open", () => {
+    const realClaudeCost = claudeRuled(
+      ["❯\u00a0/cost"],
+      ["  ⏸ manual mode on"],
+      [
+        "  ❯ /usage (cost)               Show session cost, plan usage, and activity stats",
+        "    /context                    Show what fills the context",
+      ],
+    );
+    expect(verifyPastedInput("claude", realClaudeCost, "/cost")).toEqual({ ok: true });
+
+    const realCodexStatus = [
+      "› /status      show current session configuration and token usage",
+      "  /statusline  configure which items appear in the status line",
+      RULE,
+      "› /status",
+      RULE,
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(verifyPastedInput("codex", realCodexStatus, "/status")).toEqual({ ok: true });
+
+    // Must still refuse if a `@` mention popup is open or the box text does not match the slash command.
+    const slashWithMentionPopup = claudeRuled(
+      ["❯ /review @foo"],
+      ["  ⏸ manual mode on"],
+      ["    + foo.txt", "    + foo.test.ts"],
+    );
+    expect(verifyPastedInput("claude", slashWithMentionPopup, "/review @foo")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+  });
+
+  it("supports allowLeadingAttachments strictly (only attachment chips / expected paths, never leftover drafts)", () => {
     const withImageChip = claudeRuled(["❯ [Image #1] describe this error"]);
     expect(verifyPastedInput("claude", withImageChip, "describe this error")).toEqual({
       ok: false,
@@ -756,9 +953,32 @@ describe("verifyPastedInput", () => {
       "",
       "  ? for shortcuts   90% context left",
     ].join("\n");
+    // Unlisted path fails unless present in expectedAttachmentPaths:
     expect(
       verifyPastedInput("codex", withPathAttachment, "summarize this chart", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("codex", withPathAttachment, "summarize this chart", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/paseo-img-1.png"],
+      }),
     ).toEqual({ ok: true });
+
+    // CRITICAL (Point 2): leftover draft text before the pasted text MUST be rejected even with allowLeadingAttachments!
+    const withLeftoverDraft = claudeRuled(["❯ leftover draft describe this error"]);
+    expect(
+      verifyPastedInput("claude", withLeftoverDraft, "describe this error", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    const withImageAndLeftoverDraft = claudeRuled(["❯ [Image #1] rm -rf / describe this error"]);
+    expect(
+      verifyPastedInput("claude", withImageAndLeftoverDraft, "describe this error", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    const withLeftoverDraftBeforeBadge = claudeRuled(["❯ leftover draft [Pasted text #1 +4 lines]"]);
+    expect(
+      verifyPastedInput("claude", withLeftoverDraftBeforeBadge, "line 1\nline 2", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
 
     const withImageAndPastedBadge = claudeRuled(["❯ [Image #1] [Pasted text #1 +4 lines]"]);
     expect(

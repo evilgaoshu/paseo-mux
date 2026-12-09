@@ -55,11 +55,12 @@ async function readVisibleScreen(
   request: BackendRequestFn,
   paneId: string,
   signal: AbortSignal,
+  stripAnsi = true,
 ): Promise<string | null> {
   try {
     const raw = await request(
       "pane.read",
-      { pane_id: paneId, source: "visible", strip_ansi: true },
+      { pane_id: paneId, source: "visible", strip_ansi: stripAnsi },
       { signal },
     );
     const parsed = PaneReadResultSchema.safeParse(raw);
@@ -72,16 +73,20 @@ async function readVisibleScreen(
 /**
  * Shared guarded prompt delivery for TUI harnesses (Claude Code, Codex, Antigravity):
  *
- * (a) Pre-send draft / mode / popup check (all backends): reads the visible input box before writing;
- *     refuses with `rejected` when a leftover draft, bash/shell mode, or open completion menu is visible.
- * (b) Split paste -> verify -> guarded Enter (tmux backend for non-steer prompts when the input box was
- *     empty or holds freshly pasted image chips): writes text without Enter, settles, re-reads and verifies
- *     the input box holds the exact text with no popup or bash mode, then submits Enter via
- *     `pane.guarded_send_keys` pinned to the post-paste screen hash and foreground PID. Refusals return
- *     `written_not_submitted` without pressing Enter.
- * (c) Lexical pre-check (fallback when the input box cannot be recognised on any backend, on herdr-core /
- *     Rex where `agent.prompt` is atomic, and for tmux mid-turn `steer` while output is streaming): refuses
- *     prompts ending in `@word` or starting with `!` before anything is written.
+ * (a) Pre-send draft / mode / popup check (all backends): reads the visible terminal screen with ANSI
+ *     attributes preserved (`strip_ansi: false`) so dim placeholder suggestions are distinguished from
+ *     real user drafts; refuses with `rejected` when a leftover draft, bash/shell mode, or open
+ *     completion menu is visible. Unrecognisable or ambiguous unstyled boxes never block blindly.
+ * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
+ *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
+ *     `/command` prompts stay allowed.
+ * (c) Split paste -> verify -> guarded Enter (tmux backend for non-steer prompts when the input box was
+ *     recognised): writes text without Enter, settles, re-reads and verifies the input box holds the
+ *     exact text (with strict attachment-only prefixes when images were pasted) and no completion popup
+ *     or bash mode opened, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste
+ *     screen hash and foreground PID (marking the prompt submitted on `ok`). Refusals return
+ *     `written_not_submitted` without pressing Enter. herdr-core (atomic `terminal.send`) and Rex
+ *     (currently using its own `agent.prompt` paste-delay-Enter path) use (a) and (b).
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
@@ -93,8 +98,7 @@ export function createTuiPromptSupport(
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
       }
-      const usesSplitVerify = isTmuxBackendId(target.paneId) && ctx.delivery !== "steer";
-      const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal);
+      const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
       }
@@ -109,10 +113,9 @@ export function createTuiPromptSupport(
           message: formatPreSendRejection(options.label, parsed),
         };
       }
-      // Catch trailing `@word` before pasting image attachments on paths that will not run split
-      // post-paste verification (`!usesSplitVerify` or unrecognisable box). Skip `leading_bang`
-      // because the pasted image attachment precedes `text` at position 0.
-      if (text.trim() && (!usesSplitVerify || parsed.kind === "unknown")) {
+      // Catch trailing `@word` on all backends BEFORE pasting image attachments so an image is never
+      // stranded in the terminal. Skip `leading_bang` because pasted image chips precede `text` at position 0.
+      if (text.trim()) {
         const hazard = checkLexicalPromptHazard(options.harness, text);
         if (hazard && hazard.kind === "trailing_mention") {
           return {
@@ -143,9 +146,9 @@ export function createTuiPromptSupport(
 
       if (hasAttachments) {
         // Images were already pasted after `checkPromptInput` ran. On non-tmux (or tmux steer), do not
-        // re-reject with (c) and strand the pasted images — delegate directly to `agent.prompt`.
+        // re-reject and strand the pasted images — delegate directly to `agent.prompt`.
         if (usesSplitVerify) {
-          const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal);
+          const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
           if (ctx.signal.aborted) {
             return {
               type: "written_not_submitted",
@@ -153,7 +156,9 @@ export function createTuiPromptSupport(
             };
           }
           const preParsed: ParsedInputBox =
-            preScreen !== null ? parseInputBox(options.harness, preScreen) : { kind: "unknown" };
+            preScreen !== null
+              ? parseInputBox(options.harness, preScreen, { allowUnstyledSingleLineDraft: true })
+              : { kind: "unknown" };
           if (preParsed.kind === "completion_menu" || preParsed.kind === "bash_mode") {
             return {
               type: "written_not_submitted",
@@ -165,8 +170,9 @@ export function createTuiPromptSupport(
           shouldRunSplitVerify = preParsed.kind === "empty" || preParsed.kind === "draft";
         }
       } else {
-        // (a) Pre-send draft / mode / popup check across all backends.
-        const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal);
+        // (a) Pre-send draft / mode / popup check across all backends (with ANSI attributes preserved
+        //     so dim placeholder suggestions are never mistaken for real user drafts).
+        const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
         if (ctx.signal.aborted) {
           return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
         }
@@ -183,16 +189,14 @@ export function createTuiPromptSupport(
           };
         }
 
-        // (c) Lexical pre-check when split verification will not run (non-tmux, tmux steer, or
-        //     unrecognisable input box on any backend).
-        if (!usesSplitVerify || preParsed.kind === "unknown") {
-          const hazard = checkLexicalPromptHazard(options.harness, text);
-          if (hazard) {
-            return {
-              type: "rejected",
-              message: formatLexicalRejection(options.label, hazard),
-            };
-          }
+        // (c) Lexical pre-check on ALL backends (including tmux with an empty input box) so prompts
+        //     ending in `@word` or starting with `!` are refused cleanly before anything is written.
+        const hazard = checkLexicalPromptHazard(options.harness, text);
+        if (hazard) {
+          return {
+            type: "rejected",
+            message: formatLexicalRejection(options.label, hazard),
+          };
         }
 
         shouldRunSplitVerify = usesSplitVerify && preParsed.kind === "empty";
@@ -212,6 +216,15 @@ export function createTuiPromptSupport(
             { signal: ctx.signal },
           );
         } catch (error) {
+          if (hasAttachments) {
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted(
+                "unavailable",
+                error instanceof Error ? error.message : String(error),
+              ),
+            };
+          }
           if (error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code)) {
             return { type: "rejected", message: error.message };
           }
@@ -230,7 +243,7 @@ export function createTuiPromptSupport(
           };
         }
 
-        const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal);
+        const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true);
         if (ctx.signal.aborted) {
           return {
             type: "written_not_submitted",
@@ -246,6 +259,7 @@ export function createTuiPromptSupport(
 
         const check = verifyPastedInput(options.harness, postScreen, text, {
           allowLeadingAttachments: hasAttachments,
+          ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
         });
         if (!check.ok) {
           return {
@@ -264,6 +278,7 @@ export function createTuiPromptSupport(
               expected_screen_hash: expectedScreenHash,
               expected_pid: target.pid,
               screen: { source: "visible", strip_ansi: true },
+              mark_prompt_submitted: true,
             },
             { signal: ctx.signal },
           );
