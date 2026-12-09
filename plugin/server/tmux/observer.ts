@@ -3,6 +3,10 @@ import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
 import { matchesSubscription } from "../backend/observer-hub.js";
 
 export const DEFAULT_TMUX_POLL_MS = 1500;
+/** Upper bound for adaptive idle backoff when panes stay unchanged and no agent is active. */
+export const DEFAULT_TMUX_MAX_POLL_MS = 6000;
+/** Consecutive unchanged idle polls before doubling the observer wait interval. */
+const IDLE_BACKOFF_STREAK = 4;
 
 export interface TmuxObserverSnapshot {
   panes: PaneInfo[];
@@ -18,6 +22,8 @@ export interface TmuxObserverOptions {
   subscriptions?: readonly SubscriptionDescriptor[];
   signal?: AbortSignal;
   pollMs?: number;
+  /** Upper bound (ms) for idle backoff; defaults to `DEFAULT_TMUX_MAX_POLL_MS` (or `4 * pollMs` when `pollMs` is custom). */
+  maxPollMs?: number;
 }
 
 interface PaneFingerprint {
@@ -56,6 +62,10 @@ export function createTmuxObserver(
   options: TmuxObserverOptions = {},
 ): BackendSubscription {
   const pollMs = options.pollMs ?? DEFAULT_TMUX_POLL_MS;
+  const maxPollMs = Math.max(
+    pollMs,
+    options.maxPollMs ?? (options.pollMs !== undefined ? pollMs * 4 : DEFAULT_TMUX_MAX_POLL_MS),
+  );
   const subscriptions = options.subscriptions;
   const signal = options.signal;
 
@@ -103,6 +113,8 @@ export function createTmuxObserver(
   async function* run(): AsyncGenerator<SubscriptionEventEnvelope> {
     let connected = false;
     let previous = new Map<string, PaneFingerprint>();
+    let unchangedStreak = 0;
+    let currentPollMs = pollMs;
 
     try {
       while (!closed) {
@@ -112,8 +124,11 @@ export function createTmuxObserver(
           const snap = await source.snapshotState({ signal: pollController.signal });
           if (closed) return;
 
+          const wasConnected = connected;
           if (!connected) {
             connected = true;
+            unchangedStreak = 0;
+            currentPollMs = pollMs;
             yield { event: "observer.connected", data: undefined };
             if (closed) return;
           }
@@ -206,6 +221,19 @@ export function createTmuxObserver(
 
           previous = current;
 
+          const hasActiveAgent =
+            snap.agents.some((a) => a.agent_status === "working" || a.agent_status === "blocked" || a.launch_pending) ||
+            snap.panes.some((p) => p.agent_status === "working" || p.agent_status === "blocked");
+          if (!wasConnected || events.length > 0 || hasActiveAgent) {
+            unchangedStreak = 0;
+            currentPollMs = pollMs;
+          } else {
+            unchangedStreak++;
+            if (unchangedStreak >= IDLE_BACKOFF_STREAK) {
+              currentPollMs = Math.min(maxPollMs, currentPollMs * 2);
+            }
+          }
+
           for (const event of events) {
             if (closed) return;
             if (matchesSubscription(event, subscriptions)) {
@@ -214,6 +242,8 @@ export function createTmuxObserver(
           }
         } catch (error) {
           if (closed) return;
+          unchangedStreak = 0;
+          currentPollMs = pollMs;
           if (connected) {
             connected = false;
             const reason = error instanceof Error ? error.message : String(error);
@@ -224,7 +254,7 @@ export function createTmuxObserver(
         }
 
         if (closed) return;
-        await wait(pollMs);
+        await wait(currentPollMs);
       }
     } finally {
       close();

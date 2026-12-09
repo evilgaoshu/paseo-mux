@@ -10,6 +10,8 @@ const PROC_SCAN_DEADLINE_MS = 2000;
 const PROC_TABLE_TTL_MS = 500;
 const PROC_SCAN_CONCURRENCY = 64;
 const PS_PATH = "/bin/ps";
+const PS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const PS_TABLE_ARGS = ["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,comm=,args="];
 
 export interface TmuxPaneSeed {
   paneId: string;
@@ -34,7 +36,11 @@ const defaultDeps: ProcessInspectDeps = {
   readFile: (path, encoding) => readFile(path, encoding),
   readlink: (path) => readlink(path),
   execFile: async (file, args, options) => {
-    const { stdout } = await execFileAsync(file, args, { ...options, encoding: "utf8" });
+    const { stdout } = await execFileAsync(file, args, {
+      ...options,
+      encoding: "utf8",
+      maxBuffer: PS_MAX_BUFFER_BYTES,
+    });
     return { stdout };
   },
   now: () => Date.now(),
@@ -197,6 +203,185 @@ async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps, cache:
   };
 }
 
+/** Normalize tmux/ps tty names so `/dev/ttys003`, `ttys003`, and macOS `ps`'s `s003` share one key. */
+export function normalizePsTty(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^\/dev\//, "");
+  if (!trimmed || trimmed === "?" || trimmed === "??" || trimmed === "-") return null;
+  const macShort = /^tty(s\d+)$/.exec(trimmed);
+  return macShort ? macShort[1]! : trimmed;
+}
+
+export interface PsTableEntry {
+  pid: number;
+  pgid: number;
+  tpgid: number;
+  stat: string;
+  ttyKey: string;
+  process: PaneProcessInfoProcess;
+}
+
+export interface PsTable {
+  byPid: Map<number, PsTableEntry>;
+  byPgrp: Map<number, PsTableEntry[]>;
+  /** Foreground (`stat` containing `+`) processes grouped by normalized tty key. */
+  byTty: Map<string, PsTableEntry[]>;
+  at: number;
+}
+
+/** Parse `ps -axww -o pid=,pgid=,tpgid=,stat=,tty=,comm=,args=` output into shared pid/pgrp/tty indices. */
+export function parsePsTableOutput(stdout: string, at = 0): PsTable {
+  const byPid = new Map<number, PsTableEntry>();
+  const byPgrp = new Map<number, PsTableEntry[]>();
+  const byTty = new Map<string, PsTableEntry[]>();
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const pgid = Number(match[2]);
+    const tpgid = Number(match[3]);
+    const stat = match[4]!;
+    const ttyKey = normalizePsTty(match[5]!);
+    if (
+      !Number.isSafeInteger(pid) ||
+      pid <= 0 ||
+      !Number.isSafeInteger(pgid) ||
+      pgid < 0 ||
+      !Number.isSafeInteger(tpgid)
+    ) {
+      continue;
+    }
+    // Only processes attached to a controlling terminal can occupy a tmux pane; skipping `?`/`??`
+    // also ignores background daemons and GUI apps whose executable paths may contain spaces.
+    if (!ttyKey) continue;
+    const comm = match[6]!;
+    const argsStr = (match[7] ?? "").trim();
+    const argv = argsStr ? argsStr.split(/\s+/) : [comm];
+    const entry: PsTableEntry = {
+      pid,
+      pgid,
+      tpgid,
+      stat,
+      ttyKey,
+      process: {
+        pid,
+        name: comm,
+        argv0: argv[0] ?? comm,
+        argv,
+        cmdline: argsStr || comm,
+        cwd: null,
+      },
+    };
+    byPid.set(pid, entry);
+    const group = byPgrp.get(pgid);
+    if (group) group.push(entry);
+    else byPgrp.set(pgid, [entry]);
+    if (stat.includes("+")) {
+      const ttyGroup = byTty.get(ttyKey);
+      if (ttyGroup) ttyGroup.push(entry);
+      else byTty.set(ttyKey, [entry]);
+    }
+  }
+  return { byPid, byPgrp, byTty, at };
+}
+
+async function scanPsTable(deps: ProcessInspectDeps): Promise<PsTable | null> {
+  try {
+    const { stdout } = await deps.execFile(
+      PS_PATH,
+      PS_TABLE_ARGS,
+      { timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C" } },
+    );
+    const table = parsePsTableOutput(stdout, deps.now());
+    return table.byPid.size > 0 ? table : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Shares one in-flight / recent `ps -axww` scan between all panes on non-Linux hosts. */
+class PsTableCache {
+  private table: PsTable | null = null;
+  private inflight: Promise<PsTable | null> | null = null;
+
+  constructor(private readonly deps: ProcessInspectDeps) {}
+
+  /** A table at most `PROC_TABLE_TTL_MS` old, or a fresh scan when `fresh` (joining one already in flight). */
+  get(options: { fresh?: boolean } = {}): Promise<{ table: PsTable | null; fromCache: boolean }> {
+    if (!options.fresh && this.table && this.deps.now() - this.table.at <= PROC_TABLE_TTL_MS) {
+      return Promise.resolve({ table: this.table, fromCache: true });
+    }
+    if (!this.inflight) {
+      this.inflight = scanPsTable(this.deps).then(
+        (table) => {
+          this.table = table;
+          this.inflight = null;
+          return table;
+        },
+        () => {
+          this.inflight = null;
+          return null;
+        },
+      );
+    }
+    return this.inflight.then((table) => ({ table, fromCache: false }));
+  }
+}
+
+function sortForeground(processes: PaneProcessInfoProcess[], fgPgid: number): PaneProcessInfoProcess[] {
+  return [...processes].sort((a, b) => (a.pid === fgPgid ? -1 : b.pid === fgPgid ? 1 : a.pid - b.pid));
+}
+
+function lookupFromPsTable(seed: TmuxPaneSeed, table: PsTable): PaneProcessInfo | null {
+  if (Number.isSafeInteger(seed.panePid) && seed.panePid > 0) {
+    const shell = table.byPid.get(seed.panePid);
+    if (shell) {
+      const fgPgid = shell.tpgid > 0 ? shell.tpgid : shell.pgid;
+      if (fgPgid > 0) {
+        const members = table.byPgrp.get(fgPgid);
+        if (members && members.length > 0) {
+          return {
+            pane_id: seed.paneId,
+            shell_pid: seed.panePid,
+            foreground_process_group_id: fgPgid,
+            tty: seed.paneTty || null,
+            foreground_processes: sortForeground(members.map((m) => m.process), fgPgid),
+          };
+        }
+      }
+    }
+  }
+  const ttyKey = seed.paneTty ? normalizePsTty(seed.paneTty) : null;
+  if (!ttyKey) return null;
+  const ttyMembers = table.byTty.get(ttyKey);
+  if (!ttyMembers || ttyMembers.length === 0) return null;
+  const fgPgid = ttyMembers[0]!.pgid;
+  const fgProcesses = ttyMembers.filter((m) => m.pgid === fgPgid).map((m) => m.process);
+  if (fgProcesses.length === 0) return null;
+  return {
+    pane_id: seed.paneId,
+    shell_pid: seed.panePid > 0 ? seed.panePid : null,
+    foreground_process_group_id: fgPgid,
+    tty: seed.paneTty,
+    foreground_processes: sortForeground(fgProcesses, fgPgid),
+  };
+}
+
+async function inspectViaSharedPs(
+  seed: TmuxPaneSeed,
+  cache: PsTableCache,
+): Promise<PaneProcessInfo | null> {
+  const first = await cache.get();
+  if (!first.table) return null;
+  const found = lookupFromPsTable(seed, first.table);
+  if (found) return found;
+  if (!first.fromCache) return null;
+  // The pane's process may have started after the cached scan: rescan once before falling back.
+  const refreshed = await cache.get({ fresh: true });
+  return refreshed.table ? lookupFromPsTable(seed, refreshed.table) : null;
+}
+
 /** Parse `ps -ww -t <tty> -o pid=,pgid=,stat=,comm=,args=` output into foreground processes (stat containing `+`). */
 export function parsePsTtyOutput(stdout: string): { pgid: number | null; processes: PaneProcessInfoProcess[] } {
   const processes: PaneProcessInfoProcess[] = [];
@@ -259,19 +444,21 @@ async function inspectViaPs(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
 /**
  * Create an inspector for the live foreground process group inside tmux panes.
  * On Linux all panes share one `/proc` scan per {@link PROC_TABLE_TTL_MS} (zero subprocesses);
- * when that scan is incomplete, and on macOS/BSD, it uses `/bin/ps -t <tty>`.
+ * on macOS/BSD all panes share one `/bin/ps -axww` scan per {@link PROC_TABLE_TTL_MS}, falling back
+ * to per-tty `/bin/ps -t <tty>` only when the shared scan fails or misses the pane.
  * Falls back to tmux's reported `pane_pid` + `pane_current_command` if process inspection is unavailable.
  */
 export function createTmuxProcessInspector(
   overrides: Partial<ProcessInspectDeps> = {},
 ): (seed: TmuxPaneSeed) => Promise<PaneProcessInfo> {
   const deps: ProcessInspectDeps = { ...defaultDeps, ...overrides };
-  const cache = new ProcTableCache(deps);
+  const procCache = new ProcTableCache(deps);
+  const psCache = new PsTableCache(deps);
   return async (seed) => {
     const detected =
       deps.platform === "linux"
-        ? (await inspectLinux(seed, deps, cache)) ?? (await inspectViaPs(seed, deps))
-        : await inspectViaPs(seed, deps);
+        ? (await inspectLinux(seed, deps, procCache)) ?? (await inspectViaPs(seed, deps))
+        : (await inspectViaSharedPs(seed, psCache)) ?? (await inspectViaPs(seed, deps));
     if (detected && detected.foreground_processes.length > 0) return detected;
     return fallbackProcessInfo(seed);
   };
