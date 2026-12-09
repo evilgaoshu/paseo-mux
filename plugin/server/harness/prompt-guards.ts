@@ -1515,11 +1515,11 @@ export function verifyPastedInput(
   }
 }
 
-export function checkLexicalPromptHazard(harness: GuardedPromptHarnessId, text: string): LexicalHazard | null {
+export function checkLexicalPromptHazard(_harness: GuardedPromptHarnessId, text: string): LexicalHazard | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  if ((harness === "claude" || harness === "codex") && trimmed.startsWith("!")) {
+  if (trimmed.startsWith("!")) {
     return { kind: "leading_bang", token: "!" };
   }
 

@@ -37,7 +37,7 @@ Folder fields suggest folders the backends and Paseo already know, then subdirec
 
 ## Chatting
 
-- **Sending.** A message is accepted while the agent is idle. While it is working, Claude Code, Codex, Antigravity and Pi take a **steer** (Paseo's send-while-running) and Mux types it into the running turn. Before writing to Claude Code, Codex or Antigravity, Mux checks the terminal input box (using ANSI attributes to tell dim placeholder hints apart from real drafts) and refuses if a draft, shell/bash mode or completion menu is already open, and runs a lexical pre-check across all backends refusing prompts that end in `@word` or start with `!` (Claude Code/Codex); `/command` prompts stay allowed.
+- **Sending.** A message is accepted while the agent is idle. While it is working, Claude Code, Codex, Antigravity and Pi take a **steer** (Paseo's send-while-running) and Mux types it into the running turn. Before writing to Claude Code, Codex or Antigravity, Mux checks the terminal input box (using ANSI attributes on tmux and Rex to tell dim placeholder hints apart from real drafts) and refuses if a draft, shell/bash mode or completion menu is already open — note that `herdr-core`'s `terminal.read` returns plain text without ANSI colors, so single-line drafts on herdr-core are not caught (multi-line drafts, bash mode and open menus are still refused). Mux also runs a lexical pre-check across all backends refusing prompts that end in `@word` or start with `!`; `/command` prompts stay allowed.
 - **Images and files.** Images are pasted into Claude Code, Codex and Antigravity the way their TUIs accept them; uploaded files are sent as paths.
 - **Approvals.** When Claude Code, Codex or Antigravity stops on a confirmation dialog, Paseo shows `[Allow]`/`[Deny]`. Before pressing anything Mux re-reads the screen: if the dialog changed, or the highlighted option isn't a one-time yes, it refuses and you answer in the terminal. Pi and Generic leave dialogs in the terminal and show a "needs approval" notice.
 - **Stop** sends `Esc` (Pi: the companion aborts the turn). Pi keeps running either way.
@@ -109,6 +109,6 @@ Important semantics:
 ## Limits
 
 - Images, files and text only; no other attachment types.
-- Leftover terminal drafts are caught before sending and tmux verifies pasted text before pressing Enter (refusing completion menus or bash mode), though typing in the terminal mid-send can still interleave on herdr-core and Rex.
+- Leftover terminal drafts are caught before sending on tmux and Rex, and tmux verifies pasted text before pressing Enter (refusing completion menus or bash mode). On herdr-core, `terminal.read` returns plain text without ANSI colors, so single-line drafts cannot be distinguished from placeholder hints and are not blocked (multi-line drafts, bash mode and open menus are still caught); typing in the terminal mid-send can still interleave on herdr-core and Rex.
 - Generic shows screen samples, not a transcript.
 - Context-cache estimates are for Anthropic models only and are always marked "est.".

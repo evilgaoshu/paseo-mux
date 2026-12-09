@@ -1100,7 +1100,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 });
 
 describe("regression tests for review P1/P2 fixes", () => {
-  it("P1 #3: rejects mixed image + trailing @word on herdr-core BEFORE pasting any image, and allows image + leading ! without stranding the image", async () => {
+  it("P1 #3: rejects mixed image + trailing @word or leading ! BEFORE pasting any image, and allows clean mixed image + text", async () => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-guards-p1-3-hc-"));
     tempDirs.push(stateDir);
     process.env.XDG_STATE_HOME = stateDir;
@@ -1184,7 +1184,7 @@ describe("regression tests for review P1/P2 fixes", () => {
         result: { type: "failed", error: { message: expect.stringContaining("@foo") } },
       });
 
-      // 2. Leading ! after a pasted image is NOT at position 0, so image pastes and follow-up delegates to agent.prompt.
+      // 2. Leading ! is ALSO rejected BEFORE pasting any image (guards TUIs with out-of-band attachment trays).
       calls.length = 0;
       await session.prompt({
         clientMessageId: "hc-img-bang",
@@ -1197,13 +1197,52 @@ describe("regression tests for review P1/P2 fixes", () => {
           ],
         },
       });
-      expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
-      expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
-        { method: "agent.prompt", params: { target: "hc:c1", text: "!important note" } },
-      ]);
+      expect(calls.some((c) => c.method === "pane.send_text")).toBe(false);
+      expect(calls.some((c) => c.method === "agent.prompt")).toBe(false);
       expect(
         events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "hc-img-bang"),
+      ).toMatchObject({
+        result: { type: "failed", error: { message: expect.stringContaining('starts with "!"') } },
+      });
+
+      // 3. Clean mixed image + text pastes image and delegates follow-up to agent.prompt.
+      calls.length = 0;
+      await session.prompt({
+        clientMessageId: "hc-img-clean",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "explain this diagram" },
+          ],
+        },
+      });
+      expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
+      expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
+        { method: "agent.prompt", params: { target: "hc:c1", text: "explain this diagram" } },
+      ]);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "hc-img-clean"),
       ).toMatchObject({ result: { type: "turn" } });
+
+      // 4. Antigravity also refuses leading ! pre-send on herdr-core/Rex without writing anything.
+      const agyCalls: string[] = [];
+      const agyBang = await agyAdapter.submitPrompt(
+        makeTarget({ paneId: "hc:agy-1", terminalId: "hc:agy-1", agentKind: "agy" }),
+        "!git status",
+        {
+          signal: new AbortController().signal,
+          request: mockBackendRequest(async (method) => {
+            agyCalls.push(method);
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:agy-1", text: AGY_EMPTY_SCREEN } };
+            throw new Error(`must not write: ${method}`);
+          }),
+        },
+      );
+      expect(agyBang.type).toBe("rejected");
+      if (agyBang.type === "rejected") expect(agyBang.message).toContain('starts with "!"');
+      expect(agyCalls).toEqual(["pane.read"]);
     } finally {
       session.close();
     }

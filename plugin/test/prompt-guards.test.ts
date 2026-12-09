@@ -1177,13 +1177,12 @@ describe("checkLexicalPromptHazard", () => {
     }
   });
 
-  it("flags leading ! on claude and codex, but not on agy", () => {
-    for (const harness of ["claude", "codex"] as const) {
+  it("flags leading ! across claude, codex, and agy", () => {
+    for (const harness of ["claude", "codex", "agy"] as const) {
       expect(checkLexicalPromptHazard(harness, "!ls -la")).toEqual({ kind: "leading_bang", token: "!" });
       expect(checkLexicalPromptHazard(harness, "  ! git status")).toEqual({ kind: "leading_bang", token: "!" });
       expect(checkLexicalPromptHazard(harness, "!")).toEqual({ kind: "leading_bang", token: "!" });
     }
-    expect(checkLexicalPromptHazard("agy", "!ls -la")).toBeNull();
   });
 });
 

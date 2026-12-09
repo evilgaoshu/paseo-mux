@@ -113,11 +113,11 @@ export function createTuiPromptSupport(
           message: formatPreSendRejection(options.label, parsed),
         };
       }
-      // Catch trailing `@word` on all backends BEFORE pasting image attachments so an image is never
-      // stranded in the terminal. Skip `leading_bang` because pasted image chips precede `text` at position 0.
+      // Run lexical pre-check (both trailing `@word` and leading `!`) on all backends BEFORE pasting
+      // image attachments so an image is never stranded in the terminal.
       if (text.trim()) {
         const hazard = checkLexicalPromptHazard(options.harness, text);
-        if (hazard && hazard.kind === "trailing_mention") {
+        if (hazard) {
           return {
             type: "rejected",
             message: formatLexicalRejection(options.label, hazard),
