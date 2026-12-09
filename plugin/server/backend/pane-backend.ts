@@ -51,8 +51,7 @@ export interface BackendParams {
     screen?: { source?: string; lines?: number; strip_ansi?: boolean };
   };
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
-  /** `cached`: read-only reconcile may reuse a backend's short-TTL snapshot instead of forcing a fresh probe. */
-  "agent.list": { terminal_id?: string; cached?: boolean };
+  "agent.list": { terminal_id?: string };
   "agent.get": { target: string };
   "agent.rename": { target: string; name: string | null };
   "agent.start": {
@@ -183,8 +182,8 @@ export interface PaneBackend {
     options?: GuardedSendKeysOptions,
   ): Promise<GuardedSendKeysResult>;
   sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<OkResult>;
-  /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly unless `cached` is true. */
-  agentList(options?: RequestOptions, terminalId?: string, cached?: boolean): Promise<AgentListResult>;
+  /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. */
+  agentList(options?: RequestOptions, terminalId?: string): Promise<AgentListResult>;
   agentGet(target: string, options?: RequestOptions): Promise<AgentInfoResult>;
   renameAgent(target: string, name: string | null, options?: RequestOptions): Promise<AgentInfoResult>;
   startAgent(params: StartAgentParams, options?: RequestOptions): Promise<AgentStartedResult>;
@@ -282,9 +281,7 @@ export function dispatchBackendRequest<M extends BackendMethod>(
       case "pane.send_text":
         return backend.sendText(String(raw.pane_id ?? ""), String(raw.text ?? ""), options, raw.bracketed === true);
       case "agent.list":
-        return raw.cached === true
-          ? backend.agentList(options, str(raw.terminal_id), true)
-          : backend.agentList(options, str(raw.terminal_id));
+        return backend.agentList(options, str(raw.terminal_id));
       case "agent.get":
         return backend.agentGet(String(raw.target ?? ""), options);
       case "agent.rename":

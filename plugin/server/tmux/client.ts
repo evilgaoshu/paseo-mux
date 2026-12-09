@@ -676,14 +676,7 @@ export class TmuxClient implements PaneBackend {
     return { type: "pane_list", panes };
   }
 
-  async agentList(options: RequestOptions = {}, terminalId?: string, cached = false): Promise<AgentListResult> {
-    if (terminalId && cached) {
-      const hadShared = this.freshSnapshotCache() !== null || this.snapshotInFlight !== null;
-      const { agents } = await this.getSnapshot(options, false);
-      if (!hadShared || agents.some((a) => a.terminal_id === terminalId)) {
-        return { type: "agent_list", agents };
-      }
-    }
+  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
     const { agents } = await this.getSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
