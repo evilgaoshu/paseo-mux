@@ -16,7 +16,7 @@ import { chatTitle } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
-import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
+import { emptyTimelineState, seedTimeline, type TimelineRow, type TimelineState } from "./timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
@@ -90,7 +90,7 @@ export interface SessionState {
   /** Foreground process of the pane as last validated; the pane half of an adapter's input target. */
   process: PaneProcessInfo | null;
   reader: TranscriptReader | null;
-  timeline: ReadonlyMap<string, string>;
+  timeline: TimelineState;
   snapshot: TranscriptSnapshot | null;
   outcome: "active" | "readonly";
   connected: boolean;

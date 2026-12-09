@@ -1,6 +1,6 @@
 import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
-import { diffTimeline, hashItem } from "./timeline.js";
+import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 
@@ -597,8 +597,11 @@ export class LiveSession {
       state.tracker.observeStatus(state.status);
     }
     const sampledScreen = snapshot.screen;
-    const rows = diffTimeline(snapshot, state.timeline, state.binding.submittedMessages)
-      .filter((row) => row.item.id !== sampledScreen?.itemId);
+    const updatedEntries: Array<{ id: string; entry: TimelineEntry }> = [];
+    const rows = diffTimeline(snapshot, state.timeline, state.binding.submittedMessages, {
+      excludeId: sampledScreen?.itemId,
+      onEntry: (id, entry) => { updatedEntries.push({ id, entry }); },
+    });
     if (sampledScreen?.fresh && this.screenTurn && !state.tracker.activeTurn) {
       const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
       if (screen) {
@@ -606,15 +609,13 @@ export class LiveSession {
         this.screenTurn = null;
       }
     }
-    const nextTimeline = new Map(state.timeline);
-    const rawById = new Map(snapshot.items.map((item) => [item.id, item]));
     for (const row of rows) {
       session.emit({ type: "timeline.item", sessionId: session.sessionId, item: row.item, timestamp: row.timestamp });
-      const raw = rawById.get(row.item.id);
-      if (raw) nextTimeline.set(raw.id, hashItem(raw));
+    }
+    for (const { id, entry } of updatedEntries) {
+      state.timeline.set(id, entry);
     }
     if (rows.length > 0) state.tracker.noteConversationActivity();
-    state.timeline = nextTimeline;
     state.snapshot = snapshot;
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;
     this.lastTelemetrySnapshot = snapshot;
