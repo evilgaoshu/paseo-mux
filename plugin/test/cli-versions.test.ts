@@ -341,8 +341,12 @@ describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
       'if [ "$1" = "version" ]; then printf "rex 1.0.1 autostart=%s\\ncommit: abc123\\n" "$REX_AUTOSTART"; exit 0; fi; printf "Error: unknown flag: %s\\n" "$1" >&2; exit 2',
     );
     await writeExecScript(binDir, "tmux", 'printf "tmux 3.5a\\n" >&2');
-    // Mimics `agy --version` reading stdin until EOF before emitting version:
-    await writeExecScript(binDir, "agy", 'cat >/dev/null; printf "1.5.27\\n"');
+    // Mimics `agy --version` reading stdin until EOF before emitting version (using Node directly so minimal PATH works):
+    await writeExecScript(
+      binDir,
+      "agy",
+      `exec "${process.execPath}" -e "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write('1.5.27\\n'))"`,
+    );
     await writeExecScript(binDir, "pi", 'printf "%s/.local/bin/pi 1.8.0\\n" "$HOME"');
 
     const res = await probeCliVersions({
@@ -393,30 +397,41 @@ describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
   it("returns null on non-zero exit, missing binary, timeout, and maxBuffer overflow", async () => {
     const binDir = await makeTempDir();
     const failing = await writeExecScript(binDir, "fail-cli", 'printf "oops\\n"; exit 1');
-    const hanging = await writeExecScript(binDir, "hang-cli", "sleep 5; printf 'late\\n'");
+    // Use Node directly so minimal `PATH: binDir` cannot break `sleep` / `dd` / `tr` on Linux or macOS.
+    const hanging = await writeExecScript(
+      binDir,
+      "hang-cli",
+      `exec "${process.execPath}" -e "setTimeout(() => process.stdout.write('late\\n'), 5000)"`,
+    );
     const noisy = await writeExecScript(
       binDir,
       "noisy-cli",
-      "dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'x'",
+      `exec "${process.execPath}" -e "process.stdout.write('x'.repeat(32768))"`,
     );
 
     const baseOpts = {
       env: { PATH: binDir },
       home: binDir,
-      timeoutMs: 150,
+      timeoutMs: 250,
       maxBufferBytes: 4096,
     };
 
-    const [failRes, missingRes, hangRes, noisyRes] = await Promise.all([
+    const [failRes, missingRes, hangRes, noisyRes, noisyUnderLimitRes] = await Promise.all([
       execCliVersion({ id: "herdrCore", command: failing, args: ["--version"] }, baseOpts),
       execCliVersion({ id: "claude", command: join(binDir, "does-not-exist"), args: ["--version"] }, baseOpts),
       execCliVersion({ id: "codex", command: hanging, args: ["--version"] }, baseOpts),
       execCliVersion({ id: "pi", command: noisy, args: ["--version"] }, baseOpts),
+      execCliVersion(
+        { id: "pi", command: noisy, args: ["--version"] },
+        { ...baseOpts, timeoutMs: 2_000, maxBufferBytes: 65536 },
+      ),
     ]);
 
     expect(failRes).toBeNull();
     expect(missingRes).toBeNull();
     expect(hangRes).toBeNull();
     expect(noisyRes).toBeNull();
+    // Confirms `noisy-cli` actually wrote >4 KiB (maxBuffer overflow) rather than failing to execute.
+    expect(noisyUnderLimitRes).toBe("x".repeat(120));
   });
 });
