@@ -109,8 +109,42 @@ describe("parseInputBox (claude)", () => {
     const draftWithInlineGhost = claudeAnsiRuled(["\x1b[39m❯\u00a0refactor\x1b[2m the auth middleware\x1b[0m"]);
     expect(parseInputBox("claude", draftWithInlineGhost)).toEqual({ kind: "draft", text: "refactor" });
 
-    // Unrecognised single-line text with NO ANSI color attributes -> unknown (never false-blocks on gray suggestions).
-    expect(parseInputBox("claude", claudeRuled(["❯ run the unit tests"]))).toEqual({ kind: "unknown" });
+    // Unrecognised single-line text with NO ANSI color attributes -> unknown with boxRecognised: true (never false-blocks).
+    expect(parseInputBox("claude", claudeRuled(["❯ run the unit tests"]))).toEqual({
+      kind: "unknown",
+      boxRecognised: true,
+    });
+
+    // Inherited SGR color from preceding top horizontal rule (`tmux capture-pane -e` emits deltas without EOL reset):
+    // top border sets gray `38;5;244` with NO reset -> prompt line inherits muted gray -> empty!
+    const inheritedGrayPlaceholder = [
+      `\x1b[38;5;244m${RULE}`,
+      "❯\u00a0Run tests and check coverage",
+      RULE,
+      "\x1b[39m  ? for shortcuts",
+    ].join("\n");
+    expect(parseInputBox("claude", inheritedGrayPlaceholder)).toEqual({ kind: "empty" });
+
+    // Same unreset top border, but prompt line explicitly resets to default fg `\x1b[39m` -> real draft!
+    const resetAfterGrayBorder = [
+      `\x1b[38;5;244m${RULE}`,
+      "\x1b[39m❯\u00a0Run tests and check coverage",
+      `\x1b[38;5;244m${RULE}\x1b[39m`,
+      "  ? for shortcuts",
+    ].join("\n");
+    expect(parseInputBox("claude", resetAfterGrayBorder)).toEqual({
+      kind: "draft",
+      text: "Run tests and check coverage",
+    });
+
+    // Inherited SGR dim from a line above a boxed input frame -> empty!
+    const inheritedDimBoxed = [
+      "\x1b[2m╭" + "─".repeat(72) + "╮",
+      "│ ❯ Ask anything about this repository" + " ".repeat(35) + "│",
+      "╰" + "─".repeat(72) + "╯\x1b[0m",
+      "  ? for shortcuts",
+    ].join("\n");
+    expect(parseInputBox("claude", inheritedDimBoxed)).toEqual({ kind: "empty" });
   });
 
   it("extracts single-line (ANSI-styled) and multi-line/wrapped drafts cleanly", () => {
@@ -277,6 +311,7 @@ describe("parseInputBox (claude)", () => {
     expect(parseInputBox("claude", realClaudeCostAbove)).toEqual({
       kind: "completion_menu",
       menuKind: "slash",
+      highlightedSlashCommands: ["/usage", "/cost"],
       text: "/cost",
     });
   });
@@ -413,7 +448,18 @@ describe("parseInputBox (codex)", () => {
       RULE,
       "  GPT-6.2-Sol default · /tmp/pmx-workspace",
     ].join("\n");
-    expect(parseInputBox("codex", codexRandomUnstyled)).toEqual({ kind: "unknown" });
+    expect(parseInputBox("codex", codexRandomUnstyled)).toEqual({
+      kind: "unknown",
+      boxRecognised: true,
+    });
+
+    // Unbordered Codex composer inheriting dim/gray from the preceding line without reset.
+    const codexInheritedDim = [
+      "\x1b[2m• Waiting for your next prompt",
+      "› Ask Codex anything you want",
+      "\x1b[0m  ? for shortcuts · 90% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", codexInheritedDim)).toEqual({ kind: "empty" });
   });
 
   it("extracts drafts (including drafts mentioning codex/gpt/o3 and wrapped multi-line drafts)", () => {
@@ -551,6 +597,7 @@ describe("parseInputBox (codex)", () => {
     expect(parseInputBox("codex", slashSecondCursorFirst)).toEqual({
       kind: "completion_menu",
       menuKind: "slash",
+      highlightedSlashCommands: ["/model"],
       text: "/mo",
     });
 
@@ -565,6 +612,7 @@ describe("parseInputBox (codex)", () => {
     expect(parseInputBox("codex", slashSecondCursorMiddle)).toEqual({
       kind: "completion_menu",
       menuKind: "slash",
+      highlightedSlashCommands: ["/model"],
       text: "/m",
     });
 
@@ -633,6 +681,7 @@ describe("parseInputBox (codex)", () => {
     expect(parseInputBox("codex", realCodexStatusAbove)).toEqual({
       kind: "completion_menu",
       menuKind: "slash",
+      highlightedSlashCommands: ["/status"],
       text: "/status",
     });
   });
@@ -673,9 +722,10 @@ describe("parseInputBox (agy)", () => {
       parseInputBox("agy", ansiBoxed(["> \x1b[2mAsk anything or type / for commands\x1b[0m"], ["  Auto · Gemini 2.5 Pro"])),
     ).toEqual({ kind: "empty" });
 
-    // Without ANSI attributes, unrecognised single-line text returns `unknown` (never falsely rejects as a draft).
+    // Without ANSI attributes, unrecognised single-line text returns `unknown` with boxRecognised: true.
     expect(parseInputBox("agy", boxed(["> Ask anything..."], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"]))).toEqual({
       kind: "unknown",
+      boxRecognised: true,
     });
   });
 
@@ -746,6 +796,7 @@ describe("parseInputBox (agy)", () => {
     expect(parseInputBox("agy", aboveBoxedSlashPopup)).toEqual({
       kind: "completion_menu",
       menuKind: "slash",
+      highlightedSlashCommands: ["/compact"],
       text: "/co",
     });
 
@@ -905,7 +956,7 @@ describe("verifyPastedInput", () => {
     expect(verifyPastedInput("claude", tallScreen, thirtyLines.join("\n"))).toEqual({ ok: true });
   });
 
-  it("allows standalone slash commands (/cost, /status) even when a slash-command popup is open", () => {
+  it("allows bare slash commands (/cost, /status) ONLY when the highlighted slash row matches exactly (refusing prefixes like /clea -> /clear)", () => {
     const realClaudeCost = claudeRuled(
       ["❯\u00a0/cost"],
       ["  ⏸ manual mode on"],
@@ -925,6 +976,47 @@ describe("verifyPastedInput", () => {
       "  GPT-6.2-Sol default · /tmp/pmx-workspace",
     ].join("\n");
     expect(verifyPastedInput("codex", realCodexStatus, "/status")).toEqual({ ok: true });
+
+    // Partial prefix `/clea` highlighting `/clear` MUST be refused so Enter never executes `/clear`!
+    const prefixCleaHighlightingClear = claudeRuled(
+      ["❯\u00a0/clea"],
+      ["  ⏸ manual mode on"],
+      [
+        "  ❯ /clear                      Clear conversation history",
+        "    /clean                      Clean temporary files",
+      ],
+    );
+    expect(verifyPastedInput("claude", prefixCleaHighlightingClear, "/clea")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // No explicit cursor highlight on any slash row -> fail closed (ambiguous highlight).
+    const noCursorSlashPopup = claudeRuled(
+      ["❯\u00a0/clear"],
+      ["  ⏸ manual mode on"],
+      [
+        "    /clear                      Clear conversation history",
+        "    /compact                    Compact conversation",
+      ],
+    );
+    expect(verifyPastedInput("claude", noCursorSlashPopup, "/clear")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Slash command with arguments while a slash popup is still open -> refuse (Enter may autocomplete instead of submit).
+    const slashWithArgsStillOpen = claudeRuled(
+      ["❯\u00a0/plan fix bug"],
+      ["  ⏸ manual mode on"],
+      [
+        "  ❯ /plan                       Enter plan mode",
+      ],
+    );
+    expect(verifyPastedInput("claude", slashWithArgsStillOpen, "/plan fix bug")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
 
     // Must still refuse if a `@` mention popup is open or the box text does not match the slash command.
     const slashWithMentionPopup = claudeRuled(

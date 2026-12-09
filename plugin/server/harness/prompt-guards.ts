@@ -8,8 +8,14 @@ export type ParsedInputBox =
   | { kind: "empty" }
   | { kind: "draft"; text: string }
   | { kind: "bash_mode"; text: string }
-  | { kind: "completion_menu"; text: string; menuKind?: CompletionMenuKind }
-  | { kind: "unknown" };
+  | {
+      kind: "completion_menu";
+      text: string;
+      menuKind?: CompletionMenuKind;
+      /** Lowercased commands (primary + parenthetical aliases) accepted by an explicitly cursor-highlighted slash row. */
+      highlightedSlashCommands?: readonly string[];
+    }
+  | { kind: "unknown"; /** True when the box chrome was recognised but unstyled single-line text could be a placeholder. */ boxRecognised?: true };
 
 export interface ParseInputBoxOptions {
   /**
@@ -86,6 +92,13 @@ const COMPLETION_HINT_RE =
 const SLASH_COMPLETION_ROW_RE =
   /^\s*(?:[❯›>▶]\s+)?\/[A-Za-z][A-Za-z0-9:_-]*(?:\s+\([^)\n]+\))?(?:\s{2,}\S.*|\s*)$/;
 
+/** Cursor-highlighted slash command row used to verify Enter will execute the exact typed command (not a prefix completion). */
+const HIGHLIGHTED_SLASH_ROW_RE =
+  /^\s*[❯›>▶]\s+(\/[A-Za-z][A-Za-z0-9:_-]*)(?:\s+\(([^)\n]+)\))?(?:\s{2,}\S.*|\s*)$/;
+
+/** Bare slash command prompt with no arguments (e.g. `/cost`, `/status`, `/compact`). */
+const BARE_SLASH_COMMAND_RE = /^\/[A-Za-z][A-Za-z0-9:_-]*$/;
+
 /** Real Claude Code `@file` completion row rendered above the input box (`    + path/to/file.ts`). */
 const CLAUDE_FILE_PLUS_ROW_RE = /^\s*(?:[❯›>▶]\s+)?\+\s+(\S.*)$/;
 
@@ -115,9 +128,6 @@ function isClaudeFilePlusRow(line: string): boolean {
 
 /** Trailing `@mention` lexical hazard (excludes email addresses like `user@example.com`). */
 const TRAILING_MENTION_RE = /(?:^|[\s([{"'])(@[A-Za-z0-9._/-]*)$/;
-
-/** Standalone slash command prompt (e.g. `/cost`, `/status`, `/compact`, `/plan fix bug`). */
-const SLASH_COMMAND_PROMPT_RE = /^\/[A-Za-z][A-Za-z0-9:_-]*(?:\s+[\s\S]*)?$/;
 
 /** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`) and Codex (`[Pasted Content 1234 chars]`). */
 const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+\d+ lines?)?\]$/;
@@ -300,17 +310,49 @@ function normalizeScreen(screenText: string): NormalizedScreen {
 }
 
 /**
- * Strip the leading prompt glyph (and surrounding spaces) from a raw ANSI line while preserving
- * SGR state across the prefix so dim/gray attributes on the text after the glyph remain accurate.
+ * Compute the inherited ANSI SGR state at the start of `targetLineIdx` by walking all preceding
+ * lines from the top of the captured viewport (`tmux capture-pane -e` emits only cell-to-cell SGR
+ * deltas and does not reset attributes at line endings).
  */
-function parseAfterPromptGlyphAnsi(rawLine: string, promptLineRe: RegExp, state: SgrState): ParsedAnsiLine {
+function computeSgrStateBeforeLine(rawLines: readonly string[], targetLineIdx: number): SgrState {
+  const state: SgrState = { dim: false, mutedGray: false };
+  const limit = Math.min(targetLineIdx, rawLines.length);
+  for (let i = 0; i < limit; i++) {
+    parseAnsiStyledLine(rawLines[i]!, state);
+  }
+  return state;
+}
+
+/**
+ * Strip the leading box border (`│`/`┃`) and prompt glyph from a raw ANSI line while preserving
+ * SGR state across the entire prefix (and skipping any trailing box border char) so inherited
+ * dim/gray attributes from above or from the border remain accurate.
+ */
+function parseAfterPromptGlyphAnsi(
+  rawLine: string,
+  promptLineRe: RegExp,
+  state: SgrState,
+  stripOuterBoxSides = false,
+): ParsedAnsiLine {
   const plain = stripAnsi(rawLine).trimEnd();
-  const match = plain.match(promptLineRe);
+  const interiorPlain = stripOuterBoxSides ? (plain.match(BOX_SIDE_RE)?.[1] ?? plain) : plain;
+  const match = interiorPlain.match(promptLineRe);
   if (!match) {
     return parseAnsiStyledLine(rawLine, state);
   }
   const glyph = match[1]!;
-  // Advance past leading whitespace + the prompt glyph in `rawLine`, updating SGR state along the way.
+  // If boxed, locate the last vertical border index in `rawLine` so we don't include the right `│` in content.
+  let rightBorderIdx = rawLine.length;
+  if (stripOuterBoxSides) {
+    for (let k = rawLine.length - 1; k >= 0; k--) {
+      const ch = rawLine[k]!;
+      if (ch === "│" || ch === "┃") {
+        rightBorderIdx = k;
+        break;
+      }
+    }
+  }
+  let seenLeftBorder = !stripOuterBoxSides;
   let seenGlyph = false;
   let plainRest = "";
   let nonDimRest = "";
@@ -357,6 +399,17 @@ function parseAfterPromptGlyphAnsi(rawLine: string, promptLineRe: RegExp, state:
       continue;
     }
 
+    if (i >= rightBorderIdx) {
+      continue;
+    }
+
+    if (!seenLeftBorder) {
+      if (ch === "│" || ch === "┃") {
+        seenLeftBorder = true;
+      }
+      continue;
+    }
+
     if (!seenGlyph) {
       if (ch === glyph) {
         seenGlyph = true;
@@ -375,12 +428,76 @@ function parseAfterPromptGlyphAnsi(rawLine: string, promptLineRe: RegExp, state:
   return { plain: plainRest.trimEnd(), nonDim: nonDimRest.trimEnd(), hadDimChars };
 }
 
-/** Extract the interior slice between box side borders (`│ ... │`) from a raw ANSI line. */
-function stripBoxSidesRaw(rawLine: string): string {
-  // Remove leading/trailing vertical box border characters while preserving inner ANSI sequences.
-  return rawLine
-    .replace(/^(\s*(?:\x1b\[[0-9;]*m)*)[│┃]/, "$1")
-    .replace(/[│┃](\s*(?:\x1b\[[0-9;]*m)*)$/, "$1");
+function parseBoxContinuationLineAnsi(
+  rawLine: string,
+  state: SgrState,
+  stripOuterBoxSides: boolean,
+): ParsedAnsiLine {
+  if (!stripOuterBoxSides) {
+    return parseAnsiStyledLine(rawLine, state);
+  }
+  let rightBorderIdx = rawLine.length;
+  for (let k = rawLine.length - 1; k >= 0; k--) {
+    const ch = rawLine[k]!;
+    if (ch === "│" || ch === "┃") {
+      rightBorderIdx = k;
+      break;
+    }
+  }
+  let seenLeftBorder = false;
+  let plain = "";
+  let nonDim = "";
+  let hadDimChars = false;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i]!;
+    if (ch === "\x1b") {
+      const next = rawLine[i + 1];
+      if (next === "[") {
+        let j = i + 2;
+        while (j < rawLine.length) {
+          const code = rawLine.charCodeAt(j);
+          if (code >= 0x40 && code <= 0x7e) break;
+          j++;
+        }
+        if (j < rawLine.length && rawLine[j] === "m") {
+          const paramStr = rawLine.slice(i + 2, j);
+          const codes =
+            paramStr.length === 0
+              ? [0]
+              : paramStr.split(";").map((part) => (part === "" ? 0 : Number.parseInt(part, 10)));
+          if (codes.every((n) => Number.isFinite(n))) {
+            applySgrCodes(codes, state);
+          }
+        }
+        i = j;
+        continue;
+      }
+      if (next === "]") {
+        let j = i + 2;
+        while (j < rawLine.length) {
+          if (rawLine[j] === "\x07") break;
+          if (rawLine[j] === "\x1b" && rawLine[j + 1] === "\\") {
+            j++;
+            break;
+          }
+          j++;
+        }
+        i = j;
+        continue;
+      }
+      if (i + 1 < rawLine.length) i++;
+      continue;
+    }
+    if (i >= rightBorderIdx) continue;
+    if (!seenLeftBorder) {
+      if (ch === "│" || ch === "┃") seenLeftBorder = true;
+      continue;
+    }
+    plain += ch;
+    if (!state.dim && !state.mutedGray) nonDim += ch;
+    else if (!/\s/.test(ch)) hadDimChars = true;
+  }
+  return { plain: plain.trimEnd(), nonDim: nonDim.trimEnd(), hadDimChars };
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +528,8 @@ interface FramedBox {
   bottomIdx: number;
   interior: string[];
   rawInterior: string[];
+  /** True when framed by `╭─╮` / `│ ... │` / `╰─╯` (rather than horizontal rules `───`). */
+  isBoxed: boolean;
 }
 
 function findBottomFramedBox(screen: NormalizedScreen, promptLineRe: RegExp): FramedBox | null {
@@ -437,12 +556,12 @@ function findBottomFramedBox(screen: NormalizedScreen, promptLineRe: RegExp): Fr
               break;
             }
             interior.push(match[1]!);
-            rawInterior.push(stripBoxSidesRaw(rawLines[j]!));
+            rawInterior.push(rawLines[j]!);
           }
           if (valid) {
             const firstContent = interior.find((l) => !CURSOR_ONLY_RE.test(l));
             if (firstContent !== undefined && promptLineRe.test(firstContent)) {
-              boxed = { topIdx, bottomIdx, interior, rawInterior };
+              boxed = { topIdx, bottomIdx, interior, rawInterior, isBoxed: true };
             }
           }
         }
@@ -470,7 +589,7 @@ function findBottomFramedBox(screen: NormalizedScreen, promptLineRe: RegExp): Fr
     const interior = lines.slice(topIdx + 1, bottomIdx);
     const firstContent = interior.find((l) => !CURSOR_ONLY_RE.test(l));
     if (firstContent !== undefined && promptLineRe.test(firstContent)) {
-      ruled = { topIdx, bottomIdx, interior, rawInterior: rawLines.slice(topIdx + 1, bottomIdx) };
+      ruled = { topIdx, bottomIdx, interior, rawInterior: rawLines.slice(topIdx + 1, bottomIdx), isBoxed: false };
       break;
     }
   }
@@ -493,9 +612,9 @@ interface ExtractedPrompt {
 }
 
 function extractPromptFromBox(
+  screen: NormalizedScreen,
   box: FramedBox,
   promptLineRe: RegExp,
-  hasAnsiSgr: boolean,
 ): ExtractedPrompt | null {
   const firstIdx = box.interior.findIndex((line) => !CURSOR_ONLY_RE.test(line));
   if (firstIdx < 0) return null;
@@ -512,7 +631,7 @@ function extractPromptFromBox(
   }
   const plainJoined = parts.join("\n");
 
-  if (!hasAnsiSgr) {
+  if (!screen.hasAnsiSgr) {
     return {
       glyph,
       text: plainJoined,
@@ -522,15 +641,17 @@ function extractPromptFromBox(
     };
   }
 
-  const sgrState: SgrState = { dim: false, mutedGray: false };
-  const firstAnsi = parseAfterPromptGlyphAnsi(box.rawInterior[firstIdx]!, promptLineRe, sgrState);
+  // Carry ANSI SGR state from the top of the captured viewport through the top border and any
+  // preceding empty lines inside the box (`tmux capture-pane -e` emits deltas without EOL reset).
+  const sgrState = computeSgrStateBeforeLine(screen.rawLines, box.topIdx + 1 + firstIdx);
+  const firstAnsi = parseAfterPromptGlyphAnsi(box.rawInterior[firstIdx]!, promptLineRe, sgrState, box.isBoxed);
   const nonDimParts: string[] = [];
   const firstNonDim = stripPromptLineCursors(firstAnsi.nonDim);
   if (firstNonDim.length > 0) nonDimParts.push(firstNonDim);
   let sawAnyDim = firstAnsi.hadDimChars;
 
   for (let i = firstIdx + 1; i < box.rawInterior.length; i++) {
-    const parsedLine = parseAnsiStyledLine(box.rawInterior[i]!, sgrState);
+    const parsedLine = parseBoxContinuationLineAnsi(box.rawInterior[i]!, sgrState, box.isBoxed);
     if (parsedLine.hadDimChars) sawAnyDim = true;
     const cleaned = stripLineCursors(parsedLine.nonDim).trim();
     if (cleaned.length > 0) nonDimParts.push(cleaned);
@@ -578,6 +699,40 @@ interface FooterMatcher {
   isStatusBar: (line: string) => boolean;
 }
 
+interface DetectedOverlay {
+  kind: CompletionMenuKind;
+  /** Lowercased commands matched by the uniquely cursor-highlighted slash row (empty if none or ambiguous). */
+  highlightedSlashCommands?: readonly string[];
+}
+
+/**
+ * Extract the exact slash command(s) accepted by a uniquely cursor-highlighted slash row in a popup
+ * (e.g. `❯ /usage (cost)` -> `["/usage", "/cost"]`; `› /status` -> `["/status"]`).
+ * Returns `[]` if zero or multiple cursor-highlighted slash rows are visible (fail-closed).
+ */
+function extractHighlightedSlashCommands(lines: readonly string[]): string[] {
+  let matched: string[] | null = null;
+  for (const line of lines) {
+    const m = line.match(HIGHLIGHTED_SLASH_ROW_RE);
+    if (!m) continue;
+    if (matched !== null) {
+      // Multiple cursor rows -> ambiguous highlight; fail closed.
+      return [];
+    }
+    const cmds = [m[1]!.toLowerCase()];
+    if (m[2]) {
+      for (const rawAlias of m[2].split(/[,/;\s]+/)) {
+        const cleaned = rawAlias.trim().replace(/^\/+/, "");
+        if (/^[A-Za-z][A-Za-z0-9:_-]*$/.test(cleaned)) {
+          cmds.push(`/${cleaned.toLowerCase()}`);
+        }
+      }
+    }
+    matched = cmds;
+  }
+  return matched ?? [];
+}
+
 /**
  * Detect whether the non-empty lines below an input box represent a completion overlay
  * rather than normal status/shortcut footer lines.
@@ -586,7 +741,7 @@ function detectCompletionOverlayBelow(
   belowLines: readonly string[],
   boxText: string,
   footer: FooterMatcher,
-): CompletionMenuKind | null {
+): DetectedOverlay | null {
   const nonEmpty = belowLines.map((l) => stripLineCursors(l)).filter((l) => l.trim().length > 0);
   if (nonEmpty.length === 0) return null;
 
@@ -629,13 +784,16 @@ function detectCompletionOverlayBelow(
   }
 
   if (fileRows > 0 && (hasAtTrigger || fileRows >= 2 || cursorRows > 0 || hasHint)) {
-    return "mention";
+    return { kind: "mention" };
   }
   if (slashRows > 0) {
-    return "slash";
+    const highlighted = extractHighlightedSlashCommands(nonEmpty);
+    return { kind: "slash", ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
   }
   if (cursorRows > 0 || hasHint) {
-    return hasAtTrigger ? "mention" : hasSlashTrigger ? "slash" : "other";
+    const kind = hasAtTrigger ? "mention" : hasSlashTrigger ? "slash" : "other";
+    const highlighted = kind === "slash" ? extractHighlightedSlashCommands(nonEmpty) : [];
+    return { kind, ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
   }
   return null;
 }
@@ -654,7 +812,7 @@ function detectCompletionOverlayAbove(
   topIdx: number,
   boxText: string,
   footer?: FooterMatcher,
-): CompletionMenuKind | null {
+): DetectedOverlay | null {
   const rawAbove: string[] = [];
   let cursor = topIdx - 1;
   let insidePopupBox = false;
@@ -693,10 +851,14 @@ function detectCompletionOverlayAbove(
       hasHint = true;
       continue;
     }
+    if (SLASH_COMPLETION_ROW_RE.test(line)) {
+      slashRows++;
+      if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
+      continue;
+    }
     if (footer && (footer.isExplicitFooter(trimmed) || footer.isStatusBar(trimmed))) {
       continue;
     }
-    if (SLASH_COMPLETION_ROW_RE.test(line)) slashRows++;
     if (isClaudeFilePlusRow(line)) {
       plusFileRows++;
       fileRows++;
@@ -706,26 +868,31 @@ function detectCompletionOverlayAbove(
     if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
   }
 
+  const slashOverlay = (): DetectedOverlay => {
+    const highlighted = extractHighlightedSlashCommands(rawAbove);
+    return { kind: "slash", ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
+  };
+
   if (hasHint) {
-    if (fileRows > 0 || hasAtTrigger) return "mention";
-    if (slashRows > 0 || hasSlashTrigger) return "slash";
-    return "other";
+    if (fileRows > 0 || hasAtTrigger) return { kind: "mention" };
+    if (slashRows > 0 || hasSlashTrigger) return slashOverlay();
+    return { kind: "other" };
   }
   // Real Claude `@foo` renders `    + foo.txt` rows directly above the input rule.
   if (plusFileRows >= 2 || (plusFileRows >= 1 && (hasAtTrigger || cursorRows >= 1))) {
-    return "mention";
+    return { kind: "mention" };
   }
   if (slashRows >= 2 || (slashRows >= 1 && (hasSlashTrigger || cursorRows >= 1 || insidePopupBox))) {
-    return "slash";
+    return slashOverlay();
   }
   if (fileRows >= 2 && (hasAtTrigger || cursorRows >= 1 || insidePopupBox)) {
-    return "mention";
+    return { kind: "mention" };
   }
   if (fileRows >= 1 && hasAtTrigger && (cursorRows >= 1 || insidePopupBox || rawAbove.length === fileRows)) {
-    return "mention";
+    return { kind: "mention" };
   }
   if (cursorRows >= 1 && rawAbove.length >= 2 && (fileRows >= 1 || slashRows >= 1 || insidePopupBox)) {
-    return fileRows >= 1 ? "mention" : "slash";
+    return fileRows >= 1 ? { kind: "mention" } : slashOverlay();
   }
   return null;
 }
@@ -738,7 +905,7 @@ function classifyPromptText(
   hasAnsiSgr: boolean,
   isKnownStaticPlaceholder: (text: string) => boolean,
   options: ParseInputBoxOptions,
-): { kind: "empty" } | { kind: "draft"; text: string } | { kind: "unknown" } {
+): { kind: "empty" } | { kind: "draft"; text: string } | { kind: "unknown"; boxRecognised: true } {
   if (prompt.text === "") {
     return { kind: "empty" };
   }
@@ -757,8 +924,9 @@ function classifyPromptText(
   }
   // Single-line unrecognised text with no ANSI color information could be a dynamic placeholder
   // (e.g. random Codex prompt, Claude post-reply gray suggestion, or Agy placeholder).
-  // Return `unknown` so pre-send checks never lock the user out when nothing is actually typed.
-  return { kind: "unknown" };
+  // Return `unknown` with `boxRecognised: true` so pre-send checks never lock the user out, while
+  // tmux can still run post-paste verification to catch real drafts on NO_COLOR terminals.
+  return { kind: "unknown", boxRecognised: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +942,17 @@ function isClaudeFooterLine(line: string): boolean {
   return CLAUDE_FOOTER_MATCHER.isExplicitFooter(line) || CLAUDE_FOOTER_MATCHER.isStatusBar(line);
 }
 
+function formatCompletionMenu(text: string, overlay: DetectedOverlay): ParsedInputBox {
+  return {
+    kind: "completion_menu",
+    text,
+    menuKind: overlay.kind,
+    ...(overlay.highlightedSlashCommands?.length
+      ? { highlightedSlashCommands: overlay.highlightedSlashCommands }
+      : {}),
+  };
+}
+
 function parseClaudeInputBox(screen: NormalizedScreen, options: ParseInputBoxOptions): ParsedInputBox {
   const box = findBottomFramedBox(screen, CLAUDE_PROMPT_LINE_RE);
   if (!box) return { kind: "unknown" };
@@ -781,7 +960,7 @@ function parseClaudeInputBox(screen: NormalizedScreen, options: ParseInputBoxOpt
     return { kind: "unknown" };
   }
 
-  const prompt = extractPromptFromBox(box, CLAUDE_PROMPT_LINE_RE, screen.hasAnsiSgr);
+  const prompt = extractPromptFromBox(screen, box, CLAUDE_PROMPT_LINE_RE);
   if (!prompt) return { kind: "unknown" };
 
   if (prompt.glyph === "!") {
@@ -801,7 +980,7 @@ function parseClaudeInputBox(screen: NormalizedScreen, options: ParseInputBoxOpt
     detectCompletionOverlayAbove(screen.lines, box.topIdx, effectiveText, CLAUDE_FOOTER_MATCHER) ??
     detectCompletionOverlayBelow(belowLines, effectiveText, CLAUDE_FOOTER_MATCHER);
   if (overlay) {
-    return { kind: "completion_menu", text: effectiveText, menuKind: overlay };
+    return formatCompletionMenu(effectiveText, overlay);
   }
 
   return classified;
@@ -910,8 +1089,8 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   const glyph = promptMatch[1] ?? promptMatch[2]!;
   const rawFirstText = stripPromptLineCursors(promptMatch[3]!);
 
-  // Extract ANSI non-dim text for the first prompt line when ANSI SGR is present.
-  const sgrState: SgrState = { dim: false, mutedGray: false };
+  // Extract ANSI non-dim text for the first prompt line, carrying SGR state from preceding lines.
+  const sgrState = hasAnsiSgr ? computeSgrStateBeforeLine(rawLines, promptIdx) : { dim: false, mutedGray: false };
   const firstAnsi = hasAnsiSgr
     ? parseAfterPromptGlyphAnsi(rawLines[promptIdx]!, CODEX_PROMPT_LINE_RE, sgrState)
     : null;
@@ -1019,9 +1198,17 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
     classified.kind === "draft" ? classified.text : classified.kind === "unknown" ? joinedPlain : "";
 
   const aboveOverlay = detectCompletionOverlayAbove(lines, promptIdx, effectiveText, CODEX_FOOTER_MATCHER);
-  const overlay = aboveOverlay ?? (belowOverlay && middleNonEmpty.length > 0 ? belowOverlay : null);
+  let overlay: DetectedOverlay | null = aboveOverlay;
+  if (!overlay && belowOverlay && middleNonEmpty.length > 0) {
+    const highlighted =
+      belowOverlay === "slash" ? extractHighlightedSlashCommands(middleLines.slice(completionStartIdx)) : [];
+    overlay = {
+      kind: belowOverlay,
+      ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}),
+    };
+  }
   if (overlay) {
-    return { kind: "completion_menu", text: effectiveText, menuKind: overlay };
+    return formatCompletionMenu(effectiveText, overlay);
   }
 
   return classified;
@@ -1033,7 +1220,7 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
     if (isFramedBoxAnApprovalDialog(screen.lines, box, isCodexFooterLine)) {
       return { kind: "unknown" };
     }
-    const prompt = extractPromptFromBox(box, CODEX_PROMPT_LINE_RE, screen.hasAnsiSgr);
+    const prompt = extractPromptFromBox(screen, box, CODEX_PROMPT_LINE_RE);
     if (!prompt) return { kind: "unknown" };
 
     if (prompt.glyph === "!") {
@@ -1061,7 +1248,7 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
       detectCompletionOverlayAbove(screen.lines, box.topIdx, effectiveText, CODEX_FOOTER_MATCHER) ??
       detectCompletionOverlayBelow(belowLines, effectiveText, CODEX_FOOTER_MATCHER);
     if (overlay) {
-      return { kind: "completion_menu", text: effectiveText, menuKind: overlay };
+      return formatCompletionMenu(effectiveText, overlay);
     }
 
     return classified;
@@ -1086,7 +1273,7 @@ function parseAgyInputBox(screen: NormalizedScreen, options: ParseInputBoxOption
     return { kind: "unknown" };
   }
 
-  const prompt = extractPromptFromBox(box, AGY_PROMPT_LINE_RE, screen.hasAnsiSgr);
+  const prompt = extractPromptFromBox(screen, box, AGY_PROMPT_LINE_RE);
   if (!prompt) return { kind: "unknown" };
 
   if (prompt.glyph === "!") {
@@ -1104,7 +1291,7 @@ function parseAgyInputBox(screen: NormalizedScreen, options: ParseInputBoxOption
     detectCompletionOverlayBelow(belowLines, effectiveText, AGY_FOOTER_MATCHER) ??
     detectCompletionOverlayAbove(screen.lines, box.topIdx, effectiveText, AGY_FOOTER_MATCHER);
   if (overlay) {
-    return { kind: "completion_menu", text: effectiveText, menuKind: overlay };
+    return formatCompletionMenu(effectiveText, overlay);
   }
 
   return classified;
@@ -1287,9 +1474,8 @@ function matchesExpectedBoxText(
   return isOnlyAttachmentPrefix(res.leadingPrefix, options?.expectedAttachmentPaths);
 }
 
-function isStandaloneSlashCommand(text: string): boolean {
-  const trimmed = text.trim();
-  return SLASH_COMMAND_PROMPT_RE.test(trimmed) && !TRAILING_MENTION_RE.test(text.trimEnd());
+function isBareSlashCommand(text: string): boolean {
+  return BARE_SLASH_COMMAND_RE.test(text.trim());
 }
 
 export function verifyPastedInput(
@@ -1301,12 +1487,15 @@ export function verifyPastedInput(
   const parsed = parseInputBox(harness, screenText, { allowUnstyledSingleLineDraft: true });
   switch (parsed.kind) {
     case "completion_menu": {
-      // Standalone slash commands (e.g. `/cost`, `/status`, `/compact`) naturally keep the TUI's
-      // slash-command menu open while typed; Enter executes them directly. Allow submission when
-      // the menu is strictly a slash menu and the input box matches the exact slash command we pasted.
+      // Bare slash commands (e.g. `/cost`, `/status`, `/compact`) keep the TUI's slash menu open
+      // while typed; Enter executes the highlighted row. Allow submission ONLY when the uniquely
+      // cursor-highlighted slash row matches the exact command we typed (primary or explicit alias)
+      // so partial prefixes like `/clea` never accidentally execute `/clear`.
+      const trimmedCmd = expectedText.trim().toLowerCase();
       if (
         parsed.menuKind === "slash" &&
-        isStandaloneSlashCommand(expectedText) &&
+        isBareSlashCommand(expectedText) &&
+        parsed.highlightedSlashCommands?.includes(trimmedCmd) === true &&
         matchesExpectedBoxText(harness, parsed.text, expectedText, options)
       ) {
         return { ok: true };

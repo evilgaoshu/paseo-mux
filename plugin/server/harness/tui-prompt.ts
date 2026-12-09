@@ -199,7 +199,13 @@ export function createTuiPromptSupport(
           };
         }
 
-        shouldRunSplitVerify = usesSplitVerify && preParsed.kind === "empty";
+        // On tmux, run split paste -> verify -> guarded Enter when the box was empty OR when the
+        // box chrome was recognised with unstyled single-line text (e.g. NO_COLOR): a placeholder
+        // is replaced by the pasted text and passes verification, whereas a real leftover draft
+        // concatenates and is caught by post-paste mismatch without sending Enter.
+        shouldRunSplitVerify =
+          usesSplitVerify &&
+          (preParsed.kind === "empty" || (preParsed.kind === "unknown" && preParsed.boxRecognised === true));
       }
 
       // (b) Split paste -> verify -> guarded Enter on tmux.
@@ -311,18 +317,27 @@ export function createTuiPromptSupport(
         sessionRef: target.ref,
         accepts: (kind: string | null | undefined) => kind === options.nativeKind,
       };
+      const wrapFallbackDelivery = (delivery: PromptDelivery): PromptDelivery =>
+        hasAttachments && delivery.type === "rejected"
+          ? {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unavailable", delivery.message),
+            }
+          : delivery;
       try {
-        return classifyPromptDelivery(
-          await ctx.request(
-            "agent.prompt",
-            { target: target.paneId, text, ...(isSteer ? { allowWorking: true } : {}) },
-            { signal: ctx.signal },
+        return wrapFallbackDelivery(
+          classifyPromptDelivery(
+            await ctx.request(
+              "agent.prompt",
+              { target: target.paneId, text, ...(isSteer ? { allowWorking: true } : {}) },
+              { signal: ctx.signal },
+            ),
+            undefined,
+            expectation,
           ),
-          undefined,
-          expectation,
         );
       } catch (error) {
-        return classifyPromptDelivery(undefined, error, expectation);
+        return wrapFallbackDelivery(classifyPromptDelivery(undefined, error, expectation));
       }
     },
   };
