@@ -1,0 +1,35 @@
+{
+  "id": "run-command",
+  "category": "lifecycle",
+  "mutating": true,
+  "description": "Spawn command block (`rex --autostart=false run -s <session> --cwd <cwd> --keep-open --focus=false --json -- ...`)",
+  "argv": [
+    "--autostart=false",
+    "run",
+    "-s",
+    "session:fixture-s1",
+    "--cwd",
+    "<TMP_CWD>",
+    "--keep-open",
+    "--focus=false",
+    "--json",
+    "--",
+    "sh",
+    "-c",
+    "echo pmx-run-ok"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"window_id\": \"window:fixture-w3\",\n  \"block_ids\": [\n    \"block:fixture-b3\"\n  ],\n  \"revision\": 4\n}\n",
+  "stderr": "",
+  "parsed": {
+    "window_id": "window:fixture-w3",
+    "block_ids": [
+      "block:fixture-b3"
+    ],
+    "revision": 4
+  }
+}

@@ -6,13 +6,14 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
 type PaseoApi = PluginHandlerContext["paseo"];
-import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshRpc, legacyQuotaRefreshRpcs, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CompanionStatus, type FolderSuggestion, type InputMode, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxPaneCreateRpc, muxAgentRestartRpc, muxChatReadyRpc, muxChatReconnectRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxQuotaRefreshRpc, legacyQuotaRefreshRpcs, muxTargetRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type CliVersions, type CompanionStatus, type FolderSuggestion, type InputMode, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
+import { probeCliVersions } from "./cli-versions.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import { isShellProcess } from "./shell.js";
@@ -30,7 +31,7 @@ export interface ManagementDeps {
    * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
    * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
    */
-  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; enabled?(adapterId: string): boolean }>;
+  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; rexBin?: string; enabled?(adapterId: string): boolean }>;
   /**
    * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
    * throws when it is unreachable. Production leaves it out and supplies the clients below.
@@ -74,6 +75,8 @@ export interface ManagementDeps {
   companionStatus?(): Promise<CompanionStatus>;
   /** Optional override for the Paseo ToS safety check (`daemon.usage.enabled`); defaults to reading `$PASEO_HOME/config.json`. */
   paseoUsageGuard?(): Promise<PaseoUsageGuard>;
+  /** Optional override for probing installed backend & agent CLI versions in `mux.diagnostics`. */
+  cliVersions?(): Promise<CliVersions>;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
    * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,
@@ -753,6 +756,29 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const readUsageGuard = (): Promise<PaseoUsageGuard> =>
     deps.paseoUsageGuard ? deps.paseoUsageGuard() : checkPaseoUsageGuard(hostContext());
 
+  const readCliVersions = async (rexBin?: string): Promise<CliVersions | undefined> => {
+    try {
+      if (deps.cliVersions) return await deps.cliVersions();
+      const agents = deps.harnesses
+        .filter((adapter): adapter is HarnessAdapter & { cliVersion: NonNullable<HarnessAdapter["cliVersion"]> } => Boolean(adapter.cliVersion))
+        .map((adapter) => ({
+          id: adapter.id,
+          command: adapter.cliVersion.command,
+          args: adapter.cliVersion.args,
+          ...(adapter.cliVersion.fallbackArgs ? { fallbackArgs: adapter.cliVersion.fallbackArgs } : {}),
+        }));
+      return await probeCliVersions({
+        env: deps.env,
+        home: home(),
+        rexBin,
+        agents,
+        now,
+      });
+    } catch {
+      return undefined;
+    }
+  };
+
   server.handle(muxTargetRpc, async () => {
     const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
@@ -938,8 +964,9 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   });
 
   server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
-    const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
+    const { piEnabled, backendMode, rexBin, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
+    const cliVersionsPromise = readCliVersions(rexBin);
     const [{ companion, companions }, paseoUsageGuard] = await Promise.all([readCompanions(), readUsageGuard()]);
     let backend: DiagnosticsInput["backend"] = { connected: false, version: null, error: null };
     let backends: BackendsHealth | undefined;
@@ -966,6 +993,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       if (err?.backends) backends = err.backends;
       backend = { ...backend, error: errorMessage(error) };
     }
+    const cliVersions = await cliVersionsPromise;
     return buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       piEnabled,
@@ -975,6 +1003,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       companions,
       paseoUsageGuard,
       ...(backends ? { backends } : {}),
+      ...(cliVersions ? { cliVersions } : {}),
       agents,
       home: home(),
     });

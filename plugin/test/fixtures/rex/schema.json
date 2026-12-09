@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rex Golden Fixture Manifest and Case Schema",
+  "description": "Documentation schema for real Superlogical `rex` CLI golden fixtures recorded by plugin/scripts/record-rex-fixtures.mjs. This file is a schema document only, not a recorded fixture.",
+  "definitions": {
+    "meta": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "recordedBy",
+        "recordedAt",
+        "platform",
+        "mode",
+        "rexVersion",
+        "rexVersionFlag",
+        "stdinSupported",
+        "stdinLargeSupported",
+        "stdinProbeDetail",
+        "sendKeyDashSeparatorSupported",
+        "fixtures"
+      ],
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "recordedBy": { "type": "string" },
+        "recordedAt": { "type": "string", "format": "date-time" },
+        "platform": { "type": "string" },
+        "mode": { "type": "string", "enum": ["read-only", "full"] },
+        "rexVersion": { "type": "string" },
+        "rexVersionFlag": { "type": ["string", "null"] },
+        "stdinSupported": { "type": ["boolean", "null"] },
+        "stdinLargeSupported": { "type": ["boolean", "null"] },
+        "stdinProbeDetail": { "type": "string" },
+        "sendKeyDashSeparatorSupported": { "type": ["boolean", "null"] },
+        "fixtures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "file", "category", "mutating", "exitCode"],
+            "properties": {
+              "id": { "type": "string" },
+              "file": { "type": "string" },
+              "category": { "type": "string" },
+              "mutating": { "type": "boolean" },
+              "exitCode": { "type": ["integer", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "required": [
+        "id",
+        "category",
+        "mutating",
+        "description",
+        "argv",
+        "stdinBytes",
+        "stdinPreview",
+        "stdinSha256",
+        "exitCode",
+        "signal",
+        "stdout",
+        "stderr",
+        "parsed"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "category": { "type": "string" },
+        "mutating": { "type": "boolean" },
+        "description": { "type": "string" },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "stdinBytes": { "type": "integer", "minimum": 0 },
+        "stdinPreview": { "type": ["string", "null"] },
+        "stdinSha256": { "type": ["string", "null"] },
+        "exitCode": { "type": ["integer", "null"] },
+        "signal": { "type": ["string", "null"] },
+        "stdout": { "type": "string" },
+        "stderr": { "type": "string" },
+        "parsed": {}
+      }
+    }
+  }
+}

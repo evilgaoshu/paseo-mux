@@ -1,0 +1,25 @@
+{
+  "id": "version-json",
+  "category": "probe",
+  "mutating": false,
+  "description": "Superlogical Rex version JSON probe used by RexClient.rexStatus()",
+  "argv": [
+    "version",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"rex_version\": \"1.0.1\",\n  \"platform\": \"darwin_arm64\",\n  \"commit\": \"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0\",\n  \"built_at\": \"2026-12-03T16:21:45Z\",\n  \"dirty\": false,\n  \"api_revision\": 31\n}\n",
+  "stderr": "",
+  "parsed": {
+    "rex_version": "1.0.1",
+    "platform": "darwin_arm64",
+    "commit": "fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0",
+    "built_at": "2026-12-03T16:21:45Z",
+    "dirty": false,
+    "api_revision": 31
+  }
+}

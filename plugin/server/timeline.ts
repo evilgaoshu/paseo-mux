@@ -1,13 +1,15 @@
+import { createHash } from "node:crypto";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { TranscriptSnapshot } from "./harness/types.js";
 
 /**
- * Stable-id diffing of reader snapshots → timeline.item rows. The core stores a
- * `Map<itemId, jsonHash>` of the last-emitted items and emits only new or
- * changed rows on the next snapshot. Item content hashes use stable JSON
- * serialisation of the item (minus the caller-supplied correlation fields),
- * and timestamps ride alongside items (never inside them), so a change in
- * `updatedAt` alone does not force a re-emit.
+ * Stable-id incremental diffing of reader snapshots → timeline.item rows. The core
+ * stores a `Map<itemId, { digest, item }>` of the last-emitted items and emits only
+ * new or changed rows on the next snapshot. Unchanged items that keep the same object
+ * reference across incremental snapshots skip serialization completely in O(1); new or
+ * replaced objects are hashed into a compact SHA-256 digest of their JSON serialization
+ * (minus caller-supplied correlation fields), and timestamps ride alongside items (never
+ * inside them), so a change in `updatedAt` alone does not force a re-emit.
  */
 
 export interface TimelineRow {
@@ -15,8 +17,22 @@ export interface TimelineRow {
   timestamp?: string;
 }
 
+export interface TimelineEntry {
+  readonly digest: string;
+  readonly item: ProviderTimelineItem;
+}
+
+export type TimelineState = Map<string, TimelineEntry>;
+
+export interface DiffTimelineOptions {
+  /** Skip this item id (e.g. a sampled screen row emitted separately on turn end). */
+  excludeId?: string;
+  /** Called with each newly hashed or reference-refreshed entry so callers can update state in place. */
+  onEntry?: (id: string, entry: TimelineEntry) => void;
+}
+
 export function hashItem(item: ProviderTimelineItem): string {
-  return JSON.stringify(item);
+  return createHash("sha256").update(JSON.stringify(item)).digest("base64url");
 }
 
 /**
@@ -26,17 +42,30 @@ export function hashItem(item: ProviderTimelineItem): string {
  */
 export function diffTimeline(
   snapshot: TranscriptSnapshot,
-  previous: ReadonlyMap<string, string>,
+  previous: ReadonlyMap<string, TimelineEntry>,
   submittedMessages: Record<string, string> = {},
+  options?: DiffTimelineOptions,
 ): TimelineRow[] {
   const rows: TimelineRow[] = [];
+  const excludeId = options?.excludeId;
+  const onEntry = options?.onEntry;
   for (const item of snapshot.items) {
-    const hash = hashItem(item);
-    if (previous.get(item.id) === hash) continue;
-    rows.push({ item: item.type === "user_message" && submittedMessages[item.id]
-      ? { ...item, clientMessageId: submittedMessages[item.id] }
-      : item,
-      timestamp: snapshot.timestamps[item.id] });
+    if (excludeId !== undefined && item.id === excludeId) continue;
+    const prev = previous.get(item.id);
+    if (prev && prev.item === item) continue;
+    const digest = hashItem(item);
+    if (prev && prev.digest === digest) {
+      // Content is identical across a new object reference (e.g. full re-read): refresh the cached reference.
+      onEntry?.(item.id, { digest, item });
+      continue;
+    }
+    onEntry?.(item.id, { digest, item });
+    rows.push({
+      item: item.type === "user_message" && submittedMessages[item.id]
+        ? { ...item, clientMessageId: submittedMessages[item.id] }
+        : item,
+      timestamp: snapshot.timestamps[item.id],
+    });
   }
   return rows;
 }
@@ -49,20 +78,22 @@ export function diffTimeline(
 export function seedTimeline(
   snapshot: TranscriptSnapshot,
   submittedMessages: Record<string, string> = {},
-): { state: ReadonlyMap<string, string>; rows: TimelineRow[] } {
-  const state = new Map<string, string>();
+): { state: TimelineState; rows: TimelineRow[] } {
+  const state: TimelineState = new Map();
   const rows: TimelineRow[] = [];
   for (const item of snapshot.items) {
-    state.set(item.id, hashItem(item));
-    rows.push({ item: item.type === "user_message" && submittedMessages[item.id]
-      ? { ...item, clientMessageId: submittedMessages[item.id] }
-      : item,
-      timestamp: snapshot.timestamps[item.id] });
+    state.set(item.id, { digest: hashItem(item), item });
+    rows.push({
+      item: item.type === "user_message" && submittedMessages[item.id]
+        ? { ...item, clientMessageId: submittedMessages[item.id] }
+        : item,
+      timestamp: snapshot.timestamps[item.id],
+    });
   }
   return { state, rows };
 }
 
 /** Empty diff state for a session with no readable transcript yet. */
-export function emptyTimelineState(): ReadonlyMap<string, string> {
-  return new Map<string, string>();
+export function emptyTimelineState(): TimelineState {
+  return new Map();
 }

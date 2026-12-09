@@ -1,0 +1,53 @@
+{
+  "id": "block-call-process",
+  "category": "inspect",
+  "mutating": false,
+  "description": "Inspect block shell/foreground process payload (`block call ... process`)",
+  "argv": [
+    "--autostart=false",
+    "block",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1",
+    "process"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"last_exit\": null,\n  \"child\": {\n    \"pid\": 10003,\n    \"user_id\": 0,\n    \"user\": \"root\",\n    \"name\": \"login\",\n    \"path\": \"/usr/bin/login\"\n  },\n  \"foreground\": {\n    \"pid\": 10004,\n    \"user_id\": 1000,\n    \"user\": \"<USER>\",\n    \"name\": \"zsh\",\n    \"path\": \"/bin/zsh\",\n    \"invoked_path\": \"/bin/zsh\",\n    \"argv0\": \"-zsh\",\n    \"cwd\": \"<TMP_CWD>\"\n  },\n  \"ancestors\": [\n    {\n      \"pid\": 10003,\n      \"user_id\": 0,\n      \"user\": \"root\",\n      \"name\": \"login\",\n      \"path\": \"/usr/bin/login\"\n    }\n  ],\n  \"home\": \"<HOME>\"\n}\n",
+  "stderr": "",
+  "parsed": {
+    "last_exit": null,
+    "child": {
+      "pid": 10003,
+      "user_id": 0,
+      "user": "root",
+      "name": "login",
+      "path": "/usr/bin/login"
+    },
+    "foreground": {
+      "pid": 10004,
+      "user_id": 1000,
+      "user": "<USER>",
+      "name": "zsh",
+      "path": "/bin/zsh",
+      "invoked_path": "/bin/zsh",
+      "argv0": "-zsh",
+      "cwd": "<TMP_CWD>"
+    },
+    "ancestors": [
+      {
+        "pid": 10003,
+        "user_id": 0,
+        "user": "root",
+        "name": "login",
+        "path": "/usr/bin/login"
+      }
+    ],
+    "home": "<HOME>"
+  }
+}
