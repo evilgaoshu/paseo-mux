@@ -30,6 +30,7 @@ import type { PaseoSessionApi } from "./host.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
 import { MetadataMirror } from "./metadata-mirror.js";
+import type { FinishedUnseenStore } from "./finished-unseen.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -55,6 +56,8 @@ export interface SessionDeps {
   bindHistoryDelayMs?: number;
   /** Paseo API handle captured from a lifecycle hook, once one has fired. */
   getPaseo?: () => PaseoSessionApi | null;
+  /** Shared finished-unseen state store (cleared on create/bind/prompt/turn-start; updated on turn completion). */
+  finishedUnseen?: FinishedUnseenStore;
   /** Tests: shorten the transcript-mode idle-settle safety valve (default 3000ms). */
   transcriptIdleSettleMs?: number;
   /** Tests: first retry delay of a failed or deferred `agent.metadata.mux` write (default 1000ms, doubling). */
@@ -416,6 +419,7 @@ export class MuxHarnessSession {
       cwd: launched.cwd,
       submittedMessages: {},
     };
+    this.deps.finishedUnseen?.clearTerminal(launched.terminalId);
     try {
       await this.open(config, history, requestId);
     } catch (error) {
@@ -441,6 +445,7 @@ export class MuxHarnessSession {
    * open it like an import. Paseo opens creates without history, so the earlier conversation is re-sent as live rows.
    */
   async bind(config: ProviderSessionConfig, requestId?: string): Promise<void> {
+    if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
     await this.open(config, "replay-live", requestId);
     if (this.isAborted) return;
     const attach = attachHint(this.state.binding.terminalId);
@@ -628,7 +633,10 @@ export class MuxHarnessSession {
     } });
   }
 
-  prompt(prompt: ProviderPrompt): Promise<void> { return this.prompts.prompt(prompt); }
+  prompt(prompt: ProviderPrompt): Promise<void> {
+    if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
+    return this.prompts.prompt(prompt);
+  }
   interrupt(requestId: string): Promise<void> { return this.prompts.interrupt(requestId); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {
@@ -889,6 +897,14 @@ export class MuxHarnessSession {
   private applyEffect(effect: TurnEffect): void {
     if (effect.type === "turn") {
       this.live.observeTurn(effect.turnId, effect.state);
+      const { terminalId, sessionRef } = this.state.binding;
+      if (terminalId) {
+        if (effect.state === "completed") {
+          this.deps.finishedUnseen?.markTurnCompleted(terminalId, sessionRef, this.paseoAgentId);
+        } else if (effect.state === "started") {
+          this.deps.finishedUnseen?.clearTerminal(terminalId);
+        }
+      }
       this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: effect.turnId, state: effect.state,
         ...(effect.error ? { error: { message: effect.error } } : {}) });
     } else if (effect.type === "prompt_failed") {

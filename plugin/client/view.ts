@@ -1,4 +1,4 @@
-import { agentLabel, backendOf, remoteHostOf, paneText, tabText, workspaceText } from "./helpers.js";
+import { agentLabel, backendOf, isFinishedUnseen, remoteHostOf, paneText, tabText, workspaceText } from "./helpers.js";
 import { clockTextMs } from "./time.js";
 import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
@@ -40,10 +40,11 @@ export function compareMuxOrder(a: FlatAgent, b: FlatAgent): number {
 }
 
 /** The filter chips, in display order. `all` is every agent; plain panes (no agent) appear only under `terminals`. */
-export type PaneFilter = "all" | "blocked" | "working" | "idle" | "terminals";
+export type PaneFilter = "all" | "blocked" | "finished" | "working" | "idle" | "terminals";
 export const PANE_FILTERS: readonly { id: PaneFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "blocked", label: "Needs you" },
+  { id: "finished", label: "Finished" },
   { id: "working", label: "Working" },
   { id: "idle", label: "Idle" },
   { id: "terminals", label: "Terminals" },
@@ -52,16 +53,18 @@ export const PANE_FILTERS: readonly { id: PaneFilter; label: string }[] = [
 const BUCKET: Record<PaneAgentStatus, PaneFilter | null> = { blocked: "blocked", working: "working", idle: "idle", done: "idle", unknown: null };
 
 /** The one chip (besides `all`) a pane counts under; an agent in an unknown state counts only under `all`. */
-export function bucketOf(agent: Pick<OverviewAgent, "plain" | "status">): PaneFilter | null {
-  return agent.plain ? "terminals" : BUCKET[agent.status];
+export function bucketOf(agent: Pick<OverviewAgent, "plain" | "status"> & { finishedUnseen?: boolean }): PaneFilter | null {
+  if (agent.plain) return "terminals";
+  if (isFinishedUnseen(agent)) return "finished";
+  return BUCKET[agent.status];
 }
 
-export function matchesFilter(agent: Pick<OverviewAgent, "plain" | "status">, filter: PaneFilter): boolean {
+export function matchesFilter(agent: Pick<OverviewAgent, "plain" | "status"> & { finishedUnseen?: boolean }, filter: PaneFilter): boolean {
   return filter === "all" ? !agent.plain : bucketOf(agent) === filter;
 }
 
 export function filterCounts(items: readonly FlatAgent[]): Record<PaneFilter, number> {
-  const counts: Record<PaneFilter, number> = { all: 0, blocked: 0, working: 0, idle: 0, terminals: 0 };
+  const counts: Record<PaneFilter, number> = { all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 0 };
   for (const { agent } of items) {
     if (!agent.plain) counts.all++;
     const bucket = bucketOf(agent);
@@ -305,6 +308,11 @@ export function paneSections(
 /** Agents waiting on a person (a terminal dialog or approval), in the backend's order: the screen's call-out. */
 export function blockedAgents(items: readonly FlatAgent[]): FlatAgent[] {
   return items.filter(({ agent }) => !agent.plain && agent.status === "blocked").sort(compareMuxOrder);
+}
+
+/** Agents that finished a turn while unseen, in the backend's order. */
+export function finishedUnseenAgents(items: readonly FlatAgent[]): FlatAgent[] {
+  return items.filter(({ agent }) => isFinishedUnseen(agent)).sort(compareMuxOrder);
 }
 
 export interface BackendSummaryOptions {

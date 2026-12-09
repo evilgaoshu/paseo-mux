@@ -16,6 +16,8 @@ describe("persisted on-disk names", () => {
     expect(tmuxHooks.PI_HOOK_EXT_NAME).toBe(names.PI_HOOK_EXT_NAME);
     expect(piCompanion.COMPANION_NAME).toBe(names.PI_COMPANION_NAME);
     expect(cleanupCore.STATE_DIR_NAME).toBe(names.STATE_DIR_NAME);
+    expect(cleanupCore.FINISHED_UNSEEN_STATE_FILE).toBe(names.FINISHED_UNSEEN_STATE_FILE);
+    expect(cleanupCore.KNOWN_STATE_FILES).toContain(names.FINISHED_UNSEEN_STATE_FILE);
     expect(cleanupCore.HOOK_SCRIPT_NAME).toBe(names.HOOK_SCRIPT_NAME);
     expect(cleanupCore.CLAUDE_STATUSLINE_SCRIPT_NAME).toBe(names.CLAUDE_STATUSLINE_SCRIPT_NAME);
     expect(cleanupCore.LEGACY_HOOKS_ENTRY).toBe(names.LEGACY_HOOKS_ENTRY);

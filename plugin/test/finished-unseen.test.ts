@@ -1,0 +1,652 @@
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
+import {
+  DEFAULT_VIEWER_LEASE_TTL_MS,
+  FinishedUnseenStore,
+  paneSessionKey,
+} from "../server/finished-unseen.js";
+import type { AgentInfo, AgentSessionRef, AgentStatus } from "../server/backend/protocol.js";
+import { bindingOf } from "../server/binding.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { mockBackendRequest } from "./fake-backend.js";
+
+const dirs: string[] = [];
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "finished-unseen-test-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (dirs.length) {
+    await rm(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+const ref1: AgentSessionRef = { kind: "path", value: "/sessions/s1.jsonl" };
+const ref2: AgentSessionRef = { kind: "path", value: "/sessions/s2.jsonl" };
+
+describe("paneSessionKey", () => {
+  it("formats keys with and without sessionRef", () => {
+    expect(paneSessionKey("hc:t1", null)).toBe("hc:t1");
+    expect(paneSessionKey("hc:t1", ref1)).toBe("hc:t1\0path:/sessions/s1.jsonl");
+    expect(paneSessionKey("tmux:%1", { kind: "id", value: "abc" })).toBe("tmux:%1\0id:abc");
+  });
+});
+
+describe("FinishedUnseenStore transitions", () => {
+  it("never marks unseen on first sight and ignores plain panes", () => {
+    const store = new FinishedUnseenStore();
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" })).toBe(false);
+    expect(store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "done" })).toBe(false);
+    expect(store.observePane({ terminalId: "hc:t3", sessionRef: null, status: "working", plain: true })).toBe(false);
+    expect(store.observePane({ terminalId: "hc:t3", sessionRef: null, status: "idle", plain: true })).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+    expect(store.isUnseen("hc:t2", ref1)).toBe(false);
+    expect(store.isUnseen("hc:t3", null)).toBe(false);
+  });
+
+  it("marks unseen on working -> idle and working -> done, and clears when active work resumes", () => {
+    const store = new FinishedUnseenStore();
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working" });
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" })).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // Resuming active work clears unseen.
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working" })).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // working -> done marks unseen again.
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "done" })).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // blocked also clears unseen.
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "blocked" })).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+  });
+
+  it("triggers on blocked -> done, but NOT on blocked -> idle alone without completionSeq or lastAssistantAt advance", () => {
+    const store = new FinishedUnseenStore();
+    // Dismissing a trust/login prompt: blocked -> idle with no completion evidence -> NO trigger.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "blocked", completionSeq: 2, lastAssistantAt: "2026-11-12T10:00:00.000Z" });
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 2, lastAssistantAt: "2026-11-12T10:00:00.000Z" }),
+    ).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // blocked -> done DOES trigger.
+    store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "blocked" });
+    expect(store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "done" })).toBe(true);
+    expect(store.isUnseen("hc:t2", ref1)).toBe(true);
+
+    // blocked -> idle WITH completionSeq advance DOES trigger.
+    store.observePane({ terminalId: "hc:t3", sessionRef: ref1, status: "blocked", completionSeq: 2 });
+    expect(store.observePane({ terminalId: "hc:t3", sessionRef: ref1, status: "idle", completionSeq: 3 })).toBe(true);
+    expect(store.isUnseen("hc:t3", ref1)).toBe(true);
+
+    // blocked -> idle WITH lastAssistantAt advance DOES trigger.
+    store.observePane({ terminalId: "hc:t4", sessionRef: ref1, status: "blocked", lastAssistantAt: "2026-11-12T10:00:00.000Z" });
+    expect(
+      store.observePane({ terminalId: "hc:t4", sessionRef: ref1, status: "idle", lastAssistantAt: "2026-11-12T10:01:00.000Z" }),
+    ).toBe(true);
+    expect(store.isUnseen("hc:t4", ref1)).toBe(true);
+  });
+
+  it("triggers on completionSeq advance across idle polls (fast turns)", () => {
+    const store = new FinishedUnseenStore();
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 0 });
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 0 })).toBe(false);
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 1 })).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // null -> 0 does not trigger; null -> 1 does.
+    store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle", completionSeq: null });
+    expect(store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle", completionSeq: 0 })).toBe(false);
+    store.observePane({ terminalId: "hc:t3", sessionRef: ref1, status: "idle", completionSeq: null });
+    expect(store.observePane({ terminalId: "hc:t3", sessionRef: ref1, status: "idle", completionSeq: 1 })).toBe(true);
+  });
+
+  it("triggers on lastAssistantAt advance without false-triggering when transcript is first read", () => {
+    const store = new FinishedUnseenStore();
+    // Poll 1 without transcript (`lastAssistantAt: undefined`).
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" });
+    // First overview reads transcript: `undefined -> ISO` must NOT trigger.
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", lastAssistantAt: "2026-11-12T10:00:00.000Z" }),
+    ).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // State poll without transcript preserves prior `lastAssistantAt`.
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" })).toBe(false);
+
+    // Next overview sees newer assistant timestamp -> triggers.
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", lastAssistantAt: "2026-11-12T10:05:00.000Z" }),
+    ).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // Empty transcript (`null`) -> first assistant message (`ISO`) triggers.
+    store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle", lastAssistantAt: null });
+    expect(
+      store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle", lastAssistantAt: "2026-11-12T10:05:00.000Z" }),
+    ).toBe(true);
+  });
+
+  it("handles lazy sessionRef adoption vs session switch", () => {
+    const store = new FinishedUnseenStore();
+
+    // Case 1: turn 1 completes at the same time lazy ref arrives (`null -> ref1`).
+    store.observePane({ terminalId: "hc:t1", sessionRef: null, status: "working" });
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" })).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+    expect(store.isUnseen("hc:t1", null)).toBe(false);
+
+    // Case 2: turn 1 completed BEFORE lazy ref arrived; ref arrives later -> migrates unseen entry.
+    store.observePane({ terminalId: "hc:t2", sessionRef: null, status: "working" });
+    expect(store.observePane({ terminalId: "hc:t2", sessionRef: null, status: "idle" })).toBe(true);
+    expect(store.isUnseen("hc:t2", null)).toBe(true);
+    expect(store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle" })).toBe(false);
+    expect(store.isUnseen("hc:t2", null)).toBe(false);
+    expect(store.isUnseen("hc:t2", ref1)).toBe(true);
+
+    // Case 3: session switch (`ref1 -> ref2`) resets baseline and old session stops matching.
+    store.observePane({ terminalId: "hc:t3", sessionRef: ref1, status: "working" });
+    expect(store.observePane({ terminalId: "hc:t3", sessionRef: ref2, status: "idle" })).toBe(false);
+    expect(store.isUnseen("hc:t3", ref2)).toBe(false);
+
+    // Existing unseen entry on ref1 stops matching after switch to ref2 and gets pruned.
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref2, status: "idle" })).toBe(false);
+    expect(store.isUnseen("hc:t1", ref2)).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+    expect(store.prune([{ terminalId: "hc:t1", sessionRef: ref2 }], "all")).toBeGreaterThanOrEqual(1);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+  });
+
+  it("markTurnCompleted marks unseen, respects active viewing, and avoids double-trigger on later idle poll", () => {
+    const store = new FinishedUnseenStore();
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working" });
+    expect(store.markTurnCompleted("hc:t1", ref1, "agent-1")).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // User sees the pane before the next state poll arrives.
+    expect(store.clearTerminal("hc:t1")).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // Next state poll sees `idle`: must NOT re-trigger because baseline advanced to `done`.
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" })).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+  });
+
+  it("Repro A: leaving an actively viewed chat after turn completes does not falsely mark finishedUnseen on next overview", () => {
+    const store = new FinishedUnseenStore();
+    const T0 = "2026-11-12T10:00:00.000Z";
+    const T1 = "2026-11-12T10:05:00.000Z";
+    const T2 = "2026-11-12T10:10:00.000Z";
+
+    // Overview establishes baseline (T0, seq 5).
+    store.observePane({
+      terminalId: "hc:t1",
+      sessionRef: ref1,
+      status: "idle",
+      completionSeq: 5,
+      lastAssistantAt: T0,
+      paseoAgentId: "chat-1",
+    });
+
+    // User opens chat and watches a turn finish via markTurnCompleted.
+    store.setViewing({ agentId: "chat-1", terminalId: "hc:t1", viewerId: "desktop", viewing: true });
+    expect(store.markTurnCompleted("hc:t1", ref1, "chat-1")).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // User leaves chat and returns to Mux overview seeing T1 / seq 6 -> MUST remain unseen=false.
+    store.setViewing({ agentId: "chat-1", viewerId: "desktop", viewing: false });
+    expect(
+      store.observePane({
+        terminalId: "hc:t1",
+        sessionRef: ref1,
+        status: "idle",
+        completionSeq: 6,
+        lastAssistantAt: T1,
+        paseoAgentId: "chat-1",
+      }),
+    ).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // A later background turn (T2 / seq 7) MUST still mark unseen=true.
+    expect(
+      store.observePane({
+        terminalId: "hc:t1",
+        sessionRef: ref1,
+        status: "idle",
+        completionSeq: 7,
+        lastAssistantAt: T2,
+        paseoAgentId: "chat-1",
+      }),
+    ).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+  });
+
+  it("Repro A (sampleStates while viewing): suppressing completion without transcript does not trigger on later overview", () => {
+    const store = new FinishedUnseenStore();
+    const T0 = "2026-11-12T10:00:00.000Z";
+    const T1 = "2026-11-12T10:05:00.000Z";
+
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 5, lastAssistantAt: T0, paseoAgentId: "chat-1" });
+    store.setViewing({ agentId: "chat-1", terminalId: "hc:t1", viewerId: "desktop", viewing: true });
+
+    // State poll sees working -> idle without transcript (`lastAssistantAt: undefined`) while viewing.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working", completionSeq: 5, paseoAgentId: "chat-1" });
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 6, paseoAgentId: "chat-1" }),
+    ).toBe(false);
+
+    // User leaves and returns to overview with T1 -> MUST stay false.
+    store.setViewing({ agentId: "chat-1", viewerId: "desktop", viewing: false });
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 6, lastAssistantAt: T1, paseoAgentId: "chat-1" }),
+    ).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+  });
+
+  it("Repro A variant: leaving a chat while it is still working still marks finishedUnseen when it finishes", () => {
+    const store = new FinishedUnseenStore();
+    const T0 = "2026-11-12T10:00:00.000Z";
+    const T1 = "2026-11-12T10:05:00.000Z";
+
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 5, lastAssistantAt: T0, paseoAgentId: "chat-1" });
+    store.setViewing({ agentId: "chat-1", terminalId: "hc:t1", viewerId: "desktop", viewing: true });
+
+    // Agent starts working while user is viewing, then user leaves before it finishes.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working", completionSeq: 5, paseoAgentId: "chat-1" });
+    store.setViewing({ agentId: "chat-1", viewerId: "desktop", viewing: false });
+
+    // Agent finishes in the background -> MUST become finishedUnseen: true.
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 6, lastAssistantAt: T1, paseoAgentId: "chat-1" }),
+    ).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+  });
+
+  it("Repro B: clearing a finished pane does not resurrect the dot when overview later observes that turn's timestamp/seq", () => {
+    const store = new FinishedUnseenStore();
+    const T0 = "2026-11-12T10:00:00.000Z";
+    const T1 = "2026-11-12T10:05:00.000Z";
+
+    // Case 1: background turn finished via sampleStates (no transcript read) -> user clears -> overview sees T1.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working", completionSeq: 5, lastAssistantAt: T0 });
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 6 })).toBe(true);
+    expect(store.clearTerminal("hc:t1")).toBe(true);
+    expect(
+      store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", completionSeq: 6, lastAssistantAt: T1 }),
+    ).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // Case 2: background turn finished via markTurnCompleted -> user clears -> overview sees seq 6 & T1.
+    store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle", completionSeq: 5, lastAssistantAt: T0 });
+    expect(store.markTurnCompleted("hc:t2", ref1)).toBe(true);
+    expect(store.clearTerminal("hc:t2")).toBe(true);
+    expect(
+      store.observePane({ terminalId: "hc:t2", sessionRef: ref1, status: "idle", completionSeq: 6, lastAssistantAt: T1 }),
+    ).toBe(false);
+    expect(store.isUnseen("hc:t2", ref1)).toBe(false);
+  });
+});
+
+describe("FinishedUnseenStore viewing leases and clearing", () => {
+  it("suppresses completion while viewing, isolates multiple viewers, and expires leases by TTL", () => {
+    let clock = 1_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock, viewerLeaseTtlMs: DEFAULT_VIEWER_LEASE_TTL_MS });
+
+    // Start with an unseen pane.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working" });
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" });
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // Desktop viewer opens the chat -> clears unseen and acquires lease.
+    expect(store.setViewing({ terminalId: "hc:t1", agentId: "agent-1", viewerId: "desktop", viewing: true })).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+    expect(store.isViewing("hc:t1", "agent-1")).toBe(true);
+
+    // Phone viewer also opens the same chat.
+    clock += 10_000;
+    expect(store.setViewing({ terminalId: "hc:t1", agentId: "agent-1", viewerId: "phone", viewing: true })).toBe(false);
+
+    // Turn finishes while both are viewing -> suppressed.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working", paseoAgentId: "agent-1" });
+    expect(store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle", paseoAgentId: "agent-1" })).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // Desktop leaves -> phone lease still active, so completion is STILL suppressed.
+    store.setViewing({ agentId: "agent-1", viewerId: "desktop", viewing: false });
+    expect(store.isViewing("hc:t1", "agent-1")).toBe(true);
+    expect(store.markTurnCompleted("hc:t1", ref1, "agent-1")).toBe(false);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // Phone lease expires after TTL -> completion now marks unseen.
+    clock += DEFAULT_VIEWER_LEASE_TTL_MS + 1;
+    expect(store.isViewing("hc:t1", "agent-1")).toBe(false);
+    expect(store.markTurnCompleted("hc:t1", ref1, "agent-1")).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+  });
+
+  it("clearAgent resolves terminalId and clears all entries for that terminal", () => {
+    const store = new FinishedUnseenStore();
+    store.markTurnCompleted("tmux:%4", ref1);
+    expect(store.clearAgent("chat-4", () => null)).toBe(false);
+    expect(store.clearAgent("chat-4", (id) => (id === "chat-4" ? "tmux:%4" : null))).toBe(true);
+    expect(store.isUnseen("tmux:%4", ref1)).toBe(false);
+    expect(store.clearAgent("chat-4", () => "tmux:%4")).toBe(false);
+  });
+});
+
+describe("FinishedUnseenStore safe pruning", () => {
+  it("prunes gone panes only for healthy backends and preserves entries during partial outages", () => {
+    const store = new FinishedUnseenStore();
+    store.markTurnCompleted("hc:t1", ref1);
+    store.markTurnCompleted("hc:t2", ref1);
+    store.markTurnCompleted("tmux:%1", ref1);
+    store.markTurnCompleted("rex:b1", ref1);
+
+    // Only herdr-core is healthy (tmux and rex are down/disabled).
+    // hc:t1 is live, hc:t2 is gone -> ONLY hc:t2 is pruned; tmux:%1 and rex:b1 survive!
+    const pruned = store.prune(
+      [{ terminalId: "hc:t1", sessionRef: ref1 }],
+      new Set(["herdr-core"]),
+    );
+    expect(pruned).toBe(1);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+    expect(store.isUnseen("hc:t2", ref1)).toBe(false);
+    expect(store.isUnseen("tmux:%1", ref1)).toBe(true);
+    expect(store.isUnseen("rex:b1", ref1)).toBe(true);
+
+    // When all backends are healthy, vanished tmux/rex panes (and plain panes) are pruned.
+    const prunedAll = store.prune(
+      [
+        { terminalId: "hc:t1", sessionRef: ref1 },
+        { terminalId: "tmux:%1", sessionRef: ref1, plain: true },
+      ],
+      "all",
+    );
+    expect(prunedAll).toBe(2);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(true);
+    expect(store.isUnseen("tmux:%1", ref1)).toBe(false);
+    expect(store.isUnseen("rex:b1", ref1)).toBe(false);
+  });
+});
+
+describe("FinishedUnseenStore atomic persistence and safety", () => {
+  it("persists entries atomically with 0600 permissions, reloads cleanly, and preserves persisted state on first sight", async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, "finished-unseen.json");
+    let clock = Date.parse("2026-11-12T12:00:00.000Z");
+
+    const store1 = new FinishedUnseenStore({ filePath, now: () => clock });
+    await store1.load();
+    store1.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working" });
+    store1.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" });
+    await store1.flush();
+
+    const stat = await lstat(filePath);
+    expect(stat.isFile()).toBe(true);
+    expect(stat.mode & 0o777).toBe(0o600);
+    const saved = JSON.parse(await readFile(filePath, "utf8")) as { version: number; entries: unknown[] };
+    expect(saved.version).toBe(1);
+    expect(saved.entries).toHaveLength(1);
+
+    // Reload into a fresh store instance.
+    const store2 = new FinishedUnseenStore({ filePath, now: () => clock });
+    await store2.load();
+    expect(store2.isUnseen("hc:t1", ref1)).toBe(true);
+    // First sight while idle preserves persisted unseen entry.
+    expect(store2.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" })).toBe(false);
+    expect(store2.isUnseen("hc:t1", ref1)).toBe(true);
+
+    // First sight while working clears persisted unseen entry and persists the clear.
+    store2.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "working" });
+    await store2.flush();
+    const afterClear = new FinishedUnseenStore({ filePath, now: () => clock });
+    await afterClear.load();
+    expect(afterClear.isUnseen("hc:t1", ref1)).toBe(false);
+  });
+
+  it("skips disk write when state did not change", async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, "finished-unseen.json");
+    const store = new FinishedUnseenStore({ filePath });
+    await store.load();
+    // No-op observations and clears must not create the file.
+    store.observePane({ terminalId: "hc:t1", sessionRef: ref1, status: "idle" });
+    store.clearTerminal("hc:t1");
+    store.prune([{ terminalId: "hc:t1", sessionRef: ref1 }], "all");
+    await store.flush();
+    await expect(lstat(filePath)).rejects.toThrow();
+  });
+
+  it("caps persisted entries at maxEntries and evicts the oldest", async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, "finished-unseen.json");
+    let clock = Date.parse("2026-11-12T12:00:00.000Z");
+    const store = new FinishedUnseenStore({ filePath, now: () => clock, maxEntries: 3 });
+    await store.load();
+    for (let i = 1; i <= 5; i++) {
+      clock += 1000;
+      store.markTurnCompleted(`hc:t${i}`, ref1);
+    }
+    await store.flush();
+    expect(store.listEntries().map((e) => e.terminalId)).toEqual(["hc:t3", "hc:t4", "hc:t5"]);
+
+    const reloaded = new FinishedUnseenStore({ filePath, maxEntries: 3 });
+    await reloaded.load();
+    expect(reloaded.listEntries().map((e) => e.terminalId)).toEqual(["hc:t3", "hc:t4", "hc:t5"]);
+  });
+
+  it("handles corrupt JSON and refuses to follow symlinks on read", async () => {
+    const dir = await makeTempDir();
+
+    const corruptPath = join(dir, "corrupt.json");
+    await writeFile(corruptPath, "{not-valid-json");
+    const corruptStore = new FinishedUnseenStore({ filePath: corruptPath });
+    await corruptStore.load();
+    expect(corruptStore.listEntries()).toEqual([]);
+
+    const secretTarget = join(dir, "secret.json");
+    await writeFile(
+      secretTarget,
+      JSON.stringify({
+        version: 1,
+        entries: [{ terminalId: "hc:secret", sessionRef: null, finishedAt: "2026-11-12T12:00:00.000Z" }],
+      }),
+    );
+    const linkPath = join(dir, "link.json");
+    await symlink(secretTarget, linkPath);
+    const linkStore = new FinishedUnseenStore({ filePath: linkPath });
+    await linkStore.load();
+    expect(linkStore.isUnseen("hc:secret", null)).toBe(false);
+    expect(linkStore.listEntries()).toEqual([]);
+  });
+
+  it("honors a pre-load clearTerminal() and persists the deletion via flush() even without an explicit load() call", async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, "finished-unseen.json");
+    const writer = new FinishedUnseenStore({ filePath });
+    await writer.load();
+    writer.markTurnCompleted("hc:t1", ref1);
+    writer.markTurnCompleted("hc:t2", ref1);
+    await writer.flush();
+
+    const reader = new FinishedUnseenStore({ filePath });
+    // Clear before any RPC calls load(); clearTerminal kicks off load() and persists the deletion.
+    reader.clearTerminal("hc:t1");
+    await reader.flush();
+    expect(reader.isUnseen("hc:t1", ref1)).toBe(false);
+    expect(reader.isUnseen("hc:t2", ref1)).toBe(true);
+
+    const verify = new FinishedUnseenStore({ filePath });
+    await verify.load();
+    expect(verify.isUnseen("hc:t1", ref1)).toBe(false);
+    expect(verify.isUnseen("hc:t2", ref1)).toBe(true);
+  });
+});
+
+describe("MuxHarnessSession finishedUnseen wiring", () => {
+  const openSessions: MuxHarnessSession[] = [];
+  afterEach(() => {
+    for (const s of openSessions.splice(0)) s.close();
+  });
+
+  const makeAgent = (status: AgentStatus = "idle", overrides: Partial<AgentInfo> = {}): AgentInfo => ({
+    terminal_id: "hc:term-1",
+    pane_id: "hc:pane-1",
+    agent: "fake",
+    name: "demo",
+    agent_status: status,
+    agent_session: { source: "herdr:fake", agent: "fake", kind: "id", value: "sess-1" },
+    workspace_id: "hc:w1",
+    tab_id: "hc:tab1",
+    focused: false,
+    screen_detection_skipped: false,
+    state_labels: {},
+    tokens: {},
+    launch_pending: false,
+    interactive_ready: true,
+    state_change_seq: 0,
+    completion_seq: null,
+    cwd: "/work",
+    revision: 0,
+    ...overrides,
+  });
+
+  const promptMsg = (id: string, text = "hello"): ProviderPrompt => ({
+    clientMessageId: id,
+    delivery: "auto",
+    input: { type: "message", content: [{ type: "text", text }] },
+  });
+
+  const baseConfig = {
+    cwd: "/work",
+    env: { PASEO_AGENT_ID: "paseo-chat-1" },
+    mcpServers: {},
+    settings: {},
+    persist: true,
+  };
+
+  function createSessionFixture(options: {
+    agent?: AgentInfo;
+    finishedUnseen: FinishedUnseenStore;
+    launchTerminalId?: string;
+  }) {
+    const agent = options.agent ?? makeAgent("idle");
+    const transcript = new FakeTranscript();
+    transcript.set([
+      { id: "u0", kind: "user", text: "old" },
+      { id: "a0", kind: "assistant", text: "old reply" },
+    ]);
+    const adapter = makeFakeAdapter(transcript, { turnEvidence: "status" });
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("local-1", bindingOf(agent, adapter), {
+      adapter,
+      finishedUnseen: options.finishedUnseen,
+      listAgents: async () => [structuredClone(agent)],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/fake",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        return { type: "agent_prompted", agent };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+      ...(options.launchTerminalId
+        ? {
+            launch: async () => ({
+              terminalId: options.launchTerminalId!,
+              paneId: "hc:pane-1",
+              tabId: "hc:tab1",
+              workspaceId: "hc:w1",
+              createdWorkspace: false,
+              agentName: "demo",
+              sessionRef: { kind: "id" as const, value: "sess-1" },
+              cwd: "/work",
+            }),
+          }
+        : {}),
+    });
+    openSessions.push(session);
+    return { session, agent, transcript, events };
+  }
+
+  it("persisted open does NOT clear unseen, while bind, create, and prompt DO clear unseen", async () => {
+    const store = new FinishedUnseenStore();
+    const sessionRef: AgentSessionRef = { kind: "id", value: "sess-1" };
+
+    // 1. Persisted open (reconnect/reload) must NOT clear an already-unseen pane.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    const reopened = createSessionFixture({ finishedUnseen: store });
+    await reopened.session.open(baseConfig, "skip");
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(true);
+
+    // 2. prompt() clears unseen for the bound terminal.
+    await reopened.session.prompt(promptMsg("m1"));
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    // 3. bind() clears unseen for the bound terminal.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    const bound = createSessionFixture({ finishedUnseen: store });
+    await bound.session.bind(baseConfig);
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    // 4. create() clears unseen for the launched terminal.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    const created = createSessionFixture({ finishedUnseen: store, launchTerminalId: "hc:term-1" });
+    await created.session.create(baseConfig, "skip");
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+  });
+
+  it("marks unseen on live turn completed, clears on turn started, and suppresses while viewer lease is active for paseoAgentId", async () => {
+    const store = new FinishedUnseenStore();
+    const sessionRef: AgentSessionRef = { kind: "id", value: "sess-1" };
+    const { session, agent, events } = createSessionFixture({ finishedUnseen: store });
+    await session.open(baseConfig, "skip");
+    await session.live.reconcile();
+
+    // Background turn starts (external terminal activity) -> clears any prior unseen.
+    store.markTurnCompleted("hc:term-1", sessionRef);
+    agent.agent_status = "working";
+    agent.state_change_seq = 1;
+    await session.live.reconcile();
+    expect(events.some((e) => e.type === "session.turn" && e.state === "started")).toBe(true);
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    // Background turn completes while nobody is viewing -> marks unseen.
+    agent.agent_status = "idle";
+    agent.state_change_seq = 2;
+    agent.completion_seq = 1;
+    await session.live.reconcile();
+    expect(events.some((e) => e.type === "session.turn" && e.state === "completed")).toBe(true);
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(true);
+
+    // Viewer opens the chat (keyed by paseoAgentId only) -> clears unseen and suppresses next completion.
+    store.setViewing({ agentId: "paseo-chat-1", viewerId: "desktop", viewing: true });
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+
+    agent.agent_status = "working";
+    agent.state_change_seq = 3;
+    await session.live.reconcile();
+    agent.agent_status = "idle";
+    agent.state_change_seq = 4;
+    agent.completion_seq = 2;
+    await session.live.reconcile();
+    expect(store.isUnseen("hc:term-1", sessionRef)).toBe(false);
+  });
+});

@@ -11,6 +11,8 @@
 
 /** Directory under `$XDG_STATE_HOME` (default `~/.local/state`) holding hook state, quota caches and attachments. */
 export const STATE_DIR_NAME = "paseo-mux";
+/** Persisted store of background panes that finished a turn while unseen, under `STATE_DIR_NAME`. */
+export const FINISHED_UNSEEN_STATE_FILE = "finished-unseen.json";
 export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
