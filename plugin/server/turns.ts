@@ -1,4 +1,4 @@
-import type { NativeTurnEnd, TurnEvidence } from "./harness/types.js";
+import type { NativeTurnEnd, PromptErrorCode, TurnEvidence } from "./harness/types.js";
 import type { AgentStatus } from "./backend/protocol.js";
 
 /**
@@ -76,10 +76,16 @@ export const DEFAULT_TURN_THRESHOLDS: TurnTrackerThresholds = {
   earlyAbortSettleMs: 1_000,
 };
 
+/** Explicit classification and optional message override when `bindingLost` fails an unsubmitted pending reservation. */
+export interface PendingBindingLoss {
+  code: PromptErrorCode;
+  pendingMessage?: string;
+}
+
 export type TurnEffect =
-  | { type: "turn"; turnId: string; state: "started" | "completed" | "failed" | "canceled"; error?: string }
+  | { type: "turn"; turnId: string; state: "started" | "completed" | "failed" | "canceled"; error?: string; code?: PromptErrorCode }
   | { type: "prompt_accepted"; clientMessageId: string; turnId: string }
-  | { type: "prompt_failed"; clientMessageId: string; message: string }
+  | { type: "prompt_failed"; clientMessageId: string; message: string; code?: PromptErrorCode }
   | { type: "prompt_uncertain"; clientMessageId: string; turnId: string; message?: string }
   | { type: "notice"; id: string; severity: "info" | "warning" | "error"; title: string; description?: string; dismissed?: boolean; reason?: string };
 
@@ -237,7 +243,7 @@ export class TurnTracker {
    * unless the caller passes `{ startTerminalTurn: false }` and reconciles instead (it owns the stale-`working` echo
    * guard, which the tracker cannot see).
    */
-  rejectPending(message: string, options?: { startTerminalTurn?: boolean }): void {
+  rejectPending(message: string, options?: { startTerminalTurn?: boolean; code?: PromptErrorCode }): void {
     if (this.phase.kind !== "pending") return;
     if (this.phase.responseReported) {
       this.bindingLost(message);
@@ -245,7 +251,7 @@ export class TurnTracker {
     }
     const { clientMessageId, busyDuringDelivery } = this.phase;
     this.phase = { kind: "idle" };
-    this.emit({ type: "prompt_failed", clientMessageId, message });
+    this.emit({ type: "prompt_failed", clientMessageId, message, ...(options?.code ? { code: options.code } : {}) });
     if (options?.startTerminalTurn === false) return;
     if (busyDuringDelivery && (this.lastStatus === "working" || this.lastStatus === "blocked")) {
       const turnId = `turn-${this.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -309,7 +315,7 @@ export class TurnTracker {
     this.phase = { kind: "idle" };
     this.clearInterrupt();
     this.emit({ type: "turn", turnId, state: "started" });
-    this.emit({ type: "turn", turnId, state: "failed", error: UNCERTAIN_FAILURE });
+    this.emit({ type: "turn", turnId, state: "failed", error: UNCERTAIN_FAILURE, code: "delivery_uncertain" });
   }
 
   /** A fresh backend status observation. */
@@ -504,7 +510,7 @@ export class TurnTracker {
   }
 
   /** The bound pane/agent disappeared or was replaced. */
-  bindingLost(message: string): void {
+  bindingLost(message: string, pendingFailure?: PendingBindingLoss): void {
     this.clearInterrupt();
     if (this.connectivityNoticed) {
       this.connectivityNoticed = false;
@@ -521,9 +527,14 @@ export class TurnTracker {
       this.phase = { kind: "idle" };
       if (responseReported) {
         this.emit({ type: "turn", turnId, state: "started" });
-        this.emit({ type: "turn", turnId, state: "failed", error: message });
+        this.emit({ type: "turn", turnId, state: "failed", error: message, code: "delivery_uncertain" });
       } else {
-        this.emit({ type: "prompt_failed", clientMessageId, message });
+        this.emit({
+          type: "prompt_failed",
+          clientMessageId,
+          message: pendingFailure?.pendingMessage ?? message,
+          ...(pendingFailure ? { code: pendingFailure.code } : {}),
+        });
       }
     }
   }

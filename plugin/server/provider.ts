@@ -417,7 +417,7 @@ export function createMuxProvider(
           queueMicrotask(() => { void dispatch(input).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
             if (input.type === "session.prompt") emit({ type: "session.prompt_result", sessionId: input.sessionId,
-              clientMessageId: input.prompt.clientMessageId, result: { type: "failed", error: { message } } });
+              clientMessageId: input.prompt.clientMessageId, result: { type: "failed", error: { message, code: "not_written" } } });
             else if ("requestId" in input) emit({ type: "request.failed", requestId: input.requestId, error: { message } });
           }); });
         },
