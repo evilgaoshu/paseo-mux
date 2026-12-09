@@ -295,8 +295,27 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
     params: Record<string, unknown>,
     knownTerminals: Map<string, HcTerminal>,
   ): Promise<SubscriptionEventEnvelope[]> {
-    const kind = typeof params.kind === "string" ? params.kind : typeof params.event === "string" ? params.event : "";
-    const rawTerm = (params.terminal && typeof params.terminal === "object" ? params.terminal : null) as HcTerminal | null;
+    // Real herdr-core 0.1.x sends `{ seq, terminal: string, type, data: {...} }`; keep `kind`/`event` and
+    // top-level field fallbacks for older/synthetic callers.
+    const kind =
+      typeof params.type === "string"
+        ? params.type
+        : typeof params.kind === "string"
+          ? params.kind
+          : typeof params.event === "string"
+            ? params.event
+            : "";
+    const dataObj =
+      params.data && typeof params.data === "object" && !Array.isArray(params.data)
+        ? (params.data as Record<string, unknown>)
+        : null;
+    const rawTerm = (
+      params.terminal && typeof params.terminal === "object"
+        ? params.terminal
+        : dataObj && typeof dataObj.address === "string"
+          ? dataObj
+          : null
+    ) as HcTerminal | null;
     const addr =
       rawTerm?.address ??
       (typeof params.terminal === "string" ? params.terminal : undefined) ??
@@ -332,14 +351,37 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
     if (rawTerm) {
       nextTerm = rawTerm;
     } else {
+      const statusField = dataObj && "status" in dataObj ? dataObj.status : params.status;
+      const turnField = typeof dataObj?.turn === "number" ? dataObj.turn : params.turn;
+      const titleField = typeof dataObj?.title === "string" ? dataObj.title : params.title;
+      const labelsField =
+        dataObj?.labels && typeof dataObj.labels === "object"
+          ? dataObj.labels
+          : params.labels && typeof params.labels === "object"
+            ? params.labels
+            : undefined;
+      const reportedField = typeof dataObj?.reported === "boolean" ? dataObj.reported : params.reported;
+      const foregroundField =
+        kind === "foreground"
+          ? params.data === null
+            ? null
+            : dataObj && typeof dataObj.pid === "number" && typeof dataObj.name === "string"
+              ? {
+                  pid: dataObj.pid,
+                  name: dataObj.name,
+                  argv: Array.isArray(dataObj.argv) ? dataObj.argv.map(String) : [],
+                  cwd: typeof dataObj.cwd === "string" ? dataObj.cwd : "",
+                }
+              : undefined
+          : undefined;
       nextTerm = {
         ...(prev ?? { address: addr }),
-        ...(params.status !== undefined ? { status: params.status as HcStatus | null } : {}),
-        ...(typeof params.turn === "number" ? { turn: params.turn } : {}),
-        ...(typeof params.title === "string" ? { title: params.title } : {}),
-        ...(params.labels && typeof params.labels === "object"
-          ? { labels: params.labels as Record<string, string> }
-          : {}),
+        ...(statusField !== undefined ? { status: statusField as HcStatus | null } : {}),
+        ...(typeof reportedField === "boolean" ? { reported: reportedField } : {}),
+        ...(typeof turnField === "number" ? { turn: turnField } : {}),
+        ...(typeof titleField === "string" ? { title: titleField } : {}),
+        ...(labelsField ? { labels: labelsField as Record<string, string> } : {}),
+        ...(foregroundField !== undefined ? { foreground: foregroundField } : {}),
       };
     }
     knownTerminals.set(addr, nextTerm);
@@ -382,7 +424,14 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
       });
     }
 
-    if (kind === "title" || kind === "labels" || kind === "restarted" || kind === "status" || kind === "turn") {
+    if (
+      kind === "title" ||
+      kind === "labels" ||
+      kind === "restarted" ||
+      kind === "status" ||
+      kind === "turn" ||
+      kind === "foreground"
+    ) {
       events.push({
         event: "pane.updated",
         data: { type: "pane_updated", pane: mapped.pane },

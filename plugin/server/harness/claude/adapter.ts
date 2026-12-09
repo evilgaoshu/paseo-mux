@@ -252,6 +252,7 @@ export const claudeAdapter: ClaudeAdapter = {
     kind: "claude",
     args: (_config: ProviderSessionConfig): string[] => [],
   },
+  cliVersion: { command: "claude", args: ["--version"] },
   resumeArgs,
   sessionRoots: (ctx) => claudeSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),

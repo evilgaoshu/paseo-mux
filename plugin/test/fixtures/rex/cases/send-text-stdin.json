@@ -1,0 +1,22 @@
+{
+  "id": "send-text-stdin",
+  "category": "input",
+  "mutating": true,
+  "description": "Send raw UTF-8 text via stdin (`rex --autostart=false send -s <session> -b <block>`)",
+  "argv": [
+    "--autostart=false",
+    "send",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1"
+  ],
+  "stdinBytes": 19,
+  "stdinPreview": "echo pmx-fixture-ok",
+  "stdinSha256": "35042ae2bc0674be55ee341678ae86ea90b765e89ef7584036afbebb4e9c76ec",
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "",
+  "stderr": "",
+  "parsed": null
+}

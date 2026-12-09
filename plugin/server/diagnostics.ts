@@ -1,7 +1,18 @@
 import { homedir } from "node:os";
-import { diagnosticsSchema, type BackendsHealth, type CompanionStatus, type Diagnostics, type InputMode, type PaseoUsageGuard } from "../shared/rpc.js";
+import {
+  diagnosticsSchema,
+  type BackendsHealth,
+  type CliVersions,
+  type CompanionStatus,
+  type Diagnostics,
+  type InputMode,
+  type PaseoUsageGuard,
+} from "../shared/rpc.js";
+import { stripAnsi } from "./backend/shell-quote.js";
 
 const MAX_ERROR_CHARS = 300;
+export const MAX_CLI_VERSION_CHARS = 120;
+const SAFE_AGENT_CLI_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export interface DiagnosticsInput {
   pluginVersion: string;
@@ -12,9 +23,36 @@ export interface DiagnosticsInput {
   companions?: Readonly<Record<string, CompanionStatus>>;
   paseoUsageGuard?: PaseoUsageGuard;
   backends?: BackendsHealth;
+  cliVersions?: CliVersions;
   agents: readonly { paneId: string; inputReady: boolean | null; inputMode?: InputMode | null }[];
   /** The home directory to abbreviate to `~`; defaults to the real one. Injected by tests. */
   home?: string;
+}
+
+function stripControlChars(line: string): string {
+  let out = "";
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (code === 0x09) out += " ";
+    else if (code >= 0x20 && code !== 0x7f) out += line[i]!;
+  }
+  return out;
+}
+
+/**
+ * Normalize a CLI `--version` / `-V` output to its first non-empty trimmed line, stripped of ANSI
+ * escape sequences and control characters, with the home directory abbreviated to `~` before
+ * capping to `MAX_CLI_VERSION_CHARS` (120). Returns `null` for blank or non-string inputs.
+ */
+export function sanitizeCliVersion(raw: string | null | undefined, home: string = homedir()): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = stripAnsi(raw);
+  for (const line of cleaned.split(/\r?\n/)) {
+    const single = stripControlChars(line).trim();
+    if (!single) continue;
+    return abbreviateHome(single, home).slice(0, MAX_CLI_VERSION_CHARS);
+  }
+  return null;
 }
 
 /**
@@ -104,6 +142,27 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
           : {}),
       }
     : undefined;
+  const cliVersions: CliVersions | undefined = input.cliVersions
+    ? {
+        backends: {
+          herdrCore: sanitizeCliVersion(input.cliVersions.backends?.herdrCore, home),
+          rex: sanitizeCliVersion(input.cliVersions.backends?.rex, home),
+          tmux: sanitizeCliVersion(input.cliVersions.backends?.tmux, home),
+        },
+        agents: (() => {
+          const out: Record<string, string | null> = {};
+          const rawAgents = input.cliVersions.agents;
+          if (rawAgents && typeof rawAgents === "object") {
+            for (const [id, value] of Object.entries(rawAgents)) {
+              if (!SAFE_AGENT_CLI_ID_RE.test(id)) continue;
+              if (value !== null && typeof value !== "string") continue;
+              out[id] = sanitizeCliVersion(value, home);
+            }
+          }
+          return out;
+        })(),
+      }
+    : undefined;
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
     piEnabled: input.piEnabled,
@@ -117,6 +176,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(companions ? { companions } : {}),
     ...(paseoUsageGuard ? { paseoUsageGuard } : {}),
     ...(backends ? { backends } : {}),
+    ...(cliVersions ? { cliVersions } : {}),
     agents,
     counts: {
       agents: agents.length,

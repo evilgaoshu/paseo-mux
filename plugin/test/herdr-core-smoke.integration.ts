@@ -1,0 +1,504 @@
+import { execFile, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  OkResultSchema,
+  PaneListResultSchema,
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+  PingResultSchema,
+  TabCreatedResultSchema,
+  TabListResultSchema,
+  WorkspaceCreatedResultSchema,
+  WorkspaceListResultSchema,
+  subscriptionAgentStatusChangedSchema,
+  subscriptionEventSchema,
+} from "../server/backend/protocol.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { createHerdrCoreClient, type HerdrCoreClient, resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
+
+const execFileAsync = promisify(execFile);
+
+const HC_BIN = "herdr-core";
+const HC_SESSION = "s";
+
+function detectHerdrCoreBinary(): boolean {
+  const res = spawnSync(HC_BIN, ["--version"], { stdio: "ignore", timeout: 5000 });
+  return res.error === undefined && res.status === 0;
+}
+
+const hasHerdrCore = detectHerdrCoreBinary();
+
+async function waitForOutput(
+  read: () => Promise<string>,
+  needle: string,
+  timeoutMs = 10_000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    last = await read();
+    if (last.includes(needle)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return last;
+}
+
+async function waitForEvent(
+  iter: AsyncIterator<SubscriptionEventEnvelope>,
+  predicate: (ev: SubscriptionEventEnvelope) => boolean,
+  timeoutMs = 8000,
+): Promise<SubscriptionEventEnvelope> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(50, deadline - Date.now());
+    const next = await Promise.race([
+      iter.next(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), remaining)),
+    ]);
+    if (next === null) break;
+    if (next.done) throw new Error("herdr-core observer stream ended unexpectedly");
+    if (predicate(next.value)) return next.value;
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for matching herdr-core observer event`);
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smoke", () => {
+  let hcRoot: string;
+  let homeDir: string;
+  let configDir: string;
+  let stateDir: string;
+  let runtimeDir: string;
+  let dataDir: string;
+  let cacheDir: string;
+  let hookStateDir: string;
+  let workDir: string;
+  let hcEnv: NodeJS.ProcessEnv;
+  let expectedSocketPath: string;
+  let client: HerdrCoreClient;
+  const trackedPids = new Set<number>();
+
+  async function recordServerPids(): Promise<void> {
+    try {
+      const { stdout } = await execFileAsync(HC_BIN, ["server", "status", "--json"], {
+        env: hcEnv,
+        timeout: 5000,
+      });
+      const parsed = JSON.parse(stdout) as { pid?: number; holders?: Array<{ pid?: number }> };
+      if (typeof parsed.pid === "number" && parsed.pid > 0) trackedPids.add(parsed.pid);
+      for (const h of parsed.holders ?? []) {
+        if (typeof h?.pid === "number" && h.pid > 0) trackedPids.add(h.pid);
+      }
+    } catch {
+      // Server may already be stopped.
+    }
+  }
+
+  beforeAll(async () => {
+    // Unix socket paths on macOS are capped at 104 bytes (`sun_path`). Keep the isolated root short under `/tmp`
+    // because herdr-core places both `<session>.sock` and `<session>.holder.<8hex>.sock` under `XDG_RUNTIME_DIR`.
+    hcRoot = await realpath(await mkdtemp("/tmp/pmx-hc-"));
+    homeDir = join(hcRoot, "h");
+    configDir = join(hcRoot, "c");
+    stateDir = join(hcRoot, "s");
+    runtimeDir = join(hcRoot, "r");
+    dataDir = join(hcRoot, "d");
+    cacheDir = join(hcRoot, "k");
+    hookStateDir = join(hcRoot, "hooks");
+    workDir = join(hcRoot, "w");
+
+    await Promise.all([
+      mkdir(homeDir, { recursive: true }),
+      mkdir(join(configDir, "herdr-core"), { recursive: true }),
+      mkdir(stateDir, { recursive: true }),
+      mkdir(runtimeDir, { recursive: true }),
+      mkdir(dataDir, { recursive: true }),
+      mkdir(cacheDir, { recursive: true }),
+      mkdir(hookStateDir, { recursive: true }),
+      mkdir(workDir, { recursive: true }),
+    ]);
+
+    // Deterministic POSIX shell and no unsolicited agent notes in the isolated test daemon.
+    await writeFile(
+      join(configDir, "herdr-core", "config.toml"),
+      'notes = false\nshell = ["/bin/sh"]\n',
+      "utf8",
+    );
+    await symlink(process.execPath, join(workDir, "node-bin"));
+
+    hcEnv = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: configDir,
+      XDG_STATE_HOME: stateDir,
+      XDG_RUNTIME_DIR: runtimeDir,
+      XDG_DATA_HOME: dataDir,
+      XDG_CACHE_HOME: cacheDir,
+      HC_SESSION,
+    };
+    delete hcEnv.HC_SOCKET;
+    delete hcEnv.HC_TERMINAL_ID;
+
+    expectedSocketPath = resolveHerdrCoreSocketPath({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+    });
+
+    const { stdout } = await execFileAsync(HC_BIN, ["server", "start", "--json"], {
+      env: hcEnv,
+      timeout: 10_000,
+    });
+    const started = JSON.parse(stdout) as { pid?: number };
+    if (typeof started.pid === "number" && started.pid > 0) {
+      trackedPids.add(started.pid);
+    }
+
+    client = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 0,
+    });
+  }, 15_000);
+
+  afterAll(async () => {
+    client?.dispose();
+
+    if (hcEnv) {
+      await recordServerPids();
+      try {
+        const { stdout } = await execFileAsync(HC_BIN, ["ls", "--json"], {
+          env: hcEnv,
+          timeout: 5000,
+        });
+        const terms = JSON.parse(stdout) as Array<{ address?: string }>;
+        if (Array.isArray(terms)) {
+          for (const t of terms) {
+            if (typeof t?.address === "string" && t.address) {
+              await execFileAsync(HC_BIN, ["kill", t.address, "--json"], {
+                env: hcEnv,
+                timeout: 5000,
+              }).catch(() => undefined);
+            }
+          }
+        }
+      } catch {
+        // Server may already be stopped or have no terminals.
+      }
+
+      try {
+        await execFileAsync(HC_BIN, ["server", "stop", "--json"], {
+          env: hcEnv,
+          timeout: 10_000,
+        });
+      } catch {
+        // Ignore if already stopped.
+      }
+
+      // Give the daemon and holder a brief grace window to exit, then force-kill only our isolated PIDs if any remain.
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && [...trackedPids].some(isPidAlive)) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      for (const pid of trackedPids) {
+        if (isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // Exited between check and kill.
+          }
+        }
+      }
+    }
+
+    if (hcRoot) {
+      await rm(hcRoot, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("exercises workspace/tab/pane lifecycle, text/bracketed/key I/O, process inspection, identity, and observer", async () => {
+    // 1. Daemon status & ping
+    const status = await client.hcStatus();
+    expect(status.available).toBe(true);
+    expect(status.socketPath).toBe(expectedSocketPath);
+    expect(status.version).toBeTruthy();
+    expect(status.liveTerminals).toBe(0);
+
+    const ping = PingResultSchema.parse(await client.ping());
+    expect(ping.type).toBe("pong");
+    expect(ping.capabilities).toMatchObject({
+      backend: "herdr-core",
+      liveTerminals: 0,
+      socketPath: expectedSocketPath,
+    });
+    expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
+    expect((await client.agentList()).agents).toEqual([]);
+
+    // 2. Create workspace (real terminal.run)
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "smoke" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const rootPaneId = createdWs.root_pane.pane_id;
+    expect(workspaceId).toBe("hc:ws:smoke");
+    expect(rootPaneId).toMatch(/^hc:t\d+$/);
+    await recordServerPids();
+
+    const workspaces = WorkspaceListResultSchema.parse(await client.listWorkspaces());
+    expect(workspaces.workspaces).toHaveLength(1);
+    expect(workspaces.workspaces[0]).toMatchObject({
+      workspace_id: workspaceId,
+      label: "smoke",
+      pane_count: 1,
+      tab_count: 1,
+    });
+
+    // 3. Create second tab in workspace
+    const createdTab = TabCreatedResultSchema.parse(
+      await client.createTab({ workspaceId, cwd: workDir, label: "second" }),
+    );
+    const secondTabId = createdTab.tab.tab_id;
+    const secondPaneId = createdTab.root_pane.pane_id;
+    expect(secondTabId).toBe("hc:tab:smoke:second");
+    expect(secondPaneId).toMatch(/^hc:t\d+$/);
+
+    const tabs = TabListResultSchema.parse(await client.listTabs());
+    expect(tabs.tabs).toHaveLength(2);
+    expect(tabs.tabs.map((t) => t.tab_id)).toEqual(expect.arrayContaining([createdWs.tab.tab_id, secondTabId]));
+
+    const panes = PaneListResultSchema.parse(await client.listPanes());
+    expect(panes.panes).toHaveLength(2);
+    expect(panes.panes.map((p) => p.pane_id)).toEqual(expect.arrayContaining([rootPaneId, secondPaneId]));
+
+    // 4. Send literal text (including punctuation like `_`, `%`, `'`, `\`) + Enter key and read via terminal.read
+    expect(
+      OkResultSchema.parse(await client.sendText(rootPaneId, "printf '%s%s\\n' PASEO_HC_ LITERAL_OK", {}, false)),
+    ).toEqual({ type: "ok" });
+    expect(OkResultSchema.parse(await client.paneSendKeys(rootPaneId, ["Enter"]))).toEqual({ type: "ok" });
+
+    const literalOut = await waitForOutput(async () => {
+      const read = PaneReadResultSchema.parse(
+        await client.readPane(rootPaneId, { source: "recent", lines: 50 }),
+      );
+      return read.read.text;
+    }, "PASEO_HC_LITERAL_OK");
+    expect(literalOut).toContain("PASEO_HC_LITERAL_OK");
+
+    // 5. Send bracketed paste (framed terminal.attach channel) + Return key and verify verbatim framed delivery
+    await writeFile(
+      join(workDir, "recv-paste.mjs"),
+      [
+        'process.stdin.setRawMode(true);',
+        'process.stdin.setEncoding("utf8");',
+        'let buf = "";',
+        'const timer = setTimeout(() => process.exit(1), 8000);',
+        'process.stdin.on("data", (chunk) => {',
+        '  buf += chunk;',
+        '  if (buf.includes("\\x1b[201~")) {',
+        '    clearTimeout(timer);',
+        '    process.stdin.setRawMode(false);',
+        '    process.stdout.write("GOT_PASTE:" + JSON.stringify(buf) + "\\n");',
+        '    process.exit(0);',
+        '  }',
+        '});',
+        'process.stdout.write("PASTE_READY\\n");',
+      ].join("\n"),
+      "utf8",
+    );
+    await client.sendText(rootPaneId, "./node-bin recv-paste.mjs", {}, false);
+    expect(OkResultSchema.parse(await client.paneSendKeys(rootPaneId, ["Return"]))).toEqual({ type: "ok" });
+
+    const pasteReady = await waitForOutput(async () => {
+      const read = PaneReadResultSchema.parse(
+        await client.readPane(rootPaneId, { source: "recent", lines: 50 }),
+      );
+      return read.read.text;
+    }, "PASTE_READY");
+    expect(pasteReady).toContain("PASTE_READY");
+
+    expect(
+      OkResultSchema.parse(await client.sendText(rootPaneId, "PASEO_HC_BRACKET_OK", {}, true)),
+    ).toEqual({ type: "ok" });
+
+    const bracketedOut = await waitForOutput(async () => {
+      const read = PaneReadResultSchema.parse(
+        await client.readPane(rootPaneId, { source: "recent", lines: 50 }),
+      );
+      return read.read.text;
+    }, 'GOT_PASTE:"\\u001b[200~PASEO_HC_BRACKET_OK\\u001b[201~"');
+    expect(bracketedOut).toContain('GOT_PASTE:"\\u001b[200~PASEO_HC_BRACKET_OK\\u001b[201~"');
+
+    // 6. Real OS process inspection (`pane.process_info`) and process identity (`pane.process_identity`).
+    // `herdr-core` populates `terminal.foreground` asynchronously on its foreground poll interval, so poll briefly.
+    let procResult = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    const procDeadline = Date.now() + 5000;
+    while (procResult.process_info.foreground_processes.length === 0 && Date.now() < procDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      procResult = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    }
+    expect(procResult.process_info.pane_id).toBe(rootPaneId);
+    expect(procResult.process_info.shell_pid).toBeGreaterThan(0);
+    expect(procResult.process_info.foreground_process_group_id).toBeGreaterThan(0);
+    expect(procResult.process_info.foreground_processes.length).toBeGreaterThan(0);
+
+    const liveIdentity = PaneProcessIdentityResultSchema.parse(
+      await client.request("pane.process_identity", { pane_id: rootPaneId }),
+    );
+    expect(liveIdentity.supported).toBe(true);
+    expect(liveIdentity.remote).toBe(false);
+    expect(liveIdentity.host).toBeNull();
+    expect(liveIdentity.pid).toBe(procResult.process_info.foreground_process_group_id);
+    expect(typeof liveIdentity.instanceId).toBe("string");
+    expect(liveIdentity.instanceId!.length).toBeGreaterThan(0);
+
+    const cachedIdentity = PaneProcessIdentityResultSchema.parse(
+      await client.inspectProcessIdentity(rootPaneId, {}, true),
+    );
+    expect(cachedIdentity.supported).toBe(true);
+    expect(cachedIdentity.remote).toBe(false);
+    expect(cachedIdentity.pid).toBe(procResult.process_info.foreground_process_group_id);
+    expect(cachedIdentity.instanceId).toBeNull();
+
+    // 7. Observer subscription (`events.subscribe`): connect + live real herdr-core OSC 0 title & OSC 7501 status push
+    await writeFile(
+      join(workDir, "emit-title.mjs"),
+      'process.stdout.write("\\x1b]0;hc-smoke-obs\\x07");\n',
+      "utf8",
+    );
+    await writeFile(
+      join(workDir, "emit-status.mjs"),
+      'process.stdout.write("\\x1b]7501;app=claude:state=working\\x1b\\\\");\n',
+      "utf8",
+    );
+    const sub = client.subscribe([{ type: "pane.updated" }, { type: "pane.agent_status_changed" }]);
+    try {
+      const iter = sub[Symbol.asyncIterator]();
+      const connected = await waitForEvent(iter, (ev) => ev.event === "observer.connected");
+      expect(connected.event).toBe("observer.connected");
+
+      await client.sendText(rootPaneId, "./node-bin emit-title.mjs", {}, false);
+      await client.paneSendKeys(rootPaneId, ["Enter"]);
+
+      const titleUpdatedEv = await waitForEvent(
+        iter,
+        (ev) =>
+          ev.event === "pane.updated" &&
+          typeof ev.data === "object" &&
+          ev.data !== null &&
+          (ev.data as { pane?: { pane_id?: string; title?: string | null } }).pane?.pane_id === rootPaneId &&
+          (ev.data as { pane?: { title?: string | null } }).pane?.title === "hc-smoke-obs",
+      );
+      expect(subscriptionEventSchema.parse(titleUpdatedEv).event).toBe("pane.updated");
+
+      await client.sendText(rootPaneId, "./node-bin emit-status.mjs", {}, false);
+      await client.paneSendKeys(rootPaneId, ["Enter"]);
+
+      const statusEv = await waitForEvent(
+        iter,
+        (ev) =>
+          ev.event === "pane.agent_status_changed" &&
+          typeof ev.data === "object" &&
+          ev.data !== null &&
+          (ev.data as { pane_id?: string }).pane_id === rootPaneId &&
+          (ev.data as { agent_status?: string }).agent_status === "working",
+      );
+      const parsedStatus = subscriptionAgentStatusChangedSchema.parse(statusEv);
+      expect(parsedStatus.data.pane_id).toBe(rootPaneId);
+      expect(parsedStatus.data.workspace_id).toBe(workspaceId);
+      expect(parsedStatus.data.agent_status).toBe("working");
+      expect(parsedStatus.data.agent).toBe("claude");
+      expect(parsedStatus.data.title).toBe("hc-smoke-obs");
+
+      const statusUpdatedEv = await waitForEvent(
+        iter,
+        (ev) =>
+          ev.event === "pane.updated" &&
+          typeof ev.data === "object" &&
+          ev.data !== null &&
+          (ev.data as { pane?: { pane_id?: string; agent_status?: string } }).pane?.pane_id === rootPaneId &&
+          (ev.data as { pane?: { agent_status?: string } }).pane?.agent_status === "working",
+      );
+      expect(subscriptionEventSchema.parse(statusUpdatedEv).event).toBe("pane.updated");
+    } finally {
+      sub.close();
+    }
+
+    // 8. Close tab and workspace cleanly
+    expect(OkResultSchema.parse(await client.closeTab(secondTabId))).toEqual({ type: "ok" });
+    expect(TabListResultSchema.parse(await client.listTabs()).tabs).toHaveLength(1);
+    expect(PaneListResultSchema.parse(await client.listPanes()).panes).toHaveLength(1);
+
+    expect(OkResultSchema.parse(await client.closeWorkspace(workspaceId))).toEqual({ type: "ok" });
+    expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
+    const finalStatus = await client.hcStatus();
+    expect(finalStatus).toMatchObject({ available: true, liveTerminals: 0 });
+  }, 25_000);
+
+  it("reads >1 MiB terminal history cleanly under the 16 MiB transport buffer cap", async () => {
+    // 2000 single-row lines using 1-column 3-byte UTF-8 box drawing chars (`─`, U+2500) produce ~1.14 MiB of UTF-8
+    // inside `herdr-core`'s 200-column × (120 screen + 2000 history) buffer without soft-wrapping.
+    const lineCount = 2000;
+    const fillerWidth = 185;
+    const filler = "\u2500".repeat(fillerWidth);
+    const scriptPath = join(workDir, "emit-large.mjs");
+    await writeFile(
+      scriptPath,
+      [
+        `const filler = "\\u2500".repeat(${fillerWidth});`,
+        `for (let i = 0; i < ${lineCount}; i++) {`,
+        `  process.stdout.write(\`L\${String(i).padStart(4, "0")}_\${filler}_END\\n\`);`,
+        `}`,
+        `process.stdout.write("PASEO_HC_LARGE_READ_DONE\\n");`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const created = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "large-read" }),
+    );
+    const workspaceId = created.workspace.workspace_id;
+    const paneId = created.root_pane.pane_id;
+    await recordServerPids();
+
+    try {
+      await client.sendText(paneId, "./node-bin emit-large.mjs", {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+
+      const visible = await waitForOutput(async () => {
+        const read = PaneReadResultSchema.parse(
+          await client.readPane(paneId, { source: "visible", lines: 0 }),
+        );
+        return read.read.text;
+      }, "PASEO_HC_LARGE_READ_DONE", 15_000);
+      expect(visible).toContain("PASEO_HC_LARGE_READ_DONE");
+
+      const largeRead = PaneReadResultSchema.parse(
+        await client.readPane(paneId, { source: "recent", lines: 2000 }),
+      );
+      const text = largeRead.read.text;
+      const byteLength = Buffer.byteLength(text, "utf8");
+
+      expect(byteLength).toBeGreaterThan(1024 * 1024);
+      expect(text).toContain(`L0000_${filler}_END`);
+      expect(text).toContain(`L1000_${filler}_END`);
+      expect(text).toContain(`L${String(lineCount - 1).padStart(4, "0")}_${filler}_END`);
+      expect(text).toContain("PASEO_HC_LARGE_READ_DONE");
+    } finally {
+      await client.closeWorkspace(workspaceId);
+    }
+  }, 25_000);
+});

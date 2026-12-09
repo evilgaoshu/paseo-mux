@@ -1,0 +1,19 @@
+{
+  "id": "workspace-close",
+  "category": "lifecycle",
+  "mutating": true,
+  "description": "Kill ephemeral session (`rex --autostart=false kill <session>`)",
+  "argv": [
+    "--autostart=false",
+    "kill",
+    "session:fixture-s1"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "",
+  "stderr": "",
+  "parsed": null
+}

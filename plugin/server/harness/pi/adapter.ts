@@ -803,6 +803,7 @@ export const piAdapter: PiAdapter = {
       return args;
     },
   },
+  cliVersion: { command: "pi", args: ["--version"] },
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {
     const { pane, ...pathContext } = context;

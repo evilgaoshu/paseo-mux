@@ -51,6 +51,15 @@ Update with `paseo plugin update paseo-mux`. To remove every hook, cache and com
 cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
 ```
 
+Real-backend smoke tests and golden fixture maintenance (from `plugin/`):
+
+```bash
+npm run test:tmux-smoke                                # real tmux integration smoke
+npm run test:herdr-core-smoke                          # real herdr-core integration smoke (skips if herdr-core not on PATH)
+node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures on a host with Rex
+node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real agent TUI fixtures in isolated tmux
+```
+
 After changing `harness-extension/pi.ts`, run `npm run sync:companion-source`.
 
 ## Credits

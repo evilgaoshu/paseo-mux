@@ -177,6 +177,7 @@ export const agyAdapter: AgyAdapter = {
     kind: "agy",
     args: () => [],
   },
+  cliVersion: { command: "agy", args: ["--version"] },
   resumeArgs: agyResumeArgs,
   sessionRoots: (ctx) => agySessionRoots(ctx),
   resolveSessionFile: (ref, ctx) =>

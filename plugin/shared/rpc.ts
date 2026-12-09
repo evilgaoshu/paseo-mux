@@ -242,6 +242,21 @@ export const muxOverviewRpc = defineRpc({
 });
 
 /**
+ * Installed backend and agent CLI versions (`--version` / `-V` first trimmed line, capped to 120 chars;
+ * `null` when the binary is absent, fails, or times out). Collected independently of live daemon health
+ * so bug reports still include installed CLI versions when a backend server is stopped or unreachable.
+ */
+export const cliVersionsSchema = z.object({
+  backends: z.object({
+    herdrCore: z.string().nullable(),
+    rex: z.string().nullable(),
+    tmux: z.string().nullable(),
+  }),
+  agents: z.record(z.string(), z.string().nullable()),
+});
+export type CliVersions = z.infer<typeof cliVersionsSchema>;
+
+/**
  * Everything a bug report needs from the daemon side, and nothing else: no prompts, titles, folders,
  * transcript text, environment values or file contents. The server builds it from an allowlist
  * (`server/diagnostics.ts`), and the schema strips any other key.
@@ -266,6 +281,8 @@ export const diagnosticsSchema = z.object({
   paseoUsageGuard: paseoUsageGuardSchema.optional(),
   /** Per-backend health (herdr-core, Rex, tmux). */
   backends: backendsHealthSchema.optional(),
+  /** Installed backend & agent CLI versions (`--version` / `-V`), independent of live daemon connectivity. */
+  cliVersions: cliVersionsSchema.optional(),
   agents: z.array(z.object({
     paneId: z.string(),
     inputReady: z.boolean().nullable(),
