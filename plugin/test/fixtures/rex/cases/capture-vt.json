@@ -1,0 +1,24 @@
+{
+  "id": "capture-vt",
+  "category": "capture",
+  "mutating": false,
+  "description": "Capture raw VT/ANSI output (`rex --autostart=false capture ... --format=vt --trim`)",
+  "argv": [
+    "--autostart=false",
+    "capture",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1",
+    "--format=vt",
+    "--trim"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "Last login: <TIMESTAMP> on ttys000\r\necho pmx-fixture-ok\r\n^[^[[5~^[[3~^C\u001b[0m\u001b[1m\u001b[7m%\u001b[0m                                                                 \r\n<USER>@<HOST> <TMP_CWD_BASENAME> % -pmx-small-paste\u001b[0m\u001b[7mpmx-stdin-probe\u001b[0m\n",
+  "stderr": "",
+  "parsed": null
+}

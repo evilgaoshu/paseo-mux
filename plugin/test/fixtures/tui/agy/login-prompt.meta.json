@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "login-prompt",
+  "description": "Unauthenticated login method selector menu in an isolated HOME",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "1.5.27",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy"
+  ],
+  "capturedAt": "2026-12-09T01:40:48.065Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "0b7f7edf2b435a40d43275cc6f8685a03debd4c76b9a1cf8f57987d60bb062d7"
+}

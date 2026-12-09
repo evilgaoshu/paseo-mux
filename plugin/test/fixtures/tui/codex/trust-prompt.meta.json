@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "trust-prompt",
+  "description": "Workspace trust confirmation dialog on startup in an untrusted git repo (isolated CODEX_HOME)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.174.0",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-09T01:40:37.069Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "74c49782667e8ee3c1d8a6e19d17fd6a02bb1d7ec9785c27db15f41ea53cf700"
+}

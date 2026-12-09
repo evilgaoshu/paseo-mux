@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "idle",
+  "description": "Idle startup screen with ephemeral session and isolated --agent-dir (no extensions/skills/MCP)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "1.8.0",
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--no-session",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-mcp",
+    "--no-context-files",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-09T01:40:42.920Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "00aa82412ce239fb71c206509a7889d06682d57d9dc441ff00899de3284107c2"
+}

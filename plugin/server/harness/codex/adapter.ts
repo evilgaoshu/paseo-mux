@@ -143,6 +143,7 @@ export const codexAdapter: CodexAdapter = {
     kind: "codex",
     args: () => [],
   },
+  cliVersion: { command: "codex", args: ["--version"] },
   resumeArgs,
   listCommands: listCodexCommands,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),

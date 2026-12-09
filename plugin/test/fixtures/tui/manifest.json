@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "tmuxVersion": "tmux 3.8",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "includePrompts": false,
+  "capturedAt": "2026-12-09T01:40:48.066Z",
+  "fixtures": [
+    {
+      "agent": "claude",
+      "scenario": "trust-prompt",
+      "screenFile": "claude/trust-prompt.screen.txt",
+      "metaFile": "claude/trust-prompt.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "2.1.332 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "idle",
+      "screenFile": "claude/idle.screen.txt",
+      "metaFile": "claude/idle.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.332 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "trust-prompt",
+      "screenFile": "codex/trust-prompt.screen.txt",
+      "metaFile": "codex/trust-prompt.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "codex-cli 0.174.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "idle",
+      "screenFile": "codex/idle.screen.txt",
+      "metaFile": "codex/idle.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.174.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "idle",
+      "screenFile": "pi/idle.screen.txt",
+      "metaFile": "pi/idle.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.8.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "trust-prompt",
+      "screenFile": "pi/trust-prompt.screen.txt",
+      "metaFile": "pi/trust-prompt.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "1.8.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "trust-prompt",
+      "screenFile": "agy/trust-prompt.screen.txt",
+      "metaFile": "agy/trust-prompt.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "1.5.27"
+    },
+    {
+      "agent": "agy",
+      "scenario": "login-prompt",
+      "screenFile": "agy/login-prompt.screen.txt",
+      "metaFile": "agy/login-prompt.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.5.27"
+    }
+  ]
+}

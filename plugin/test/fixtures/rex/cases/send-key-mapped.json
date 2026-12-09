@@ -1,0 +1,26 @@
+{
+  "id": "send-key-mapped",
+  "category": "input",
+  "mutating": true,
+  "description": "Send mapped multi-key list (`send-key ... escape pageup delete ctrl+c`)",
+  "argv": [
+    "--autostart=false",
+    "send-key",
+    "-s",
+    "session:fixture-s1",
+    "-b",
+    "block:fixture-b1",
+    "escape",
+    "pageup",
+    "delete",
+    "ctrl+c"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "",
+  "stderr": "",
+  "parsed": null
+}

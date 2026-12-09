@@ -40,10 +40,10 @@ const TRUST_WORD_RE = /\btrust(?:ed|ing|s)?\b/i;
  * that bundles more ("trust this folder and enable its MCP servers?") is not a plain workspace-trust dialog.
  */
 const WORKSPACE_TRUST_QUESTION_RE =
-  /\btrust (?:the (?:files|contents) (?:in|of) )?this (?:folder|project|workspace|directory|repo(?:sitory)?)\s*\?|\bone you trust\s*\?/i;
+  /\btrust (?:(?:the (?:files|contents) (?:in|of) )?this (?:folder|project|workspace|directory|repo(?:sitory)?)|project folder)\s*\?|\bone you trust\s*\?/i;
 /** The affirmative answer of a workspace-trust dialog, matched as the whole label. */
 const WORKSPACE_TRUST_OPTION_RE =
-  /^(?:yes(?:[.,!]?\s*(?:(?:i\s+)?trust this (?:folder|project|workspace|directory|repo(?:sitory)?)|proceed|continue))?|(?:i\s+)?trust this (?:folder|project|workspace|directory|repo(?:sitory)?)|proceed|continue)(?:\s*\([^)]*\))?[.!]?$/i;
+  /^(?:yes(?:[.,!]?\s*(?:(?:i\s+)?trust this (?:folder|project|workspace|directory|repo(?:sitory)?)|proceed|continue))?|(?:i\s+)?trust(?:\s+(?:this (?:folder|project|workspace|directory|repo(?:sitory)?)|and\s+(?:continue|proceed)))?|proceed|continue)(?:\s*\([^)]*\))?[.!]?$/i;
 
 /**
  * True when `label` carries wording that makes an approval wider than one action: session-scoped, remembered,
@@ -65,7 +65,7 @@ export function trustDialogKind(questionLine: string | undefined): "workspace" |
 
 /** Common navigation/footer/status hints drawn below interactive TUI menus. */
 const FOOTER_OR_STATUS_LINE_RE =
-  /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?confirm|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[⠀-⣿]|auto\s*·|.*·\s*(?:enter\s+(?:to\s+)?confirm|esc\s+(?:to\s+)?cancel|tab\s+(?:to\s+)?amend))/i;
+  /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[⠀-⣿]|auto\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
 
 /** Shell/code body markers that cannot be sibling unnumbered options before a cursor. */
 const COMMAND_BODY_LINE_RE = /^(?:\$\s|>\s|```|│|─|#|\/|~\/|\.\.?\/)|(?:&&|\|\||<<)/;
@@ -105,7 +105,9 @@ function classifyOption(label: string, vocab: OptionVocabulary, trustDialog: "wo
   const text = label.trim();
   if (!text) return UNRECOGNIZED;
   if (vocab.deny.test(text)) return { scope: "deny", workspaceTrust: false };
-  if (trustDialog === "workspace" && WORKSPACE_TRUST_OPTION_RE.test(text)) return { scope: "persistent", workspaceTrust: true };
+  if (trustDialog === "workspace" && !SESSION_QUALIFIER_RE.test(text) && WORKSPACE_TRUST_OPTION_RE.test(text)) {
+    return { scope: "persistent", workspaceTrust: true };
+  }
   if (vocab.persistentStart.test(text)) return { scope: "persistent", workspaceTrust: false };
   if (!vocab.affirmative.test(text)) return UNRECOGNIZED;
   if (SESSION_QUALIFIER_RE.test(text)) return { scope: "session", workspaceTrust: false };
@@ -394,7 +396,7 @@ export function parseClaudeApprovalOptions(
 
 const CODEX_NUMBERED_OPTION_RE = /^\s*(?:(›)\s*)?(\d+)[.)]\s+(.+)$/;
 const CODEX_VOCABULARY: OptionVocabulary = {
-  deny: /^(?:no|deny|cancel|skip)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
+  deny: /^(?:no|deny|cancel|skip|back)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
   affirmative: /^(?:yes|allow|approve|proceed|confirm|trust)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
   persistentStart: /^always\s+(?:allow|approve|trust|run|accept|proceed)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
 };
@@ -438,11 +440,11 @@ export function parseAgyApprovalOptions(
 // Pi parser (cursors `❯`, `›`, `>`, `▶`; numbered, unnumbered, & inline [y/n])
 // ---------------------------------------------------------------------------
 
-const PI_CURSOR_RE = /^\s*([❯›>▶])\s*(.+)$/;
-const PI_NUMBERED_OPTION_RE = /^\s*(?:([❯›>▶])\s*)?(\d+)[.)]\s+(.+)$/;
+const PI_CURSOR_RE = /^\s*([❯›>▶→])\s*(.+)$/;
+const PI_NUMBERED_OPTION_RE = /^\s*(?:([❯›>▶→])\s*)?(\d+)[.)]\s+(.+)$/;
 const PI_YN_PROMPT_RE = /(?:\[\s*y\s*\/\s*n\s*\]|\(\s*y\s*\/\s*n\s*\))/i;
 const PI_VOCABULARY: OptionVocabulary = {
-  deny: /^(?:no|deny|cancel|reject|decline|abort|skip)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
+  deny: /^(?:no|deny|cancel|reject|decline|abort|skip|do not (?:trust|allow|proceed|run)|don't (?:trust|allow|proceed|run))(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
   affirmative: /^(?:yes|allow|approve|proceed|run|confirm|trust|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
   persistentStart: /^always\s+(?:allow|approve|trust|run|accept|proceed)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i,
 };
