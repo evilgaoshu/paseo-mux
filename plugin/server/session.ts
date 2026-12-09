@@ -33,7 +33,7 @@ import { MetadataMirror } from "./metadata-mirror.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
-  listAgents(signal?: AbortSignal, terminalId?: string): Promise<AgentInfo[]>;
+  listAgents(signal?: AbortSignal, terminalId?: string, cached?: boolean): Promise<AgentInfo[]>;
   request: BackendRequestFn;
   /** Backend capabilities for this session's pane(s). Absent on legacy/minimal test harnesses (fail-closed for remote panes). */
   capabilities?: (paneId?: string) => BackendCapabilities;
@@ -650,7 +650,12 @@ export class MuxHarnessSession {
   }
 
   /** Refresh terminal, native session, foreground leader and process-local nonce. */
-  async validateAgent(moveRetry = false, seq = ++this.validationSeq): Promise<AgentInfo | null> {
+  async validateAgent(
+    moveRetry = false,
+    seq = ++this.validationSeq,
+    options: { cached?: boolean } = {},
+  ): Promise<AgentInfo | null> {
+    const cached = Boolean(options.cached && !moveRetry);
     const generation = this.state.generation;
     const binding = this.state.binding;
     const stale = () => seq < this.committedSeq;
@@ -670,7 +675,7 @@ export class MuxHarnessSession {
     if (bindingRemoteHost && !remoteIdentityCapable(binding.terminalId)) {
       return freezeRemote(bindingRemoteHost);
     }
-    const agents = await this.deps.listAgents(this.signal, binding.terminalId || undefined);
+    const agents = await this.deps.listAgents(this.signal, binding.terminalId || undefined, cached || undefined);
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     let agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
     const nativeRef = this.adapter.binding === "native-ref";
@@ -718,7 +723,13 @@ export class MuxHarnessSession {
     if (remoteHost && !remoteIdentityCapable(agent.pane_id)) {
       return freezeRemote(remoteHost);
     }
-    const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(await this.deps.request("pane.process_info", { pane_id: agent.pane_id }, { signal: this.signal }));
+    const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(
+      await this.deps.request(
+        "pane.process_info",
+        { pane_id: agent.pane_id, ...(cached ? { cached: true } : {}) },
+        { signal: this.signal },
+      ),
+    );
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     const process = result.process_info;
     const pid = process.foreground_process_group_id;
@@ -746,7 +757,11 @@ export class MuxHarnessSession {
     let procIdentity: PaneProcessIdentityResult | null = null;
     if (remoteHost !== null || remoteIdentityCapable(agent.pane_id)) {
       procIdentity = PaneProcessIdentityResultSchema.parse(
-        await this.deps.request("pane.process_identity", { pane_id: agent.pane_id }, { signal: this.signal }),
+        await this.deps.request(
+          "pane.process_identity",
+          { pane_id: agent.pane_id, ...(cached ? { cached: true } : {}) },
+          { signal: this.signal },
+        ),
       );
       if (!this.current(generation) || this.state.outcome !== "active") return null;
     }
