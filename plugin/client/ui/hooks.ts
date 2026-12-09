@@ -53,12 +53,23 @@ export function useAppForeground(): boolean {
   return foreground;
 }
 
-/** Query options for `useOverview`: pauses polling when backgrounded/hidden and keeps short `staleTime`. */
+export const OVERVIEW_RETRY_COUNT = 1;
+export const overviewRetryDelay = (attempt: number): number => Math.min(1_000 * 2 ** attempt, 30_000);
+const overviewRefetchInterval = (query: { state: { status: string } }): number | false =>
+  query.state.status === "error" ? false : OVERVIEW_REFETCH_MS;
+
+/**
+ * Query options for `useOverview`: pauses polling when backgrounded/hidden or while the last fetch errored
+ * (resuming automatically once a manual retry or refocus succeeds), caps retries with exponential backoff, and
+ * keeps a short `staleTime`.
+ */
 export function overviewQueryOptions(foreground: boolean) {
   return {
     queryKey: OVERVIEW_QUERY_KEY,
     enabled: foreground,
-    refetchInterval: foreground ? OVERVIEW_REFETCH_MS : (false as const),
+    retry: OVERVIEW_RETRY_COUNT,
+    retryDelay: overviewRetryDelay,
+    refetchInterval: foreground ? overviewRefetchInterval : (false as const),
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };

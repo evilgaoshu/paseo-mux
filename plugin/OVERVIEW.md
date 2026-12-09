@@ -4,7 +4,7 @@ Use Paseo on desktop or phone to chat with Claude Code, Codex, Antigravity (`agy
 
 ## Setup
 
-The plugin runs on macOS and Linux hosts with Paseo 0.13.0 or later (0.19 or later recommended; older versions show plain icons instead of the official agent icons) with plugins enabled, at least one terminal backend (`herdr-core`, `rex`, or `tmux`), and Node on the daemon host. Disable Paseo's built-in daemon usage polling (`"daemon": { "usage": { "enabled": false } }` in `~/.paseo/config.json`) when using consumer subscriptions. See the [setup guide](https://github.com/evilgaoshu/paseo-mux#install) for commands and settings.
+The plugin runs on macOS and Linux hosts with Paseo 0.19.0 or later with plugins enabled, at least one terminal backend (`herdr-core`, `rex`, or `tmux`), and Node on the daemon host. Disable Paseo's built-in daemon usage polling (`"daemon": { "usage": { "enabled": false } }` in `~/.paseo/config.json`) when using consumer subscriptions. See the [setup guide](https://github.com/evilgaoshu/paseo-mux#install) for commands and settings.
 
 Pi agents need a small input companion, an extension Pi loads, before they can take prompts from Paseo. The plugin never installs it by itself: the Mux screen and the plugin's settings show an **Install companion** button that copies the bundled file into Pi's profile under `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR/extensions`). It refuses when Pi isn't set up yet, and leaves a file it didn't write alone unless you choose **Replace file**. Without it, Pi chats are read-only.
 
