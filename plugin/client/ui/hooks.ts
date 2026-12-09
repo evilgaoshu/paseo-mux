@@ -53,12 +53,76 @@ export function useAppForeground(): boolean {
   return foreground;
 }
 
-/** Query options for `useOverview`: pauses polling when backgrounded/hidden and keeps short `staleTime`. */
+export const OVERVIEW_RETRY_COUNT = 1;
+export const OVERVIEW_ERROR_REFETCH_MAX_MS = 60_000;
+export const overviewRetryDelay = (attempt: number): number => Math.min(1_000 * 2 ** attempt, 30_000);
+
+export interface OverviewRefetchQuery {
+  state: {
+    status: string;
+    errorUpdateCount?: number;
+    dataUpdateCount?: number;
+  };
+}
+
+interface ErrorBackoffTracker {
+  lastDataUpdateCount: number;
+  errorBaseline: number;
+}
+
+const overviewErrorBackoff = new WeakMap<object, ErrorBackoffTracker>();
+
+/** Capped exponential backoff interval for foreground overview polling while consecutive fetches fail. */
+export function overviewErrorRefetchMs(consecutiveErrors: number): number {
+  const step = Math.max(1, Math.min(consecutiveErrors, 10));
+  return Math.min(OVERVIEW_REFETCH_MS * 2 ** step, OVERVIEW_ERROR_REFETCH_MAX_MS);
+}
+
+const overviewRefetchInterval = (query: OverviewRefetchQuery): number | false => {
+  const { status, errorUpdateCount = 0, dataUpdateCount = 0 } = query.state;
+  let tracker = overviewErrorBackoff.get(query);
+
+  if (!tracker) {
+    tracker = {
+      lastDataUpdateCount: dataUpdateCount,
+      errorBaseline: status === "success" ? errorUpdateCount : 0,
+    };
+    overviewErrorBackoff.set(query, tracker);
+  } else if (dataUpdateCount < tracker.lastDataUpdateCount || errorUpdateCount < tracker.errorBaseline) {
+    tracker.lastDataUpdateCount = dataUpdateCount;
+    tracker.errorBaseline = status === "success" ? errorUpdateCount : 0;
+  } else if (status === "success") {
+    tracker.lastDataUpdateCount = dataUpdateCount;
+    tracker.errorBaseline = errorUpdateCount;
+  } else if (dataUpdateCount > tracker.lastDataUpdateCount) {
+    // A success happened while this callback wasn't running (e.g. while backgrounded); restart the streak fresh.
+    tracker.lastDataUpdateCount = dataUpdateCount;
+    tracker.errorBaseline = status === "error" ? Math.max(0, errorUpdateCount - 1) : errorUpdateCount;
+  }
+
+  if (status === "error") {
+    return overviewErrorRefetchMs(Math.max(1, errorUpdateCount - tracker.errorBaseline));
+  }
+  if (status === "pending" && errorUpdateCount > tracker.errorBaseline) {
+    // Initial load has no cached data so TanStack flips status to "pending" while a backoff retry is in flight;
+    // keep the current backoff interval instead of snapping back to OVERVIEW_REFETCH_MS mid-flight.
+    return overviewErrorRefetchMs(errorUpdateCount - tracker.errorBaseline);
+  }
+  return OVERVIEW_REFETCH_MS;
+};
+
+/**
+ * Query options for `useOverview`: pauses polling when backgrounded/hidden, backs off exponentially up to
+ * `OVERVIEW_ERROR_REFETCH_MAX_MS` on consecutive foreground errors (resetting to `OVERVIEW_REFETCH_MS` on recovery),
+ * caps per-fetch retries with exponential backoff, and keeps a short `staleTime`.
+ */
 export function overviewQueryOptions(foreground: boolean) {
   return {
     queryKey: OVERVIEW_QUERY_KEY,
     enabled: foreground,
-    refetchInterval: foreground ? OVERVIEW_REFETCH_MS : (false as const),
+    retry: OVERVIEW_RETRY_COUNT,
+    retryDelay: overviewRetryDelay,
+    refetchInterval: foreground ? overviewRefetchInterval : (false as const),
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };

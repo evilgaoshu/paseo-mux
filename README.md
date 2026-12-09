@@ -30,7 +30,7 @@ Use the built-in agents when the work starts and stays in Paseo. Use Mux when yo
 
 ## Install
 
-Requires Paseo ≥ 0.13.0 (≥ 0.19 for the official agent icons) with **Settings → Plugins → Enable plugins** on, Node on the daemon host, and at least one of `herdr-core`, `rex` or `tmux`. Plugins run unsandboxed as your user.
+Requires Paseo ≥ 0.19.0 with **Settings → Plugins → Enable plugins** on, Node on the daemon host, and at least one of `herdr-core`, `rex` or `tmux`. Plugins run unsandboxed as your user.
 
 ```bash
 paseo plugin install git:evilgaoshu/paseo-mux:plugin
