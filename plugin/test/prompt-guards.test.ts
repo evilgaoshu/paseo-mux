@@ -1,0 +1,952 @@
+import { describe, expect, it } from "vitest";
+import {
+  checkLexicalPromptHazard,
+  formatDraftQuote,
+  formatLexicalRejection,
+  formatPreSendRejection,
+  formatWrittenNotSubmitted,
+  parseInputBox,
+  verifyPastedInput,
+} from "../server/harness/prompt-guards.js";
+
+const RULE = "─".repeat(72);
+
+function claudeRuled(interior: string[], below: string[] = ["  ? for shortcuts"], above: string[] = []): string {
+  return [...above, RULE, ...interior, RULE, ...below].join("\n");
+}
+
+function boxed(interior: string[], below: string[] = [], above: string[] = []): string {
+  const width = 72;
+  const top = `╭${"─".repeat(width)}╮`;
+  const bottom = `╰${"─".repeat(width)}╯`;
+  const body = interior.map((line) => `│ ${line.padEnd(width - 2)} │`);
+  return [...above, top, ...body, bottom, ...below].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code screen parser
+// ---------------------------------------------------------------------------
+
+describe("parseInputBox (claude)", () => {
+  it("recognizes empty ruled and boxed Claude Code input boxes", () => {
+    expect(parseInputBox("claude", claudeRuled(["❯ "]))).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", claudeRuled(["❯█"]))).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", claudeRuled(["> "]))).toEqual({ kind: "empty" });
+    expect(
+      parseInputBox("claude", boxed(["❯ "], ["  ? for shortcuts"]),),
+    ).toEqual({ kind: "empty" });
+  });
+
+  it("treats single-line quoted Try placeholder ghost text (with ANSI & cursor) as empty", () => {
+    const screen = [
+      "  ● Done! Updated the auth middleware.",
+      "",
+      `\x1b[38;5;240m${RULE}\x1b[0m`,
+      `\x1b[1m❯\x1b[0m \x1b[2mTry "fix typecheck errors"\x1b[0m`,
+      `\x1b[38;5;240m${RULE}\x1b[0m`,
+      "  ? for shortcuts                                    Opus 4.6 · 12% context",
+    ].join("\r\n");
+    expect(parseInputBox("claude", screen)).toEqual({ kind: "empty" });
+
+    expect(parseInputBox("claude", claudeRuled([`❯ █Try “refactor auth”`]))).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", claudeRuled([`❯ Try "fix lint"█`]))).toEqual({ kind: "empty" });
+  });
+
+  it("does not misclassify normal Claude Code status/mode footers as completion menus", () => {
+    const footers = [
+      ["  ? for shortcuts"],
+      ["  ⏵⏵ accept edits on (shift+tab to cycle)"],
+      ["  ⏸ plan mode on (shift+tab to cycle)"],
+      ["  >> bypass permissions on (shift+tab to cycle)"],
+      ["  Opus 4.6 · 18% context · $0.14"],
+      ["  ~/Repo/paseo-mux (main)  Opus 4 · 15%"],
+      ["  /Users/yue/Repo/paseo-mux (feat/issue-78)"],
+      ["  ctrl+g to edit in Vim"],
+      ["  Context left until auto-compact: 18%"],
+      ["  1 background task · ↓ to view"],
+      ["  / for commands · @ for files"],
+      ["  /work   Opus 4.6 · 12%"],
+    ];
+    for (const below of footers) {
+      expect(parseInputBox("claude", claudeRuled(["❯ "], below)), below.join(" | ")).toEqual({ kind: "empty" });
+      expect(parseInputBox("claude", claudeRuled(["❯ hello world"], below)), below.join(" | ")).toEqual({
+        kind: "draft",
+        text: "hello world",
+      });
+    }
+  });
+
+  it("extracts single-line and multi-line/wrapped drafts cleanly", () => {
+    expect(parseInputBox("claude", claudeRuled(["❯ refactor auth middleware█"]))).toEqual({
+      kind: "draft",
+      text: "refactor auth middleware",
+    });
+
+    const multiline = claudeRuled([
+      "❯ Please inspect the login handler and make sure expired tokens return 401",
+      "  instead of 500, and add a regression test for clock skew.█",
+    ]);
+    expect(parseInputBox("claude", multiline)).toEqual({
+      kind: "draft",
+      text: "Please inspect the login handler and make sure expired tokens return 401\ninstead of 500, and add a regression test for clock skew.",
+    });
+
+    // A user drafting a numbered list inside an input box with normal footer stays a draft.
+    const numberedDraft = claudeRuled([
+      "❯ 1. Check token expiry",
+      "  2. Add unit test",
+    ]);
+    expect(parseInputBox("claude", numberedDraft)).toEqual({
+      kind: "draft",
+      text: "1. Check token expiry\n2. Add unit test",
+    });
+
+    // Normal user prompt containing approval-like wording must NOT be misclassified as an approval dialog.
+    const questionDraft = claudeRuled([
+      "❯ Should we allow empty strings in parseConfig?",
+    ]);
+    expect(parseInputBox("claude", questionDraft)).toEqual({
+      kind: "draft",
+      text: "Should we allow empty strings in parseConfig?",
+    });
+
+    const trustQuestionDraft = claudeRuled([
+      "❯ Do you want to trust the proxy header in middleware?",
+    ]);
+    expect(parseInputBox("claude", trustQuestionDraft)).toEqual({
+      kind: "draft",
+      text: "Do you want to trust the proxy header in middleware?",
+    });
+  });
+
+  it("detects Claude Code bash mode with or without command text", () => {
+    expect(
+      parseInputBox("claude", claudeRuled(["! git status"], ["  ! for bash mode · esc to exit"])),
+    ).toEqual({ kind: "bash_mode", text: "git status" });
+
+    expect(
+      parseInputBox("claude", claudeRuled(["! █"], ["  ! for bash mode"])),
+    ).toEqual({ kind: "bash_mode", text: "" });
+
+    expect(parseInputBox("claude", claudeRuled(["!ls -la"]))).toEqual({
+      kind: "bash_mode",
+      text: "ls -la",
+    });
+  });
+
+  it("detects @ file and / slash command completion overlays below the input box", () => {
+    const atWithCursor = claudeRuled(
+      ["❯ inspect @server/har"],
+      [
+        "❯ server/harness/prompt-guards.ts",
+        "  server/harness/approval-options.ts",
+        "  server/harness/tui-approvals.ts",
+      ],
+    );
+    expect(parseInputBox("claude", atWithCursor)).toEqual({
+      kind: "completion_menu",
+      text: "inspect @server/har",
+    });
+
+    // ANSI inverse-video highlight stripped -> no cursor glyph, only indented path rows.
+    const atNoCursor = claudeRuled(
+      ["❯ check @package"],
+      [
+        "  package.json",
+        "  plugin/package.json",
+      ],
+    );
+    expect(parseInputBox("claude", atNoCursor)).toEqual({
+      kind: "completion_menu",
+      text: "check @package",
+    });
+
+    // Single matching file candidate below box when `@` is in the input box.
+    const atSingle = claudeRuled(
+      ["❯ check @package.json"],
+      ["  package.json", "  ? for shortcuts"],
+    );
+    expect(parseInputBox("claude", atSingle)).toEqual({
+      kind: "completion_menu",
+      text: "check @package.json",
+    });
+
+    // Completion row with middle dot in metadata must not be skipped as a status bar.
+    const atWithDot = claudeRuled(
+      ["❯ inspect @src/pr"],
+      ["❯ src/pricing.ts · 12KB"],
+    );
+    expect(parseInputBox("claude", atWithDot)).toEqual({
+      kind: "completion_menu",
+      text: "inspect @src/pr",
+    });
+
+    // Explicit completion hint line.
+    const hintPopup = claudeRuled(
+      ["❯ @README"],
+      ["  README.md   (tab to autocomplete)", "  ↑/↓ to select"],
+    );
+    expect(parseInputBox("claude", hintPopup)).toEqual({
+      kind: "completion_menu",
+      text: "@README",
+    });
+
+    // Slash command completion rows.
+    const slashPopup = claudeRuled(
+      ["❯ /comp"],
+      [
+        "  /compact            Compact conversation with optional focus instructions",
+        "  /config             Open config panel",
+      ],
+    );
+    expect(parseInputBox("claude", slashPopup)).toEqual({
+      kind: "completion_menu",
+      text: "/comp",
+    });
+  });
+
+  it("returns unknown for approval dialogs, trust dialogs, spinners, raw shells, and blank screens", () => {
+    const bashApproval = [
+      RULE,
+      "Bash command",
+      "  git status",
+      "Do you want to proceed?",
+      "❯ 1. Yes",
+      "  2. Yes, and don't ask again for git commands",
+      "  3. No",
+      "Esc to cancel · Tab to amend",
+    ].join("\n");
+    expect(parseInputBox("claude", bashApproval)).toEqual({ kind: "unknown" });
+
+    const trustDialog = boxed(
+      [
+        "Do you trust the files in this folder?",
+        "",
+        "/Users/yue/Repo/paseo-mux",
+        "",
+        "❯ 1. Yes, proceed",
+        "  2. No, exit",
+      ],
+      ["Enter to confirm · Esc to cancel"],
+    );
+    expect(parseInputBox("claude", trustDialog)).toEqual({ kind: "unknown" });
+
+    const spinnerOnly = ["⠋ Germinating…", "esc to interrupt"].join("\n");
+    expect(parseInputBox("claude", spinnerOnly)).toEqual({ kind: "unknown" });
+
+    const rawShell = ["~/Repo/paseo-mux main", "❯ "].join("\n");
+    expect(parseInputBox("claude", rawShell)).toEqual({ kind: "unknown" });
+
+    expect(parseInputBox("claude", "")).toEqual({ kind: "unknown" });
+    expect(parseInputBox("claude", "   \n\n  ")).toEqual({ kind: "unknown" });
+  });
+
+  it("does not let an old approval dialog in scrollback poison a live empty input box", () => {
+    const screen = claudeRuled(
+      ["❯ "],
+      ["  ? for shortcuts"],
+      [
+        "Do you want to proceed?",
+        "❯ 1. Yes",
+        "  2. No",
+        "",
+        "✓ Allowed",
+        "",
+      ],
+    );
+    expect(parseInputBox("claude", screen)).toEqual({ kind: "empty" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Codex screen parser
+// ---------------------------------------------------------------------------
+
+describe("parseInputBox (codex)", () => {
+  it("recognizes empty unbordered, bordered, and ruled Codex composers and all placeholders", () => {
+    const placeholders = [
+      "",
+      "█",
+      "Improve documentation in @filename",
+      "Explain this codebase",
+      "Find and fix a bug in @filename",
+      "Write tests for @filename",
+      "Summarize recent commits",
+      "Ask Codex to do anything",
+      "Implement {feature}",
+    ];
+    for (const placeholder of placeholders) {
+      const screen = [
+        "• Finished updating tests.",
+        "",
+        `› ${placeholder}`,
+        "",
+        "  ? for shortcuts                                         87% context left",
+      ].join("\n");
+      expect(parseInputBox("codex", screen), `placeholder="${placeholder}"`).toEqual({ kind: "empty" });
+    }
+
+    const withModelFooter = ["› ", "  gpt-5.4 · main · 92% left"].join("\n");
+    expect(parseInputBox("codex", withModelFooter)).toEqual({ kind: "empty" });
+
+    const borderedEmpty = boxed(["› Improve documentation in @filename"], ["  ? for shortcuts   90% context left"]);
+    expect(parseInputBox("codex", borderedEmpty)).toEqual({ kind: "empty" });
+
+    const ruledEmpty = [RULE, "› ", RULE, "  ? for shortcuts   90% context left"].join("\n");
+    expect(parseInputBox("codex", ruledEmpty)).toEqual({ kind: "empty" });
+
+    // Codex assistant reply ending with "Would you like to ...?" above an empty composer must stay empty.
+    const replyWithQuestion = [
+      "• I found 2 failing tests in server/prompt.test.ts.",
+      "  Would you like to update the snapshots and re-run?",
+      "",
+      "› ",
+      "",
+      "  ? for shortcuts                                         87% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", replyWithQuestion)).toEqual({ kind: "empty" });
+
+    // Codex placeholder containing `@filename` must NOT trigger `hasAtTrigger` on path/version-like footer lines.
+    const placeholderWithVersionFooter = [
+      "› Improve documentation in @filename",
+      "",
+      "  v0.42.0",
+      "  ? for shortcuts                                         87% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", placeholderWithVersionFooter)).toEqual({ kind: "empty" });
+
+    const framedPlaceholderWithVersionFooter = boxed(
+      ["› Write tests for @filename"],
+      ["  v0.42.0", "  ? for shortcuts   87% context left"],
+    );
+    expect(parseInputBox("codex", framedPlaceholderWithVersionFooter)).toEqual({ kind: "empty" });
+  });
+
+  it("extracts drafts (including drafts mentioning codex/gpt/o3 and wrapped multi-line drafts)", () => {
+    const draftMentioningModel = [
+      "› Ask codex to compare gpt-5.4 and o3 on this benchmark",
+      "",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", draftMentioningModel)).toEqual({
+      kind: "draft",
+      text: "Ask codex to compare gpt-5.4 and o3 on this benchmark",
+    });
+
+    const multilineUnbordered = [
+      "› Please refactor the websocket reconnect backoff",
+      "  so it resets cleanly after a healthy heartbeat.",
+      "",
+      "  gpt-5.4 · high · 82% left",
+    ].join("\n");
+    expect(parseInputBox("codex", multilineUnbordered)).toEqual({
+      kind: "draft",
+      text: "Please refactor the websocket reconnect backoff\nso it resets cleanly after a healthy heartbeat.",
+    });
+
+    // Multi-paragraph Codex draft preserves paragraphs across blank lines.
+    const multiParagraph = [
+      "› Para 1 introduces the change.",
+      "",
+      "  Para 2 explains the rollout plan.",
+      "",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", multiParagraph)).toEqual({
+      kind: "draft",
+      text: "Para 1 introduces the change.\nPara 2 explains the rollout plan.",
+    });
+
+    // Indented or wrapped continuation line starting with `!` must NOT trigger bash_mode.
+    const continuationBangIndented = [
+      "› Check why this guard fails:",
+      "  !isValid(x)",
+      "",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", continuationBangIndented)).toEqual({
+      kind: "draft",
+      text: "Check why this guard fails:\n!isValid(x)",
+    });
+
+    const continuationBangFlush = [
+      "› Check why this guard fails:",
+      "!isValid(x)",
+      "",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", continuationBangFlush)).toEqual({
+      kind: "draft",
+      text: "Check why this guard fails:\n!isValid(x)",
+    });
+
+    // Plain multi-line pasted filenames without `@`/`/` trigger, cursor, or popup hint stay a draft.
+    const plainFilenamesDraft = [
+      "› Compare:",
+      "  src/foo.ts",
+      "  src/bar.ts",
+      "",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", plainFilenamesDraft)).toEqual({
+      kind: "draft",
+      text: "Compare:\nsrc/foo.ts\nsrc/bar.ts",
+    });
+
+    // Earlier user prompt in scrollback must not be confused with the empty live composer.
+    const withScrollbackPrompt = [
+      "› what does main.ts do?",
+      "",
+      "• main.ts starts the server on port 3000.",
+      "",
+      "› ",
+      "",
+      "  ? for shortcuts                                         95% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", withScrollbackPrompt)).toEqual({ kind: "empty" });
+  });
+
+  it("detects Codex shell/bash mode in unbordered and bordered composers", () => {
+    expect(
+      parseInputBox(
+        "codex",
+        ["! git status", "  Run a local shell command · ? for shortcuts"].join("\n"),
+      ),
+    ).toEqual({ kind: "bash_mode", text: "git status" });
+
+    expect(
+      parseInputBox(
+        "codex",
+        ["! Run a local shell command", "  ? for shortcuts   90% context left"].join("\n"),
+      ),
+    ).toEqual({ kind: "bash_mode", text: "" });
+
+    expect(
+      parseInputBox(
+        "codex",
+        ["› ! ls -la", "  ? for shortcuts   90% context left"].join("\n"),
+      ),
+    ).toEqual({ kind: "bash_mode", text: "ls -la" });
+
+    expect(
+      parseInputBox("codex", boxed(["! npm test"], ["  ? for shortcuts"])),
+    ).toEqual({ kind: "bash_mode", text: "npm test" });
+  });
+
+  it("detects Codex completion popups (slash commands, @ files, second › cursor, bordered)", () => {
+    const slashIndented = [
+      "› /mo",
+      "  /model          choose what model and reasoning effort to use",
+      "  /mention        attach a file to your prompt",
+      "  /mcp            list configured MCP tools",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", slashIndented)).toEqual({
+      kind: "completion_menu",
+      text: "/mo",
+    });
+
+    // Second `›` cursor on first candidate row.
+    const slashSecondCursorFirst = [
+      "› /mo",
+      "› /model          choose what model and reasoning effort to use",
+      "  /mention        attach a file to your prompt",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", slashSecondCursorFirst)).toEqual({
+      kind: "completion_menu",
+      text: "/mo",
+    });
+
+    // Second `›` cursor on second candidate row.
+    const slashSecondCursorMiddle = [
+      "› /m",
+      "  /mcp            list configured MCP tools",
+      "› /model          choose what model and reasoning effort to use",
+      "  /mention        attach a file to your prompt",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", slashSecondCursorMiddle)).toEqual({
+      kind: "completion_menu",
+      text: "/m",
+    });
+
+    // `@` file completion with second `›` cursor.
+    const atFilePopup = [
+      "› inspect @src/ser",
+      "› src/server/index.ts",
+      "  src/server/session.ts",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", atFilePopup)).toEqual({
+      kind: "completion_menu",
+      text: "inspect @src/ser",
+    });
+
+    // Multi-line draft with `@` on line 2 followed by single matching file row.
+    const multilineAtPopup = [
+      "› Please check the auth flow",
+      "  and inspect @package.json",
+      "  package.json",
+      "  ? for shortcuts                                         85% context left",
+    ].join("\n");
+    expect(parseInputBox("codex", multilineAtPopup)).toEqual({
+      kind: "completion_menu",
+      text: "Please check the auth flow\nand inspect @package.json",
+    });
+
+    // Bordered Codex box with completion popup below.
+    const borderedPopup = boxed(
+      ["› check @src/"],
+      ["  src/index.ts", "  src/app.ts", "  ? for shortcuts   90% context left"],
+    );
+    expect(parseInputBox("codex", borderedPopup)).toEqual({
+      kind: "completion_menu",
+      text: "check @src/",
+    });
+  });
+
+  it("returns unknown for Codex approval dialogs, spinners, and unanchored screens", () => {
+    const approval = [
+      "Would you like to run the following command?",
+      "  rm -rf dist",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for commands that start with `rm` (p)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "Press enter to confirm or esc to cancel",
+    ].join("\n");
+    expect(parseInputBox("codex", approval)).toEqual({ kind: "unknown" });
+
+    expect(parseInputBox("codex", "⠋ Working…\nesc to interrupt")).toEqual({ kind: "unknown" });
+    expect(parseInputBox("codex", "yue@host:~/repo$ ls\nREADME.md\nyue@host:~/repo$ ")).toEqual({ kind: "unknown" });
+    expect(parseInputBox("codex", "› isolated quote without footer")).toEqual({ kind: "unknown" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Antigravity (agy) screen parser
+// ---------------------------------------------------------------------------
+
+describe("parseInputBox (agy)", () => {
+  it("recognizes empty boxed/ruled Antigravity input boxes and common placeholders", () => {
+    const placeholders = [
+      "",
+      "█",
+      "Ask anything...",
+      "Ask anything…",
+      "Type your message...",
+      "Type a message...",
+      "Send a message...",
+    ];
+    for (const placeholder of placeholders) {
+      expect(
+        parseInputBox("agy", boxed([`> ${placeholder}`], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"])),
+        `placeholder="${placeholder}"`,
+      ).toEqual({ kind: "empty" });
+    }
+
+    expect(parseInputBox("agy", [RULE, "❯ Ask anything...", RULE, "  Auto · Gemini 2.5 Pro"].join("\n"))).toEqual({
+      kind: "empty",
+    });
+    expect(parseInputBox("agy", boxed(["› "]))).toEqual({ kind: "empty" });
+  });
+
+  it("extracts drafts and shell mode inside Antigravity input box", () => {
+    expect(
+      parseInputBox(
+        "agy",
+        boxed([
+          "> explain how reconnect backoff works",
+          "  and whether it resets after a healthy ping",
+        ], ["  Gemini 2.5 Pro · Auto"]),
+      ),
+    ).toEqual({
+      kind: "draft",
+      text: "explain how reconnect backoff works\nand whether it resets after a healthy ping",
+    });
+
+    expect(parseInputBox("agy", boxed(["! git diff --stat"]))).toEqual({
+      kind: "bash_mode",
+      text: "git diff --stat",
+    });
+    expect(parseInputBox("agy", boxed(["! "]))).toEqual({
+      kind: "bash_mode",
+      text: "",
+    });
+  });
+
+  it("detects completion popups both below and directly above the Antigravity input box", () => {
+    const belowPopup = boxed(
+      ["> inspect @plugin/server/"],
+      [
+        "> plugin/server/session.ts",
+        "  plugin/server/binding.ts",
+      ],
+    );
+    expect(parseInputBox("agy", belowPopup)).toEqual({
+      kind: "completion_menu",
+      text: "inspect @plugin/server/",
+    });
+
+    const abovePlainPopup = boxed(
+      ["> inspect @src/ser"],
+      ["  Gemini 2.5 Pro · Auto"],
+      [
+        "  ❯ src/server/session.ts",
+        "    src/server/binding.ts",
+        "    src/server/discovery.ts",
+      ],
+    );
+    expect(parseInputBox("agy", abovePlainPopup)).toEqual({
+      kind: "completion_menu",
+      text: "inspect @src/ser",
+    });
+
+    const aboveBoxedSlashPopup = [
+      boxed([
+        "> /compact    Compact conversation history",
+        "  /clear      Clear conversation",
+      ]),
+      boxed(["> /co"], ["  Gemini 2.5 Pro · Auto"]),
+    ].join("\n");
+    expect(parseInputBox("agy", aboveBoxedSlashPopup)).toEqual({
+      kind: "completion_menu",
+      text: "/co",
+    });
+
+    // Placeholder text must never leak into completion_menu.text when a popup is open over an empty box.
+    const popupOverPlaceholder = boxed(
+      ["> Ask anything..."],
+      ["  ↑/↓ to select · tab to autocomplete"],
+    );
+    expect(parseInputBox("agy", popupOverPlaceholder)).toEqual({
+      kind: "completion_menu",
+      text: "",
+    });
+  });
+
+  it("does not misclassify normal assistant output or markdown blockquotes above an idle box", () => {
+    const screen = boxed(
+      ["> Ask anything..."],
+      ["  Gemini 2.5 Pro · Auto"],
+      [
+        "  Here is the note from ARCHITECTURE.md:",
+        "  > Always verify before sending Enter.",
+      ],
+    );
+    expect(parseInputBox("agy", screen)).toEqual({ kind: "empty" });
+  });
+
+  it("returns unknown for Antigravity approval dialogs, spinners, and raw shells", () => {
+    const approval = boxed(
+      [
+        "Requesting permission for: run_command",
+        "> 1. Allow once",
+        "  2. Always allow",
+        "  3. Deny",
+      ],
+      ["  ↑/↓ navigate · Enter confirm · Esc skip"],
+    );
+    expect(parseInputBox("agy", approval)).toEqual({ kind: "unknown" });
+
+    // Approval dialog where question sits above the boxed options.
+    const splitApproval = boxed(
+      [
+        "> 1. Allow once",
+        "  2. Always allow",
+        "  3. Deny",
+      ],
+      ["  ↑/↓ navigate · Enter confirm · Esc skip"],
+      ["Requesting permission for: run_command"],
+    );
+    expect(parseInputBox("agy", splitApproval)).toEqual({ kind: "unknown" });
+
+    expect(parseInputBox("agy", "⠋ Thinking…")).toEqual({ kind: "unknown" });
+    expect(parseInputBox("agy", "$ echo hello\nhello\n$ ")).toEqual({ kind: "unknown" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Post-paste verification
+// ---------------------------------------------------------------------------
+
+describe("verifyPastedInput", () => {
+  it("accepts exact and line-wrapped matches across harnesses", () => {
+    const claudeWrapped = claudeRuled([
+      "❯ Please review the auth middleware",
+      "  and add tests for expired tokens",
+    ]);
+    expect(
+      verifyPastedInput("claude", claudeWrapped, "Please review the auth middleware and add tests for expired tokens"),
+    ).toEqual({ ok: true });
+
+    const codexWrapped = [
+      "› Fix the reconnect loop",
+      "  in server/client.ts",
+      "",
+      "  ? for shortcuts   90% context left",
+    ].join("\n");
+    expect(
+      verifyPastedInput("codex", codexWrapped, "Fix the reconnect loop\nin server/client.ts"),
+    ).toEqual({ ok: true });
+
+    const agyExact = boxed(["> /plan fix login bug"], ["  Gemini 2.5 Pro · Auto"]);
+    expect(verifyPastedInput("agy", agyExact, "/plan fix login bug")).toEqual({ ok: true });
+
+    // Soft-wrapped CJK sentences and long URLs (zero-width wrap at terminal column boundary).
+    const cjkWrapped = claudeRuled([
+      "❯ 请帮我检查一下身份验证中间件的",
+      "  过期时间处理逻辑并补充回归测试",
+    ]);
+    expect(
+      verifyPastedInput("claude", cjkWrapped, "请帮我检查一下身份验证中间件的过期时间处理逻辑并补充回归测试"),
+    ).toEqual({ ok: true });
+
+    const urlWrapped = claudeRuled([
+      "❯ Check https://example.com/very/long/",
+      "  path/to/resource/index.html please",
+    ]);
+    expect(
+      verifyPastedInput("claude", urlWrapped, "Check https://example.com/very/long/path/to/resource/index.html please"),
+    ).toEqual({ ok: true });
+
+    // Must still reject missing/inserted intra-line spaces (only `\n` line breaks are flexible).
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ helloworld"]), "hello world"),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ hello world"]), "helloworld"),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Multi-paragraph Codex prompt matches original multi-paragraph text.
+    const codexMultiPara = [
+      "› Para 1",
+      "",
+      "  Para 2",
+      "",
+      "  ? for shortcuts   90% context left",
+    ].join("\n");
+    expect(verifyPastedInput("codex", codexMultiPara, "Para 1\n\nPara 2")).toEqual({ ok: true });
+  });
+
+  it("accepts Claude Code collapsed multi-line paste badges only when expectedText has newlines", () => {
+    const badgeScreen = claudeRuled(["❯ [Pasted text #1 +12 lines]"]);
+    expect(verifyPastedInput("claude", badgeScreen, "line 1\nline 2\nline 3")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", badgeScreen, "single line text")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    const singleLineBadge = claudeRuled(["❯ [Pasted text #2 +1 line]"]);
+    expect(verifyPastedInput("claude", singleLineBadge, "a\nb")).toEqual({ ok: true });
+  });
+
+  it("supports allowLeadingAttachments while still rejecting trailing garbage or partial word suffix", () => {
+    const withImageChip = claudeRuled(["❯ [Image #1] describe this error"]);
+    expect(verifyPastedInput("claude", withImageChip, "describe this error")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(
+      verifyPastedInput("claude", withImageChip, "describe this error", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: true });
+
+    const withPathAttachment = [
+      "› /tmp/paseo-img-1.png summarize this chart",
+      "",
+      "  ? for shortcuts   90% context left",
+    ].join("\n");
+    expect(
+      verifyPastedInput("codex", withPathAttachment, "summarize this chart", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: true });
+
+    const withImageAndPastedBadge = claudeRuled(["❯ [Image #1] [Pasted text #1 +4 lines]"]);
+    expect(
+      verifyPastedInput("claude", withImageAndPastedBadge, "line 1\nline 2", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: true });
+
+    // Soft-wrapped CJK text after leading attachment chip.
+    const withImageAndWrappedCjk = claudeRuled([
+      "❯ [Image #1] 请帮我检查一下身份验证中间件的",
+      "  过期时间处理逻辑",
+    ]);
+    expect(
+      verifyPastedInput("claude", withImageAndWrappedCjk, "请帮我检查一下身份验证中间件的过期时间处理逻辑", {
+        allowLeadingAttachments: true,
+      }),
+    ).toEqual({ ok: true });
+
+    const trailingGarbage = claudeRuled(["❯ [Image #1] describe this error extra"]);
+    expect(
+      verifyPastedInput("claude", trailingGarbage, "describe this error", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    const partialWordSuffix = claudeRuled(["❯ foobar"]);
+    expect(
+      verifyPastedInput("claude", partialWordSuffix, "bar", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+  });
+
+  it("returns accurate failure reasons for completion_menu, bash_mode, unrecognised, and mismatch", () => {
+    const completionScreen = claudeRuled(
+      ["❯ check @src/app"],
+      ["❯ src/app.ts", "  src/app.test.ts"],
+    );
+    expect(verifyPastedInput("claude", completionScreen, "check @src/app")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    const bashScreen = claudeRuled(["! ls -la"], ["  ! for bash mode"]);
+    expect(verifyPastedInput("claude", bashScreen, "! ls -la")).toEqual({
+      ok: false,
+      reason: "bash_mode",
+    });
+
+    expect(verifyPastedInput("claude", "⠋ Working…", "hello")).toEqual({
+      ok: false,
+      reason: "unrecognised",
+    });
+
+    const emptyScreen = claudeRuled(["❯ "]);
+    expect(verifyPastedInput("claude", emptyScreen, "hello")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(verifyPastedInput("claude", emptyScreen, "   ")).toEqual({ ok: true });
+
+    const concatenatedDraft = claudeRuled(["❯ old draft hello"]);
+    expect(verifyPastedInput("claude", concatenatedDraft, "hello")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Lexical pre-check
+// ---------------------------------------------------------------------------
+
+describe("checkLexicalPromptHazard", () => {
+  it("flags trailing @mentions across claude, codex, and agy", () => {
+    for (const harness of ["claude", "codex", "agy"] as const) {
+      expect(checkLexicalPromptHazard(harness, "check @src/index.ts")).toEqual({
+        kind: "trailing_mention",
+        token: "@src/index.ts",
+      });
+      expect(checkLexicalPromptHazard(harness, "@README.md")).toEqual({
+        kind: "trailing_mention",
+        token: "@README.md",
+      });
+      expect(checkLexicalPromptHazard(harness, "look at @")).toEqual({
+        kind: "trailing_mention",
+        token: "@",
+      });
+      expect(checkLexicalPromptHazard(harness, "open (@foo/bar")).toEqual({
+        kind: "trailing_mention",
+        token: "@foo/bar",
+      });
+      expect(checkLexicalPromptHazard(harness, "/review @src/app.ts   \n")).toEqual({
+        kind: "trailing_mention",
+        token: "@src/app.ts",
+      });
+    }
+  });
+
+  it("allows email addresses, mid-prompt @mentions, closed delimiters, and /command prompts", () => {
+    for (const harness of ["claude", "codex", "agy"] as const) {
+      expect(checkLexicalPromptHazard(harness, "contact user@example.com")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "check @src/index.ts and fix tests")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "see (@src/index.ts)")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "/compact")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "/plan fix the login bug")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "fix it now!")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "   ")).toBeNull();
+    }
+  });
+
+  it("flags leading ! on claude and codex, but not on agy", () => {
+    for (const harness of ["claude", "codex"] as const) {
+      expect(checkLexicalPromptHazard(harness, "!ls -la")).toEqual({ kind: "leading_bang", token: "!" });
+      expect(checkLexicalPromptHazard(harness, "  ! git status")).toEqual({ kind: "leading_bang", token: "!" });
+      expect(checkLexicalPromptHazard(harness, "!")).toEqual({ kind: "leading_bang", token: "!" });
+    }
+    expect(checkLexicalPromptHazard("agy", "!ls -la")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Verbatim message formatters
+// ---------------------------------------------------------------------------
+
+describe("prompt guard message formatters", () => {
+  it("formatDraftQuote collapses whitespace, trims, and truncates with trailing ellipsis", () => {
+    expect(formatDraftQuote("  hello\n\t  world  ")).toBe("hello world");
+    expect(formatDraftQuote("a".repeat(80))).toBe("a".repeat(80));
+    expect(formatDraftQuote("a".repeat(81))).toBe(`${"a".repeat(79)}…`);
+    expect(formatDraftQuote("abcdefghij", 5)).toBe("abcd…");
+    expect(formatDraftQuote("abc", 1)).toBe("…");
+    expect(formatDraftQuote("abc", 0)).toBe("");
+  });
+
+  it("formatPreSendRejection returns exact verbatim strings", () => {
+    expect(formatPreSendRejection("Claude Code", { kind: "draft", text: "fix\n  auth" })).toBe(
+      'Terminal input already has a draft ("fix auth"); clear or send it in the terminal before sending from Paseo.',
+    );
+    expect(formatPreSendRejection("Claude Code", { kind: "bash_mode", text: "git status" })).toBe(
+      'Terminal input is in shell/bash mode ("git status"); exit shell mode or clear it in the terminal before sending from Paseo.',
+    );
+    expect(formatPreSendRejection("Claude Code", { kind: "bash_mode", text: "   " })).toBe(
+      "Terminal input is in shell/bash mode; exit shell mode in the terminal before sending from Paseo.",
+    );
+    expect(formatPreSendRejection("Codex", { kind: "completion_menu", text: "check @src/" })).toBe(
+      'Terminal input has an open completion menu ("check @src/"); dismiss or clear it in the terminal before sending from Paseo.',
+    );
+    expect(formatPreSendRejection("Codex", { kind: "completion_menu", text: "" })).toBe(
+      "Terminal input has an open completion menu; dismiss it in the terminal before sending from Paseo.",
+    );
+  });
+
+  it("formatLexicalRejection returns exact verbatim strings", () => {
+    expect(
+      formatLexicalRejection("Claude Code", { kind: "trailing_mention", token: "@src/index.ts" }),
+    ).toBe(
+      `Prompt ends with "@src/index.ts", which can open Claude Code's completion menu and swallow Enter; rephrase or send it directly in the terminal.`,
+    );
+    expect(
+      formatLexicalRejection("Codex", { kind: "leading_bang", token: "!" }),
+    ).toBe(
+      'Prompt starts with "!", which switches Codex into bash/shell mode; rephrase or send it directly in the terminal.',
+    );
+  });
+
+  it("formatWrittenNotSubmitted returns exact verbatim strings for all reasons", () => {
+    expect(formatWrittenNotSubmitted("completion_menu")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("bash_mode")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("mismatch")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unrecognised")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("screen_changed")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("process_changed")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unavailable")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unavailable", "  ")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter. Submit or clear it in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unavailable", "socket closed")).toBe(
+      "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: socket closed. Submit or clear it in the terminal.",
+    );
+  });
+});

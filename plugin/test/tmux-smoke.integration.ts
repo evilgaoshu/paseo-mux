@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +14,7 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 
 const execFileAsync = promisify(execFile);
@@ -182,5 +183,156 @@ describe("TmuxClient real tmux integration smoke", () => {
     await client.closeWorkspace(workspaceId);
     const finalStatus = await client.tmuxStatus();
     expect(finalStatus).toMatchObject({ installed: true, running: false, sessions: 0 });
+  }, 20_000);
+
+  it("guards prompt delivery against drafts and @word completion popups against real tmux", async () => {
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-guards"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+    });
+
+    const fakeTuiPath = join(workDir, "fake-claude-tui.mjs");
+    const logPath = join(workDir, "submitted.log");
+    await writeFile(logPath, "", "utf8");
+    await writeFile(
+      fakeTuiPath,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "const logFile = process.argv[2];",
+        'let buf = "";',
+        'const rule = "─".repeat(48);',
+        "const render = () => {",
+        '  const lines = ["Fake Claude Code TUI", "", rule, `❯ ${buf}`, rule];',
+        "  if (/(?:^|\\s)@[A-Za-z0-9._/-]+$/.test(buf)) {",
+        '    lines.push("❯ src/foo.ts", "  src/foobar.ts");',
+        "  } else {",
+        '    lines.push("  ? for shortcuts");',
+        "  }",
+        '  process.stdout.write("\\x1b[2J\\x1b[H" + lines.join("\\n") + "\\n");',
+        "};",
+        "process.stdin.setRawMode(true);",
+        'process.stdin.setEncoding("utf8");',
+        "render();",
+        'process.stdin.on("data", (chunk) => {',
+        '  const cleaned = chunk.replace(/\\x1b\\[20[01]~/g, "");',
+        "  for (const ch of cleaned) {",
+        '    if (ch === "\\x03") process.exit(0);',
+        '    else if (ch === "\\x15") buf = "";',
+        '    else if (ch === "\\r" || ch === "\\n") { appendFileSync(logFile, buf + "\\n", "utf8"); buf = ""; }',
+        '    else if (ch === "\\x7f" || ch === "\\x08") buf = buf.slice(0, -1);',
+        '    else if (ch >= " ") buf += ch;',
+        "  }",
+        "  render();",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "guards" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const paneId = createdWs.root_pane.pane_id;
+    const readVisible = async () =>
+      PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi: true })).read.text;
+
+    try {
+      const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(fakeTuiPath)} ${JSON.stringify(logPath)}`;
+      await client.sendText(paneId, cmd, {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+
+      const readyScreen = await waitForOutput(readVisible, "? for shortcuts");
+      expect(readyScreen).toContain("Fake Claude Code TUI");
+
+      // Wait until pane process info reports our foreground node process group PID.
+      let fgPid = 0;
+      const pidDeadline = Date.now() + 5000;
+      while (Date.now() < pidDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        const candidate = proc.foreground_process_group_id ?? 0;
+        if (candidate > 0 && candidate !== (proc.shell_pid ?? 0)) {
+          fgPid = candidate;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(fgPid).toBeGreaterThan(0);
+
+      const target = {
+        pid: fgPid,
+        ref: null,
+        instanceId: `${fgPid}:smoke`,
+        paneId,
+        terminalId: paneId,
+        agentKind: "claude",
+      };
+      const signal = new AbortController().signal;
+      const request = client.request.bind(client);
+
+      // 1. Draft present in tmux pane -> rejected, nothing written
+      await client.sendText(paneId, "leftover draft", {}, false);
+      await waitForOutput(readVisible, "leftover draft");
+
+      const draftResult = await claudeAdapter.submitPrompt(target, "should not write", {
+        signal,
+        request,
+        promptSettleMs: 150,
+      });
+      expect(draftResult.type).toBe("rejected");
+      if (draftResult.type === "rejected") {
+        expect(draftResult.message).toContain("leftover draft");
+      }
+      const afterDraftScreen = await readVisible();
+      expect(afterDraftScreen).toContain("leftover draft");
+      expect(afterDraftScreen).not.toContain("should not write");
+      expect(await readFile(logPath, "utf8")).toBe("");
+
+      // Clear draft with Ctrl+U
+      await client.paneSendKeys(paneId, ["ctrl+u"]);
+      const clearedDeadline = Date.now() + 5000;
+      while (Date.now() < clearedDeadline) {
+        if (!(await readVisible()).includes("leftover draft")) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+
+      // 2. Empty input box + prompt ending in @foo -> popup opens -> written_not_submitted, NO Enter sent
+      const popupResult = await claudeAdapter.submitPrompt(target, "inspect @foo", {
+        signal,
+        request,
+        promptSettleMs: 150,
+      });
+      expect(popupResult.type).toBe("written_not_submitted");
+      if (popupResult.type === "written_not_submitted") {
+        expect(popupResult.message).toContain("completion menu");
+      }
+      const afterPopupScreen = await readVisible();
+      expect(afterPopupScreen).toContain("inspect @foo");
+      expect(afterPopupScreen).toContain("src/foo.ts");
+      expect(await readFile(logPath, "utf8")).toBe("");
+
+      // Clear unsent text with Ctrl+U
+      await client.paneSendKeys(paneId, ["ctrl+u"]);
+      const clearPopupDeadline = Date.now() + 5000;
+      while (Date.now() < clearPopupDeadline) {
+        const text = await readVisible();
+        if (!text.includes("inspect @foo") && text.includes("? for shortcuts")) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+
+      // 3. Empty input box + normal prompt -> accepted, Enter sent via pane.guarded_send_keys
+      const okResult = await claudeAdapter.submitPrompt(target, "hello from smoke", {
+        signal,
+        request,
+        promptSettleMs: 150,
+      });
+      expect(okResult).toEqual({ type: "accepted" });
+
+      const submittedLog = await waitForOutput(() => readFile(logPath, "utf8"), "hello from smoke");
+      expect(submittedLog.trim().split("\n")).toEqual(["hello from smoke"]);
+    } finally {
+      await client.closeWorkspace(workspaceId).catch(() => undefined);
+      client.dispose();
+    }
   }, 20_000);
 });

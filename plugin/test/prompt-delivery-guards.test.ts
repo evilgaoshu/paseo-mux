@@ -1,0 +1,1271 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
+import { BackendError } from "../server/backend/types.js";
+import { bindingOf } from "../server/binding.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import type { HarnessAdapter, PromptDelivery, PromptDeliveryContext } from "../server/harness/types.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { mockBackendRequest } from "./fake-backend.js";
+import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+
+const TINY_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X7cAAAAASUVORK5CYII=";
+
+const BASE_CONFIG: ProviderSessionConfig = {
+  cwd: "/work",
+  env: { PASEO_AGENT_ID: "agent-guards" },
+  mcpServers: {},
+  settings: {},
+  persist: true,
+};
+
+const CLAUDE_EMPTY_SCREEN = [
+  "Claude Code v2.1",
+  "",
+  "────────────────────────────────────────────────",
+  "❯ ",
+  "────────────────────────────────────────────────",
+  "  ? for shortcuts",
+].join("\n");
+
+const CLAUDE_DRAFT_SCREEN = [
+  "Claude Code v2.1",
+  "",
+  "────────────────────────────────────────────────",
+  "❯ half-typed terminal note",
+  "────────────────────────────────────────────────",
+  "  ? for shortcuts",
+].join("\n");
+
+const CLAUDE_BASH_SCREEN = [
+  "Claude Code v2.1",
+  "",
+  "────────────────────────────────────────────────",
+  "! git status",
+  "────────────────────────────────────────────────",
+  "  ! for bash mode",
+].join("\n");
+
+const CLAUDE_COMPLETION_SCREEN = [
+  "Claude Code v2.1",
+  "",
+  "────────────────────────────────────────────────",
+  "❯ inspect @foo",
+  "────────────────────────────────────────────────",
+  "❯ src/foo.ts",
+  "  src/foobar.ts",
+].join("\n");
+
+const CODEX_EMPTY_SCREEN = [
+  "Codex CLI",
+  "",
+  "› ",
+  "  ? for shortcuts · 95% context left",
+].join("\n");
+
+const CODEX_DRAFT_SCREEN = [
+  "Codex CLI",
+  "",
+  "› finish refactor",
+  "  ? for shortcuts · 95% context left",
+].join("\n");
+
+const AGY_EMPTY_SCREEN = [
+  "Antigravity",
+  "╭──────────────────────────────────────────────╮",
+  "│ > Ask anything...                            │",
+  "╰──────────────────────────────────────────────╯",
+].join("\n");
+
+const AGY_DRAFT_SCREEN = [
+  "Antigravity",
+  "╭──────────────────────────────────────────────╮",
+  "│ > draft in progress                          │",
+  "╰──────────────────────────────────────────────╯",
+].join("\n");
+
+function claudeScreenWith(inputLine: string, below: readonly string[] = ["  ? for shortcuts"]): string {
+  return [
+    "Claude Code v2.1",
+    "",
+    "────────────────────────────────────────────────",
+    inputLine,
+    "────────────────────────────────────────────────",
+    ...below,
+  ].join("\n");
+}
+
+function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
+  return {
+    terminal_id: "tmux:%1",
+    pane_id: "tmux:%1",
+    agent: FAKE_HARNESS_ID,
+    name: "demo",
+    cwd: "/work",
+    foreground_cwd: "/work",
+    title: null,
+    terminal_title: null,
+    terminal_title_stripped: null,
+    display_agent: "fake",
+    agent_status: "idle",
+    screen_detection_skipped: false,
+    state_labels: {},
+    tokens: {},
+    agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "fake-session-1" },
+    workspace_id: "tmux:ws:$0",
+    tab_id: "tmux:tab:@0",
+    focused: true,
+    launch_pending: false,
+    interactive_ready: true,
+    state_change_seq: 1,
+    completion_seq: 0,
+    revision: 1,
+    ...overrides,
+  };
+}
+
+function makeTarget(overrides: Partial<{
+  pid: number;
+  paneId: string;
+  terminalId: string;
+  agentKind: string | null;
+  ref: AgentInfo["agent_session"] extends infer R ? (R extends { kind: infer K; value: infer V } ? { kind: K; value: V } | null : null) : null;
+}> = {}) {
+  return {
+    pid: 4242,
+    ref: { kind: "id" as const, value: "12345678-1234-1234-1234-1234567890ab" },
+    instanceId: "4242:start",
+    paneId: "tmux:%1",
+    terminalId: "tmux:%1",
+    agentKind: "claude",
+    ...overrides,
+  };
+}
+
+const tempDirs: string[] = [];
+const savedXdgState = process.env.XDG_STATE_HOME;
+
+afterEach(async () => {
+  if (savedXdgState === undefined) delete process.env.XDG_STATE_HOME;
+  else process.env.XDG_STATE_HOME = savedXdgState;
+  while (tempDirs.length) {
+    await fs.rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("written_not_submitted turn lifecycle in MuxHarnessSession", () => {
+  it("auto turn: releases reservation, emits failed prompt_result with exact message, emits no session.turn, never resends, and admits a subsequent prompt", async () => {
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "a0", kind: "assistant", text: "Ready" }]);
+    const agent = makeAgent({ agent_status: "idle" });
+    const exactMessage =
+      "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.";
+    let callCount = 0;
+
+    const base = makeFakeAdapter(transcript);
+    const submitPrompt = vi.fn(async (): Promise<PromptDelivery> => {
+      callCount += 1;
+      if (callCount === 1) return { type: "written_not_submitted", message: exactMessage };
+      return { type: "accepted" };
+    });
+    const adapter: HarnessAdapter = { ...base, submitPrompt };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-wns-auto", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        return {};
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+
+      await session.prompt({
+        clientMessageId: "msg-wns-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "inspect @foo" }] },
+      });
+
+      expect(submitPrompt).toHaveBeenCalledTimes(1);
+      expect(events.filter((e) => e.type === "session.turn")).toHaveLength(0);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-wns-1"),
+      ).toMatchObject({
+        type: "session.prompt_result",
+        clientMessageId: "msg-wns-1",
+        result: { type: "failed", error: { message: exactMessage } },
+      });
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.tracker.isUncertain).toBe(false);
+      expect(session.state.pending).toBeNull();
+      expect(session.state.workingSeen).toBe(false);
+
+      // A subsequent prompt is admitted cleanly.
+      await session.prompt({
+        clientMessageId: "msg-ok-2",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "safe follow-up" }] },
+      });
+      expect(submitPrompt).toHaveBeenCalledTimes(2);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-ok-2"),
+      ).toMatchObject({
+        type: "session.prompt_result",
+        clientMessageId: "msg-ok-2",
+        result: { type: "turn" },
+      });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("steer turn: emits failed prompt_result with exact message (no uncertain prefix), keeps active turn intact, and never resends", async () => {
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "a0", kind: "assistant", text: "Ready" }]);
+    let currentAgent = makeAgent({ agent_status: "idle" });
+    const exactMessage =
+      "Prompt text is sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear it in the terminal.";
+
+    const base = makeFakeAdapter(transcript);
+    const submitPrompt = vi.fn(async (_target, _text, ctx: PromptDeliveryContext): Promise<PromptDelivery> => {
+      if (ctx.delivery === "steer") {
+        return { type: "written_not_submitted", message: exactMessage };
+      }
+      return { type: "accepted" };
+    });
+    const adapter: HarnessAdapter = { ...base, supportsSteer: true, submitPrompt };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-wns-steer", bindingOf(currentAgent, adapter), {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: currentAgent.pane_id,
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        return {};
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+
+      await session.prompt({
+        clientMessageId: "turn-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Start task" }] },
+      });
+      const activeTurnId = session.state.tracker.activeTurn;
+      expect(activeTurnId).toBeTruthy();
+
+      currentAgent = makeAgent({ agent_status: "working", state_change_seq: 2 });
+      transcript.append({ id: "u1", kind: "user", text: "Start task" });
+      await session.live.reconcile();
+
+      const turnsBefore = events.filter((e) => e.type === "session.turn").length;
+
+      await session.prompt({
+        clientMessageId: "steer-wns",
+        delivery: "steer",
+        input: { type: "message", content: [{ type: "text", text: "!ls" }] },
+      });
+
+      expect(submitPrompt).toHaveBeenCalledTimes(2);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "steer-wns"),
+      ).toMatchObject({
+        type: "session.prompt_result",
+        clientMessageId: "steer-wns",
+        result: { type: "failed", error: { message: exactMessage } },
+      });
+      expect(session.state.tracker.activeTurn).toBe(activeTurnId);
+      expect(events.filter((e) => e.type === "session.turn")).toHaveLength(turnsBefore);
+    } finally {
+      session.close();
+    }
+  });
+});
+
+describe("pre-send draft / mode / completion-menu check (a) across backends and image paste", () => {
+  it.each([
+    ["herdr-core", "hc:t1"],
+    ["rex", "rex:p1"],
+    ["tmux", "tmux:%1"],
+  ] as const)("rejects leftover Claude draft on %s before writing anything", async (_label, paneId) => {
+    const calls: string[] = [];
+    const result = await claudeAdapter.submitPrompt(
+      makeTarget({ paneId, terminalId: paneId }),
+      "Fix the tests",
+      {
+        signal: new AbortController().signal,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          calls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: CLAUDE_DRAFT_SCREEN } };
+          throw new Error(`unexpected write call: ${method}`);
+        }),
+      },
+    );
+
+    expect(result.type).toBe("rejected");
+    if (result.type === "rejected") {
+      expect(result.message).toContain("Terminal input already has a draft");
+      expect(result.message).toContain("half-typed terminal note");
+    }
+    expect(calls).toEqual(["pane.read"]);
+  });
+
+  it("rejects bash mode and open completion menu on pre-send check without writing", async () => {
+    for (const [screen, expectedFragment] of [
+      [CLAUDE_BASH_SCREEN, "shell/bash mode"],
+      [CLAUDE_COMPLETION_SCREEN, "open completion menu"],
+    ] as const) {
+      const calls: string[] = [];
+      const result = await claudeAdapter.submitPrompt(makeTarget(), "normal prompt", {
+        signal: new AbortController().signal,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          calls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      });
+      expect(result.type).toBe("rejected");
+      if (result.type === "rejected") expect(result.message).toContain(expectedFragment);
+      expect(calls).toEqual(["pane.read"]);
+    }
+  });
+
+  it("rejects leftover drafts on Codex and Antigravity adapters without writing", async () => {
+    const codexCalls: string[] = [];
+    const codexRes = await codexAdapter.submitPrompt(
+      makeTarget({ paneId: "hc:codex-1", terminalId: "hc:codex-1", agentKind: "codex" }),
+      "hello",
+      {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          codexCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:codex-1", text: CODEX_DRAFT_SCREEN } };
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      },
+    );
+    expect(codexRes.type).toBe("rejected");
+    if (codexRes.type === "rejected") expect(codexRes.message).toContain("finish refactor");
+    expect(codexCalls).toEqual(["pane.read"]);
+
+    const agyCalls: string[] = [];
+    const agyRes = await agyAdapter.submitPrompt(
+      makeTarget({ paneId: "rex:agy-1", terminalId: "rex:agy-1", agentKind: "agy" }),
+      "hello",
+      {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          agyCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "rex:agy-1", text: AGY_DRAFT_SCREEN } };
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      },
+    );
+    expect(agyRes.type).toBe("rejected");
+    if (agyRes.type === "rejected") expect(agyRes.message).toContain("draft in progress");
+    expect(agyCalls).toEqual(["pane.read"]);
+  });
+
+  it("blocks image paste in MuxHarnessSession when checkPromptInput detects a leftover terminal draft", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-guards-img-"));
+    tempDirs.push(stateDir);
+    process.env.XDG_STATE_HOME = stateDir;
+
+    const transcript = new FakeTranscript();
+    const agent = makeAgent({ pane_id: "tmux:%5", terminal_id: "tmux:%5", agent: "claude" });
+    const calls: string[] = [];
+
+    const adapter: HarnessAdapter = {
+      ...makeFakeAdapter(transcript),
+      id: "claude",
+      label: "Claude Code",
+      nativeKinds: ["claude"],
+      imagePasteMode: "bracketed-each",
+      checkPromptInput: claudeAdapter.checkPromptInput,
+      submitPrompt: claudeAdapter.submitPrompt,
+    };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-img-draft", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      imagePasteSettleMs: 0,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "tmux:%5",
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "tmux:%5", text: CLAUDE_DRAFT_SCREEN } };
+        }
+        throw new Error(`unexpected write method: ${method}`);
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (e) => events.push(e),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+      await session.prompt({
+        clientMessageId: "img-draft-1",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "What is in this screenshot?" },
+          ],
+        },
+      });
+
+      expect(calls.includes("pane.send_text")).toBe(false);
+      expect(calls.includes("pane.guarded_send_keys")).toBe(false);
+      expect(calls.includes("agent.prompt")).toBe(false);
+      const res = events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "img-draft-1");
+      expect(res).toMatchObject({
+        result: { type: "failed", error: { message: expect.stringContaining("half-typed terminal note") } },
+      });
+      expect(session.state.tracker.activeTurn).toBeNull();
+    } finally {
+      session.close();
+    }
+  });
+
+  it("allows mixed image + text follow-up on tmux after checkPromptInput passes (hasPastedAttachments skips pre-send draft rejection and allows leading attachment chip)", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-guards-mixed-"));
+    tempDirs.push(stateDir);
+    process.env.XDG_STATE_HOME = stateDir;
+
+    const transcript = new FakeTranscript();
+    const agent = makeAgent({ pane_id: "tmux:%6", terminal_id: "tmux:%6", agent: "claude" });
+    let screen = CLAUDE_EMPTY_SCREEN;
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+    const adapter: HarnessAdapter = {
+      ...makeFakeAdapter(transcript),
+      id: "claude",
+      label: "Claude Code",
+      nativeKinds: ["claude"],
+      imagePasteMode: "bracketed-each",
+      checkPromptInput: claudeAdapter.checkPromptInput,
+      submitPrompt: claudeAdapter.submitPrompt,
+    };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-img-mixed", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      imagePasteSettleMs: 0,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "tmux:%6",
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "tmux:%6", text: screen } };
+        }
+        if (method === "pane.send_text") {
+          const text = String(params?.text ?? "");
+          if (params?.bracketed === true) {
+            screen = claudeScreenWith("❯ [Image #1] ");
+          } else {
+            screen = claudeScreenWith(`❯ [Image #1] ${text}`);
+          }
+          return { type: "ok" };
+        }
+        if (method === "pane.guarded_send_keys") {
+          expect(params?.expected_screen_hash).toBe(hashGuardedScreen(screen));
+          expect(params?.expected_pid).toBe(77);
+          expect(params?.keys).toEqual(["enter"]);
+          return { type: "ok", mode: "best-effort" };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (e) => events.push(e),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+      await session.prompt({
+        clientMessageId: "img-mixed-1",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "Explain this error" },
+          ],
+        },
+      });
+
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "img-mixed-1"),
+      ).toMatchObject({ result: { type: "turn" } });
+      expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(2);
+      expect(calls.filter((c) => c.method === "pane.guarded_send_keys")).toHaveLength(1);
+      expect(calls.some((c) => c.method === "agent.prompt")).toBe(false);
+    } finally {
+      session.close();
+    }
+  });
+});
+
+describe("lexical pre-check (c) fallback and non-tmux backends", () => {
+  it("refuses trailing @word and leading ! when input box is unrecognisable on any backend (including tmux), while allowing /command and emails", async () => {
+    const unrecognisedScreen = "random terminal output without any input chrome";
+
+    for (const paneId of ["tmux:%1", "hc:t1", "rex:p1"]) {
+      const target = makeTarget({ paneId, terminalId: paneId });
+
+      // Trailing @word -> rejected, nothing written
+      const mentionCalls: string[] = [];
+      const mentionRes = await claudeAdapter.submitPrompt(target, "check @foo", {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          mentionCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
+          throw new Error(`unexpected write: ${method}`);
+        }),
+      });
+      expect(mentionRes.type).toBe("rejected");
+      if (mentionRes.type === "rejected") expect(mentionRes.message).toContain("@foo");
+      expect(mentionCalls).toEqual(["pane.read"]);
+
+      // Leading ! -> rejected, nothing written
+      const bangCalls: string[] = [];
+      const bangRes = await claudeAdapter.submitPrompt(target, "!ls -la", {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          bangCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
+          throw new Error(`unexpected write: ${method}`);
+        }),
+      });
+      expect(bangRes.type).toBe("rejected");
+      if (bangRes.type === "rejected") expect(bangRes.message).toContain('starts with "!"');
+      expect(bangCalls).toEqual(["pane.read"]);
+
+      // /command -> allowed, falls through to agent.prompt
+      const cmdCalls: string[] = [];
+      const cmdRes = await claudeAdapter.submitPrompt(target, "/compact", {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          cmdCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
+          if (method === "agent.prompt") {
+            return {
+              type: "agent_prompted",
+              agent: makeAgent({
+                pane_id: paneId,
+                terminal_id: paneId,
+                agent: "claude",
+                agent_session: {
+                  source: "herdr:claude",
+                  agent: "claude",
+                  kind: "id",
+                  value: "12345678-1234-1234-1234-1234567890ab",
+                },
+              }),
+            };
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      });
+      expect(cmdRes).toEqual({ type: "accepted" });
+      expect(cmdCalls).toEqual(["pane.read", "agent.prompt"]);
+
+      // Email -> allowed
+      const emailRes = await claudeAdapter.submitPrompt(target, "contact dev@example.com", {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
+          return {
+            type: "agent_prompted",
+            agent: makeAgent({
+              pane_id: paneId,
+              terminal_id: paneId,
+              agent: "claude",
+              agent_session: {
+                source: "herdr:claude",
+                agent: "claude",
+                kind: "id",
+                value: "12345678-1234-1234-1234-1234567890ab",
+              },
+            }),
+          };
+        }),
+      });
+      expect(emailRes).toEqual({ type: "accepted" });
+    }
+  });
+
+  it("runs lexical pre-check on herdr-core / Rex even when input box is recognised and empty", async () => {
+    for (const [adapter, paneId, emptyScreen, agentKind] of [
+      [claudeAdapter, "hc:t1", CLAUDE_EMPTY_SCREEN, "claude"],
+      [codexAdapter, "rex:p1", CODEX_EMPTY_SCREEN, "codex"],
+      [agyAdapter, "hc:agy-1", AGY_EMPTY_SCREEN, "agy"],
+    ] as const) {
+      const calls: string[] = [];
+      const res = await adapter.submitPrompt(
+        makeTarget({ paneId, terminalId: paneId, agentKind }),
+        "check @src/app.ts",
+        {
+          signal: new AbortController().signal,
+          request: mockBackendRequest(async (method) => {
+            calls.push(method);
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: emptyScreen } };
+            throw new Error(`unexpected call: ${method}`);
+          }),
+        },
+      );
+      expect(res.type).toBe("rejected");
+      if (res.type === "rejected") expect(res.message).toContain("@src/app.ts");
+      expect(calls).toEqual(["pane.read"]);
+    }
+  });
+});
+
+describe("tmux split paste -> verify -> guarded Enter (b)", () => {
+  it("happy path: pastes text, verifies post-paste screen, sends guarded Enter with screen hash + pid, and never calls agent.prompt", async () => {
+    const promptText = "Refactor the parser cleanly";
+    const postScreen = claudeScreenWith(`❯ ${promptText}`);
+    let readCount = 0;
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        throw new Error(`unexpected method: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({ type: "accepted" });
+    expect(calls).toEqual([
+      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
+      { method: "pane.send_text", params: { pane_id: "tmux:%1", text: promptText, bracketed: false } },
+      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
+      {
+        method: "pane.guarded_send_keys",
+        params: {
+          pane_id: "tmux:%1",
+          keys: ["enter"],
+          expected_screen_hash: hashGuardedScreen(postScreen),
+          expected_pid: 4242,
+          screen: { source: "visible", strip_ansi: true },
+        },
+      },
+    ]);
+  });
+
+  it("uses bracketed paste for multi-line prompts on tmux", async () => {
+    const promptText = "Line one\nLine two";
+    const postScreen = claudeScreenWith("❯ Line one\n  Line two");
+    let readCount = 0;
+    const sendTextCalls: Array<Record<string, unknown> | undefined> = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+          };
+        }
+        if (method === "pane.send_text") {
+          sendTextCalls.push(params);
+          return { type: "ok" };
+        }
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        throw new Error(`unexpected method: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({ type: "accepted" });
+    expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true }]);
+  });
+
+  it("returns written_not_submitted without Enter when @word opens a completion popup after paste", async () => {
+    let readCount = 0;
+    const calls: string[] = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), "inspect @foo", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : CLAUDE_COMPLETION_SCREEN },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
+    });
+    expect(calls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
+  });
+
+  it("returns written_not_submitted without Enter when ! activates bash mode after paste", async () => {
+    let readCount = 0;
+    const calls: string[] = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), "!git status", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : CLAUDE_BASH_SCREEN },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Prompt text is sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear it in the terminal.",
+    });
+    expect(calls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
+  });
+
+  it("returns written_not_submitted without Enter when interleaved typing causes a text mismatch", async () => {
+    let readCount = 0;
+    const calls: string[] = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), "Run tests", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: {
+              pane_id: "tmux:%1",
+              text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : claudeScreenWith("❯ oops Run tests"),
+            },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
+    });
+    expect(calls).toEqual(["pane.read", "pane.send_text", "pane.read"]);
+  });
+
+  it.each([
+    [
+      "screen_changed",
+      "The terminal screen changed before keys were sent.",
+      "Prompt text is sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear it in the terminal.",
+    ],
+    [
+      "process_changed",
+      "The foreground process in the terminal changed before keys were sent.",
+      "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+    ],
+  ] as const)(
+    "returns written_not_submitted when pane.guarded_send_keys rejects with %s",
+    async (code, backendMsg, expectedMsg) => {
+      let readCount = 0;
+      const postScreen = claudeScreenWith("❯ hello");
+
+      const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+        signal: new AbortController().signal,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          if (method === "pane.read") {
+            readCount += 1;
+            return {
+              type: "pane_read",
+              read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+            };
+          }
+          if (method === "pane.send_text") return { type: "ok" };
+          if (method === "pane.guarded_send_keys") {
+            return { type: "rejected", mode: "best-effort", code, message: backendMsg };
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      });
+
+      expect(result).toEqual({ type: "written_not_submitted", message: expectedMsg });
+    },
+  );
+
+  it("returns uncertain when pane.guarded_send_keys throws a transport error", async () => {
+    let readCount = 0;
+    const postScreen = claudeScreenWith("❯ hello");
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") {
+          throw new Error("socket closed mid-write");
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+
+    expect(result.type).toBe("uncertain");
+    if (result.type === "uncertain") {
+      expect(result.message).toContain("socket closed mid-write");
+    }
+  });
+
+  it("returns rejected when pane.send_text throws a definite pre-write BackendError", async () => {
+    const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        }
+        if (method === "pane.send_text") {
+          throw new BackendError("pane_not_found", "tmux pane not found: tmux:%1");
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({ type: "rejected", message: "tmux pane not found: tmux:%1" });
+  });
+});
+
+describe("regression tests for review P1/P2 fixes", () => {
+  it("P1 #3: rejects mixed image + trailing @word on herdr-core BEFORE pasting any image, and allows image + leading ! without stranding the image", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-guards-p1-3-hc-"));
+    tempDirs.push(stateDir);
+    process.env.XDG_STATE_HOME = stateDir;
+
+    const transcript = new FakeTranscript();
+    const agent = makeAgent({
+      pane_id: "hc:c1",
+      terminal_id: "hc:c1",
+      agent: "claude",
+      agent_session: {
+        source: "herdr:claude",
+        agent: "claude",
+        kind: "id",
+        value: "12345678-1234-1234-1234-1234567890ab",
+      },
+    });
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+    const adapter: HarnessAdapter = {
+      ...makeFakeAdapter(transcript),
+      id: "claude",
+      label: "Claude Code",
+      nativeKinds: ["claude"],
+      imagePasteMode: "bracketed-each",
+      checkPromptInput: claudeAdapter.checkPromptInput,
+      submitPrompt: claudeAdapter.submitPrompt,
+    };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-hc-img-lex", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      imagePasteSettleMs: 0,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "hc:c1",
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "hc:c1", text: CLAUDE_EMPTY_SCREEN } };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "agent.prompt") {
+          return { type: "agent_prompted", agent };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (e) => events.push(e),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+
+      // 1. Trailing @word must be rejected BEFORE any image is pasted.
+      await session.prompt({
+        clientMessageId: "hc-img-at",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "inspect @foo" },
+          ],
+        },
+      });
+      expect(calls.some((c) => c.method === "pane.send_text")).toBe(false);
+      expect(calls.some((c) => c.method === "agent.prompt")).toBe(false);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "hc-img-at"),
+      ).toMatchObject({
+        result: { type: "failed", error: { message: expect.stringContaining("@foo") } },
+      });
+
+      // 2. Leading ! after a pasted image is NOT at position 0, so image pastes and follow-up delegates to agent.prompt.
+      calls.length = 0;
+      await session.prompt({
+        clientMessageId: "hc-img-bang",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "!important note" },
+          ],
+        },
+      });
+      expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
+      expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
+        { method: "agent.prompt", params: { target: "hc:c1", text: "!important note" } },
+      ]);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "hc-img-bang"),
+      ).toMatchObject({ result: { type: "turn" } });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("P1 #3: on tmux with unrecognisable screen, mixed image + @word rejects before pasting, and safe mixed image + text falls through to agent.prompt", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-guards-p1-3-tmux-"));
+    tempDirs.push(stateDir);
+    process.env.XDG_STATE_HOME = stateDir;
+
+    const transcript = new FakeTranscript();
+    const agent = makeAgent({
+      pane_id: "tmux:%7",
+      terminal_id: "tmux:%7",
+      agent: "claude",
+      agent_session: {
+        source: "herdr:claude",
+        agent: "claude",
+        kind: "id",
+        value: "12345678-1234-1234-1234-1234567890ab",
+      },
+    });
+    const unrecognisedScreen = "custom wrapper screen without recognisable box chrome";
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+    const adapter: HarnessAdapter = {
+      ...makeFakeAdapter(transcript),
+      id: "claude",
+      label: "Claude Code",
+      nativeKinds: ["claude"],
+      imagePasteMode: "bracketed-each",
+      checkPromptInput: claudeAdapter.checkPromptInput,
+      submitPrompt: claudeAdapter.submitPrompt,
+    };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-tmux-img-unk", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      imagePasteSettleMs: 0,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "tmux:%7",
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "tmux:%7", text: unrecognisedScreen } };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "agent.prompt") return { type: "agent_prompted", agent };
+        throw new Error(`unexpected call: ${method}`);
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (e) => events.push(e),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+
+      // 1. Trailing @word on unrecognisable tmux screen -> rejected before image paste.
+      await session.prompt({
+        clientMessageId: "tmux-unk-at",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "check @bar" },
+          ],
+        },
+      });
+      expect(calls.some((c) => c.method === "pane.send_text")).toBe(false);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "tmux-unk-at"),
+      ).toMatchObject({
+        result: { type: "failed", error: { message: expect.stringContaining("@bar") } },
+      });
+
+      // 2. Safe follow-up text on unrecognisable tmux screen -> pastes image, falls through to agent.prompt (not false written_not_submitted).
+      calls.length = 0;
+      await session.prompt({
+        clientMessageId: "tmux-unk-ok",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+            { type: "text", text: "describe this screenshot" },
+          ],
+        },
+      });
+      expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
+      expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
+        { method: "agent.prompt", params: { target: "tmux:%7", text: "describe this screenshot" } },
+      ]);
+      expect(calls.some((c) => c.method === "pane.guarded_send_keys")).toBe(false);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "tmux-unk-ok"),
+      ).toMatchObject({ result: { type: "turn" } });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("P1 #3: on tmux with hasPastedAttachments, returns written_not_submitted if post-image screen shows completion_menu or bash_mode", async () => {
+    for (const [screen, expectedFragment] of [
+      [CLAUDE_COMPLETION_SCREEN, "completion menu"],
+      [CLAUDE_BASH_SCREEN, "shell/bash mode"],
+    ] as const) {
+      const calls: string[] = [];
+      const res = await claudeAdapter.submitPrompt(makeTarget(), "follow up", {
+        signal: new AbortController().signal,
+        hasPastedAttachments: true,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          calls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+          throw new Error(`must not write: ${method}`);
+        }),
+      });
+      expect(res.type).toBe("written_not_submitted");
+      if (res.type === "written_not_submitted") expect(res.message).toContain(expectedFragment);
+      expect(calls).toEqual(["pane.read"]);
+    }
+  });
+
+  it("P1 #5: tmux delivery='steer' runs (a) + (c) and delegates to agent.prompt({ allowWorking: true }) instead of full-screen-hash guarded Enter", async () => {
+    const target = makeTarget({ paneId: "tmux:%1", terminalId: "tmux:%1" });
+
+    // 1. Draft still rejected on steer.
+    const draftRes = await claudeAdapter.submitPrompt(target, "focus on tests", {
+      delivery: "steer",
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_DRAFT_SCREEN } };
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(draftRes.type).toBe("rejected");
+
+    // 2. Lexical hazard (@word / !) rejected on tmux steer even when box is empty.
+    const mentionRes = await claudeAdapter.submitPrompt(target, "also check @foo", {
+      delivery: "steer",
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(mentionRes.type).toBe("rejected");
+    if (mentionRes.type === "rejected") expect(mentionRes.message).toContain("@foo");
+
+    // 3. Clean steer text uses agent.prompt({ allowWorking: true }), never pane.send_text / pane.guarded_send_keys.
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const okRes = await claudeAdapter.submitPrompt(target, "focus on unit tests", {
+      delivery: "steer",
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        if (method === "agent.prompt") {
+          return {
+            type: "agent_prompted",
+            agent: makeAgent({
+              pane_id: "tmux:%1",
+              terminal_id: "tmux:%1",
+              agent: "claude",
+              agent_status: "working",
+              agent_session: {
+                source: "herdr:claude",
+                agent: "claude",
+                kind: "id",
+                value: "12345678-1234-1234-1234-1234567890ab",
+              },
+            }),
+          };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(okRes).toEqual({ type: "accepted" });
+    expect(calls).toEqual([
+      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
+      { method: "agent.prompt", params: { target: "tmux:%1", text: "focus on unit tests", allowWorking: true } },
+    ]);
+  });
+
+  it("P2 #2: abort during pre-send pane.read stops immediately without running lexical check or making further RPCs", async () => {
+    const ctrl = new AbortController();
+    const calls: string[] = [];
+
+    const submitRes = await claudeAdapter.submitPrompt(makeTarget(), "check @foo", {
+      signal: ctrl.signal,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        ctrl.abort();
+        throw new Error("aborted");
+      }),
+    });
+    expect(submitRes).toEqual({
+      type: "rejected",
+      message: "Prompt delivery was aborted before input was sent",
+    });
+    expect(calls).toEqual(["pane.read"]);
+
+    const ctrl2 = new AbortController();
+    const checkCalls: string[] = [];
+    const checkRes = await claudeAdapter.checkPromptInput!(makeTarget({ paneId: "hc:t1", terminalId: "hc:t1" }), "check @foo", {
+      signal: ctrl2.signal,
+      request: mockBackendRequest(async (method) => {
+        checkCalls.push(method);
+        ctrl2.abort();
+        throw new Error("aborted");
+      }),
+    });
+    expect(checkRes).toEqual({
+      type: "rejected",
+      message: "Prompt delivery was aborted before input was sent",
+    });
+    expect(checkCalls).toEqual(["pane.read"]);
+  });
+});

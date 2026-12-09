@@ -112,7 +112,10 @@ describe("codexAdapter", () => {
       }),
     });
     expect(accepted).toEqual({ type: "accepted" });
-    expect(calls).toEqual([{ method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } }]);
+    expect(calls).toEqual([
+      { method: "pane.read", params: { pane_id: "pane-1", source: "visible", strip_ansi: true } },
+      { method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } },
+    ]);
 
     // Definite backend pre-write rejection (e.g. blocked on approval)
     const rejected = await codexAdapter.submitPrompt(target, "Fix lint", {

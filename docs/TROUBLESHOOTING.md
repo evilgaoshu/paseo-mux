@@ -27,6 +27,18 @@ See the table in [USAGE.md](USAGE.md#read-only-chats). In short: open the agent 
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
 | Pi has a terminal draft … / Pi is showing a dialog … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo. | Nothing was written. Clear or send the draft in the terminal, then send again. |
+| Terminal input is in shell/bash mode ("…"); exit shell mode or clear it in the terminal before sending from Paseo. / Terminal input is in shell/bash mode; exit shell mode in the terminal before sending from Paseo. | Nothing was written. Exit shell/bash mode or clear the input in the terminal, then send again. |
+| Terminal input has an open completion menu ("…"); dismiss or clear it in the terminal before sending from Paseo. / Terminal input has an open completion menu; dismiss it in the terminal before sending from Paseo. | Nothing was written. Dismiss the completion menu or clear the input in the terminal, then send again. |
+| Prompt ends with "@…", which can open \<Agent\>'s completion menu and swallow Enter; rephrase or send it directly in the terminal. | Nothing was written. Rephrase so the prompt doesn't end with `@word`, or send it directly in the terminal. |
+| Prompt starts with "!", which switches \<Agent\> into bash/shell mode; rephrase or send it directly in the terminal. | Nothing was written. Rephrase without a leading `!`, or send it directly in the terminal. |
+| Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal. | Dismiss the completion menu and submit or clear the pasted text in the terminal. Nothing is resent. |
+| Prompt text is sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear it in the terminal. | Exit shell/bash mode and clear or submit the pasted text in the terminal. Nothing is resent. |
+| Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal. | Check for interleaved typing or a partial paste, then submit or clear it in the terminal. Nothing is resent. |
+| Prompt text is sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear it in the terminal. | The input box wasn't recognisable after pasting; check the terminal and submit or clear it there. Nothing is resent. |
+| Prompt text is sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear it in the terminal. | Output or typing changed the screen between paste and Enter; check the terminal and submit or clear it there. Nothing is resent. |
+| Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal. | Another process took the foreground before Enter; check the terminal and submit or clear it there. Nothing is resent. |
+| Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter…. Submit or clear it in the terminal. | Mux could not re-verify the pane before sending Enter; check the terminal and submit or clear it there. Nothing is resent. |
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
 | Interrupt could not be delivered / has not ended the turn | Press `Esc` in the terminal |
 
