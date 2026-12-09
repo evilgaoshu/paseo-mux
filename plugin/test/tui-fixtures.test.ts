@@ -1,0 +1,438 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  buildScenarioSpecs,
+  DEFAULT_COLS,
+  DEFAULT_ROWS,
+  diffFixtureScreens,
+  normalizeScreenForDiff,
+  parseArgs,
+  redactScreenText,
+  trimCapturedScreen,
+} from "../scripts/capture-tui-fixtures.mjs";
+import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
+import { createTuiApprovalSupport, parseDialog } from "../server/harness/tui-approvals.js";
+import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
+import { detectTmuxScreenStatus } from "../server/tmux/detect.js";
+import { mockBackendRequest } from "./fake-backend.js";
+
+const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+
+interface FixtureMeta {
+  schemaVersion: number;
+  agent: ApprovalHarnessId;
+  scenario: string;
+  description: string;
+  expectedStatus: AgentStatus;
+  expectedDialog: boolean;
+  captureMode: "safe" | "prompts";
+  isolatedConfig: boolean;
+  cliVersion: string;
+  tmuxVersion: string;
+  geometry: { cols: number; rows: number };
+  captureArgs: string[];
+  argv: string[];
+  capturedAt: string;
+  platform: string;
+  paneDead: boolean;
+  redactions: string[];
+  screenSha256: string;
+}
+
+interface FixtureManifest {
+  schemaVersion: number;
+  tmuxVersion: string;
+  geometry: { cols: number; rows: number };
+  includePrompts: boolean;
+  capturedAt: string;
+  fixtures: Array<{
+    agent: ApprovalHarnessId;
+    scenario: string;
+    screenFile: string;
+    metaFile: string;
+    expectedStatus: AgentStatus;
+    expectedDialog: boolean;
+    cliVersion: string;
+  }>;
+}
+
+interface LoadedFixture {
+  meta: FixtureMeta;
+  screen: string;
+  screenFile: string;
+}
+
+const HARNESS_LABELS: Record<ApprovalHarnessId, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "Pi",
+  agy: "Antigravity",
+};
+
+function loadFixtures(): { manifest: FixtureManifest; items: LoadedFixture[] } {
+  const manifestPath = path.join(FIXTURES_DIR, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as FixtureManifest;
+  const items: LoadedFixture[] = manifest.fixtures.map((entry) => {
+    const meta = JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, entry.metaFile), "utf8")) as FixtureMeta;
+    const screen = fs.readFileSync(path.join(FIXTURES_DIR, entry.screenFile), "utf8");
+    return { meta, screen, screenFile: entry.screenFile };
+  });
+  return { manifest, items };
+}
+
+function makeApprovalHarness(screen: string, agent: ApprovalHarnessId) {
+  const pid = 5150;
+  const sentKeys: string[][] = [];
+  const controller = new AbortController();
+  const agentInfo: AgentInfo = {
+    terminal_id: "tmux:%1",
+    pane_id: "tmux:%1",
+    agent,
+    name: `${agent}-fixture`,
+    cwd: "/tmp/pmx-workspace",
+    foreground_cwd: "/tmp/pmx-workspace",
+    title: null,
+    terminal_title: null,
+    terminal_title_stripped: null,
+    display_agent: agent,
+    agent_status: "blocked",
+    screen_detection_skipped: false,
+    state_labels: {},
+    tokens: {},
+    agent_session: null,
+    workspace_id: "tmux:ws:$0",
+    tab_id: "tmux:tab:@0",
+    focused: true,
+    launch_pending: false,
+    interactive_ready: false,
+    state_change_seq: 1,
+    completion_seq: null,
+    revision: 1,
+  };
+  const pane: PaneObservation = {
+    terminalId: "tmux:%1",
+    paneId: () => "tmux:%1",
+    request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+      if (method === "agent.get") return { type: "agent_info", agent: agentInfo };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "tmux:%1",
+            foreground_process_group_id: pid,
+            tty: "/dev/ttys001",
+            foreground_processes: [{ pid, name: agent }],
+          },
+        };
+      }
+      if (method === "pane.guarded_send_keys") {
+        if (params.expected_screen_hash !== hashGuardedScreen(screen)) {
+          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+        }
+        sentKeys.push(params.keys as string[]);
+        return { type: "ok", mode: "best-effort" };
+      }
+      return {};
+    }),
+    signal: controller.signal,
+  };
+  const target: ConfigTarget = { pid, ref: { kind: "id", value: "s-fixture" }, instanceId: `${pid}@1` };
+  const ctx: ApprovalContext = { pane, status: "blocked" };
+  const support = createTuiApprovalSupport({ label: HARNESS_LABELS[agent], harness: agent });
+  return { support, target, ctx, signal: controller.signal, sentKeys };
+}
+
+describe("real captured TUI screen fixtures", () => {
+  const { manifest, items } = loadFixtures();
+
+  it("checks in genuine provenance-backed fixtures for claude, codex, pi, and agy with clean redaction", () => {
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.tmuxVersion).toMatch(/^tmux\s+/i);
+    expect(manifest.geometry).toEqual({ cols: DEFAULT_COLS, rows: DEFAULT_ROWS });
+    expect(items.length).toBeGreaterThanOrEqual(8);
+
+    const agentsCovered = new Set(items.map((item) => item.meta.agent));
+    expect([...agentsCovered].sort()).toEqual(["agy", "claude", "codex", "pi"]);
+
+    for (const { meta, screen, screenFile } of items) {
+      expect(meta.schemaVersion, screenFile).toBe(1);
+      expect(meta.cliVersion.trim().length, screenFile).toBeGreaterThan(0);
+      expect(meta.tmuxVersion, screenFile).toMatch(/^tmux\s+/i);
+      expect(meta.paneDead, screenFile).toBe(false);
+      expect(screen.trim().length, screenFile).toBeGreaterThan(0);
+
+      // SHA-256 provenance matches the checked-in .screen.txt byte-for-byte.
+      const actualSha = createHash("sha256").update(screen).digest("hex");
+      expect(meta.screenSha256, screenFile).toBe(actualSha);
+
+      // Privacy & hygiene checks: no personal home directories, emails, or real API keys.
+      expect(screen, `${screenFile} leaked /Users/`).not.toMatch(/\/Users\/[A-Za-z0-9._-]+/);
+      expect(screen, `${screenFile} leaked /private/tmp/`).not.toMatch(/\/private\/tmp\//);
+      expect(screen, `${screenFile} leaked real email`).not.toMatch(
+        /\b[A-Za-z0-9._%+-]+@(?!example\.test\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
+      );
+      expect(screen, `${screenFile} leaked API key`).not.toMatch(
+        /\b(?:sk-ant-[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9._-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,})\b/,
+      );
+    }
+  });
+
+  it("classifies every checked-in real fixture accurately with detectTmuxScreenStatus", () => {
+    for (const { meta, screen, screenFile } of items) {
+      expect(detectTmuxScreenStatus(meta.agent, screen), `${screenFile} (${meta.cliVersion})`).toBe(meta.expectedStatus);
+    }
+  });
+
+  it("parses real Claude Code 2.1.332 trust-prompt (unnumbered, default cursor on No, exit) safely", async () => {
+    const fixture = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === "trust-prompt");
+    expect(fixture).toBeDefined();
+    const parsed = parseDialog(fixture!.screen, "Claude Code", "claude");
+    expect(parsed.title).toBe("Claude Code: Is this a project you created or one you trust?");
+    expect(parsed.key).toContain("is this a project you created or one you trust?");
+    expect(parsed.highlighted).toBe("No, exit");
+    expect(parsed.options).toEqual([
+      { index: 1, scope: "deny", label: "No, exit", keySequence: ["enter"], highlighted: true, readOnly: false },
+      {
+        index: 2,
+        scope: "persistent",
+        workspaceTrust: true,
+        label: "Yes, I trust this folder",
+        keySequence: null,
+        highlighted: false,
+        readOnly: false,
+      },
+    ]);
+
+    // Because Claude defaults the cursor to "No, exit", Allow MUST fail closed without sending Enter.
+    const h = makeApprovalHarness(fixture!.screen, "claude");
+    const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+    expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
+    const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+    expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+      type: "rejected",
+      code: "unsafe_selection",
+    });
+    expect(h.sentKeys).toEqual([]);
+  });
+
+  it("parses real Codex 0.174.0 trust-prompt (Trust and continue / Back to Agent Command Center)", async () => {
+    const fixture = items.find((item) => item.meta.agent === "codex" && item.meta.scenario === "trust-prompt");
+    expect(fixture).toBeDefined();
+    const parsed = parseDialog(fixture!.screen, "Codex", "codex");
+    expect(parsed.title).toBe("Codex: Trust this folder?");
+    expect(parsed.key).toContain("trust this folder?");
+    expect(parsed.highlighted).toBe("Trust and continue");
+    expect(parsed.options).toEqual([
+      {
+        index: 1,
+        scope: "persistent",
+        workspaceTrust: true,
+        label: "Trust and continue",
+        keySequence: ["enter"],
+        highlighted: true,
+        readOnly: false,
+      },
+      {
+        index: 2,
+        scope: "deny",
+        label: "Back to Agent Command Center",
+        keySequence: ["esc"],
+        highlighted: false,
+        readOnly: false,
+      },
+    ]);
+
+    const h = makeApprovalHarness(fixture!.screen, "codex");
+    const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+    const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+    expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+      type: "resolved",
+      outcome: { outcome: "approved", optionLabel: "Trust and continue", optionScope: "persistent" },
+    });
+    expect(h.sentKeys).toEqual([["enter"]]);
+  });
+
+  it("parses real Pi 1.8.0 project trust-prompt (→ cursor, parent folder stays read-only, session option stays session)", async () => {
+    const fixture = items.find((item) => item.meta.agent === "pi" && item.meta.scenario === "trust-prompt");
+    expect(fixture).toBeDefined();
+    const parsed = parseDialog(fixture!.screen, "Pi", "pi");
+    expect(parsed.title).toBe("Pi: Trust project folder?");
+    expect(parsed.key).toContain("trust project folder?");
+    expect(parsed.highlighted).toBe("Trust");
+    expect(parsed.options.map((opt) => [opt.label, opt.scope, opt.workspaceTrust ?? false, opt.highlighted, opt.readOnly])).toEqual([
+      ["Trust", "persistent", true, true, false],
+      ["Trust parent folder (/tmp)", "persistent", false, false, true],
+      ["Trust (this session only)", "session", false, false, true],
+      ["Do not trust", "deny", false, false, false],
+      ["Do not trust (this session only)", "deny", false, false, false],
+    ]);
+
+    const h = makeApprovalHarness(fixture!.screen, "pi");
+    const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+    const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+    expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+      type: "resolved",
+      outcome: { outcome: "approved", optionLabel: "Trust", optionScope: "persistent" },
+    });
+    expect(h.sentKeys).toEqual([["enter"]]);
+  });
+
+  it("parses real Antigravity 1.5.27 trust-prompt (> cursor) and confirms workspace trust", async () => {
+    const fixture = items.find((item) => item.meta.agent === "agy" && item.meta.scenario === "trust-prompt");
+    expect(fixture).toBeDefined();
+    const parsed = parseDialog(fixture!.screen, "Antigravity", "agy");
+    expect(parsed.title).toBe("Antigravity: Do you trust the contents of this project?");
+    expect(parsed.highlighted).toBe("Yes, I trust this folder");
+    expect(parsed.options).toEqual([
+      {
+        index: 1,
+        scope: "persistent",
+        workspaceTrust: true,
+        label: "Yes, I trust this folder",
+        keySequence: ["enter"],
+        highlighted: true,
+        readOnly: false,
+      },
+      {
+        index: 2,
+        scope: "deny",
+        label: "No, exit",
+        keySequence: ["esc"],
+        highlighted: false,
+        readOnly: false,
+      },
+    ]);
+
+    const h = makeApprovalHarness(fixture!.screen, "agy");
+    const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+    const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+    expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+      type: "resolved",
+      outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+    });
+    expect(h.sentKeys).toEqual([["enter"]]);
+  });
+
+  it("does not misclassify Codex Braille-art startup banners as working spinners while keeping single-glyph spinners working", () => {
+    const codexBrailleBannerIdle = [
+      "  >_ OpenAI Codex (v0.174.0)",
+      "     /tmp/pmx-workspace",
+      "                                                       ⢀⣀⣀⣀⣀",
+      "                                                ⠈⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣛⠋  ⣀⣠⣾⣿⣿⡟⠉",
+      "                                                   ⠉⠙⠛⠛⠛⠛⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠋",
+      "                                                           ⠉⠛⠛⠛⠛⠛⠋⠁",
+      "────────────────────────────────────────────────────────────────────────",
+      "› Ask Codex to do anything",
+      "────────────────────────────────────────────────────────────────────────",
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+      "  ← for agents · ? for shortcuts",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("codex", codexBrailleBannerIdle)).toBe("idle");
+    expect(detectTmuxScreenStatus("codex", "⠋ Thinking about your request...\n› ")).toBe("working");
+  });
+});
+
+describe("capture-tui-fixtures script helpers", () => {
+  it("parses CLI flags and rejects invalid agents or geometry", () => {
+    expect(parseArgs([])).toMatchObject({
+      agents: ["claude", "codex", "pi", "agy"],
+      diff: false,
+      includePrompts: false,
+      cols: DEFAULT_COLS,
+      rows: DEFAULT_ROWS,
+      help: false,
+    });
+    expect(
+      parseArgs(["--agents", "claude,pi,claude", "--diff", "--include-prompts", "--cols", "100", "--rows", "32", "--out", "/tmp/out"]),
+    ).toMatchObject({
+      agents: ["claude", "pi"],
+      diff: true,
+      includePrompts: true,
+      cols: 100,
+      rows: 32,
+      outDir: path.resolve("/tmp/out"),
+    });
+    expect(() => parseArgs(["--agents", "unknown"])).toThrow(/Unsupported agent/);
+    expect(() => parseArgs(["--cols", "10"])).toThrow(/--cols/);
+    expect(() => parseArgs(["--bogus"])).toThrow(/Unknown argument/);
+  });
+
+  it("keeps LLM-backed scenarios opt-in behind --include-prompts", () => {
+    const safeSpecs = buildScenarioSpecs(["claude", "codex", "pi", "agy"], false);
+    expect(safeSpecs.every((spec) => spec.captureMode === "safe")).toBe(true);
+    expect(safeSpecs.length).toBeGreaterThanOrEqual(8);
+
+    const withPrompts = buildScenarioSpecs(["claude", "codex", "pi", "agy"], true);
+    expect(withPrompts.some((spec) => spec.captureMode === "prompts")).toBe(true);
+    expect(withPrompts.length).toBeGreaterThan(safeSpecs.length);
+  });
+
+  it("redacts temp dirs, home paths, usernames, hostnames, emails, and secrets cleanly", () => {
+    const raw = [
+      "Workspace: /private/tmp/pmx-cwd-abc123",
+      "Parent: /private/tmp",
+      "Home: /Users/alice/projects/demo",
+      "Host: alice-mbp.local (alice)",
+      "Email: alice@corp.example.com",
+      "Key: sk-ant-api03-secretvalue1234567890",
+      "Auth: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      "",
+      "",
+    ].join("\n");
+
+    const { text, redactions } = redactScreenText(raw, {
+      cwd: "/private/tmp/pmx-cwd-abc123",
+      cwdParent: "/private/tmp",
+      home: "/Users/alice",
+      username: "alice",
+      hostname: "alice-mbp.local",
+    });
+
+    expect(text).toContain("Workspace: /tmp/pmx-workspace");
+    expect(text).toContain("Parent: /tmp");
+    expect(text).toContain("Home: /home/fixture-user/projects/demo");
+    expect(text).toContain("Host: fixture-host (fixture-user)");
+    expect(text).toContain("Email: user@example.test");
+    expect(text).toContain("Key: <REDACTED_KEY>");
+    expect(text).toContain("Auth: Bearer <REDACTED_TOKEN>");
+    expect(text).not.toContain("alice");
+    expect(text).not.toContain("secretvalue");
+    expect(redactions).toEqual(
+      expect.arrayContaining(["api_key", "bearer_token", "email", "home_dir", "hostname", "temp_cwd", "username"]),
+    );
+  });
+
+  it("normalizes volatile paths, timestamps, UUIDs, and versions for stable --diff comparisons", () => {
+    const a = trimCapturedScreen(
+      "Claude Code v2.1.332\nSession 123e4567-e89b-12d3-a456-426614174000\n/private/tmp/pmx-cwd-aaa\n2026-12-09T01:30:00Z\n❯ \n",
+    );
+    const b = trimCapturedScreen(
+      "Claude Code v2.2.0\nSession 999e4567-e89b-12d3-a456-426614174999\n/tmp/pmx-cwd-zzz\n2026-12-10T11:45:12Z\n❯ \n",
+    );
+    expect(normalizeScreenForDiff(a)).toBe(normalizeScreenForDiff(b));
+
+    const sameDiff = diffFixtureScreens(a, b, { label: "claude/idle.screen.txt" });
+    expect(sameDiff.identical).toBe(false);
+    expect(sameDiff.normalizedIdentical).toBe(true);
+    expect(sameDiff.changedLines).toBe(0);
+    expect(sameDiff.diffText).toBe("");
+
+    const drifted = diffFixtureScreens(
+      "Do you trust this folder?\n> Yes, I trust this folder\n  No, exit\n",
+      "Trust workspace?\n> Allow always\n  Cancel\n",
+      { label: "agy/trust-prompt.screen.txt" },
+    );
+    expect(drifted.normalizedIdentical).toBe(false);
+    expect(drifted.changedLines).toBeGreaterThan(0);
+    expect(drifted.diffText).toContain("--- expected/agy/trust-prompt.screen.txt");
+    expect(drifted.diffText).toContain("+++ actual/agy/trust-prompt.screen.txt");
+    expect(drifted.diffText).toContain("-Do you trust this folder?");
+    expect(drifted.diffText).toContain("+Trust workspace?");
+  });
+});

@@ -1,0 +1,54 @@
+{
+  "id": "server-status",
+  "category": "probe",
+  "mutating": false,
+  "description": "Live server status probe (`rex --autostart=false server status --json`)",
+  "argv": [
+    "--autostart=false",
+    "server",
+    "status",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"endpoint\": \"unix://<HOME>/Library/Application%20Support/rex/server.sock\",\n  \"pid\": 10001,\n  \"instance_id\": \"00000000-0000-0000-0000-000000000002\",\n  \"host_id\": \"00000000-0000-0000-0000-000000000001\",\n  \"started_at\": \"<TIMESTAMP>\",\n  \"rex_version\": \"1.0.1\",\n  \"api_revision\": 31,\n  \"exit_empty\": false,\n  \"session_count\": 1,\n  \"log_path\": \"<HOME>/Library/Application Support/rex/servers/<SERVER_HASH>.log\",\n  \"tailscale\": {\n    \"state\": \"disabled\",\n    \"allow_tailnet_members\": false\n  },\n  \"listeners\": [\n    {\n      \"endpoint\": \"unix://<HOME>/Library/Application%20Support/rex/server.sock\",\n      \"addresses\": [\n        \"<HOME>/Library/Application Support/rex/server.sock\"\n      ],\n      \"transport\": \"unix\",\n      \"admission\": \"peer_credentials\",\n      \"primary\": true\n    }\n  ],\n  \"you\": {\n    \"kind\": \"peer\",\n    \"transport\": \"unix\",\n    \"display\": \"uid 1000\",\n    \"uid\": 1000,\n    \"gid\": 1000,\n    \"pid\": 10002\n  }\n}\n",
+  "stderr": "",
+  "parsed": {
+    "endpoint": "unix://<HOME>/Library/Application%20Support/rex/server.sock",
+    "pid": 10001,
+    "instance_id": "00000000-0000-0000-0000-000000000002",
+    "host_id": "00000000-0000-0000-0000-000000000001",
+    "started_at": "<TIMESTAMP>",
+    "rex_version": "1.0.1",
+    "api_revision": 31,
+    "exit_empty": false,
+    "session_count": 1,
+    "log_path": "<HOME>/Library/Application Support/rex/servers/<SERVER_HASH>.log",
+    "tailscale": {
+      "state": "disabled",
+      "allow_tailnet_members": false
+    },
+    "listeners": [
+      {
+        "endpoint": "unix://<HOME>/Library/Application%20Support/rex/server.sock",
+        "addresses": [
+          "<HOME>/Library/Application Support/rex/server.sock"
+        ],
+        "transport": "unix",
+        "admission": "peer_credentials",
+        "primary": true
+      }
+    ],
+    "you": {
+      "kind": "peer",
+      "transport": "unix",
+      "display": "uid 1000",
+      "uid": 1000,
+      "gid": 1000,
+      "pid": 10002
+    }
+  }
+}

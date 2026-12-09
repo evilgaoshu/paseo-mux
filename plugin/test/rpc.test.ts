@@ -186,6 +186,22 @@ it("parses an overview row from a daemon that lacks duplicateChatIds, and strips
   });
   expect(diagnostics).not.toHaveProperty("target");
   expect(diagnostics).not.toHaveProperty("herdr");
+  expect(diagnostics.cliVersions).toBeUndefined();
+
+  const diagnosticsWithCli = muxDiagnosticsRpc.output.parse({
+    pluginVersion: "1", piEnabled: true,
+    backend: { connected: true, version: "0.9.3", error: null }, companion: { state: "current" },
+    cliVersions: {
+      backends: { herdrCore: "hc 0.1.23", rex: null, tmux: "tmux 3.8", extra: "stripped" },
+      agents: { claude: "2.1.332 (Claude Code)", pi: "1.8.0" },
+      extraTop: "stripped",
+    },
+    agents: [], counts: { agents: 0, inputReady: 0, readOnly: 0, unknown: 0 },
+  });
+  expect(diagnosticsWithCli.cliVersions).toEqual({
+    backends: { herdrCore: "hc 0.1.23", rex: null, tmux: "tmux 3.8" },
+    agents: { claude: "2.1.332 (Claude Code)", pi: "1.8.0" },
+  });
 });
 
 it("reports the backend unavailable if it disconnects after readiness", async () => {

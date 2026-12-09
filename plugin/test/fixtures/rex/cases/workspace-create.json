@@ -1,0 +1,33 @@
+{
+  "id": "workspace-create",
+  "category": "lifecycle",
+  "mutating": true,
+  "description": "Create ephemeral workspace/session (`rex --autostart=false new <label> --cwd <cwd> --json`)",
+  "argv": [
+    "--autostart=false",
+    "new",
+    "pmx-fixture-session",
+    "--cwd",
+    "<TMP_CWD>",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"session_id\": \"session:fixture-s1\",\n  \"initial_windows\": [\n    {\n      \"window_id\": \"window:fixture-w1\",\n      \"block_ids\": [\n        \"block:fixture-b1\"\n      ],\n      \"revision\": 1\n    }\n  ]\n}\n",
+  "stderr": "",
+  "parsed": {
+    "session_id": "session:fixture-s1",
+    "initial_windows": [
+      {
+        "window_id": "window:fixture-w1",
+        "block_ids": [
+          "block:fixture-b1"
+        ],
+        "revision": 1
+      }
+    ]
+  }
+}

@@ -27,9 +27,9 @@ function bottomNonEmptyLines(text: string, count: number): string[] {
     .slice(-count);
 }
 
-const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]+\s+\S/;
-const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤]\s*)?\d+[.)]\s+\S/;
-const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤]\s*\d+[.)]\s+\S/;
+const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]\s+[^\s\u2800-\u28FF]/;
+const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
+const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
 
 /**
  * Wording-independent fallback: a selection cursor on one of at least two numbered options is an
@@ -60,6 +60,7 @@ export function detectTmuxScreenStatus(
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
   const bottom8 = bottomNonEmptyLines(clean, 8).join("\n").toLowerCase();
   const bottom12Lines = bottomNonEmptyLines(clean, 12);
+  const bottom12 = bottom12Lines.join("\n").toLowerCase();
 
   // 1. Blocked (approval / permission / trust / question dialogs)
   if (kind === "agy") {
@@ -75,7 +76,9 @@ export function detectTmuxScreenStatus(
       bottom8.includes("do you want to proceed?") ||
       bottom8.includes("do you want to allow") ||
       bottom8.includes("do you trust the files in this folder?") ||
+      bottom8.includes("is this a project you created or one you trust?") ||
       (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
+      (bottom2.includes("enter to confirm") && bottom2.includes("esc to cancel")) ||
       (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
     ) {
       return "blocked";
@@ -85,6 +88,7 @@ export function detectTmuxScreenStatus(
       bottom8.includes("would you like to run the following command?") ||
       bottom8.includes("approve this command") ||
       bottom8.includes("allow command") ||
+      (bottom8.includes("trust this folder?") && bottom2.includes("enter continue")) ||
       (bottom8.includes("yes, proceed") && bottom8.includes("no, and tell codex")) ||
       (bottom8.includes("press enter to confirm") && bottom8.includes("esc to cancel"))
     ) {
@@ -93,7 +97,9 @@ export function detectTmuxScreenStatus(
   } else if (kind === "pi") {
     if (
       bottom8.includes("do you want to allow") ||
-      (bottom2.includes("[y/n]") && bottom8.includes("confirm"))
+      (bottom2.includes("[y/n]") && bottom8.includes("confirm")) ||
+      (bottom2.includes("navigate") && bottom2.includes("enter select")) ||
+      bottom12.includes("trust project folder?")
     ) {
       return "blocked";
     }

@@ -53,6 +53,7 @@ import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
+import { createFixtureExecRex, hasRecordedRexFixtures, loadRexFixtureBundle } from "./fixtures/rex/replay.js";
 
 function runHookScript(scriptPath: string, env: NodeJS.ProcessEnv, stdinPayload: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -1727,5 +1728,40 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     // Ordinary key lists keep the original argv (no `--`)
     await client.request("pane.send_keys", { pane_id: "rex:block:b-1", keys: ["enter"] });
     expect(recorded.at(-1)?.args).toEqual(["--autostart=false", "send-key", "-s", "session:s-1", "-b", "block:b-1", "enter"]);
+  });
+});
+
+describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {
+  it("passes health, discovery, inspection, and input requests against checked-in real Rex golden fixtures", async () => {
+    const bundle = await loadRexFixtureBundle();
+    expect(bundle).not.toBeNull();
+    const handle = createFixtureExecRex(bundle!);
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "golden-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      promptEnterDelayMs: 0,
+      readProcArgv: async () => null,
+      execRex: handle.execRex,
+    });
+    try {
+      const pong = PingResultSchema.parse(await client.ping());
+      expect(pong.type).toBe("pong");
+      if (bundle!.meta.mode === "full") {
+        const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+        const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+        const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+        expect(workspaces.workspaces.length).toBeGreaterThan(0);
+        expect(tabs.tabs.length).toBeGreaterThan(0);
+        expect(panes.panes.length).toBeGreaterThan(0);
+        const firstPane = panes.panes[0]!;
+        PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: firstPane.pane_id }));
+        PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: firstPane.pane_id }));
+      }
+      expect(handle.unmatchedCalls).toEqual([]);
+    } finally {
+      client.dispose();
+    }
   });
 });

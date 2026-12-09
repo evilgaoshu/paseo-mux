@@ -1,0 +1,23 @@
+{
+  "id": "error-unknown-api-method",
+  "category": "error",
+  "mutating": false,
+  "description": "Error response when invoking an unknown `rex api call` method",
+  "argv": [
+    "--autostart=false",
+    "api",
+    "call",
+    "-s",
+    "session:fixture-s1",
+    "pmx.nonexistent.method",
+    "{}"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 3,
+  "signal": null,
+  "stdout": "",
+  "stderr": "Error: stream response \"control-1\" failed: netapi: no handler for method \"pmx.nonexistent.method\" (status=404 code=method_not_found)\n",
+  "parsed": null
+}

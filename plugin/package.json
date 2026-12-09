@@ -32,6 +32,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "vitest run",
     "test:tmux-smoke": "vitest run -c vitest.tmux-smoke.config.ts",
+    "test:herdr-core-smoke": "vitest run -c vitest.herdr-core-smoke.config.ts",
     "install:pi-companion": "node scripts/install-pi-companion.mjs",
     "sync:companion-source": "node scripts/sync-companion-source.mjs"
   },
