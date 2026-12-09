@@ -74,6 +74,8 @@ export interface SessionDeps {
   connectivityNoticeDelayMs?: number;
   /** Tests: override minimum cooldown between repeated disconnect notices (default 5m). */
   connectivityNoticeCooldownMs?: number;
+  /** Tests: override max cached prompt results per session (default {@link MAX_PROMPT_RESULT_CACHE}). */
+  promptResultCacheSize?: number;
 }
 /**
  * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
@@ -241,7 +243,10 @@ export class MuxHarnessSession {
       request: deps.request,
       signal: this.controller.signal,
     };
-    this.prompts = new PromptController(this);
+    this.prompts = new PromptController(
+      this,
+      deps.promptResultCacheSize !== undefined ? { maxResultCache: deps.promptResultCacheSize } : undefined,
+    );
     this.live = new LiveSession(this);
     this.config = new ConfigController(this);
     this.approvals = new ApprovalController(this);
@@ -648,6 +653,7 @@ export class MuxHarnessSession {
     this.historyTimer = null;
     this.heldRows = null;
     this.pendingHistory = null;
+    this.prompts.close();
     this.config.close();
     this.approvals.close();
     this.state.generation++;
@@ -873,7 +879,7 @@ export class MuxHarnessSession {
     this.state.outcome = "readonly";
     this.state.connected = false;
     this.state.generation++;
-    this.state.tracker.bindingLost(description);
+    this.state.tracker.bindingLost(description, this.prompts.pendingBindingLoss(description));
     this.state.pending = null;
     this.state.pendingSteers = [];
     this.live.stop();
@@ -908,13 +914,12 @@ export class MuxHarnessSession {
         }
       }
       this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: effect.turnId, state: effect.state,
-        ...(effect.error ? { error: { message: effect.error } } : {}) });
+        ...(effect.error ? { error: { message: effect.error, ...(effect.code ? { code: effect.code } : {}) } } : {}) });
     } else if (effect.type === "prompt_failed") {
-      this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId: effect.clientMessageId,
-        result: { type: "failed", error: { message: effect.message } } });
+      const code = effect.code ?? "delivery_uncertain";
+      this.prompts.emitResult(effect.clientMessageId, { type: "failed", error: { message: effect.message, code } });
     } else if (effect.type === "prompt_accepted" || effect.type === "prompt_uncertain") {
-      this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId: effect.clientMessageId,
-        result: { type: "turn", turnId: effect.turnId } });
+      this.prompts.emitResult(effect.clientMessageId, { type: "turn", turnId: effect.turnId });
       if (effect.type === "prompt_uncertain") this.emit({ type: "session.notice", sessionId: this.sessionId,
         notice: { id: "prompt-uncertain", severity: "warning", title: "Prompt delivery is uncertain",
           description: `${effect.message ? `${effect.message}${/[.!?]$/.test(effect.message) ? "" : "."} ` : ""}The prompt may still reach the agent; it was not resubmitted. Check the attached terminal.` } });
