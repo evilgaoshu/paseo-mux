@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
-import * as cleanupCore from "../shared/uninstall-cleanup-core.mjs";
+import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as tmuxHooks from "../scripts/install-tmux-hooks.mjs";
 import * as piCompanion from "../scripts/install-pi-companion.mjs";
 
