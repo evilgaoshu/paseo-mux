@@ -195,7 +195,7 @@ function openTrackedSession(options: { agent?: AgentInfo; remoteIdentity?: boole
 }
 
 describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validation", () => {
-  it("scopes pane.updated and pane.agent_detected to pane_id and ignores foreign-pane lifecycle events in onEvent", async () => {
+  it("keeps lifecycle subscriptions unscoped and ignores foreign-pane lifecycle events in onEvent", async () => {
     vi.useFakeTimers();
     const { session, agent, stream, subscribedDescriptors, listAgents, requestSpy } = openTrackedSession();
     const validateSpy = vi.spyOn(session, "validateAgent");
@@ -206,9 +206,9 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     expect(subscribedDescriptors).toHaveLength(1);
     expect(subscribedDescriptors[0]).toEqual([
       { type: "pane.agent_status_changed", pane_id: "pane-1" },
-      { type: "pane.updated", pane_id: "pane-1" },
+      { type: "pane.updated" },
       { type: "pane.moved" },
-      { type: "pane.agent_detected", pane_id: "pane-1" },
+      { type: "pane.agent_detected" },
     ]);
 
     validateSpy.mockClear();
@@ -286,6 +286,19 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     validateSpy.mockClear();
     listAgents.mockClear();
     stream.push({ event: "pane.moved", data: undefined });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(validateSpy).toHaveBeenCalledTimes(1);
+    expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1");
+
+    // Our terminal reappearing under a brand-new pane id (backend restart / renumbering) still wakes the session:
+    // lifecycle descriptors are unscoped, so the terminal-identity match in onEvent is reachable.
+    await vi.advanceTimersByTimeAsync(300);
+    validateSpy.mockClear();
+    listAgents.mockClear();
+    stream.push({
+      event: "pane.updated",
+      data: { type: "pane_updated", pane: { pane_id: "pane-42", terminal_id: "term-1" } },
+    });
     await vi.advanceTimersByTimeAsync(0);
     expect(validateSpy).toHaveBeenCalledTimes(1);
     expect(listAgents).toHaveBeenLastCalledWith(expect.any(AbortSignal), "term-1");

@@ -314,6 +314,7 @@ export class TmuxClient implements PaneBackend {
   private snapshotCache: TmuxCachedSnapshot | null = null;
   private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
   private snapshotGeneration = 0;
+  private readonly activityListeners = new Set<() => void>();
 
   constructor(options: TmuxClientOptions = {}) {
     const tmuxBin = options.tmuxBin ?? "tmux";
@@ -381,11 +382,18 @@ export class TmuxClient implements PaneBackend {
     this.invalidateSnapshotCache();
   }
 
+  /** Every tmux write goes through here, so it doubles as the activity signal that resets observer idle backoff. */
   private invalidateSnapshotCache(): void {
     this.snapshotGeneration++;
     this.snapshotCache = null;
     this.snapshotInFlight = null;
+    for (const listener of this.activityListeners) listener();
   }
+
+  private onActivity = (listener: () => void): (() => void) => {
+    this.activityListeners.add(listener);
+    return () => { this.activityListeners.delete(listener); };
+  };
 
   private freshSnapshotCache(): TmuxCachedSnapshot | null {
     if (this.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
@@ -484,6 +492,7 @@ export class TmuxClient implements PaneBackend {
         createTmuxObserver(this, {
           signal: upstreamSignal,
           pollMs,
+          onActivity: this.onActivity,
         }),
       { signal: this.effectiveSignal(options.signal) },
     );
