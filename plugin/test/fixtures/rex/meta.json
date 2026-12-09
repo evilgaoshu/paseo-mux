@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 1,
+  "recordedBy": "plugin/scripts/record-rex-fixtures.mjs",
+  "recordedAt": "2026-12-09T01:44:58.650Z",
+  "platform": "darwin-arm64",
+  "mode": "full",
+  "rexVersion": "1.0.1",
+  "rexVersionFlag": "rex 1.0.1",
+  "stdinSupported": true,
+  "stdinLargeSupported": true,
+  "stdinProbeDetail": "supported: small (119 B) and large (107624 B) stdin JSON accepted by `api call ... -`",
+  "sendKeyDashSeparatorSupported": true,
+  "fixtures": [
+    {
+      "id": "version-flag",
+      "file": "cases/version-flag.json",
+      "category": "probe",
+      "mutating": false,
+      "exitCode": 2
+    },
+    {
+      "id": "version-text",
+      "file": "cases/version-text.json",
+      "category": "probe",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "version-json",
+      "file": "cases/version-json.json",
+      "category": "probe",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "server-status",
+      "file": "cases/server-status.json",
+      "category": "probe",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "hosts-list",
+      "file": "cases/hosts-list.json",
+      "category": "discovery",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "error-missing-session",
+      "file": "cases/error-missing-session.json",
+      "category": "error",
+      "mutating": false,
+      "exitCode": 3
+    },
+    {
+      "id": "workspace-create",
+      "file": "cases/workspace-create.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "session-ls",
+      "file": "cases/session-ls.json",
+      "category": "discovery",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "window-ls",
+      "file": "cases/window-ls.json",
+      "category": "discovery",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-ls",
+      "file": "cases/block-ls.json",
+      "category": "discovery",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-call-process",
+      "file": "cases/block-call-process.json",
+      "category": "inspect",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-call-pwd",
+      "file": "cases/block-call-pwd.json",
+      "category": "inspect",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-call-title",
+      "file": "cases/block-call-title.json",
+      "category": "inspect",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-call-program-status",
+      "file": "cases/block-call-program-status.json",
+      "category": "inspect",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-call-program-resume-records",
+      "file": "cases/block-call-program-resume-records.json",
+      "category": "inspect",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "send-text-stdin",
+      "file": "cases/send-text-stdin.json",
+      "category": "input",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "send-key-enter",
+      "file": "cases/send-key-enter.json",
+      "category": "input",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "send-key-mapped",
+      "file": "cases/send-key-mapped.json",
+      "category": "input",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "send-key-dash-separator",
+      "file": "cases/send-key-dash-separator.json",
+      "category": "input",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "api-call-block-event-argv",
+      "file": "cases/api-call-block-event-argv.json",
+      "category": "api",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "api-call-block-event-stdin-probe",
+      "file": "cases/api-call-block-event-stdin-probe.json",
+      "category": "api",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "api-call-block-event-stdin-large",
+      "file": "cases/api-call-block-event-stdin-large.json",
+      "category": "api",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "capture-text",
+      "file": "cases/capture-text.json",
+      "category": "capture",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "capture-vt",
+      "file": "cases/capture-vt.json",
+      "category": "capture",
+      "mutating": false,
+      "exitCode": 0
+    },
+    {
+      "id": "block-focus",
+      "file": "cases/block-focus.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "tab-create",
+      "file": "cases/tab-create.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "run-command",
+      "file": "cases/run-command.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "events-stream",
+      "file": "cases/events-stream.json",
+      "category": "events",
+      "mutating": true,
+      "exitCode": null
+    },
+    {
+      "id": "error-missing-block",
+      "file": "cases/error-missing-block.json",
+      "category": "error",
+      "mutating": false,
+      "exitCode": 3
+    },
+    {
+      "id": "error-unknown-api-method",
+      "file": "cases/error-unknown-api-method.json",
+      "category": "error",
+      "mutating": false,
+      "exitCode": 3
+    },
+    {
+      "id": "block-close",
+      "file": "cases/block-close.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "window-close",
+      "file": "cases/window-close.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    },
+    {
+      "id": "workspace-close",
+      "file": "cases/workspace-close.json",
+      "category": "lifecycle",
+      "mutating": true,
+      "exitCode": 0
+    }
+  ]
+}

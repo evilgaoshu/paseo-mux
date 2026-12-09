@@ -207,11 +207,11 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     if (!text) return { type: "ok" };
     if (bracketed) {
       await this.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
-      this.invalidateSnapshotCache();
-      return { type: "ok" };
+    } else {
+      // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
+      // deliver literal UTF-8 bytes without pressing Enter over the framed `terminal.attach` channel.
+      await this.sendFramedInput(addr, Buffer.from(text, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     }
-    const keys = [...text].map((ch) => (ch === " " ? "space" : ch === "\n" ? "enter" : ch));
-    await this.rpcCall("terminal.keys", { terminal: addr, keys }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     this.invalidateSnapshotCache();
     return { type: "ok" };
   }

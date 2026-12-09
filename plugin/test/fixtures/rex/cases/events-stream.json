@@ -1,0 +1,74 @@
+{
+  "id": "events-stream",
+  "category": "events",
+  "mutating": true,
+  "description": "Push NDJSON event stream used by createRexObserver (`rex --autostart=false events --all --json`)",
+  "argv": [
+    "--autostart=false",
+    "events",
+    "--all",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": null,
+  "signal": "SIGTERM",
+  "stdout": "{\"type\":\"session_event\",\"payload\":{\"session_id\":\"session:fixture-s1\",\"event\":{\"type\":\"block_event\",\"payload\":{\"block_id\":\"block:fixture-b3\",\"creator_name\":\"com.superlogical.terminal\",\"name\":\"child_exited\",\"payload\":{\"exit_code\":0}}}}}\n{\"type\":\"session_event\",\"payload\":{\"session_id\":\"session:fixture-s1\",\"event\":{\"type\":\"block_event\",\"payload\":{\"block_id\":\"block:fixture-b2\",\"creator_name\":\"com.superlogical.terminal\",\"name\":\"process_changed\",\"payload\":{\"generation\":2,\"foreground\":{\"pid\":10005,\"user_id\":1000,\"user\":\"<USER>\",\"name\":\"zsh\",\"path\":\"/bin/zsh\",\"invoked_path\":\"/bin/zsh\",\"argv0\":\"-zsh\",\"cwd\":\"<TMP_CWD>\"},\"ancestors\":[{\"pid\":10006,\"user_id\":0,\"user\":\"root\",\"name\":\"login\",\"path\":\"/usr/bin/login\"}]}}}}}\n",
+  "stderr": "Error: interrupted\n",
+  "parsed": [
+    {
+      "type": "session_event",
+      "payload": {
+        "session_id": "session:fixture-s1",
+        "event": {
+          "type": "block_event",
+          "payload": {
+            "block_id": "block:fixture-b3",
+            "creator_name": "com.superlogical.terminal",
+            "name": "child_exited",
+            "payload": {
+              "exit_code": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "session_event",
+      "payload": {
+        "session_id": "session:fixture-s1",
+        "event": {
+          "type": "block_event",
+          "payload": {
+            "block_id": "block:fixture-b2",
+            "creator_name": "com.superlogical.terminal",
+            "name": "process_changed",
+            "payload": {
+              "generation": 2,
+              "foreground": {
+                "pid": 10005,
+                "user_id": 1000,
+                "user": "<USER>",
+                "name": "zsh",
+                "path": "/bin/zsh",
+                "invoked_path": "/bin/zsh",
+                "argv0": "-zsh",
+                "cwd": "<TMP_CWD>"
+              },
+              "ancestors": [
+                {
+                  "pid": 10006,
+                  "user_id": 0,
+                  "user": "root",
+                  "name": "login",
+                  "path": "/usr/bin/login"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

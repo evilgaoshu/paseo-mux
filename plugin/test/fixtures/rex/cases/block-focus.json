@@ -1,0 +1,22 @@
+{
+  "id": "block-focus",
+  "category": "lifecycle",
+  "mutating": true,
+  "description": "Focus block in attached GUI client (`rex --autostart=false block focus -s <session> <block>`)",
+  "argv": [
+    "--autostart=false",
+    "block",
+    "focus",
+    "-s",
+    "session:fixture-s1",
+    "block:fixture-b1"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "",
+  "stderr": "",
+  "parsed": null
+}

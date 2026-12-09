@@ -1,0 +1,22 @@
+{
+  "id": "window-close",
+  "category": "lifecycle",
+  "mutating": true,
+  "description": "Close window (`rex --autostart=false window close -s <session> <window>`)",
+  "argv": [
+    "--autostart=false",
+    "window",
+    "close",
+    "-s",
+    "session:fixture-s1",
+    "window:fixture-w2"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "",
+  "stderr": "",
+  "parsed": null
+}

@@ -1,0 +1,32 @@
+{
+  "id": "tab-create",
+  "category": "lifecycle",
+  "mutating": true,
+  "description": "Create window/tab (`rex --autostart=false window new -s <session> ... --focus=false --json`)",
+  "argv": [
+    "--autostart=false",
+    "window",
+    "new",
+    "-s",
+    "session:fixture-s1",
+    "pmx-fixture-tab",
+    "--cwd",
+    "<TMP_CWD>",
+    "--focus=false",
+    "--json"
+  ],
+  "stdinBytes": 0,
+  "stdinPreview": null,
+  "stdinSha256": null,
+  "exitCode": 0,
+  "signal": null,
+  "stdout": "{\n  \"window_id\": \"window:fixture-w2\",\n  \"block_ids\": [\n    \"block:fixture-b2\"\n  ],\n  \"revision\": 2\n}\n",
+  "stderr": "",
+  "parsed": {
+    "window_id": "window:fixture-w2",
+    "block_ids": [
+      "block:fixture-b2"
+    ],
+    "revision": 2
+  }
+}
