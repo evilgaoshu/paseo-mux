@@ -9,7 +9,7 @@ import {
   removeClaudeStatusLineConfig,
   resolveDir,
   tryRmdirIfEmpty,
-} from "../shared/uninstall-cleanup-core.mjs";
+} from "./uninstall-cleanup-core.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
