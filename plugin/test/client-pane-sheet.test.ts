@@ -235,6 +235,11 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     (restartOptions!.onError as (err: unknown) => void)(new Error("A restart is already in progress for this agent."));
     expect(mockToast.error).toHaveBeenCalledOnce();
     expect(mockToast.error).toHaveBeenCalledWith("A restart is already in progress for this agent.");
+
+    // The failed mutation's error is not repeated inline in the sheet.
+    mockRestartMutation.error = new Error("A restart is already in progress for this agent.");
+    const failedTree = await renderPaneSheet({ item });
+    expect(collectElements(failedTree, (el) => el.type === ErrorText && el.props?.error != null)).toEqual([]);
   });
 
   it("blocks restart re-entry across sheet close/reopen when useIsMutating reports an in-flight restart", async () => {

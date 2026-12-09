@@ -201,27 +201,41 @@ export abstract class RexSnapshotLayer extends RexClientCore {
       }
     }
 
-    let promise = this.hostInFlight.get(key);
-    if (!promise) {
-      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
-      const generation = this.generationOf(key);
-      const created = this.fetchHostSnapshot(null, { signal: this.disposeController.signal })
-        .then((snap) => {
-          if (!this.disposed && this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
-            this.hostSnapshots.set(key, snap);
-          }
-          return snap;
-        })
-        .finally(() => {
-          if (this.hostInFlight.get(key) === created) {
-            this.hostInFlight.delete(key);
-          }
-        });
-      this.hostInFlight.set(key, created);
-      void created.catch(() => undefined);
-      promise = created;
+    return raceAbort(this.hostInFlight.get(key) ?? this.startLocalHostFetch(), effective);
+  }
+
+  /**
+   * Live local snapshot for the push observer: always a new fetch (an in-flight one may predate the event being
+   * handled), but published as the shared in-flight fetch and written to the TTL cache, so overview polls that
+   * arrive meanwhile reuse it instead of running their own `rex` scan.
+   */
+  protected fetchLocalSnapshotLive(options: RequestOptions): Promise<HostSnapshot> {
+    const effective = this.effectiveSignal(options.signal);
+    if (effective.aborted) {
+      return Promise.reject(new BackendError("aborted", "rex request aborted"));
     }
-    return raceAbort(promise, effective);
+    return raceAbort(this.startLocalHostFetch(), effective);
+  }
+
+  /** Shared local fetch without a caller-specific signal, so one caller aborting cannot cancel another. */
+  private startLocalHostFetch(): Promise<HostSnapshot> {
+    const key = "";
+    const generation = this.generationOf(key);
+    const created: Promise<HostSnapshot> = this.fetchHostSnapshot(null, { signal: this.disposeController.signal })
+      .then((snap) => {
+        if (!this.disposed && this.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
+          this.hostSnapshots.set(key, snap);
+        }
+        return snap;
+      })
+      .finally(() => {
+        if (this.hostInFlight.get(key) === created) {
+          this.hostInFlight.delete(key);
+        }
+      });
+    this.hostInFlight.set(key, created);
+    void created.catch(() => undefined);
+    return created;
   }
 
   protected async fetchHostSnapshot(

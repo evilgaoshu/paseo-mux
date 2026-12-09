@@ -756,11 +756,16 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const readUsageGuard = (): Promise<PaseoUsageGuard> =>
     deps.paseoUsageGuard ? deps.paseoUsageGuard() : checkPaseoUsageGuard(hostContext());
 
-  const readCliVersions = async (rexBin?: string): Promise<CliVersions | undefined> => {
+  const readCliVersions = async (
+    rexBin: string | undefined,
+    enabled: (adapterId: string) => boolean,
+  ): Promise<CliVersions | undefined> => {
     try {
       if (deps.cliVersions) return await deps.cliVersions();
+      // Disabled adapters are left out entirely: turning one off in Settings means we never spawn its binary.
       const agents = deps.harnesses
-        .filter((adapter): adapter is HarnessAdapter & { cliVersion: NonNullable<HarnessAdapter["cliVersion"]> } => Boolean(adapter.cliVersion))
+        .filter((adapter): adapter is HarnessAdapter & { cliVersion: NonNullable<HarnessAdapter["cliVersion"]> } =>
+          Boolean(adapter.cliVersion) && enabled(adapter.id))
         .map((adapter) => ({
           id: adapter.id,
           command: adapter.cliVersion.command,
@@ -966,7 +971,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
     const { piEnabled, backendMode, rexBin, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
-    const cliVersionsPromise = readCliVersions(rexBin);
+    const cliVersionsPromise = readCliVersions(rexBin, enabled);
     const [{ companion, companions }, paseoUsageGuard] = await Promise.all([readCompanions(), readUsageGuard()]);
     let backend: DiagnosticsInput["backend"] = { connected: false, version: null, error: null };
     let backends: BackendsHealth | undefined;
