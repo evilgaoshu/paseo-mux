@@ -2,8 +2,9 @@ import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodePluginPersistence, muxChats } from "../server/rpc.js";
+import { RestartError } from "../server/restart.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
@@ -241,6 +242,99 @@ it("restarts through the injected routine and refuses an agent that is gone", as
   const { call } = setup({ restart: async (_deps, adapter) => { expect(adapter.id).toBe("pi"); return { pid: 99 }; } });
   expect(await call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 99 });
   await expect(call(muxAgentRestartRpc, { terminalId: "t-gone", paneId: "p9" }, list([]))).rejects.toThrow(/no longer running/);
+});
+
+describe("mux.agent.restart in-flight guard", () => {
+  it("rejects a concurrent restart for the same terminalId while the first is in async pre-checks or restarting", async () => {
+    seed();
+    let releaseSettings!: () => void;
+    let releaseRestart!: () => void;
+    let settingsBlocked = true;
+    const readSettings = vi.fn(async () => {
+      if (settingsBlocked) {
+        await new Promise<void>((resolve) => { releaseSettings = resolve; });
+      }
+      return { piEnabled: true };
+    });
+    const restart = vi.fn(async () => {
+      await new Promise<void>((resolve) => { releaseRestart = resolve; });
+      return { pid: 101 };
+    });
+    const { call } = setup({ readSettings, restart });
+
+    const first = call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]));
+    await vi.waitFor(() => expect(readSettings).toHaveBeenCalledTimes(1));
+
+    // Second call while first is still blocked in async pre-checks (before deps.restart)
+    const duringPrecheck = call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]));
+    await expect(duringPrecheck).rejects.toBeInstanceOf(RestartError);
+    await expect(duringPrecheck).rejects.toThrow(/already in progress/);
+    expect(readSettings).toHaveBeenCalledTimes(1);
+    expect(restart).toHaveBeenCalledTimes(0);
+
+    // Advance first call into deps.restart
+    settingsBlocked = false;
+    releaseSettings();
+    await vi.waitFor(() => expect(restart).toHaveBeenCalledTimes(1));
+
+    // Third call while first is blocked inside deps.restart
+    const duringRestart = call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]));
+    await expect(duringRestart).rejects.toBeInstanceOf(RestartError);
+    await expect(duringRestart).rejects.toThrow(/already in progress/);
+    expect(restart).toHaveBeenCalledTimes(1);
+
+    releaseRestart();
+    expect(await first).toEqual({ pid: 101 });
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows concurrent restarts for different terminalIds", async () => {
+    seed();
+    fake.reply("agent.list", {
+      type: "agent_list",
+      agents: [agent("p1", "tab1", "pi", "paseo-1"), agent("p2", "tab2", "pi", "paseo-2")],
+    });
+    const releases = new Map<string, () => void>();
+    const started: string[] = [];
+    const { call } = setup({
+      restart: async (_deps, _adapter, target) => {
+        started.push(target.terminalId);
+        await new Promise<void>((resolve) => { releases.set(target.terminalId, resolve); });
+        return { pid: target.terminalId === "t-p1" ? 11 : 22 };
+      },
+    });
+
+    const first = call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]));
+    const second = call(muxAgentRestartRpc, { terminalId: "t-p2", paneId: "p2" }, list([]));
+    await vi.waitFor(() => expect(started.sort()).toEqual(["t-p1", "t-p2"]));
+
+    releases.get("t-p2")!();
+    releases.get("t-p1")!();
+    expect(await Promise.all([first, second])).toEqual([{ pid: 11 }, { pid: 22 }]);
+  });
+
+  it("releases the lock after both success and failure so subsequent restarts succeed", async () => {
+    seed();
+    let attempt = 0;
+    const { call } = setup({
+      restart: async () => {
+        attempt++;
+        if (attempt === 2) throw new RestartError("simulated restart failure");
+        return { pid: 200 + attempt };
+      },
+    });
+
+    // 1. Success -> lock released
+    expect(await call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 201 });
+    // 2. Failure in deps.restart -> lock released
+    await expect(call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).rejects.toThrow("simulated restart failure");
+    // 3. Failure in pre-check (chat list unavailable) -> lock released
+    await expect(
+      call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, { agents: { list: async () => { throw new Error("offline"); } } }),
+    ).rejects.toThrow(/chat list is unavailable/);
+    // 4. Subsequent restart succeeds
+    expect(await call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 203 });
+  });
 });
 
 // --- F3 routing + F4 duplicates -----------------------------------------------------------------------------

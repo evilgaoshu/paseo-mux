@@ -217,23 +217,40 @@ describe("overview polling interval & background pause", () => {
     expect(isForegroundState("unknown", "visible")).toBe(true);
     expect(isForegroundState("extension", undefined)).toBe(true);
 
-    expect(overviewQueryOptions(true)).toEqual({
+    const fg = overviewQueryOptions(true);
+    expect(fg).toMatchObject({
       queryKey: OVERVIEW_QUERY_KEY,
       enabled: true,
-      refetchInterval: OVERVIEW_REFETCH_MS,
+      retry: 1,
       refetchIntervalInBackground: false,
       staleTime: OVERVIEW_STALE_MS,
     });
-    expect(overviewQueryOptions(false)).toEqual({
+    expect(typeof fg.retryDelay).toBe("function");
+    const retryDelay = fg.retryDelay as (attempt: number) => number;
+    expect(retryDelay(0)).toBe(1_000);
+    expect(retryDelay(1)).toBe(2_000);
+    expect(retryDelay(2)).toBe(4_000);
+    expect(retryDelay(5)).toBe(30_000);
+
+    expect(typeof fg.refetchInterval).toBe("function");
+    const refetchInterval = fg.refetchInterval as (query: { state: { status: string } }) => number | false;
+    expect(refetchInterval({ state: { status: "success" } })).toBe(OVERVIEW_REFETCH_MS);
+    expect(refetchInterval({ state: { status: "pending" } })).toBe(OVERVIEW_REFETCH_MS);
+    expect(refetchInterval({ state: { status: "error" } })).toBe(false);
+
+    const bg = overviewQueryOptions(false);
+    expect(bg).toMatchObject({
       queryKey: OVERVIEW_QUERY_KEY,
       enabled: false,
+      retry: 1,
       refetchInterval: false,
       refetchIntervalInBackground: false,
       staleTime: OVERVIEW_STALE_MS,
     });
+    expect(bg.retryDelay).toBe(fg.retryDelay);
   });
 
-  it("pauses useOverview polling on AppState background and document hidden, and resumes in foreground", async () => {
+  it("pauses useOverview polling on AppState background, document hidden, and query error, and resumes in foreground", async () => {
     const visibilityListeners = new Set<() => void>();
     const fakeDocument = {
       visibilityState: "visible",
@@ -244,15 +261,19 @@ describe("overview polling interval & background pause", () => {
 
     const { useOverview } = await loadHooks();
 
-    // Foreground mount -> enabled and polling at OVERVIEW_REFETCH_MS
+    // Foreground mount -> enabled and polling at OVERVIEW_REFETCH_MS unless the last fetch errored
     renderHook(() => useOverview());
     expect(lastUseQueryOptions).toMatchObject({
       queryKey: OVERVIEW_QUERY_KEY,
       enabled: true,
-      refetchInterval: OVERVIEW_REFETCH_MS,
+      retry: 1,
       refetchIntervalInBackground: false,
       staleTime: OVERVIEW_STALE_MS,
     });
+    expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+    const fgInterval = lastUseQueryOptions?.refetchInterval as (query: { state: { status: string } }) => number | false;
+    expect(fgInterval({ state: { status: "success" } })).toBe(OVERVIEW_REFETCH_MS);
+    expect(fgInterval({ state: { status: "error" } })).toBe(false);
     expect(appStateListeners.size).toBe(1);
     expect(visibilityListeners.size).toBe(1);
 
@@ -266,7 +287,9 @@ describe("overview polling interval & background pause", () => {
     appStateMock.currentState = "active";
     for (const listener of appStateListeners) listener("active");
     renderHook(() => useOverview());
-    expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: OVERVIEW_REFETCH_MS });
+    expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+    const resumedInterval = lastUseQueryOptions!.refetchInterval as (q: { state: { status: string } }) => number | false;
+    expect(resumedInterval({ state: { status: "success" } })).toBe(OVERVIEW_REFETCH_MS);
 
     // Web page becomes hidden -> polling pauses even if AppState stays active
     fakeDocument.visibilityState = "hidden";
@@ -278,7 +301,9 @@ describe("overview polling interval & background pause", () => {
     fakeDocument.visibilityState = "visible";
     for (const listener of visibilityListeners) listener();
     renderHook(() => useOverview());
-    expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: OVERVIEW_REFETCH_MS });
+    expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+    const visibleInterval = lastUseQueryOptions!.refetchInterval as (q: { state: { status: string } }) => number | false;
+    expect(visibleInterval({ state: { status: "success" } })).toBe(OVERVIEW_REFETCH_MS);
 
     // Unmount cleans up both AppState and visibilitychange listeners
     resetHookRuntime();

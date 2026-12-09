@@ -196,6 +196,16 @@ describe("mux.chat.reconnect", () => {
         })),
       },
     };
+    const readSettings = vi.fn(async () => ({ piEnabled: true }));
+    const connect = vi.fn(async () => ({ version: "0.9.5" }));
+    const backendRequest = vi.fn(async (method: string) => {
+      if (method === "ping") return { type: "pong", version: "0.9.5", protocol: 1 };
+      if (method === "agent.list") return { type: "agent_list", agents: options.liveAgents };
+      if (method === "pane.list") return { type: "pane_list", panes: [] };
+      if (method === "tab.list") return { type: "tab_list", tabs: [] };
+      if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+      return {};
+    });
     const stop = registerSocketRpcs(
       {
         handle: ((contract: { name: string }, fn: (input: unknown, ctx: unknown) => Promise<unknown>) => {
@@ -204,16 +214,9 @@ describe("mux.chat.reconnect", () => {
       },
       {
         socketPath: "/tmp/mux-test.sock",
-        readSettings: async () => ({ piEnabled: true }),
-        connect: async () => ({ version: "0.9.5" }),
-        request: mockBackendRequest(async (method) => {
-          if (method === "ping") return { type: "pong", version: "0.9.5", protocol: 1 };
-          if (method === "agent.list") return { type: "agent_list", agents: options.liveAgents };
-          if (method === "pane.list") return { type: "pane_list", panes: [] };
-          if (method === "tab.list") return { type: "tab_list", tabs: [] };
-          if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
-          return {};
-        }),
+        readSettings,
+        connect,
+        request: mockBackendRequest(backendRequest),
         harnesses: [adapter],
         openSessions,
         now: options.now,
@@ -221,7 +224,7 @@ describe("mux.chat.reconnect", () => {
       },
     );
     const call = <T>(name: string, input: unknown) => handlers.get(name)!(input, { paseo }) as Promise<T>;
-    return { adapter, call, reloadCalls, openSessions, stop };
+    return { adapter, call, reloadCalls, openSessions, stop, spies: { readSettings, connect, backendRequest, listAgents: paseo.agents.list } };
   }
 
   function makePaseoEntry(id: string, adapter: ReturnType<typeof makeFakeAdapter>, agent: AgentInfo, overrides: Record<string, unknown> = {}) {
@@ -353,6 +356,104 @@ describe("mux.chat.reconnect", () => {
 
       await harness.call(muxOverviewRpc.name, {});
       await vi.waitFor(() => expect(harness.reloadCalls).toEqual(["chat-ov"]));
+    } finally {
+      harness.stop();
+    }
+  });
+
+  it("early-skips single agentId without backend or Paseo list work when active, in-flight, within cooldown, or stopped, and honors force: true", async () => {
+    const adapter = makeFakeAdapter(new FakeTranscript());
+    const liveActive = makeAgent({ terminal_id: "t-active", pane_id: "p-active", agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-active" } });
+    const liveTarget = makeAgent({ terminal_id: "t-target", pane_id: "p-target", agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-target" } });
+
+    let clock = 50_000;
+    let releaseReload!: () => void;
+    let blockReload = true;
+    const harness = setupRpcHarness({
+      liveAgents: [liveActive, liveTarget],
+      openAgentIds: ["chat-active"],
+      paseoEntries: [
+        makePaseoEntry("chat-active", adapter, liveActive),
+        makePaseoEntry("chat-target", adapter, liveTarget),
+      ],
+      now: () => clock,
+      reconnectCooldownMs: 20_000,
+      reloadImpl: async (id) => {
+        if (id === "chat-target" && blockReload) {
+          await new Promise<void>((resolve) => { releaseReload = resolve; });
+        }
+      },
+    });
+
+    const resetSpies = () => {
+      harness.spies.readSettings.mockClear();
+      harness.spies.connect.mockClear();
+      harness.spies.backendRequest.mockClear();
+      harness.spies.listAgents.mockClear();
+    };
+    const expectNoExpensiveWork = () => {
+      expect(harness.spies.readSettings).not.toHaveBeenCalled();
+      expect(harness.spies.connect).not.toHaveBeenCalled();
+      expect(harness.spies.backendRequest).not.toHaveBeenCalled();
+      expect(harness.spies.listAgents).not.toHaveBeenCalled();
+    };
+
+    try {
+      // 1. Active session -> early skip with zero settings/backend/list calls
+      resetSpies();
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-active" })).toEqual({
+        reconnected: [],
+        skipped: ["chat-active"],
+      });
+      expectNoExpensiveWork();
+
+      // 2. In-flight -> concurrent targeted call early-skips without settings/backend/list calls
+      const first = harness.call(muxChatReconnectRpc.name, { agentId: "chat-target" });
+      await vi.waitFor(() => expect(harness.reloadCalls).toEqual(["chat-target"]));
+      resetSpies();
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target" })).toEqual({
+        reconnected: [],
+        skipped: ["chat-target"],
+      });
+      expectNoExpensiveWork();
+      releaseReload();
+      expect(await first).toEqual({ reconnected: ["chat-target"], skipped: [] });
+
+      // 3. Within cooldown (force omitted and force: false) -> early skip without settings/backend/list calls
+      blockReload = false;
+      clock += 10_000;
+      resetSpies();
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target" })).toEqual({
+        reconnected: [],
+        skipped: ["chat-target"],
+      });
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target", force: false })).toEqual({
+        reconnected: [],
+        skipped: ["chat-target"],
+      });
+      expectNoExpensiveWork();
+
+      // 4. force: true during cooldown -> proceeds past early skip and reconnects
+      resetSpies();
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target", force: true })).toEqual({
+        reconnected: ["chat-target"],
+        skipped: [],
+      });
+      expect(harness.spies.readSettings).toHaveBeenCalledTimes(1);
+      expect(harness.spies.connect).toHaveBeenCalledTimes(1);
+      expect(harness.spies.backendRequest).toHaveBeenCalled();
+      expect(harness.spies.listAgents).toHaveBeenCalledTimes(1);
+      expect(harness.reloadCalls).toEqual(["chat-target", "chat-target"]);
+
+      // 5. Stopped -> early skip (even with force: true) without settings/backend/list calls
+      clock += 30_000;
+      harness.stop();
+      resetSpies();
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target", force: true })).toEqual({
+        reconnected: [],
+        skipped: ["chat-target"],
+      });
+      expectNoExpensiveWork();
     } finally {
       harness.stop();
     }
