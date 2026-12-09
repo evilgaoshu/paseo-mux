@@ -150,7 +150,8 @@ describe("TurnTracker", () => {
     expect(turnEvents(effects)).toEqual([
       { type: "turn", turnId: "t1", state: "started" },
       { type: "turn", turnId: "t1", state: "failed",
-        error: "Paseo could not confirm the prompt reached the agent; it was not resent. Check the terminal." },
+        error: "Paseo could not confirm the prompt reached the agent; it was not resent. Check the terminal.",
+        code: "delivery_uncertain" },
     ]);
     expect(promptResults(effects)).toEqual([{ type: "prompt_uncertain", clientMessageId: "m1", turnId: "t1" }]);
     expect(tracker.activeTurn).toBeNull();
@@ -212,7 +213,7 @@ describe("TurnTracker", () => {
     expect(effects).toEqual([
       { type: "prompt_uncertain", clientMessageId: "m1", turnId: "t1" },
       { type: "turn", turnId: "t1", state: "started" },
-      { type: "turn", turnId: "t1", state: "failed", error: "The bound agent is gone" },
+      { type: "turn", turnId: "t1", state: "failed", error: "The bound agent is gone", code: "delivery_uncertain" },
     ]);
     expect(promptResults(effects)).toHaveLength(1);
     expect(tracker.activeTurn).toBeNull();
@@ -779,7 +780,8 @@ describe("TurnTracker (status evidence)", () => {
     expect(turnEvents(effects)).toEqual([
       { type: "turn", turnId: "t1", state: "started" },
       { type: "turn", turnId: "t1", state: "failed",
-        error: "Paseo could not confirm the prompt reached the agent; it was not resent. Check the terminal." },
+        error: "Paseo could not confirm the prompt reached the agent; it was not resent. Check the terminal.",
+        code: "delivery_uncertain" },
     ]);
     expect(tracker.activeTurn).toBeNull();
   });

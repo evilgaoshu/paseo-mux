@@ -579,7 +579,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         expect.objectContaining({
           type: "session.prompt_result",
           clientMessageId: "img-toctou-1",
-          result: { type: "failed", error: { message: expect.stringMatching(/screen changed.*Enter was not sent/i) } },
+          result: { type: "failed", error: { message: expect.stringMatching(/screen changed.*Enter was not sent/i), code: "written_not_submitted" } },
         }),
       );
 
