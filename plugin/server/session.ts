@@ -64,6 +64,8 @@ export interface SessionDeps {
   metadataRetryBaseMs?: number;
   /** Tests: override settle delay after bracketed-paste image delivery (default 150ms / 120ms). */
   imagePasteSettleMs?: number;
+  /** Tests: override settle delay between pasting prompt text and verifying the screen before Enter (default 120ms). */
+  promptSettleMs?: number;
   /** Capabilities negotiated on the provider connection (gates optional Paseo 0.19+ events like `session.metrics`). */
   negotiatedCapabilities?: readonly string[];
   /** Tests: replaces the real timer between approval polls. Must resolve on abort. */

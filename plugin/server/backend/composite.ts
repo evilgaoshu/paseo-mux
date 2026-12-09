@@ -378,6 +378,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
             },
           }
         : {}),
+      ...(guardOptions?.markPromptSubmitted === true ? { mark_prompt_submitted: true } : {}),
     };
     const raw = await owner.request(
       "pane.guarded_send_keys",

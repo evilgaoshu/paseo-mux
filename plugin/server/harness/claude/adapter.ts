@@ -1,15 +1,14 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
-import { classifyPromptDelivery } from "../../prompt.js";
 import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
+import { createTuiPromptSupport } from "../tui-prompt.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import type {
   HarnessAdapter,
   HarnessHostContext,
-  PromptDelivery,
   TranscriptLocator,
   TranscriptReader,
   TranscriptSnapshot,
@@ -301,26 +300,7 @@ export const claudeAdapter: ClaudeAdapter = {
   },
   openTranscript: (locator) => openClaudeTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {
-    const expectation = {
-      terminalId: target.terminalId,
-      sessionRef: target.ref,
-      accepts: (kind: string | null | undefined) => kind === "claude",
-    };
-    try {
-      return classifyPromptDelivery(
-        await request(
-          "agent.prompt",
-          { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
-          { signal },
-        ),
-        undefined,
-        expectation,
-      );
-    } catch (error) {
-      return classifyPromptDelivery(undefined, error, expectation);
-    }
-  },
+  ...createTuiPromptSupport({ harness: "claude", label: "Claude Code", nativeKind: "claude" }),
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,
