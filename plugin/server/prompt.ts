@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
+import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { remoteHostOf } from "../shared/remote.js";
-import type { PromptDelivery, PromptDeliveryContext } from "./harness/types.js";
+import type { PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
+export type { PromptErrorCode } from "./harness/types.js";
 import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
@@ -17,6 +18,38 @@ import type { MuxHarnessSession } from "./session.js";
 const DEFINITE_PROMPT_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
+
+export type PromptResult = Extract<ProviderEvent, { type: "session.prompt_result" }>["result"];
+
+/** Maximum settled `clientMessageId` outcomes retained per session for idempotent deduplication (FIFO eviction). */
+export const MAX_PROMPT_RESULT_CACHE = 64;
+
+interface InFlightEntry {
+  readonly promise: Promise<PromptResult | null>;
+  resolve(result: PromptResult | null): void;
+  settled: boolean;
+}
+
+function dedupKey(clientMessageId: string | undefined | null): string | null {
+  if (typeof clientMessageId !== "string" || clientMessageId.trim().length === 0) return null;
+  return clientMessageId;
+}
+
+/**
+ * Cache every settled delivery outcome where bytes may have reached the terminal (`turn`, `steer`,
+ * and `failed` with `written_not_submitted` or `delivery_uncertain`). `{ type: "completed" }` is
+ * never emitted or cached directly; it is only synthesized on replay when a cached `turn`/`steer`
+ * refers to a turn that has already ended.
+ *
+ * Intentionally do NOT cache `failed` with `code: "not_written"`: nothing was written, so legitimate
+ * daemon retries using the same `clientMessageId` (e.g. `steer` → `auto` fallback or queued `handBack`
+ * retries after transient `busy`/`blocked`) must be allowed to proceed.
+ */
+function shouldCachePromptResult(result: PromptResult): boolean {
+  if (result.type === "turn" || result.type === "steer") return true;
+  return result.type === "failed" &&
+    (result.error.code === "written_not_submitted" || result.error.code === "delivery_uncertain");
+}
 
 function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
   return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
@@ -58,25 +91,171 @@ export function classifyPromptDelivery(result: unknown, error: unknown, expect: 
   return { type: "accepted" };
 }
 
+function formatImagesPastedFreezeMessage(reason: string): string {
+  const trimmed = reason.trim().replace(/\.+$/, "");
+  return trimmed
+    ? `Images were pasted into the terminal, but Enter was not sent: ${trimmed}. Submit or clear them in the terminal.`
+    : "Images were pasted into the terminal, but Enter was not sent. Submit or clear them in the terminal.";
+}
+
 export class PromptController {
   /** The submission being admitted/delivered; a Stop that arrives meanwhile waits for it (see `interrupt`). */
   private inFlight: Promise<void> | null = null;
+  private readonly maxResultCache: number;
+  private readonly results = new Map<string, PromptResult>();
+  private readonly inFlightById = new Map<string, InFlightEntry>();
+  /**
+   * Scoped formatter active ONLY while an in-flight delivery is inside a post-paste pre-Enter window
+   * (managed via `withWrittenNotSubmitted`'s `try / finally`).
+   */
+  private writtenNotSubmittedFormat: ((reason: string) => string) | null = null;
 
-  constructor(private readonly session: MuxHarnessSession) {}
+  constructor(private readonly session: MuxHarnessSession, options?: { maxResultCache?: number }) {
+    this.maxResultCache = Math.max(1, options?.maxResultCache ?? MAX_PROMPT_RESULT_CACHE);
+  }
+
+  /**
+   * Explicit delivery-safety classification and message for an in-flight `pending` reservation if
+   * `session.freeze()` fires `bindingLost` before delivery finishes.
+   */
+  pendingBindingLoss(description: string): { code: PromptErrorCode; pendingMessage?: string } {
+    if (this.writtenNotSubmittedFormat) {
+      return {
+        code: "written_not_submitted",
+        pendingMessage: this.writtenNotSubmittedFormat(description),
+      };
+    }
+    return { code: "delivery_uncertain" };
+  }
+
+  private async withWrittenNotSubmitted<T>(format: (reason: string) => string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.writtenNotSubmittedFormat;
+    this.writtenNotSubmittedFormat = format;
+    try {
+      return await fn();
+    } finally {
+      this.writtenNotSubmittedFormat = previous;
+    }
+  }
+
+  /**
+   * Project a cached/coalesced result for duplicate replay: if a recorded `turn`/`steer` refers to a turn
+   * that has already ended, return `{ type: "completed" }` so Paseo daemon does not hang waiting for a
+   * terminal `session.turn` event that will never fire again.
+   */
+  private replayResult(result: PromptResult): PromptResult {
+    if (
+      (result.type === "turn" || result.type === "steer") &&
+      this.session.state.tracker.activeTurn !== result.turnId
+    ) {
+      return { type: "completed" };
+    }
+    return result;
+  }
+
+  /** Single choke point for all session-level `session.prompt_result` emissions (recording, waiter wakeup, emit). */
+  emitResult(clientMessageId: string, result: PromptResult): void {
+    if (this.session.isAborted) return;
+    const key = dedupKey(clientMessageId);
+    if (key !== null) {
+      this.recordResult(key, result);
+      const inflight = this.inFlightById.get(key);
+      if (inflight) {
+        if (!inflight.settled) {
+          inflight.settled = true;
+          inflight.resolve(result);
+        }
+        this.inFlightById.delete(key);
+      }
+    }
+    this.session.emit({
+      type: "session.prompt_result",
+      sessionId: this.session.sessionId,
+      clientMessageId,
+      result,
+    });
+  }
+
+  private recordResult(key: string, result: PromptResult): void {
+    if (!shouldCachePromptResult(result)) return;
+    if (!this.results.has(key) && this.results.size >= this.maxResultCache) {
+      const oldest = this.results.keys().next().value;
+      if (oldest !== undefined) this.results.delete(oldest);
+    }
+    this.results.set(key, result);
+  }
+
+  /** Release cached results and wake any pending duplicate waiters when the session closes. */
+  close(): void {
+    for (const entry of this.inFlightById.values()) {
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.resolve(null);
+      }
+    }
+    this.inFlightById.clear();
+    this.results.clear();
+    this.inFlight = null;
+    this.writtenNotSubmittedFormat = null;
+  }
 
   async prompt(prompt: ProviderPrompt): Promise<void> {
-    const run = this.admit(prompt);
-    this.inFlight = run;
-    try { await run; }
-    finally { if (this.inFlight === run) this.inFlight = null; }
+    const session = this.session;
+    if (session.isAborted) return;
+    const key = dedupKey(prompt.clientMessageId);
+    if (key !== null) {
+      const cached = this.results.get(key);
+      if (cached !== undefined) {
+        session.emit({
+          type: "session.prompt_result",
+          sessionId: session.sessionId,
+          clientMessageId: prompt.clientMessageId,
+          result: this.replayResult(cached),
+        });
+        return;
+      }
+      const existing = this.inFlightById.get(key);
+      if (existing) {
+        const result = await existing.promise;
+        if (result !== null && !session.isAborted) {
+          session.emit({
+            type: "session.prompt_result",
+            sessionId: session.sessionId,
+            clientMessageId: prompt.clientMessageId,
+            result: this.replayResult(result),
+          });
+        }
+        return;
+      }
+    }
+    let entry: InFlightEntry | null = null;
+    if (key !== null) {
+      let resolve!: (result: PromptResult | null) => void;
+      const promise = new Promise<PromptResult | null>((r) => { resolve = r; });
+      entry = { promise, resolve, settled: false };
+      this.inFlightById.set(key, entry);
+    }
+    try {
+      await this.admit(prompt);
+    } finally {
+      if (key !== null && entry !== null) {
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.resolve(null);
+        }
+        if (this.inFlightById.get(key) === entry) {
+          this.inFlightById.delete(key);
+        }
+      }
+    }
   }
 
   private async admit(prompt: ProviderPrompt): Promise<void> {
     const session = this.session;
     const state = session.state;
     if (session.isAborted) return;
-    const fail = (message: string) => session.emit({ type: "session.prompt_result", sessionId: session.sessionId,
-      clientMessageId: prompt.clientMessageId, result: { type: "failed", error: { message } } });
+    const fail = (message: string, code: PromptErrorCode = "not_written") =>
+      this.emitResult(prompt.clientMessageId, { type: "failed", error: { message, code } });
     if (state.outcome !== "active") {
       return fail(session.adapter.binding === "pane"
           ? "This pane conversation is read-only. Open the current agent from the Mux screen to continue in a new chat."
@@ -129,10 +308,38 @@ export class PromptController {
       return fail("Local image and file attachments cannot be sent to a remote terminal pane");
     }
     const steerTurnId = isSteer ? state.tracker.activeTurn : null;
+    // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
+    // fast-fail rejections and duplicate dedup hits never clobber an active admission's `inFlight`.
+    const run = this.admitAndDeliver(prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments }, fail);
+    this.inFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.inFlight === run) this.inFlight = null;
+    }
+  }
+
+  private async admitAndDeliver(
+    prompt: ProviderPrompt,
+    parsed: {
+      isSteer: boolean;
+      steerTurnId: string | null;
+      imageParts: ImageAttachmentInput[];
+      uploadedPaths: string[];
+      rawText: string;
+      hasAttachments: boolean;
+    },
+    fail: (message: string, code?: PromptErrorCode) => void,
+  ): Promise<void> {
+    const session = this.session;
+    const state = session.state;
+    const { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments } = parsed;
     // This reservation is synchronous: no second request can pass while preflight awaits I/O.
     state.admitting = true;
     const generation = state.generation;
     let reserved = false;
+    let deliveryStarted = false;
+    let pastedCount = 0;
     try {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected) {
@@ -231,16 +438,6 @@ export class PromptController {
         (pasteMode === "bracketed-line" || pasteMode === "bracketed-each");
       const fallbackText = hasAttachments ? formatPromptWithAttachments(rawText, savedImagePaths, uploadedPaths) : rawText;
       let deliveredLabel = fallbackText;
-      if (!isSteer) {
-        state.pending = { clientMessageId: prompt.clientMessageId, text: fallbackText,
-          previousUserIds: baselineUserIds };
-        state.turnBaselineEndId = snapshot?.lastTurnEndId ?? null;
-        // No turn is active here (checked above): a `working` flag left by an earlier uncertain or cancelled delivery is stale.
-        state.workingSeen = false;
-        state.tracker.reservePending({ turnId: randomUUID(), clientMessageId: prompt.clientMessageId,
-          baseline: { stateChangeSeq: activeAgent.state_change_seq, completionSeq: activeAgent.completion_seq ?? null } });
-        reserved = true;
-      }
       const target = { pid: occupant.pid, ref, instanceId: occupant.instanceId,
         paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, agentKind: activeAgent.agent ?? null,
         pane: { paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, process: processInfo } };
@@ -251,21 +448,45 @@ export class PromptController {
         signal: session.signal,
         request: session.deps.request,
       };
-
       const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
-      let outcome: PromptDelivery;
+      // Run the pre-send input check BEFORE reserving a turn or setting `deliveryStarted`:
+      // nothing has been written yet, so a freeze, throw, or rejection here is strictly `not_written`
+      // and must never be cached as `delivery_uncertain`.
       const preCheck = wantsBracketedPaste && session.adapter.checkPromptInput
         ? await session.adapter.checkPromptInput(target, followUpText, ctx)
         : null;
-      if (!session.current(generation)) return;
+      if (!session.current(generation) || !state.connected || state.outcome !== "active") {
+        if (!session.isAborted) fail("The conversation changed before delivery; input was not sent", "not_written");
+        return;
+      }
       if (preCheck) {
-        outcome = preCheck;
-      } else if (wantsBracketedPaste) {
+        return fail(preCheck.message, "not_written");
+      }
+      if (isSteer) {
+        if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
+          return fail("The active turn ended before steering could be delivered", "not_written");
+        }
+      } else {
+        if (state.tracker.activeTurn) {
+          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written");
+        }
+        state.pending = { clientMessageId: prompt.clientMessageId, text: fallbackText,
+          previousUserIds: baselineUserIds };
+        state.turnBaselineEndId = snapshot?.lastTurnEndId ?? null;
+        // No turn is active here (checked above): a `working` flag left by an earlier uncertain or cancelled delivery is stale.
+        state.workingSeen = false;
+        state.tracker.reservePending({ turnId: randomUUID(), clientMessageId: prompt.clientMessageId,
+          baseline: { stateChangeSeq: activeAgent.state_change_seq, completionSeq: activeAgent.completion_seq ?? null } });
+        reserved = true;
+      }
+
+      let outcome: PromptDelivery;
+      deliveryStarted = true;
+      if (wantsBracketedPaste) {
         const useSingleLine = pasteMode === "bracketed-line" && savedImagePaths.every((p) => !/\s/.test(p));
         const payloads = useSingleLine ? [savedImagePaths.join(" ")] : savedImagePaths;
         const settleMs =
           session.deps.imagePasteSettleMs ?? (useSingleLine ? BRACKETED_LINE_SETTLE_MS : BRACKETED_EACH_SETTLE_MS);
-        let pastedCount = 0;
         let pasteError: unknown = null;
         for (const payload of payloads) {
           try {
@@ -308,33 +529,42 @@ export class PromptController {
             // Capture the visible screen BEFORE re-verifying: the guarded Enter below is then rejected if the
             // screen changed at any point between this capture and the write, including while the checks ran
             // (e.g. an approval dialog appearing after the status read).
-            let expectedScreenHash: string | null = null;
-            let screenReadError: string | null = null;
-            try {
-              const rawRead = await session.deps.request(
-                "pane.read",
-                { pane_id: activeAgent.pane_id, source: "visible", strip_ansi: true },
-                { signal: session.signal },
-              );
-              const parsedRead = PaneReadResultSchema.safeParse(rawRead);
-              if (!parsedRead.success) {
-                screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
-              } else {
-                expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
+            // Images are already pasted into the input box; any failure or freeze before `pane.guarded_send_keys`
+            // is strictly `written_not_submitted`.
+            const preEnter = await this.withWrittenNotSubmitted(formatImagesPastedFreezeMessage, async () => {
+              let expectedScreenHash: string | null = null;
+              let screenReadError: string | null = null;
+              try {
+                const rawRead = await session.deps.request(
+                  "pane.read",
+                  { pane_id: activeAgent.pane_id, source: "visible", strip_ansi: true },
+                  { signal: session.signal },
+                );
+                const parsedRead = PaneReadResultSchema.safeParse(rawRead);
+                if (!parsedRead.success) {
+                  screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
+                } else {
+                  expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
+                }
+              } catch (error) {
+                screenReadError = `Could not verify the terminal screen before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
               }
-            } catch (error) {
-              screenReadError = `Could not verify the terminal screen before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
-            }
-            let preEnterError: string | null = null;
-            let preEnterAgent: Awaited<ReturnType<typeof session.validateAgent>> = null;
-            try {
-              preEnterAgent = await session.validateAgent();
-            } catch (error) {
-              preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
-            }
+              let preEnterError: string | null = null;
+              let preEnterAgent: Awaited<ReturnType<typeof session.validateAgent>> = null;
+              try {
+                preEnterAgent = await session.validateAgent();
+              } catch (error) {
+                preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
+              }
+              return { expectedScreenHash, screenReadError, preEnterError, preEnterAgent };
+            });
+            const { expectedScreenHash, screenReadError, preEnterError, preEnterAgent } = preEnter;
             if (!session.current(generation)) {
               if (isSteer && !session.isAborted) {
-                fail("The bound native agent became unavailable after images were pasted; Enter was not sent");
+                fail(
+                  formatImagesPastedFreezeMessage("the bound native agent became unavailable"),
+                  "written_not_submitted",
+                );
               }
               return;
             }
@@ -430,7 +660,26 @@ export class PromptController {
         outcome = await session.adapter.submitPrompt(target, fallbackText, ctx);
       }
       if (isSteer) {
-        if (!session.current(generation)) return;
+        if (!session.current(generation)) {
+          if (!session.isAborted) {
+            if (outcome.type === "rejected" && pastedCount === 0) {
+              fail(outcome.message, "not_written");
+            } else if (outcome.type === "written_not_submitted" || (outcome.type === "rejected" && pastedCount > 0)) {
+              const message = outcome.type === "rejected"
+                ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
+                : outcome.message;
+              fail(message, "written_not_submitted");
+            } else {
+              fail(
+                outcome.type === "uncertain"
+                  ? `Steer delivery could not be confirmed: ${outcome.message}`
+                  : "The conversation changed while steering was being delivered",
+                "delivery_uncertain",
+              );
+            }
+          }
+          return;
+        }
         if (outcome.type === "accepted") {
           state.pendingSteers.push({
             clientMessageId: prompt.clientMessageId,
@@ -438,19 +687,16 @@ export class PromptController {
             previousUserIds: baselineUserIds,
           });
           if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
-          session.emit({
-            type: "session.prompt_result",
-            sessionId: session.sessionId,
-            clientMessageId: prompt.clientMessageId,
-            result: { type: "steer", turnId: steerTurnId! },
-          });
+          this.emitResult(prompt.clientMessageId, { type: "steer", turnId: steerTurnId! });
           void session.live.reconcile();
+        } else if (outcome.type === "uncertain") {
+          fail(`Steer delivery could not be confirmed: ${outcome.message}`, "delivery_uncertain");
         } else {
-          fail(
-            outcome.type === "uncertain"
-              ? `Steer delivery could not be confirmed: ${outcome.message}`
-              : outcome.message,
-          );
+          const postPaste = outcome.type === "written_not_submitted" || pastedCount > 0;
+          const message = outcome.type === "rejected" && pastedCount > 0
+            ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
+            : outcome.message;
+          fail(message, postPaste ? "written_not_submitted" : "not_written");
         }
         return;
       }
@@ -459,7 +705,12 @@ export class PromptController {
         // A definite rejection or unsubmitted paste starts no terminal turn here: the tracker cannot see the
         // stale-`working` echo guard, so the reconcile below lets the backend's real status decide whether the
         // pane is busy with someone else's work.
-        state.tracker.rejectPending(outcome.message, { startTerminalTurn: false });
+        const postPaste = outcome.type === "written_not_submitted" || pastedCount > 0;
+        const code: PromptErrorCode = postPaste ? "written_not_submitted" : "not_written";
+        const message = outcome.type === "rejected" && pastedCount > 0
+          ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
+          : outcome.message;
+        state.tracker.rejectPending(message, { startTerminalTurn: false, code });
         state.workingSeen = false;
         state.pending = null;
         await session.live.reconcile();
@@ -470,8 +721,9 @@ export class PromptController {
       }
     } catch (error) {
       if (session.isAborted) return;
-      if (reserved) state.tracker.pendingUncertain(error instanceof Error ? error.message : String(error));
-      else fail(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      if (reserved) state.tracker.pendingUncertain(message);
+      else fail(message, deliveryStarted ? "delivery_uncertain" : "not_written");
     } finally {
       state.admitting = false;
     }

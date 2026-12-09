@@ -523,7 +523,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       expect.objectContaining({
         type: "session.prompt_result",
         clientMessageId: "img-guard",
-        result: { type: "failed", error: { message: expect.stringMatching(/approval.*Enter was not sent/i) } },
+        result: { type: "failed", error: { message: expect.stringMatching(/approval.*Enter was not sent/i), code: "written_not_submitted" } },
       }),
     );
 
@@ -538,7 +538,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       expect.objectContaining({
         type: "session.prompt_result",
         clientMessageId: "img-guard",
-        result: { type: "failed", error: { message: expect.any(String) } },
+        result: { type: "failed", error: { message: expect.any(String), code: "written_not_submitted" } },
       }),
     );
 
@@ -552,7 +552,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       expect.objectContaining({
         type: "session.prompt_result",
         clientMessageId: "img-guard",
-        result: { type: "failed", error: { message: expect.stringMatching(/busy.*Enter was not sent/i) } },
+        result: { type: "failed", error: { message: expect.stringMatching(/busy.*Enter was not sent/i), code: "written_not_submitted" } },
       }),
     );
 
@@ -566,7 +566,7 @@ describe("native two-step bracketed-paste image delivery", () => {
       expect.objectContaining({
         type: "session.prompt_result",
         clientMessageId: "img-guard",
-        result: { type: "failed", error: { message: expect.stringMatching(/re-verify.*Enter was not sent/i) } },
+        result: { type: "failed", error: { message: expect.stringMatching(/re-verify.*Enter was not sent/i), code: "written_not_submitted" } },
       }),
     );
 
@@ -623,7 +623,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         expect.objectContaining({
           type: "session.prompt_result",
           clientMessageId: "post-save-blocked",
-          result: { type: "failed", error: { message: expect.stringMatching(/Waiting for approval/i) } },
+          result: { type: "failed", error: { message: expect.stringMatching(/Waiting for approval/i), code: "not_written" } },
         }),
       );
     } finally {
@@ -692,7 +692,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         expect.objectContaining({
           type: "session.prompt_result",
           clientMessageId: "img-toctou",
-          result: { type: "failed", error: { message: expect.stringMatching(/screen changed.*Enter was not sent/i) } },
+          result: { type: "failed", error: { message: expect.stringMatching(/screen changed.*Enter was not sent/i), code: "written_not_submitted" } },
         }),
       );
     } finally {
@@ -756,14 +756,14 @@ describe("native two-step bracketed-paste image delivery", () => {
           expect.objectContaining({
             type: "session.prompt_result",
             clientMessageId: "remote-img",
-            result: { type: "failed", error: { message: expect.stringMatching(/remote terminal pane/i) } },
+            result: { type: "failed", error: { message: expect.stringMatching(/remote terminal pane/i), code: "not_written" } },
           }),
         );
         expect(events).toContainEqual(
           expect.objectContaining({
             type: "session.prompt_result",
             clientMessageId: "remote-file",
-            result: { type: "failed", error: { message: expect.stringMatching(/remote terminal pane/i) } },
+            result: { type: "failed", error: { message: expect.stringMatching(/remote terminal pane/i), code: "not_written" } },
           }),
         );
         // No local attachment files were written to disk.

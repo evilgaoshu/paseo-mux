@@ -39,6 +39,7 @@ See the table in [USAGE.md](USAGE.md#read-only-chats). In short: open the agent 
 | Prompt text is sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear it in the terminal. | Output or typing changed the screen between paste and Enter; check the terminal and submit or clear it there. Nothing is resent. |
 | Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal. | Another process took the foreground before Enter; check the terminal and submit or clear it there. Nothing is resent. |
 | Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter…. Submit or clear it in the terminal. | Mux could not re-verify the pane before sending Enter; check the terminal and submit or clear it there. Nothing is resent. |
+| Images were pasted into the terminal, … / … after images were pasted; Enter was not sent | Check the terminal and submit or clear the pasted images there; nothing is resent (`written_not_submitted`). |
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
 | Interrupt could not be delivered / has not ended the turn | Press `Esc` in the terminal |
 

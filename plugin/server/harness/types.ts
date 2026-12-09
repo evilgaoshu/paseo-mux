@@ -267,6 +267,16 @@ export type InterruptResult =
   | { type: "stopped" | "requested" | "idle" }
   | { type: "fallback"; keys: readonly string[] }
   | { type: "rejected" | "uncertain"; message: string };
+/**
+ * Delivery-safety classification for `ProviderError.code` on prompt failures:
+ * - `"not_written"` — nothing was written to the terminal/agent; safe to resend.
+ * - `"written_not_submitted"` — text or image paths were written into the terminal input box,
+ *   but Enter was not sent; do not resend, submit or clear in the terminal.
+ * - `"delivery_uncertain"` — bytes may have been written or submitted and delivery could not
+ *   be confirmed; do not resend, check the terminal.
+ */
+export type PromptErrorCode = "not_written" | "written_not_submitted" | "delivery_uncertain";
+
 export type PromptDelivery =
   | { type: "accepted" }
   | { type: "rejected"; message: string }
