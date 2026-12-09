@@ -165,7 +165,8 @@ vi.mock("../client/row.js", () => ({
   rowTexts: (...args: unknown[]) => rowTextsSpy(...args),
 }));
 
-vi.mock("../client/ui/pane-row.js", () => ({ PaneRow: () => null }));
+const PaneRowMock = () => null;
+vi.mock("../client/ui/pane-row.js", () => ({ PaneRow: PaneRowMock }));
 vi.mock("../client/ui/primitives.js", () => ({
   Badge: () => null,
   HostBadge: () => null,
@@ -194,7 +195,9 @@ async function loadHooks() {
   return (await import(modPath)) as {
     isForegroundState: (appState?: string, visibilityState?: string) => boolean;
     overviewQueryOptions: (foreground: boolean) => Record<string, unknown>;
+    useAppForeground: (enabled?: boolean) => boolean;
     useOverview: () => { query: Record<string, unknown>; refresh: () => void; refreshing: boolean };
+    useTick: (intervalMs: number | null) => number;
   };
 }
 
@@ -316,9 +319,49 @@ describe("overview polling interval & background pause", () => {
     await Promise.resolve();
     expect(renderHook(() => useOverview()).refreshing).toBe(false);
   });
+
+  it("shares a single AppState/visibilitychange subscription across multiple leaves and skips timers/listeners when useTick(null)", async () => {
+    vi.useFakeTimers();
+    try {
+      const visibilityListeners = new Set<() => void>();
+      const fakeDocument = {
+        visibilityState: "visible",
+        addEventListener: vi.fn((_type: string, cb: () => void) => { visibilityListeners.add(cb); }),
+        removeEventListener: vi.fn((_type: string, cb: () => void) => { visibilityListeners.delete(cb); }),
+      };
+      Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true, writable: true });
+
+      const { useAppForeground, useTick } = await loadHooks();
+
+      // Null interval schedules zero timers and registers zero platform listeners.
+      renderHook(() => useTick(null));
+      expect(vi.getTimerCount()).toBe(0);
+      expect(appStateListeners.size).toBe(0);
+      expect(visibilityListeners.size).toBe(0);
+
+      // Multiple active hooks share exactly 1 AppState listener and 1 visibilitychange listener.
+      resetHookRuntime();
+      renderHook(() => {
+        useAppForeground();
+        useTick(1000);
+        useTick(15000);
+      });
+      expect(appStateListeners.size).toBe(1);
+      expect(visibilityListeners.size).toBe(1);
+      expect(vi.getTimerCount()).toBe(2);
+
+      // Cleanup detaches the shared listeners once the last caller unmounts.
+      resetHookRuntime();
+      expect(appStateListeners.size).toBe(0);
+      expect(visibilityListeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
-describe("WorkspaceSection memoization", () => {
+describe("WorkspaceSection memoization and hidden-terminal touch target", () => {
   function sampleAgent(id: string): OverviewAgent {
     return overviewAgentSchema.parse({
       terminalId: id,
@@ -339,7 +382,26 @@ describe("WorkspaceSection memoization", () => {
     });
   }
 
-  it("wraps WorkspaceSection in React.memo and memoizes rowTexts across unrelated re-renders", async () => {
+  interface ElementNode {
+    type: unknown;
+    props?: Record<string, unknown>;
+  }
+
+  function collectElements(node: unknown, predicate: (el: ElementNode) => boolean, out: ElementNode[] = []): ElementNode[] {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectElements(child, predicate, out);
+      return out;
+    }
+    const el = node as ElementNode;
+    if ("type" in el) {
+      if (predicate(el)) out.push(el);
+      if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+    }
+    return out;
+  }
+
+  it("wraps WorkspaceSection in React.memo, passes skewMs to PaneRow without calling rowTexts, and keeps hidden-terminal row >= 44pt", async () => {
     const modPath = "../client/ui/workspace-section.js";
     const { WorkspaceSection } = (await import(modPath)) as {
       WorkspaceSection: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
@@ -347,6 +409,22 @@ describe("WorkspaceSection memoization", () => {
 
     expect(WorkspaceSection.$$typeof).toBe(Symbol.for("react.memo"));
 
+    const styles = {
+      footnoteButton: { minHeight: 44, justifyContent: "center", borderTopWidth: 1, paddingVertical: 8 },
+      pressed: { opacity: 0.85 },
+      section: {},
+      sectionHeader: {},
+      headerTitleRow: {},
+      h2: {},
+      card: {},
+      footnote: {},
+      row: {},
+      muted: {},
+      grow: {},
+      small: {},
+      wrap: {},
+      hostSlash: {},
+    };
     const section = {
       workspace: { id: "hc:ws:1", number: 1, label: "main", cwd: "/repo" },
       items: [
@@ -357,18 +435,18 @@ describe("WorkspaceSection memoization", () => {
           tabPanes: 1,
         },
       ],
-      hiddenTerminals: 0,
+      hiddenTerminals: 2,
       remoteMachines: [],
       hosts: ["local"],
     };
     const baseProps = {
       section,
-      nowMs: 1_700_000_000_000,
+      skewMs: 2500,
       multiHost: false,
       canEnablePiInput: false,
-      compact: false,
+      compact: true,
       theme: { colors: { foregroundMuted: "#999" } },
-      styles: new Proxy({}, { get: () => ({}) }),
+      styles,
       navigation: undefined,
       onChanged: () => {},
       onMore: () => {},
@@ -376,19 +454,26 @@ describe("WorkspaceSection memoization", () => {
       onShowTerminals: () => {},
     };
 
-    // Initial render computes rowTexts once per item
-    renderHook(() => WorkspaceSection.type(baseProps));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(1);
+    const tree = renderHook(() => WorkspaceSection.type(baseProps));
+    // Section no longer runs rowTexts on every tick; leaf PaneRowMeta owns clock ticks.
+    expect(rowTextsSpy).not.toHaveBeenCalled();
 
-    // Unrelated prop change (multiHost / theme) reuses memoized rowTexts without recomputing
-    renderHook(() => WorkspaceSection.type({ ...baseProps, multiHost: true, theme: { colors: { foregroundMuted: "#aaa" } } }));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(1);
+    const paneRows = collectElements(tree, (el) => el.type === PaneRowMock);
+    expect(paneRows).toHaveLength(1);
+    expect(paneRows[0]!.props?.skewMs).toBe(2500);
+    expect("nowMs" in (paneRows[0]!.props ?? {})).toBe(false);
 
-    // Changing nowMs or compact recomputes rowTexts
-    renderHook(() => WorkspaceSection.type({ ...baseProps, nowMs: baseProps.nowMs + 1000 }));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(2);
+    // Hidden-terminal button uses footnoteButton (>= 44pt) + pressed state, both with and without agent rows.
+    const hiddenBtn = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Show 2 terminals")[0];
+    expect(hiddenBtn).toBeDefined();
+    const styleFn = hiddenBtn!.props?.style as (state: { pressed: boolean }) => unknown[];
+    expect(styleFn({ pressed: false })).toEqual([styles.footnoteButton, false, false]);
+    expect(styleFn({ pressed: true })).toEqual([styles.footnoteButton, false, styles.pressed]);
 
-    renderHook(() => WorkspaceSection.type({ ...baseProps, nowMs: baseProps.nowMs + 1000, compact: true }));
-    expect(rowTextsSpy).toHaveBeenCalledTimes(3);
+    const emptyItemsTree = renderHook(() => WorkspaceSection.type({ ...baseProps, section: { ...section, items: [] } }));
+    const emptyHiddenBtn = collectElements(emptyItemsTree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Show 2 terminals")[0];
+    const emptyStyleFn = emptyHiddenBtn!.props?.style as (state: { pressed: boolean }) => unknown[];
+    // Strips borderTopWidth without collapsing paddingTop / minHeight.
+    expect(emptyStyleFn({ pressed: false })).toEqual([styles.footnoteButton, { borderTopWidth: 0 }, false]);
   });
 });
