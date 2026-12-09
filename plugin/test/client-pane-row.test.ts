@@ -1,7 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
-import { agentLabel } from "../client/helpers.js";
-import { rowTexts } from "../client/row.js";
 import type { ThemeColors } from "../client/ui/theme-colors.js";
 import type { FlatAgent } from "../client/view.js";
 
@@ -56,9 +54,12 @@ vi.mock("@tanstack/react-query", () => ({
   useMutation: () => mockImportMutationState,
 }));
 
+const useTickMock = vi.fn((_intervalMs: number | null) => 0);
+
 vi.mock("../client/ui/hooks.js", () => ({
   useOpenAgent: () => mockOpenAgentState,
   useOpenTerminal: () => mockOpenTerminalState,
+  useTick: (intervalMs: number | null) => useTickMock(intervalMs),
 }));
 
 const Badge = () => null;
@@ -175,11 +176,9 @@ async function loadStylesModule() {
 
 async function renderPaneRow(opts: {
   item?: FlatAgent;
-  place?: string;
-  pin?: string;
-  times?: string;
-  alert?: boolean;
-  speech?: string;
+  skewMs?: number;
+  showRowHost?: boolean;
+  canEnablePiInput?: boolean;
   compact?: boolean;
   navigation?: TestNavigation;
 } = {}) {
@@ -188,20 +187,18 @@ async function renderPaneRow(opts: {
   const { toneColor, useStyles } = await loadStylesModule();
   // biome-ignore lint/correctness/useHookAtTopLevel: the test renders PaneRow by calling it as a plain function, outside React.
   const styles = useStyles(THEME, compact);
-  const computed = rowTexts(item, agentLabel(item.agent), NOW, { compact, grouped: true });
   // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves pane-row.tsx at runtime.
   const modPath = "../client/ui/pane-row.js";
-  const { PaneRow } = (await import(modPath)) as {
-    PaneRow: { type: (props: Record<string, unknown>) => unknown };
+  const { PaneRow, PaneRowContent } = (await import(modPath)) as {
+    PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
+    PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
   };
   const tree = PaneRow.type({
     item,
-    place: opts.place ?? computed.place,
-    pin: opts.pin ?? computed.pin,
-    times: opts.times ?? computed.times,
-    alert: opts.alert ?? computed.alert,
-    speech: opts.speech ?? computed.speech,
+    skewMs: opts.skewMs ?? 0,
     first: true,
+    showRowHost: opts.showRowHost ?? false,
+    canEnablePiInput: opts.canEnablePiInput ?? false,
     compact,
     theme: THEME,
     styles,
@@ -209,14 +206,19 @@ async function renderPaneRow(opts: {
     onChanged: vi.fn(),
     onMore: vi.fn(),
   });
-  return { tree, styles, toneColor };
+  const contentNode = collectElements(tree, (el) => el.type === PaneRowContent)[0];
+  const metaTree = contentNode?.props ? PaneRowContent.type(contentNode.props) : null;
+  return { tree, metaTree, contentNode, PaneRowContent, styles, toneColor };
 }
 
-function findMetaRow(tree: unknown, styles: TestStyles): ElementNode | undefined {
-  return collectElements(tree, (el) => el.type === "View" && el.props?.style === styles.paneMeta)[0];
+function findMetaRow(metaTree: unknown, styles: TestStyles): ElementNode | undefined {
+  return collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneMeta)[0];
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  useTickMock.mockClear();
   mockOpenAgentState = {
     link: { isPending: false, error: null },
     open: vi.fn(),
@@ -233,6 +235,10 @@ beforeEach(() => {
   };
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("PaneRow line 2 truncation protection", () => {
   it("renders place as a truncatable lead node and pin + cache alert tail as independent flexShrink: 0 Text nodes", async () => {
     const cooling = makeItem({
@@ -245,8 +251,9 @@ describe("PaneRow line 2 truncation protection", () => {
       },
     }, 2);
 
-    const { tree, styles, toneColor } = await renderPaneRow({ item: cooling, compact: true });
-    const metaRow = findMetaRow(tree, styles);
+    const { metaTree, styles, toneColor } = await renderPaneRow({ item: cooling, compact: true });
+    expect(useTickMock).toHaveBeenCalledWith(1000);
+    const metaRow = findMetaRow(metaTree, styles);
     expect(metaRow).toBeDefined();
     expect(flattenStyle(metaRow!.props?.style)).toMatchObject({
       flexDirection: "row",
@@ -256,7 +263,7 @@ describe("PaneRow line 2 truncation protection", () => {
 
     const texts = collectElements(metaRow, (el) => el.type === "Text");
     const contents = texts.map((el) => textContent(el));
-    expect(contents).toEqual(["Blocked · very-long-tab-name", " · ", "pane 2", " · ", "cache 45s⚠ est."]);
+    expect(contents).toEqual(["Blocked · very-long-tab-name", " · ", "pane 2", " · ", "cache 45s⚠\uFE0E est."]);
 
     const lead = texts[0]!;
     expect(lead.props?.numberOfLines).toBe(1);
@@ -293,14 +300,19 @@ describe("PaneRow line 2 truncation protection", () => {
 
   it("renders Opening chat… and Opening terminal… as independent flexShrink: 0 Text nodes without warning tint", async () => {
     mockOpenAgentState.link.isPending = true;
-    const chatRender = await renderPaneRow({
-      place: "Blocked · very-long-tab-name",
-      pin: "",
-      times: "cache 45s⚠ est.",
-      alert: true,
-      compact: true,
+    const cooling = makeItem({
+      status: "blocked",
+      cache: {
+        provider: "anthropic",
+        anchorAt: new Date(NOW - 255 * 1000).toISOString(),
+        ttlSec: 300,
+        ttlKnown: false,
+      },
     });
-    const chatMeta = findMetaRow(chatRender.tree, chatRender.styles);
+    const chatRender = await renderPaneRow({ item: cooling, compact: true });
+    // While pending, leaf clock pauses (null interval).
+    expect(useTickMock).toHaveBeenCalledWith(null);
+    const chatMeta = findMetaRow(chatRender.metaTree, chatRender.styles);
     expect(chatMeta).toBeDefined();
     const chatTexts = collectElements(chatMeta, (el) => el.type === "Text");
     expect(chatTexts.map((el) => textContent(el))).toEqual(["Blocked · very-long-tab-name", " · ", "Opening chat…"]);
@@ -312,14 +324,12 @@ describe("PaneRow line 2 truncation protection", () => {
 
     mockOpenAgentState.link.isPending = false;
     mockOpenTerminalState.isPending = true;
-    const termRender = await renderPaneRow({
-      place: "Idle · one",
-      pin: "logs",
-      times: "active 2m",
-      alert: false,
-      compact: true,
-    });
-    const termMeta = findMetaRow(termRender.tree, termRender.styles);
+    const namedItem: FlatAgent = {
+      ...makeItem({ status: "idle", paneLabel: "logs", lastActivityAt: new Date(NOW - 120_000).toISOString() }),
+      tab: { id: "hc:tab:1", number: 1, label: "one" },
+    };
+    const termRender = await renderPaneRow({ item: namedItem, compact: true });
+    const termMeta = findMetaRow(termRender.metaTree, termRender.styles);
     const termTexts = collectElements(termMeta, (el) => el.type === "Text");
     expect(termTexts.map((el) => textContent(el))).toEqual(["Idle · one", " · ", "logs", " · ", "Opening terminal…"]);
     expect(flattenStyle(termTexts[4]!.props?.style)).toMatchObject({
@@ -329,39 +339,56 @@ describe("PaneRow line 2 truncation protection", () => {
   });
 
   it("omits leading separators when place is empty and omits the metadata row when all parts are empty", async () => {
-    const pinOnly = await renderPaneRow({ place: "", pin: "logs", times: "", alert: false, compact: true });
-    const pinMeta = findMetaRow(pinOnly.tree, pinOnly.styles);
+    // Plain shell whose tab repeats its program name -> empty place, empty head, no times -> no metadata row.
+    const plainEmpty: FlatAgent = {
+      ...makeItem({ plain: true, isShell: true, program: "zsh", title: "zsh", kind: null, harness: null, provider: null, status: "unknown" }),
+      tab: { id: "hc:tab:1", number: 1, label: "zsh" },
+    };
+    const empty = await renderPaneRow({ item: plainEmpty, compact: false });
+    expect(useTickMock).toHaveBeenCalledWith(null);
+    expect(findMetaRow(empty.metaTree, empty.styles)).toBeUndefined();
+
+    const pinOnly = await renderPaneRow({
+      item: { ...plainEmpty, agent: { ...plainEmpty.agent, paneLabel: "logs" } },
+      compact: false,
+    });
+    const pinMeta = findMetaRow(pinOnly.metaTree, pinOnly.styles);
     expect(pinMeta).toBeDefined();
     const pinTexts = collectElements(pinMeta, (el) => el.type === "Text");
     expect(pinTexts.map((el) => textContent(el))).toEqual(["logs"]);
     expect(flattenStyle(pinTexts[0]!.props?.style)).toMatchObject({ flexShrink: 0 });
 
-    const tailOnly = await renderPaneRow({ place: "", pin: "", times: "active 3m", alert: false, compact: true });
-    const tailMeta = findMetaRow(tailOnly.tree, tailOnly.styles);
+    const tailOnly = await renderPaneRow({
+      item: { ...plainEmpty, agent: { ...plainEmpty.agent, lastActivityAt: new Date(NOW - 180_000).toISOString() } },
+      compact: false,
+    });
+    expect(useTickMock).toHaveBeenLastCalledWith(15000);
+    const tailMeta = findMetaRow(tailOnly.metaTree, tailOnly.styles);
     expect(tailMeta).toBeDefined();
     const tailTexts = collectElements(tailMeta, (el) => el.type === "Text");
-    expect(tailTexts.map((el) => textContent(el))).toEqual(["active 3m"]);
+    expect(tailTexts.map((el) => textContent(el))).toEqual(["active 3m ago"]);
     expect(flattenStyle(tailTexts[0]!.props?.style)).toMatchObject({ flexShrink: 0 });
 
-    const empty = await renderPaneRow({ place: "", pin: "", times: "", alert: false, compact: true });
-    expect(findMetaRow(empty.tree, empty.styles)).toBeUndefined();
-
-    const leadAndPinOnly = await renderPaneRow({ place: "Idle · one", pin: "pane 2", times: "", alert: false, compact: true });
-    const leadPinTexts = collectElements(findMetaRow(leadAndPinOnly.tree, leadAndPinOnly.styles), (el) => el.type === "Text");
+    const leadAndPinOnly = await renderPaneRow({
+      item: {
+        ...makeItem({ status: "idle" }, 2),
+        tab: { id: "hc:tab:1", number: 1, label: "one" },
+      },
+      compact: true,
+    });
+    const leadPinTexts = collectElements(findMetaRow(leadAndPinOnly.metaTree, leadAndPinOnly.styles), (el) => el.type === "Text");
     expect(leadPinTexts.map((el) => textContent(el))).toEqual(["Idle · one", " · ", "pane 2"]);
     expect(flattenStyle(leadPinTexts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
     expect(flattenStyle(leadPinTexts[2]!.props?.style)).toMatchObject({ flexShrink: 0 });
   });
 
   it("prefixes status head into the truncatable lead in wide mode while keeping pin and tail protected", async () => {
-    const { tree, styles } = await renderPaneRow({
-      place: "very-long-tab-name",
-      pin: "pane 2",
-      times: "active 3m ago",
-      alert: false,
-      compact: false,
-    });
-    const metaRow = findMetaRow(tree, styles);
+    const activeItem = makeItem({
+      status: "blocked",
+      lastActivityAt: new Date(NOW - 180_000).toISOString(),
+    }, 2);
+    const { metaTree, styles } = await renderPaneRow({ item: activeItem, compact: false });
+    const metaRow = findMetaRow(metaTree, styles);
     expect(metaRow).toBeDefined();
     const texts = collectElements(metaRow, (el) => el.type === "Text");
     expect(texts.map((el) => textContent(el))).toEqual(["Blocked · very-long-tab-name", " · ", "pane 2", " · ", "active 3m ago"]);
@@ -371,10 +398,51 @@ describe("PaneRow line 2 truncation protection", () => {
   });
 });
 
-describe("PaneRow Pressable pressed state", () => {
+describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
+  it("omits inline RowButton chips in compact mode (leaving actions in PaneSheet) and keeps them in wide mode", async () => {
+    const degradedPi = makeItem({
+      title: "Refactor auth middleware",
+      inputMode: "degraded",
+      inputReady: false,
+    });
+    const compactRender = await renderPaneRow({ item: degradedPi, compact: true, canEnablePiInput: true });
+    expect(collectElements(compactRender.tree, (el) => el.type === RowButton)).toEqual([]);
+    // Still renders the ⋯ IconButton so the user can open PaneSheet for Terminal / Enable input.
+    expect(collectElements(compactRender.tree, (el) => el.type === IconButton)).toHaveLength(1);
+
+    const wideRender = await renderPaneRow({ item: degradedPi, compact: false, canEnablePiInput: true });
+    const wideButtons = collectElements(wideRender.tree, (el) => el.type === RowButton);
+    expect(wideButtons.map((b) => b.props?.label)).toEqual(["Enable input", "Attach chat", "Open terminal"]);
+  });
+
+  it("gives title priority over truncatable harness label and remote host Badge on line 1", async () => {
+    const remoteClaude = makeItem({
+      terminalId: "hc:homelab-production-01/t1",
+      title: "Investigate high memory usage in worker pool",
+      kind: "claude",
+      harness: "Claude Code",
+      provider: "mux-claude",
+    });
+    const { metaTree, styles } = await renderPaneRow({ item: remoteClaude, compact: true, showRowHost: true });
+    const titleRow = collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneTitleRow)[0];
+    expect(titleRow).toBeDefined();
+
+    const texts = collectElements(titleRow, (el) => el.type === "Text");
+    expect(texts.map((t) => textContent(t))).toEqual(["Investigate high memory usage in worker pool", "Claude Code"]);
+    expect(flattenStyle(texts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    expect(flattenStyle(texts[1]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+
+    const badges = collectElements(titleRow, (el) => el.type === Badge);
+    expect(badges).toHaveLength(1);
+    expect(badges[0]!.props?.label).toBe("homelab-production-01");
+    expect(flattenStyle(badges[0]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+  });
+});
+
+describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
   it("applies styles.pressed when pressed on an actionable row and not when unpressed", async () => {
-    const { tree, styles } = await renderPaneRow({ compact: true });
-    const pressables = collectElements(tree, (el) => el.type === "Pressable");
+    const { metaTree, styles } = await renderPaneRow({ compact: true });
+    const pressables = collectElements(metaTree, (el) => el.type === "Pressable");
     expect(pressables).toHaveLength(1);
 
     const pressable = pressables[0]!;
@@ -392,10 +460,29 @@ describe("PaneRow Pressable pressed state", () => {
     expect(pressed).toMatchObject({ flexDirection: "row", flex: 1, minWidth: 0, gap: 10, opacity: styles.pressed.opacity });
   });
 
+  it("updates Pressable accessibilityLabel inside the ticking leaf as time advances without re-rendering PaneRow", async () => {
+    const activeItem = makeItem({
+      terminalId: "hc:homelab/t1",
+      status: "idle",
+      lastActivityAt: new Date(NOW - 60_000).toISOString(),
+    });
+    const { metaTree, contentNode, PaneRowContent } = await renderPaneRow({ item: activeItem, compact: true });
+    const initialPressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(String(initialPressable.props?.accessibilityLabel)).toContain("active 1 minute ago");
+    expect(String(initialPressable.props?.accessibilityLabel)).toContain("on homelab");
+
+    // Advance clock by 1 minute and re-render ONLY the leaf PaneRowContent with identical props.
+    vi.setSystemTime(NOW + 60_000);
+    const laterTree = PaneRowContent.type(contentNode!.props!);
+    const laterPressable = collectElements(laterTree, (el) => el.type === "Pressable")[0]!;
+    expect(String(laterPressable.props?.accessibilityLabel)).toContain("active 2 minutes ago");
+    expect(String(laterPressable.props?.accessibilityLabel)).toContain("on homelab");
+  });
+
   it("suppresses pressed state when busy or when the row has no primary action", async () => {
     mockOpenAgentState.link.isPending = true;
     const busyRender = await renderPaneRow({ compact: true });
-    const busyPressable = collectElements(busyRender.tree, (el) => el.type === "Pressable")[0]!;
+    const busyPressable = collectElements(busyRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(busyPressable.props?.disabled).toBe(true);
     expect(busyPressable.props?.accessibilityState).toEqual({ busy: true, disabled: true });
     const busyStyleFn = busyPressable.props?.style as (state: { pressed: boolean }) => unknown;
@@ -403,7 +490,7 @@ describe("PaneRow Pressable pressed state", () => {
 
     mockOpenAgentState.link.isPending = false;
     const nonNavRender = await renderPaneRow({ compact: true, navigation: undefined });
-    const nonNavPressable = collectElements(nonNavRender.tree, (el) => el.type === "Pressable")[0]!;
+    const nonNavPressable = collectElements(nonNavRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(nonNavPressable.props?.disabled).toBe(true);
     expect(nonNavPressable.props?.accessibilityRole).toBe("text");
     expect(nonNavPressable.props?.accessibilityState).toBeUndefined();
@@ -415,11 +502,11 @@ describe("PaneRow Pressable pressed state", () => {
 describe("PaneRow finished-unseen indicator", () => {
   it("renders mux-unseen-dot immediately before the title and shows Finished in wide line 2 when idle/done and unseen", async () => {
     for (const status of ["idle", "done"] as const) {
-      const { tree, styles, toneColor } = await renderPaneRow({
+      const { metaTree, styles, toneColor } = await renderPaneRow({
         item: makeItem({ status, finishedUnseen: true }),
         compact: false,
       });
-      const dots = collectElements(tree, (el) => el.props?.testID === "mux-unseen-dot");
+      const dots = collectElements(metaTree, (el) => el.props?.testID === "mux-unseen-dot");
       expect(dots).toHaveLength(1);
       expect(dots[0]!.props?.accessibilityElementsHidden).toBe(true);
       expect(dots[0]!.props?.importantForAccessibility).toBe("no");
@@ -431,8 +518,8 @@ describe("PaneRow finished-unseen indicator", () => {
       });
 
       const titleRow = collectElements(
-        tree,
-        (el) => el.type === "View" && el.props?.style === styles.row && Array.isArray(el.props?.children) && collectElements(el, (c) => c.props?.testID === "mux-unseen-dot").length === 1,
+        metaTree,
+        (el) => el.type === "View" && el.props?.style === styles.paneTitleRow && Array.isArray(el.props?.children) && collectElements(el, (c) => c.props?.testID === "mux-unseen-dot").length === 1,
       )[0];
       expect(titleRow).toBeDefined();
       const visibleChildren = (titleRow!.props!.children as unknown[]).filter(Boolean) as ElementNode[];
@@ -440,7 +527,7 @@ describe("PaneRow finished-unseen indicator", () => {
       expect(visibleChildren[1]!.type).toBe("Text");
       expect(textContent(visibleChildren[1])).toBe("Fix mobile layout");
 
-      const metaRow = findMetaRow(tree, styles);
+      const metaRow = findMetaRow(metaTree, styles);
       const texts = collectElements(metaRow, (el) => el.type === "Text");
       expect(textContent(texts[0])).toBe("Finished · very-long-tab-name");
     }
@@ -456,8 +543,8 @@ describe("PaneRow finished-unseen indicator", () => {
       { status: "idle", plain: true, finishedUnseen: true, kind: null, harness: null, provider: null, program: "zsh", isShell: true },
     ];
     for (const extra of cases) {
-      const { tree } = await renderPaneRow({ item: makeItem(extra), compact: false });
-      expect(collectElements(tree, (el) => el.props?.testID === "mux-unseen-dot")).toEqual([]);
+      const { metaTree } = await renderPaneRow({ item: makeItem(extra), compact: false });
+      expect(collectElements(metaTree, (el) => el.props?.testID === "mux-unseen-dot")).toEqual([]);
     }
   });
 });

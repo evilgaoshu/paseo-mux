@@ -1,12 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { contrastRatio, derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
 
+type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
+
 let stateSlots: unknown[] = [];
 let stateCursor = 0;
+let effectSlots: EffectEntry[] = [];
+let effectCursor = 0;
+let pendingEffects: number[] = [];
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return next.some((v, i) => !Object.is(v, prev[i]));
+}
 
 function resetHooks(): void {
   stateSlots = [];
   stateCursor = 0;
+  effectSlots = [];
+  effectCursor = 0;
+  pendingEffects = [];
 }
 
 let mockSettingsState: Record<string, unknown>;
@@ -31,6 +44,14 @@ vi.mock("react", async () => {
     },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
+    useEffect: (effect: () => void, deps?: readonly unknown[]) => {
+      const idx = effectCursor++;
+      const prev = effectSlots[idx];
+      if (!prev || deps === undefined || depsChanged(prev.deps, deps)) {
+        effectSlots[idx] = { deps, effect };
+        pendingEffects.push(idx);
+      }
+    },
   };
 });
 
@@ -39,7 +60,9 @@ vi.mock("react-native", () => ({
     OS: "android",
     select: <T,>(spec: { android?: T; default?: T }) => spec.android ?? spec.default,
   },
+  Pressable: "Pressable",
   Text: "Text",
+  View: "View",
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
@@ -49,6 +72,8 @@ vi.mock("@getpaseo/plugin/client", () => ({
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   copyText: (text: string) => mockCopyText(text),
+  Icon: "Icon",
+  ProviderIcon: undefined,
   SettingsAction: "SettingsAction",
   SettingsCard: "SettingsCard",
   SettingsInput: "SettingsInput",
@@ -128,14 +153,18 @@ const LOW_CONTRAST_DARK: ThemeColors = {
 
 const THEME = { colors: LOW_CONTRAST_DARK };
 
-async function renderSettings() {
+async function renderSettings(layout?: { compact: boolean; platform?: string }) {
   stateCursor = 0;
+  effectCursor = 0;
+  pendingEffects = [];
   // Computed specifier: keep react-native ambient types out of server tsconfig.json.
   const modPath = "../client/settings.js";
   const { MuxSettings } = (await import(modPath)) as {
     MuxSettings: (props: Record<string, unknown>) => unknown;
   };
-  return renderTree(MuxSettings({ theme: THEME }));
+  const tree = renderTree(MuxSettings(layout ? { theme: THEME, layout } : { theme: THEME }));
+  for (const idx of pendingEffects) effectSlots[idx]!.effect();
+  return tree;
 }
 
 beforeEach(() => {
@@ -215,5 +244,118 @@ describe("MuxSettings WCAG AA contrast via paletteFor (Issue #21 P3)", () => {
     expect(warningAlert!.props?.style).toEqual({ color: expectedPalette.statusWarning });
     expect(dangerAlert).toBeDefined();
     expect(dangerAlert!.props?.style).toEqual({ color: expectedPalette.statusDanger });
+  });
+});
+
+describe("MuxSettings Pi companion replace confirmation and destructive styling", () => {
+  it("renders foreign companion Replace with destructive styling inside SettingsRow and requires inline confirmation", async () => {
+    const path = "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts";
+    mockCompanionQuery = { data: { state: "foreign", path } };
+
+    const initialTree = await renderSettings();
+    // Should not use SettingsAction (which lacks destructive styling); uses SettingsRow + destructive Button.
+    expect(collectElements(initialTree, (el) => el.type === "SettingsAction" && el.props?.label === "Another file is in its place")).toEqual([]);
+    const foreignRow = collectElements(initialTree, (el) => el.type === "SettingsRow" && el.props?.label === "Another file is in its place")[0];
+    expect(foreignRow).toBeDefined();
+
+    const triggerBtn = collectElements(foreignRow, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button")[0];
+    expect(triggerBtn).toBeDefined();
+    expect(textContent(triggerBtn)).toBe("Replace");
+    const triggerStyles = (triggerBtn!.props!.style as (state: { pressed: boolean }) => unknown[])({ pressed: false });
+    expect(triggerStyles[0]).toMatchObject({
+      backgroundColor: LOW_CONTRAST_DARK.statusDanger,
+      borderColor: LOW_CONTRAST_DARK.statusDanger,
+    });
+
+    // First tap does not mutate; reveals inline danger confirmation Banner with Replace and Cancel buttons.
+    (triggerBtn!.props!.onPress as () => void)();
+    expect(mockInstallState.mutate).not.toHaveBeenCalled();
+
+    const confirmTree = await renderSettings();
+    const rowWhileConfirming = collectElements(confirmTree, (el) => el.type === "SettingsRow" && el.props?.label === "Another file is in its place")[0];
+    expect(collectElements(rowWhileConfirming, (el) => el.type === "Pressable")).toEqual([]);
+
+    const dangerBanner = collectElements(confirmTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(dangerBanner).toBeDefined();
+    expect(textContent(dangerBanner)).toContain("Replace existing file?");
+    expect(textContent(dangerBanner)).toContain(path);
+    const confirmButtons = collectElements(dangerBanner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button");
+    const confirmReplaceBtn = confirmButtons.find((el) => textContent(el) === "Replace");
+    const cancelBtn = confirmButtons.find((el) => textContent(el) === "Cancel");
+    expect(confirmReplaceBtn).toBeDefined();
+    expect(cancelBtn).toBeDefined();
+    const confirmReplaceStyles = (confirmReplaceBtn!.props!.style as (state: { pressed: boolean }) => unknown[])({ pressed: false });
+    expect(confirmReplaceStyles[0]).toMatchObject({
+      backgroundColor: LOW_CONTRAST_DARK.statusDanger,
+      borderColor: LOW_CONTRAST_DARK.statusDanger,
+    });
+
+    // Cancel closes the confirmation without mutating and restores the row button.
+    (cancelBtn!.props!.onPress as () => void)();
+    const afterCancelTree = await renderSettings();
+    expect(collectElements(afterCancelTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    expect(mockInstallState.mutate).not.toHaveBeenCalled();
+
+    // Open confirm again -> pending shows "Replacing…" and disables button; non-pending confirm mutates.
+    const restoredTrigger = collectElements(
+      collectElements(afterCancelTree, (el) => el.type === "SettingsRow" && el.props?.label === "Another file is in its place")[0],
+      (el) => el.type === "Pressable",
+    )[0];
+    (restoredTrigger!.props!.onPress as () => void)();
+
+    mockInstallState.isPending = true;
+    const pendingTree = await renderSettings({ compact: true });
+    const pendingBanner = collectElements(pendingTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    const pendingButtons = collectElements(pendingBanner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button");
+    const replacingBtn = pendingButtons.find((el) => textContent(el) === "Replacing…");
+    expect(replacingBtn?.props?.disabled).toBe(true);
+    (replacingBtn!.props!.onPress as () => void)();
+    expect(mockInstallState.mutate).not.toHaveBeenCalled();
+
+    mockInstallState.isPending = false;
+    const readyTree = await renderSettings({ compact: true });
+    const readyButtons = collectElements(
+      collectElements(readyTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0],
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button",
+    );
+    (readyButtons.find((el) => textContent(el) === "Replace")!.props!.onPress as () => void)();
+    expect(mockInstallState.mutate).toHaveBeenCalledOnce();
+    expect(mockInstallState.mutate).toHaveBeenCalledWith("replace", expect.objectContaining({ onSuccess: expect.any(Function) }));
+
+    // Completing replace resets confirm state.
+    const opts = mockInstallState.mutate.mock.calls[0]![1] as { onSuccess?: () => void };
+    opts.onSuccess?.();
+    const afterSuccessTree = await renderSettings();
+    expect(collectElements(afterSuccessTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+
+    // Leaving "foreign" state also resets confirm state.
+    const triggerAgain = collectElements(
+      collectElements(afterSuccessTree, (el) => el.type === "SettingsRow" && el.props?.label === "Another file is in its place")[0],
+      (el) => el.type === "Pressable",
+    )[0];
+    (triggerAgain!.props!.onPress as () => void)();
+    mockCompanionQuery = { data: { state: "current", path } };
+    await renderSettings();
+    mockCompanionQuery = { data: { state: "foreign", path } };
+    const returnedForeignTree = await renderSettings();
+    expect(collectElements(returnedForeignTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+  });
+
+  it("keeps Install (missing) and Update (outdated) one-tap via SettingsAction", async () => {
+    const path = "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts";
+    for (const [state, label, actionLabel] of [
+      ["missing", "Not installed", "Install"],
+      ["outdated", "Outdated", "Update"],
+    ] as const) {
+      mockInstallState.mutate.mockClear();
+      mockCompanionQuery = { data: { state, path } };
+      const tree = await renderSettings();
+      const action = collectElements(tree, (el) => el.type === "SettingsAction" && el.props?.label === label)[0];
+      expect(action?.props?.actionLabel).toBe(actionLabel);
+      (action!.props!.onPress as () => void)();
+      expect(mockInstallState.mutate).toHaveBeenCalledOnce();
+      expect(mockInstallState.mutate).toHaveBeenCalledWith("install");
+      expect(collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    }
   });
 });

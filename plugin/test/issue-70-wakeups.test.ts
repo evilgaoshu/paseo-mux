@@ -528,6 +528,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
 
   it("RexClient: pushed local block_event within localCacheTtlMs immediately emits idle instead of reading stale working cache", async () => {
     let rexStatus: "working" | "done" = "working";
+    let lsCalls = 0;
     const spawned: FakeRexChild[] = [];
 
     const client = createRexClient({
@@ -544,6 +545,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
       execRex: async (args) => {
         const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
         if (rest[0] === "ls") {
+          lsCalls++;
           return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }), stderr: "" };
         }
         if (rest[0] === "window" && rest[1] === "ls") {
@@ -603,6 +605,13 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
       event: "pane.agent_status_changed",
       data: { pane_id: "rex:block:b1", agent_status: "done" },
     });
+
+    // The observer's live fetch also refreshed the shared TTL cache: an overview poll right after reuses it (sees
+    // `done`) instead of running another `rex ls` + per-block scan.
+    const lsAfterPush = lsCalls;
+    const overview = await client.request("agent.list", {});
+    expect(overview.agents[0]!.agent_status).toBe("done");
+    expect(lsCalls).toBe(lsAfterPush);
   });
 
   it("RexClient + validateAgent: warm stale sessionRef never falsely freezes after restart, and process replacement within TTL freezes immediately", async () => {

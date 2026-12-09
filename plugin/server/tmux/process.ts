@@ -11,7 +11,9 @@ const PROC_TABLE_TTL_MS = 500;
 const PROC_SCAN_CONCURRENCY = 64;
 const PS_PATH = "/bin/ps";
 const PS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-const PS_TABLE_ARGS = ["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,comm=,args="];
+// `ucomm` (the executable's basename) rather than `comm`: macOS `comm` is the full executable path, and a path with
+// a space (`~/Library/Application Support/...`) would bleed into `args` and shift argv. Linux procps maps both to comm.
+const PS_TABLE_ARGS = ["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,ucomm=,args="];
 
 export interface TmuxPaneSeed {
   paneId: string;
@@ -228,7 +230,7 @@ export interface PsTable {
   at: number;
 }
 
-/** Parse `ps -axww -o pid=,pgid=,tpgid=,stat=,tty=,comm=,args=` output into shared pid/pgrp/tty indices. */
+/** Parse `ps -axww -o pid=,pgid=,tpgid=,stat=,tty=,ucomm=,args=` output into shared pid/pgrp/tty indices. */
 export function parsePsTableOutput(stdout: string, at = 0): PsTable {
   const byPid = new Map<number, PsTableEntry>();
   const byPgrp = new Map<number, PsTableEntry[]>();
@@ -253,7 +255,7 @@ export function parsePsTableOutput(stdout: string, at = 0): PsTable {
       continue;
     }
     // Only processes attached to a controlling terminal can occupy a tmux pane; skipping `?`/`??`
-    // also ignores background daemons and GUI apps whose executable paths may contain spaces.
+    // also ignores background daemons and GUI apps.
     if (!ttyKey) continue;
     const comm = match[6]!;
     const argsStr = (match[7] ?? "").trim();
@@ -382,7 +384,7 @@ async function inspectViaSharedPs(
   return refreshed.table ? lookupFromPsTable(seed, refreshed.table) : null;
 }
 
-/** Parse `ps -ww -t <tty> -o pid=,pgid=,stat=,comm=,args=` output into foreground processes (stat containing `+`). */
+/** Parse `ps -ww -t <tty> -o pid=,pgid=,stat=,ucomm=,args=` output into foreground processes (stat containing `+`). */
 export function parsePsTtyOutput(stdout: string): { pgid: number | null; processes: PaneProcessInfoProcess[] } {
   const processes: PaneProcessInfoProcess[] = [];
   let pgid: number | null = null;
@@ -424,7 +426,8 @@ async function inspectViaPs(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
       PS_PATH,
       // `-ww`: never truncate `args` to `$COLUMNS` (procps and BSD ps both honor it even when piped); a cut-off
       // `--resume <id>` would otherwise still pass the session-id sanitizer and resolve the wrong session.
-      ["-ww", "-t", ttyArg, "-o", "pid=,pgid=,stat=,comm=,args="],
+      // `ucomm` for the same reason as PS_TABLE_ARGS: a full macOS `comm` path may contain spaces.
+      ["-ww", "-t", ttyArg, "-o", "pid=,pgid=,stat=,ucomm=,args="],
       { timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C" } },
     );
     const parsed = parsePsTtyOutput(stdout);

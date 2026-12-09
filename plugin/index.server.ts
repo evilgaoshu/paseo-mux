@@ -152,7 +152,7 @@ export default function contribute(server: PluginServerContext) {
       lifecycle.addHook(name, capture);
     }
   } else if (typeof lifecycle.on === "function") {
-    // Paseo < 0.20 (the manifest still allows >= 0.13) has only the legacy names.
+    // Legacy fallback for hosts without addHook (Paseo < 0.15).
     for (const name of ["agent.permission_requested", "agent.turn_started", "agent.created"] as const) {
       lifecycle.on(name, capture);
     }

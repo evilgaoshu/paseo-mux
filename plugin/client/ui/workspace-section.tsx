@@ -1,7 +1,6 @@
-import { memo, useCallback, useMemo } from "react";
+import { memo, useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
-import { agentLabel, backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
-import { rowTexts } from "../row.js";
+import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
 import { useCopyText } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
@@ -12,9 +11,9 @@ import type { Navigation, Styles, Theme } from "./styles.js";
  * One backend workspace: its host badge (when multiple hosts or remote), name, backend tag, its panes as rows, and "+"
  * to start something new in it. A workspace with panes on another machine says so in its header and footer.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, nowMs, multiHost, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore, onNew, onShowTerminals }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore, onNew, onShowTerminals }: {
   section: PaneSection;
-  nowMs: number;
+  skewMs: number;
   multiHost: boolean;
   canEnablePiInput?: boolean;
   compact: boolean;
@@ -35,10 +34,6 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, nowMs,
   const machines = remoteMachines.join(", ");
   const showHost = remoteMachines.length > 0 || multiHost;
   const terminals = `${hiddenTerminals} ${hiddenTerminals === 1 ? "terminal" : "terminals"}`;
-  const rows = useMemo(
-    () => items.map((item) => ({ item, texts: rowTexts(item, agentLabel(item.agent), nowMs, { compact, grouped: true }) })),
-    [items, nowMs, compact],
-  );
   const handleNew = useCallback(() => onNew(workspace.id), [onNew, workspace.id]);
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);
   return (
@@ -51,8 +46,8 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, nowMs,
               <Text style={styles.hostSlash}>/</Text>
             </>
           ) : null}
-          <Text style={[styles.h2, { flexShrink: 1 }]} numberOfLines={1} accessibilityRole="header">{name}</Text>
-          {backend ? <Badge label={backendLabel(backend)} size="xs" styles={styles} /> : null}
+          <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{name}</Text>
+          {backend ? <Badge label={backendLabel(backend)} size="xs" styles={styles} style={{ flexShrink: 0 }} /> : null}
         </View>
         {navigation ? <IconButton glyph="+" label={`New in ${name}`} onPress={handleNew} styles={styles} /> : null}
       </View>
@@ -63,15 +58,11 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, nowMs,
             {navigation ? <RowButton label="Open terminal" accessibilityLabel={`Open a terminal in ${name}`} onPress={handleNew} styles={styles} /> : null}
           </View>
         ) : null}
-        {rows.map(({ item, texts }, index) => (
+        {items.map((item, index) => (
           <PaneRow
             key={item.agent.terminalId}
             item={item}
-            place={texts.place}
-            pin={texts.pin}
-            times={texts.times}
-            alert={texts.alert}
-            speech={texts.speech}
+            skewMs={skewMs}
             first={index === 0}
             showRowHost={hosts.length > 1}
             canEnablePiInput={canEnablePiInput}
@@ -84,7 +75,16 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, nowMs,
           />
         ))}
         {hiddenTerminals > 0 ? (
-          <Pressable accessibilityRole="button" accessibilityLabel={`Show ${terminals}`} onPress={onShowTerminals} style={items.length > 0 ? styles.footnote : [styles.footnote, { borderTopWidth: 0, paddingTop: 0 }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Show ${terminals}`}
+            onPress={onShowTerminals}
+            style={({ pressed }) => [
+              styles.footnoteButton,
+              items.length === 0 && { borderTopWidth: 0 },
+              pressed && styles.pressed,
+            ]}
+          >
             <Text style={styles.small}>{`+ ${terminals} without an agent · Show`}</Text>
           </Pressable>
         ) : null}

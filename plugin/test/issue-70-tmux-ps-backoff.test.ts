@@ -100,6 +100,16 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     expect(normalizePsTty("")).toBeNull();
   });
 
+  it("keeps the ucomm name and --resume argv intact when the executable path contains spaces", () => {
+    // With `ucomm` the name column is the executable's basename, so a spaced macOS path only lives in `args`.
+    const parsed = parsePsTableOutput(
+      "  105   105   105 S+   s000     claude /Users/x/Library/Application Support/foo/bin/claude --resume abc\n",
+    );
+    const proc = parsed.byPid.get(105)!.process;
+    expect(proc.name).toBe("claude");
+    expect(proc.argv?.slice(-2)).toEqual(["--resume", "abc"]);
+  });
+
   it("spawns one shared ps -axww per TTL regardless of pane count and matches s003 <-> /dev/ttys003", async () => {
     let clock = 1_000;
     const psCalls: string[][] = [];
@@ -141,7 +151,7 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     ]);
 
     expect(psCalls).toHaveLength(1);
-    expect(psCalls[0]).toEqual(["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,comm=,args="]);
+    expect(psCalls[0]).toEqual(["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,ucomm=,args="]);
 
     expect(results[0]!.foreground_process_group_id).toBe(105);
     expect(results[0]!.foreground_processes[0]).toMatchObject({
@@ -220,7 +230,7 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     expect(psCalls).toHaveLength(2);
     expect(psCalls[0]?.[0]).toBe("-ax");
     expect(psCalls[0]).toContain("-ww");
-    expect(psCalls[1]).toEqual(["-ww", "-t", "ttys003", "-o", "pid=,pgid=,stat=,comm=,args="]);
+    expect(psCalls[1]).toEqual(["-ww", "-t", "ttys003", "-o", "pid=,pgid=,stat=,ucomm=,args="]);
   });
 });
 
