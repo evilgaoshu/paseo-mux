@@ -19,7 +19,7 @@ import {
   resolveDir,
   tryRmdirIfEmpty,
   writeAtomic,
-} from "../shared/uninstall-cleanup-core.mjs";
+} from "../server/uninstall-cleanup-core.mjs";
 
 export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
 export { HOOK_SCRIPT_NAME, CLAUDE_STATUSLINE_SCRIPT_NAME };

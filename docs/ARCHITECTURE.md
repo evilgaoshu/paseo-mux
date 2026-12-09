@@ -54,7 +54,7 @@ Optional adapter members (`launch`, `resumeArgs`, `readConfig`, `configure`, `sn
 
 **Client (`client/`)** — `overview.tsx` composes the Mux screen from `ui/` (rows, workspace sections, the pane, New and Backends sheets, shared styles and primitives); pure, tested helpers live in `view.ts` (filters, search, sections), `helpers.ts`, `row.ts`, `time.ts`; `actions.ts` creates and binds chats and terminals.
 
-**Shared (`shared/`)** — RPC contracts, `contracts.ts` (`agent.metadata.mux` schema and `MUX_BIND_OPTION`, documented in [USAGE.md](USAGE.md#for-orchestrators-identifying-mux-agents)), settings, labels and `persisted-names.ts` (every name written to users' machines).
+**Shared (`shared/`)** — RPC contracts, `contracts.ts` (`agent.metadata.mux` schema and `MUX_BIND_OPTION`, documented in [USAGE.md](USAGE.md#for-orchestrators-identifying-mux-agents)), settings, labels and `persisted-names.ts` (every name written to users' machines). Paseo bundles `shared/` for both client and server, and its plugin builder rejects Node built-ins there, so `shared/` never imports `node:*` or `server/`; Node-only helpers such as `server/uninstall-cleanup-core.mjs` (also used by `scripts/install-tmux-hooks.mjs`) live under `server/`. `test/shared-bundle-purity.test.ts` enforces this.
 
 ## Binding and validation
 
