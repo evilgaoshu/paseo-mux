@@ -183,9 +183,12 @@ describe("DecisionRow component", () => {
     stateCursor = 0;
     const modPath = "../client/decision-row.js";
     const { DecisionRow } = (await import(modPath)) as {
-      DecisionRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => ElementNode };
+      DecisionRow: (props: Record<string, unknown>) => {
+        type: { $$typeof?: symbol; type: (props: Record<string, unknown>) => ElementNode };
+        props: Record<string, unknown>;
+      };
     };
-    return DecisionRow.type({
+    const wrapped = DecisionRow({
       agentId: "agent-1",
       item: { type: "plugin", kind: "mux-decision", version: 1, data },
       theme: opts.theme ?? darkTheme,
@@ -193,14 +196,31 @@ describe("DecisionRow component", () => {
       host: { id: "local", label: "Local" },
       layout: { compact: true, platform: "ios" },
     });
+    return wrapped.type.type(wrapped.props);
   }
 
-  it("wraps DecisionRow in React.memo and enforces a >= 44pt minimum touch target even on single-line rows", async () => {
+  it("exports DecisionRow as a plain function wrapping a React.memo child and enforces a >= 44pt minimum touch target", async () => {
     const modPath = "../client/decision-row.js";
     const { DecisionRow } = (await import(modPath)) as {
-      DecisionRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => ElementNode };
+      DecisionRow: (props: Record<string, unknown>) => { type: { $$typeof?: symbol } };
     };
-    expect(DecisionRow.$$typeof).toBe(Symbol.for("react.memo"));
+    // Paseo's client loader checks `typeof Component === "function"` and rejects React.memo objects directly.
+    expect(typeof DecisionRow).toBe("function");
+
+    const wrapped = DecisionRow({
+      agentId: "agent-1",
+      item: {
+        type: "plugin",
+        kind: "mux-decision",
+        version: 1,
+        data: { kind: "tool", outcome: "approved", source: "paseo", title: "", at: "2026-11-12T13:10:00.000Z" },
+      },
+      theme: darkTheme,
+      timestamp: new Date(NOW),
+      host: { id: "local", label: "Local" },
+      layout: { compact: true, platform: "ios" },
+    });
+    expect(wrapped.type.$$typeof).toBe(Symbol.for("react.memo"));
 
     const singleLine = await renderDecisionRow({
       kind: "tool",

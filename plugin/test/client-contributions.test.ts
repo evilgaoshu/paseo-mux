@@ -79,4 +79,34 @@ describe("client contributions", () => {
     expect(clientFiles.length).toBeGreaterThan(0);
     expect(offenders).toEqual([]);
   });
+
+  it("exports every Paseo-registered client component as a plain function, not React.memo", async () => {
+    // Paseo's client loader checks `typeof Component === "function"` and rejects React.memo exotic objects.
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    const entrySource = await readFile(join(root, "index.client.tsx"), "utf8");
+    const registered = new Set<string>();
+    for (const match of entrySource.matchAll(/Component:\s*([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+      registered.add(match[1]);
+    }
+    expect(registered.size).toBeGreaterThan(0);
+
+    const importMap = new Map<string, string>();
+    for (const match of entrySource.matchAll(/import\s*\{([^}]+)\}\s*from\s*"(\.\/client\/[^"]+)"/g)) {
+      const modulePath = `${match[2].replace(/^\.\//, "")}.tsx`;
+      for (const spec of match[1].split(",")) {
+        const name = spec.trim().split(/\s+as\s+/).pop()?.trim();
+        if (name) importMap.set(name, modulePath);
+      }
+    }
+
+    const offenders: string[] = [];
+    for (const name of registered) {
+      const relPath = importMap.get(name);
+      expect(relPath, `expected ${name} to be imported from ./client/*`).toBeDefined();
+      const source = await readFile(join(root, relPath!), "utf8");
+      const memoExport = new RegExp(`export\\s+(?:const|let|var)\\s+${name}\\s*=\\s*(?:React\\.)?memo\\s*\\(`);
+      if (memoExport.test(source)) offenders.push(`${relPath}:${name}`);
+    }
+    expect(offenders).toEqual([]);
+  });
 });
