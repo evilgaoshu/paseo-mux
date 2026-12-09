@@ -117,12 +117,15 @@ describe("tick interval", () => {
     expect(tickIntervalMs([])).toBeNull();
   });
 
-  it("derives per-row leaf tick intervals without ticking static, plain, or degraded/read-only rows", () => {
+  it("derives per-row leaf tick intervals for visible times and live screen-reader speech without ticking static rows", () => {
     expect(rowTickIntervalMs(plain().agent, NOW, true)).toBeNull();
     expect(rowTickIntervalMs(item().agent, NOW, false)).toBeNull();
-    // Degraded and read-only rows suppress live time facts in non-expanded rows -> no timer.
-    expect(rowTickIntervalMs(item({ status: "blocked", inputMode: "degraded", cache: cache(255) }).agent, NOW, true)).toBeNull();
-    expect(rowTickIntervalMs(item({ status: "blocked", inputReady: false, lastActivityAt: new Date(NOW - 30_000).toISOString(), cache: cache(255) }).agent, NOW, false)).toBeNull();
+    // Degraded and read-only rows without live timestamps/cache schedule no timer.
+    expect(rowTickIntervalMs(item({ status: "blocked", inputMode: "degraded" }).agent, NOW, true)).toBeNull();
+    expect(rowTickIntervalMs(item({ status: "idle", inputReady: false }).agent, NOW, false)).toBeNull();
+    // Degraded and read-only rows WITH live timestamps/cache tick only at 60s for VoiceOver accessibilityLabel (never 1 Hz).
+    expect(rowTickIntervalMs(item({ status: "blocked", inputMode: "degraded", cache: cache(255) }).agent, NOW, true)).toBe(60000);
+    expect(rowTickIntervalMs(item({ status: "blocked", inputReady: false, lastActivityAt: new Date(NOW - 30_000).toISOString(), cache: cache(255) }).agent, NOW, false)).toBe(60000);
     // Blocked + cooling cache displays the countdown -> 1 Hz under 120s.
     expect(rowTickIntervalMs(item({ status: "blocked", lastActivityAt: new Date(NOW - 60_000).toISOString(), cache: cache(255) }).agent, NOW, true)).toBe(1000);
     // Idle + cooling cache displays lastActivityAt (not the cache countdown) -> slow 15s tick.
@@ -130,10 +133,10 @@ describe("tick interval", () => {
     // State duration / session start fallbacks -> slow 15s tick.
     expect(rowTickIntervalMs(item({ status: "working", stateChangedAt: new Date(NOW - 120_000).toISOString() }).agent, NOW, true)).toBe(15000);
     expect(rowTickIntervalMs(item({ status: "idle", sessionStartedAt: new Date(NOW - 3600_000).toISOString() }).agent, NOW, true)).toBe(15000);
-    // Cache-only fallback: warm <120s ticks at 1 Hz; warm >=120s at 15s; compact cold is static (null), wide cold ticks at 15s; in-use/unknown are static.
+    // Cache-only fallback: warm <120s ticks at 1 Hz; warm >=120s at 15s; compact cold drops to 60s (for live speech), wide cold ticks at 15s; in-use/unknown are static.
     expect(rowTickIntervalMs(item({ status: "idle", cache: cache(200) }).agent, NOW, true)).toBe(1000);
     expect(rowTickIntervalMs(item({ status: "idle", cache: cache(10) }).agent, NOW, true)).toBe(15000);
-    expect(rowTickIntervalMs(item({ status: "idle", cache: cache(400) }).agent, NOW, true)).toBeNull();
+    expect(rowTickIntervalMs(item({ status: "idle", cache: cache(400) }).agent, NOW, true)).toBe(60000);
     expect(rowTickIntervalMs(item({ status: "idle", cache: cache(400) }).agent, NOW, false)).toBe(15000);
     expect(rowTickIntervalMs(item({ status: "working", cache: cache(255) }).agent, NOW, false)).toBeNull();
   });

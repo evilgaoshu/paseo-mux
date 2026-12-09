@@ -4,9 +4,10 @@ import type { FlatAgent, PaneSection } from "../client/view.js";
 
 /**
  * Real render-count and tick-isolation harness for issue #72:
- * mounts real `WorkspaceSection` -> `PaneRow` -> `PaneRowMeta` -> `useTick` instances with per-instance hook state
- * and `React.memo` shallow-prop bailout, proving that leaf ticks never re-render unchanged sections or parent rows
- * and that static / filtered / empty lists schedule zero timers.
+ * mounts real `WorkspaceSection` -> `PaneRow` -> `PaneRowContent` -> `useTick` instances with per-instance hook state
+ * and `React.memo` shallow-prop bailout, proving that leaf ticks update both visible times and VoiceOver
+ * `accessibilityLabel` without re-rendering unchanged sections or parent rows, and that static / filtered / empty lists
+ * schedule zero timers.
  */
 
 interface EffectSlot {
@@ -177,6 +178,11 @@ function collectText(node: unknown): string[] {
   if (Array.isArray(node)) return node.flatMap(collectText);
   const el = node as ElementNode;
   return el.props && "children" in el.props ? collectText(el.props.children) : [];
+}
+
+function pressableA11yLabel(node: unknown): string {
+  const el = node as ElementNode | null;
+  return typeof el?.props?.accessibilityLabel === "string" ? el.props.accessibilityLabel : "";
 }
 
 const appStateListeners = new Set<(state: string) => void>();
@@ -368,15 +374,15 @@ afterEach(() => {
 });
 
 describe("leaf clock tick isolation and render counts (Issue #72)", () => {
-  it("ticks only the cooling PaneRowMeta leaf without re-rendering WorkspaceSection, PaneRow, or unchanged sections, and schedules zero timers when empty/static", async () => {
+  it("ticks only active PaneRowContent leaves (updating visible times and accessibilityLabel) without re-rendering WorkspaceSection, PaneRow, or static leaves", async () => {
     const wsPath = "../client/ui/workspace-section.js";
     const rowPath = "../client/ui/pane-row.js";
     const stylesPath = "../client/ui/styles.js";
-    const [{ WorkspaceSection }, { PaneRow, PaneRowMeta }, { useStyles }] = await Promise.all([
+    const [{ WorkspaceSection }, { PaneRow, PaneRowContent }, { useStyles }] = await Promise.all([
       import(wsPath) as Promise<{ WorkspaceSection: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown } }>,
       import(rowPath) as Promise<{
         PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
-        PaneRowMeta: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
+        PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
       }>,
       import(stylesPath) as Promise<{ useStyles: (theme: typeof THEME, compact: boolean) => Record<string, unknown> }>,
     ]);
@@ -407,7 +413,7 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
       terminalId: "hc:t-idle",
       title: "Idle agent",
       status: "idle",
-      lastActivityAt: new Date(NOW - 120 * 1000).toISOString(), // 15s tick
+      lastActivityAt: new Date(NOW - 60 * 1000).toISOString(), // 1m ago -> 15s tick
     });
 
     const sectionCooling: PaneSection = {
@@ -449,68 +455,83 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
 
     const sections = findInstances(mountedRoot, WorkspaceSection);
     const rows = findInstances(mountedRoot, PaneRow);
-    const metas = findInstances(mountedRoot, PaneRowMeta);
+    const contents = findInstances(mountedRoot, PaneRowContent);
     expect(sections).toHaveLength(2);
     expect(rows).toHaveLength(3);
-    expect(metas).toHaveLength(3);
+    expect(contents).toHaveLength(3);
 
-    const coolingMeta = metas.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-cooling")!;
-    const shellMeta = metas.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-shell")!;
-    const idleMeta = metas.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-idle")!;
+    const coolingLeaf = contents.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-cooling")!;
+    const shellLeaf = contents.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-shell")!;
+    const idleLeaf = contents.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-idle")!;
 
-    expect(collectText(coolingMeta.output).join("")).toContain("cache 45s⚠\uFE0E est.");
+    expect(collectText(coolingLeaf.output).join("")).toContain("cache 45s⚠\uFE0E est.");
+    expect(pressableA11yLabel(coolingLeaf.output)).toContain("cache estimated cold in less than a minute");
+    expect(pressableA11yLabel(idleLeaf.output)).toContain("active 1 minute ago");
     // Only 1 shared AppState listener across all mounted leaves (static shell didn't even subscribe).
     expect(appStateMock.addEventListener).toHaveBeenCalledTimes(1);
     expect(appStateListeners.size).toBe(1);
-    // 2 timers total: 1s for coolingMeta + 15s for idleMeta (0 for static shellMeta).
+    // 2 timers total (1 per active row, never duplicated): 1s for coolingLeaf + 15s for idleLeaf (0 for static shellLeaf).
     expect(vi.getTimerCount()).toBe(2);
 
-    // Advance 5 seconds: 5 1 Hz ticks on coolingMeta ONLY.
+    // Advance 5 seconds: 5 1 Hz ticks on coolingLeaf ONLY.
     vi.advanceTimersByTime(5_000);
     expect(sections[0]!.renderCount).toBe(1);
     expect(sections[1]!.renderCount).toBe(1);
     for (const row of rows) expect(row.renderCount).toBe(1);
-    expect(shellMeta.renderCount).toBe(1);
-    expect(idleMeta.renderCount).toBe(1);
-    expect(coolingMeta.renderCount).toBe(6);
-    expect(collectText(coolingMeta.output).join("")).toContain("cache 40s⚠\uFE0E est.");
+    expect(shellLeaf.renderCount).toBe(1);
+    expect(idleLeaf.renderCount).toBe(1);
+    expect(coolingLeaf.renderCount).toBe(6);
+    expect(collectText(coolingLeaf.output).join("")).toContain("cache 40s⚠\uFE0E est.");
 
-    // Advance another 10 seconds (15s total): idleMeta ticks once, unchanged sections & PaneRows STILL never re-render.
+    // Advance another 10 seconds (15s total): idleLeaf ticks once, unchanged sections & PaneRows STILL never re-render.
     vi.advanceTimersByTime(10_000);
     expect(sections[0]!.renderCount).toBe(1);
     expect(sections[1]!.renderCount).toBe(1);
     for (const row of rows) expect(row.renderCount).toBe(1);
-    expect(shellMeta.renderCount).toBe(1);
-    expect(idleMeta.renderCount).toBe(2);
-    expect(coolingMeta.renderCount).toBe(16);
-    expect(collectText(coolingMeta.output).join("")).toContain("cache 30s⚠\uFE0E est.");
+    expect(shellLeaf.renderCount).toBe(1);
+    expect(idleLeaf.renderCount).toBe(2);
+    expect(coolingLeaf.renderCount).toBe(16);
+    expect(collectText(coolingLeaf.output).join("")).toContain("cache 30s⚠\uFE0E est.");
 
-    // Advance past countdown expiry (30s more -> 45s elapsed): compact cache goes cold -> `1000 -> null` with zero leaked 1 Hz timers.
+    // Advance past countdown expiry (30s more -> 45s elapsed): compact cache goes cold -> `1000 -> 60000` (speech cadence), dropping the 1 Hz timer with zero leaks.
     vi.advanceTimersByTime(30_000);
-    expect(collectText(coolingMeta.output).join("")).toContain("cache cold est.");
-    expect(vi.getTimerCount()).toBe(1); // only idleMeta's 15s timer remains
-    const coolingRendersAtCold = coolingMeta.renderCount;
+    expect(collectText(coolingLeaf.output).join("")).toContain("cache cold est.");
+    expect(vi.getTimerCount()).toBe(2); // 1 slow 60s timer for coolingLeaf speech + 1 15s timer for idleLeaf
+    const coolingRendersAtCold = coolingLeaf.renderCount;
     vi.advanceTimersByTime(5_000);
-    expect(coolingMeta.renderCount).toBe(coolingRendersAtCold); // no leaked 1 Hz timer
+    expect(coolingLeaf.renderCount).toBe(coolingRendersAtCold); // no leaked 1 Hz timer
+
+    // Advance 10s more (60s total elapsed): idleLeaf updates BOTH visible time and VoiceOver accessibilityLabel ("active 1 minute ago" -> "active 2 minutes ago") without re-rendering PaneRow or WorkspaceSection.
+    vi.advanceTimersByTime(10_000);
+    expect(collectText(idleLeaf.output).join("")).toContain("active 2m");
+    expect(pressableA11yLabel(idleLeaf.output)).toContain("active 2 minutes ago");
     expect(sections[0]!.renderCount).toBe(1);
     expect(sections[1]!.renderCount).toBe(1);
     for (const row of rows) expect(row.renderCount).toBe(1);
+    expect(shellLeaf.renderCount).toBe(1);
 
-    // Backgrounding the app pauses remaining leaf timers; resuming catches up immediately and re-arms.
+    // Advance 45s more (105s total, 60s after cold): coolingLeaf fires its single 60s speech tick and updates accessibilityLabel to cold-ago wording.
+    vi.advanceTimersByTime(45_000);
+    expect(coolingLeaf.renderCount).toBe(coolingRendersAtCold + 1);
+    expect(pressableA11yLabel(coolingLeaf.output)).toContain("cache estimated cold less than a minute ago");
+
+    // Backgrounding the app pauses all remaining leaf timers; resuming catches up immediately and re-arms.
     appStateMock.currentState = "background";
     for (const listener of appStateListeners) listener("background");
     expect(vi.getTimerCount()).toBe(0);
-    const idleRendersWhileBg = idleMeta.renderCount;
-    vi.advanceTimersByTime(30_000);
-    expect(idleMeta.renderCount).toBe(idleRendersWhileBg);
+    const idleRendersWhileBg = idleLeaf.renderCount;
+    vi.advanceTimersByTime(60_000);
+    expect(idleLeaf.renderCount).toBe(idleRendersWhileBg);
 
     appStateMock.currentState = "active";
     for (const listener of appStateListeners) listener("active");
-    expect(idleMeta.renderCount).toBeGreaterThan(idleRendersWhileBg);
-    expect(vi.getTimerCount()).toBe(1);
-    expect(collectText(idleMeta.output).join("")).toContain("active 3m");
+    expect(idleLeaf.renderCount).toBeGreaterThan(idleRendersWhileBg);
+    expect(vi.getTimerCount()).toBe(2);
+    expect(collectText(idleLeaf.output).join("")).toContain("active 3m");
+    expect(pressableA11yLabel(idleLeaf.output)).toContain("active 3 minutes ago");
+    expect(pressableA11yLabel(coolingLeaf.output)).toContain("cache estimated cold 1 minute ago");
 
-    // Filter out the cooling section so only a static plain shell remains -> zero timers and zero listeners.
+    // Filter out active rows so only a static plain shell remains -> zero timers and zero listeners.
     mountedRoot.props = makeRootProps([{ ...sectionUnchanged, items: [staticShell] }]);
     renderInstance(mountedRoot);
     expect(vi.getTimerCount()).toBe(0);

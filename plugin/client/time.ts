@@ -192,6 +192,7 @@ export function isCacheAlert(state: CacheState, status: PaneAgentStatus): boolea
 
 export const TICK_FAST_MS = 1000;
 export const TICK_SLOW_MS = 15000;
+export const TICK_SPEECH_MS = 60000;
 const COUNTDOWN_WINDOW_SEC = 120;
 
 /**
