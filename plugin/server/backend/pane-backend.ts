@@ -50,6 +50,11 @@ export interface BackendParams {
     /** Screen read options matching how `expected_screen_hash` was computed. */
     screen?: { source?: string; lines?: number; strip_ansi?: boolean };
   };
+  /**
+   * Type text; no Enter is appended. `bracketed: true` wraps it in a bracketed paste. Non-bracketed text is literal:
+   * backends may turn "\n" into Enter (herdr-core sends CR) and drop other control characters; use `pane.send_keys`
+   * for keys.
+   */
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
   "agent.list": { terminal_id?: string };
   "agent.get": { target: string };

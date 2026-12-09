@@ -93,6 +93,7 @@ function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onC
       }
       onClose();
     },
+    // The toast is the only restart error surface: it still shows if the sheet was closed while restarting.
     onError: (error) => toast.error(errorMessage(error)),
   });
   const restartInFlight = useIsMutating({ mutationKey: restartMutationKey }) > 0;
@@ -270,7 +271,6 @@ function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onC
 
       <ErrorText error={link.error ? `Couldn't open a chat: ${errorMessage(link.error)}` : null} styles={styles} />
       <ErrorText error={terminal.error ? errorMessage(terminal.error) : null} styles={styles} />
-      <ErrorText error={restart.error ? errorMessage(restart.error) : null} styles={styles} />
 
       {agent.attachCommand ? (
         <SheetSection label="Attach from any terminal" styles={styles}>
