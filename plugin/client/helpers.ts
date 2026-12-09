@@ -54,7 +54,7 @@ export function statusLabel(status: PaneAgentStatus): string {
 }
 
 /** Status is never colour alone: each has a glyph and a word. */
-const STATUS_GLYPHS: Record<PaneAgentStatus, string> = { working: "▶", blocked: "!", done: "✓", idle: "○", unknown: "?" };
+const STATUS_GLYPHS: Record<PaneAgentStatus, string> = { working: "▶\uFE0E", blocked: "!", done: "✓", idle: "○", unknown: "?" };
 
 export function statusGlyph(status: PaneAgentStatus): string {
   return STATUS_GLYPHS[status];

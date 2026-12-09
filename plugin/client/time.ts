@@ -151,7 +151,7 @@ export function cacheText(state: CacheState, compact: boolean): string | null {
     case "warm":
       return compact ? `cache ${formatSpan(state.secondsLeft)} est.` : `cache cold in ${formatSpan(state.secondsLeft)} (est.)`;
     case "cooling":
-      return compact ? `cache ${formatSpan(state.secondsLeft)}⚠ est.` : `cache cold in ${formatSpan(state.secondsLeft)} ⚠ (est.)`;
+      return compact ? `cache ${formatSpan(state.secondsLeft)}⚠\uFE0E est.` : `cache cold in ${formatSpan(state.secondsLeft)} ⚠\uFE0E (est.)`;
     case "cold":
       return compact ? "cache cold est." : -state.secondsLeft < 60 ? "cache cold just now (est.)" : `cache cold ${formatSpan(-state.secondsLeft)} ago (est.)`;
   }
@@ -192,13 +192,15 @@ export function isCacheAlert(state: CacheState, status: PaneAgentStatus): boolea
 
 export const TICK_FAST_MS = 1000;
 export const TICK_SLOW_MS = 15000;
+export const TICK_SPEECH_MS = 60000;
 const COUNTDOWN_WINDOW_SEC = 120;
 
 /**
- * How often the one screen-level clock should tick: every second while any visible countdown is under two minutes, else
- * every 15 seconds. Takes the states as of the last tick.
+ * How often a clock should tick: null when there are no states (never tick an empty list), every second while any
+ * visible countdown is under two minutes, else every 15 seconds. Takes the states as of the last tick.
  */
-export function tickIntervalMs(states: readonly CacheState[]): number {
+export function tickIntervalMs(states: readonly CacheState[]): number | null {
+  if (states.length === 0) return null;
   const counting = states.some((state) => (state.kind === "warm" || state.kind === "cooling") && state.secondsLeft < COUNTDOWN_WINDOW_SEC);
   return counting ? TICK_FAST_MS : TICK_SLOW_MS;
 }

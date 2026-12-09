@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { describeDecision, describeDecisionOption, type DecisionRowData } from "../shared/decision.js";
@@ -10,10 +10,10 @@ import {
   formatDecisionTime,
   isLongDecisionContent,
 } from "./decision.js";
-import { paletteFor } from "./ui/styles.js";
+import { HIT, paletteFor } from "./ui/styles.js";
 
 /** Timeline row for a decided approval or question: outcome tone/glyph, decision time, and expandable request title. */
-export function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<DecisionRowData>) {
+export const DecisionRow = memo(function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<DecisionRowData>) {
   const [expanded, setExpanded] = useState(false);
   const c = theme.colors;
   const data = item.data;
@@ -35,6 +35,8 @@ export function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<
       onPress={() => setExpanded((prev) => !prev)}
       style={({ pressed }) => [
         {
+          minHeight: HIT,
+          justifyContent: "center",
           paddingVertical: 6,
           paddingHorizontal: 12,
           gap: 3,
@@ -93,4 +95,4 @@ export function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<
       ) : null}
     </Pressable>
   );
-}
+});

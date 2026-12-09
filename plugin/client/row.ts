@@ -1,10 +1,10 @@
 import type { FlatAgent } from "./view.js";
 import { agentSpeech, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
-import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, type CacheState } from "./time.js";
+import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, TICK_SLOW_MS, TICK_SPEECH_MS, tickIntervalMs, type CacheState } from "./time.js";
 
 /**
- * The strings one agent row shows, built from plain values so the row component can be memoised on them: the screen's
- * tick re-renders every row, and only a row whose text actually changed repaints.
+ * The strings one agent row shows, built from plain values for `PaneRowContent` (the row's leaf clock): only visible
+ * rows with live visual or spoken time/cache facts tick, leaving `WorkspaceSection` and `PaneRow` memoised across ticks.
  */
 export interface RowTexts {
   /** Line 2: where the agent is (and its folder when that adds something). */
@@ -60,6 +60,35 @@ function compactTimeFact(
   if (started) return `started ${narrow ? stripAgo(started) : started}`;
   if (cache) return cache;
   return "";
+}
+
+/**
+ * Tick interval for one visible non-expanded row's leaf clock, or null when neither its visible line 2 nor its
+ * screen-reader `accessibilityLabel` changes over time (e.g. plain terminals without timestamps, or agents with no
+ * live timestamps/cache). Uses 1 Hz only while actively displaying a cache countdown under two minutes, 15 s for
+ * visible relative times, and 60 s when line 2 is visually static (degraded/read-only/compact cold cache) while the
+ * spoken accessibility label still carries a live time or cache fact.
+ */
+export function rowTickIntervalMs(agent: FlatAgent["agent"], nowMs: number, compact = false): number | null {
+  const state = classifyCache(agent.cache, agent.status, nowMs);
+  const hasLastActivity = agoText(agent.lastActivityAt, nowMs) !== null;
+  const hasStateDur = !agent.plain && stateDurationText(agent.stateChangedAt, agent.stateChangedExact, nowMs) !== null;
+  const hasLiveCacheSpeech = state.kind === "warm" || state.kind === "cooling" || state.kind === "cold";
+  const speechInterval = hasLastActivity || hasStateDur || hasLiveCacheSpeech ? TICK_SPEECH_MS : null;
+
+  const degraded = agent.inputMode === "degraded";
+  const readOnly = !degraded && agent.inputReady === false;
+  if (degraded || readOnly) return speechInterval;
+  const cache = cacheText(state, compact);
+  if (isCacheAlert(state, agent.status) && cache) return tickIntervalMs([state]);
+  if (hasLastActivity) return TICK_SLOW_MS;
+  if (hasStateDur) return TICK_SLOW_MS;
+  if (agoText(agent.sessionStartedAt, nowMs, false) !== null) return TICK_SLOW_MS;
+  if (cache !== null) {
+    if (state.kind === "warm" || state.kind === "cooling") return tickIntervalMs([state]);
+    if (state.kind === "cold" && !compact) return TICK_SLOW_MS;
+  }
+  return speechInterval;
 }
 
 export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { compact: boolean; grouped: boolean; expanded?: boolean }): RowTexts {

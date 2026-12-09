@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { overviewAgentSchema } from "../shared/rpc.js";
 import { clockText, clockTextMs, cacheColdAtMs, classifyCache, cacheText, stateDurationText, tickIntervalMs } from "../client/time.js";
-import { detailLines, rowTexts } from "../client/row.js";
+import { detailLines, rowTexts, rowTickIntervalMs } from "../client/row.js";
 import type { FlatAgent } from "../client/view.js";
 import { agentLabel } from "../client/helpers.js";
 
@@ -109,12 +109,36 @@ describe("wording", () => {
 });
 
 describe("tick interval", () => {
-  it("goes fast as soon as a countdown is in its last two minutes and back to slow when none is", () => {
+  it("goes fast as soon as a countdown is in its last two minutes, slow otherwise, and null when empty", () => {
     const warm = classifyCache(cache(200), "idle", NOW); // 100 s left
     const far = classifyCache(cache(10), "idle", NOW);
     expect(tickIntervalMs([far])).toBe(15000);
     expect(tickIntervalMs([far, warm])).toBe(1000);
-    expect(tickIntervalMs([])).toBe(15000);
+    expect(tickIntervalMs([])).toBeNull();
+  });
+
+  it("derives per-row leaf tick intervals for visible times and live screen-reader speech without ticking static rows", () => {
+    expect(rowTickIntervalMs(plain().agent, NOW, true)).toBeNull();
+    expect(rowTickIntervalMs(item().agent, NOW, false)).toBeNull();
+    // Degraded and read-only rows without live timestamps/cache schedule no timer.
+    expect(rowTickIntervalMs(item({ status: "blocked", inputMode: "degraded" }).agent, NOW, true)).toBeNull();
+    expect(rowTickIntervalMs(item({ status: "idle", inputReady: false }).agent, NOW, false)).toBeNull();
+    // Degraded and read-only rows WITH live timestamps/cache tick only at 60s for VoiceOver accessibilityLabel (never 1 Hz).
+    expect(rowTickIntervalMs(item({ status: "blocked", inputMode: "degraded", cache: cache(255) }).agent, NOW, true)).toBe(60000);
+    expect(rowTickIntervalMs(item({ status: "blocked", inputReady: false, lastActivityAt: new Date(NOW - 30_000).toISOString(), cache: cache(255) }).agent, NOW, false)).toBe(60000);
+    // Blocked + cooling cache displays the countdown -> 1 Hz under 120s.
+    expect(rowTickIntervalMs(item({ status: "blocked", lastActivityAt: new Date(NOW - 60_000).toISOString(), cache: cache(255) }).agent, NOW, true)).toBe(1000);
+    // Idle + cooling cache displays lastActivityAt (not the cache countdown) -> slow 15s tick.
+    expect(rowTickIntervalMs(item({ status: "idle", lastActivityAt: new Date(NOW - 60_000).toISOString(), cache: cache(255) }).agent, NOW, true)).toBe(15000);
+    // State duration / session start fallbacks -> slow 15s tick.
+    expect(rowTickIntervalMs(item({ status: "working", stateChangedAt: new Date(NOW - 120_000).toISOString() }).agent, NOW, true)).toBe(15000);
+    expect(rowTickIntervalMs(item({ status: "idle", sessionStartedAt: new Date(NOW - 3600_000).toISOString() }).agent, NOW, true)).toBe(15000);
+    // Cache-only fallback: warm <120s ticks at 1 Hz; warm >=120s at 15s; compact cold drops to 60s (for live speech), wide cold ticks at 15s; in-use/unknown are static.
+    expect(rowTickIntervalMs(item({ status: "idle", cache: cache(200) }).agent, NOW, true)).toBe(1000);
+    expect(rowTickIntervalMs(item({ status: "idle", cache: cache(10) }).agent, NOW, true)).toBe(15000);
+    expect(rowTickIntervalMs(item({ status: "idle", cache: cache(400) }).agent, NOW, true)).toBe(60000);
+    expect(rowTickIntervalMs(item({ status: "idle", cache: cache(400) }).agent, NOW, false)).toBe(15000);
+    expect(rowTickIntervalMs(item({ status: "working", cache: cache(255) }).agent, NOW, false)).toBeNull();
   });
 });
 
@@ -160,10 +184,10 @@ describe("compact vs expanded row view", () => {
     });
     const wide = rowTexts(alerting, "Approve", NOW, { compact: false, grouped: true, expanded: false });
     expect(wide.alert).toBe(true);
-    expect(wide.times).toBe("cache cold in 45s ⚠ (est.)");
+    expect(wide.times).toBe("cache cold in 45s ⚠\uFE0E (est.)");
     const narrow = rowTexts(alerting, "Approve", NOW, { compact: true, grouped: true, expanded: false });
     expect(narrow.alert).toBe(true);
-    expect(narrow.times).toBe("cache 45s⚠ est.");
+    expect(narrow.times).toBe("cache 45s⚠\uFE0E est.");
     expect(narrow.place).toBe("Blocked · one"); // phone compact drops state duration from place
 
     // Without lastActivityAt, the inlineStateDur guard must still keep the cache alert in times (not state duration in head).
@@ -175,7 +199,7 @@ describe("compact vs expanded row view", () => {
     });
     const narrowAlertOnly = rowTexts(alertingNoActivity, "Approve", NOW, { compact: true, grouped: true, expanded: false });
     expect(narrowAlertOnly.place).toBe("Blocked · one");
-    expect(narrowAlertOnly.times).toBe("cache 45s⚠ est.");
+    expect(narrowAlertOnly.times).toBe("cache 45s⚠\uFE0E est.");
     expect(narrowAlertOnly.alert).toBe(true);
 
     // When read-only is also true on a blocked cooling-cache phone row (no lastActivityAt), read-only wins and is spoken.
