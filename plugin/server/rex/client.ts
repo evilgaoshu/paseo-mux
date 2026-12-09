@@ -312,9 +312,13 @@ export class RexClient extends RexAgentsLayer implements PaneBackend {
           server,
           env: this.baseEnv,
           spawnRex: this.spawnRex,
-          // Always fetch live for the observed host so pushed `rex events` never diff against a stale TTL cache.
+          // Always fetch live for the observed host so pushed `rex events` never diff against a stale TTL cache. The
+          // local fetch is shared with (and cached for) overview polls; see fetchLocalSnapshotLive.
           snapshot: (snapSignal) =>
-            this.fetchHostSnapshot(server, { signal: snapSignal }).then((snap) => ({ panes: snap.panes, agents: snap.agents })),
+            (server
+              ? this.fetchHostSnapshot(server, { signal: snapSignal })
+              : this.fetchLocalSnapshotLive({ signal: snapSignal })
+            ).then((snap) => ({ panes: snap.panes, agents: snap.agents })),
           signal: upstreamSignal,
           debounceMs: this.debounceMs,
         }),

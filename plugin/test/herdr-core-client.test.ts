@@ -27,6 +27,7 @@ import {
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
+import { toLiteralTerminalText } from "../server/herdr-core/agents.js";
 
 interface RpcCall {
   id: number | string;
@@ -639,6 +640,29 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     expect(ch9Frames[0]?.kind).toBe(HC_FRAME_KIND.AUTOMATIC_INPUT);
     expect(ch9Frames[0]?.payload.toString("utf8")).toBe("printf '%s%s\\n' PASEO_HC_ LITERAL_OK");
     expect(ch9Frames[1]?.kind).toBe(HC_FRAME_KIND.CLOSE);
+  });
+
+  it("maps newlines in literal sendText to CR (Enter) and drops escape/control bytes", async () => {
+    fake
+      .on("terminal.get", () => ({ address: "t6", cols: 160, rows: 48, state: "live", labels: {} }))
+      .on("terminal.attach", () => ({
+        channel: 9,
+        automatic_input: true,
+        resize_notifications: false,
+        terminal: { address: "t6", cols: 160, rows: 48, state: "live", labels: {} },
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    await client.request("pane.send_text", { pane_id: "hc:t6", text: "y\n", bracketed: false });
+    await client.request("pane.send_text", { pane_id: "hc:t6", text: "a\u001b[31mb\tc\r\nd\u0007", bracketed: false });
+    // Only control characters: nothing is written at all.
+    await client.request("pane.send_text", { pane_id: "hc:t6", text: "\u001b", bracketed: false });
+
+    const inputs = fake.frames
+      .filter((f) => f.channel === 9 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT)
+      .map((f) => f.payload.toString("utf8"));
+    expect(inputs).toEqual(["y\r", "a[31mb\tc\rd"]);
+    expect(toLiteralTerminalText("one\ntwo")).toBe("one\rtwo");
   });
 
   it("delivers standalone bracketed paste without Enter via framed terminal.attach (AUTOMATIC_INPUT + DATA fallback)", async () => {

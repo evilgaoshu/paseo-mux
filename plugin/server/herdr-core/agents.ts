@@ -26,6 +26,15 @@ import {
 import { HerdrCoreObserverLayer } from "./observer.js";
 
 /** Workspace/tab/pane writes and agent interaction of `HerdrCoreClient`. */
+/**
+ * Literal `pane.send_text` payload as raw terminal bytes. A newline becomes CR, which is what the Enter key sends
+ * (the earlier `terminal.keys` path mapped "\n" to `enter`; a raw LF is Ctrl+J to a raw-mode TUI and never submits).
+ * Other C0 controls and DEL are dropped, so text cannot smuggle escape sequences: keys go through `pane.send_keys`.
+ */
+export function toLiteralTerminalText(text: string): string {
+  return text.replace(/\r\n|\n/g, "\r").replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/g, "");
+}
+
 export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
   async createWorkspace(
     params: { cwd?: string; label?: string },
@@ -209,8 +218,10 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
       await this.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     } else {
       // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
-      // deliver literal UTF-8 bytes without pressing Enter over the framed `terminal.attach` channel.
-      await this.sendFramedInput(addr, Buffer.from(text, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      // deliver literal UTF-8 bytes over the framed `terminal.attach` channel instead.
+      const literal = toLiteralTerminalText(text);
+      if (!literal) return { type: "ok" };
+      await this.sendFramedInput(addr, Buffer.from(literal, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     }
     this.invalidateSnapshotCache();
     return { type: "ok" };

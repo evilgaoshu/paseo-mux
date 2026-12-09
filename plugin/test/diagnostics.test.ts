@@ -216,6 +216,18 @@ it("buildDiagnostics abbreviates paseoUsageGuard.configPath and companions paths
   expect(JSON.stringify(out)).not.toContain("oauth-secret");
 });
 
+it("mux.diagnostics never probes the CLI of an adapter disabled in Settings", async () => {
+  fake.reply("agent.list", { type: "agent_list", agents: [] });
+  const enabledResult = diagnosticsSchema.parse(await setup()());
+  expect(enabledResult.cliVersions?.agents).toEqual({ pi: null });
+
+  const disabledResult = diagnosticsSchema.parse(await setup({
+    readSettings: async () => ({ piEnabled: false, enabled: (id: string) => id !== "pi" }),
+  })());
+  expect(disabledResult.enabledHarnesses).toEqual({ pi: false });
+  expect(disabledResult.cliVersions?.agents).toEqual({});
+});
+
 it("mux.diagnostics records installed cliVersions even when every backend daemon is unreachable, and degrades cleanly on probe failure", async () => {
   const withVersions = await setup({
     connect: async () => { throw new Error("All daemons stopped"); },
