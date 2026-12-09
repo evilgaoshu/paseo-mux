@@ -76,9 +76,10 @@ export function detectTmuxScreenStatus(
       bottom8.includes("do you want to proceed?") ||
       bottom8.includes("do you want to allow") ||
       bottom8.includes("do you trust the files in this folder?") ||
-      bottom8.includes("is this a project you created or one you trust?") ||
+      // The trust question sits above a wrapped explanation and the option list, so look further up than bottom8.
+      // Never match the bare "Enter to confirm · Esc to cancel" footer: Claude's own pickers share it.
+      bottom12.includes("is this a project you created or one you trust?") ||
       (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
-      (bottom2.includes("enter to confirm") && bottom2.includes("esc to cancel")) ||
       (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
     ) {
       return "blocked";
@@ -98,7 +99,8 @@ export function detectTmuxScreenStatus(
     if (
       bottom8.includes("do you want to allow") ||
       (bottom2.includes("[y/n]") && bottom8.includes("confirm")) ||
-      (bottom2.includes("navigate") && bottom2.includes("enter select")) ||
+      // Only the trust question itself: the "↑↓ navigate  enter select" footer is pi-tui's generic SelectList hint,
+      // also shown by /model, /resume, /settings and /tree.
       bottom12.includes("trust project folder?")
     ) {
       return "blocked";

@@ -257,8 +257,9 @@ export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): P
     {
       id: "rex",
       command: explicitRex || "rex",
-      args: ["version"],
-      fallbackArgs: [["--version"]],
+      // Same no-autostart guard RexClient puts on every call (flag + env): a diagnostics probe must never start Rex.
+      args: ["--autostart=false", "version"],
+      fallbackArgs: [["--autostart=false", "--version"]],
       extraEnv: { REX_AUTOSTART: "0" },
     },
     { id: "tmux", command: "tmux", args: ["-V"] },
