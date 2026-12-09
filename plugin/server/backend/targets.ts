@@ -9,6 +9,8 @@ export interface ListPaneTargetsOptions {
    * outage on that backend throws instead of degrading to another backend's empty list.
    */
   terminalId?: string;
+  /** Allow backends to reuse a short-TTL cached snapshot instead of forcing a fresh probe (read-only reconciles). */
+  cached?: boolean;
   /**
    * Also list `pane.list` panes that have no detected agent (a shell, an editor, a build), as synthetic entries with
    * `agent: null`, status `unknown` and the label {@link PLAIN_PANE_LABEL}. Only the Mux screen asks: a plain pane is
@@ -57,7 +59,10 @@ export function mergePlainPanes(agents: readonly AgentInfo[], panes: readonly Pa
  * in `pane.list` but not in `agent.list`. A merged plain pane carries `agent_status: "unknown"`.
  */
 export async function listPaneTargets(request: BackendRequestFn, opts: ListPaneTargetsOptions = {}): Promise<AgentInfo[]> {
-  const params = opts.terminalId ? { terminal_id: opts.terminalId } : {};
+  const params = {
+    ...(opts.terminalId ? { terminal_id: opts.terminalId } : {}),
+    ...(opts.cached ? { cached: true } : {}),
+  };
   const agents = AgentListResultSchema.parse(await request("agent.list", params, { signal: opts.signal })).agents;
   if (!opts.includePlain) return agents;
   const panes = opts.panes ?? PaneListResultSchema.parse(await request("pane.list", {}, { signal: opts.signal })).panes;

@@ -260,12 +260,32 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
 
   /**
    * With `terminalId` (a session validating its bound pane) the list is read live from the pane's own host, bypassing
-   * the overview cache, and a remote host that cannot be reached throws instead of yielding an empty list: an outage
-   * must surface as a disconnect, never as "agent unavailable".
+   * the overview cache unless `cached` is true (read-only reconcile reusing a fresh host snapshot). On a cache miss, a
+   * remote host that cannot be reached throws instead of yielding an empty list: an outage must surface as a
+   * disconnect, never as "agent unavailable".
    */
-  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+  async agentList(options: RequestOptions = {}, terminalId?: string, cached = false): Promise<AgentListResult> {
     const target = terminalId ? parseRexPaneTarget(terminalId) : null;
-    if (target) return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
+    if (target) {
+      if (cached) {
+        const key = target.host ?? "";
+        const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
+        const snap = this.hostSnapshots.get(key);
+        const healthy = !target.host || (this.remoteFailureCount.get(key) ?? 0) === 0;
+        const canonicalId = toRexPaneId(target.id, target.host);
+        if (healthy && snap && ttl > 0) {
+          const age = Date.now() - snap.fetchedAt;
+          if (
+            age >= 0 &&
+            age < ttl &&
+            snap.agents.some((a) => a.terminal_id === canonicalId || a.terminal_id === terminalId)
+          ) {
+            return { type: "agent_list", agents: snap.agents };
+          }
+        }
+      }
+      return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
+    }
     const { agents } = await this.snapshotState(options);
     return { type: "agent_list", agents };
   }

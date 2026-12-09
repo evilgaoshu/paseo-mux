@@ -48,7 +48,9 @@ export class LiveSession {
   private queue: Promise<void> = Promise.resolve();
   /** The one reconcile that is queued behind the running work and has not started yet. */
   private queuedReconcile: Promise<void> | null = null;
+  private queuedFresh = false;
   private notifyTimer: NodeJS.Timeout | undefined;
+  private notifyFresh = false;
   private lastNotifyAt = 0;
   /** Status-evidence mode: one reconcile timer armed for the tracker's next deadline. */
   private deadlineTimer: NodeJS.Timeout | undefined;
@@ -106,6 +108,8 @@ export class LiveSession {
     this.timer = undefined;
     clearTimeout(this.notifyTimer);
     this.notifyTimer = undefined;
+    this.notifyFresh = false;
+    this.queuedFresh = false;
     clearTimeout(this.deadlineTimer);
     this.deadlineTimer = undefined;
     clearTimeout(this.connectivityNoticeTimer);
@@ -136,7 +140,9 @@ export class LiveSession {
       try {
         handle = await session.deps.subscribe([
           { type: "pane.agent_status_changed", pane_id: paneId },
-          { type: "pane.updated" }, { type: "pane.moved" }, { type: "pane.agent_detected" },
+          { type: "pane.updated", pane_id: paneId },
+          { type: "pane.moved" },
+          { type: "pane.agent_detected", pane_id: paneId },
         ], { signal: controller.signal });
         if (controller.signal.aborted || epoch !== this.streamEpoch) return;
         for await (const event of handle) {
@@ -193,15 +199,47 @@ export class LiveSession {
     }
     // Even a valid socket acknowledgement is not a validated native session. A resync marker means notifications were
     // dropped locally (see the client's queue bounds): one fresh snapshot recovers whatever they carried.
-    if (event.event === "observer.connected" || event.event === "observer.resync") { await this.reconcile(); return; }
-    const data = event.data as Record<string, unknown> | undefined;
-    if (event.event === "pane.agent_status_changed" || event.event === "pane_agent_status_changed") {
-      const paneId = typeof data?.pane_id === "string" ? data.pane_id : subscribedPane;
-      if (paneId !== this.session.state.paneId) return;
+    if (event.event === "observer.connected" || event.event === "observer.resync") {
+      await this.reconcile({ fresh: true });
+      return;
     }
+    if (!this.shouldHandlePaneEvent(event, subscribedPane)) return;
     // Lifecycle events are deliberately re-resolved by terminal identity. Never
     // mutate our native ref from a global event for another pane.
-    this.notify();
+    const isMove = event.event === "pane.moved" || event.event === "pane_moved";
+    this.notify(isMove ? { fresh: true } : undefined);
+  }
+
+  /**
+   * Drop pane lifecycle events that explicitly belong to another pane/terminal so one noisy pane cannot wake every
+   * open session on the same backend. Events without any pane or terminal id (e.g. a bare `pane.moved`) still trigger
+   * a full re-resolve defensively.
+   */
+  private shouldHandlePaneEvent(event: SubscriptionEventEnvelope, subscribedPane: string): boolean {
+    const data = event.data && typeof event.data === "object"
+      ? (event.data as Record<string, unknown>)
+      : undefined;
+    const ownPaneId = this.session.state.paneId;
+    if (event.event === "pane.agent_status_changed" || event.event === "pane_agent_status_changed") {
+      const paneId = typeof data?.pane_id === "string" ? data.pane_id : subscribedPane;
+      return paneId === ownPaneId;
+    }
+    const paneObj = data?.pane && typeof data.pane === "object"
+      ? (data.pane as Record<string, unknown>)
+      : undefined;
+    const paneIds: string[] = [];
+    for (const candidate of [data?.pane_id, paneObj?.pane_id, data?.old_pane_id, data?.previous_pane_id]) {
+      if (typeof candidate === "string" && candidate.length > 0) paneIds.push(candidate);
+    }
+    const terminalIds: string[] = [];
+    for (const candidate of [data?.terminal_id, paneObj?.terminal_id]) {
+      if (typeof candidate === "string" && candidate.length > 0) terminalIds.push(candidate);
+    }
+    const ownTerminalId = this.session.state.binding.terminalId;
+    if (ownTerminalId && terminalIds.includes(ownTerminalId)) return true;
+    if (paneIds.length > 0) return ownPaneId !== null && paneIds.includes(ownPaneId);
+    if (terminalIds.length > 0) return false;
+    return true;
   }
 
   private serialize(work: () => Promise<void>): Promise<void> {
@@ -212,15 +250,19 @@ export class LiveSession {
   readTranscript(): Promise<void> { return this.serialize(() => this.doReadTranscript()); }
 
   /** Ask for a refresh without waiting for it; bursts are spaced by NOTIFY_MIN_INTERVAL_MS. */
-  private notify(): void {
-    if (!this.running || this.notifyTimer) return;
+  private notify(options: { fresh?: boolean } = {}): void {
+    if (!this.running) return;
+    if (options.fresh) this.notifyFresh = true;
+    if (this.notifyTimer) return;
     const now = Date.now();
     const wait = Math.min(NOTIFY_MIN_INTERVAL_MS, this.lastNotifyAt + NOTIFY_MIN_INTERVAL_MS - now);
     const run = () => {
       this.notifyTimer = undefined;
+      const fresh = this.notifyFresh;
+      this.notifyFresh = false;
       if (!this.running) return;
       this.lastNotifyAt = Date.now();
-      void this.reconcile();
+      void this.reconcile(fresh ? { fresh: true } : undefined);
     };
     if (wait <= 0) run();
     else this.notifyTimer = setTimeout(run, wait);
@@ -230,16 +272,19 @@ export class LiveSession {
    * At most one reconcile waits behind the running work. It reads the state when it starts, so a caller that joins it
    * observes state at least as new as its own call: the latest state wins and a burst never grows the queue.
    */
-  reconcile(): Promise<void> {
+  reconcile(options: { fresh?: boolean } = {}): Promise<void> {
+    if (options.fresh) this.queuedFresh = true;
     if (this.queuedReconcile) return this.queuedReconcile;
     const next = this.serialize(async () => {
+      const fresh = this.queuedFresh;
+      this.queuedFresh = false;
       this.queuedReconcile = null;
       const session = this.session;
       if (session.isAborted || session.state.outcome !== "active") return;
       const generation = session.state.generation;
       const wasConnected = session.state.connected;
       try {
-        const agent = await session.validateAgent();
+        const agent = await session.validateAgent(false, undefined, { cached: wasConnected && !fresh });
         if (!agent || !session.current(generation)) return;
         const state = session.state;
         if (this.statusEvidence) {

@@ -216,7 +216,14 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     return { type: "ok" };
   }
 
-  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+  async agentList(options: RequestOptions = {}, terminalId?: string, cached = false): Promise<AgentListResult> {
+    if (terminalId && cached) {
+      const hadShared = this.freshSnapshotCache() !== null || this.snapshotInFlight !== null;
+      const { agents } = await this.buildSnapshot(options, false);
+      if (!hadShared || agents.some((a) => a.terminal_id === terminalId)) {
+        return { type: "agent_list", agents };
+      }
+    }
     const { agents } = await this.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
