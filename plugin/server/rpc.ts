@@ -415,15 +415,6 @@ function backendKindOfId(id: string): BackendKind | undefined {
   return undefined;
 }
 
-function healthyBackendsOf(backends: BackendsHealth | undefined): ReadonlySet<BackendKind> | "all" {
-  if (!backends) return "all";
-  const healthy = new Set<BackendKind>();
-  if (backends.herdrCore?.enabled && backends.herdrCore.available) healthy.add("herdr-core");
-  if (backends.rex?.enabled && backends.rex.available) healthy.add("rex");
-  if (backends.tmux.enabled && backends.tmux.available) healthy.add("tmux");
-  return healthy;
-}
-
 export function registerManagementRpcs(server: Pick<PluginServerContext, "handle">, deps: ManagementDeps): () => void {
   const check = deps.checkDirectory ?? checkDirectory;
   const home = () => (deps.homedir ?? homedir)();
@@ -483,13 +474,19 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     { recheckUnavailable = false }: { recheckUnavailable?: boolean } = {},
   ): Promise<{
     req: BackendRequestFn;
+    listAgents: () => Promise<{ agents: AgentInfo[]; succeededBackends: ReadonlySet<BackendKind> | "all" }>;
     version: string;
     backends?: BackendsHealth;
   }> => {
     const effectiveMode: BackendMode = mode ?? "auto";
     if (deps.backend) {
       const { version } = await deps.backend.connect();
-      return { req: deps.backend.request, version };
+      const req = deps.backend.request;
+      return {
+        req,
+        listAgents: async () => ({ agents: await listPaneTargets(req), succeededBackends: "all" as const }),
+        version,
+      };
     }
     const useHerdrCore = effectiveMode === "auto" || effectiveMode === "herdr-core";
     const useRex = effectiveMode === "auto" || effectiveMode === "rex";
@@ -546,6 +543,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     ].filter(Boolean);
     return {
       req: (method, params) => composite.request(method, params),
+      listAgents: () => composite.listAgentsWithSources({}),
       version: versionParts.join(" · ") || "available",
       backends,
     };
@@ -556,8 +554,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     try {
       await finishedUnseen.load();
       const { backendMode } = await deps.readSettings();
-      const { req, backends } = await resolveActiveBackend(backendMode);
-      const agents = await listPaneTargets(req);
+      const { listAgents } = await resolveActiveBackend(backendMode);
+      const { agents, succeededBackends } = await listAgents();
       const at = now();
       for (const agent of agents) {
         stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
@@ -579,7 +577,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
           sessionRef: sessionRefOf(agent),
           plain: !agent.agent,
         })),
-        healthyBackendsOf(backends),
+        succeededBackends,
       );
     } catch {
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
@@ -624,6 +622,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
 
   interface AgentFacts {
     summary: TranscriptSummary;
+    /** True only when a transcript read actually succeeded (distinguishes "read with no assistant replies" from timeout/error/disabled/remote). */
+    transcriptRead: boolean;
     lastActivity: ReturnType<typeof pickLastActivity>;
   }
   /** Session-file facts for one agent; a missing or unreadable file is just "no facts". */
@@ -658,7 +658,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     }
     const summary = read?.summary ?? EMPTY_SUMMARY;
     const transcriptAt = laterIso(summary.lastAssistantAt, summary.lastUserAt);
-    return { summary, lastActivity: pickLastActivity({ transcriptAt, fileMtime: read?.mtime ?? null, chatAt }) };
+    return { summary, transcriptRead: read !== null, lastActivity: pickLastActivity({ transcriptAt, fileMtime: read?.mtime ?? null, chatAt }) };
   };
 
   /** Folders the configured backends' workspaces and agents are in; empty when unavailable. */
@@ -868,12 +868,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         deps.herdrCoreClient ? findHerdrCoreBinary() : Promise.resolve(null),
         deps.tmuxClient ? findTmuxBinary() : Promise.resolve(null),
       ]);
-      const [workspaces, tabs, panes, rawAgents] = await Promise.all([
+      const [workspaces, tabs, panes, agentListing] = await Promise.all([
         active.req("workspace.list", {}).then((r) => WorkspaceListResultSchema.parse(r).workspaces),
         active.req("tab.list", {}).then((r) => TabListResultSchema.parse(r).tabs),
         active.req("pane.list", {}).then((r) => PaneListResultSchema.parse(r).panes),
-        listPaneTargets(active.req),
+        active.listAgents(),
       ]);
+      const rawAgents = agentListing.agents;
       // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
       const agents = mergePlainPanes(rawAgents, panes);
       const isPlain = (agent: AgentInfo) => !agent.agent;
@@ -916,7 +917,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
             sessionRef: sessionRefOf(agent),
             status: agent.agent_status,
             completionSeq: agent.completion_seq ?? null,
-            lastAssistantAt: fact.summary.lastAssistantAt,
+            lastAssistantAt: fact.transcriptRead ? fact.summary.lastAssistantAt : undefined,
             paseoAgentId: bound?.owner.agentId ?? null,
             plain: false,
           });
@@ -943,7 +944,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
             sessionRef: sessionRefOf(agent),
             plain: isPlain(agent),
           })),
-          healthyBackendsOf(active.backends),
+          agentListing.succeededBackends,
         );
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));

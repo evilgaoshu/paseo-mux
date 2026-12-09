@@ -90,6 +90,7 @@ vi.mock("@tanstack/react-query", () => ({
 vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => vi.fn(),
   useInstallCompanion: () => mockInstallCompanion,
+  useMarkPaneSeen: () => vi.fn(),
   useOpenAgent: () => ({ link: { isPending: false, error: null }, open: vi.fn() }),
   useOpenTerminal: () => ({ isPending: false, error: null, mutate: vi.fn() }),
 }));
