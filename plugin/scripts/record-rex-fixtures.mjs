@@ -684,6 +684,21 @@ export function runRexCommand(rexBin, args, options = {}) {
 }
 
 /**
+ * True for an NDJSON event that belongs to another (pre-existing, possibly personal) Rex session.
+ * @param {string} line
+ * @param {string} sessionId
+ * @param {NormalizationContext} ctx
+ * @returns {boolean}
+ */
+function isForeignSessionEvent(line, sessionId, ctx) {
+  const rec = asRecord(parseJsonSafe(line));
+  if (!rec) return false;
+  const payload = asRecord(rec.payload);
+  const eventSession = asString(rec.session_id) ?? asString(payload?.session_id) ?? null;
+  return Boolean(eventSession && eventSession !== sessionId && eventSession !== ctx.idMap.get(sessionId));
+}
+
+/**
  * Capture a bounded sample of `rex --autostart=false events --all --json` NDJSON lines while triggering a benign action.
  * @param {string} rexBin
  * @param {string} sessionId
@@ -759,7 +774,9 @@ async function recordEventsStream(rexBin, sessionId, blockId, ctx, options = {})
         if (line) rawLines.push(line);
         nl = buf.indexOf("\n");
       }
-      if (rawLines.length >= 2) {
+      // Count only events we keep: stopping on raw lines flaked when the unrelated-session line arrived in one chunk
+      // and the second relevant event in a later one.
+      if (!stoppedByRecorder && rawLines.filter((l) => !isForeignSessionEvent(l, sessionId, ctx)).length >= 2) {
         stopChild();
       }
     });
@@ -804,14 +821,10 @@ async function recordEventsStream(rexBin, sessionId, blockId, ctx, options = {})
   /** @type {string[]} */
   const normalizedLines = [];
   for (const line of rawLines) {
+    if (isForeignSessionEvent(line, sessionId, ctx)) continue;
     const parsed = parseJsonSafe(line);
     const rec = asRecord(parsed);
     if (rec) {
-      const payload = asRecord(rec.payload);
-      const eventSession = asString(rec.session_id) ?? asString(payload?.session_id) ?? null;
-      if (eventSession && eventSession !== sessionId && eventSession !== ctx.idMap.get(sessionId)) {
-        continue;
-      }
       const normObj = normalizeJsonValue(rec, ctx);
       parsedEvents.push(normObj);
       normalizedLines.push(JSON.stringify(normObj));
