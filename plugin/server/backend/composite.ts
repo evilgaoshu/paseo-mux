@@ -234,6 +234,14 @@ export interface CompositeBackendClient extends PaneBackendClient {
     options?: GuardedSendKeysOptions,
   ): Promise<GuardedSendKeysResult>;
   checkHealth(options?: HealthCheckOptions): Promise<BackendsHealth>;
+  /**
+   * List agents across all enabled backends, along with the exact backend slots whose `agent.list`
+   * request succeeded in this call (unlike cached `checkHealth()`).
+   */
+  listAgentsWithSources(
+    params?: BackendParams["agent.list"],
+    reqOptions?: RequestOptions,
+  ): Promise<{ agents: AgentInfo[]; succeededBackends: ReadonlySet<BackendSlot> }>;
 }
 
 type ListMethod = "workspace.list" | "tab.list" | "pane.list" | "agent.list" | "integration.list";
@@ -379,11 +387,11 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     return GuardedSendKeysResultSchema.parse(raw);
   }
 
-  async function requestList<M extends ListMethod>(
+  async function requestListWithSources<M extends ListMethod>(
     method: M,
     params: BackendParams[M] | undefined,
     reqOptions?: RequestOptions,
-  ): Promise<BackendResults[M]> {
+  ): Promise<{ value: BackendResults[M]; succeededBackends: ReadonlySet<BackendSlot> }> {
     const enabled = enabledBackends();
     if (enabled.length === 0) throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
 
@@ -391,13 +399,19 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       enabled.map((entry) => entry.client.request(method, params, reqOptions)),
     );
     const successes: Partial<Record<BackendSlot, BackendResults[M]>> = {};
+    const succeededBackends = new Set<BackendSlot>();
     const errors: unknown[] = [];
     for (let i = 0; i < enabled.length; i++) {
       const result = settled[i]!;
-      if (result.status === "fulfilled") successes[enabled[i]!.kind] = result.value;
-      else errors.push(result.reason);
+      if (result.status === "fulfilled") {
+        const kind = enabled[i]!.kind;
+        successes[kind] = result.value;
+        succeededBackends.add(kind);
+      } else {
+        errors.push(result.reason);
+      }
     }
-    if (Object.keys(successes).length === 0) {
+    if (succeededBackends.size === 0) {
       throw errors[0] ?? new Error(`${method} failed on all enabled backends`);
     }
 
@@ -441,7 +455,23 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         }
       }
     };
-    return (await merge()) as BackendResults[M];
+    return { value: (await merge()) as BackendResults[M], succeededBackends };
+  }
+
+  async function requestList<M extends ListMethod>(
+    method: M,
+    params: BackendParams[M] | undefined,
+    reqOptions?: RequestOptions,
+  ): Promise<BackendResults[M]> {
+    return (await requestListWithSources(method, params, reqOptions)).value;
+  }
+
+  async function listAgentsWithSources(
+    params?: BackendParams["agent.list"],
+    reqOptions?: RequestOptions,
+  ): Promise<{ agents: AgentInfo[]; succeededBackends: ReadonlySet<BackendSlot> }> {
+    const { value, succeededBackends } = await requestListWithSources("agent.list", params, reqOptions);
+    return { agents: value.agents, succeededBackends };
   }
 
   async function ping(reqOptions?: RequestOptions): Promise<PingResult> {
@@ -746,5 +776,6 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     integrationList,
     subscribe,
     checkHealth,
+    listAgentsWithSources,
   };
 }

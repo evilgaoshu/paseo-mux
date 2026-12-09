@@ -13,18 +13,20 @@ import os from "node:os";
 import path from "node:path";
 
 export const STATE_DIR_NAME = "paseo-mux";
+export const FINISHED_UNSEEN_STATE_FILE = "finished-unseen.json";
 export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
 export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
 export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
 
-export const KNOWN_STATE_FILES = Object.freeze(["claude-quota.json", "agy-quota.json"]);
+export const KNOWN_STATE_FILES = Object.freeze(["claude-quota.json", "agy-quota.json", FINISHED_UNSEEN_STATE_FILE]);
 
 const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
   /^claude-quota\.json$/,
   /^agy-quota\.json$/,
+  /^finished-unseen\.json$/,
   /^\.claude-quota-[A-Za-z0-9._-]+\.tmp$/,
-  // Orphaned atomic-write temp files from the server's quota cache writer (`server/quota.ts`).
-  /^(?:claude|agy)-quota\.json\.\d+\.[0-9a-f]+\.tmp$/,
+  // Orphaned atomic-write temp files from the server's quota cache and finished-unseen state writers.
+  /^(?:claude-quota|agy-quota|finished-unseen)\.json\.\d+\.[0-9a-f]+\.tmp$/,
 ]);
 
 const TMUX_SESSION_PATTERNS = Object.freeze([

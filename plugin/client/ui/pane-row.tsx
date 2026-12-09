@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
+import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import type { FlatAgent } from "../view.js";
@@ -199,7 +199,8 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const harnessLabel = harnessBadgeSpec(agent)?.label ?? null;
   const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
-  const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : statusLabel(agent.status);
+  const finishedUnseen = isFinishedUnseen(agent);
+  const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
   const pressDisabled = !primary || busy;
   const actionHint = primary === "openAgent" ? (agent.paseoAgentId ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
@@ -211,6 +212,9 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   );
   const titleRow = (
     <View style={styles.paneTitleRow}>
+      {finishedUnseen ? (
+        <View style={styles.unseenDot} testID="mux-unseen-dot" accessibilityElementsHidden importantForAccessibility="no" />
+      ) : null}
       <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
       {harness ? <Text style={styles.paneHarness} numberOfLines={1}>{harness}</Text> : null}
       {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}

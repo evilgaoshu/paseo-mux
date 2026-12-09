@@ -248,7 +248,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
           <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Status">
             <Text style={styles.filterLabel}>Status</Text>
             {visibleFilters.map(({ id, label }) => (
-              <Chip key={id} label={label} count={counts[id]} selected={filter === id} tone={id === "blocked" ? "warning" : undefined} onPress={() => setFilter(id)} accessibilityRole="tab" styles={styles} theme={theme} />
+              <Chip key={id} label={label} count={counts[id]} selected={filter === id} tone={id === "blocked" ? "warning" : id === "finished" ? "success" : undefined} onPress={() => setFilter(id)} accessibilityRole="tab" styles={styles} theme={theme} />
             ))}
           </View>
           {multiHost ? (

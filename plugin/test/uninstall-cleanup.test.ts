@@ -227,10 +227,12 @@ describe("uninstall-cleanup", () => {
     fs.writeFileSync(knownAttach, "png");
     fs.writeFileSync(unknownAttach, "precious-photo");
 
-    // Known quota caches removed, unknown file in stateBase preserved
+    // Known state files removed, unknown file in stateBase preserved
     const agyQuota = path.join(sb.stateBase, "agy-quota.json");
+    const finishedUnseen = path.join(sb.stateBase, "finished-unseen.json");
     const unknownStateBase = path.join(sb.stateBase, "user-note.txt");
     fs.writeFileSync(agyQuota, "{}\n");
+    fs.writeFileSync(finishedUnseen, '{"version":1,"entries":[]}\n');
     fs.writeFileSync(unknownStateBase, "keep me\n");
 
     const env = {
@@ -249,6 +251,7 @@ describe("uninstall-cleanup", () => {
     expect(fs.existsSync(knownBlock)).toBe(false);
     expect(fs.existsSync(knownAttach)).toBe(false);
     expect(fs.existsSync(agyQuota)).toBe(false);
+    expect(fs.existsSync(finishedUnseen)).toBe(false);
 
     // Empty state dirs removed via rmdir
     expect(fs.existsSync(customHcDir)).toBe(false);
@@ -370,6 +373,7 @@ describe("uninstall-cleanup", () => {
     const quotaTmps = [
       path.join(sb.stateBase, "agy-quota.json.4242.0a1b2c3d.tmp"),
       path.join(sb.stateBase, "claude-quota.json.4242.0a1b2c3d.tmp"),
+      path.join(sb.stateBase, "finished-unseen.json.4242.0a1b2c3d.tmp"),
     ];
     for (const file of [rexTmp, ...quotaTmps]) fs.writeFileSync(file, "{}\n");
     // Lookalike user file that must survive.

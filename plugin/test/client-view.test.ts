@@ -10,12 +10,15 @@ import {
   bucketOf,
   compareMuxOrder,
   filterCounts,
+  finishedUnseenAgents,
   flattenOverview,
   hostCounts,
   LOCAL_HOST,
   matchesBackend,
+  matchesFilter,
   matchesHost,
   matchesQuery,
+  PANE_FILTERS,
   paneBackend,
   paneHost,
   paneSections,
@@ -48,14 +51,53 @@ const sample = [
 
 describe("filter buckets", () => {
   it("puts each pane in at most one chip: done counts as idle, unknown only under All, plain panes only under Terminals", () => {
+    expect(PANE_FILTERS.map((f) => [f.id, f.label])).toEqual([
+      ["all", "All"],
+      ["blocked", "Needs you"],
+      ["finished", "Finished"],
+      ["working", "Working"],
+      ["idle", "Idle"],
+      ["terminals", "Terminals"],
+    ]);
     expect(bucketOf({ plain: false, status: "blocked" })).toBe("blocked");
     expect(bucketOf({ plain: false, status: "done" })).toBe("idle");
     expect(bucketOf({ plain: false, status: "unknown" })).toBeNull();
     expect(bucketOf({ plain: true, status: "unknown" })).toBe("terminals");
   });
+  it("buckets finished-unseen idle/done agents under finished, while blocked/working/plain take precedence", () => {
+    expect(bucketOf({ plain: false, status: "idle", finishedUnseen: true })).toBe("finished");
+    expect(bucketOf({ plain: false, status: "done", finishedUnseen: true })).toBe("finished");
+    expect(bucketOf({ plain: false, status: "done", finishedUnseen: false })).toBe("idle");
+    expect(bucketOf({ plain: false, status: "blocked", finishedUnseen: true })).toBe("blocked");
+    expect(bucketOf({ plain: false, status: "working", finishedUnseen: true })).toBe("working");
+    expect(bucketOf({ plain: false, status: "unknown", finishedUnseen: true })).toBeNull();
+    expect(bucketOf({ plain: true, status: "idle", finishedUnseen: true })).toBe("terminals");
+
+    expect(matchesFilter({ plain: false, status: "idle", finishedUnseen: true }, "finished")).toBe(true);
+    expect(matchesFilter({ plain: false, status: "idle", finishedUnseen: true }, "all")).toBe(true);
+    expect(matchesFilter({ plain: false, status: "idle", finishedUnseen: true }, "idle")).toBe(false);
+    expect(matchesFilter({ plain: false, status: "blocked", finishedUnseen: true }, "finished")).toBe(false);
+  });
   it("counts agents under All and plain panes separately", () => {
-    expect(filterCounts(flattenOverview(sample))).toEqual({ all: 4, blocked: 1, working: 1, idle: 1, terminals: 2 });
-    expect(filterCounts([])).toEqual({ all: 0, blocked: 0, working: 0, idle: 0, terminals: 0 });
+    expect(filterCounts(flattenOverview(sample))).toEqual({ all: 4, blocked: 1, finished: 0, working: 1, idle: 1, terminals: 2 });
+    expect(filterCounts([])).toEqual({ all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 0 });
+
+    const withFinished = [
+      ws(1, "alpha", [
+        tab(1, "t", [
+          agent("f2", { paneNumber: 2, status: "done", finishedUnseen: true }),
+          agent("f1", { paneNumber: 1, status: "idle", finishedUnseen: true }),
+          agent("seen", { paneNumber: 3, status: "done", finishedUnseen: false }),
+          agent("blk", { paneNumber: 4, status: "blocked", finishedUnseen: true }),
+          agent("wrk", { paneNumber: 5, status: "working", finishedUnseen: true }),
+          plain("sh", { paneNumber: 6, finishedUnseen: true }),
+        ]),
+      ]),
+    ];
+    const flat = flattenOverview(withFinished);
+    expect(filterCounts(flat)).toEqual({ all: 5, blocked: 1, finished: 2, working: 1, idle: 1, terminals: 1 });
+    expect(ids(finishedUnseenAgents(flat))).toEqual(["f1", "f2"]);
+    expect(paneSections(withFinished, "finished", "").map((s) => ids(s.items))).toEqual([["f1", "f2"]]);
   });
 });
 
@@ -160,7 +202,7 @@ describe("order and call-out", () => {
 
 describe("older daemon", () => {
   it("an agent row without any of the new fields still parses, with no invented values", () => {
-    expect(agent("o")).toMatchObject({ paneNumber: null, lastActivityAt: null, lastActivitySource: null, stateChangedAt: null, stateChangedExact: false, stateChangeSeq: 0, sessionStartedAt: null, lastAssistantAt: null, model: null, cache: null });
+    expect(agent("o")).toMatchObject({ paneNumber: null, lastActivityAt: null, lastActivitySource: null, stateChangedAt: null, stateChangedExact: false, stateChangeSeq: 0, sessionStartedAt: null, lastAssistantAt: null, model: null, cache: null, finishedUnseen: false });
   });
 });
 
@@ -324,11 +366,11 @@ describe("backend filter", () => {
     // Status counts scoped by both host and backend filters
     const allItems = flattenOverview(multiBackendWorkspaces);
     const hcLocal = allItems.filter((item) => matchesHost(item.agent, LOCAL_HOST) && matchesBackend(item.agent, "herdr-core", item.workspace));
-    expect(filterCounts(hcLocal)).toEqual({ all: 1, blocked: 1, working: 0, idle: 0, terminals: 0 });
+    expect(filterCounts(hcLocal)).toEqual({ all: 1, blocked: 1, finished: 0, working: 0, idle: 0, terminals: 0 });
     const hcRemote = allItems.filter((item) => matchesHost(item.agent, "lacc") && matchesBackend(item.agent, "herdr-core", item.workspace));
-    expect(filterCounts(hcRemote)).toEqual({ all: 1, blocked: 0, working: 1, idle: 0, terminals: 1 });
+    expect(filterCounts(hcRemote)).toEqual({ all: 1, blocked: 0, finished: 0, working: 1, idle: 0, terminals: 1 });
     const tmuxLocal = allItems.filter((item) => matchesHost(item.agent, LOCAL_HOST) && matchesBackend(item.agent, "tmux", item.workspace));
-    expect(filterCounts(tmuxLocal)).toEqual({ all: 0, blocked: 0, working: 0, idle: 0, terminals: 2 });
+    expect(filterCounts(tmuxLocal)).toEqual({ all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 2 });
   });
 
   it("matches backend names in search queries", () => {

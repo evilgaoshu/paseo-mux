@@ -1,6 +1,6 @@
 import { cleanTitle } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
-import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, OverviewAgent, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
@@ -60,6 +60,11 @@ export function statusGlyph(status: PaneAgentStatus): string {
   return STATUS_GLYPHS[status];
 }
 
+/** True when a non-plain agent finished a turn while unseen and is not currently working or blocked. */
+export function isFinishedUnseen(agent: Pick<OverviewAgent, "plain" | "status"> & { finishedUnseen?: boolean }): boolean {
+  return !agent.plain && Boolean(agent.finishedUnseen) && (agent.status === "idle" || agent.status === "done");
+}
+
 const RAW_HASH_ID_RE = /^(?:sp|tb|hc:ws:sp|hc:tab:)[0-9a-f]{12,}$/i;
 
 /**
@@ -115,7 +120,10 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
   const { agent } = item;
   const state = agent.plain
     ? plainState(agent).toLowerCase()
-    : [statusLabel(agent.status).toLowerCase(), stateDurationSpeech(agent.stateChangedAt, agent.stateChangedExact, nowMs)].filter(Boolean).join(" ");
+    : [
+        isFinishedUnseen(agent) ? "finished, unseen" : statusLabel(agent.status).toLowerCase(),
+        stateDurationSpeech(agent.stateChangedAt, agent.stateChangedExact, nowMs),
+      ].filter(Boolean).join(" ");
   const parts = [label, state];
   const harness = harnessBadgeSpec(agent)?.label;
   if (harness && harness.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(harness);
