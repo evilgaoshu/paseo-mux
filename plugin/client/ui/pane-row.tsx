@@ -7,7 +7,7 @@ import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHos
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useOpenAgent, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
+import { useOpenAgent, useOpenAgentInFlight, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
 import { Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
@@ -137,6 +137,9 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const remoteMachine = remoteHostOf(agent.terminalId);
   const remoteStatus = remoteMachine && agent.terminalId.startsWith("hc:") ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
   const { link, open } = useOpenAgent(navigation, onChanged, remoteHosts);
+  // Also true while the pane's sheet (or anything else) is attaching a chat to it, so the row shows that open too.
+  const openInFlight = useOpenAgentInFlight(agent.terminalId);
+  const opening = link.isPending || openInFlight;
   const terminal = useOpenTerminal(navigation);
   const linkError = link.error ? `Couldn't open a chat: ${errorMessage(link.error)}` : null;
   const actions = rowActions(agent, {
@@ -159,7 +162,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
       navigation?.openWorkspace({ workspaceId });
     },
   });
-  const busy = link.isPending || terminal.isPending || importInstead.isPending;
+  const busy = opening || terminal.isPending || importInstead.isPending;
   const openTerminal = terminal.mutate;
   const press = useCallback(() => {
     if (busy) return;
@@ -181,7 +184,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const chatButton = !compact && actions.openAgent ? (
     <RowButton
       key="chat"
-      label={link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat"}
+      label={opening ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat"}
       accessibilityLabel={`${actions.openAgent === "bind" ? "Attach a chat to" : "Open chat for"} ${label}`}
       on={primary === "openAgent"}
       disabled={busy}
@@ -210,7 +213,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const finishedUnseen = isFinishedUnseen(agent);
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
-  const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : checkingRemote;
+  const pending = opening ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : checkingRemote;
   const pressDisabled = !primary || busy || primary === "remoteLoading";
   const actionHint =
     primary === "openAgent"

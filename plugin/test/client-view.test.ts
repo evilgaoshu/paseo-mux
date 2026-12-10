@@ -479,6 +479,23 @@ describe("remote poll gating", () => {
     expect(remotePollServerIds(resolutions, "gone", true).size).toBe(0);
   });
 
+  it("polls no remote host under a tmux or Rex Backend filter, which hides every remote herdr-core pane", () => {
+    for (const hostFilter of ["all", "homelab", "sgcc"]) {
+      expect(remotePollServerIds(resolutions, hostFilter, true, "tmux").size).toBe(0);
+      expect(remotePollServerIds(resolutions, hostFilter, true, "rex").size).toBe(0);
+    }
+    expect(remotePollServerIds(resolutions, "all", true, "rex")).toBe(remotePollServerIds(new Map(), "all", false));
+  });
+
+  it("polls under the all and herdr-core Backend filters exactly as the Host filter alone decides", () => {
+    for (const hostFilter of ["all", LOCAL_HOST, "homelab", "sgcc", "lacc"]) {
+      const hostOnly = [...remotePollServerIds(resolutions, hostFilter, true)];
+      expect([...remotePollServerIds(resolutions, hostFilter, true, "all")]).toEqual(hostOnly);
+      expect([...remotePollServerIds(resolutions, hostFilter, true, "herdr-core")]).toEqual(hostOnly);
+    }
+    expect([...remotePollServerIds(resolutions, "all", true, "herdr-core")]).toEqual(["srv_homelab", "srv_sgcc"]);
+  });
+
   it("polls nothing while the app is in the background, whatever the filter", () => {
     for (const filter of ["all", LOCAL_HOST, "homelab", "sgcc"]) {
       expect(remotePollServerIds(resolutions, filter, false).size).toBe(0);
@@ -664,5 +681,17 @@ describe("single-pass overview index", () => {
     }
     // The fixtures did exercise the cases the counts have to get right.
     expect(seen).toEqual({ remote: true, fallback: true, zeroChip: true, empty: true });
+  });
+
+  it("carries the flat pane list in flattenOverview's own order, sharing its pane objects with the sorted sections", () => {
+    for (let seed = 1; seed <= SEEDS; seed++) {
+      const workspaces = randomOverview(seeded(seed));
+      const index = indexOverview(workspaces);
+      expect(index.items, `seed ${seed}`).toEqual(flattenOverview(workspaces));
+      // Indexing sorts a copy: the flat list keeps the overview's order, and the sections hold those same pane objects.
+      const indexed = new Set(index.workspaces.flatMap((workspace) => workspace.panes.map((pane) => pane.item)));
+      expect(indexed, `seed ${seed}`).toEqual(new Set(index.items));
+      expect([...indexed].every((item) => index.items.includes(item)), `seed ${seed}`).toBe(true);
+    }
   });
 });

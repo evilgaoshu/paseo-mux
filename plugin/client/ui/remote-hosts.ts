@@ -6,7 +6,7 @@ import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
 import { MUX_METADATA_KEY } from "../../shared/contracts.js";
 import { agentActivityMs, summarizeRemoteMuxProviders, unwrapAgentEntry, type RemoteMuxProviderSummary, type RemoteProviderEntry } from "../../shared/remote.js";
 import type { OverviewWorkspace } from "../../shared/rpc.js";
-import { remotePollServerIds, type HostFilter } from "../view.js";
+import { remotePollServerIds, type BackendFilter, type HostFilter } from "../view.js";
 import {
   errorMessage,
   OVERVIEW_STALE_MS,
@@ -282,7 +282,7 @@ async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
 }
 
 /**
- * `polling` is false for a host out of the Host filter's scope or while the app is in the background (see
+ * `polling` is false for a host out of the Host or Backend filter's scope or while the app is in the background (see
  * {@link remotePollServerIds}): the query stays observed under the same key, so its cached probe still renders, but it
  * neither polls nor refetches on invalidation until it is back in scope.
  */
@@ -496,12 +496,14 @@ function stabilizeByMachine(
  * Resolves remote `herdr-core` machines appearing in `workspaces` against configured Paseo hosts (`useHosts`) and probes
  * each online matched host (`getPaseoClient(serverId)`) in an isolated TanStack Query so one host's failure never blocks
  * local panes or other remote hosts. Degrades cleanly (`supported: false`) on older Paseo clients without multi-host APIs.
- * Only hosts in `hostFilter`'s scope poll, and only in the foreground (see {@link remotePollServerIds}).
+ * Only hosts in `hostFilter`'s scope poll, none under a `backendFilter` that hides remote panes (`tmux`, `rex`), and only
+ * in the foreground (see {@link remotePollServerIds}).
  */
 export function useRemoteHosts(
   workspaces: readonly OverviewWorkspace[],
   currentServerId?: string | null,
   hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
 ): RemoteHostsState {
   const normalizedCurrentServerId = currentServerId ?? null;
   const foreground = useAppForeground();
@@ -570,8 +572,8 @@ export function useRemoteHosts(
   }, [supported, machines, hosts, normalizedCurrentServerId]);
 
   const pollServerIds = useMemo(
-    () => remotePollServerIds(resolutions.byMachine, hostFilter, foreground),
-    [resolutions.byMachine, hostFilter, foreground],
+    () => remotePollServerIds(resolutions.byMachine, hostFilter, foreground, backendFilter),
+    [resolutions.byMachine, hostFilter, foreground, backendFilter],
   );
   const queries = useMemo(
     () => resolutions.matchedServerIds.map((serverId) => remoteHostQueryOptions(serverId, pollServerIds.has(serverId))),
