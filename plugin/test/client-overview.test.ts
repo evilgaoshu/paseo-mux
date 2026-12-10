@@ -31,7 +31,9 @@ let mockOverviewState: {
 let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
 let mockRemoteHostsState: TestRemoteHostsState;
 const mockCopyText = vi.fn();
-const useRemoteHostsSpy = vi.fn((_workspaces: unknown, _currentServerId?: string | null) => mockRemoteHostsState);
+const useRemoteHostsSpy = vi.fn(
+  (_workspaces: unknown, _currentServerId?: string | null, _hostFilter?: string) => mockRemoteHostsState,
+);
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
 
@@ -99,7 +101,8 @@ vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
   useOverview: () => mockOverviewState,
-  useRemoteHosts: (workspaces: unknown, currentServerId?: string | null) => useRemoteHostsSpy(workspaces, currentServerId),
+  useRemoteHosts: (workspaces: unknown, currentServerId?: string | null, hostFilter?: string) =>
+    useRemoteHostsSpy(workspaces, currentServerId, hostFilter),
   useTick: useTickSpy,
 }));
 
@@ -702,7 +705,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
       { refresh, host: { id: "srv_mac", label: "MacBook Pro" } },
     );
 
-    expect(useRemoteHostsSpy).toHaveBeenCalledWith(workspaces, "srv_mac");
+    expect(useRemoteHostsSpy).toHaveBeenCalledWith(workspaces, "srv_mac", "all");
     const section = collectElements(tree, (el) => el.type === WorkspaceSection)[0];
     expect(section?.props?.remoteHosts).toBe(mockRemoteHostsState);
     const sheet = collectElements(tree, (el) => el.type === PaneSheet)[0];
@@ -718,6 +721,33 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     (section?.props?.onChanged as (() => void) | undefined)?.();
     expect(refresh).toHaveBeenCalledTimes(2);
     expect(refreshRemote).toHaveBeenCalledTimes(1);
+  });
+
+  it("scopes remote host polling to the active Host filter chip", async () => {
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t1"), piAgent("hc:homelab/t2"), piAgent("hc:sgcc/t3")]),
+    };
+    const hostChip = (tree: unknown, label: string) =>
+      collectElements(tree, (el) => el.type === Chip && el.props?.label === label && el.props?.icon !== undefined)[0];
+    const lastHostFilter = () => useRemoteHostsSpy.mock.calls.at(-1)?.[2];
+
+    let tree = await renderOverview(data);
+    expect(lastHostFilter()).toBe("all");
+
+    (hostChip(tree, "local")?.props?.onPress as (() => void) | undefined)?.();
+    tree = await renderOverview(data);
+    expect(lastHostFilter()).toBe("local");
+
+    (hostChip(tree, "sgcc")?.props?.onPress as (() => void) | undefined)?.();
+    tree = await renderOverview(data);
+    expect(lastHostFilter()).toBe("sgcc");
+
+    // A host filter whose panes are gone falls back to "all", and so does polling.
+    await renderOverview({ ...data, workspaces: workspaceWith([piAgent("hc:t1"), piAgent("hc:homelab/t2")]) });
+    expect(lastHostFilter()).toBe("all");
   });
 
   it("hides WorkspaceSection setup footer when remote herdr-core host is ready, shows accurate non-setup/setup footers, and keeps Rex unchanged", async () => {

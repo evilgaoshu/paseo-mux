@@ -16,6 +16,7 @@ import {
   type OverviewWorkspace,
 } from "../../shared/rpc.js";
 import { bindMuxChat, openMuxTerminal, type ResolveHome } from "../actions.js";
+import { remotePollServerIds, type HostFilter } from "../view.js";
 import {
   backendLabel,
   backendOf,
@@ -538,17 +539,22 @@ async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
   };
 }
 
+/**
+ * `polling` is false for a host out of the Host filter's scope or while the app is in the background (see
+ * {@link remotePollServerIds}): the query stays observed under the same key, so its cached probe still renders, but it
+ * neither polls nor refetches on invalidation until it is back in scope.
+ */
 export function remoteHostQueryOptions(
   serverId: string,
-  foreground: boolean,
+  polling: boolean,
 ): UseQueryOptions<RemoteHostProbeData> {
   return {
     queryKey: remoteHostQueryKey(serverId),
     queryFn: () => probeRemoteHost(serverId),
-    enabled: foreground,
+    enabled: polling,
     retry: OVERVIEW_RETRY_COUNT,
     retryDelay: overviewRetryDelay,
-    refetchInterval: foreground ? remoteHostRefetchInterval : false,
+    refetchInterval: polling ? remoteHostRefetchInterval : false,
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };
@@ -743,10 +749,12 @@ function stabilizeByMachine(
  * Resolves remote `herdr-core` machines appearing in `workspaces` against configured Paseo hosts (`useHosts`) and probes
  * each online matched host (`getPaseoClient(serverId)`) in an isolated TanStack Query so one host's failure never blocks
  * local panes or other remote hosts. Degrades cleanly (`supported: false`) on older Paseo clients without multi-host APIs.
+ * Only hosts in `hostFilter`'s scope poll, and only in the foreground (see {@link remotePollServerIds}).
  */
 export function useRemoteHosts(
   workspaces: readonly OverviewWorkspace[],
   currentServerId?: string | null,
+  hostFilter: HostFilter = "all",
 ): RemoteHostsState {
   const normalizedCurrentServerId = currentServerId ?? null;
   const foreground = useAppForeground();
@@ -814,9 +822,13 @@ export function useRemoteHosts(
     return next;
   }, [supported, machines, hosts, normalizedCurrentServerId]);
 
+  const pollServerIds = useMemo(
+    () => remotePollServerIds(resolutions.byMachine, hostFilter, foreground),
+    [resolutions.byMachine, hostFilter, foreground],
+  );
   const queries = useMemo(
-    () => resolutions.matchedServerIds.map((serverId) => remoteHostQueryOptions(serverId, foreground)),
-    [resolutions.matchedServerIds, foreground],
+    () => resolutions.matchedServerIds.map((serverId) => remoteHostQueryOptions(serverId, pollServerIds.has(serverId))),
+    [resolutions.matchedServerIds, pollServerIds],
   );
   const queryResults = useSafeQueries(queries);
 
