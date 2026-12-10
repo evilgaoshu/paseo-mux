@@ -528,11 +528,14 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
     });
     cleanups.push(() => client.dispose());
 
-    const internals = client as unknown as {
-      revisionByAddr: Map<string, number>;
-      pendingLaunches: Map<string, unknown>;
-      lastTtyByAddr: Map<string, unknown>;
-    };
+    // The per-address maps live in the client's injected `HcAddressState` collaborator.
+    const internals = (client as unknown as {
+      addresses: {
+        revisionByAddr: Map<string, number>;
+        pendingLaunches: Map<string, unknown>;
+        lastTtyByAddr: Map<string, unknown>;
+      };
+    }).addresses;
 
     // Populate all three maps for t1, t2, t3.
     for (const addr of ["t1", "t2", "t3"]) {

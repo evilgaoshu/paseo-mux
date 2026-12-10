@@ -1,4 +1,5 @@
 import { connect, type Socket } from "node:net";
+import { SharedObserverHub } from "../backend/observer-hub.js";
 import {
   BackendError,
   type BackendSubscription,
@@ -8,10 +9,29 @@ import {
 import { toHcPaneId, toHcWorkspaceId } from "./ids.js";
 import { type JsonRpcResponse, mapHcRpcError } from "./transport.js";
 import { DEFAULT_SPACE_ID, type HcStatus, type HcTerminal, mapHcStatusState } from "./parse.js";
-import { HerdrCoreSnapshotLayer } from "./snapshot.js";
+import type { HcAddressState, HcDisposeScope, HerdrCoreConfig } from "./core.js";
+import type { HerdrCoreSnapshots } from "./snapshot.js";
 
 /** `events.subscribe` upstream subscription and notification translation of `HerdrCoreClient`. */
-export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
+export class HerdrCoreObserver {
+  private readonly config: HerdrCoreConfig;
+  private readonly scope: HcDisposeScope;
+  private readonly snapshots: HerdrCoreSnapshots;
+  private readonly addresses: HcAddressState;
+  private readonly observerHub = new SharedObserverHub();
+
+  constructor(deps: { config: HerdrCoreConfig; scope: HcDisposeScope; snapshots: HerdrCoreSnapshots; addresses: HcAddressState }) {
+    this.config = deps.config;
+    this.scope = deps.scope;
+    this.snapshots = deps.snapshots;
+    this.addresses = deps.addresses;
+  }
+
+  /** Closes every shared upstream subscription (client dispose). */
+  dispose(): void {
+    this.observerHub.dispose();
+  }
+
   /**
    * Open (or join) the shared ref-counted JSON-RPC 2.0 `events.subscribe` stream on the `herdr-core` socket.
    * Translates `created`/`status`/`turn`/`title`/`labels`/`finished`/`removed`/`missed` notifications
@@ -21,7 +41,7 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
-    if (this.disposed) {
+    if (this.scope.disposed) {
       const empty = (async function* (): AsyncGenerator<SubscriptionEventEnvelope> {})();
       return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
@@ -29,7 +49,7 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
       "local",
       subscriptions,
       (upstreamSignal) => this.createUpstreamSubscription(upstreamSignal),
-      { signal: this.effectiveSignal(options.signal) },
+      { signal: this.scope.effectiveSignal(options.signal) },
     );
   }
 
@@ -108,7 +128,7 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
 
           try {
             const sock = await new Promise<Socket>((resolve, reject) => {
-              const s = connect({ path: self.socketPath });
+              const s = connect({ path: self.config.socketPath });
               activeSocket = s;
               let settled = false;
               let streamFailed = false;
@@ -137,11 +157,11 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
                   if (nl === -1) {
                     const tail = chunk.slice(offset);
                     const tailBytes = Buffer.byteLength(tail, "utf8");
-                    if (bufBytes + tailBytes > self.maxBufferBytes) {
+                    if (bufBytes + tailBytes > self.config.maxBufferBytes) {
                       failStream(
                         new BackendError(
                           "hc_buffer_overflow",
-                          `herdr-core subscription line exceeded ${self.maxBufferBytes} bytes`,
+                          `herdr-core subscription line exceeded ${self.config.maxBufferBytes} bytes`,
                         ),
                       );
                       return;
@@ -153,11 +173,11 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
                   const part = chunk.slice(offset, nl);
                   offset = nl + 1;
                   const partBytes = Buffer.byteLength(part, "utf8");
-                  if (bufBytes + partBytes > self.maxBufferBytes) {
+                  if (bufBytes + partBytes > self.config.maxBufferBytes) {
                     failStream(
                       new BackendError(
                         "hc_buffer_overflow",
-                        `herdr-core subscription line exceeded ${self.maxBufferBytes} bytes`,
+                        `herdr-core subscription line exceeded ${self.config.maxBufferBytes} bytes`,
                       ),
                     );
                     return;
@@ -166,11 +186,11 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
                   buf = "";
                   bufBytes = 0;
                   if (line.trim()) {
-                    if (queue.length >= self.maxEventQueue) {
+                    if (queue.length >= self.config.maxEventQueue) {
                       failStream(
                         new BackendError(
                           "hc_queue_overflow",
-                          `herdr-core subscription queue exceeded ${self.maxEventQueue} items`,
+                          `herdr-core subscription queue exceeded ${self.config.maxEventQueue} items`,
                         ),
                       );
                       return;
@@ -252,7 +272,7 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
               }
               if (msg.method === "heartbeat") continue;
               if (msg.method === "missed") {
-                self.invalidateSnapshotCache();
+                self.snapshots.invalidate();
                 const snapTerms = (msg.params?.terminals as HcTerminal[] | undefined) ?? [];
                 knownTerminals.clear();
                 for (const t of snapTerms) {
@@ -278,7 +298,7 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
               yield { event: "observer.disconnected", data: reason ? { reason } : undefined };
             }
             attempt++;
-            const delay = Math.min(self.reconnectBaseDelayMs * 2 ** (attempt - 1), self.reconnectMaxDelayMs);
+            const delay = Math.min(self.config.reconnectBaseDelayMs * 2 ** (attempt - 1), self.config.reconnectMaxDelayMs);
             await waitBackoff(delay);
           }
         }
@@ -322,13 +342,13 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
       (typeof params.address === "string" ? params.address : undefined);
 
     if (!addr) return [];
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     const prev = knownTerminals.get(addr);
 
     if (kind === "finished" || kind === "removed" || kind === "lost") {
       knownTerminals.delete(addr);
-      this.pruneAddress(addr);
-      const prevKind = prev ? this.getProbes().mapAppHint(prev.status?.app) : null;
+      this.addresses.prune(addr);
+      const prevKind = prev ? this.config.getProbes().mapAppHint(prev.status?.app) : null;
       const spaceId = prev?.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID;
       return prevKind
         ? [
@@ -386,8 +406,8 @@ export abstract class HerdrCoreObserverLayer extends HerdrCoreSnapshotLayer {
     }
     knownTerminals.set(addr, nextTerm);
 
-    const mapped = await this.mapTerminal(nextTerm);
-    const prevKind = prev ? this.getProbes().mapAppHint(prev.status?.app) : null;
+    const mapped = await this.snapshots.mapTerminal(nextTerm);
+    const prevKind = prev ? this.config.getProbes().mapAppHint(prev.status?.app) : null;
     const prevStatus = mapHcStatusState(prev?.status);
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;
