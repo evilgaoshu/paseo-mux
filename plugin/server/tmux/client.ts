@@ -7,6 +7,8 @@ import {
   type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
+import { sleep } from "../backend/async.js";
+import { DisposeScope } from "../backend/dispose-scope.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
@@ -46,7 +48,7 @@ import {
 } from "./ids.js";
 import { createTmuxObserver, DEFAULT_TMUX_POLL_MS, type TmuxObserverSnapshot } from "./observer.js";
 import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxPaneSeed } from "./process.js";
-import { createTmuxExec, defaultSleep, isEnoentBinaryError, isNoServerError, rawListSessions, type TmuxExecFn } from "./exec.js";
+import { createTmuxExec, isEnoentBinaryError, isNoServerError, rawListSessions, type TmuxExecFn } from "./exec.js";
 import { DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS, resolveTmuxAgent, TmuxSnapshotStore } from "./snapshot.js";
 import { TmuxPaneProcesses } from "./pane-process.js";
 import { TmuxLayout } from "./layout.js";
@@ -118,8 +120,7 @@ export class TmuxClient implements PaneBackend {
   private readonly observerPollMs: number;
   private readonly explicitProbes?: AgentProbeTable;
   private readonly tracker = new TmuxStateTracker();
-  private disposed = false;
-  private readonly disposeController = new AbortController();
+  private readonly scope = new DisposeScope();
   private readonly observerHub = new SharedObserverHub();
   private readonly snapshots: TmuxSnapshotStore;
   private readonly processes: TmuxPaneProcesses;
@@ -130,7 +131,7 @@ export class TmuxClient implements PaneBackend {
     this.execTmux = createTmuxExec({
       tmuxBin: options.tmuxBin ?? "tmux",
       execTmux: options.execTmux,
-      effectiveSignal: (signal) => this.effectiveSignal(signal),
+      effectiveSignal: (signal) => this.scope.effectiveSignal(signal),
     });
     const inspectProcess = options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
     this.hookStore = options.hookStore ?? {};
@@ -162,16 +163,12 @@ export class TmuxClient implements PaneBackend {
       inspectProcess,
       getProbes,
       promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
-      sleep: options.sleep ?? defaultSleep,
+      sleep: options.sleep ?? sleep,
     });
   }
 
   private getProbes(): AgentProbeTable {
     return this.explicitProbes ?? getDefaultAgentProbes();
-  }
-
-  private effectiveSignal(signal?: AbortSignal): AbortSignal {
-    return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
   }
 
   capabilities(_paneId?: string): BackendCapabilities {
@@ -184,9 +181,8 @@ export class TmuxClient implements PaneBackend {
 
   /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.disposeController.abort(new BackendError("aborted", "tmux client disposed"));
+    if (this.scope.disposed) return;
+    this.scope.dispose(new BackendError("aborted", "tmux client disposed"));
     this.observerHub.dispose();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
     this.snapshots.invalidate();
@@ -271,7 +267,7 @@ export class TmuxClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal; pollMs?: number } = {},
   ): BackendSubscription {
-    if (this.disposed) {
+    if (this.scope.disposed) {
       const empty = (async function* () {})();
       return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
@@ -285,7 +281,7 @@ export class TmuxClient implements PaneBackend {
           pollMs,
           onActivity: this.snapshots.onActivity,
         }),
-      { signal: this.effectiveSignal(options.signal) },
+      { signal: this.scope.effectiveSignal(options.signal) },
     );
   }
 

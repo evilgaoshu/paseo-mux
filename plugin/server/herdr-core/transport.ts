@@ -1,6 +1,7 @@
 import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { raceAbort as raceAbortWith } from "../backend/async.js";
 import { BackendError } from "../backend/types.js";
 import { hcCoreStateDir } from "./session-resolve.js";
 
@@ -124,23 +125,9 @@ export function resolveHerdrCoreSocketPath(opts: {
   return join(stateDir, `${session}.sock`);
 }
 
+/** The shared `raceAbort` with herdr-core's abort message. */
 export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new BackendError("aborted", "herdr-core request aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
+  return raceAbortWith(promise, signal, "herdr-core request aborted");
 }
 
 export function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): BackendError {
