@@ -185,7 +185,7 @@ export function useOverview() {
   return { query, refresh, refreshing: manual };
 }
 
-type OverviewCache = {
+export type OverviewCache = {
   workspaces?: readonly {
     tabs: readonly {
       agents: readonly OverviewAgent[];

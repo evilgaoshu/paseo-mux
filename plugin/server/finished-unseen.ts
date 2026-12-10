@@ -473,8 +473,9 @@ export class FinishedUnseenStore {
   }
 
   /**
-   * Prune unseen entries (and stale baselines) for panes that are gone, ONLY for backends proven healthy.
-   * A partial backend outage or disabled backend never wipes unseen entries belonging to that backend.
+   * Prune unseen entries, stale baselines, stale agent-terminal hints, and expired/dead viewer leases.
+   * Terminal-scoped state is pruned ONLY for backends proven healthy; a partial backend outage or
+   * disabled backend never wipes state belonging to that backend.
    */
   prune(liveAgents: Iterable<LivePaneIdentity>, healthyBackends: ReadonlySet<BackendKind> | "all"): number {
     const liveKeys = new Set<string>();
@@ -501,6 +502,29 @@ export class FinishedUnseenStore {
     for (const terminalId of this.baselines.keys()) {
       if (isBackendHealthy(terminalId) && !liveTerminals.has(terminalId)) {
         this.baselines.delete(terminalId);
+      }
+    }
+    for (const [agentId, terminalId] of this.agentTerminalHint) {
+      if (isBackendHealthy(terminalId) && !liveTerminals.has(terminalId)) {
+        this.agentTerminalHint.delete(agentId);
+      }
+    }
+    const currentNow = this.now();
+    for (const [targetKey, viewers] of this.viewerLeases) {
+      if (targetKey.startsWith("terminal:")) {
+        const terminalId = targetKey.slice("terminal:".length);
+        if (isBackendHealthy(terminalId) && !liveTerminals.has(terminalId)) {
+          this.viewerLeases.delete(targetKey);
+          continue;
+        }
+      }
+      for (const [viewerId, expiresAt] of viewers) {
+        if (expiresAt <= currentNow) {
+          viewers.delete(viewerId);
+        }
+      }
+      if (viewers.size === 0) {
+        this.viewerLeases.delete(targetKey);
       }
     }
     if (removed > 0) this.schedulePersist();
