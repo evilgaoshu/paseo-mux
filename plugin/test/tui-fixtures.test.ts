@@ -371,8 +371,11 @@ describe("real captured TUI screen fixtures", () => {
       const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
       const pending = snap !== "unsupported" ? snap.pending : [];
       expect(pending).toHaveLength(1);
-      expect(pending[0]!.title).toBe("Claude Code: Do you want to proceed?");
-      expect(pending[0]!.options).toEqual(parsed.options);
+      expect(pending[0]).toMatchObject({
+        kind: "tool",
+        title: "Claude Code: Do you want to proceed?",
+        options: parsed.options,
+      });
       expect(await h.support.resolveApproval!(h.target, pending[0]!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
         type: "resolved",
         outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
