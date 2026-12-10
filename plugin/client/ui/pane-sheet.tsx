@@ -26,19 +26,129 @@ import {
 } from "../helpers.js";
 import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenTerminal } from "./hooks.js";
+import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
+
+interface RemotePaneBannerSpec {
+  readonly tone: "accent" | "warning";
+  readonly title: string;
+  readonly text: string;
+  readonly showInstallCommand: boolean;
+}
+
+function muxProvidersIncludes(providers: ReadonlySet<string> | readonly string[], provider: string): boolean {
+  for (const candidate of providers) {
+    if (candidate === provider) return true;
+  }
+  return false;
+}
+
+function remotePaneBanner(
+  agent: { plain: boolean; provider: string | null; cwd: string | null },
+  remoteMachine: string | null,
+  isRemoteHc: boolean,
+  canNavigate: boolean,
+  hasOpenAgent: boolean,
+  remoteHosts: RemoteHostsState | null | undefined,
+  remoteStatus: RemoteMachineStatus | undefined,
+): RemotePaneBannerSpec | null {
+  if (!remoteMachine) return null;
+  const title = `Runs on ${remoteMachine}`;
+  const defaultSetupText = `Here you can open its terminal${hasOpenAgent ? " and its chat" : ""}. Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`;
+  if (!isRemoteHc) {
+    return { tone: "accent", title, text: defaultSetupText, showInstallCommand: true };
+  }
+  switch (remoteStatus?.kind) {
+    case "ready": {
+      if (hasOpenAgent || agent.plain || !canNavigate || !agent.provider) {
+        return null;
+      }
+      const { muxProviders } = remoteStatus.target;
+      if (muxProviders !== undefined && !muxProvidersIncludes(muxProviders, agent.provider)) {
+        return {
+          tone: "accent",
+          title,
+          text: `Paseo host ${remoteStatus.hostLabel} does not register ${agent.provider} yet. Update paseo-mux on ${remoteMachine} to attach a chat here; you can already open its terminal.`,
+          showInstallCommand: true,
+        };
+      }
+      const reason = !agent.cwd
+        ? "this pane has no working folder path"
+        : "this pane's remote terminal ID could not be mapped to a local ID";
+      return {
+        tone: "accent",
+        title,
+        text: `Can't attach a chat on Paseo host ${remoteStatus.hostLabel} because ${reason}. You can still open its terminal.`,
+        showInstallCommand: false,
+      };
+    }
+    case "loading":
+      return {
+        tone: "accent",
+        title,
+        text: `Checking Paseo host ${remoteStatus.hostLabel}… You can already open its terminal.`,
+        showInstallCommand: false,
+      };
+    case "offline": {
+      const detail =
+        remoteStatus.connectionStatus === "connecting"
+          ? " (connecting)"
+          : remoteStatus.connectionStatus === "error"
+            ? " (unreachable)"
+            : "";
+      return {
+        tone: "accent",
+        title,
+        text: `Paseo host ${remoteStatus.hostLabel} is offline${detail}. Bring it online in Paseo to open or attach chats here; you can still open its terminal.`,
+        showInstallCommand: false,
+      };
+    }
+    case "missing-plugin":
+      return {
+        tone: "accent",
+        title,
+        text: `Paseo host ${remoteStatus.hostLabel} is online, but paseo-mux is not installed on it yet. Run this on ${remoteMachine} to open or attach chats here; you can already open its terminal.`,
+        showInstallCommand: true,
+      };
+    case "ambiguous":
+      return {
+        tone: "warning",
+        title,
+        text: `Multiple Paseo hosts match ${remoteMachine}, so Mux won't guess which host to use. Give the host a unique name in Paseo or switch to it directly; you can still open its terminal.`,
+        showInstallCommand: false,
+      };
+    case "query-error":
+      return {
+        tone: "warning",
+        title,
+        text: `Couldn't load chats from Paseo host ${remoteStatus.hostLabel} (${remoteStatus.error}). You can still open its terminal.`,
+        showInstallCommand: false,
+      };
+    case "unmatched":
+    case undefined:
+      if (remoteHosts?.supported) {
+        return {
+          tone: "accent",
+          title,
+          text: `No online Paseo host named ${remoteMachine} matched. Run this on ${remoteMachine} and connect Paseo to it to open or attach chats here; you can already open its terminal.`,
+          showInstallCommand: true,
+        };
+      }
+      return { tone: "accent", title, text: defaultSetupText, showInstallCommand: true };
+  }
+}
 
 /**
  * Everything about one pane that the row doesn't show: its facts, the attach command, and the less common actions
  * (open in terminal, restart, archive duplicate chats). Restart is the one destructive step, so it asks first, in place.
  */
-export function PaneSheet({ item, onClose, skewMs, companion, theme, styles, navigation, onChanged }: {
+export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, theme, styles, navigation, onChanged }: {
   item: FlatAgent | null;
   onClose(): void;
   skewMs: number;
   companion?: CompanionNotice | null;
+  remoteHosts?: RemoteHostsState | null;
   theme: Theme;
   styles: Styles;
   navigation: Navigation;
@@ -49,25 +159,32 @@ export function PaneSheet({ item, onClose, skewMs, companion, theme, styles, nav
     <Modal title={item ? agentLabel(item.agent) : ""} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
         {item ? (
-          <PaneSheetBody key={item.agent.terminalId} item={item} skewMs={skewMs} companion={companion ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
+          <PaneSheetBody key={item.agent.terminalId} item={item} skewMs={skewMs} companion={companion ?? null} remoteHosts={remoteHosts ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
         ) : null}
       </Modal.Content>
     </Modal>
   );
 }
 
-function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onChanged, onClose }: {
-  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
+function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, navigation, onChanged, onClose }: {
+  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; remoteHosts: RemoteHostsState | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
   const toast = useToast();
   const label = agentLabel(agent);
-  const actions = rowActions(agent, { canNavigate: Boolean(navigation) });
+  const remoteMachine = remoteHostOf(agent.terminalId);
+  const isRemoteHc = Boolean(remoteMachine && agent.terminalId.startsWith("hc:"));
+  const remoteStatus = isRemoteHc && remoteMachine ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
+  const actions = rowActions(agent, {
+    canNavigate: Boolean(navigation),
+    remoteTarget: remoteStatus?.kind === "ready" ? remoteStatus.target : null,
+    currentServerId: remoteHosts?.currentServerId,
+  });
   const degraded = agent.inputMode === "degraded";
   const readOnly = !degraded && (agent.inputMode === "readonly" || agent.inputReady === false);
   const idle = agent.status === "idle" || agent.status === "done";
-  const { link, open } = useOpenAgent(navigation, onChanged);
+  const { link, open } = useOpenAgent(navigation, onChanged, remoteHosts);
   const terminal = useOpenTerminal(navigation);
   const details = useMemo(() => detailLines(item, Date.now() + skewMs), [item, skewMs]);
   const [confirmRestart, setConfirmRestart] = useState(false);
@@ -128,7 +245,7 @@ function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onC
   const copyText = useCopyText();
   const installCompanion = useInstallCompanion();
 
-  const remoteMachine = remoteHostOf(agent.terminalId);
+  const remoteBanner = remotePaneBanner(agent, remoteMachine, isRemoteHc, Boolean(navigation), Boolean(actions.openAgent), remoteHosts, remoteStatus);
   const piCompanion = isLocalPiAgent(agent) ? companion : null;
   const replacingCompanion = piCompanion?.action === "replace";
   const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
@@ -150,15 +267,15 @@ function PaneSheetBody({ item, skewMs, companion, theme, styles, navigation, onC
     <>
       <Text style={styles.muted}>{summary}</Text>
 
-      {remoteMachine ? (
-        <Banner tone="accent" title={`Runs on ${remoteMachine}`} styles={styles} theme={theme}>
-          <Text style={styles.muted}>
-            {`Here you can open its terminal${actions.openAgent ? " and its chat" : ""}. Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`}
-          </Text>
-          <View style={styles.codeBox}>
-            <Text style={[styles.mono, styles.grow]} selectable numberOfLines={2}>{PASEO_MUX_INSTALL_COMMAND}</Text>
-            <Button label="Copy" accessibilityLabel="Copy setup command" onPress={() => copyText(PASEO_MUX_INSTALL_COMMAND)} styles={styles} />
-          </View>
+      {remoteBanner ? (
+        <Banner tone={remoteBanner.tone} title={remoteBanner.title} styles={styles} theme={theme}>
+          <Text style={styles.muted}>{remoteBanner.text}</Text>
+          {remoteBanner.showInstallCommand ? (
+            <View style={styles.codeBox}>
+              <Text style={[styles.mono, styles.grow]} selectable numberOfLines={2}>{PASEO_MUX_INSTALL_COMMAND}</Text>
+              <Button label="Copy" accessibilityLabel="Copy setup command" onPress={() => copyText(PASEO_MUX_INSTALL_COMMAND)} styles={styles} />
+            </View>
+          ) : null}
         </Banner>
       ) : null}
 

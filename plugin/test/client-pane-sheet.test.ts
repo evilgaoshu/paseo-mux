@@ -1,6 +1,29 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { companionNotice } from "../client/helpers.js";
+import {
+  companionNotice,
+  PASEO_MUX_INSTALL_COMMAND,
+  type RemoteHostConnectionStatus,
+  type RemoteHostTargetState,
+} from "../client/helpers.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
+
+type TestRemoteMachineStatus =
+  | { readonly kind: "ready"; readonly serverId: string; readonly hostLabel: string; readonly target: RemoteHostTargetState & { readonly serverId: string } }
+  | { readonly kind: "loading"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "offline"; readonly serverId: string; readonly hostLabel: string; readonly connectionStatus: RemoteHostConnectionStatus }
+  | { readonly kind: "missing-plugin"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "unmatched" }
+  | { readonly kind: "query-error"; readonly serverId: string; readonly hostLabel: string; readonly error: string };
+
+interface TestRemoteHostsState {
+  readonly supported: boolean;
+  readonly currentServerId: string | null;
+  readonly byMachine: ReadonlyMap<string, TestRemoteMachineStatus>;
+  readonly refreshRemote: (serverId?: string) => void;
+  readonly markMissingPlugin: (serverId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+}
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
 
@@ -87,11 +110,15 @@ vi.mock("@tanstack/react-query", () => ({
   useIsMutating: (filters?: Record<string, unknown>) => mockIsMutatingSpy(filters),
 }));
 
+const mockCopyText = vi.fn();
+const mockOpenAgent = { link: { isPending: false, error: null as unknown }, open: vi.fn() };
+const useOpenAgentSpy = vi.fn((..._args: unknown[]) => mockOpenAgent);
+
 vi.mock("../client/ui/hooks.js", () => ({
-  useCopyText: () => vi.fn(),
+  useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
   useMarkPaneSeen: () => vi.fn(),
-  useOpenAgent: () => ({ link: { isPending: false, error: null }, open: vi.fn() }),
+  useOpenAgent: (...args: unknown[]) => useOpenAgentSpy(...args),
   useOpenTerminal: () => ({ isPending: false, error: null, mutate: vi.fn() }),
 }));
 
@@ -137,6 +164,15 @@ function collectElements(node: unknown, predicate: (el: ElementNode) => boolean,
     if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
   }
   return out;
+}
+
+function textContent(node: unknown): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textContent).join("");
+  if (node && typeof node === "object" && "props" in node) {
+    return textContent((node as ElementNode).props?.children);
+  }
+  return "";
 }
 
 function piAgent(id = "hc:t1", extra: Partial<OverviewAgent> = {}): OverviewAgent {
@@ -186,6 +222,8 @@ const styles = new Proxy({}, { get: () => ({}) });
 async function renderPaneSheet(props: {
   item: ReturnType<typeof flatItem> | null;
   companion?: ReturnType<typeof companionNotice>;
+  remoteHosts?: TestRemoteHostsState | null;
+  navigation?: Record<string, unknown>;
 }) {
   stateCursor = 0;
   effectCursor = 0;
@@ -200,10 +238,12 @@ async function renderPaneSheet(props: {
     PaneSheet({
       item: props.item,
       companion: props.companion ?? null,
+      ...("remoteHosts" in props ? { remoteHosts: props.remoteHosts } : {}),
+      skewMs: 0,
       nowMs: 1_000_000,
       theme,
       styles,
-      navigation: undefined,
+      navigation: props.navigation,
       onChanged: vi.fn(),
       onClose: vi.fn(),
     }),
@@ -218,6 +258,8 @@ beforeEach(() => {
   mockInstallCompanion = { isPending: false, mutate: vi.fn() };
   mockRestartMutation = { isPending: false, error: null, mutate: vi.fn() };
   mockArchiveMutation = { isPending: false, error: null, mutate: vi.fn() };
+  mockOpenAgent.link.isPending = false;
+  mockOpenAgent.link.error = null;
   mockIsMutatingImpl = () => 0;
 });
 
@@ -385,5 +427,301 @@ describe("PaneSheet companion Replace confirmation", () => {
       expect(mockInstallCompanion.mutate).toHaveBeenCalledWith("install");
       expect(collectElements(tree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
     }
+  });
+});
+
+function makeRemoteHosts(
+  byMachine: ReadonlyMap<string, TestRemoteMachineStatus>,
+  supported = true,
+): TestRemoteHostsState {
+  return {
+    supported,
+    currentServerId: "srv_local",
+    byMachine,
+    refreshRemote: vi.fn(),
+    markMissingPlugin: vi.fn(),
+    recordOptimisticBind: vi.fn(),
+  };
+}
+
+describe("PaneSheet cross-host herdr-core banners and degradation hints", () => {
+  const nav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+
+  it("hides the remote setup banner and install command when a remote herdr-core host is cross-host ready", async () => {
+    const remoteItem = flatItem(
+      piAgent("hc:homelab/t3", {
+        attach: { command: "hc", args: ["attach", "homelab/t3"] },
+        attachCommand: "",
+        cwd: "/home/yue/repo/quipu",
+      }),
+    );
+
+    const boundHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: new Map([["hc:t3", "remote-agent-1"]]),
+            },
+          },
+        ],
+      ]),
+    );
+    const boundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: boundHosts, navigation: nav });
+    expect(useOpenAgentSpy).toHaveBeenCalledWith(nav, expect.any(Function), boundHosts);
+    expect(collectElements(boundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    expect(textContent(boundTree)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    const boundButtons = collectElements(boundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind]);
+    expect(boundButtons).toEqual([
+      ["Open chat", "primary"],
+      ["Open in terminal", "secondary"],
+    ]);
+
+    const unboundHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: new Map(),
+            },
+          },
+        ],
+      ]),
+    );
+    const unboundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: unboundHosts, navigation: nav });
+    expect(collectElements(unboundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    const unboundButtons = collectElements(unboundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind]);
+    expect(unboundButtons).toEqual([
+      ["Attach a chat", "primary"],
+      ["Open in terminal", "secondary"],
+    ]);
+
+    // Plain shell on a cross-host ready machine also stays banner-free and offers Open in terminal.
+    const plainShellItem = flatItem(
+      piAgent("hc:homelab/t5", {
+        plain: true,
+        isShell: true,
+        program: "bash",
+        kind: null,
+        harness: null,
+        provider: null,
+        attach: { command: "hc", args: ["attach", "homelab/t5"] },
+        attachCommand: "",
+      }),
+    );
+    const plainTree = await renderPaneSheet({ item: plainShellItem, remoteHosts: unboundHosts, navigation: nav });
+    expect(collectElements(plainTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    expect(collectElements(plainTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+      ["Open in terminal", "primary"],
+    ]);
+  });
+
+  it("explains why a chat cannot be attached on a cross-host ready machine when provider is missing on target or cwd is null", async () => {
+    const olderTargetHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab-box",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-claude", "mux-pi"]),
+              boundAgents: new Map(),
+            },
+          },
+        ],
+      ]),
+    );
+
+    // 1. Target host has paseo-mux installed, but an older version that doesn't register mux-generic yet -> show update command.
+    const unsupportedProviderItem = flatItem(
+      piAgent("hc:homelab/t8", {
+        kind: "opencode",
+        harness: "opencode",
+        provider: "mux-generic",
+        attach: { command: "hc", args: ["attach", "homelab/t8"] },
+        attachCommand: "",
+        cwd: "/home/yue/repo/quipu",
+      }),
+    );
+    const unsupportedTree = await renderPaneSheet({ item: unsupportedProviderItem, remoteHosts: olderTargetHosts, navigation: nav });
+    const unsupportedBanner = collectElements(unsupportedTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(unsupportedBanner).toBeDefined();
+    expect(unsupportedBanner?.props?.tone).toBe("accent");
+    expect(textContent(unsupportedBanner)).toContain("Paseo host homelab-box does not register mux-generic yet");
+    expect(textContent(unsupportedBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(unsupportedBanner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toHaveLength(1);
+    expect(
+      collectElements(unsupportedTree, (el) => el.type === Button && el.props?.accessibilityLabel !== "Copy setup command").map((b) => [
+        b.props?.label,
+        b.props?.kind,
+      ]),
+    ).toEqual([["Open in terminal", "primary"]]);
+
+    // 2. Target host registers the provider, but the remote pane has cwd: null -> explain missing working folder without install command.
+    const noCwdItem = flatItem(
+      piAgent("hc:homelab/t9", {
+        cwd: null,
+        attach: { command: "hc", args: ["attach", "homelab/t9"] },
+        attachCommand: "",
+      }),
+    );
+    const noCwdTree = await renderPaneSheet({ item: noCwdItem, remoteHosts: olderTargetHosts, navigation: nav });
+    const noCwdBanner = collectElements(noCwdTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(noCwdBanner).toBeDefined();
+    expect(noCwdBanner?.props?.tone).toBe("accent");
+    expect(textContent(noCwdBanner)).toContain("no working folder path");
+    expect(textContent(noCwdBanner)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(noCwdBanner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toEqual([]);
+    expect(collectElements(noCwdTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+      ["Open in terminal", "primary"],
+    ]);
+  });
+
+  it("renders distinct hints for offline, missing-plugin, ambiguous, query-error, loading, and unmatched while keeping Open in terminal", async () => {
+    const remoteItem = flatItem(
+      piAgent("hc:homelab/t3", {
+        attach: { command: "hc", args: ["attach", "homelab/t3"] },
+        attachCommand: "",
+        cwd: "/home/yue/repo/quipu",
+      }),
+    );
+
+    const cases: Array<{
+      name: string;
+      status: TestRemoteMachineStatus;
+      expectedSnippet: string;
+      expectCopyCommand: boolean;
+    }> = [
+      {
+        name: "offline",
+        status: { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab-box", connectionStatus: "offline" },
+        expectedSnippet: "Paseo host homelab-box is offline",
+        expectCopyCommand: false,
+      },
+      {
+        name: "missing-plugin",
+        status: { kind: "missing-plugin", serverId: "srv_homelab", hostLabel: "homelab-box" },
+        expectedSnippet: "paseo-mux is not installed",
+        expectCopyCommand: true,
+      },
+      {
+        name: "ambiguous",
+        status: { kind: "ambiguous" },
+        expectedSnippet: "Multiple Paseo hosts match homelab",
+        expectCopyCommand: false,
+      },
+      {
+        name: "query-error",
+        status: { kind: "query-error", serverId: "srv_homelab", hostLabel: "homelab-box", error: "daemon timeout" },
+        expectedSnippet: "Couldn't load chats from Paseo host homelab-box (daemon timeout)",
+        expectCopyCommand: false,
+      },
+      {
+        name: "loading",
+        status: { kind: "loading", serverId: "srv_homelab", hostLabel: "homelab-box" },
+        expectedSnippet: "Checking Paseo host homelab-box",
+        expectCopyCommand: false,
+      },
+      {
+        name: "unmatched",
+        status: { kind: "unmatched" },
+        expectedSnippet: "No online Paseo host named homelab matched",
+        expectCopyCommand: true,
+      },
+    ];
+
+    for (const c of cases) {
+      mockCopyText.mockClear();
+      const hosts = makeRemoteHosts(new Map([["homelab", c.status]]));
+      const tree = await renderPaneSheet({ item: remoteItem, remoteHosts: hosts, navigation: nav });
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+      expect(banner, c.name).toBeDefined();
+      const bannerText = textContent(banner);
+      expect(bannerText, c.name).toContain(c.expectedSnippet);
+      expect(bannerText.includes(PASEO_MUX_INSTALL_COMMAND), c.name).toBe(c.expectCopyCommand);
+
+      const copyBtns = collectElements(banner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command");
+      expect(copyBtns.length, c.name).toBe(c.expectCopyCommand ? 1 : 0);
+      if (c.expectCopyCommand) {
+        (copyBtns[0]!.props!.onPress as () => void)();
+        expect(mockCopyText).toHaveBeenCalledWith(PASEO_MUX_INSTALL_COMMAND);
+      }
+
+      const actionButtons = collectElements(tree, (el) => el.type === Button && el.props?.accessibilityLabel !== "Copy setup command");
+      expect(actionButtons.map((b) => [b.props?.label, b.props?.kind]), c.name).toEqual([["Open in terminal", "primary"]]);
+    }
+  });
+
+  it("preserves existing setup banner for Rex remote panes and omitted remoteHosts, and keeps local panes banner-free", async () => {
+    const readyHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: new Map([["hc:t3", "remote-agent-1"]]),
+            },
+          },
+        ],
+      ]),
+    );
+
+    const rexItem = flatItem(
+      piAgent("rex:homelab/block:b-1", {
+        attach: { command: "rex", args: ["block", "focus", "block:b-1"] },
+        attachCommand: "",
+      }),
+    );
+    const rexTree = await renderPaneSheet({ item: rexItem, remoteHosts: readyHosts, navigation: nav });
+    const rexBanner = collectElements(rexTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(rexBanner).toBeDefined();
+    expect(textContent(rexBanner)).toContain("needs homelab's own Paseo daemon");
+    expect(textContent(rexBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(rexTree, (el) => el.type === Button && el.props?.label === "Open in terminal")).toHaveLength(1);
+    expect(collectElements(rexTree, (el) => el.type === Button && el.props?.label === "Open chat")).toEqual([]);
+
+    const hcWithoutHostsTree = await renderPaneSheet({
+      item: flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "" })),
+      navigation: nav,
+    });
+    const legacyBanner = collectElements(hcWithoutHostsTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(textContent(legacyBanner)).toContain("needs homelab's own Paseo daemon");
+    expect(textContent(legacyBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
+
+    const localTree = await renderPaneSheet({
+      item: flatItem(piAgent("hc:t1", { attach: { command: "hc", args: ["attach", "t1"] }, attachCommand: "" })),
+      remoteHosts: readyHosts,
+      navigation: nav,
+    });
+    expect(collectElements(localTree, (el) => el.type === Banner)).toEqual([]);
+    expect(collectElements(localTree, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+      "Attach a chat",
+      "Open in terminal",
+      "Restart agent",
+    ]);
   });
 });

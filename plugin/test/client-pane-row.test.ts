@@ -1,7 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import type { ThemeColors } from "../client/ui/theme-colors.js";
 import type { FlatAgent } from "../client/view.js";
+
+type TestRemoteMachineStatus =
+  | { readonly kind: "ready"; readonly serverId: string; readonly hostLabel: string; readonly target: RemoteHostTargetState & { readonly serverId: string } }
+  | { readonly kind: "loading"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "offline"; readonly serverId: string; readonly hostLabel: string; readonly connectionStatus: RemoteHostConnectionStatus }
+  | { readonly kind: "missing-plugin"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "unmatched" }
+  | { readonly kind: "query-error"; readonly serverId: string; readonly hostLabel: string; readonly error: string };
+
+interface TestRemoteHostsState {
+  readonly supported: boolean;
+  readonly currentServerId: string | null;
+  readonly byMachine: ReadonlyMap<string, TestRemoteMachineStatus>;
+  readonly refreshRemote: (serverId?: string) => void;
+  readonly markMissingPlugin: (serverId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+}
 
 type TestTheme = { colors: ThemeColors };
 type TestStyles = Record<string, Record<string, unknown>> & { paneMeta: Record<string, unknown>; pressed: { opacity: number } };
@@ -55,9 +74,10 @@ vi.mock("@tanstack/react-query", () => ({
 }));
 
 const useTickMock = vi.fn((_intervalMs: number | null) => 0);
+const useOpenAgentSpy = vi.fn((..._args: unknown[]) => mockOpenAgentState);
 
 vi.mock("../client/ui/hooks.js", () => ({
-  useOpenAgent: () => mockOpenAgentState,
+  useOpenAgent: (...args: unknown[]) => useOpenAgentSpy(...args),
   useOpenTerminal: () => mockOpenTerminalState,
   useTick: (intervalMs: number | null) => useTickMock(intervalMs),
 }));
@@ -179,6 +199,7 @@ async function renderPaneRow(opts: {
   skewMs?: number;
   showRowHost?: boolean;
   canEnablePiInput?: boolean;
+  remoteHosts?: TestRemoteHostsState | null;
   compact?: boolean;
   navigation?: TestNavigation;
 } = {}) {
@@ -199,6 +220,7 @@ async function renderPaneRow(opts: {
     first: true,
     showRowHost: opts.showRowHost ?? false,
     canEnablePiInput: opts.canEnablePiInput ?? false,
+    ...("remoteHosts" in opts ? { remoteHosts: opts.remoteHosts } : {}),
     compact,
     theme: THEME,
     styles,
@@ -219,6 +241,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   useTickMock.mockClear();
+  useOpenAgentSpy.mockClear();
   mockOpenAgentState = {
     link: { isPending: false, error: null },
     open: vi.fn(),
@@ -546,5 +569,125 @@ describe("PaneRow finished-unseen indicator", () => {
       const { metaTree } = await renderPaneRow({ item: makeItem(extra), compact: false });
       expect(collectElements(metaTree, (el) => el.props?.testID === "mux-unseen-dot")).toEqual([]);
     }
+  });
+});
+
+function makeRemoteHosts(
+  byMachine: ReadonlyMap<string, TestRemoteMachineStatus>,
+  currentServerId: string | null = "srv_local",
+): TestRemoteHostsState {
+  return {
+    supported: true,
+    currentServerId,
+    byMachine,
+    refreshRemote: vi.fn(),
+    markMissingPlugin: vi.fn(),
+    recordOptimisticBind: vi.fn(),
+  };
+}
+
+describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link error fallback", () => {
+  it("shows Open chat and 'Opens its chat' accessibilityHint for a cross-host bound herdr-core pane", async () => {
+    const remoteBound = makeItem({
+      terminalId: "hc:homelab/t3",
+      paneId: "hc:homelab/t3",
+      paseoAgentId: null,
+      cwd: "/home/yue/repo/quipu",
+    });
+    const remoteHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: new Map([["hc:t3", "remote-agent-42"]]),
+            },
+          },
+        ],
+      ]),
+    );
+
+    const { tree, metaTree } = await renderPaneRow({ item: remoteBound, remoteHosts, compact: false });
+    expect(useOpenAgentSpy).toHaveBeenCalledWith(NAVIGATION, expect.any(Function), remoteHosts);
+
+    const buttons = collectElements(tree, (el) => el.type === RowButton);
+    expect(buttons.map((b) => [b.props?.label, b.props?.on])).toEqual([
+      ["Open chat", true],
+      ["Open terminal", false],
+    ]);
+
+    const pressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(pressable.props?.accessibilityHint).toBe("Opens its chat");
+    (pressable.props!.onPress as () => void)();
+    expect(mockOpenAgentState.open).toHaveBeenCalledWith(remoteBound.agent, "Fix mobile layout");
+  });
+
+  it("shows Attach chat and 'Attaches a chat' accessibilityHint for a cross-host unbound herdr-core pane, while leaving Rex remote terminal-only", async () => {
+    const remoteHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: new Map(),
+            },
+          },
+        ],
+      ]),
+    );
+
+    const remoteUnbound = makeItem({
+      terminalId: "hc:homelab/t4",
+      paneId: "hc:homelab/t4",
+      paseoAgentId: null,
+      cwd: "/home/yue/repo/quipu",
+    });
+    const hcRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: false });
+    const hcButtons = collectElements(hcRender.tree, (el) => el.type === RowButton);
+    expect(hcButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([
+      ["Attach chat", true],
+      ["Open terminal", false],
+    ]);
+    const hcPressable = collectElements(hcRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(hcPressable.props?.accessibilityHint).toBe("Attaches a chat");
+
+    const rexRemote = makeItem({
+      terminalId: "rex:homelab/block:b-1",
+      paneId: "rex:homelab/block:b-1",
+      paseoAgentId: null,
+      cwd: "/home/yue/repo/quipu",
+    });
+    const rexRender = await renderPaneRow({ item: rexRemote, remoteHosts, compact: false });
+    const rexButtons = collectElements(rexRender.tree, (el) => el.type === RowButton);
+    expect(rexButtons.map((b) => b.props?.label)).toEqual(["Open terminal"]);
+    const rexPressable = collectElements(rexRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(rexPressable.props?.accessibilityHint).toBe("Opens the terminal");
+  });
+
+  it("hides 'Import it instead' on remote link errors while keeping it for local panes", async () => {
+    mockOpenAgentState.link.error = new Error("attach failed");
+
+    const localRender = await renderPaneRow({ item: makeItem({ terminalId: "hc:t1", paneId: "hc:t1" }), compact: false });
+    expect(collectElements(localRender.tree, (el) => el.type === ErrorText && el.props?.error === "Couldn't open a chat: attach failed")).toHaveLength(1);
+    expect(collectElements(localRender.tree, (el) => el.type === Button && el.props?.label === "Import it instead")).toHaveLength(1);
+
+    const remoteRender = await renderPaneRow({
+      item: makeItem({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu" }),
+      compact: false,
+    });
+    expect(collectElements(remoteRender.tree, (el) => el.type === ErrorText && el.props?.error === "Couldn't open a chat: attach failed")).toHaveLength(1);
+    expect(collectElements(remoteRender.tree, (el) => el.type === Button && el.props?.label === "Import it instead")).toEqual([]);
   });
 });
