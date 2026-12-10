@@ -94,14 +94,18 @@ const NO_SERVER_IDS: ReadonlySet<string> = new Set();
 /**
  * The Paseo hosts whose remote-chat probe (paged `agents.list`) keeps polling: none while the app is in the background,
  * none under the `"local"` Host filter, only the chosen machine's host under a remote one, and every matched online host
- * under `"all"`. A host left out keeps its cached probe (same query key) but stops refetching until it is back in scope.
+ * under `"all"`. Remote panes are only ever remote `herdr-core` panes, so a `tmux` or `rex` Backend filter (which hides
+ * them all) polls none either. A host left out keeps its cached probe (same query key) but stops refetching until it is
+ * back in scope.
  */
 export function remotePollServerIds(
   resolutions: ReadonlyMap<string, RemoteHostResolution>,
   hostFilter: HostFilter,
   foreground: boolean,
+  backendFilter: BackendFilter = "all",
 ): ReadonlySet<string> {
   if (!foreground || hostFilter === LOCAL_HOST) return NO_SERVER_IDS;
+  if (backendFilter !== "all" && backendFilter !== "herdr-core") return NO_SERVER_IDS;
   const out = new Set<string>();
   for (const [machine, resolved] of resolutions) {
     if (hostFilter !== "all" && machine !== hostFilter) continue;
@@ -269,11 +273,14 @@ export interface IndexedWorkspace {
  */
 export interface OverviewIndex {
   workspaces: IndexedWorkspace[];
+  /** Every pane as `flattenOverview` returns it (the overview's own order), for callers that need the flat list. */
+  items: FlatAgent[];
 }
 
 export function indexOverview(workspaces: readonly OverviewWorkspace[]): OverviewIndex {
+  const items = flattenOverview(workspaces);
   const byWorkspace = new Map<string, IndexedPane[]>();
-  for (const item of flattenOverview(workspaces).sort(compareMuxOrder)) {
+  for (const item of [...items].sort(compareMuxOrder)) {
     const pane: IndexedPane = { item, host: paneHost(item.agent), backend: paneBackend(item.agent, item.workspace), bucket: bucketOf(item.agent) };
     const own = byWorkspace.get(item.workspace.id);
     if (own) own.push(pane);
@@ -294,7 +301,7 @@ export function indexOverview(workspaces: readonly OverviewWorkspace[]): Overvie
     isEmpty: workspace.tabs.every((tab) => tab.agents.length === 0),
   }));
   indexed.sort((a, b) => Number(!a.hosts.includes(LOCAL_HOST)) - Number(!b.hosts.includes(LOCAL_HOST)) || a.workspace.number - b.workspace.number);
-  return { workspaces: indexed };
+  return { workspaces: indexed, items };
 }
 
 function inScope(pane: IndexedPane, hostFilter: HostFilter, backendFilter: BackendFilter): boolean {
