@@ -11,6 +11,7 @@ import type { HarnessAdapter, PromptDelivery } from "../server/harness/types.js"
 import { MAX_PROMPT_RESULT_CACHE, type PromptErrorCode } from "../server/prompt.js";
 import { createMuxProvider } from "../server/provider.js";
 import { MuxHarnessSession } from "../server/session.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -1313,6 +1314,191 @@ describe("ProviderError.code delivery-safety classification", () => {
           },
         }),
       ]);
+    }
+  });
+});
+
+describe("prompt results for ended turns and escaped failures (#86)", () => {
+  it("replays delivery_uncertain, not completed, for a duplicate whose turn failed or was canceled", async () => {
+    // A. The turn failed: the chat froze while it ran.
+    {
+      const rig = await setupRig();
+      await rig.session.prompt(textPrompt("ended-failed", "work"));
+      expect(promptResultsOf(rig.events, "ended-failed")[0]!.result.type).toBe("turn");
+      rig.session.freeze("Agent replaced", "The bound foreground agent changed.");
+      expect(rig.events.some((e) => e.type === "session.turn" && e.state === "failed")).toBe(true);
+
+      await rig.session.prompt(textPrompt("ended-failed", "work"));
+      expect(rig.submissions).toHaveLength(1);
+      expect(promptResultsOf(rig.events, "ended-failed")[1]!.result).toEqual({
+        type: "failed",
+        error: {
+          message: "This message was already handled and its turn failed: The bound foreground agent changed. It was not sent again.",
+          code: "delivery_uncertain",
+        },
+      });
+    }
+
+    // B. The turn was canceled: Stop on an unconfirmed delivery while the agent is idle.
+    {
+      const rig = await setupRig({ submitPrompt: async () => ({ type: "uncertain", message: "socket timed out" }) });
+      await rig.session.prompt(textPrompt("ended-canceled", "maybe"));
+      expect(rig.session.state.tracker.isUncertain).toBe(true);
+      await rig.session.interrupt("req-stop");
+      expect(rig.events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+
+      await rig.session.prompt(textPrompt("ended-canceled", "maybe"));
+      expect(rig.submissions).toHaveLength(1);
+      expect(promptResultsOf(rig.events, "ended-canceled")[1]!.result).toEqual({
+        type: "failed",
+        error: {
+          message: expect.stringMatching(/^This message was already handled and its turn was canceled: Stopped\..*It was not sent again\.$/),
+          code: "delivery_uncertain",
+        },
+      });
+    }
+  });
+
+  it("replays the uncertain turn's failure to a duplicate once that turn settles as failed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const rig = await setupRig({
+      submitPrompt: async () => ({ type: "uncertain", message: "stalled" }),
+    });
+    await rig.session.prompt(textPrompt("unc-dup", "maybe arrived"));
+    await rig.session.live.reconcile();
+    vi.setSystemTime(Date.now() + 16_000);
+    await rig.session.live.reconcile();
+    expect(rig.session.state.tracker.activeTurn).toBeNull();
+
+    await rig.session.prompt(textPrompt("unc-dup", "maybe arrived"));
+    expect(rig.submissions).toHaveLength(1);
+    expect(promptResultsOf(rig.events, "unc-dup")[1]!.result).toEqual({
+      type: "failed",
+      error: { message: expect.stringMatching(/its turn failed: .*could not confirm the prompt/i), code: "delivery_uncertain" },
+    });
+  });
+
+  it("settles a pre-write throw that escapes admission through the controller, so a waiting duplicate gets it", async () => {
+    const rig = await setupRig();
+    const malformed: ProviderPrompt = {
+      clientMessageId: "escaped-pre",
+      delivery: "auto",
+      input: { type: "message", content: null as never },
+    };
+    const p1 = rig.session.prompt(malformed);
+    const p2 = rig.session.prompt(malformed);
+    await Promise.all([p1, p2]);
+
+    expect(rig.submissions).toHaveLength(0);
+    const results = promptResultsOf(rig.events, "escaped-pre");
+    expect(results).toHaveLength(2);
+    for (const ev of results) {
+      expect(ev.result).toMatchObject({ type: "failed", error: { code: "not_written" } });
+    }
+    expect(results[1]!.result).toEqual(results[0]!.result);
+
+    // Nothing was written, so the failure is not cached: a corrected retry with the same id is delivered.
+    await rig.session.prompt(textPrompt("escaped-pre", "fixed"));
+    expect(rig.submissions).toHaveLength(1);
+    expect(promptResultsOf(rig.events, "escaped-pre")[2]!.result.type).toBe("turn");
+  });
+
+  it("settles a post-write throw that escapes admission as delivery_uncertain for the waiter and later duplicates", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const rig = await setupRig({
+      submitPrompt: async () => {
+        await gate;
+        return { type: "accepted" };
+      },
+    });
+    const tracker = rig.session.state.tracker;
+    const accept = vi.spyOn(tracker, "acceptPending").mockImplementation(() => { throw new Error("tracker exploded"); });
+    const uncertain = vi.spyOn(tracker, "pendingUncertain").mockImplementation(() => { throw new Error("tracker exploded again"); });
+    try {
+      const p1 = rig.session.prompt(textPrompt("escaped-post", "hello"));
+      const p2 = rig.session.prompt(textPrompt("escaped-post", "hello"));
+      await new Promise((r) => setTimeout(r, 10));
+      release();
+      await Promise.all([p1, p2]);
+    } finally {
+      accept.mockRestore();
+      uncertain.mockRestore();
+    }
+
+    expect(rig.submissions).toHaveLength(1);
+    const results = promptResultsOf(rig.events, "escaped-post");
+    expect(results).toHaveLength(2);
+    for (const ev of results) {
+      expect(ev.result).toEqual({ type: "failed", error: { message: "tracker exploded again", code: "delivery_uncertain" } });
+    }
+
+    // Cached: a later duplicate replays it and is never resent.
+    await rig.session.prompt(textPrompt("escaped-post", "hello"));
+    expect(rig.submissions).toHaveLength(1);
+    expect(promptResultsOf(rig.events, "escaped-post")[2]!.result).toEqual(results[0]!.result);
+  });
+
+  it("routes a session.prompt dispatch failure through the session instead of claiming not_written", async () => {
+    const agent = makeAgent();
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "u0", kind: "user", text: "init" }]);
+    const adapter = makeFakeAdapter(transcript);
+    const sent: string[] = [];
+    const provider = createMuxProvider(adapter, async () => "test-scope-86", {
+      createClient: async () => ({
+        request: mockBackendRequest(async (method) => {
+          sent.push(method);
+          if (method === "agent.list") return { type: "agent_list", agents: [agent] };
+          if (method === "pane.list") return { type: "pane_list", panes: [] };
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: agent.pane_id,
+                foreground_process_group_id: 100,
+                tty: "/dev/pts/1",
+                foreground_processes: [{ pid: 100, name: "fake" }],
+              },
+            };
+          }
+          return { type: "ok" };
+        }),
+        ping: async () => ({ type: "pong", version: "1.0.0", protocol: 1 }),
+        integrationList: async () => ({ type: "integration_list", integrations: [] }),
+        subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      }),
+    });
+    const conn = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((e) => events.push(e));
+    const promptSpy = vi.spyOn(MuxHarnessSession.prototype, "prompt");
+    try {
+      await conn.send({
+        type: "session.open",
+        requestId: "req-open-86",
+        sessionId: "sess-86",
+        config: { ...baseConfig, providerOptions: { [MUX_BIND_OPTION]: { terminalId: agent.terminal_id } } },
+        history: "skip",
+      });
+      await vi.waitFor(() => expect(events.some((e) => e.type === "session.opened" && e.sessionId === "sess-86")).toBe(true));
+
+      promptSpy.mockRejectedValueOnce(new Error("dispatch exploded"));
+      await conn.send({ type: "session.prompt", sessionId: "sess-86", prompt: textPrompt("pv-1", "hello") });
+      await vi.waitFor(() => expect(promptResultsOf(events, "pv-1")).toHaveLength(1));
+      expect(promptResultsOf(events, "pv-1")[0]!.result).toEqual({
+        type: "failed",
+        error: { message: "dispatch exploded", code: "delivery_uncertain" },
+      });
+
+      // The session recorded it: a retry of the same id is answered from the record and never reaches the pane.
+      await conn.send({ type: "session.prompt", sessionId: "sess-86", prompt: textPrompt("pv-1", "hello") });
+      await vi.waitFor(() => expect(promptResultsOf(events, "pv-1")).toHaveLength(2));
+      expect(promptResultsOf(events, "pv-1")[1]!.result).toEqual(promptResultsOf(events, "pv-1")[0]!.result);
+      expect(sent).not.toContain("agent.prompt");
+    } finally {
+      promptSpy.mockRestore();
+      await conn.close();
     }
   });
 });

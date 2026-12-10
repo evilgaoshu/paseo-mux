@@ -242,6 +242,11 @@ export interface CompositeBackendClient extends PaneBackendClient {
     params?: BackendParams["agent.list"],
     reqOptions?: RequestOptions,
   ): Promise<{ agents: AgentInfo[]; succeededBackends: ReadonlySet<BackendSlot> }>;
+  /** List panes across all enabled backends, with the backend slots whose `pane.list` request succeeded in this call. */
+  listPanesWithSources(
+    params?: BackendParams["pane.list"],
+    reqOptions?: RequestOptions,
+  ): Promise<{ panes: PaneInfo[]; succeededBackends: ReadonlySet<BackendSlot> }>;
 }
 
 type ListMethod = "workspace.list" | "tab.list" | "pane.list" | "agent.list" | "integration.list";
@@ -473,6 +478,14 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
   ): Promise<{ agents: AgentInfo[]; succeededBackends: ReadonlySet<BackendSlot> }> {
     const { value, succeededBackends } = await requestListWithSources("agent.list", params, reqOptions);
     return { agents: value.agents, succeededBackends };
+  }
+
+  async function listPanesWithSources(
+    params?: BackendParams["pane.list"],
+    reqOptions?: RequestOptions,
+  ): Promise<{ panes: PaneInfo[]; succeededBackends: ReadonlySet<BackendSlot> }> {
+    const { value, succeededBackends } = await requestListWithSources("pane.list", params, reqOptions);
+    return { panes: value.panes, succeededBackends };
   }
 
   async function ping(reqOptions?: RequestOptions): Promise<PingResult> {
@@ -778,5 +791,6 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     subscribe,
     checkHealth,
     listAgentsWithSources,
+    listPanesWithSources,
   };
 }
