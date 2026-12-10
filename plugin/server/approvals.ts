@@ -4,6 +4,7 @@ import type {
   PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
+import { sleep as defaultSleep } from "./backend/async.js";
 import { MAX_DECISIONS } from "./binding.js";
 import {
   DECISION_PLUGIN_ID,
@@ -45,15 +46,6 @@ interface Card {
 }
 
 export type ApprovalsEnabled = "unknown" | "on" | "off";
-
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) { resolve(); return; }
-    const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
-  });
-}
 
 /** Unique, non-empty Paseo header per question; Paseo keys answers by header. */
 export function uniqueHeaders(questions: ReadonlyArray<{ question: string; header?: string }>): string[] {

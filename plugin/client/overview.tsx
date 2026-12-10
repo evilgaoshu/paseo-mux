@@ -12,7 +12,6 @@ import {
   blockedAgents,
   chipCounts,
   filterCounts,
-  flattenOverview,
   indexOverview,
   LOCAL_HOST,
   matchesBackend,
@@ -78,30 +77,32 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
   const showTerminals = useCallback(() => setFilter("terminals"), []);
 
-  // Sorted and grouped only when data or the choice changes, never on a clock tick, so rows don't jump.
-  const items = useMemo(() => flattenOverview(workspaces), [workspaces]);
+  // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
+  // chips and visible sections only filter that, and `items` is the same flat list (in the overview's order).
+  const index = useMemo(() => indexOverview(workspaces), [workspaces]);
+  const items = index.items;
   const hosts = useMemo(() => availableHosts(workspaces), [workspaces]);
   const activeHost: HostFilter = hostFilter === "all" || hosts.includes(hostFilter) ? hostFilter : "all";
-  // Remote hosts poll only within the Host filter: none under "local", just the chosen one under a remote host.
-  const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null, activeHost);
-  const refreshRemote = remoteHosts.refreshRemote;
-  // The refresh button and Retry re-probe the remote hosts in the Host filter too. A row or sheet action (`onChanged`)
-  // refreshes only this daemon's overview: a cross-host bind refetches its own host, and a local action changes nothing remote.
-  const refreshAll = useCallback(() => {
-    refresh();
-    refreshRemote();
-  }, [refresh, refreshRemote]);
   const multiHost = hosts.length > 1;
   const backends = useMemo(() => availableBackends(workspaces, data?.backends), [workspaces, data?.backends]);
   const activeBackend: BackendFilter = backendFilter === "all" || backends.includes(backendFilter) ? backendFilter : "all";
   const multiBackend = backends.length > 1;
+  // Remote hosts poll only within the Host and Backend filters: none under "local", just the chosen one under a remote
+  // host, and none under a tmux or Rex backend (remote panes are all herdr-core, so those filters hide every one).
+  const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null, activeHost, activeBackend);
+  const refreshRemote = remoteHosts.refreshRemote;
+  // The refresh button and Retry re-probe the remote hosts in those filters too (a host out of scope is only marked stale,
+  // and refetches once back in scope). A row or sheet action (`onChanged`) refreshes only this daemon's overview: a
+  // cross-host bind refetches its own host, and a local action changes nothing remote.
+  const refreshAll = useCallback(() => {
+    refresh();
+    refreshRemote();
+  }, [refresh, refreshRemote]);
   const scopedItems = useMemo(
     () => items.filter((item) => matchesHost(item.agent, activeHost) && matchesBackend(item.agent, activeBackend, item.workspace)),
     [items, activeHost, activeBackend],
   );
   const counts = useMemo(() => filterCounts(scopedItems), [scopedItems]);
-  // Panes are flattened, sorted and grouped once per data change; the chip counts and the visible sections only filter that.
-  const index = useMemo(() => indexOverview(workspaces), [workspaces]);
   const chips = useMemo(
     () => chipCounts(index, hosts, backends, filter, activeHost, activeBackend),
     [index, hosts, backends, filter, activeHost, activeBackend],
@@ -277,6 +278,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
               onChangeText={setSearch}
               autoCapitalize="none"
               autoCorrect={false}
+              returnKeyType="search"
               clearButtonMode="never"
               style={styles.search}
             />
@@ -383,6 +385,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         ListHeaderComponent={header}
         ListEmptyComponent={emptyState}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

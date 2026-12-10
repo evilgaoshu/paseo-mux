@@ -278,6 +278,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
+  useIsMutating: () => 0,
   useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useQuery: () => ({ data: undefined, error: null, dataUpdatedAt: 0, refetch: vi.fn() }),
   useQueryClient: () => ({ invalidateQueries: vi.fn(async () => {}) }),

@@ -154,6 +154,9 @@ async function setupRig(opts: RigOptions = {}) {
           },
         };
       }
+      if (method === "agent.get") {
+        return { type: "agent_info", agent: structuredClone(agent) };
+      }
       if (method === "pane.read") {
         return { type: "pane_read", read: { pane_id: agent.pane_id, text: "ready >" } };
       }
