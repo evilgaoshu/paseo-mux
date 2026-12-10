@@ -246,8 +246,7 @@ export class RexClient implements PaneBackend {
       const localBlocks = reportedBlocks === undefined ? (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length : reportedBlocks;
       let cachedRemoteSessions = 0;
       let cachedRemoteBlocks = 0;
-      for (const [key, snap] of this.snapshots.hostSnapshots) {
-        if (!key) continue;
+      for (const snap of this.snapshots.cachedRemoteSnapshots()) {
         cachedRemoteSessions += snap.sessions.length;
         cachedRemoteBlocks += snap.blocks.length;
       }
