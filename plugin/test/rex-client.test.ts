@@ -1409,7 +1409,9 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     expect(await getAgent("rex:block:b-1")).toMatchObject({ agent_status: "idle", state_change_seq: 7, completion_seq: 7 });
 
     // 5. Block exits to shell, disappears from snapshot, is reconstructed with same block id and new pid,
-    // and re-launches in-place: state_change_seq and completion_seq must never regress.
+    // and re-launches in-place: state_change_seq must never regress. The departed block's counters are evicted, so
+    // the reborn block resumes above the eviction floor with a fresh (null) completion_seq, which reads as "no
+    // completion yet" rather than as a regression.
     statusByBlock["block:b-1"] = null;
     procByBlock["block:b-1"] = { child: { pid: 9000, name: "zsh" }, foreground: { pid: 9000, name: "zsh", argv0: "-zsh", cwd: "/repo" } };
     expect(await getAgent("rex:block:b-1")).toBeUndefined(); // observed unknown (seq 8, completion 7)
@@ -1427,14 +1429,14 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       await client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "reborn" }),
     );
     expect(relaunched.agent.state_change_seq).toBe(9);
-    expect(relaunched.agent.completion_seq).toBe(7);
+    expect(relaunched.agent.completion_seq).toBeNull();
 
     // Pending-launch inspectBlock preserves seq without regressing to 0.
     expect(await getAgent("rex:block:b-1")).toMatchObject({
       launch_pending: true,
       agent_status: "unknown",
       state_change_seq: 9,
-      completion_seq: 7,
+      completion_seq: null,
     });
 
     // Reconstructed agent becomes idle -> seq advances monotonically to 10.
@@ -1443,7 +1445,7 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     expect(await getAgent("rex:block:b-1")).toMatchObject({
       agent_status: "idle",
       state_change_seq: 10,
-      completion_seq: 7,
+      completion_seq: null,
     });
   });
 
