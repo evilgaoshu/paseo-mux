@@ -424,6 +424,61 @@ describe("real captured TUI screen fixtures", () => {
       });
       expect(h.sentKeys).toEqual([["enter"]]);
     });
+
+    it("parses the real Codex command approval (once / don't ask again for this prefix / no)", async () => {
+      const { screen, meta } = find("codex", "approval-command");
+      expect(meta.cliVersion).toMatch(/^codex-cli /);
+      expect(detectTmuxScreenStatus("codex", screen)).toBe("blocked");
+
+      const parsed = parseDialog(screen, "Codex", "codex");
+      expect(parsed.title).toBe("Codex: Do you want to allow this touch command to run outside the read-only sandbox?");
+      // The decision identity carries the question and the command, so a different command is a new card.
+      expect(parsed.key).toContain("would you like to run the following command?");
+      expect(parsed.key).toContain("$ touch paseo_tui_fixture.txt");
+      expect(parsed.preview).toContain("$ touch PASEO_TUI_FIXTURE.txt");
+      expect(parsed.highlighted).toBe("Yes, proceed (y)");
+      expect(parsed.options).toEqual([
+        { index: 1, scope: "once", label: "Yes, proceed (y)", keySequence: ["enter"], highlighted: true, readOnly: false },
+        {
+          // A standing grant for a command prefix is never pressable from the phone.
+          index: 2,
+          scope: "persistent",
+          label: "Yes, and don't ask again for commands that start with `touch PASEO_TUI_FIXTURE.txt` (p)",
+          keySequence: ["2"],
+          highlighted: false,
+          readOnly: true,
+        },
+        {
+          index: 3,
+          scope: "deny",
+          label: "No, and tell Codex what to do differently (esc)",
+          keySequence: ["esc"],
+          highlighted: false,
+          readOnly: false,
+        },
+      ]);
+      expect(parseInputBox("codex", screen).kind).toBe("unknown");
+
+      const h = makeApprovalHarness(screen, "codex");
+      const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+      const pending = snap !== "unsupported" ? snap.pending : [];
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ kind: "tool", options: parsed.options });
+      expect(await h.support.resolveApproval!(h.target, pending[0]!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, proceed (y)", optionScope: "once" },
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
+
+      const d = makeApprovalHarness(screen, "codex");
+      const denySnap = await d.support.snapshotApprovals!(d.target, null, d.signal, d.ctx);
+      const denyPending = denySnap !== "unsupported" ? denySnap.pending[0]! : null;
+      expect(await d.support.resolveApproval!(d.target, denyPending!.id, { type: "deny" }, d.signal, d.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied", optionScope: "deny" },
+      });
+      expect(d.sentKeys).toEqual([["esc"]]);
+    });
   });
 
   it("does not misclassify Codex Braille-art startup banners as working spinners while keeping single-glyph spinners working", () => {

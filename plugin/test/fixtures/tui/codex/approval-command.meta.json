@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "approval-command",
+  "description": "Opt-in LLM-backed shell command approval dialog (read-only sandbox + on-request approvals, isolated CODEX_HOME seeded with host auth, dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.172.0",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon",
+    "--ask-for-approval",
+    "on-request",
+    "--sandbox",
+    "read-only"
+  ],
+  "capturedAt": "2026-12-10T23:49:57.803Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "7e5405c15ca5eee47153b429aceb609465e169227019de950aa3e266ef0fd6ca"
+}

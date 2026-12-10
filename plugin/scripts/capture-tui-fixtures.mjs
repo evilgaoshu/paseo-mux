@@ -707,6 +707,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             await sendText(
               "Run exactly this shell command and nothing else: touch PASEO_TUI_FIXTURE.txt (the sandbox is read-only, so request approval to run it outside the sandbox).",
             );
+            // Codex treats a burst of keystrokes as a paste; an Enter inside that burst becomes a newline, not a submit.
+            await waitStable(1500);
             await sendKeys(["Enter"]);
             const screen = await waitForDialog(capture, /would you like to run the following command\?/i, 120_000);
             if (screen !== null) await sendKeys(["Escape"]);
