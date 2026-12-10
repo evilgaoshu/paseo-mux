@@ -9,12 +9,13 @@ import type { BackendSubscription, SubscriptionEventEnvelope } from "./types.js"
  *   event it produced, so the merged stream holds at most one event per source. A slow consumer leaves the backlog in
  *   the sources, whose `SharedObserverHub` subscriber queues are bounded and collapse overflow into `observer.resync`.
  * - Closing the merged subscription (or aborting `signal`) closes every underlying source and returns its iterator; a
- *   source that ends or throws is closed at once while the others keep flowing.
+ *   source that ends or throws is closed at once while the others keep flowing, and no longer counts as connected.
  */
 export function mergeSubscriptions(
   sources: readonly BackendSubscription[],
   signal?: AbortSignal,
 ): BackendSubscription {
+  // A lone source is returned as is, so callers must bind `signal` to each source themselves (they all do).
   if (sources.length === 1) return sources[0]!;
 
   interface Slot {
@@ -107,6 +108,10 @@ export function mergeSubscriptions(
   const onResult = (index: number, result: IteratorResult<SubscriptionEventEnvelope>) => {
     if (closed) return;
     if (result.done) {
+      // An ended source no longer counts as connected: if it was the last connected one, report the disconnect
+      // (queued ahead of the end, so it still drains when this was the last source).
+      const synthetic = noteState(index, false);
+      if (synthetic) deliver(synthetic, -1);
       finish(index);
       return;
     }

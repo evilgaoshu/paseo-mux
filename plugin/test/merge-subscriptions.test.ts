@@ -164,6 +164,110 @@ describe("mergeSubscriptions backpressure", () => {
   });
 });
 
+describe("mergeSubscriptions connectivity when a source ends", () => {
+  const disconnected = (data?: unknown) => ({ done: false, value: { event: "observer.disconnected", data } });
+
+  it("a connected source that ends while the others are disconnected reports the disconnect", async () => {
+    const a = controlled();
+    const b = controlled();
+    const merged = mergeSubscriptions([a.subscription, b.subscription]);
+    const iter = merged[Symbol.asyncIterator]();
+
+    a.push("observer.connected");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+    b.push("observer.disconnected", { reason: "b down" });
+    await settle();
+
+    a.end();
+    await expect(iter.next()).resolves.toEqual(disconnected({ reason: "b down" }));
+    expect(a.stats.closes).toBe(1);
+
+    // `b` keeps flowing, and its reconnect is reported again.
+    b.push("observer.connected");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+    b.push("pane.updated", "b1");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "pane.updated", data: "b1" } });
+    merged.close();
+  });
+
+  it("a connected source that ends no longer masks a later disconnect of the others", async () => {
+    const a = controlled();
+    const b = controlled();
+    const merged = mergeSubscriptions([a.subscription, b.subscription]);
+    const iter = merged[Symbol.asyncIterator]();
+
+    a.push("observer.connected");
+    b.push("observer.connected");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+
+    // `b` is still connected: `a` ending is not a disconnect.
+    a.end();
+    await settle();
+    b.push("observer.disconnected", { reason: "b down" });
+    await expect(iter.next()).resolves.toEqual(disconnected({ reason: "b down" }));
+    merged.close();
+  });
+
+  it("the last source ending while connected reports the disconnect before the stream ends", async () => {
+    const a = controlled();
+    const b = controlled();
+    const merged = mergeSubscriptions([a.subscription, b.subscription]);
+    const iter = merged[Symbol.asyncIterator]();
+
+    a.end();
+    b.push("observer.connected");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+
+    // Nobody is reading when `b` ends: the disconnect is held and drains before the end.
+    b.end();
+    await settle();
+    expect(b.stats.closes).toBe(1);
+    await expect(iter.next()).resolves.toEqual(disconnected());
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("the last source ending while connected wakes a waiting consumer with the disconnect", async () => {
+    const a = controlled();
+    const b = controlled();
+    const merged = mergeSubscriptions([a.subscription, b.subscription]);
+    const iter = merged[Symbol.asyncIterator]();
+
+    a.push("observer.connected");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+    b.end();
+    await settle();
+
+    const waiting = iter.next();
+    a.end();
+    await expect(waiting).resolves.toEqual(disconnected());
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("an ending source that was never connected reports nothing", async () => {
+    const a = controlled();
+    const b = controlled();
+    const merged = mergeSubscriptions([a.subscription, b.subscription]);
+    const iter = merged[Symbol.asyncIterator]();
+
+    a.end();
+    b.end();
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("an explicit close does not synthesize a disconnect", async () => {
+    const a = controlled();
+    const b = controlled();
+    const merged = mergeSubscriptions([a.subscription, b.subscription]);
+    const iter = merged[Symbol.asyncIterator]();
+
+    a.push("observer.connected");
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
+    merged.close();
+    await settle();
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+});
+
 describe("mergeSubscriptions cleanup", () => {
   it("abort closes every source once, returns its iterator and ends a waiting consumer", async () => {
     const a = controlled();

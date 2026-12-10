@@ -117,7 +117,9 @@ describe("mergeSubscriptions", () => {
     for await (const ev of merged) received.push(ev);
 
     expect(received.filter((e) => e.event === "observer.connected")).toHaveLength(1);
-    expect(received.filter((e) => e.event === "observer.disconnected")).toHaveLength(0);
+    // `s1`'s disconnect is masked by the others; the only disconnect comes once every stream has ended.
+    expect(received.filter((e) => e.event === "observer.disconnected")).toHaveLength(1);
+    expect(received.at(-1)?.event).toBe("observer.disconnected");
     const paneIds = received
       .filter((e) => e.event === "pane.agent_status_changed")
       .map((e) => (e.data as { pane_id: string }).pane_id)
