@@ -414,12 +414,20 @@ export function createMuxProvider(
         version: 1, capabilities,
         async send(input) {
           if (closed) throw new Error("Provider connection closed");
-          queueMicrotask(() => { void dispatch(input).catch((error: unknown) => {
-            const message = error instanceof Error ? error.message : String(error);
-            if (input.type === "session.prompt") emit({ type: "session.prompt_result", sessionId: input.sessionId,
-              clientMessageId: input.prompt.clientMessageId, result: { type: "failed", error: { message, code: "not_written" } } });
-            else if ("requestId" in input) emit({ type: "request.failed", requestId: input.requestId, error: { message } });
-          }); });
+          queueMicrotask(() => {
+            // Taken before dispatch, so a failed prompt is settled by the session that received it even if it closed meanwhile.
+            const promptSession = input.type === "session.prompt" ? sessions.get(input.sessionId) : undefined;
+            void dispatch(input).catch((error: unknown) => {
+              const message = error instanceof Error ? error.message : String(error);
+              if (input.type === "session.prompt") {
+                // Through the session's prompt controller: duplicate waiters get the result, replays match it, and the
+                // code is only `not_written` when that is provable. With no session, nothing reached any terminal.
+                if (promptSession) void promptSession.promptFailed(input.prompt, message);
+                else emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId: input.prompt.clientMessageId,
+                  result: { type: "failed", error: { message, code: "not_written" } } });
+              } else if ("requestId" in input) emit({ type: "request.failed", requestId: input.requestId, error: { message } });
+            });
+          });
         },
         onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener); },
         async close() { closed = true; controller.abort(); for (const session of sessions.values()) session.close(); sessions.clear(); listeners.clear(); },
