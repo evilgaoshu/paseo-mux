@@ -66,6 +66,10 @@ interface TestNavigation {
 }
 
 interface HooksModule {
+  CROSS_HOST_HISTORY_HINT: string;
+  OPEN_AGENT_MUTATION_KEY: readonly ["mux", "open-agent"];
+  isOpenAgentVariablesFor: (variables: unknown, terminalId: string) => boolean;
+  useOpenAgentInFlight: (terminalId: string) => boolean;
   OPTIMISTIC_BIND_TTL_MS: number;
   REMOTE_HOST_QUERY_KEY_PREFIX: readonly ["mux", "remote-host"];
   remoteHostQueryKey: (serverId: string) => readonly ["mux", "remote-host", string];
@@ -327,14 +331,18 @@ vi.mock("@getpaseo/plugin/client", () => ({
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   copyText: vi.fn(async () => {}),
-  useToast: () => ({ show: vi.fn(), error: vi.fn() }),
+  useToast: () => mockToast,
 }));
+
+const mockToast = { show: vi.fn(), error: vi.fn() };
 
 let lastUseQueriesInput: Array<Record<string, unknown>> | null = null;
 
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => activeQueryClient,
   useQuery: vi.fn(),
+  // Not reactive (no re-render on change): enough for reading the count at render time.
+  useIsMutating: (filters?: Record<string, unknown>) => activeQueryClient.isMutating(filters as never),
   useQueries: ({ queries }: { queries: Array<Record<string, unknown>> }) => {
     lastUseQueriesInput = queries;
     const defaulted = queries.map((opts) => activeQueryClient.defaultQueryOptions(opts as never));
@@ -546,6 +554,8 @@ beforeEach(() => {
   lastUseQueriesInput = null;
   getPaseoClientSpy.mockClear();
   useHostsSpy.mockClear();
+  mockToast.show.mockClear();
+  mockToast.error.mockClear();
 
   const localAgentsCreate = vi.fn(async () => ({ id: "local-created-1" }));
   localPaseoMock = {
@@ -1176,6 +1186,9 @@ describe("useOpenAgent", () => {
       throw new Error("Host switch rejected");
     });
     expect(() => hook.current.openAgent.open(pane, "Quipu worker")).not.toThrow();
+    // ...and says so instead of failing silently.
+    expect(mockToast.error).toHaveBeenCalledTimes(1);
+    expect(mockToast.error).toHaveBeenCalledWith("Couldn't open the chat on the other host: Host switch rejected");
   });
 
   it("binds an unbound remote herdr-core pane on target host with restored hc:<addr>, marks it seen, skips the ready RPC, and preserves optimistic bind across immediate pre-mirror refetch", async () => {
@@ -1313,6 +1326,177 @@ describe("useOpenAgent", () => {
     const afterTtl = hook.current.remoteHosts.byMachine.get("homelab");
     if (afterTtl?.kind !== "ready") throw new Error("Expected ready");
     expect(afterTtl.target.boundAgents?.has("hc:t99")).toBe(false);
+  });
+
+  it("hints that history arrives later after a cross-host attach, but not after a local one or a declined host switch", async () => {
+    const { CROSS_HOST_HISTORY_HINT, useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
+    const remoteClient = makeMockRemoteClient({ createdAgentId: "remote-new-1" });
+    mockRemoteClients.set("srv_homelab", remoteClient);
+
+    const remotePane = makeAgent({ terminalId: "hc:homelab/t21", paneId: "hc:homelab/t21" });
+    const localPane = makeAgent({ terminalId: "tmux:%7", paneId: "tmux:%7", provider: "mux-claude", cwd: "/tmp/x" });
+    const workspaces = [makeWorkspace([remotePane, localPane])];
+    const navigation = makeNavigation();
+
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, vi.fn(), remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+
+    hook.current.openAgent.open(remotePane, "Attach");
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "remote-new-1", serverId: "srv_homelab" });
+    });
+    expect(mockToast.show).toHaveBeenCalledTimes(1);
+    expect(mockToast.show).toHaveBeenCalledWith(CROSS_HOST_HISTORY_HINT, { variant: "info" });
+    expect(mockToast.error).not.toHaveBeenCalled();
+
+    // A local bind waits for mux.chat.ready itself: no hint.
+    hook.current.openAgent.open(localPane, "Local");
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenLastCalledWith({ agentId: "local-created-1" });
+    });
+    expect(mockToast.show).toHaveBeenCalledTimes(1);
+
+    // The chat was attached but the host shell declined the switch: an error toast, not the history hint.
+    const otherPane = makeAgent({ terminalId: "hc:homelab/t22", paneId: "hc:homelab/t22" });
+    navigation.openAgent.mockImplementationOnce(() => {
+      throw new Error("Host switch rejected");
+    });
+    hook.current.openAgent.open(otherPane, "Attach other");
+    await vi.waitFor(() => {
+      expect(mockToast.error).toHaveBeenCalledWith("Couldn't open the chat on the other host: Host switch rejected");
+    });
+    expect(mockToast.show).toHaveBeenCalledTimes(1);
+  });
+
+  it("toasts a failed attach even after the instance that started it unmounted", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
+    let rejectCreate!: (error: Error) => void;
+    const remoteClient = makeMockRemoteClient();
+    remoteClient.workspaceAgentsCreate.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectCreate = reject; }),
+    );
+    mockRemoteClients.set("srv_homelab", remoteClient);
+
+    const pane = makeAgent({ terminalId: "hc:homelab/t31", paneId: "hc:homelab/t31" });
+    const workspaces = [makeWorkspace([pane])];
+    const navigation = makeNavigation();
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, vi.fn(), remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+
+    hook.current.openAgent.open(pane, "Attach");
+    await vi.waitFor(() => {
+      expect(remoteClient.workspaceAgentsCreate).toHaveBeenCalledTimes(1);
+    });
+    // The sheet that started the attach closes before it fails.
+    hook.unmount();
+    rejectCreate(new Error("Remote workspace is gone"));
+
+    await vi.waitFor(() => {
+      expect(mockToast.error).toHaveBeenCalledWith("Couldn't open a chat: Remote workspace is gone");
+    });
+    expect(mockToast.error).toHaveBeenCalledTimes(1);
+    expect(navigation.openAgent).not.toHaveBeenCalled();
+    expect(mockToast.show).not.toHaveBeenCalled();
+  });
+
+  it("attaches once on a double tap or a tap from a second instance (row and sheet) while the first attach is in flight", async () => {
+    const { OPEN_AGENT_MUTATION_KEY, isOpenAgentVariablesFor, useOpenAgent, useOpenAgentInFlight, useRemoteHosts } =
+      await loadHooks();
+    mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
+    let resolveCreate!: (value: { id: string }) => void;
+    const remoteClient = makeMockRemoteClient();
+    remoteClient.workspaceAgentsCreate.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCreate = resolve; }),
+    );
+    mockRemoteClients.set("srv_homelab", remoteClient);
+
+    const pane = makeAgent({ terminalId: "hc:homelab/t41", paneId: "hc:homelab/t41" });
+    const otherPane = makeAgent({ terminalId: "hc:homelab/t42", paneId: "hc:homelab/t42" });
+    const localPane = makeAgent({ terminalId: "tmux:%9", paneId: "tmux:%9", provider: "mux-claude", cwd: "/tmp/y" });
+    const workspaces = [makeWorkspace([pane, otherPane, localPane])];
+    const navigation = makeNavigation();
+    const mount = () =>
+      trackMount(() => {
+        const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+        const openAgent = useOpenAgent(navigation, vi.fn(), remoteHosts);
+        const inFlight = useOpenAgentInFlight(pane.terminalId);
+        return { remoteHosts, openAgent, inFlight };
+      });
+    const row = mount();
+    const sheet = mount();
+    await vi.waitFor(() => {
+      expect(row.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+      expect(sheet.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+    expect(sheet.current.inFlight).toBe(false);
+
+    // Two taps before any re-render (the captured `open` still sees isPending === false), then a tap in the sheet.
+    const { open } = row.current.openAgent;
+    open(pane, "Attach");
+    open(pane, "Attach");
+    sheet.current.openAgent.open(pane, "Attach");
+    await vi.waitFor(() => {
+      expect(remoteClient.workspaceAgentsCreate).toHaveBeenCalledTimes(1);
+    });
+    expect(sheet.rerender().inFlight).toBe(true);
+    const pending = activeQueryClient.getMutationCache().findAll({ mutationKey: OPEN_AGENT_MUTATION_KEY, status: "pending" });
+    expect(pending).toHaveLength(1);
+    expect(isOpenAgentVariablesFor(pending[0]!.state.variables, pane.terminalId)).toBe(true);
+    expect(isOpenAgentVariablesFor(pending[0]!.state.variables, otherPane.terminalId)).toBe(false);
+
+    // Another pane is not blocked by this one's attach.
+    sheet.current.openAgent.open(otherPane, "Attach other");
+    await vi.waitFor(() => {
+      expect(remoteClient.workspaceAgentsCreate).toHaveBeenCalledTimes(2);
+    });
+
+    resolveCreate({ id: "remote-once-1" });
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "remote-once-1", serverId: "srv_homelab" });
+    });
+    expect(sheet.rerender().inFlight).toBe(false);
+    expect(remoteClient.workspaceAgentsCreate).toHaveBeenCalledTimes(2);
+
+    // The local bind path has the same guard.
+    let resolveLocal!: (value: { id: string }) => void;
+    const localCreate = vi.fn(() => new Promise<{ id: string }>((resolve) => { resolveLocal = resolve; }));
+    localPaseoMock.workspaces.open.mockImplementation(async (cwd: string) => ({ id: `local-ws:${cwd}`, agents: { create: localCreate } }));
+    const { open: openLocal } = row.current.openAgent;
+    openLocal(localPane, "Local");
+    openLocal(localPane, "Local");
+    sheet.current.openAgent.open(localPane, "Local");
+    await vi.waitFor(() => {
+      expect(localCreate).toHaveBeenCalledTimes(1);
+    });
+    resolveLocal({ id: "local-once-1" });
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenLastCalledWith({ agentId: "local-once-1" });
+    });
+    expect(localCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("matches open-agent mutation variables by pane terminal id only", async () => {
+    const { isOpenAgentVariablesFor } = await loadHooks();
+    expect(isOpenAgentVariablesFor({ agent: { terminalId: "hc:a/t1" }, label: "x" }, "hc:a/t1")).toBe(true);
+    expect(isOpenAgentVariablesFor({ agent: { terminalId: "hc:a/t2" } }, "hc:a/t1")).toBe(false);
+    expect(isOpenAgentVariablesFor({ agent: null }, "hc:a/t1")).toBe(false);
+    expect(isOpenAgentVariablesFor({}, "hc:a/t1")).toBe(false);
+    expect(isOpenAgentVariablesFor(undefined, "hc:a/t1")).toBe(false);
+    expect(isOpenAgentVariablesFor("hc:a/t1", "hc:a/t1")).toBe(false);
   });
 
   it("keeps the bound pane's sessionRef on the optimistic chat, so a pane that moved to another session isn't routed to it", async () => {
