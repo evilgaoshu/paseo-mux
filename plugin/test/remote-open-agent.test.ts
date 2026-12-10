@@ -69,7 +69,11 @@ interface HooksModule {
   OPTIMISTIC_BIND_TTL_MS: number;
   REMOTE_HOST_QUERY_KEY_PREFIX: readonly ["mux", "remote-host"];
   remoteHostQueryKey: (serverId: string) => readonly ["mux", "remote-host", string];
-  useRemoteHosts: (workspaces: readonly OverviewWorkspace[], currentServerId?: string | null) => RemoteHostsState;
+  useRemoteHosts: (
+    workspaces: readonly OverviewWorkspace[],
+    currentServerId?: string | null,
+    hostFilter?: string,
+  ) => RemoteHostsState;
   useOpenAgent: (
     navigation: TestNavigation,
     onChanged: () => void,
@@ -1001,6 +1005,88 @@ describe("useRemoteHosts", () => {
       hostLabel: "sgcc",
       connectionStatus: "connecting",
     });
+  });
+
+  it("polls remote hosts only within the Host filter, keeping each host's query key and cached probe across filter switches", async () => {
+    const { remoteHostQueryKey, useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_local", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_homelab", label: "homelab", status: "online" },
+      { serverId: "srv_sgcc", label: "sgcc", status: "online" },
+    ];
+    const homelab = makeMockRemoteClient({
+      entries: [makeRemoteAgentEntry({ id: "remote-agent-t3", terminalId: "hc:t3" })],
+    });
+    const sgcc = makeMockRemoteClient();
+    mockRemoteClients.set("srv_homelab", homelab);
+    mockRemoteClients.set("srv_sgcc", sgcc);
+    const workspaces = [
+      makeWorkspace([
+        makeAgent({ terminalId: "hc:t1" }),
+        makeAgent({ terminalId: "hc:homelab/t3" }),
+        makeAgent({ terminalId: "hc:sgcc/t6" }),
+      ]),
+    ];
+    const queryShape = () =>
+      (lastUseQueriesInput ?? []).map((opts) => ({ queryKey: opts.queryKey, enabled: opts.enabled }));
+
+    // "local": no remote host is probed at all, though each keeps its (disabled) query.
+    let hostFilter = "local";
+    const hook = trackMount(() => useRemoteHosts(workspaces, "srv_local", hostFilter));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getPaseoClientSpy).not.toHaveBeenCalled();
+    expect(queryShape()).toEqual([
+      { queryKey: remoteHostQueryKey("srv_homelab"), enabled: false },
+      { queryKey: remoteHostQueryKey("srv_sgcc"), enabled: false },
+    ]);
+    expect(lastUseQueriesInput?.every((opts) => opts.refetchInterval === false)).toBe(true);
+    // A manual refresh under "local" doesn't reach any remote host either.
+    hook.current.refreshRemote();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getPaseoClientSpy).not.toHaveBeenCalled();
+
+    // One remote host: only that host is probed.
+    hostFilter = "homelab";
+    hook.rerender();
+    await vi.waitFor(() => {
+      expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+    expect(queryShape()).toEqual([
+      { queryKey: remoteHostQueryKey("srv_homelab"), enabled: true },
+      { queryKey: remoteHostQueryKey("srv_sgcc"), enabled: false },
+    ]);
+    expect(getPaseoClientSpy.mock.calls.map(([serverId]) => serverId)).toEqual(["srv_homelab"]);
+    expect(sgcc.agents.list).not.toHaveBeenCalled();
+    expect(hook.current.byMachine.get("sgcc")?.kind).toBe("loading");
+    hook.current.refreshRemote();
+    await vi.waitFor(() => {
+      expect(homelab.agents.list).toHaveBeenCalledTimes(2);
+    });
+    expect(sgcc.agents.list).not.toHaveBeenCalled();
+
+    // "all": every matched online host polls.
+    hostFilter = "all";
+    hook.rerender();
+    await vi.waitFor(() => {
+      expect(hook.current.byMachine.get("sgcc")?.kind).toBe("ready");
+    });
+    expect(queryShape().map((query) => query.enabled)).toEqual([true, true]);
+
+    // Back to "local": polling stops, but the cached probes keep rendering under the same keys.
+    hostFilter = "local";
+    hook.rerender();
+    expect(queryShape()).toEqual([
+      { queryKey: remoteHostQueryKey("srv_homelab"), enabled: false },
+      { queryKey: remoteHostQueryKey("srv_sgcc"), enabled: false },
+    ]);
+    expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    expect(hook.current.byMachine.get("sgcc")?.kind).toBe("ready");
+    const homelabCalls = homelab.agents.list.mock.calls.length;
+    const sgccCalls = sgcc.agents.list.mock.calls.length;
+    hook.current.refreshRemote();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(homelab.agents.list).toHaveBeenCalledTimes(homelabCalls);
+    expect(sgcc.agents.list).toHaveBeenCalledTimes(sgccCalls);
   });
 });
 
