@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useAgent, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
+import { useQueryClient } from "@tanstack/react-query";
 import { muxPaneSeenRpc } from "../shared/rpc.js";
-import { useAppForeground } from "./ui/hooks.js";
+import { OVERVIEW_QUERY_KEY } from "./helpers.js";
+import { clearFinishedUnseenInOverview, useAppForeground, type OverviewCache } from "./ui/hooks.js";
 
 /** Renew active-viewer leases well before the server's 45 s TTL expires. */
 export const CHAT_VIEWER_RENEW_MS = 20_000;
@@ -58,27 +60,35 @@ function createViewerId(): string {
   return `v-${nextViewerSeq}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-const selectProvider = (agent: { provider: string }) => agent.provider;
+/**
+ * `PluginAgentSnapshot` in `@getpaseo/plugin@0.20` omits `archivedAt`, while Paseo hosts may
+ * either omit archived agents from the client store (`useAgent` returns `null`) or carry
+ * `archivedAt` on the snapshot at runtime. Accepting `archivedAt` optionally satisfies both
+ * TypeScript and runtime gating, and returning a boolean primitive avoids allocating a new
+ * object on every render.
+ */
+const selectIsLiveMuxAgent = (agent: { provider: string; archivedAt?: string | null }): boolean =>
+  typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
 /**
- * Invisible composer pill item mounted on visible agent tabs (Paseo >= 0.20).
- * For `mux-*` chats while the app is in the foreground and the window is focused, clears `finishedUnseen`
- * and maintains a server-side active-viewer lease so completions while the user is already viewing the chat
- * are not marked unseen. Releases the lease on unmount, blur, or when the app moves to the background.
+ * Inner viewer mounted only for unarchived `mux-*` chats. Keeps foreground/window-focus
+ * listeners, query-cache updates, and `mux.pane.seen` RPCs off non-Mux and archived chats.
  */
-export function MuxChatViewer({ agentId }: PluginComposerPillItemProps) {
-  const provider = useAgent(agentId, selectProvider);
+function MuxChatViewerActive({ agentId }: { agentId: string }) {
   const foreground = useAppForeground();
   const focused = useWindowFocused();
   const markSeen = useRpc(muxPaneSeenRpc);
+  const queryClient = useQueryClient();
   const viewerIdRef = useRef<string | null>(null);
   if (viewerIdRef.current === null) viewerIdRef.current = createViewerId();
 
-  const isMuxAgent = typeof provider === "string" && provider.startsWith("mux-");
-  const active = Boolean(agentId) && isMuxAgent && foreground && focused;
+  const active = foreground && focused;
 
   useEffect(() => {
     if (!active) return;
+    queryClient.setQueryData<OverviewCache | undefined>(OVERVIEW_QUERY_KEY, (prev) =>
+      clearFinishedUnseenInOverview(prev, { agentId }),
+    );
     const viewerId = viewerIdRef.current!;
     const send = (viewing: boolean) => {
       try {
@@ -93,7 +103,20 @@ export function MuxChatViewer({ agentId }: PluginComposerPillItemProps) {
       clearInterval(timer);
       send(false);
     };
-  }, [active, agentId, markSeen]);
+  }, [active, agentId, markSeen, queryClient]);
 
   return null;
+}
+
+/**
+ * Invisible composer pill item mounted on visible agent tabs (Paseo >= 0.20).
+ * For unarchived `mux-*` chats while the app is in the foreground and the window is focused,
+ * optimistically clears `finishedUnseen` in the local overview cache and maintains a server-side
+ * active-viewer lease so completions while the user is already viewing the chat are not marked
+ * unseen. Releases the lease on unmount, blur, or when the app moves to the background.
+ */
+export function MuxChatViewer({ agentId }: PluginComposerPillItemProps) {
+  const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
+  if (!agentId || !isLiveMuxAgent) return null;
+  return <MuxChatViewerActive agentId={agentId} />;
 }
