@@ -8,6 +8,12 @@ import { readSafeJsonFile, writeQuotaCacheAtomic } from "./quota.js";
 export const FINISHED_UNSEEN_VERSION = 1;
 export const DEFAULT_VIEWER_LEASE_TTL_MS = 45_000;
 export const MAX_FINISHED_UNSEEN_ENTRIES = 256;
+/**
+ * How long a pane reported as plain (no agent detected) keeps the viewer state tied to it: its agent-terminal hints
+ * and `terminal:<id>` leases. Covers a brief detection gap (launch_pending, a harness restart); past it the agent is
+ * taken to have exited, so a later agent in the same pane is never treated as viewed by the old chat's viewer.
+ */
+export const PLAIN_PANE_VIEWER_GRACE_MS = 60_000;
 
 export interface FinishedUnseenEntry {
   terminalId: string;
@@ -144,6 +150,13 @@ export class FinishedUnseenStore {
   private readonly viewerLeases = new Map<string, Map<string, number>>();
   /** Best-effort link from `agentId` to `terminalId` observed during `setViewing`, so release clears both targets. */
   private readonly agentTerminalHint = new Map<string, string>();
+  /** Live panes currently reported as plain: when they turned plain, and the session they last ran. */
+  private readonly plainSince = new Map<string, { since: number; sessionRef: AgentSessionRef | null }>();
+  /**
+   * terminalId -> agent IDs whose views were dropped from that pane because its agent exited or its session changed.
+   * Such an agent can't lease the pane again (its chat may still be bound there) unless it is again the pane's owner.
+   */
+  private readonly detachedAgents = new Map<string, Set<string>>();
 
   private loaded: boolean;
   private loadPromise: Promise<void> | null = null;
@@ -244,6 +257,15 @@ export class FinishedUnseenStore {
     // First sight of this terminal: record baseline only; never mark unseen on startup,
     // but clear any persisted unseen entry if the pane is actively working/blocked.
     if (!prev) {
+      // Back from plain: a long gap or a different session means a new agent, so earlier views no longer apply.
+      const plain = this.plainSince.get(terminalId);
+      if (plain) {
+        this.plainSince.delete(terminalId);
+        const newSession = plain.sessionRef !== null && sessionRef !== null && !sameRef(plain.sessionRef, sessionRef);
+        if (newSession || this.now() - plain.since >= PLAIN_PANE_VIEWER_GRACE_MS) {
+          this.forgetTerminalViewers(terminalId, paseoAgentId ?? null);
+        }
+      }
       if (status === "working" || status === "blocked") {
         this.clearTerminal(terminalId);
       }
@@ -259,6 +281,7 @@ export class FinishedUnseenStore {
 
     // Session switch: reset baseline (old session's unseen entry stops matching and will be pruned).
     if (prev.sessionRef !== null && !sameRef(prev.sessionRef, sessionRef)) {
+      this.forgetTerminalViewers(terminalId, paseoAgentId !== undefined ? paseoAgentId : prev.paseoAgentId);
       if (status === "working" || status === "blocked") {
         this.clearTerminal(terminalId);
       }
@@ -393,14 +416,19 @@ export class FinishedUnseenStore {
   setViewing(input: SetViewingInput): boolean {
     const vid = input.viewerId?.trim() || "default";
     const matchedTerminals = new Set<string>();
-    if (input.terminalId) matchedTerminals.add(input.terminalId);
-    if (input.agentId) {
-      for (const tid of this.findTerminalIdsForAgent(input.agentId)) {
-        matchedTerminals.add(tid);
+    const currentNow = this.now();
+    const agentId = input.agentId;
+    // An agent's view only reaches panes still running its session: not a pane plain past the grace, nor one whose
+    // session changed under it (see `detachedAgents`).
+    const reachable = (terminalId: string): boolean => !agentId || this.agentMayViewTerminal(agentId, terminalId, currentNow);
+    if (input.terminalId && reachable(input.terminalId)) matchedTerminals.add(input.terminalId);
+    if (agentId) {
+      for (const tid of this.findTerminalIdsForAgent(agentId)) {
+        if (reachable(tid)) matchedTerminals.add(tid);
       }
     }
-    if (input.agentId && input.terminalId) {
-      this.agentTerminalHint.set(input.agentId, input.terminalId);
+    if (agentId && input.terminalId && matchedTerminals.has(input.terminalId)) {
+      this.agentTerminalHint.set(agentId, input.terminalId);
     }
 
     const targetKeys: string[] = [];
@@ -408,7 +436,7 @@ export class FinishedUnseenStore {
     if (input.agentId) targetKeys.push(`agent:${input.agentId}`);
 
     if (input.viewing) {
-      const expiresAt = this.now() + this.viewerLeaseTtlMs;
+      const expiresAt = currentNow + this.viewerLeaseTtlMs;
       for (const target of targetKeys) {
         let viewers = this.viewerLeases.get(target);
         if (!viewers) {
@@ -478,13 +506,22 @@ export class FinishedUnseenStore {
    * disabled backend never wipes state belonging to that backend.
    */
   prune(liveAgents: Iterable<LivePaneIdentity>, healthyBackends: ReadonlySet<BackendKind> | "all"): number {
+    const currentNow = this.now();
     const liveKeys = new Set<string>();
     const liveTerminals = new Set<string>();
     const allLiveTerminals = new Set<string>();
     for (const agent of liveAgents) {
       if (!agent.terminalId) continue;
       allLiveTerminals.add(agent.terminalId);
-      if (agent.plain) continue;
+      if (agent.plain) {
+        if (!this.plainSince.has(agent.terminalId)) {
+          // Read before the baseline is pruned below, so a return to a different session is recognisable.
+          const sessionRef = this.baselines.get(agent.terminalId)?.sessionRef ?? null;
+          this.plainSince.set(agent.terminalId, { since: currentNow, sessionRef });
+        }
+        continue;
+      }
+      this.plainSince.delete(agent.terminalId);
       liveKeys.add(paneSessionKey(agent.terminalId, agent.sessionRef));
       liveTerminals.add(agent.terminalId);
     }
@@ -494,6 +531,9 @@ export class FinishedUnseenStore {
       const backend = backendKindOfTerminalId(terminalId);
       return backend !== undefined && healthyBackends.has(backend);
     };
+    // Viewer state survives a pane that is live with an agent, or plain only briefly (a detection gap).
+    const keepsViewers = (terminalId: string): boolean =>
+      liveTerminals.has(terminalId) || (allLiveTerminals.has(terminalId) && !this.isStalePlain(terminalId, currentNow));
 
     let removed = 0;
     for (const [key, entry] of this.entries) {
@@ -507,16 +547,23 @@ export class FinishedUnseenStore {
         this.baselines.delete(terminalId);
       }
     }
-    for (const [agentId, terminalId] of this.agentTerminalHint) {
+    for (const terminalId of [...this.plainSince.keys(), ...this.detachedAgents.keys()]) {
       if (isBackendHealthy(terminalId) && !allLiveTerminals.has(terminalId)) {
-        this.agentTerminalHint.delete(agentId);
+        this.plainSince.delete(terminalId);
+        this.detachedAgents.delete(terminalId);
       }
     }
-    const currentNow = this.now();
+    for (const [agentId, terminalId] of this.agentTerminalHint) {
+      if (isBackendHealthy(terminalId) && !keepsViewers(terminalId)) {
+        this.agentTerminalHint.delete(agentId);
+        // Still live but plain past the grace: the agent exited, so its chat must not re-lease the pane.
+        if (allLiveTerminals.has(terminalId)) this.detachAgent(terminalId, agentId);
+      }
+    }
     for (const [targetKey, viewers] of this.viewerLeases) {
       if (targetKey.startsWith("terminal:")) {
         const terminalId = targetKey.slice("terminal:".length);
-        if (isBackendHealthy(terminalId) && !allLiveTerminals.has(terminalId)) {
+        if (isBackendHealthy(terminalId) && !keepsViewers(terminalId)) {
           this.viewerLeases.delete(targetKey);
           continue;
         }
@@ -532,6 +579,45 @@ export class FinishedUnseenStore {
     }
     if (removed > 0) this.schedulePersist();
     return removed;
+  }
+
+  private isStalePlain(terminalId: string, currentNow: number): boolean {
+    const plain = this.plainSince.get(terminalId);
+    return plain !== undefined && currentNow - plain.since >= PLAIN_PANE_VIEWER_GRACE_MS;
+  }
+
+  private agentMayViewTerminal(agentId: string, terminalId: string, currentNow: number): boolean {
+    if (this.isStalePlain(terminalId, currentNow)) return false;
+    const detached = this.detachedAgents.get(terminalId);
+    if (!detached?.has(agentId)) return true;
+    // Re-attached once the pane's current session is reconciled to this agent again.
+    if (this.baselines.get(terminalId)?.paseoAgentId !== agentId) return false;
+    detached.delete(agentId);
+    if (detached.size === 0) this.detachedAgents.delete(terminalId);
+    return true;
+  }
+
+  private detachAgent(terminalId: string, agentId: string): void {
+    let detached = this.detachedAgents.get(terminalId);
+    if (!detached) {
+      detached = new Set();
+      this.detachedAgents.set(terminalId, detached);
+    }
+    detached.add(agentId);
+  }
+
+  /**
+   * The pane now runs a different agent/session: drop its `terminal:<id>` leases and every other agent's hint to it,
+   * and detach those agents so their (still bound) chats can't lease it again. `ownerAgentId`, when known, keeps its
+   * hint: its `agent:<id>` lease still covers the pane through the baseline's `paseoAgentId`.
+   */
+  private forgetTerminalViewers(terminalId: string, ownerAgentId: string | null): void {
+    this.viewerLeases.delete(`terminal:${terminalId}`);
+    for (const [agentId, hinted] of this.agentTerminalHint) {
+      if (hinted !== terminalId || agentId === ownerAgentId) continue;
+      this.agentTerminalHint.delete(agentId);
+      this.detachAgent(terminalId, agentId);
+    }
   }
 
   private invalidateBaselineSignals(terminalId: string): void {

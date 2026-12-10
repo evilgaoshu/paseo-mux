@@ -445,8 +445,61 @@ describe("MuxChatViewer", () => {
     });
   });
 
-  it("cancels in-flight overview fetches before optimistically clearing finishedUnseen for the active agentId", async () => {
-    const initialOverview = {
+  it("marks the agent viewed only while active, without cancelling or writing the overview query", async () => {
+    // Computed specifier: server tsconfig checks tests without JSX; Vitest shares the module with chat-viewer.tsx.
+    const viewedPath = "../client/viewed-agents.js";
+    const { viewedAgentIds } = (await import(viewedPath)) as { viewedAgentIds: () => ReadonlySet<string> };
+
+    await withFocusWindow(false, async (win) => {
+      const { MuxChatViewer } = await loadChatViewer();
+
+      // Unfocused window: inner viewer is mounted but inactive, so nothing is marked viewed.
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(viewedAgentIds().has("agent-1")).toBe(false);
+
+      // Backgrounded while the window is focused: still inactive.
+      mockForeground = false;
+      win.setFocus(true);
+      win.dispatch("focus");
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(viewedAgentIds().has("agent-1")).toBe(false);
+
+      // Foreground + focused: marked viewed. The refetch the focus event starts is left alone.
+      mockForeground = true;
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(viewedAgentIds().has("agent-1")).toBe(true);
+      expect(mockCancelQueries).not.toHaveBeenCalled();
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+
+      // Blur releases the mark; unmount leaves nothing behind.
+      win.setFocus(false);
+      win.dispatch("blur");
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(viewedAgentIds().has("agent-1")).toBe(false);
+
+      win.setFocus(true);
+      win.dispatch("focus");
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(viewedAgentIds().has("agent-1")).toBe(true);
+      resetHookRuntime();
+      expect(viewedAgentIds().size).toBe(0);
+    });
+  });
+});
+
+describe("viewed-agent overview mask", () => {
+  it("hides finishedUnseen for viewed agents on every overview read, including responses that land later", async () => {
+    // Computed specifiers: keep react-native ambient types out of server tsconfig.json.
+    const hooksPath = "../client/ui/hooks.js";
+    const viewedPath = "../client/viewed-agents.js";
+    const { maskViewedAgents } = (await import(hooksPath)) as {
+      maskViewedAgents: <T>(data: T, viewed: ReadonlySet<string>) => T;
+    };
+    const { markAgentViewed, viewedAgentIds } = (await import(viewedPath)) as {
+      markAgentViewed: (agentId: string) => () => void;
+      viewedAgentIds: () => ReadonlySet<string>;
+    };
+    const overview = () => ({
       workspaces: [
         {
           tabs: [
@@ -459,44 +512,30 @@ describe("MuxChatViewer", () => {
           ],
         },
       ],
-    };
-    mockOverviewCache = initialOverview;
-
-    await withFocusWindow(false, async (win) => {
-      const { MuxChatViewer } = await loadChatViewer();
-
-      // Unfocused window: inner viewer is mounted, but not active, so queries and cache stay untouched.
-      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
-      expect(mockCancelQueries).not.toHaveBeenCalled();
-      expect(mockSetQueryData).not.toHaveBeenCalled();
-      expect(mockOverviewCache).toBe(initialOverview);
-
-      // Backgrounded while window is focused: still inactive, so queries and cache stay untouched.
-      mockForeground = false;
-      win.setFocus(true);
-      win.dispatch("focus");
-      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
-      expect(mockCancelQueries).not.toHaveBeenCalled();
-      expect(mockSetQueryData).not.toHaveBeenCalled();
-      expect(mockOverviewCache).toBe(initialOverview);
-
-      // Returning to foreground while focused -> viewer becomes active, cancels in-flight overview
-      // queries synchronously before clearing only agent-1 in the overview cache.
-      mockForeground = true;
-      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
-
-      expect(mockCancelQueries).toHaveBeenCalledTimes(1);
-      expect(mockCancelQueries).toHaveBeenCalledWith({ queryKey: OVERVIEW_QUERY_KEY });
-      expect(mockSetQueryData).toHaveBeenCalledTimes(1);
-      expect(mockSetQueryData.mock.calls[0]![0]).toEqual(OVERVIEW_QUERY_KEY);
-      expect(mockCancelQueries.mock.invocationCallOrder[0]!).toBeLessThan(
-        mockSetQueryData.mock.invocationCallOrder[0]!,
-      );
-      const updated = mockOverviewCache as typeof initialOverview;
-      expect(updated).not.toBe(initialOverview);
-      expect(updated.workspaces[0]!.tabs[0]!.agents[0]!.finishedUnseen).toBe(false);
-      expect(updated.workspaces[0]!.tabs[0]!.agents[1]!.finishedUnseen).toBe(true);
     });
+
+    const empty = viewedAgentIds();
+    const release = markAgentViewed("agent-1");
+    const viewed = viewedAgentIds();
+    expect(viewed).not.toBe(empty);
+
+    // A response computed before the daemon handled mux.pane.seen still reads as seen for agent-1 only.
+    const stale = overview();
+    const masked = maskViewedAgents(stale, viewed);
+    expect(masked.workspaces[0]!.tabs[0]!.agents[0]!.finishedUnseen).toBe(false);
+    expect(masked.workspaces[0]!.tabs[0]!.agents[1]!.finishedUnseen).toBe(true);
+    // Nothing to hide: the same object comes back (keeps TanStack's structural sharing cheap).
+    expect(maskViewedAgents(masked, viewed)).toBe(masked);
+
+    // Nested viewers are reference counted; the mark goes away with the last one.
+    const releaseSecond = markAgentViewed("agent-1");
+    release();
+    release();
+    expect(viewedAgentIds().has("agent-1")).toBe(true);
+    releaseSecond();
+    expect(viewedAgentIds().has("agent-1")).toBe(false);
+    const fresh = overview();
+    expect(maskViewedAgents(fresh, viewedAgentIds())).toBe(fresh);
   });
 });
 

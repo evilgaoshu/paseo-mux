@@ -6,6 +6,7 @@ import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/prov
 import {
   DEFAULT_VIEWER_LEASE_TTL_MS,
   FinishedUnseenStore,
+  PLAIN_PANE_VIEWER_GRACE_MS,
   paneSessionKey,
 } from "../server/finished-unseen.js";
 import type { AgentInfo, AgentSessionRef, AgentStatus } from "../server/backend/protocol.js";
@@ -536,6 +537,115 @@ describe("FinishedUnseenStore safe pruning", () => {
     expect(internals.agentTerminalHint.has("chat-tmux-unhealthy")).toBe(false);
     expect(internals.viewerLeases.has("terminal:tmux:%9")).toBe(false);
     expect(store.isViewing("tmux:%9")).toBe(false);
+  });
+});
+
+describe("FinishedUnseenStore viewer state across agent exit and pane reuse", () => {
+  const view = (store: FinishedUnseenStore, agentId: string, terminalId: string) =>
+    store.setViewing({ agentId, terminalId, viewerId: "desktop", viewing: true });
+
+  it("drops a plain pane's viewer state after the grace, so a later agent in that pane is not treated as viewed", () => {
+    let clock = 3_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock });
+    const T = "hc:reused";
+
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", paseoAgentId: "chat-a" });
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(true);
+
+    // Chat A's agent exits; the pane stays live as a plain shell. Within the grace its viewer state survives.
+    const exitedAt = clock;
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    clock = exitedAt + PLAIN_PANE_VIEWER_GRACE_MS - 1;
+    view(store, "chat-a", T);
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    expect(store.isViewing(T)).toBe(true);
+
+    // Past the grace: the hint and terminal lease go, and chat A (still viewed, still bound to T) can't re-lease it.
+    clock = exitedAt + PLAIN_PANE_VIEWER_GRACE_MS;
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    expect(store.isViewing(T)).toBe(false);
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(false);
+
+    // A new agent B starts in the pane (no chat reconciled to it yet) and finishes a turn while A is still viewed.
+    clock += 5_000;
+    store.observePane({ terminalId: T, sessionRef: ref2, status: "working", paseoAgentId: null });
+    store.prune([{ terminalId: T, sessionRef: ref2 }], "all");
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(false);
+    expect(store.observePane({ terminalId: T, sessionRef: ref2, status: "idle", paseoAgentId: null })).toBe(true);
+    expect(store.isUnseen(T, ref2)).toBe(true);
+    // Chat A's renewals neither lease nor clear B's pane.
+    expect(view(store, "chat-a", T)).toBe(false);
+    expect(store.isUnseen(T, ref2)).toBe(true);
+  });
+
+  it("drops the old chat's viewer state when a different session appears in the pane within the grace", () => {
+    let clock = 4_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock });
+    const T = "hc:quick-reuse";
+
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", paseoAgentId: "chat-a" });
+    view(store, "chat-a", T);
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+
+    // 10s later a different session shows up: well inside the grace, but it is not chat A's agent.
+    clock += 10_000;
+    store.observePane({ terminalId: T, sessionRef: ref2, status: "working", paseoAgentId: "chat-b" });
+    store.prune([{ terminalId: T, sessionRef: ref2 }], "all");
+    expect(store.isViewing(T)).toBe(false);
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(false);
+    expect(store.observePane({ terminalId: T, sessionRef: ref2, status: "idle", paseoAgentId: "chat-b" })).toBe(true);
+
+    // Chat B's own viewer still leases its pane.
+    view(store, "chat-b", T);
+    expect(store.isViewing(T)).toBe(true);
+  });
+
+  it("drops the old chat's viewer state on an in-place session switch", () => {
+    const clock = 5_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock });
+    const T = "hc:switch";
+
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", paseoAgentId: "chat-a" });
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(true);
+
+    store.observePane({ terminalId: T, sessionRef: ref2, status: "working", paseoAgentId: null });
+    expect(store.isViewing(T)).toBe(false);
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(false);
+    expect(store.observePane({ terminalId: T, sessionRef: ref2, status: "idle", paseoAgentId: null })).toBe(true);
+  });
+
+  it("keeps viewer state through a brief detection gap of the same session, and re-attaches a chat that owns the pane again", () => {
+    let clock = 6_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock });
+    const T = "hc:blip";
+
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", paseoAgentId: "chat-a" });
+    view(store, "chat-a", T);
+
+    // One plain sample, then the same session is detected again and finishes while still viewed.
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    clock += 5_000;
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", paseoAgentId: "chat-a" });
+    store.prune([{ terminalId: T, sessionRef: ref1 }], "all");
+    expect(store.isViewing(T)).toBe(true);
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", paseoAgentId: "chat-a" })).toBe(false);
+
+    // A long gap detaches chat A; once its session is reconciled to it again, its viewer leases the pane again.
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    clock += PLAIN_PANE_VIEWER_GRACE_MS;
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(false);
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", paseoAgentId: "chat-a" });
+    store.prune([{ terminalId: T, sessionRef: ref1 }], "all");
+    view(store, "chat-a", T);
+    expect(store.isViewing(T)).toBe(true);
   });
 });
 

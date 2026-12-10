@@ -411,6 +411,25 @@ describe("NewSheet error toast and re-entry guard", () => {
     expect(mockToast.show).toHaveBeenCalledWith("Opened in external terminal", { variant: "info" });
   });
 
+  it("uses the latest onClose and navigation when a create resolves after the parent re-rendered the sheet", async () => {
+    const instance = createHookInstance();
+    const staleNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const staleOnClose = vi.fn();
+    const first = await renderNewSheet({ instance, navigation: staleNav, onClose: staleOnClose });
+    const call = submitStart(first.tree);
+
+    // While the create is pending, the parent re-renders the same sheet with new callbacks.
+    const freshNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const freshOnClose = vi.fn();
+    await renderNewSheet({ instance, navigation: freshNav, onClose: freshOnClose });
+
+    call.onSuccess!({ agentId: "ag-latest", note: null });
+    expect(freshOnClose).toHaveBeenCalledOnce();
+    expect(freshNav.openAgent).toHaveBeenCalledWith({ agentId: "ag-latest" });
+    expect(staleOnClose).not.toHaveBeenCalled();
+    expect(staleNav.openAgent).not.toHaveBeenCalled();
+  });
+
   it("does not close or navigate a reopened sheet when an unmounted create resolves, and shows a completion toast", async () => {
     const firstInstance = createHookInstance();
     const firstNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
