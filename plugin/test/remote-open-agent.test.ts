@@ -956,7 +956,7 @@ describe("useRemoteHosts", () => {
     expect(Object.is(first.byMachine, afterIdenticalRefetch.byMachine)).toBe(true);
 
     // 4. Real change #1: optimistic bind updates homelab & byMachine immediately, while unaffected sgcc keeps its object ref!
-    hook.current.recordOptimisticBind("srv_homelab", "hc:t14", "opt-agent-14");
+    hook.current.recordOptimisticBind("srv_homelab", "hc:t14", "opt-agent-14", "agy");
     const afterOpt = hook.current;
     expect(Object.is(first, afterOpt)).toBe(false);
     expect(Object.is(first.byMachine, afterOpt.byMachine)).toBe(false);
