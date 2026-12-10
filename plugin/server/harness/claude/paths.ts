@@ -1,10 +1,33 @@
 import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, isAbsolute, join, normalize, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, resolve } from "node:path";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
+import { LruCache } from "../../lru.js";
 
 const MAX_PROJECT_SCAN = 2048;
+/** Bound on remembered `(projects dir, session id) -> transcript path` scan hits. */
+export const MAX_CACHED_PROJECT_SCAN_PATHS = 256;
+
+/**
+ * Last project-scan hit per `(projects dir, session id)`, used only after the primary encoded-cwd lookups miss (a
+ * worktree or drifted cwd). Spares the up-to-2048-directory walk; a hit is re-verified with `lstat` exactly as the scan
+ * would accept it (a regular file in a real, non-symlinked project directory) and otherwise falls back to the scan.
+ */
+const projectScanCache = new LruCache<string, string>(MAX_CACHED_PROJECT_SCAN_PATHS);
+
+/** Tests: forget remembered project-scan hits. */
+export function clearClaudeProjectScanCache(): void {
+  projectScanCache.clear();
+}
+
+async function isRealDirectory(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
 const MAX_PID_SESSION_BYTES = 64 * 1024;
 
 export interface ClaudePathContext {
@@ -157,6 +180,16 @@ export async function resolveClaudeSessionFile(
     }
   }
 
+  const cacheKey = `${projectsDir}\0${ref.value}`;
+  const cached = projectScanCache.get(cacheKey);
+  if (cached) {
+    const projectDir = dirname(cached);
+    if (!checkedDirs.has(basename(projectDir)) && await isRealDirectory(projectDir) && await isRegularFile(cached)) {
+      return cached;
+    }
+    projectScanCache.delete(cacheKey);
+  }
+
   let dir;
   try {
     dir = await opendir(projectsDir);
@@ -171,7 +204,10 @@ export async function resolveClaudeSessionFile(
       if (++scanned > MAX_PROJECT_SCAN) break;
       if (!entry.isDirectory() || checkedDirs.has(entry.name)) continue;
       const candidate = join(projectsDir, entry.name, fileName);
-      if (await isRegularFile(candidate)) return candidate;
+      if (await isRegularFile(candidate)) {
+        projectScanCache.set(cacheKey, candidate);
+        return candidate;
+      }
     }
   } catch {
     return null;
