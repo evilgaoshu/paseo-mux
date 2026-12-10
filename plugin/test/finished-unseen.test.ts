@@ -376,6 +376,90 @@ describe("FinishedUnseenStore safe pruning", () => {
     expect(store.isUnseen("tmux:%1", ref1)).toBe(false);
     expect(store.isUnseen("rex:b1", ref1)).toBe(false);
   });
+
+  it("prunes dead agentTerminalHint and terminal viewerLeases on healthy backends, expires viewer leases, and preserves unhealthy-backend state and active agent leases", async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, "prune-leases.json");
+    let clock = 1_000_000;
+    const store = new FinishedUnseenStore({ filePath, now: () => clock, viewerLeaseTtlMs: 30_000 });
+    await store.load();
+    const internals = store as unknown as {
+      viewerLeases: Map<string, Map<string, number>>;
+      agentTerminalHint: Map<string, string>;
+    };
+
+    // Seed live herdr-core terminal, dead herdr-core terminal, unhealthy tmux terminal, and agent-only leases.
+    store.setViewing({ agentId: "chat-live", terminalId: "hc:live", viewerId: "v-expiring", viewing: true });
+    store.setViewing({ agentId: "chat-agent-expiring", viewerId: "v-old", viewing: true });
+
+    clock += 20_000;
+    // Add fresh (unexpired) leases on `hc:live`, `hc:dead`, unhealthy `tmux:%1`, and an agent-only target.
+    store.setViewing({ terminalId: "hc:live", viewerId: "v-fresh", viewing: true });
+    store.setViewing({ agentId: "chat-dead", terminalId: "hc:dead", viewerId: "v-fresh", viewing: true });
+    store.setViewing({ agentId: "chat-tmux", terminalId: "tmux:%1", viewerId: "v-fresh", viewing: true });
+    store.setViewing({ agentId: "chat-agent-active", viewerId: "v-fresh", viewing: true });
+
+    // Advance so the t=1_000_000 leases (expire 1_030_000) are expired, while t=1_020_000 leases (expire 1_050_000) are active.
+    clock += 15_000; // now = 1_035_000
+
+    // Only herdr-core is healthy; tmux is unhealthy; zero unseen entries exist.
+    const removed = store.prune(
+      [{ terminalId: "hc:live", sessionRef: ref1 }],
+      new Set(["herdr-core"]),
+    );
+    // Return count reflects ONLY deleted unseen entries, not pruned hints/leases.
+    expect(removed).toBe(0);
+    // No unseen entries changed -> no disk write scheduled.
+    await store.flush();
+    await expect(lstat(filePath)).rejects.toThrow();
+
+    // Dead healthy-backend hint and UNEXPIRED `terminal:<id>` lease are removed immediately.
+    expect(internals.agentTerminalHint.has("chat-dead")).toBe(false);
+    expect(internals.viewerLeases.has("terminal:hc:dead")).toBe(false);
+    expect(store.isViewing("hc:dead")).toBe(false);
+
+    // Live terminal hint survives; expired viewer on `terminal:hc:live` is purged while fresh viewer survives.
+    expect(internals.agentTerminalHint.get("chat-live")).toBe("hc:live");
+    expect([...(internals.viewerLeases.get("terminal:hc:live")?.keys() ?? [])]).toEqual(["v-fresh"]);
+    expect(store.isViewing("hc:live")).toBe(true);
+
+    // Unhealthy backend hint and unexpired `terminal:tmux:%1` lease are preserved.
+    expect(internals.agentTerminalHint.get("chat-tmux")).toBe("tmux:%1");
+    expect(internals.viewerLeases.has("terminal:tmux:%1")).toBe(true);
+    expect(store.isViewing("tmux:%1")).toBe(true);
+
+    // Expired `agent:<id>` leases are pruned (including empty key removal), while unexpired `agent:<id>` leases survive.
+    expect(internals.viewerLeases.has("agent:chat-agent-expiring")).toBe(false);
+    expect(internals.viewerLeases.has("agent:chat-live")).toBe(false);
+    expect(internals.viewerLeases.has("agent:chat-dead")).toBe(true);
+    expect(internals.viewerLeases.has("agent:chat-agent-active")).toBe(true);
+    expect(store.isViewing("hc:other", "chat-agent-active")).toBe(true);
+
+    // Confirm observable behavior of `agentTerminalHint` pruning via `clearAgent`.
+    store.markTurnCompleted("hc:dead", ref1);
+    expect(store.clearAgent("chat-dead", () => null)).toBe(false);
+    // Unhealthy backend hint still works after releasing tmux viewer lease.
+    store.setViewing({ agentId: "chat-tmux", terminalId: "tmux:%1", viewerId: "v-fresh", viewing: false });
+    store.markTurnCompleted("tmux:%1", ref1);
+    expect(store.clearAgent("chat-tmux", () => null)).toBe(true);
+
+    // When all backends are healthy and liveAgents is empty:
+    // - non-expired `agent:<id>` leases STILL survive (pruned only by viewer expiration),
+    // - dead `hc:dead` unseen entry (1) IS counted in return value,
+    // - dead `tmux:%1` hint and `hc:live` lease are pruned.
+    store.setViewing({ terminalId: "hc:live", viewerId: "v-fresh", viewing: true });
+    const removedAll = store.prune([], "all");
+    expect(removedAll).toBe(1);
+    expect(internals.agentTerminalHint.size).toBe(0);
+    expect(internals.viewerLeases.has("terminal:hc:live")).toBe(false);
+    expect(internals.viewerLeases.has("agent:chat-dead")).toBe(true);
+    expect(internals.viewerLeases.has("agent:chat-agent-active")).toBe(true);
+
+    // Once the remaining `agent:<id>` leases expire, `prune()` removes them completely.
+    clock += 30_000;
+    expect(store.prune([], "all")).toBe(0);
+    expect(internals.viewerLeases.size).toBe(0);
+  });
 });
 
 describe("FinishedUnseenStore atomic persistence and safety", () => {
