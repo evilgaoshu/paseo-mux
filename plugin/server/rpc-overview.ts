@@ -5,7 +5,9 @@ import { remoteHostOf } from "../shared/remote.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
-import { type AgentInfo, PaneListResultSchema, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { type AgentInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { bothSucceeded } from "./rpc-backend.js";
+import { livePaneIdentities } from "./finished-unseen.js";
 import { cacheInfo } from "./activity.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
@@ -60,12 +62,15 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
         deps.herdrCoreClient ? attach.findHerdrCoreBinary() : Promise.resolve(null),
         deps.tmuxClient ? attach.findTmuxBinary() : Promise.resolve(null),
       ]);
-      const [workspaces, tabs, panes, agentListing] = await Promise.all([
+      // When the listings were requested: orders this overview's observations against the poll loop's (see `observePane`).
+      const listedAt = now();
+      const [workspaces, tabs, paneListing, agentListing] = await Promise.all([
         active.req("workspace.list", {}).then((r) => WorkspaceListResultSchema.parse(r).workspaces),
         active.req("tab.list", {}).then((r) => TabListResultSchema.parse(r).tabs),
-        active.req("pane.list", {}).then((r) => PaneListResultSchema.parse(r).panes),
+        active.listPanes(),
         active.listAgents(),
       ]);
+      const panes = paneListing.panes;
       const rawAgents = agentListing.agents;
       // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
       const agents = mergePlainPanes(rawAgents, panes);
@@ -115,6 +120,9 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
             lastAssistantAt: fact.transcriptRead ? fact.summary.lastAssistantAt : undefined,
             paseoAgentId: bound?.owner.agentId ?? null,
             plain: false,
+            agentKind: agent.agent ?? null,
+            stateChangeSeq: agent.state_change_seq,
+            observedAt: listedAt,
           });
         }
         if (chatResult.status === "fulfilled") {
@@ -133,13 +141,10 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
             if (!activeChatIds.has(id)) lastRequiresAttention.delete(id);
           }
         }
+        // Only a pane gone from both listings, on a backend that answered both, is pruned.
         finishedUnseen.prune(
-          agents.map((agent) => ({
-            terminalId: agent.terminal_id,
-            sessionRef: sessionRefOf(agent),
-            plain: isPlain(agent),
-          })),
-          agentListing.succeededBackends,
+          livePaneIdentities(agents, panes),
+          bothSucceeded(agentListing.succeededBackends, paneListing.succeededBackends),
         );
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
@@ -236,7 +241,7 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
                 cache: cacheInfo(model, fact.summary),
                 finishedUnseen: plain || (agent.agent_status !== "idle" && agent.agent_status !== "done")
                   ? false
-                  : finishedUnseen.isUnseen(agent.terminal_id, sessionRefOf(agent)),
+                  : finishedUnseen.isUnseen(agent.terminal_id, sessionRefOf(agent), agent.agent ?? null),
               };
             }),
           }));

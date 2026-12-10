@@ -40,6 +40,7 @@ Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `requ
 | `binding.ts` | What a chat is attached to, and its persistence |
 | `launch.ts`, `restart.ts` | Start an agent in a new pane; in-place SIGTERM + resume |
 | `rpc.ts` | `mux.*` management RPCs and the overview |
+| `finished-unseen.ts`, `rpc-pane-seen.ts` | Finished-unseen dots: edge-triggered turn completion per pane and session (persisted), cleared by `mux.pane.seen`; active-viewer leases held by open chats (`client/chat-viewer.tsx`) |
 | `timeline.ts`, `file-tail.ts`, `forks.ts` | Transcript diffing into rows, torn-line-safe tailing, fork detection |
 
 **Adapters (`server/harness/`)** — everything agent-specific sits behind `HarnessAdapter` (`types.ts`); `resolve.ts` maps a backend agent kind to one.

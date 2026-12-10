@@ -6,10 +6,12 @@ import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/prov
 import {
   DEFAULT_VIEWER_LEASE_TTL_MS,
   FinishedUnseenStore,
+  livePaneIdentities,
   PLAIN_PANE_VIEWER_GRACE_MS,
   paneSessionKey,
+  VIEWER_SEQ_RETENTION_MS,
 } from "../server/finished-unseen.js";
-import type { AgentInfo, AgentSessionRef, AgentStatus } from "../server/backend/protocol.js";
+import { AgentInfoSchema, PaneInfoSchema, type AgentInfo, type AgentSessionRef, type AgentStatus, type PaneInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -30,6 +32,12 @@ afterEach(async () => {
 
 const ref1: AgentSessionRef = { kind: "path", value: "/sessions/s1.jsonl" };
 const ref2: AgentSessionRef = { kind: "path", value: "/sessions/s2.jsonl" };
+
+const paneInfo = (terminalId: string): PaneInfo =>
+  PaneInfoSchema.parse({ pane_id: terminalId, terminal_id: terminalId, workspace_id: "w", tab_id: "t", focused: false, agent_status: "unknown", revision: 1 });
+const agentInfo = (terminalId: string, extra: Partial<AgentInfo> = {}): AgentInfo =>
+  AgentInfoSchema.parse({ terminal_id: terminalId, agent_status: "idle", workspace_id: "w", tab_id: "t", pane_id: terminalId, focused: false, revision: 1, ...extra });
+const sessionInfo = (ref: AgentSessionRef) => ({ source: "test", agent: "claude", kind: ref.kind, value: ref.value });
 
 describe("paneSessionKey", () => {
   it("formats keys with and without sessionRef", () => {
@@ -364,18 +372,23 @@ describe("FinishedUnseenStore safe pruning", () => {
     expect(store.isUnseen("tmux:%1", ref1)).toBe(true);
     expect(store.isUnseen("rex:b1", ref1)).toBe(true);
 
-    // When all backends are healthy, vanished tmux/rex panes (and plain panes) are pruned.
+    // When all backends are healthy, vanished tmux/rex panes are pruned; a pane still listed without an agent is not
+    // (its agent may only have gone undetected).
     const prunedAll = store.prune(
       [
         { terminalId: "hc:t1", sessionRef: ref1 },
-        { terminalId: "tmux:%1", sessionRef: ref1, plain: true },
+        { terminalId: "tmux:%1", sessionRef: null, plain: true },
       ],
       "all",
     );
-    expect(prunedAll).toBe(2);
+    expect(prunedAll).toBe(1);
     expect(store.isUnseen("hc:t1", ref1)).toBe(true);
-    expect(store.isUnseen("tmux:%1", ref1)).toBe(false);
+    expect(store.isUnseen("tmux:%1", ref1)).toBe(true);
     expect(store.isUnseen("rex:b1", ref1)).toBe(false);
+
+    // Once the tmux pane leaves the listing, it is pruned too.
+    expect(store.prune([{ terminalId: "hc:t1", sessionRef: ref1 }], "all")).toBe(1);
+    expect(store.isUnseen("tmux:%1", ref1)).toBe(false);
   });
 
   it("prunes dead agentTerminalHint and terminal viewerLeases on healthy backends, expires viewer leases, and preserves unhealthy-backend state and active agent leases", async () => {
@@ -462,7 +475,7 @@ describe("FinishedUnseenStore safe pruning", () => {
     expect(internals.viewerLeases.size).toBe(0);
   });
 
-  it("preserves terminal viewerLeases and agentTerminalHint for live panes temporarily marked plain, while keeping plain-excluding behavior for entries/baselines", () => {
+  it("preserves terminal viewerLeases, agentTerminalHint, unseen entries and baselines for live panes temporarily marked plain", () => {
     const clock = 2_000_000;
     const store = new FinishedUnseenStore({ now: () => clock, viewerLeaseTtlMs: 30_000 });
     const internals = store as unknown as {
@@ -507,11 +520,11 @@ describe("FinishedUnseenStore safe pruning", () => {
       new Set(["herdr-core"]),
     );
 
-    // `entries` and `baselines` still exclude `plain: true` panes.
-    expect(removed).toBe(1);
-    expect(store.isUnseen("hc:plain-unseen", ref1)).toBe(false);
-    expect(internals.baselines.has("hc:plain-viewed")).toBe(false);
-    expect(internals.baselines.has("hc:plain-unseen")).toBe(false);
+    // A pane still listed (even without a detected agent) keeps its unseen entry and baseline.
+    expect(removed).toBe(0);
+    expect(store.isUnseen("hc:plain-unseen", ref1)).toBe(true);
+    expect(internals.baselines.has("hc:plain-viewed")).toBe(true);
+    expect(internals.baselines.has("hc:plain-unseen")).toBe(true);
 
     // `terminal:<id>` viewer lease and `agentTerminalHint` survive while the pane is live as `plain: true`.
     expect(internals.agentTerminalHint.get("chat-plain")).toBe("hc:plain-viewed");
@@ -524,8 +537,9 @@ describe("FinishedUnseenStore safe pruning", () => {
     expect(store.isViewing("tmux:%9")).toBe(true);
 
     // When `hc:plain-viewed` truly disappears from the live list on a healthy backend, hint and lease ARE deleted,
-    // while unhealthy tmux state still survives.
-    expect(store.prune([], new Set(["herdr-core"]))).toBe(0);
+    // while unhealthy tmux state still survives. The gone pane's unseen entry goes with it.
+    expect(store.prune([], new Set(["herdr-core"]))).toBe(1);
+    expect(store.isUnseen("hc:plain-unseen", ref1)).toBe(false);
     expect(internals.agentTerminalHint.has("chat-plain")).toBe(false);
     expect(internals.viewerLeases.has("terminal:hc:plain-viewed")).toBe(false);
     expect(store.isViewing("hc:plain-viewed")).toBe(false);
@@ -646,6 +660,168 @@ describe("FinishedUnseenStore viewer state across agent exit and pane reuse", ()
     store.prune([{ terminalId: T, sessionRef: ref1 }], "all");
     view(store, "chat-a", T);
     expect(store.isViewing(T)).toBe(true);
+  });
+});
+
+describe("FinishedUnseenStore pruning only on proof the pane is gone or changed (#86)", () => {
+  it("keeps a dot and its baseline while agent.list omits the pane but pane.list still lists it", () => {
+    const store = new FinishedUnseenStore();
+    const T = "tmux:%3";
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", agentKind: "claude" });
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", agentKind: "claude" })).toBe(true);
+
+    // A failed process scan: `agent.list` leaves the pane out, `pane.list` still has it.
+    const omitted = livePaneIdentities([], [paneInfo(T)]);
+    expect(omitted).toEqual([{ terminalId: T, sessionRef: null, plain: true }]);
+    expect(store.prune(omitted, "all")).toBe(0);
+    expect(store.isUnseen(T, ref1, "claude")).toBe(true);
+
+    // Detection recovers with the same session: the dot is still there and the baseline carried on.
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", agentKind: "claude" })).toBe(false);
+    expect(store.prune(livePaneIdentities([agentInfo(T, { agent: "claude", agent_session: sessionInfo(ref1) })], [paneInfo(T)]), "all")).toBe(0);
+    expect(store.isUnseen(T, ref1, "claude")).toBe(true);
+
+    // A working -> (undetected) -> idle turn still completes across the gap.
+    const U = "tmux:%4";
+    store.observePane({ terminalId: U, sessionRef: ref2, status: "working", agentKind: "codex" });
+    store.prune(livePaneIdentities([], [paneInfo(T), paneInfo(U)]), "all");
+    expect(store.observePane({ terminalId: U, sessionRef: ref2, status: "idle", agentKind: "codex" })).toBe(true);
+  });
+
+  it("prunes a dot once its pane shows a different session, but not while the pane reports no session", () => {
+    const store = new FinishedUnseenStore();
+    const T = "hc:t9";
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working" });
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "idle" });
+    expect(store.prune([{ terminalId: T, sessionRef: null, agentKind: "claude" }], "all")).toBe(0);
+    expect(store.isUnseen(T, ref1)).toBe(true);
+    expect(store.prune([{ terminalId: T, sessionRef: ref2, agentKind: "claude" }], "all")).toBe(1);
+    expect(store.isUnseen(T, ref1)).toBe(false);
+  });
+
+  it("keeps the state of a remote machine with no pane in the listing (offline), and prunes once the machine answers", () => {
+    const store = new FinishedUnseenStore();
+    store.markTurnCompleted("hc:box/t1", ref1);
+    store.markTurnCompleted("rex:me@host/block:1", ref1);
+    store.markTurnCompleted("hc:t1", ref1);
+
+    // Both remotes are unreachable: herdr-core and Rex answer, but list nothing from them.
+    expect(store.prune([], "all")).toBe(1);
+    expect(store.isUnseen("hc:box/t1", ref1)).toBe(true);
+    expect(store.isUnseen("rex:me@host/block:1", ref1)).toBe(true);
+    expect(store.isUnseen("hc:t1", ref1)).toBe(false);
+
+    // The machine is back and its pane is gone: now it is pruned.
+    expect(store.prune([{ terminalId: "hc:box/t2", sessionRef: ref2 }], "all")).toBe(1);
+    expect(store.isUnseen("hc:box/t1", ref1)).toBe(false);
+    expect(store.isUnseen("rex:me@host/block:1", ref1)).toBe(true);
+  });
+
+  it("drops a session-less dot when its pane returns from a plain period past the grace", () => {
+    let clock = 7_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock });
+    const T = "hc:nul";
+    store.observePane({ terminalId: T, sessionRef: null, status: "working", agentKind: "claude" });
+    expect(store.observePane({ terminalId: T, sessionRef: null, status: "idle", agentKind: "claude" })).toBe(true);
+    store.prune([{ terminalId: T, sessionRef: null, plain: true }], "all");
+    expect(store.isUnseen(T, null, "claude")).toBe(true);
+    clock += PLAIN_PANE_VIEWER_GRACE_MS;
+    // Possibly another agent of the same kind: nothing ties the dot to it.
+    expect(store.observePane({ terminalId: T, sessionRef: null, status: "idle", agentKind: "claude" })).toBe(false);
+    expect(store.isUnseen(T, null, "claude")).toBe(false);
+  });
+});
+
+describe("FinishedUnseenStore session-less panes and agent kind (#86)", () => {
+  it("does not pass a session-less dot to a different kind of agent started in the same pane", () => {
+    const store = new FinishedUnseenStore();
+    const T = "tmux:%7";
+    store.observePane({ terminalId: T, sessionRef: null, status: "working", agentKind: "claude" });
+    expect(store.observePane({ terminalId: T, sessionRef: null, status: "idle", agentKind: "claude" })).toBe(true);
+    expect(store.listEntries()).toEqual([expect.objectContaining({ terminalId: T, sessionRef: null, agentKind: "claude" })]);
+    expect(store.isUnseen(T, null, "claude")).toBe(true);
+
+    // Claude exits and Codex starts in the pane (no session ref yet): no dot, and no completion from the stale baseline.
+    expect(store.isUnseen(T, null, "codex")).toBe(false);
+    expect(store.observePane({ terminalId: T, sessionRef: null, status: "idle", agentKind: "codex" })).toBe(false);
+    expect(store.prune([{ terminalId: T, sessionRef: null, agentKind: "codex" }], "all")).toBe(1);
+    expect(store.listEntries()).toEqual([]);
+
+    // Codex's own turn is tracked normally.
+    store.observePane({ terminalId: T, sessionRef: null, status: "working", agentKind: "codex" });
+    expect(store.observePane({ terminalId: T, sessionRef: null, status: "idle", agentKind: "codex" })).toBe(true);
+    expect(store.isUnseen(T, null, "codex")).toBe(true);
+  });
+
+  it("persists the agent kind of session-less entries", async () => {
+    const dir = await makeTempDir();
+    const filePath = join(dir, "finished-unseen.json");
+    const store1 = new FinishedUnseenStore({ filePath });
+    await store1.load();
+    store1.observePane({ terminalId: "tmux:%8", sessionRef: null, status: "working", agentKind: "claude" });
+    store1.observePane({ terminalId: "tmux:%8", sessionRef: null, status: "idle", agentKind: "claude" });
+    await store1.flush();
+    const store2 = new FinishedUnseenStore({ filePath });
+    await store2.load();
+    expect(store2.isUnseen("tmux:%8", null, "claude")).toBe(true);
+    expect(store2.isUnseen("tmux:%8", null, "codex")).toBe(false);
+  });
+});
+
+describe("FinishedUnseenStore out-of-order observations (#86)", () => {
+  it("ignores an older listing (lower state_change_seq, requested earlier) applied after a newer one", () => {
+    const store = new FinishedUnseenStore();
+    const T = "hc:ooo";
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", stateChangeSeq: 4, observedAt: 100 });
+    // The poll loop sees the turn finish.
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", stateChangeSeq: 5, observedAt: 300 })).toBe(true);
+    // An overview that listed at t=200 (still `working`) observes afterwards: it must not clear the dot.
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "working", stateChangeSeq: 4, observedAt: 200 })).toBe(false);
+    expect(store.isUnseen(T, ref1)).toBe(true);
+    // The next real turn still works.
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", stateChangeSeq: 6, observedAt: 400 });
+    expect(store.isUnseen(T, ref1)).toBe(false);
+  });
+
+  it("applies a lower state_change_seq from a newer listing (the backend's counter restarted)", () => {
+    const store = new FinishedUnseenStore();
+    const T = "hc:reset";
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", stateChangeSeq: 9, observedAt: 100 });
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", stateChangeSeq: 1, observedAt: 200 });
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", stateChangeSeq: 2, observedAt: 300 })).toBe(true);
+  });
+});
+
+describe("FinishedUnseenStore viewer lease ordering (#86)", () => {
+  it("applies a viewer's lease messages in seq order, ignoring ones that arrive late", () => {
+    let clock = 8_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock });
+    const T = "hc:lease";
+    store.observePane({ terminalId: T, sessionRef: ref1, status: "working", paseoAgentId: "chat-a" });
+
+    // Release (seq 2) overtakes the acquire before it (seq 1): the late acquire must not revive the lease.
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v1", viewing: false, seq: 2 });
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v1", viewing: true, seq: 1 });
+    expect(store.isViewing(T, "chat-a")).toBe(false);
+
+    // Acquire (seq 4) overtakes the release before it (seq 3): the late release must not drop the lease.
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v1", viewing: true, seq: 4 });
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v1", viewing: false, seq: 3 });
+    expect(store.isViewing(T, "chat-a")).toBe(true);
+    expect(store.observePane({ terminalId: T, sessionRef: ref1, status: "idle", paseoAgentId: "chat-a" })).toBe(false);
+
+    // Another viewer's counter is independent; messages without seq (older clients) still apply in arrival order.
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v2", viewing: true, seq: 1 });
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v1", viewing: false, seq: 5 });
+    store.setViewing({ agentId: "chat-a", terminalId: T, viewerId: "v2", viewing: false });
+    expect(store.isViewing(T, "chat-a")).toBe(false);
+
+    // A viewer's counter is forgotten once it has been quiet for the retention.
+    const internals = store as unknown as { viewerSeqs: Map<string, unknown> };
+    expect(internals.viewerSeqs.has("v1")).toBe(true);
+    clock += VIEWER_SEQ_RETENTION_MS;
+    store.prune([{ terminalId: T, sessionRef: ref1 }], "all");
+    expect(internals.viewerSeqs.size).toBe(0);
   });
 });
 
