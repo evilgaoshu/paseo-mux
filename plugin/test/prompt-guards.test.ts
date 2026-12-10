@@ -316,6 +316,116 @@ describe("parseInputBox (claude)", () => {
     });
   });
 
+  it("does not treat a lone /word, cursor, or hint row next to an EMPTY box as an open menu (#86)", () => {
+    // Wrapped Claude footer leaves a lone `/effort` on its own row below an empty box.
+    const wrappedEffortFooter = ["  ? for shortcuts                                   ◐ medium ·", "  /effort"];
+    expect(parseInputBox("claude", claudeRuled(["❯ "], wrappedEffortFooter))).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", claudeRuled(["❯█"], wrappedEffortFooter))).toEqual({ kind: "empty" });
+    expect(
+      parseInputBox("claude", claudeAnsiRuled(['\x1b[39m❯ \x1b[2mTry "fix lint"\x1b[0m'], wrappedEffortFooter)),
+    ).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", boxed(["❯ "], wrappedEffortFooter))).toEqual({ kind: "empty" });
+
+    // Lone cursor row / lone hint row below an empty box.
+    expect(parseInputBox("claude", claudeRuled(["❯ "], ["  ? for shortcuts", "  › /effort"]))).toEqual({ kind: "empty" });
+    expect(parseInputBox("claude", claudeRuled(["❯ "], ["  ↑/↓ to select"]))).toEqual({ kind: "empty" });
+    expect(parseInputBox("codex", boxed(["› "], ["  ? for shortcuts   90% context left", "  /model"]))).toEqual({
+      kind: "empty",
+    });
+
+    // Above an empty box: an unhighlighted list of commands or a lone hint in the transcript is not a popup.
+    expect(
+      parseInputBox(
+        "claude",
+        claudeRuled(["❯ "], ["  ? for shortcuts"], [
+          "  /compact            Compact conversation",
+          "  /clear              Clear conversation history",
+        ]),
+      ),
+    ).toEqual({ kind: "empty" });
+    expect(
+      parseInputBox("claude", claudeRuled(["❯ "], ["  ? for shortcuts"], ["  Use ↑/↓ to select a model"])),
+    ).toEqual({ kind: "empty" });
+
+    // The same footer still counts once the user has typed a `/` trigger (fail-closed for real drafts).
+    expect(parseInputBox("claude", claudeRuled(["❯ /eff"], wrappedEffortFooter))).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      text: "/eff",
+    });
+  });
+
+  it("still catches genuine menus: typed-trigger single-row menus and multi-row menus over an empty box", () => {
+    // Empty box first (wrapped footer only) -> empty; then the user types `/eff` and the real menu opens.
+    expect(parseInputBox("claude", claudeRuled(["❯ "], ["  ? for shortcuts", "  /effort"]))).toEqual({ kind: "empty" });
+    const typedSlashMenu = claudeRuled(["❯ /eff"], ["  ❯ /effort            Set reasoning effort"]);
+    expect(parseInputBox("claude", typedSlashMenu)).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/effort"],
+      text: "/eff",
+    });
+    expect(verifyPastedInput("claude", typedSlashMenu, "/eff")).toEqual({ ok: false, reason: "completion_menu" });
+
+    // Multi-row highlighted slash menu below an empty box.
+    expect(
+      parseInputBox(
+        "claude",
+        claudeRuled(["❯ "], ["  ❯ /compact          Compact conversation", "    /clear            Clear conversation"]),
+      ),
+    ).toEqual({ kind: "completion_menu", menuKind: "slash", highlightedSlashCommands: ["/compact"], text: "" });
+    // Multi-row unhighlighted slash list below an empty box.
+    expect(
+      parseInputBox("claude", claudeRuled(["❯ "], ["  /compact          Compact conversation", "  /clear            Clear"])),
+    ).toEqual({ kind: "completion_menu", menuKind: "slash", text: "" });
+    // Hint plus candidate rows below an empty box.
+    expect(
+      parseInputBox("claude", claudeRuled(["❯ "], ["  README.md", "  package.json", "  ↑/↓ to select"])),
+    ).toEqual({ kind: "completion_menu", menuKind: "mention", text: "" });
+
+    // Highlighted multi-row popup above an empty box.
+    expect(
+      parseInputBox(
+        "claude",
+        claudeRuled(["❯ "], ["  ⏸ manual mode on"], [
+          "  ❯ /usage (cost)               Show session cost, plan usage, and activity stats",
+          "    /context                    Show what fills the context",
+        ]),
+      ),
+    ).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/usage", "/cost"],
+      text: "",
+    });
+  });
+
+  it("treats black / near-black truecolor text as a real draft, not a muted placeholder", () => {
+    expect(parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ \x1b[38;2;0;0;0mfix the login bug\x1b[39m"]))).toEqual({
+      kind: "draft",
+      text: "fix the login bug",
+    });
+    expect(parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ \x1b[38;2;51;51;51mfix the login bug\x1b[39m"]))).toEqual({
+      kind: "draft",
+      text: "fix the login bug",
+    });
+    // Mid-grey placeholder colours are still muted.
+    expect(
+      parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ \x1b[38;2;102;102;102mWrite a migration plan\x1b[39m"])),
+    ).toEqual({ kind: "empty" });
+    expect(
+      parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ \x1b[38;2;153;153;153mWrite a migration plan\x1b[39m"])),
+    ).toEqual({ kind: "empty" });
+  });
+
+  it("strips at most one block-cursor glyph so real █▌ text survives", () => {
+    // Pre-send: a draft made of block characters is a draft, not a cursor.
+    expect(parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ ███"]))).toEqual({ kind: "draft", text: "██" });
+    // Post-paste: trailing block characters plus the cursor glyph.
+    expect(verifyPastedInput("claude", claudeRuled(["❯ progress ███▌"]), "progress ███")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", claudeRuled(["❯ █progress ███"]), "progress ███")).toEqual({ ok: true });
+  });
+
   it("returns unknown for approval dialogs, trust dialogs, spinners, raw shells, and blank screens", () => {
     const bashApproval = [
       RULE,
@@ -803,13 +913,20 @@ describe("parseInputBox (agy)", () => {
     // ANSI dim placeholder text must never leak into completion_menu.text when a popup is open over an empty box.
     const popupOverPlaceholder = ansiBoxed(
       ["> \x1b[2mAsk anything...\x1b[0m"],
-      ["  ↑/↓ to select · tab to autocomplete"],
+      ["> README.md", "  package.json", "  ↑/↓ to select · tab to autocomplete"],
     );
     expect(parseInputBox("agy", popupOverPlaceholder)).toEqual({
       kind: "completion_menu",
-      menuKind: "other",
+      menuKind: "mention",
       text: "",
     });
+
+    // A hint row alone under an empty box (no candidate rows, no trigger) is not an open menu.
+    const hintOnlyOverPlaceholder = ansiBoxed(
+      ["> \x1b[2mAsk anything...\x1b[0m"],
+      ["  ↑/↓ to select · tab to autocomplete"],
+    );
+    expect(parseInputBox("agy", hintOnlyOverPlaceholder)).toEqual({ kind: "empty" });
   });
 
   it("does not misclassify normal assistant output or markdown blockquotes above an idle box", () => {
@@ -1030,6 +1147,31 @@ describe("verifyPastedInput", () => {
     });
   });
 
+  it("reads a highlighted row's parenthetical as aliases only when it is a list of command names", () => {
+    const highlighted = (box: string, row: string) =>
+      claudeRuled([`❯ ${box}`], ["  ⏸ manual mode on"], [row, "    /context                    Show what fills the context"]);
+
+    // Comma-separated alias list: every alias is accepted.
+    const clearAliases = "  ❯ /clear (reset, new)          Clear conversation history";
+    expect(verifyPastedInput("claude", highlighted("/new", clearAliases), "/new")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", highlighted("/reset", clearAliases), "/reset")).toEqual({ ok: true });
+
+    // A label such as `(current: opus)` is not an alias list: `/opus` must not execute `/model`.
+    const modelLabel = "  ❯ /model (current: opus)       Set the AI model";
+    expect(verifyPastedInput("claude", highlighted("/opus", modelLabel), "/opus")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+    expect(verifyPastedInput("claude", highlighted("/model", modelLabel), "/model")).toEqual({ ok: true });
+
+    // Source tags like `(project)` are labels too.
+    const projectTag = "  ❯ /deploy (project)            Deploy the app";
+    expect(verifyPastedInput("claude", highlighted("/project", projectTag), "/project")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+  });
+
   it("supports allowLeadingAttachments strictly (only attachment chips / expected paths, never leftover drafts)", () => {
     const withImageChip = claudeRuled(["❯ [Image #1] describe this error"]);
     expect(verifyPastedInput("claude", withImageChip, "describe this error")).toEqual({
@@ -1162,12 +1304,22 @@ describe("checkLexicalPromptHazard", () => {
         kind: "trailing_mention",
         token: "@src/app.ts",
       });
+      // Unicode paths and names open the mention menu too.
+      expect(checkLexicalPromptHazard(harness, "看一下 @文档/设计.md")).toEqual({
+        kind: "trailing_mention",
+        token: "@文档/设计.md",
+      });
+      expect(checkLexicalPromptHazard(harness, "ping @café")).toEqual({
+        kind: "trailing_mention",
+        token: "@café",
+      });
     }
   });
 
   it("allows email addresses, mid-prompt @mentions, closed delimiters, and /command prompts", () => {
     for (const harness of ["claude", "codex", "agy"] as const) {
       expect(checkLexicalPromptHazard(harness, "contact user@example.com")).toBeNull();
+      expect(checkLexicalPromptHazard(harness, "联系 用户@例子.中国")).toBeNull();
       expect(checkLexicalPromptHazard(harness, "check @src/index.ts and fix tests")).toBeNull();
       expect(checkLexicalPromptHazard(harness, "see (@src/index.ts)")).toBeNull();
       expect(checkLexicalPromptHazard(harness, "/compact")).toBeNull();
