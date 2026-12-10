@@ -2,18 +2,27 @@ import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { PaneProcessInfo, PaneProcessInfoProcess } from "../backend/protocol.js";
+import {
+  normalizePsTty,
+  PS_MAX_BUFFER_BYTES,
+  PS_PATH,
+  PS_TABLE_TTL_MS,
+  PS_TIMEOUT_MS,
+  PsTableCache,
+  parsePsTableOutput,
+  sharedPsTableCache,
+  type PsTable,
+  type PsTableCacheLike,
+  type PsTableEntry,
+} from "../backend/ps-table-cache.js";
+
+export { normalizePsTty, parsePsTableOutput, type PsTable, type PsTableEntry };
 
 const execFileAsync = promisify(execFile);
-const PS_TIMEOUT_MS = 2000;
 const PROC_SCAN_DEADLINE_MS = 2000;
 /** One `/proc` table serves every pane inspected within this window (a tmux poll inspects all panes at once). */
-const PROC_TABLE_TTL_MS = 500;
+const PROC_TABLE_TTL_MS = PS_TABLE_TTL_MS;
 const PROC_SCAN_CONCURRENCY = 64;
-const PS_PATH = "/bin/ps";
-const PS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-// `ucomm` (the executable's basename) rather than `comm`: macOS `comm` is the full executable path, and a path with
-// a space (`~/Library/Application Support/...`) would bleed into `args` and shift argv. Linux procps maps both to comm.
-const PS_TABLE_ARGS = ["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,ucomm=,args="];
 
 export interface TmuxPaneSeed {
   paneId: string;
@@ -30,6 +39,7 @@ export interface ProcessInspectDeps {
   readlink: (path: string) => Promise<string>;
   execFile: (file: string, args: string[], options: { timeout: number; env: NodeJS.ProcessEnv }) => Promise<{ stdout: string }>;
   now: () => number;
+  psTableCache?: PsTableCacheLike;
 }
 
 const defaultDeps: ProcessInspectDeps = {
@@ -205,132 +215,6 @@ async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps, cache:
   };
 }
 
-/** Normalize tmux/ps tty names so `/dev/ttys003`, `ttys003`, and macOS `ps`'s `s003` share one key. */
-export function normalizePsTty(raw: string): string | null {
-  const trimmed = raw.trim().replace(/^\/dev\//, "");
-  if (!trimmed || trimmed === "?" || trimmed === "??" || trimmed === "-") return null;
-  const macShort = /^tty(s\d+)$/.exec(trimmed);
-  return macShort ? macShort[1]! : trimmed;
-}
-
-export interface PsTableEntry {
-  pid: number;
-  pgid: number;
-  tpgid: number;
-  stat: string;
-  ttyKey: string;
-  process: PaneProcessInfoProcess;
-}
-
-export interface PsTable {
-  byPid: Map<number, PsTableEntry>;
-  byPgrp: Map<number, PsTableEntry[]>;
-  /** Foreground (`stat` containing `+`) processes grouped by normalized tty key. */
-  byTty: Map<string, PsTableEntry[]>;
-  at: number;
-}
-
-/** Parse `ps -axww -o pid=,pgid=,tpgid=,stat=,tty=,ucomm=,args=` output into shared pid/pgrp/tty indices. */
-export function parsePsTableOutput(stdout: string, at = 0): PsTable {
-  const byPid = new Map<number, PsTableEntry>();
-  const byPgrp = new Map<number, PsTableEntry[]>();
-  const byTty = new Map<string, PsTableEntry[]>();
-  for (const rawLine of stdout.split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const match = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    const pgid = Number(match[2]);
-    const tpgid = Number(match[3]);
-    const stat = match[4]!;
-    const ttyKey = normalizePsTty(match[5]!);
-    if (
-      !Number.isSafeInteger(pid) ||
-      pid <= 0 ||
-      !Number.isSafeInteger(pgid) ||
-      pgid < 0 ||
-      !Number.isSafeInteger(tpgid)
-    ) {
-      continue;
-    }
-    // Only processes attached to a controlling terminal can occupy a tmux pane; skipping `?`/`??`
-    // also ignores background daemons and GUI apps.
-    if (!ttyKey) continue;
-    const comm = match[6]!;
-    const argsStr = (match[7] ?? "").trim();
-    const argv = argsStr ? argsStr.split(/\s+/) : [comm];
-    const entry: PsTableEntry = {
-      pid,
-      pgid,
-      tpgid,
-      stat,
-      ttyKey,
-      process: {
-        pid,
-        name: comm,
-        argv0: argv[0] ?? comm,
-        argv,
-        cmdline: argsStr || comm,
-        cwd: null,
-      },
-    };
-    byPid.set(pid, entry);
-    const group = byPgrp.get(pgid);
-    if (group) group.push(entry);
-    else byPgrp.set(pgid, [entry]);
-    if (stat.includes("+")) {
-      const ttyGroup = byTty.get(ttyKey);
-      if (ttyGroup) ttyGroup.push(entry);
-      else byTty.set(ttyKey, [entry]);
-    }
-  }
-  return { byPid, byPgrp, byTty, at };
-}
-
-async function scanPsTable(deps: ProcessInspectDeps): Promise<PsTable | null> {
-  try {
-    const { stdout } = await deps.execFile(
-      PS_PATH,
-      PS_TABLE_ARGS,
-      { timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C" } },
-    );
-    const table = parsePsTableOutput(stdout, deps.now());
-    return table.byPid.size > 0 ? table : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Shares one in-flight / recent `ps -axww` scan between all panes on non-Linux hosts. */
-class PsTableCache {
-  private table: PsTable | null = null;
-  private inflight: Promise<PsTable | null> | null = null;
-
-  constructor(private readonly deps: ProcessInspectDeps) {}
-
-  /** A table at most `PROC_TABLE_TTL_MS` old, or a fresh scan when `fresh` (joining one already in flight). */
-  get(options: { fresh?: boolean } = {}): Promise<{ table: PsTable | null; fromCache: boolean }> {
-    if (!options.fresh && this.table && this.deps.now() - this.table.at <= PROC_TABLE_TTL_MS) {
-      return Promise.resolve({ table: this.table, fromCache: true });
-    }
-    if (!this.inflight) {
-      this.inflight = scanPsTable(this.deps).then(
-        (table) => {
-          this.table = table;
-          this.inflight = null;
-          return table;
-        },
-        () => {
-          this.inflight = null;
-          return null;
-        },
-      );
-    }
-    return this.inflight.then((table) => ({ table, fromCache: false }));
-  }
-}
-
 function sortForeground(processes: PaneProcessInfoProcess[], fgPgid: number): PaneProcessInfoProcess[] {
   return [...processes].sort((a, b) => (a.pid === fgPgid ? -1 : b.pid === fgPgid ? 1 : a.pid - b.pid));
 }
@@ -372,7 +256,7 @@ function lookupFromPsTable(seed: TmuxPaneSeed, table: PsTable): PaneProcessInfo 
 
 async function inspectViaSharedPs(
   seed: TmuxPaneSeed,
-  cache: PsTableCache,
+  cache: PsTableCacheLike,
 ): Promise<PaneProcessInfo | null> {
   const first = await cache.get();
   if (!first.table) return null;
@@ -456,7 +340,11 @@ export function createTmuxProcessInspector(
 ): (seed: TmuxPaneSeed) => Promise<PaneProcessInfo> {
   const deps: ProcessInspectDeps = { ...defaultDeps, ...overrides };
   const procCache = new ProcTableCache(deps);
-  const psCache = new PsTableCache(deps);
+  const psCache: PsTableCacheLike =
+    overrides.psTableCache ??
+    (overrides.execFile !== undefined || overrides.now !== undefined
+      ? new PsTableCache({ execFile: deps.execFile, now: deps.now })
+      : sharedPsTableCache);
   return async (seed) => {
     const detected =
       deps.platform === "linux"
