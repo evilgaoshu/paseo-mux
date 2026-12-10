@@ -16,6 +16,7 @@ import {
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
+import { parseInputBox } from "../server/harness/prompt-guards.js";
 import { createTuiApprovalSupport, parseDialog } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { detectTmuxScreenStatus } from "../server/tmux/detect.js";
@@ -319,6 +320,112 @@ describe("real captured TUI screen fixtures", () => {
     expect(h.sentKeys).toEqual([["enter"]]);
   });
 
+  describe("real LLM-backed tool-approval dialogs (captured with --include-prompts)", () => {
+    const find = (agent: ApprovalHarnessId, scenario: string): LoadedFixture => {
+      const fixture = items.find((item) => item.meta.agent === agent && item.meta.scenario === scenario);
+      expect(fixture, `${agent}/${scenario}`).toBeDefined();
+      expect(fixture!.meta.captureMode).toBe("prompts");
+      expect(fixture!.meta.expectedStatus).toBe("blocked");
+      expect(fixture!.meta.expectedDialog).toBe(true);
+      return fixture!;
+    };
+
+    it("parses the real Claude Code Bash approval (4 options: once / always-allow / switch to auto mode / no)", async () => {
+      const { screen, meta } = find("claude", "approval-bash");
+      expect(meta.cliVersion).toMatch(/\(Claude Code\)$/);
+      expect(detectTmuxScreenStatus("claude", screen)).toBe("blocked");
+
+      const parsed = parseDialog(screen, "Claude Code", "claude");
+      expect(parsed.title).toBe("Claude Code: Do you want to proceed?");
+      // The decision identity carries the command shown above the question, so a different command is a new card.
+      expect(parsed.key).toContain("touch paseo_tui_fixture.txt");
+      expect(parsed.key).toContain("do you want to proceed?");
+      expect(parsed.preview).toContain("touch PASEO_TUI_FIXTURE.txt");
+      expect(parsed.highlighted).toBe("Yes");
+      expect(parsed.options).toEqual([
+        { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
+        {
+          index: 2,
+          scope: "persistent",
+          label: "Yes, and always allow access to /tmp/pmx-workspace from this project",
+          keySequence: ["2"],
+          highlighted: false,
+          readOnly: true,
+        },
+        {
+          // Switching the session to auto mode is never a one-time yes.
+          index: 3,
+          scope: "persistent",
+          label: "Yes, and switch to auto mode · auto mode handles these prompts for you",
+          keySequence: ["3"],
+          highlighted: false,
+          readOnly: true,
+        },
+        { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
+      ]);
+
+      // A dialog is never mistaken for an idle input box a prompt could be typed into.
+      expect(parseInputBox("claude", screen).kind).toBe("unknown");
+
+      const h = makeApprovalHarness(screen, "claude");
+      const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+      const pending = snap !== "unsupported" ? snap.pending : [];
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({
+        kind: "tool",
+        title: "Claude Code: Do you want to proceed?",
+        options: parsed.options,
+      });
+      expect(await h.support.resolveApproval!(h.target, pending[0]!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
+
+      const d = makeApprovalHarness(screen, "claude");
+      const denySnap = await d.support.snapshotApprovals!(d.target, null, d.signal, d.ctx);
+      const denyPending = denySnap !== "unsupported" ? denySnap.pending[0]! : null;
+      expect(await d.support.resolveApproval!(d.target, denyPending!.id, { type: "deny" }, d.signal, d.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied", optionLabel: "No", optionScope: "deny" },
+      });
+      expect(d.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("parses the real Claude Code Write (create file) approval (once / accept edits for this session / no)", async () => {
+      const { screen } = find("claude", "approval-write");
+      expect(detectTmuxScreenStatus("claude", screen)).toBe("blocked");
+
+      const parsed = parseDialog(screen, "Claude Code", "claude");
+      expect(parsed.title).toBe("Claude Code: Do you want to create fixture.txt?");
+      expect(parsed.key).toContain("do you want to create fixture.txt?");
+      expect(parsed.highlighted).toBe("Yes");
+      expect(parsed.options).toEqual([
+        { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
+        {
+          index: 2,
+          scope: "session",
+          label:
+            "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+          keySequence: ["2"],
+          highlighted: false,
+          readOnly: true,
+        },
+        { index: 3, scope: "deny", label: "No", keySequence: ["3"], highlighted: false, readOnly: false },
+      ]);
+      expect(parseInputBox("claude", screen).kind).toBe("unknown");
+
+      const h = makeApprovalHarness(screen, "claude");
+      const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+      const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
+    });
+  });
+
   it("does not misclassify Codex Braille-art startup banners as working spinners while keeping single-glyph spinners working", () => {
     const codexBrailleBannerIdle = [
       "  >_ OpenAI Codex (v0.174.0)",
@@ -383,6 +490,12 @@ describe("capture-tui-fixtures script helpers", () => {
       rows: 32,
       outDir: path.resolve("/tmp/out"),
     });
+    expect(parseArgs([]).scenarios).toBeNull();
+    expect(parseArgs(["--scenarios", "approval-bash, approval-write,approval-bash"]).scenarios).toEqual([
+      "approval-bash",
+      "approval-write",
+    ]);
+    expect(() => parseArgs(["--scenarios", " , "])).toThrow(/--scenarios/);
     expect(() => parseArgs(["--agents", "unknown"])).toThrow(/Unsupported agent/);
     expect(() => parseArgs(["--cols", "10"])).toThrow(/--cols/);
     expect(() => parseArgs(["--bogus"])).toThrow(/Unknown argument/);
@@ -396,6 +509,23 @@ describe("capture-tui-fixtures script helpers", () => {
     const withPrompts = buildScenarioSpecs(["claude", "codex", "pi", "agy"], true);
     expect(withPrompts.some((spec) => spec.captureMode === "prompts")).toBe(true);
     expect(withPrompts.length).toBeGreaterThan(safeSpecs.length);
+
+    // Approval captures run in isolated config dirs (host auth is passed in, never the host config) and expect a dialog.
+    const approvals = withPrompts.filter((spec) => spec.scenario.startsWith("approval-"));
+    expect(approvals.map((spec) => `${spec.agent}/${spec.scenario}`)).toEqual(
+      expect.arrayContaining(["claude/approval-bash", "claude/approval-write", "codex/approval-command"]),
+    );
+    for (const spec of approvals.filter((s) => s.agent === "claude" || s.agent === "codex")) {
+      expect(spec, spec.scenario).toMatchObject({ captureMode: "prompts", isolatedConfig: true, expectedStatus: "blocked", expectedDialog: true });
+      expect(typeof spec.interact).toBe("function");
+    }
+  });
+
+  it("does not redact a hostname that is just an agent/product name (would rewrite the TUI's own branding)", () => {
+    const { text, redactions } = redactScreenText("Claude Code v2.1.341\n codex-host Codex\n", { hostname: "claude", username: "root" });
+    expect(text).toBe("Claude Code v2.1.341\n codex-host Codex\n");
+    expect(redactions).toEqual([]);
+    expect(redactScreenText("on build-box-7 now\n", { hostname: "build-box-7" }).text).toBe("on fixture-host now\n");
   });
 
   it("redacts temp dirs, home paths, usernames, hostnames, emails, and secrets cleanly", () => {

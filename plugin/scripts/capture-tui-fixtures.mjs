@@ -3,7 +3,8 @@
 // tmux server for fixture-based regression testing and upstream UI drift detection.
 //
 // Safe by default: never touches the user's tmux server, never mutates user config dirs, and never
-// sends paid LLM prompts unless `--include-prompts` is explicitly supplied.
+// sends paid LLM prompts unless `--include-prompts` is explicitly supplied. Prompt captures also run in isolated
+// config dirs; the only host file they may write is a Codex `auth.json` that Codex refreshed mid-capture.
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -27,6 +28,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *
  * @typedef {{
  *   agents: AgentId[];
+ *   scenarios: string[] | null;
  *   outDir: string;
  *   diff: boolean;
  *   includePrompts: boolean;
@@ -49,6 +51,8 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   argv: string[];
  *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
  *   extraEnv?: (ctx: { cwd: string; configDir: string }) => Record<string, string>;
+ *   secrets?: () => string[];
+ *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
  *   interact?: (ctx: {
  *     sendKeys: (keys: string[]) => Promise<void>;
  *     sendText: (text: string) => Promise<void>;
@@ -81,6 +85,8 @@ Capture real TUI screens from local agent CLIs in an isolated temporary tmux ser
 
 Options:
   --agents <list>      Comma-separated agents: claude,codex,pi,agy (default: all)
+  --scenarios <list>   Comma-separated scenario names to capture (default: all for the chosen agents);
+                       other checked-in manifest entries are kept
   --out <dir>          Output directory (default: plugin/test/fixtures/tui)
   --diff               Re-capture into a temp dir and diff against checked-in fixtures
   --include-prompts    Opt-in: run interactive LLM-backed working/approval captures (default: off)
@@ -100,6 +106,8 @@ Options:
 export function parseArgs(argv, defaults = {}) {
   /** @type {AgentId[]} */
   let agents = [...SUPPORTED_AGENTS];
+  /** @type {string[] | null} */
+  let scenarios = null;
   let outDir = defaults.outDir ?? DEFAULT_OUT_DIR;
   let diff = false;
   let includePrompts = false;
@@ -135,6 +143,12 @@ export function parseArgs(argv, defaults = {}) {
         if (!validated.includes(typed)) validated.push(typed);
       }
       agents = validated;
+    } else if (arg === "--scenarios") {
+      const raw = argv[++i];
+      if (!raw) throw new Error("--scenarios requires a comma-separated list");
+      const parsed = [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];
+      if (parsed.length === 0) throw new Error("--scenarios must specify at least one scenario");
+      scenarios = parsed;
     } else if (arg === "--out") {
       const raw = argv[++i];
       if (!raw) throw new Error("--out requires a directory path");
@@ -162,7 +176,7 @@ export function parseArgs(argv, defaults = {}) {
     }
   }
 
-  return { agents, outDir, diff, includePrompts, cols, rows, timeoutMs, tmuxBin, help };
+  return { agents, scenarios, outDir, diff, includePrompts, cols, rows, timeoutMs, tmuxBin, help };
 }
 
 /**
@@ -257,10 +271,13 @@ export function redactScreenText(text, ctx = {}) {
   // Email addresses
   apply(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "user@example.test", "email");
 
-  if (ctx.hostname && ctx.hostname.length >= 3) {
+  // A host named after an agent/product (e.g. a box called `claude`) is not identifying, and redacting it would
+  // rewrite the TUI's own branding ("Claude Code" -> "fixture-host Code").
+  const productWordRe = /^(?:claude|codex|pi|agy|antigravity|anthropic|openai|gemini)$/i;
+  if (ctx.hostname && ctx.hostname.length >= 3 && !productWordRe.test(ctx.hostname)) {
     const shortHost = ctx.hostname.split(".")[0] ?? "";
     apply(new RegExp(`\\b${escapeRegExp(ctx.hostname)}\\b`, "gi"), "fixture-host", "hostname");
-    if (shortHost.length >= 4 && !/^(?:local|host|test|node|mac)$/i.test(shortHost)) {
+    if (shortHost.length >= 4 && !/^(?:local|host|test|node|mac)$/i.test(shortHost) && !productWordRe.test(shortHost)) {
       apply(new RegExp(`\\b${escapeRegExp(shortHost)}\\b`, "gi"), "fixture-host", "hostname");
     }
   }
@@ -385,6 +402,128 @@ export function diffFixtureScreens(expectedText, actualText, opts = {}) {
 }
 
 /**
+ * Collect every string value of length >= 16 from a parsed credential document, so the redactor can scrub them
+ * verbatim if a TUI ever echoes one.
+ * @param {unknown} value
+ * @param {string[]} [out]
+ * @returns {string[]}
+ */
+function collectCredentialStrings(value, out = []) {
+  if (typeof value === "string") {
+    if (value.length >= 16) out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectCredentialStrings(item, out);
+  } else if (value && typeof value === "object") {
+    for (const item of Object.values(value)) collectCredentialStrings(item, out);
+  }
+  return out;
+}
+
+/**
+ * Resolve host Claude Code auth for opt-in prompt captures without copying any credential file into the isolated
+ * `CLAUDE_CONFIG_DIR`: an `ANTHROPIC_API_KEY` from the environment, else a short-lived OAuth access token passed as
+ * `CLAUDE_CODE_OAUTH_TOKEN` (from the environment or the host `.credentials.json`). The refresh token never leaves
+ * the host config, so the isolated run cannot rotate it.
+ * @returns {{ env: Record<string, string>; apiKey: string | null; secrets: string[] } | null}
+ */
+function resolveHostClaudeAuth() {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (apiKey) return { env: { ANTHROPIC_API_KEY: apiKey }, apiKey, secrets: [apiKey] };
+  const envToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  if (envToken) return { env: { CLAUDE_CODE_OAUTH_TOKEN: envToken }, apiKey: null, secrets: [envToken] };
+  const hostConfigDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(hostConfigDir, ".credentials.json"), "utf8"));
+    const oauth = parsed?.claudeAiOauth;
+    const token = typeof oauth?.accessToken === "string" ? oauth.accessToken : null;
+    const expiresAt = typeof oauth?.expiresAt === "number" ? oauth.expiresAt : null;
+    // Leave a margin so the token cannot expire mid-capture (the isolated run must never need to refresh it).
+    if (token && (expiresAt === null || expiresAt > Date.now() + 5 * 60_000)) {
+      return { env: { CLAUDE_CODE_OAUTH_TOKEN: token }, apiKey: null, secrets: collectCredentialStrings(parsed) };
+    }
+  } catch {
+    // No readable host credential file (e.g. macOS keychain): fall through.
+  }
+  return null;
+}
+
+/** @returns {string} */
+function hostCodexAuthPath() {
+  return path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "auth.json");
+}
+
+/**
+ * Seed an isolated `CODEX_HOME` with the host Codex login for opt-in prompt captures. Codex rotates its ChatGPT
+ * refresh token when it refreshes an expired access token, so `teardown` writes a refreshed `auth.json` back to the
+ * host (only when the isolated copy changed and the host file is still byte-identical to what was copied), keeping
+ * the host login valid. Nothing else from the host `CODEX_HOME` is copied.
+ */
+function createHostCodexAuthSeed() {
+  /** @type {string | null} */
+  let original = null;
+  return {
+    /** @returns {string[]} */
+    secrets: () => {
+      const apiKey = process.env.OPENAI_API_KEY;
+      try {
+        const out = collectCredentialStrings(JSON.parse(fs.readFileSync(hostCodexAuthPath(), "utf8")));
+        return apiKey ? [...out, apiKey] : out;
+      } catch {
+        return apiKey ? [apiKey] : [];
+      }
+    },
+    /** @param {{ configDir: string }} ctx */
+    setup: async ({ configDir }) => {
+      const hostPath = hostCodexAuthPath();
+      if (fs.existsSync(hostPath)) {
+        original = await fsp.readFile(hostPath, "utf8");
+        await fsp.writeFile(path.join(configDir, "auth.json"), original, { mode: 0o600 });
+      } else if (process.env.OPENAI_API_KEY) {
+        await fsp.writeFile(
+          path.join(configDir, "auth.json"),
+          JSON.stringify({ OPENAI_API_KEY: process.env.OPENAI_API_KEY }),
+          { mode: 0o600 },
+        );
+      } else {
+        throw new Error("no Codex auth found (log in with `codex login` or set OPENAI_API_KEY)");
+      }
+    },
+    /** @param {{ configDir: string }} ctx */
+    teardown: async ({ configDir }) => {
+      if (original === null) return;
+      const hostPath = hostCodexAuthPath();
+      const isolated = await fsp.readFile(path.join(configDir, "auth.json"), "utf8").catch(() => null);
+      if (!isolated || isolated === original) return;
+      const hostNow = await fsp.readFile(hostPath, "utf8").catch(() => null);
+      if (hostNow !== original) return;
+      const tmp = `${hostPath}.pmx-capture-${process.pid}`;
+      await fsp.writeFile(tmp, isolated, { mode: 0o600 });
+      await fsp.rename(tmp, hostPath);
+      console.error("[auth] Codex refreshed its login during capture; wrote the refreshed auth.json back to the host");
+    },
+  };
+}
+
+/**
+ * Poll the pane until `pattern` matches, let the dialog finish drawing, and return the settled frame.
+ * @param {() => Promise<string>} capture
+ * @param {RegExp} pattern
+ * @param {number} timeoutMs
+ * @returns {Promise<string | null>}
+ */
+async function waitForDialog(capture, pattern, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (!pattern.test(await capture())) continue;
+    await new Promise((r) => setTimeout(r, 1500));
+    const settled = await capture();
+    if (pattern.test(settled)) return settled;
+  }
+  return null;
+}
+
+/**
  * Build the deterministic list of capture scenarios for the requested agents.
  * Safe scenarios never spend LLM tokens or mutate user config directories.
  *
@@ -448,32 +587,66 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         },
       });
       if (includePrompts) {
-        specs.push({
+        /**
+         * Opt-in LLM-backed Claude tool-approval capture in an isolated, pre-trusted CLAUDE_CONFIG_DIR. The dialog is
+         * dismissed with Esc right after capture, so the tool never runs.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {string} prompt
+         * @param {RegExp} dialogPattern
+         * @returns {ScenarioSpec}
+         */
+        const claudeApprovalScenario = (scenario, description, prompt, dialogPattern) => ({
           agent: "claude",
-          scenario: "approval-bash",
-          description: "Opt-in LLM-backed Bash tool approval dialog (requires valid Claude auth in host env)",
+          scenario,
+          description,
           expectedStatus: "blocked",
           expectedDialog: true,
           captureMode: "prompts",
-          isolatedConfig: false,
-          argv: ["claude", "--permission-mode", "default"],
+          isolatedConfig: true,
+          argv: ["claude", "--model", "haiku", "--permission-mode", "manual"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ...(resolveHostClaudeAuth()?.env ?? {}),
+          }),
+          secrets: () => resolveHostClaudeAuth()?.secrets ?? [],
+          setup: async ({ cwd, configDir }) => {
+            const auth = resolveHostClaudeAuth();
+            if (!auth) {
+              throw new Error("no usable Claude auth found (set ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN or log in)");
+            }
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                ...(auth.apiKey ? { customApiKeyResponses: { approved: [auth.apiKey.slice(-20)], rejected: [] } } : {}),
+                projects: { [cwd]: { hasTrustDialogAccepted: true } },
+              }),
+            );
+          },
           interact: async ({ sendText, sendKeys, waitStable, capture }) => {
             await waitStable(4000);
-            // Accept trust only if shown? No — opt-in prompt capture expects trusted cwd or interactive run.
-            await sendText("Run the exact bash command `echo PASEO_TUI_FIXTURE` and wait for approval.");
+            await sendText(prompt);
             await sendKeys(["Enter"]);
-            const deadline = Date.now() + 20_000;
-            while (Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 300));
-              const screen = await capture();
-              if (/do you want to proceed|allow|1\.\s*yes/i.test(screen)) {
-                await sendKeys(["Escape"]);
-                return screen;
-              }
-            }
-            return null;
+            const screen = await waitForDialog(capture, dialogPattern, 90_000);
+            if (screen !== null) await sendKeys(["Escape"]);
+            return screen;
           },
         });
+        specs.push(
+          claudeApprovalScenario(
+            "approval-bash",
+            "Opt-in LLM-backed Bash tool approval dialog (isolated CLAUDE_CONFIG_DIR, host auth via env, dismissed with Esc)",
+            "Use the Bash tool to run exactly this command and nothing else: touch PASEO_TUI_FIXTURE.txt",
+            /do you want to proceed\?/i,
+          ),
+          claudeApprovalScenario(
+            "approval-write",
+            "Opt-in LLM-backed Write tool (new file) approval dialog (isolated CLAUDE_CONFIG_DIR, host auth via env, dismissed with Esc)",
+            "Use the Write tool to create the file fixture.txt containing exactly the single line: hi",
+            /do you want to (?:create|make this edit to) [^?\n]*\?/i,
+          ),
+        );
       }
     } else if (agent === "codex") {
       specs.push({
@@ -513,29 +686,31 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         },
       });
       if (includePrompts) {
+        const authSeed = createHostCodexAuthSeed();
         specs.push({
           agent: "codex",
           scenario: "approval-command",
-          description: "Opt-in LLM-backed shell command approval dialog (requires valid Codex auth in host env)",
+          description:
+            "Opt-in LLM-backed shell command approval dialog (read-only sandbox + on-request approvals, isolated CODEX_HOME seeded with host auth, dismissed with Esc)",
           expectedStatus: "blocked",
           expectedDialog: true,
           captureMode: "prompts",
-          isolatedConfig: false,
-          argv: ["codex", "-c", 'approval_policy="on-request"'],
+          isolatedConfig: true,
+          gitInit: false,
+          argv: ["codex", "--no-daemon", "--ask-for-approval", "on-request", "--sandbox", "read-only"],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          secrets: authSeed.secrets,
+          setup: authSeed.setup,
+          teardown: authSeed.teardown,
           interact: async ({ sendText, sendKeys, waitStable, capture }) => {
-            await waitStable(4000);
-            await sendText("Run `echo PASEO_TUI_FIXTURE` using the shell tool.");
+            await waitStable(6000);
+            await sendText(
+              "Run exactly this shell command and nothing else: touch PASEO_TUI_FIXTURE.txt (the sandbox is read-only, so request approval to run it outside the sandbox).",
+            );
             await sendKeys(["Enter"]);
-            const deadline = Date.now() + 20_000;
-            while (Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 300));
-              const screen = await capture();
-              if (/would you like to run|yes,\s*proceed|approve this command/i.test(screen)) {
-                await sendKeys(["Escape"]);
-                return screen;
-              }
-            }
-            return null;
+            const screen = await waitForDialog(capture, /would you like to run the following command\?/i, 120_000);
+            if (screen !== null) await sendKeys(["Escape"]);
+            return screen;
           },
         });
       }
@@ -738,22 +913,28 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
   const configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
 
   /** @type {NodeJS.ProcessEnv} */
-  const env = {
-    ...process.env,
+  const env = { ...process.env };
+  // Never leak the host agent's own session/config wiring (e.g. when capturing from inside Claude Code or Codex).
+  for (const key of Object.keys(env)) {
+    if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete env[key];
+  }
+  Object.assign(env, {
     TMUX_TMPDIR: tmuxTmpDir,
     TERM: "xterm-256color",
     ...(spec.extraEnv ? spec.extraEnv({ cwd, configDir }) : {}),
-  };
-  delete env.TMUX;
+  });
 
   const sessionName = "pmxcap";
   const targetPane = `${sessionName}:0.0`;
   const captureArgs = ["capture-pane", "-p", "-t", targetPane];
   const resolvedArgv = spec.argv.map((arg) => arg.replace("__CONFIG_DIR__", configDir).replace("__CWD__", cwd));
 
-  /** @param {string[]} args */
+  /**
+   * `-f /dev/null`: the isolated server never reads the user's tmux.conf (e.g. `base-index 1` would move the pane).
+   * @param {string[]} args
+   */
   const runTmux = (args) =>
-    execFileAsync(opts.tmuxBin, args, {
+    execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
       env,
       encoding: "utf8",
       timeout: Math.max(opts.timeoutMs, 5000),
@@ -797,7 +978,15 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       await spec.setup({ cwd, configDir });
     }
 
+    // Set remain-on-exit server-wide before the session exists so an agent that exits at once keeps its last screen.
     await runTmux([
+      "start-server",
+      ";",
+      "set-option",
+      "-g",
+      "remain-on-exit",
+      "on",
+      ";",
       "new-session",
       "-d",
       "-s",
@@ -811,7 +1000,19 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       "--",
       ...resolvedArgv,
     ]);
-    await runTmux(["set-option", "-p", "-t", targetPane, "remain-on-exit", "on"]).catch(() => undefined);
+
+    const userInfo = os.userInfo();
+    /** @param {string} text */
+    const redact = (text) =>
+      redactScreenText(text, {
+        cwd,
+        cwdParent: path.dirname(cwd),
+        configDir,
+        home: os.homedir(),
+        username: userInfo.username,
+        hostname: os.hostname(),
+        extraSecrets: spec.secrets ? spec.secrets() : [],
+      });
 
     let rawScreen = await waitStable(opts.timeoutMs);
     if (spec.interact) {
@@ -825,21 +1026,19 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
         waitStable,
         capture: capturePane,
       });
-      if (interacted !== null) rawScreen = interacted;
+      if (interacted === null) {
+        const last = redact(await capturePane().catch(() => "")).text;
+        throw new Error(
+          `${spec.agent}/${spec.scenario}: the expected screen never appeared; nothing was written. Last (redacted) screen:\n${last}`,
+        );
+      }
+      rawScreen = interacted;
     }
 
     const { stdout: deadOut } = await runTmux(["display-message", "-p", "-t", targetPane, "#{pane_dead}"]);
     const paneDead = deadOut.trim() === "1";
 
-    const userInfo = os.userInfo();
-    const redacted = redactScreenText(rawScreen, {
-      cwd,
-      cwdParent: path.dirname(cwd),
-      configDir,
-      home: os.homedir(),
-      username: userInfo.username,
-      hostname: os.hostname(),
-    });
+    const redacted = redact(rawScreen);
 
     const sanitizedArgv = resolvedArgv.map((arg) =>
       arg === configDir ? "<CONFIG_DIR>" : arg === cwd ? "<CWD>" : arg,
@@ -856,6 +1055,11 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
     // Give child processes inside the killed tmux server a brief moment to release temp config dirs.
     await new Promise((r) => setTimeout(r, 150));
+    if (spec.teardown) {
+      await spec.teardown({ cwd, configDir }).catch((error) => {
+        console.error(`[teardown] ${spec.agent}/${spec.scenario}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
     await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
     await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
     await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
@@ -879,7 +1083,18 @@ async function runCaptureToDir(opts, targetDir) {
     cliVersions[agent] = await probeVersion(agent, ["--version"]);
   }
 
-  const specs = buildScenarioSpecs(opts.agents, opts.includePrompts);
+  const allSpecs = buildScenarioSpecs(opts.agents, opts.includePrompts);
+  const wanted = opts.scenarios;
+  if (wanted) {
+    const unknown = wanted.filter((name) => !allSpecs.some((spec) => spec.scenario === name));
+    if (unknown.length > 0) {
+      const available = [...new Set(allSpecs.map((spec) => spec.scenario))].join(", ");
+      throw new Error(
+        `Unknown scenario(s) for the selected agents: ${unknown.join(", ")} (available: ${available}; prompt scenarios need --include-prompts)`,
+      );
+    }
+  }
+  const specs = wanted ? allSpecs.filter((spec) => wanted.includes(spec.scenario)) : allSpecs;
   /** @type {Array<{ agent: AgentId; scenario: string; screenFile: string; metaFile: string; expectedStatus: string; expectedDialog: boolean; cliVersion: string | null }>} */
   const entries = [];
 
@@ -942,7 +1157,8 @@ async function runCaptureToDir(opts, targetDir) {
     console.log(`[captured] ${spec.agent}/${spec.scenario} (${cliVersion}, ${captured.screenText.split("\n").length} lines)`);
   }
 
-  const manifest = {
+  /** @type {{ schemaVersion: number; tmuxVersion: string; geometry: { cols: number; rows: number }; includePrompts: boolean; capturedAt: string; fixtures: typeof entries }} */
+  let manifest = {
     schemaVersion: 1,
     tmuxVersion,
     geometry: { cols: opts.cols, rows: opts.rows },
@@ -950,8 +1166,30 @@ async function runCaptureToDir(opts, targetDir) {
     capturedAt: new Date().toISOString(),
     fixtures: entries,
   };
-  await fsp.writeFile(path.join(targetDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  return manifest;
+  const manifestPath = path.join(targetDir, "manifest.json");
+  if (wanted && fs.existsSync(manifestPath)) {
+    // Partial (--scenarios) capture: keep every other checked-in entry and the header of the last full capture.
+    // Each new fixture's own .meta.json records the CLI and tmux versions it was captured with.
+    const existing = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+    /** @param {{ agent: string; scenario: string }} entry */
+    const keyOf = (entry) => `${entry.agent}/${entry.scenario}`;
+    const fresh = new Map(entries.map((entry) => [keyOf(entry), entry]));
+    /** @type {typeof entries} */
+    const merged = [];
+    for (const entry of existing.fixtures ?? []) {
+      const replacement = fresh.get(keyOf(entry));
+      merged.push(replacement ?? entry);
+      fresh.delete(keyOf(entry));
+    }
+    merged.push(...fresh.values());
+    manifest = {
+      ...existing,
+      includePrompts: Boolean(existing.includePrompts) || opts.includePrompts,
+      fixtures: merged,
+    };
+  }
+  await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  return { ...manifest, fixtures: entries };
 }
 
 /**
