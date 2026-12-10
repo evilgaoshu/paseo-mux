@@ -4,8 +4,12 @@ import type { BackendSubscription, SubscriptionEventEnvelope } from "./types.js"
  * Multiplex several `BackendSubscription` event streams (e.g. The backend + tmux) into one unified stream.
  * - Emits `observer.connected` when connectivity transitions from disconnected to connected on at least one backend.
  * - Emits `observer.disconnected` only when every active backend is disconnected (partial availability stays connected).
- * - Forwards all non-synthetic pane/lifecycle events directly without dropping.
- * - Closing the merged subscription (or aborting `signal`) closes every underlying source cleanly.
+ * - Forwards all non-synthetic pane/lifecycle events directly without dropping, in per-source order.
+ * - Pull-based: each source has at most one `next()` in flight and is not pulled again until the consumer has taken the
+ *   event it produced, so the merged stream holds at most one event per source. A slow consumer leaves the backlog in
+ *   the sources, whose `SharedObserverHub` subscriber queues are bounded and collapse overflow into `observer.resync`.
+ * - Closing the merged subscription (or aborting `signal`) closes every underlying source and returns its iterator; a
+ *   source that ends or throws is closed at once while the others keep flowing.
  */
 export function mergeSubscriptions(
   sources: readonly BackendSubscription[],
@@ -13,93 +17,149 @@ export function mergeSubscriptions(
 ): BackendSubscription {
   if (sources.length === 1) return sources[0]!;
 
+  interface Slot {
+    source: BackendSubscription;
+    iterator: AsyncIterator<SubscriptionEventEnvelope> | null;
+    ended: boolean;
+    released: boolean;
+  }
+
   let closed = false;
-  const queue: SubscriptionEventEnvelope[] = [];
+  // Events waiting for the consumer; `from` is the source to pull again once it is taken (-1: none, it has ended).
+  const ready: Array<{ envelope: SubscriptionEventEnvelope; from: number }> = [];
   const waiters: Array<(item: IteratorResult<SubscriptionEventEnvelope>) => void> = [];
+  const slots: Slot[] = sources.map((source) => ({ source, iterator: null, ended: false, released: false }));
   const connected = new Array<boolean>(sources.length).fill(false);
   let wasAnyConnected = false;
   let lastDisconnectData: unknown = undefined;
   let remaining = sources.length;
 
-  const push = (envelope: SubscriptionEventEnvelope) => {
-    if (closed) return;
-    const waiter = waiters.shift();
-    if (waiter) waiter({ value: envelope, done: false });
-    else queue.push(envelope);
+  const release = (slot: Slot, returnIterator: boolean) => {
+    if (slot.released) return;
+    slot.released = true;
+    try { slot.source.close(); } catch { /* ignore */ }
+    if (returnIterator && slot.iterator?.return) {
+      try {
+        void Promise.resolve(slot.iterator.return()).catch(() => { /* ignore */ });
+      } catch { /* ignore */ }
+    }
   };
 
-  const finishAll = () => {
+  /** Stop pulling. `drop` (explicit close / abort) discards undelivered events; natural end lets them drain. */
+  const shutdown = (drop: boolean) => {
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener("abort", close);
+    if (drop) ready.length = 0;
+    for (const slot of slots) release(slot, !slot.ended);
     while (waiters.length) {
       waiters.shift()!({ value: undefined, done: true });
     }
   };
 
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    signal?.removeEventListener("abort", close);
-    for (const source of sources) {
-      try { source.close(); } catch { /* ignore */ }
-    }
-    finishAll();
-  };
-
-  if (signal) {
-    if (signal.aborted) close();
-    else signal.addEventListener("abort", close, { once: true });
+  function close() {
+    shutdown(true);
   }
 
-  const noteState = (index: number, isConnected: boolean, data?: unknown) => {
+  const deliver = (envelope: SubscriptionEventEnvelope, from: number) => {
+    const waiter = waiters.shift();
+    if (waiter) {
+      waiter({ value: envelope, done: false });
+      if (from >= 0) pull(from);
+    } else {
+      ready.push({ envelope, from });
+    }
+  };
+
+  const noteState = (index: number, isConnected: boolean, data?: unknown): SubscriptionEventEnvelope | null => {
     connected[index] = isConnected;
     if (!isConnected && data !== undefined) lastDisconnectData = data;
     const anyConnected = connected.some(Boolean);
     if (anyConnected && !wasAnyConnected) {
       wasAnyConnected = true;
       lastDisconnectData = undefined;
-      push({ event: "observer.connected", data: undefined });
-    } else if (!anyConnected && wasAnyConnected) {
-      wasAnyConnected = false;
-      push({ event: "observer.disconnected", data: lastDisconnectData });
+      return { event: "observer.connected", data: undefined };
     }
+    if (!anyConnected && wasAnyConnected) {
+      wasAnyConnected = false;
+      return { event: "observer.disconnected", data: lastDisconnectData };
+    }
+    return null;
   };
+
+  const finish = (index: number) => {
+    const slot = slots[index]!;
+    if (slot.ended) return;
+    slot.ended = true;
+    release(slot, false);
+    remaining--;
+    if (remaining === 0) shutdown(false);
+  };
+
+  const onError = (index: number, error: unknown) => {
+    if (closed || slots[index]!.ended) return;
+    const reason = error instanceof Error ? error.message : String(error);
+    const synthetic = noteState(index, false, reason ? { reason } : undefined);
+    if (synthetic) deliver(synthetic, -1);
+    finish(index);
+  };
+
+  const onResult = (index: number, result: IteratorResult<SubscriptionEventEnvelope>) => {
+    if (closed) return;
+    if (result.done) {
+      finish(index);
+      return;
+    }
+    const event = result.value;
+    if (event.event === "observer.connected" || event.event === "observer.disconnected") {
+      const synthetic = noteState(index, event.event === "observer.connected", event.data);
+      if (synthetic) deliver(synthetic, index);
+      else pull(index);
+      return;
+    }
+    deliver(event, index);
+  };
+
+  function pull(index: number) {
+    const slot = slots[index]!;
+    if (closed || slot.ended || !slot.iterator) return;
+    let pending: Promise<IteratorResult<SubscriptionEventEnvelope>>;
+    try {
+      pending = slot.iterator.next();
+    } catch (error) {
+      onError(index, error);
+      return;
+    }
+    Promise.resolve(pending).then(
+      (result) => onResult(index, result),
+      (error: unknown) => onError(index, error),
+    );
+  }
+
+  if (signal) {
+    if (signal.aborted) close();
+    else signal.addEventListener("abort", close, { once: true });
+  }
 
   if (sources.length === 0) {
     closed = true;
-  } else {
-    sources.forEach((source, index) => {
-      void (async () => {
-        try {
-          for await (const event of source) {
-            if (closed) break;
-            if (event.event === "observer.connected") {
-              noteState(index, true);
-              continue;
-            }
-            if (event.event === "observer.disconnected") {
-              noteState(index, false, event.data);
-              continue;
-            }
-            push(event);
-          }
-        } catch (error) {
-          if (!closed) {
-            const reason = error instanceof Error ? error.message : String(error);
-            noteState(index, false, reason ? { reason } : undefined);
-          }
-        } finally {
-          remaining--;
-          if (!closed && remaining === 0) {
-            close();
-          }
-        }
-      })();
+  } else if (!closed) {
+    slots.forEach((slot, index) => {
+      try {
+        slot.iterator = slot.source[Symbol.asyncIterator]();
+      } catch (error) {
+        onError(index, error);
+      }
     });
+    for (let index = 0; index < slots.length; index++) pull(index);
   }
 
   const iterator: AsyncIterator<SubscriptionEventEnvelope> = {
     next() {
-      if (queue.length > 0) {
-        return Promise.resolve({ value: queue.shift()!, done: false });
+      const item = ready.shift();
+      if (item) {
+        if (item.from >= 0) pull(item.from);
+        return Promise.resolve({ value: item.envelope, done: false });
       }
       if (closed) {
         return Promise.resolve({ value: undefined, done: true });
