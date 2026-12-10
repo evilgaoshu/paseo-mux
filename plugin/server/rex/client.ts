@@ -44,7 +44,7 @@ import {
   toRexWorkspaceId,
   type RexTarget,
 } from "./ids.js";
-import { createRexObserver, type RexChildProcess, type RexSpawnFn } from "./observer.js";
+import { createRexObserver, DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, type RexChildProcess, type RexSpawnFn } from "./observer.js";
 import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
 import { asNumber, asRecord, asString, parseJsonSafe, parseRexVersionJson } from "./parse.js";
 import type { RexClientOptions } from "./core.js";
@@ -321,6 +321,9 @@ export class RexClient extends RexAgentsLayer implements PaneBackend {
             ).then((snap) => ({ panes: snap.panes, agents: snap.agents })),
           signal: upstreamSignal,
           debounceMs: this.debounceMs,
+          // A remote fetch is a full SSH scan: space a burst's fetches, never longer than the host's cache TTL (0 when
+          // tests inject the runner). Each fetch is still live, and the last event of a burst is always reconciled.
+          ...(server ? { minReconcileIntervalMs: Math.min(DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, this.remoteCacheTtlMs) } : {}),
         }),
       { signal },
     );
