@@ -137,7 +137,7 @@ describe("shared PsTableCache reuse across tmux inspector and processInstanceId"
         return { stdout };
       },
     });
-    const inspect = createTmuxProcessInspector({ platform: "darwin", processAlive: alive, psTableCache: cache });
+    const inspect = createTmuxProcessInspector({ platform: "darwin", psTableCache: cache });
 
     // Concurrent tmux pane inspection + processInstanceId share one scan.
     const [paneInfo, claudeId, detachedId] = await Promise.all([
