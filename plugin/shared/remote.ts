@@ -128,7 +128,7 @@ export type RemoteBoundChats = ReadonlyMap<string, readonly RemoteBoundChat[]>;
 /** Must match `PERSISTENCE_VERSION` in server/binding.ts (a test pins this). */
 export const MUX_PERSISTENCE_VERSION = 1;
 
-function unwrapAgentEntry(entry: RemoteAgentListEntry): RemoteAgentSnapshot | null {
+export function unwrapAgentEntry(entry: RemoteAgentListEntry): RemoteAgentSnapshot | null {
   if (typeof entry !== "object" || entry === null) return null;
   if ("agent" in entry && typeof entry.agent === "object" && entry.agent !== null) {
     return entry.agent;
@@ -136,7 +136,7 @@ function unwrapAgentEntry(entry: RemoteAgentListEntry): RemoteAgentSnapshot | nu
   return entry as RemoteAgentSnapshot;
 }
 
-function agentActivityMs(agent: RemoteAgentSnapshot): number {
+export function agentActivityMs(agent: RemoteAgentSnapshot): number {
   const updated = agent.updatedAt ? Date.parse(agent.updatedAt) || 0 : 0;
   const user = agent.lastUserMessageAt ? Date.parse(agent.lastUserMessageAt) || 0 : 0;
   if (updated > 0 || user > 0) return Math.max(updated, user);
