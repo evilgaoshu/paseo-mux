@@ -1,3 +1,4 @@
+import { mapConcurrent } from "../backend/async.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
@@ -17,23 +18,6 @@ const SNAPSHOT_PANE_CONCURRENCY = 8;
 export interface TmuxCachedSnapshot extends TmuxObserverSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
   fetchedAt: number;
-}
-
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < items.length) {
-      const idx = next++;
-      results[idx] = await fn(items[idx]!, idx);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results;
 }
 
 /** The agent a target names: its namespaced or raw pane id, its terminal id, or its name. */
@@ -127,7 +111,7 @@ export class TmuxSnapshotStore {
 
     // Inspect every pane's foreground processes first with bounded concurrency so all panes share
     // a single `/proc` or `ps` table scan before any `capture-pane` latency can age out the table TTL.
-    const inspected = await mapWithConcurrency(rawPanes, SNAPSHOT_PANE_CONCURRENCY, async (raw) => {
+    const inspected = await mapConcurrent(rawPanes, SNAPSHOT_PANE_CONCURRENCY, async (raw) => {
       if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
       const nsPaneId = toTmuxPaneId(raw.id);
       const proc = await this.inspectProcess({
@@ -141,7 +125,7 @@ export class TmuxSnapshotStore {
       return { raw, nsPaneId, proc, detectedKind };
     });
 
-    const enriched = await mapWithConcurrency(inspected, SNAPSHOT_PANE_CONCURRENCY, async (entry) => {
+    const enriched = await mapConcurrent(inspected, SNAPSHOT_PANE_CONCURRENCY, async (entry) => {
       if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
       const { raw, proc, detectedKind } = entry;
       if (detectedKind === null) {

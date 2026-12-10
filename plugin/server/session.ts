@@ -21,8 +21,7 @@ import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
 import type { LaunchResult } from "./launch.js";
-import { attachHint, fillAttachPlaceholder } from "./backend/attach.js";
-import { parseHcPaneId } from "./herdr-core/ids.js";
+import { attachHint, connectivityTargetLabel, fillAttachPlaceholder } from "./backend/attach.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
 import { ApprovalController, supportsApprovals } from "./approvals.js";
 import { formatQuotaMetrics } from "./quota.js";
@@ -1019,25 +1018,6 @@ export class MuxHarnessSession {
     return fillAttachPlaceholder(this.adapter.blockedHint, this.state.binding.terminalId);
   }
 
-}
-
-export function connectivityTargetLabel(terminalId: string): string {
-  if (terminalId.startsWith("hc:")) {
-    const raw = parseHcPaneId(terminalId);
-    if (raw) {
-      const slash = raw.indexOf("/");
-      if (slash > 0) return `herdr-core (${raw.slice(0, slash)})`;
-    }
-    return "herdr-core";
-  }
-  if (terminalId.startsWith("rex:")) {
-    const rest = terminalId.slice("rex:".length);
-    const slash = rest.indexOf("/");
-    if (slash > 0) return `Rex (${rest.slice(0, slash)})`;
-    return "Rex";
-  }
-  if (terminalId.startsWith("tmux:")) return "tmux";
-  return "terminal backend";
 }
 
 export function summarizeDisconnectReason(raw?: string | null): string | null {

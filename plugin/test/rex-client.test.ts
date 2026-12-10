@@ -48,6 +48,7 @@ import {
   writeRexSessionHook,
 } from "../server/rex/client.js";
 import { readHint } from "../server/backend/attach.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
@@ -1512,6 +1513,74 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     const staleResult = AgentListResultSchema.parse(await staleInspectPromise).agents[0]!;
     expect(staleResult.state_change_seq).toBe(2);
     expect(staleResult.completion_seq).toBeNull();
+  });
+
+  it("guardedSendKeys with markPromptSubmitted advances state_change_seq like agentPrompt, only when the keys were sent", async () => {
+    const screen = "────\n❯ Run tests\n────\n  ? for shortcuts";
+    const sendKeyCalls: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "mark-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [{ window_id: "window:w-1", label: "W1", focused_block_id: "block:b-1",
+                layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }] }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "capture") return { stdout: screen, stderr: "" };
+        if (rest[0] === "send-key") {
+          sendKeyCalls.push(rest);
+          return { stdout: "", stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "process") {
+            return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
+          }
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ state: "idle", app: "claude-code" }] }), stderr: "" };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const getAgent = async () => AgentInfoResultSchema.parse(await client.request("agent.get", { target: "rex:block:b-1" })).agent;
+
+    expect(await getAgent()).toMatchObject({ agent_status: "idle", state_change_seq: 1 });
+    const hash = hashGuardedScreen(
+      PaneReadResultSchema.parse(await client.readPane("rex:block:b-1", { source: "visible", stripAnsi: true })).read.text,
+    );
+
+    // A refused guarded write sends nothing and records no submit.
+    const refused = await client.guardedSendKeys("rex:block:b-1", "stale-hash", ["enter"], { expectedPid: 4100, markPromptSubmitted: true });
+    expect(refused).toMatchObject({ type: "rejected", code: "screen_changed" });
+    expect(sendKeyCalls).toEqual([]);
+    expect(await getAgent()).toMatchObject({ state_change_seq: 1 });
+
+    // A sent Enter marked as a prompt submit advances the counters without forging `working`.
+    const sent = await client.guardedSendKeys("rex:block:b-1", hash, ["enter"], { expectedPid: 4100, markPromptSubmitted: true });
+    expect(sent).toEqual({ type: "ok", mode: "best-effort" });
+    expect(sendKeyCalls).toHaveLength(1);
+    expect(await getAgent()).toMatchObject({ agent_status: "idle", state_change_seq: 2, completion_seq: null });
+
+    // Plain guarded keys (e.g. an approval answer) are not prompt submits.
+    const plain = await client.guardedSendKeys("rex:block:b-1", hash, ["enter"], { expectedPid: 4100 });
+    expect(plain).toEqual({ type: "ok", mode: "best-effort" });
+    expect(sendKeyCalls).toHaveLength(2);
+    expect(await getAgent()).toMatchObject({ state_change_seq: 2 });
   });
 
   it("lets TurnTracker status-evidence path detect fast-completing turns using Rex monotonic state_change_seq and completion_seq", async () => {

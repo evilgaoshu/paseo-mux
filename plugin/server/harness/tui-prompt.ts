@@ -2,7 +2,12 @@ import { sleep } from "../backend/async.js";
 import { isTmuxBackendId } from "../backend/composite.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import type { BackendRequestFn } from "../backend/pane-backend.js";
-import { GuardedSendKeysResultSchema, PaneReadResultSchema } from "../backend/protocol.js";
+import {
+  AgentInfoResultSchema,
+  GuardedSendKeysResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+} from "../backend/protocol.js";
 import { BackendError } from "../backend/types.js";
 import { classifyPromptDelivery } from "../prompt.js";
 import {
@@ -15,7 +20,7 @@ import {
   type GuardedPromptHarnessId,
   type ParsedInputBox,
 } from "./prompt-guards.js";
-import type { HarnessAdapter, PromptDelivery } from "./types.js";
+import type { HarnessAdapter, InputTarget, PromptDelivery } from "./types.js";
 
 const DEFAULT_PROMPT_SETTLE_MS = 120;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
@@ -57,6 +62,68 @@ async function readVisibleScreen(
   }
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Why the split path refused to write: `process_changed` when the foreground process is no longer `target.pid`. */
+type OccupantCheckFailure = { readonly code: "process_changed" | "unavailable"; readonly message: string };
+
+/**
+ * Re-verifies the bound occupant immediately before the split path writes text, as the backend `agent.prompt` does
+ * before typing: the pane must still host a ready (not `launch_pending`), unblocked agent of `nativeKind`, and its
+ * foreground process group must still be `target.pid` (live `pane.process_info`). Reads only; never writes. Any
+ * failure to verify counts as unsafe.
+ */
+async function verifyOccupantBeforeWrite(
+  request: BackendRequestFn,
+  target: InputTarget & { paneId: string },
+  options: Pick<TuiPromptOptions, "label" | "nativeKind">,
+  signal: AbortSignal,
+): Promise<OccupantCheckFailure | null> {
+  let rawAgent: unknown;
+  try {
+    rawAgent = await request("agent.get", { target: target.paneId }, { signal });
+  } catch (error) {
+    return { code: "unavailable", message: `Could not verify ${options.label} in the terminal before writing: ${errorText(error)}` };
+  }
+  const parsedAgent = AgentInfoResultSchema.safeParse(rawAgent);
+  if (!parsedAgent.success) {
+    return {
+      code: "unavailable",
+      message: `Could not verify ${options.label} in the terminal before writing: unexpected agent.get reply`,
+    };
+  }
+  const agent = parsedAgent.data.agent;
+  if (agent.launch_pending || !agent.agent) {
+    return { code: "unavailable", message: `${options.label} is not ready for input yet` };
+  }
+  if (agent.agent !== options.nativeKind) {
+    return { code: "process_changed", message: `The terminal no longer runs ${options.label}` };
+  }
+  if (agent.agent_status === "blocked") {
+    return { code: "unavailable", message: `${options.label} is waiting for approval in the terminal` };
+  }
+
+  let rawProcess: unknown;
+  try {
+    rawProcess = await request("pane.process_info", { pane_id: target.paneId }, { signal });
+  } catch (error) {
+    return { code: "unavailable", message: `Could not verify the terminal process before writing: ${errorText(error)}` };
+  }
+  const parsedProcess = PaneProcessInfoResultSchema.safeParse(rawProcess);
+  if (!parsedProcess.success) {
+    return {
+      code: "unavailable",
+      message: "Could not verify the terminal process before writing: unexpected pane.process_info reply",
+    };
+  }
+  if (parsedProcess.data.process_info.foreground_process_group_id !== target.pid) {
+    return { code: "process_changed", message: "The foreground process in the terminal changed" };
+  }
+  return null;
+}
+
 /**
  * Shared guarded prompt delivery for TUI harnesses (Claude Code, Codex, Antigravity):
  *
@@ -68,12 +135,15 @@ async function readVisibleScreen(
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
  * (c) Split paste -> verify -> guarded Enter (tmux backend for non-steer prompts when the input box was
- *     recognised): writes text without Enter, settles, re-reads and verifies the input box holds the
- *     exact text (with strict attachment-only prefixes when images were pasted) and no completion popup
- *     or bash mode opened, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste
- *     screen hash and foreground PID (marking the prompt submitted on `ok`). Refusals return
- *     `written_not_submitted` without pressing Enter. herdr-core (atomic `terminal.send`) and Rex
- *     (currently using its own `agent.prompt` paste-delay-Enter path) use (a) and (b).
+ *     recognised): re-verifies the occupant right before writing (`agent.get` not blocked / `launch_pending` and
+ *     still `nativeKind`, live `pane.process_info` still `target.pid`; refusing with `rejected`, or
+ *     `written_not_submitted` when images were already pasted), writes text without Enter, settles,
+ *     re-reads and verifies the input box holds the exact text (with strict attachment-only prefixes when
+ *     images were pasted) and no completion popup or bash mode opened, then submits Enter via
+ *     `pane.guarded_send_keys` pinned to the post-paste screen hash and foreground PID (marking the prompt
+ *     submitted on `ok`). Refusals return `written_not_submitted` without pressing Enter. tmux steer, a tmux
+ *     box that was not recognised, herdr-core (atomic `terminal.send`) and Rex (its own `agent.prompt`
+ *     paste-delay-Enter path) use (a) and (b), then `agent.prompt`, whose Enter is not verified.
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
@@ -201,6 +271,22 @@ export function createTuiPromptSupport(
           return hasAttachments
             ? { type: "written_not_submitted", message: formatWrittenNotSubmitted("unavailable", "delivery aborted") }
             : { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+        }
+        // Nothing of the text is written yet: a pane whose occupant changed, or that is blocked or still launching,
+        // is refused here (`rejected`; `written_not_submitted` when images were already pasted).
+        const occupantFailure = await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal);
+        if (ctx.signal.aborted) {
+          return hasAttachments
+            ? { type: "written_not_submitted", message: formatWrittenNotSubmitted("unavailable", "delivery aborted") }
+            : { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+        }
+        if (occupantFailure) {
+          return hasAttachments
+            ? {
+                type: "written_not_submitted",
+                message: formatWrittenNotSubmitted(occupantFailure.code, occupantFailure.message),
+              }
+            : { type: "rejected", message: `${occupantFailure.message}; input was not sent` };
         }
         try {
           await ctx.request(

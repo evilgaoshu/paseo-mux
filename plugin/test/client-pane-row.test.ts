@@ -77,9 +77,12 @@ vi.mock("@tanstack/react-query", () => ({
 
 const useTickMock = vi.fn((_intervalMs: number | null) => 0);
 const useOpenAgentSpy = vi.fn((..._args: unknown[]) => mockOpenAgentState);
+let mockOpenAgentInFlight = false;
+const useOpenAgentInFlightSpy = vi.fn((_terminalId: string) => mockOpenAgentInFlight);
 
 vi.mock("../client/ui/hooks.js", () => ({
   useOpenAgent: (...args: unknown[]) => useOpenAgentSpy(...args),
+  useOpenAgentInFlight: (terminalId: string) => useOpenAgentInFlightSpy(terminalId),
   useOpenTerminal: () => mockOpenTerminalState,
   useTick: (intervalMs: number | null) => useTickMock(intervalMs),
 }));
@@ -244,6 +247,8 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   useTickMock.mockClear();
   useOpenAgentSpy.mockClear();
+  useOpenAgentInFlightSpy.mockClear();
+  mockOpenAgentInFlight = false;
   mockOpenAgentState = {
     link: { isPending: false, error: null },
     open: vi.fn(),
@@ -521,6 +526,31 @@ describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
     expect(nonNavPressable.props?.accessibilityState).toBeUndefined();
     const nonNavStyleFn = nonNavPressable.props?.style as (state: { pressed: boolean }) => unknown;
     expect(flattenStyle(nonNavStyleFn({ pressed: true })).opacity).toBeUndefined();
+  });
+
+  it("shows an open started elsewhere (the pane's sheet) as Opening… on the row, busy, without its own mutation pending", async () => {
+    mockOpenAgentInFlight = true;
+    const item = makeItem({ status: "blocked" });
+    const wide = await renderPaneRow({ item, compact: false });
+    expect(useOpenAgentInFlightSpy).toHaveBeenCalledWith(item.agent.terminalId);
+    const chat = collectElements(wide.tree, (el) => el.type === RowButton && typeof el.props?.label === "string" && /chat|Opening/.test(el.props.label as string));
+    expect(chat.map((el) => el.props?.label)).toEqual(["Opening…"]);
+    expect(chat[0]!.props?.disabled).toBe(true);
+    const metaTexts = collectElements(findMetaRow(wide.metaTree, wide.styles), (el) => el.type === "Text");
+    expect(textContent(metaTexts.at(-1))).toBe("Opening chat…");
+    const pressable = collectElements(wide.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(pressable.props?.disabled).toBe(true);
+    expect(pressable.props?.accessibilityState).toEqual({ busy: true, disabled: true });
+    // A tap while the other open is in flight starts no second one.
+    (pressable.props!.onPress as () => void)();
+    expect(mockOpenAgentState.open).not.toHaveBeenCalled();
+
+    // Nothing in flight anywhere: the row offers its chat again.
+    mockOpenAgentInFlight = false;
+    const idle = await renderPaneRow({ item, compact: false });
+    const idleChat = collectElements(idle.tree, (el) => el.type === RowButton && typeof el.props?.label === "string" && /chat|Opening/.test(el.props.label as string));
+    expect(idleChat.map((el) => el.props?.label)).toEqual(["Attach chat"]);
+    expect(idleChat[0]!.props?.disabled).toBe(false);
   });
 });
 

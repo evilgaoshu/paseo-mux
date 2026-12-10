@@ -463,13 +463,21 @@ export class RexClient implements PaneBackend {
     return this.agents.paneSendKeys(paneId, keys, options);
   }
 
-  guardedSendKeys(
+  async guardedSendKeys(
     paneId: string,
     expectedScreenHash: string,
     keys: readonly string[],
     options: GuardedSendKeysOptions = {},
   ): Promise<GuardedSendKeysResult> {
-    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
+    const result = await runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
+    if (result.type === "ok" && options.markPromptSubmitted) {
+      // Same accounting as `agentPrompt` after its Enter: advance the pane's `state_change_seq` and write epoch
+      // (without forging `working`) so turn accounting sees the submit and an in-flight inspection cannot undo it.
+      // `paneSendKeys` already invalidated the host cache.
+      const target = parseRexPaneTarget(paneId);
+      if (target) this.blocks.blockStates.recordPromptSubmitted(toRexPaneId(target.id, target.host));
+    }
+    return result;
   }
 
   sendText(paneId: string, text: string, options: RequestOptions = {}, bracketed = false): Promise<{ type: "ok" }> {
