@@ -261,7 +261,11 @@ async function inspectViaSharedPs(
 ): Promise<PaneProcessInfo | null> {
   const first = await cache.get();
   if (!first.table) return null;
-  const found = lookupFromPsTable(seed, first.table);
+  // A cached table without this pane's shell predates the pane, so its tty index may describe a closed pane:
+  // macOS reuses pty names at once (`ttys000`), and the table is shared by every client. Rescan instead.
+  const predatesPane =
+    first.fromCache && Number.isSafeInteger(seed.panePid) && seed.panePid > 0 && !first.table.byPid.has(seed.panePid);
+  const found = predatesPane ? null : lookupFromPsTable(seed, first.table);
   if (found) return found;
   if (!first.fromCache) return null;
   // The pane's process may have started after the cached scan: rescan once before falling back.
