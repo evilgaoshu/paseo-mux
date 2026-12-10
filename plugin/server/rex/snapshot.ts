@@ -8,10 +8,12 @@ import type {
   WorkspaceListResult,
 } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
+import { mapConcurrent, raceAbort } from "../backend/async.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import type { RexObserverSnapshot } from "./observer.js";
-import { isEnoentBinaryError, isRexServerUnreachable, mapConcurrent, MAX_REMOTE_STALE_FAILURES, raceAbort } from "./transport.js";
+import { isEnoentBinaryError, isRexServerUnreachable, MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
 import {
   asNumber,
   asRecord,
@@ -24,7 +26,7 @@ import {
   type RawRexSession,
   type RawRexWindow,
 } from "./parse.js";
-import type { RexBlockRegistry, RexCoreConfig, RexDisposeScope, RexTransport } from "./core.js";
+import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 
 /** Inspects one block into its pane, agent and process info (`RexInspector.inspectBlock`). */
 export type RexBlockInspectFn = (
@@ -43,14 +45,14 @@ export class RexHostSnapshots {
   cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   remoteHostsInFlight: Promise<string[]> | null = null;
   private readonly config: RexCoreConfig;
-  private readonly scope: RexDisposeScope;
+  private readonly scope: DisposeScope;
   private readonly transport: RexTransport;
   private readonly blocks: RexBlockRegistry;
   private readonly inspectBlock: RexBlockInspectFn;
 
   constructor(deps: {
     config: RexCoreConfig;
-    scope: RexDisposeScope;
+    scope: DisposeScope;
     transport: RexTransport;
     blocks: RexBlockRegistry;
     /** Bound late: the inspector itself lists blocks through this class. */
@@ -69,7 +71,7 @@ export class RexHostSnapshots {
       cache = new SnapshotCache<HostSnapshot>({
         ttlMs: key ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs,
         now: () => Date.now(),
-        raceAbort,
+        abortMessage: REX_ABORT_MESSAGE,
         canStore: () => !this.scope.disposed,
         negativeAgeIsFresh: true,
       });
@@ -300,7 +302,7 @@ export class RexHostSnapshots {
     if (effective.aborted) {
       return Promise.reject(new BackendError("aborted", "rex request aborted"));
     }
-    return raceAbort(this.hostCache("").start(this.fetchLocalShared), effective);
+    return raceAbort(this.hostCache("").start(this.fetchLocalShared), effective, REX_ABORT_MESSAGE);
   }
 
   /** Shared local fetch without a caller-specific signal, so one caller aborting cannot cancel another. */
@@ -387,7 +389,7 @@ export class RexHostSnapshots {
       this.remoteHostsInFlight = created;
       promise = created;
     }
-    return raceAbort(promise, effective);
+    return raceAbort(promise, effective, REX_ABORT_MESSAGE);
   }
 
   async rawListSessionsFor(

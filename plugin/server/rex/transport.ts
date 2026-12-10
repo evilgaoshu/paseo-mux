@@ -2,12 +2,10 @@ import { execFile } from "node:child_process";
 import { access, constants, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { raceAbort as raceAbortWith } from "../backend/async.js";
 import { BackendError } from "../backend/types.js";
 
-/** Re-exported for the snapshot store; the implementation lives in `backend/async.ts`. */
-export { mapConcurrent } from "../backend/async.js";
-
+/** Message of Rex's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
+export const REX_ABORT_MESSAGE = "rex request aborted";
 export const DEFAULT_REX_TIMEOUT_MS = 5000;
 export const REMOTE_REX_TIMEOUT_MS = 15_000;
 export const DEFAULT_LOCAL_CACHE_TTL_MS = 1500;
@@ -203,9 +201,4 @@ export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => vo
       }
     });
   };
-}
-
-/** The shared `raceAbort` with Rex's abort message. */
-export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  return raceAbortWith(promise, signal, "rex request aborted");
 }

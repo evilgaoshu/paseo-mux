@@ -8,7 +8,7 @@ import { readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { TmuxObserverSnapshot } from "./observer.js";
 import type { TmuxPaneSeed } from "./process.js";
-import { raceAbort, safeRawListPanes, type TmuxExecFn } from "./exec.js";
+import { safeRawListPanes, TMUX_ABORT_MESSAGE, type TmuxExecFn } from "./exec.js";
 
 /** Default TTL (ms) for caching full `TmuxClient.snapshotState()` results and serving `pane.process_info({ cached: true })`. */
 export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1500;
@@ -79,7 +79,7 @@ export class TmuxSnapshotStore {
     this.getProbes = deps.getProbes;
     this.ttlMs = deps.ttlMs;
     this.now = deps.now;
-    this.cache = new SnapshotCache({ ttlMs: deps.ttlMs, now: deps.now, raceAbort });
+    this.cache = new SnapshotCache({ ttlMs: deps.ttlMs, now: deps.now, abortMessage: TMUX_ABORT_MESSAGE });
   }
 
   /** Whether a shared snapshot fetch is currently running. */

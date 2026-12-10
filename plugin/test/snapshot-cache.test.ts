@@ -6,26 +6,7 @@ interface Snap {
   fetchedAt: number;
 }
 
-class AbortedError extends Error {}
-
-function raceAbort<V>(promise: Promise<V>, signal: AbortSignal | undefined): Promise<V> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new AbortedError("aborted"));
-  return new Promise<V>((resolve, reject) => {
-    const onAbort = () => reject(new AbortedError("aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
+const ABORTED = { code: "aborted", message: "test request aborted" };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -39,7 +20,7 @@ function deferred<T>() {
 
 function setup(overrides: Partial<SnapshotCacheOptions> = {}) {
   let clock = 1_000;
-  const cache = new SnapshotCache<Snap>({ ttlMs: 100, now: () => clock, raceAbort, ...overrides });
+  const cache = new SnapshotCache<Snap>({ ttlMs: 100, now: () => clock, abortMessage: ABORTED.message, ...overrides });
   const pending: Array<ReturnType<typeof deferred<Snap>>> = [];
   const fetch = vi.fn((..._args: unknown[]) => {
     const d = deferred<Snap>();
@@ -172,7 +153,7 @@ describe("SnapshotCache", () => {
     expect(fetch.mock.calls[0]).toEqual([]);
 
     controller.abort();
-    await expect(aborted).rejects.toBeInstanceOf(AbortedError);
+    await expect(aborted).rejects.toMatchObject(ABORTED);
     expect(cache.hasInFlight()).toBe(true);
 
     pending[0]!.resolve(snap("one"));
@@ -184,7 +165,7 @@ describe("SnapshotCache", () => {
     const { cache, fetch, pending, snap } = setup();
     const controller = new AbortController();
     controller.abort();
-    await expect(cache.get(fetch, controller.signal)).rejects.toBeInstanceOf(AbortedError);
+    await expect(cache.get(fetch, controller.signal)).rejects.toMatchObject(ABORTED);
     // The shared fetch was still started (callers pre-check their own signal before calling get).
     expect(cache.hasInFlight()).toBe(true);
     pending[0]!.resolve(snap("one"));

@@ -1,11 +1,11 @@
-/** Races a promise against a caller's abort signal. Each backend passes its own (they differ only in error text). */
-export type SnapshotRaceAbort = <V>(promise: Promise<V>, signal: AbortSignal | undefined) => Promise<V>;
+import { raceAbort } from "./async.js";
 
 export interface SnapshotCacheOptions {
   /** Freshness window in ms. `<= 0` disables caching: nothing is stored, but concurrent fetches still coalesce. */
   ttlMs: number;
   now: () => number;
-  raceAbort: SnapshotRaceAbort;
+  /** Message of the `BackendError("aborted", ...)` a caller gets when its signal aborts (e.g. "tmux request aborted"). */
+  abortMessage: string;
   /** Extra guard checked before a finished fetch is stored (rex: the client is not disposed). */
   canStore?: () => boolean;
   /**
@@ -67,7 +67,7 @@ export class SnapshotCache<T extends { readonly fetchedAt: number }> {
   get(fetch: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
     const fresh = this.fresh();
     if (fresh) return Promise.resolve(fresh);
-    return this.options.raceAbort(this.join(fetch), signal);
+    return raceAbort(this.join(fetch), signal, this.options.abortMessage);
   }
 
   /** The running shared fetch, or a new one started with `fetch`. No freshness check and no abort race. */

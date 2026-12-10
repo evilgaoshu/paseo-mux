@@ -3,11 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mapConcurrent, raceAbort, sleep } from "../server/backend/async.js";
 import { DisposeScope } from "../server/backend/dispose-scope.js";
 import { BackendError } from "../server/backend/types.js";
-import { HcDisposeScope } from "../server/herdr-core/core.js";
-import { raceAbort as hcRaceAbort } from "../server/herdr-core/transport.js";
-import { RexDisposeScope } from "../server/rex/core.js";
-import { raceAbort as rexRaceAbort } from "../server/rex/transport.js";
-import { raceAbort as tmuxRaceAbort } from "../server/tmux/exec.js";
+import { HC_ABORT_MESSAGE } from "../server/herdr-core/transport.js";
+import { REX_ABORT_MESSAGE } from "../server/rex/transport.js";
+import { TMUX_ABORT_MESSAGE } from "../server/tmux/exec.js";
 
 /** An AbortSignal plus a live count of the abort listeners currently attached to it. */
 function countingSignal(controller = new AbortController()) {
@@ -73,13 +71,13 @@ describe("raceAbort", () => {
     bad.controller.abort();
   });
 
-  it("keeps each backend's abort message through its wrapper", async () => {
+  it("keeps each backend's abort message", async () => {
     const controller = new AbortController();
     controller.abort();
     const never = new Promise<never>(() => {});
-    await expect(hcRaceAbort(never, controller.signal)).rejects.toMatchObject({ code: "aborted", message: "herdr-core request aborted" });
-    await expect(rexRaceAbort(never, controller.signal)).rejects.toMatchObject({ code: "aborted", message: "rex request aborted" });
-    await expect(tmuxRaceAbort(never, controller.signal)).rejects.toMatchObject({ code: "aborted", message: "tmux request aborted" });
+    await expect(raceAbort(never, controller.signal, HC_ABORT_MESSAGE)).rejects.toMatchObject({ code: "aborted", message: "herdr-core request aborted" });
+    await expect(raceAbort(never, controller.signal, REX_ABORT_MESSAGE)).rejects.toMatchObject({ code: "aborted", message: "rex request aborted" });
+    await expect(raceAbort(never, controller.signal, TMUX_ABORT_MESSAGE)).rejects.toMatchObject({ code: "aborted", message: "tmux request aborted" });
   });
 });
 
@@ -239,10 +237,5 @@ describe("DisposeScope", () => {
     scope.dispose("gone");
     expect(scope.effectiveSignal().aborted).toBe(true);
     expect(scope.effectiveSignal(new AbortController().signal).aborted).toBe(true);
-  });
-
-  it("is the class behind the herdr-core and Rex scope aliases", () => {
-    expect(HcDisposeScope).toBe(DisposeScope);
-    expect(RexDisposeScope).toBe(DisposeScope);
   });
 });
