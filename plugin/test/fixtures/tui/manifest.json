@@ -5,7 +5,7 @@
     "cols": 120,
     "rows": 40
   },
-  "includePrompts": false,
+  "includePrompts": true,
   "capturedAt": "2026-12-09T01:40:48.066Z",
   "fixtures": [
     {
@@ -79,6 +79,24 @@
       "expectedStatus": "blocked",
       "expectedDialog": false,
       "cliVersion": "1.5.27"
+    },
+    {
+      "agent": "claude",
+      "scenario": "approval-bash",
+      "screenFile": "claude/approval-bash.screen.txt",
+      "metaFile": "claude/approval-bash.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "2.1.341 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "approval-write",
+      "screenFile": "claude/approval-write.screen.txt",
+      "metaFile": "claude/approval-write.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "2.1.341 (Claude Code)"
     }
   ]
 }

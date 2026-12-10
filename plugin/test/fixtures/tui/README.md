@@ -19,19 +19,39 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `
 | `agy` | `1.5.27` | `trust-prompt` | `blocked` | Workspace trust (`> Yes, I trust this folder`, `No, exit`) | Fresh untrusted temp cwd (never confirmed; host config untouched) |
 | `agy` | `1.5.27` | `login-prompt` | `blocked` | Login menu (`> 1. Google OAuth`, `2. Use a Google Cloud project`) | Isolated `HOME` |
 
-## States Requiring `--include-prompts` / Live Model Turns
+## Captured Fixtures (Opt-In `--include-prompts` — Live LLM Calls)
 
-The following states are **intentionally not captured** in default safe mode because triggering them requires authenticated live LLM API calls (spending tokens) or accepting workspace trust against an authenticated profile:
+Captured with `node plugin/scripts/capture-tui-fixtures.mjs --include-prompts --agents claude --scenarios approval-bash,approval-write` on `linux` using `tmux 3.5a` at `120x40`. Each fixture's `.meta.json` records its own CLI and tmux versions (they differ from the safe-mode set above). The agent ran in an isolated, pre-trusted `CLAUDE_CONFIG_DIR` with `--model haiku --permission-mode manual`; host auth was passed in through the environment (`ANTHROPIC_API_KEY`, or a short-lived OAuth access token as `CLAUDE_CODE_OAUTH_TOKEN`), never by copying the host config. The dialog was dismissed with `Esc` right after the capture, so the tool never ran.
+
+| Agent | CLI Version | Scenario | Expected Status | Dialog Parser |
+| --- | --- | --- | --- | --- |
+| `claude` | `2.1.341 (Claude Code)` | `approval-bash` | `blocked` | `Do you want to proceed?` — `❯ 1. Yes` (once), `2. Yes, and always allow access to … from this project` (persistent), `3. Yes, and switch to auto mode · …` (persistent), `4. No` (deny) |
+| `claude` | `2.1.341 (Claude Code)` | `approval-write` | `blocked` | `Do you want to create fixture.txt?` — `❯ 1. Yes` (once), `2. Yes, and switch to accept edits … for this session (shift+tab)` (session), `3. No` (deny) |
+
+`codex/approval-command` (read-only sandbox + `--ask-for-approval on-request`, isolated `CODEX_HOME` seeded with the host `auth.json`) is defined in the script but **not captured yet**: the capture host's Codex ChatGPT login had expired and could not be refreshed, so Codex only showed its sign-in screen. Re-run it after `codex login`:
+
+```bash
+cd plugin
+node scripts/capture-tui-fixtures.mjs --include-prompts --agents codex --scenarios approval-command
+```
+
+Codex rotates its refresh token whenever it refreshes an expired access token. If that happens during a capture, the script writes the refreshed `auth.json` back to the host, but only when the host file is still unchanged since it was copied, so the host login keeps working.
+
+`--scenarios` captures only the named scenarios and merges them into the existing `manifest.json`: other entries and the header of the last full capture stay as they are.
+
+## States Still Requiring Live Model Turns
+
+These states are not captured yet. Triggering them needs authenticated live LLM API calls (spending tokens) or accepting workspace trust against an authenticated profile:
 
 - **Mid-turn `working` screens** (live streaming / Braille spinner / `esc to interrupt` footers during real model generation).
-- **Tool-execution approval prompts for every option set** (e.g., Claude Bash/Edit 3- and 4-option menus with once / session / persistent / deny, Codex command approval with `don't ask again`, Antigravity `Requesting permission for:` / `tab Amend` dialogs, Pi inline `[y/n]` prompts).
+- **Remaining tool-approval option sets** (Codex command approval with `don't ask again`, Antigravity `Requesting permission for:` / `tab Amend` dialogs, Pi inline `[y/n]` prompts).
 - **Authenticated `agy` `idle` screen** (requires an authenticated `agy` profile with an already-trusted workspace).
 
 To capture opt-in interactive LLM-backed screens locally when you have valid auth and explicitly want to spend tokens:
 
 ```bash
 cd plugin
-node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,pi,agy
+node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,pi,agy --scenarios approval-bash,approval-write,approval-command
 ```
 
 ## Checking for Upstream TUI Drift
@@ -53,4 +73,4 @@ npm run test -- test/tui-fixtures.test.ts
 
 ## Privacy & Redaction
 
-`plugin/scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname, email addresses, and API key/token patterns before writing any fixture. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures contain no personal paths, emails, or secret patterns.
+`plugin/scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures contain no personal paths, emails, or secret patterns.

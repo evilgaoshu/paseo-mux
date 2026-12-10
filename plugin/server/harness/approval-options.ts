@@ -30,7 +30,7 @@ const SESSION_QUALIFIER_RE = /\b(?:session|conversation)\b/i;
  * An affirmative option carrying any of these is never `"once"`.
  */
 const GRANT_QUALIFIER_RE =
-  /\b(?:always|don'?t ask|do not ask|never ask|remember|permanent(?:ly)?|auto[- ]?(?:approve|accept|run)|accept edits|bypass|without (?:asking|approval|prompting|confirmation)|all|every|from now on|(?:in|for|from|to|within) this (?:project|folder|directory|workspace|repo(?:sitory)?))\b/i;
+  /\b(?:always|don'?t ask|do not ask|never ask|remember|permanent(?:ly)?|auto[- ]?(?:approve|accept|run|mode)|switch(?:es|ing)? (?:to|into)|accept edits|bypass|without (?:asking|approval|prompting|confirmation)|all|every|from now on|(?:in|for|from|to|within) this (?:project|folder|directory|workspace|repo(?:sitory)?))\b/i;
 /** Trusting something (a folder, a server, a tool) is saved for good. */
 const TRUST_WORD_RE = /\btrust(?:ed|ing|s)?\b/i;
 

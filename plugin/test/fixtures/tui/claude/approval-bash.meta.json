@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "approval-bash",
+  "description": "Opt-in LLM-backed Bash tool approval dialog (isolated CLAUDE_CONFIG_DIR, host auth via env, dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.341 (Claude Code)",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku",
+    "--permission-mode",
+    "manual"
+  ],
+  "capturedAt": "2026-12-10T18:34:34.423Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "8bb8cf3d1c473d363f5573509637dde723ebe1adb8487bd6ca1ca10ab22dc1c3"
+}
