@@ -26,7 +26,7 @@ import {
   type PaneFilter,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { useInstallCompanion, useOverview } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
@@ -42,12 +42,18 @@ const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
  * and filter chips; then one section per backend workspace. A row's tap does the obvious thing and "⋯" holds the rest, so
  * the list itself carries no toggles.
  */
-export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginScreenProps) {
+export function MuxOverviewScreen({ host, theme, layout, navigation, params }: PluginScreenProps) {
   const compact = layout.compact;
   const styles = useStyles(theme, compact);
   const { query, refresh, refreshing } = useOverview();
   const data = query.data;
   const workspaces = data?.workspaces ?? NO_WORKSPACES;
+  const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null);
+  const refreshRemote = remoteHosts.refreshRemote;
+  const refreshAll = useCallback(() => {
+    refresh();
+    refreshRemote();
+  }, [refresh, refreshRemote]);
   const connected = data?.connection.status === "connected";
 
   const [filter, setFilter] = useState<PaneFilter>("all");
@@ -128,7 +134,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
       refreshControl={
         <RefreshControl
           refreshing={refreshing}
-          onRefresh={refresh}
+          onRefresh={refreshAll}
           tintColor={theme.colors.foregroundMuted}
           colors={[theme.colors.accent]}
         />
@@ -137,7 +143,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
       <View style={styles.stackTight}>
         <View style={styles.header}>
           <Text style={[styles.h1, styles.grow]} accessibilityRole="header">Mux</Text>
-          <IconButton glyph={refreshing ? "…" : "↻"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refresh} styles={styles} />
+          <IconButton glyph={refreshing ? "…" : "↻"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
           {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
         </View>
         <Pressable
@@ -157,7 +163,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
           title="Couldn't load Mux"
           styles={styles}
           theme={theme}
-          action={<Button label={refreshing ? "Retrying…" : "Retry"} disabled={refreshing} onPress={refresh} styles={styles} />}
+          action={<Button label={refreshing ? "Retrying…" : "Retry"} disabled={refreshing} onPress={refreshAll} styles={styles} />}
         >
           {errorMessage(query.error)}
         </Banner>
@@ -338,18 +344,19 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
           skewMs={skew}
           multiHost={multiHost}
           canEnablePiInput={canEnablePiInput}
+          remoteHosts={remoteHosts}
           compact={compact}
           theme={theme}
           styles={styles}
           navigation={navigation}
-          onChanged={refresh}
+          onChanged={refreshAll}
           onMore={openPane}
           onNew={openNew}
           onShowTerminals={showTerminals}
         />
       ))}
 
-      <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} theme={theme} styles={styles} navigation={navigation} onChanged={refresh} />
+      <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} remoteHosts={remoteHosts} theme={theme} styles={styles} navigation={navigation} onChanged={refreshAll} />
       <NewSheet
         open={sheet?.kind === "new"}
         initialWorkspaceId={sheet?.kind === "new" ? sheet.workspaceId : null}
@@ -359,7 +366,7 @@ export function MuxOverviewScreen({ theme, layout, navigation, params }: PluginS
         theme={theme}
         styles={styles}
         navigation={navigation}
-        onChanged={refresh}
+        onChanged={refreshAll}
       />
       <BackendsSheet
         open={sheet?.kind === "backends"}

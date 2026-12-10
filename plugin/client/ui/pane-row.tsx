@@ -7,7 +7,7 @@ import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHos
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useOpenAgent, useOpenTerminal, useTick } from "./hooks.js";
+import { useOpenAgent, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
 import { Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
@@ -116,12 +116,13 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
   showRowHost?: boolean;
   canEnablePiInput?: boolean;
+  remoteHosts?: RemoteHostsState | null;
   compact: boolean;
   theme: Theme;
   styles: Styles;
@@ -133,10 +134,16 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const paseo = usePaseo();
   const toast = useToast();
   const label = agentLabel(agent);
-  const { link, open } = useOpenAgent(navigation, onChanged);
+  const remoteMachine = remoteHostOf(agent.terminalId);
+  const remoteStatus = remoteMachine && agent.terminalId.startsWith("hc:") ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
+  const { link, open } = useOpenAgent(navigation, onChanged, remoteHosts);
   const terminal = useOpenTerminal(navigation);
   const linkError = link.error ? `Couldn't open a chat: ${errorMessage(link.error)}` : null;
-  const actions = rowActions(agent, { canNavigate: Boolean(navigation) });
+  const actions = rowActions(agent, {
+    canNavigate: Boolean(navigation),
+    remoteTarget: remoteStatus?.kind === "ready" ? remoteStatus.target : null,
+    currentServerId: remoteHosts?.currentServerId,
+  });
   const primary = primaryRowAction(actions);
   // When attaching fails, Paseo's own Import session lists the agent under the same name.
   const importInstead = useMutation({
@@ -156,7 +163,6 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     if (primary === "openAgent") open(agent, label);
     else if (primary === "openTerminal") openTerminal({ agent, label, workspaceId: item.workspace.id });
   }, [busy, primary, open, agent, label, openTerminal, item.workspace.id]);
-  const remoteMachine = remoteHostOf(agent.terminalId);
   const showEnableInput = !compact && canEnablePiInput && (agent.inputMode === "degraded" || agent.inputReady === false) && isLocalPiAgent(agent);
   const enableInputButton = showEnableInput ? (
     <RowButton
@@ -203,7 +209,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
   const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
   const pressDisabled = !primary || busy;
-  const actionHint = primary === "openAgent" ? (agent.paseoAgentId ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
+  const actionHint = primary === "openAgent" ? (actions.openAgent === "open" ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
   const leading = (
     <>
       <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
@@ -248,7 +254,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
       {linkError || terminal.error || importInstead.error ? (
         <View style={styles.rowNote}>
           {linkError ? <ErrorText error={linkError} styles={styles} /> : null}
-          {link.error && agent.cwd && navigation ? (
+          {link.error && !remoteMachine && agent.cwd && navigation ? (
             <View style={styles.wrap}>
               <Button label="Import it instead" disabled={busy} onPress={() => importInstead.mutate()} styles={styles} />
             </View>

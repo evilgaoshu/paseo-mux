@@ -1,13 +1,48 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState } from "react-native";
-import { usePaseo, useRpc } from "@getpaseo/plugin/client";
+import type { PaseoApi } from "@getpaseo/client";
+import * as pluginClient from "@getpaseo/plugin/client";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { muxChatReadyRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc, muxPaneSeenRpc, type OverviewAgent } from "../../shared/rpc.js";
+import * as reactQuery from "@tanstack/react-query";
+import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
+import { MUX_METADATA_KEY } from "../../shared/contracts.js";
+import {
+  muxChatReadyRpc,
+  muxCompanionRpc,
+  muxFoldersSuggestRpc,
+  muxOverviewRpc,
+  muxPaneSeenRpc,
+  type OverviewAgent,
+  type OverviewWorkspace,
+} from "../../shared/rpc.js";
 import { bindMuxChat, openMuxTerminal, type ResolveHome } from "../actions.js";
-import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS, type CompanionAction } from "../helpers.js";
+import {
+  backendLabel,
+  backendOf,
+  errorMessage,
+  localTerminalIdOnRemote,
+  OVERVIEW_QUERY_KEY,
+  OVERVIEW_REFETCH_MS,
+  OVERVIEW_STALE_MS,
+  remoteBoundIndex,
+  remoteHostOf,
+  remoteMuxProviders,
+  resolveRemoteHost,
+  rowActions,
+  type CompanionAction,
+  type RemoteAgentListEntry,
+  type RemoteAgentSnapshot,
+  type RemoteHostConnectionStatus,
+  type RemoteHostResolution,
+  type RemoteHostSummary,
+  type RemoteHostTargetState,
+  type RowActions,
+} from "../helpers.js";
 import type { Navigation } from "./styles.js";
 import { useViewedAgentIds } from "../viewed-agents.js";
+
+const { usePaseo, useRpc } = pluginClient;
+const { useMutation, useQuery, useQueryClient } = reactQuery;
 
 interface VisibilityDocument {
   visibilityState?: string;
@@ -259,31 +294,864 @@ export function useMarkPaneSeen() {
   );
 }
 
+export type RemoteMachineStatus =
+  | {
+      readonly kind: "ready";
+      readonly serverId: string;
+      readonly hostLabel: string;
+      readonly target: RemoteHostTargetState & { readonly serverId: string };
+    }
+  | {
+      readonly kind: "loading";
+      readonly serverId: string;
+      readonly hostLabel: string;
+    }
+  | {
+      readonly kind: "offline";
+      readonly serverId: string;
+      readonly hostLabel: string;
+      readonly connectionStatus: RemoteHostConnectionStatus;
+    }
+  | {
+      readonly kind: "missing-plugin";
+      readonly serverId: string;
+      readonly hostLabel: string;
+    }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "unmatched" }
+  | {
+      readonly kind: "query-error";
+      readonly serverId: string;
+      readonly hostLabel: string;
+      readonly error: string;
+    };
+
+export interface RemoteHostsState {
+  readonly supported: boolean;
+  readonly currentServerId: string | null;
+  readonly byMachine: ReadonlyMap<string, RemoteMachineStatus>;
+  readonly refreshRemote: (serverId?: string) => void;
+  readonly markMissingPlugin: (serverId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+}
+
+export const REMOTE_HOST_QUERY_KEY_PREFIX = ["mux", "remote-host"] as const;
+export const remoteHostQueryKey = (serverId: string) => ["mux", "remote-host", serverId] as const;
+export const OPTIMISTIC_BIND_TTL_MS = 30_000;
+const REMOTE_HOST_PAGE_LIMIT = 200;
+const REMOTE_HOST_MAX_PAGES = 50;
+
+const EMPTY_STRINGS: readonly string[] = [];
+const EMPTY_HOSTS: readonly RemoteHostSummary[] = [];
+const EMPTY_BY_MACHINE: ReadonlyMap<string, RemoteMachineStatus> = new Map();
+const EMPTY_QUERY_RESULTS: readonly UseQueryResult<RemoteHostProbeData>[] = [];
+const NOOP_READY = async () => undefined;
+
+interface RemoteHostProbeData {
+  readonly muxCapable: boolean;
+  readonly muxProviders: ReadonlySet<string> | undefined;
+  readonly boundAgents: ReadonlyMap<string, string>;
+  readonly inactiveAgentIds: ReadonlySet<string>;
+}
+
+interface OptimisticBindEntry {
+  readonly remoteAgentId: string;
+  readonly recordedAt: number;
+}
+
+function getPaseoClientFn(): ((serverId: string) => PaseoApi) | null {
+  try {
+    const fn = (pluginClient as Record<string, unknown>).getPaseoClient;
+    return typeof fn === "function" ? (fn as (serverId: string) => PaseoApi) : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasUseQueriesFn(): boolean {
+  try {
+    return typeof (reactQuery as Record<string, unknown>).useQueries === "function";
+  } catch {
+    return false;
+  }
+}
+
+function createSafeSdkHostsHook() {
+  return (): { readonly supported: boolean; readonly hosts: readonly RemoteHostSummary[] } => {
+    try {
+      const hostsFn = (pluginClient as Record<string, unknown>).useHosts;
+      const clientFn = (pluginClient as Record<string, unknown>).getPaseoClient;
+      if (typeof hostsFn === "function" && typeof clientFn === "function") {
+        return {
+          supported: true,
+          hosts: (hostsFn as () => readonly RemoteHostSummary[])(),
+        };
+      }
+    } catch {
+      // Older Paseo client or unit-test mock without `useHosts` / `getPaseoClient`.
+    }
+    return { supported: false, hosts: EMPTY_HOSTS };
+  };
+}
+
+function createSafeQueriesHook() {
+  return (
+    queries: readonly UseQueryOptions<RemoteHostProbeData>[],
+  ): readonly UseQueryResult<RemoteHostProbeData>[] => {
+    let fn: unknown;
+    try {
+      fn = (reactQuery as Record<string, unknown>).useQueries;
+    } catch {
+      return EMPTY_QUERY_RESULTS;
+    }
+    if (typeof fn !== "function") return EMPTY_QUERY_RESULTS;
+    return (
+      fn as (opts: {
+        queries: readonly UseQueryOptions<RemoteHostProbeData>[];
+      }) => readonly UseQueryResult<RemoteHostProbeData>[]
+    )({ queries });
+  };
+}
+
+const useSafeSdkHosts = createSafeSdkHostsHook();
+const useSafeQueries = createSafeQueriesHook();
+
+function unwrapRemoteAgentSnapshot(entry: RemoteAgentListEntry): RemoteAgentSnapshot | null {
+  if (typeof entry !== "object" || entry === null) return null;
+  if ("agent" in entry && typeof entry.agent === "object" && entry.agent !== null) {
+    return entry.agent;
+  }
+  return entry as RemoteAgentSnapshot;
+}
+
+function snapshotActivityMs(agent: RemoteAgentSnapshot): number {
+  const updated = agent.updatedAt ? Date.parse(agent.updatedAt) || 0 : 0;
+  const user = agent.lastUserMessageAt ? Date.parse(agent.lastUserMessageAt) || 0 : 0;
+  if (updated > 0 || user > 0) return Math.max(updated, user);
+  return agent.createdAt ? Date.parse(agent.createdAt) || 0 : 0;
+}
+
+function isFrozenMuxMetadata(metadata: RemoteAgentSnapshot["metadata"]): boolean {
+  if (!metadata || typeof metadata !== "object") return false;
+  const mux = metadata[MUX_METADATA_KEY];
+  if (!mux || typeof mux !== "object" || Array.isArray(mux)) return false;
+  return (mux as Record<string, unknown>).outcome === "readonly";
+}
+
+function collectInactiveRemoteAgentIds(entries: readonly RemoteAgentListEntry[]): ReadonlySet<string> {
+  const newestById = new Map<string, { agent: RemoteAgentSnapshot; activityMs: number }>();
+  for (const entry of entries) {
+    const agent = unwrapRemoteAgentSnapshot(entry);
+    if (!agent || typeof agent.id !== "string" || !agent.id) continue;
+    const activityMs = snapshotActivityMs(agent);
+    const prev = newestById.get(agent.id);
+    if (
+      !prev ||
+      activityMs > prev.activityMs ||
+      (activityMs === prev.activityMs && (Boolean(agent.archivedAt) || !prev.agent.archivedAt))
+    ) {
+      newestById.set(agent.id, { agent, activityMs });
+    }
+  }
+  const inactive = new Set<string>();
+  for (const { agent } of newestById.values()) {
+    if (agent.archivedAt || isFrozenMuxMetadata(agent.metadata)) {
+      inactive.add(agent.id);
+    }
+  }
+  return inactive;
+}
+
+async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
+  const getClient = getPaseoClientFn();
+  if (!getClient) {
+    throw new Error("Cross-host Paseo client is unavailable");
+  }
+  const client = getClient(serverId);
+  const providersPromise = (async (): Promise<ReadonlySet<string> | undefined> => {
+    try {
+      const providersApi = (client as { providers?: { listAvailable?: () => Promise<{ providers?: readonly { provider: string; available?: boolean }[] }> } }).providers;
+      const listAvailable = providersApi?.listAvailable;
+      if (typeof listAvailable !== "function") return undefined;
+      const res = await listAvailable.call(providersApi);
+      if (!res || !Array.isArray(res.providers)) return undefined;
+      return remoteMuxProviders(res.providers);
+    } catch {
+      return undefined;
+    }
+  })();
+
+  const entries: RemoteAgentListEntry[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < REMOTE_HOST_MAX_PAGES; page++) {
+    const result = await client.agents.list({
+      page: { limit: REMOTE_HOST_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+    });
+    if (Array.isArray(result.entries)) {
+      entries.push(...(result.entries as unknown as RemoteAgentListEntry[]));
+    }
+    if (!result.pageInfo?.hasMore || !result.pageInfo?.nextCursor) break;
+    cursor = result.pageInfo.nextCursor;
+  }
+
+  const boundAgents = remoteBoundIndex(entries);
+  const inactiveAgentIds = collectInactiveRemoteAgentIds(entries);
+  const muxProviders = await providersPromise;
+  if (muxProviders !== undefined) {
+    return {
+      muxCapable: muxProviders.size > 0,
+      muxProviders,
+      boundAgents,
+      inactiveAgentIds,
+    };
+  }
+  return {
+    muxCapable: true,
+    muxProviders: undefined,
+    boundAgents,
+    inactiveAgentIds,
+  };
+}
+
+export function remoteHostQueryOptions(
+  serverId: string,
+  foreground: boolean,
+): UseQueryOptions<RemoteHostProbeData> {
+  return {
+    queryKey: remoteHostQueryKey(serverId),
+    queryFn: () => probeRemoteHost(serverId),
+    enabled: foreground,
+    retry: OVERVIEW_RETRY_COUNT,
+    retryDelay: overviewRetryDelay,
+    refetchInterval: foreground ? overviewRefetchInterval : false,
+    refetchIntervalInBackground: false,
+    staleTime: OVERVIEW_STALE_MS,
+  };
+}
+
+function collectRemoteHcMachines(workspaces: readonly OverviewWorkspace[]): string[] {
+  const seen = new Set<string>();
+  for (const workspace of workspaces) {
+    for (const tab of workspace.tabs) {
+      for (const agent of tab.agents) {
+        if (!agent.terminalId.startsWith("hc:")) continue;
+        const machine = remoteHostOf(agent.terminalId);
+        if (machine) seen.add(machine);
+      }
+    }
+  }
+  return [...seen];
+}
+
+function mergeOptimisticBinds(
+  base: ReadonlyMap<string, string>,
+  inactiveAgentIds: ReadonlySet<string>,
+  optimistic: ReadonlyMap<string, OptimisticBindEntry> | undefined,
+  nowMs: number,
+): ReadonlyMap<string, string> {
+  if (!optimistic || optimistic.size === 0) return base;
+  let merged: Map<string, string> | null = null;
+  for (const [localTerminalId, entry] of optimistic) {
+    if (nowMs - entry.recordedAt > OPTIMISTIC_BIND_TTL_MS) continue;
+    if (base.has(localTerminalId)) continue;
+    if (inactiveAgentIds.has(entry.remoteAgentId)) continue;
+    if (!merged) merged = new Map(base);
+    merged.set(localTerminalId, entry.remoteAgentId);
+  }
+  return merged ?? base;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameRemoteHostResolution(a: RemoteHostResolution | undefined, b: RemoteHostResolution | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.status !== b.status) return false;
+  if (a.status === "matched" || a.status === "offline") {
+    const bh = (b as typeof a).host;
+    return a.host.serverId === bh.serverId && a.host.label === bh.label && a.host.status === bh.status;
+  }
+  return true;
+}
+
+function sameStringIterableSet(
+  a: ReadonlySet<string> | readonly string[] | undefined,
+  b: ReadonlySet<string> | readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  const setA = a instanceof Set ? a : new Set(a);
+  const setB = b instanceof Set ? b : new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const value of setA) {
+    if (!setB.has(value)) return false;
+  }
+  return true;
+}
+
+function sameStringMap(
+  a: ReadonlyMap<string, string> | undefined,
+  b: ReadonlyMap<string, string> | undefined,
+): boolean {
+  if (a === b) return true;
+  const sizeA = a?.size ?? 0;
+  const sizeB = b?.size ?? 0;
+  if (sizeA !== sizeB) return false;
+  if (a && b) {
+    for (const [key, value] of a) {
+      if (!b.has(key) || b.get(key) !== value) return false;
+    }
+  }
+  return true;
+}
+
+function sameRemoteTarget(
+  a: RemoteHostTargetState & { readonly serverId: string },
+  b: RemoteHostTargetState & { readonly serverId: string },
+): boolean {
+  if (a === b) return true;
+  return (
+    a.serverId === b.serverId &&
+    a.muxCapable === b.muxCapable &&
+    sameStringIterableSet(a.muxProviders, b.muxProviders) &&
+    sameStringMap(a.boundAgents, b.boundAgents)
+  );
+}
+
+function sameRemoteMachineStatus(a: RemoteMachineStatus, b: RemoteMachineStatus): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "ambiguous":
+    case "unmatched":
+      return true;
+    case "loading":
+    case "missing-plugin": {
+      const other = b as typeof a;
+      return a.serverId === other.serverId && a.hostLabel === other.hostLabel;
+    }
+    case "offline": {
+      const other = b as typeof a;
+      return (
+        a.serverId === other.serverId &&
+        a.hostLabel === other.hostLabel &&
+        a.connectionStatus === other.connectionStatus
+      );
+    }
+    case "query-error": {
+      const other = b as typeof a;
+      return a.serverId === other.serverId && a.hostLabel === other.hostLabel && a.error === other.error;
+    }
+    case "ready": {
+      const other = b as typeof a;
+      return (
+        a.serverId === other.serverId &&
+        a.hostLabel === other.hostLabel &&
+        sameRemoteTarget(a.target, other.target)
+      );
+    }
+  }
+}
+
+function stabilizeByMachine(
+  prev: ReadonlyMap<string, RemoteMachineStatus>,
+  next: Map<string, RemoteMachineStatus>,
+): ReadonlyMap<string, RemoteMachineStatus> {
+  if (next.size === 0) {
+    return prev.size === 0 ? prev : EMPTY_BY_MACHINE;
+  }
+  for (const [machine, status] of next) {
+    const prevStatus = prev.get(machine);
+    if (prevStatus && sameRemoteMachineStatus(prevStatus, status)) {
+      next.set(machine, prevStatus);
+    }
+  }
+  if (prev.size !== next.size) return next;
+  const prevIter = prev.entries();
+  for (const [machine, status] of next) {
+    const step = prevIter.next();
+    if (step.done || step.value[0] !== machine || step.value[1] !== status) {
+      return next;
+    }
+  }
+  return prev;
+}
+
+/**
+ * Resolves remote `herdr-core` machines appearing in `workspaces` against configured Paseo hosts (`useHosts`) and probes
+ * each online matched host (`getPaseoClient(serverId)`) in an isolated TanStack Query so one host's failure never blocks
+ * local panes or other remote hosts. Degrades cleanly (`supported: false`) on older Paseo clients without multi-host APIs.
+ */
+export function useRemoteHosts(
+  workspaces: readonly OverviewWorkspace[],
+  currentServerId?: string | null,
+): RemoteHostsState {
+  const normalizedCurrentServerId = currentServerId ?? null;
+  const foreground = useAppForeground();
+  const queryClient = useQueryClient();
+  const { supported: hasHostsSdk, hosts } = useSafeSdkHosts();
+  const supported = hasHostsSdk && hasUseQueriesFn();
+
+  const [missingPluginAt, setMissingPluginAt] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const [optimisticBinds, setOptimisticBinds] = useState<
+    ReadonlyMap<string, ReadonlyMap<string, OptimisticBindEntry>>
+  >(() => new Map());
+  const latestDataUpdatedAtRef = useRef<Map<string, number>>(new Map());
+  const prevMachinesRef = useRef<readonly string[]>(EMPTY_STRINGS);
+  const prevMatchedServerIdsRef = useRef<readonly string[]>(EMPTY_STRINGS);
+  const prevResolutionsRef = useRef<{
+    readonly byMachine: ReadonlyMap<string, RemoteHostResolution>;
+    readonly matchedServerIds: readonly string[];
+  }>({ byMachine: new Map(), matchedServerIds: EMPTY_STRINGS });
+  const prevByMachineRef = useRef<ReadonlyMap<string, RemoteMachineStatus>>(EMPTY_BY_MACHINE);
+
+  const machines = useMemo(() => {
+    const next = collectRemoteHcMachines(workspaces);
+    if (sameStringArray(prevMachinesRef.current, next)) {
+      return prevMachinesRef.current;
+    }
+    prevMachinesRef.current = next;
+    return next;
+  }, [workspaces]);
+
+  const resolutions = useMemo(() => {
+    const byMachine = new Map<string, RemoteHostResolution>();
+    const nextMatchedServerIds: string[] = [];
+    const seenServerIds = new Set<string>();
+    if (supported) {
+      for (const machine of machines) {
+        const resolved = resolveRemoteHost(machine, hosts, normalizedCurrentServerId);
+        byMachine.set(machine, resolved);
+        if (resolved.status === "matched" && !seenServerIds.has(resolved.host.serverId)) {
+          seenServerIds.add(resolved.host.serverId);
+          nextMatchedServerIds.push(resolved.host.serverId);
+        }
+      }
+    }
+    const matchedServerIds = sameStringArray(prevMatchedServerIdsRef.current, nextMatchedServerIds)
+      ? prevMatchedServerIdsRef.current
+      : nextMatchedServerIds;
+    prevMatchedServerIdsRef.current = matchedServerIds;
+
+    const prev = prevResolutionsRef.current;
+    if (prev.matchedServerIds === matchedServerIds && prev.byMachine.size === byMachine.size) {
+      let allSame = true;
+      const prevIter = prev.byMachine.entries();
+      for (const [machine, resolved] of byMachine) {
+        const step = prevIter.next();
+        if (step.done || step.value[0] !== machine || !sameRemoteHostResolution(step.value[1], resolved)) {
+          allSame = false;
+          break;
+        }
+      }
+      if (allSame) return prev;
+    }
+
+    const next = { byMachine, matchedServerIds };
+    prevResolutionsRef.current = next;
+    return next;
+  }, [supported, machines, hosts, normalizedCurrentServerId]);
+
+  const queries = useMemo(
+    () => resolutions.matchedServerIds.map((serverId) => remoteHostQueryOptions(serverId, foreground)),
+    [resolutions.matchedServerIds, foreground],
+  );
+  const queryResults = useSafeQueries(queries);
+
+  const updatedAtByServer = new Map<string, number>();
+  resolutions.matchedServerIds.forEach((serverId, index) => {
+    const result = queryResults[index];
+    if (result && typeof result.dataUpdatedAt === "number") {
+      updatedAtByServer.set(serverId, result.dataUpdatedAt);
+    }
+  });
+  latestDataUpdatedAtRef.current = updatedAtByServer;
+
+  const byMachine = useMemo(() => {
+    const out = new Map<string, RemoteMachineStatus>();
+    if (!supported) {
+      for (const machine of machines) {
+        out.set(machine, { kind: "unmatched" });
+      }
+      const stabilized = stabilizeByMachine(prevByMachineRef.current, out);
+      prevByMachineRef.current = stabilized;
+      return stabilized;
+    }
+
+    const resultByServerId = new Map<string, UseQueryResult<RemoteHostProbeData>>();
+    resolutions.matchedServerIds.forEach((serverId, index) => {
+      const result = queryResults[index];
+      if (result) resultByServerId.set(serverId, result);
+    });
+
+    const statusByServerKey = new Map<string, RemoteMachineStatus>();
+    const nowMs = Date.now();
+
+    for (const machine of machines) {
+      const resolved = resolutions.byMachine.get(machine);
+      if (!resolved || resolved.status === "unmatched") {
+        out.set(machine, { kind: "unmatched" });
+        continue;
+      }
+      if (resolved.status === "ambiguous") {
+        out.set(machine, { kind: "ambiguous" });
+        continue;
+      }
+      if (resolved.status === "offline") {
+        out.set(machine, {
+          kind: "offline",
+          serverId: resolved.host.serverId,
+          hostLabel: resolved.host.label,
+          connectionStatus: resolved.host.status,
+        });
+        continue;
+      }
+
+      if (resolved.status !== "matched") {
+        out.set(machine, { kind: "unmatched" });
+        continue;
+      }
+
+      const { serverId, label: hostLabel } = resolved.host;
+      const cacheKey = `${serverId}\0${hostLabel}`;
+      const cached = statusByServerKey.get(cacheKey);
+      if (cached) {
+        out.set(machine, cached);
+        continue;
+      }
+
+      const result = resultByServerId.get(serverId);
+      const data = result?.data;
+      const markedAt = missingPluginAt.get(serverId);
+      const autoRecovered =
+        markedAt !== undefined &&
+        data !== undefined &&
+        (result?.dataUpdatedAt ?? 0) > markedAt &&
+        data.muxProviders !== undefined &&
+        data.muxProviders.size > 0;
+      const isMarkedMissing = markedAt !== undefined && !autoRecovered;
+
+      let status: RemoteMachineStatus;
+      if (isMarkedMissing) {
+        status = { kind: "missing-plugin", serverId, hostLabel };
+      } else if (Boolean(result?.error) || result?.isError) {
+        status = {
+          kind: "query-error",
+          serverId,
+          hostLabel,
+          error: errorMessage(result?.error),
+        };
+      } else if (data) {
+        if (!data.muxCapable) {
+          status = { kind: "missing-plugin", serverId, hostLabel };
+        } else {
+          const boundAgents = mergeOptimisticBinds(
+            data.boundAgents,
+            data.inactiveAgentIds,
+            optimisticBinds.get(serverId),
+            nowMs,
+          );
+          status = {
+            kind: "ready",
+            serverId,
+            hostLabel,
+            target: {
+              serverId,
+              muxCapable: true,
+              ...(data.muxProviders !== undefined ? { muxProviders: data.muxProviders } : {}),
+              boundAgents,
+            },
+          };
+        }
+      } else {
+        status = { kind: "loading", serverId, hostLabel };
+      }
+
+      statusByServerKey.set(cacheKey, status);
+      out.set(machine, status);
+    }
+
+    const stabilized = stabilizeByMachine(prevByMachineRef.current, out);
+    prevByMachineRef.current = stabilized;
+    return stabilized;
+  }, [supported, machines, resolutions, queryResults, missingPluginAt, optimisticBinds]);
+
+  const refreshRemote = useCallback(
+    (serverId?: string) => {
+      if (serverId !== undefined && !serverId) return;
+      setMissingPluginAt((prev) => {
+        if (prev.size === 0) return prev;
+        if (!serverId) return new Map();
+        if (!prev.has(serverId)) return prev;
+        const next = new Map(prev);
+        next.delete(serverId);
+        return next;
+      });
+      if (!supported) return;
+      const queryKey = serverId ? remoteHostQueryKey(serverId) : REMOTE_HOST_QUERY_KEY_PREFIX;
+      try {
+        void Promise.resolve(queryClient.invalidateQueries({ queryKey })).catch(() => undefined);
+      } catch {
+        // Ignore mock or torn-down QueryClient errors.
+      }
+    },
+    [queryClient, supported],
+  );
+
+  const markMissingPlugin = useCallback((serverId: string) => {
+    if (!serverId) return;
+    const markedAt = latestDataUpdatedAtRef.current.get(serverId) ?? 0;
+    setMissingPluginAt((prev) => {
+      if (prev.get(serverId) === markedAt) return prev;
+      const next = new Map(prev);
+      next.set(serverId, markedAt);
+      return next;
+    });
+  }, []);
+
+  const recordOptimisticBind = useCallback(
+    (serverId: string, localTerminalId: string, remoteAgentId: string) => {
+      if (!serverId || !localTerminalId || !remoteAgentId) return;
+      const nowMs = Date.now();
+      setOptimisticBinds((prev) => {
+        const next = new Map<string, ReadonlyMap<string, OptimisticBindEntry>>();
+        for (const [srv, byTerminal] of prev) {
+          const kept = new Map<string, OptimisticBindEntry>();
+          for (const [termId, entry] of byTerminal) {
+            if (nowMs - entry.recordedAt <= OPTIMISTIC_BIND_TTL_MS) {
+              kept.set(termId, entry);
+            }
+          }
+          if (kept.size > 0) next.set(srv, kept);
+        }
+        const forServer = new Map(next.get(serverId));
+        forServer.set(localTerminalId, { remoteAgentId, recordedAt: nowMs });
+        next.set(serverId, forServer);
+        return next;
+      });
+    },
+    [],
+  );
+
+  return useMemo(
+    () => ({
+      supported,
+      currentServerId: normalizedCurrentServerId,
+      byMachine,
+      refreshRemote,
+      markMissingPlugin,
+      recordOptimisticBind,
+    }),
+    [supported, normalizedCurrentServerId, byMachine, refreshRemote, markMissingPlugin, recordOptimisticBind],
+  );
+}
+
+interface CrossHostBindPlan {
+  readonly serverId: string;
+  readonly localTerminalId: string;
+  readonly localPaneId: string;
+  readonly preVerifiedMuxProviders: boolean;
+}
+
+const MISSING_PROVIDER_CODES = new Set([
+  "provider_not_found",
+  "unknown_provider",
+  "provider_unregistered",
+  "unsupported_provider",
+  "missing_provider",
+]);
+
+function isMissingMuxProviderError(error: unknown, preVerifiedMuxProviders: boolean): boolean {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const rawCode = (error as { code?: unknown }).code;
+    if (typeof rawCode === "string") {
+      const code = rawCode.trim().toLowerCase();
+      if (MISSING_PROVIDER_CODES.has(code)) return true;
+      if (!preVerifiedMuxProviders && code === "provider_unavailable") return true;
+    }
+  }
+  const userMsg =
+    typeof error === "object" &&
+    error !== null &&
+    "userMessage" in error &&
+    typeof (error as { userMessage?: unknown }).userMessage === "string"
+      ? (error as { userMessage: string }).userMessage
+      : "";
+  const text = `${errorMessage(error)} ${userMsg}`;
+  if (/\bunknown provider\b/i.test(text) || /\bno provider\b/i.test(text)) return true;
+  if (
+    /\bprovider\b[^.\n]{0,80}\b(?:not found|not registered|unregistered|unsupported|not installed|does not exist|missing)\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:not found|not registered|unregistered|unsupported|missing)\b[^.\n]{0,40}\bprovider\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (!preVerifiedMuxProviders && /\bprovider\b[^.\n]{0,80}\b(?:is\s+|not\s+)?(?:unavailable|available)\b/i.test(text)) {
+    return /\bunavailable\b|\bnot\s+available\b/i.test(text);
+  }
+  return false;
+}
+
+function resolveCrossHostAction(
+  agent: OverviewAgent,
+  navigation: Navigation,
+  remoteHosts: RemoteHostsState | null | undefined,
+): { actions: RowActions; target: RemoteHostTargetState & { readonly serverId: string } } | null {
+  if (!remoteHosts?.supported || !agent.terminalId.startsWith("hc:")) return null;
+  const machine = remoteHostOf(agent.terminalId);
+  if (!machine) return null;
+  const status = remoteHosts.byMachine.get(machine);
+  if (status?.kind !== "ready") return null;
+  const actions = rowActions(agent, {
+    canNavigate: Boolean(navigation),
+    remoteTarget: status.target,
+    currentServerId: remoteHosts.currentServerId,
+  });
+  return { actions, target: status.target };
+}
+
+function resolveCrossHostBindPlan(
+  agent: OverviewAgent,
+  navigation: Navigation,
+  remoteHosts: RemoteHostsState | null | undefined,
+): CrossHostBindPlan | null {
+  const resolved = resolveCrossHostAction(agent, navigation, remoteHosts);
+  if (!resolved || resolved.actions.openAgent !== "bind" || !resolved.actions.serverId) return null;
+  const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
+  if (!localTerminalId) return null;
+  const localPaneId = localTerminalIdOnRemote(agent.paneId) ?? localTerminalId;
+  return {
+    serverId: resolved.actions.serverId,
+    localTerminalId,
+    localPaneId,
+    preVerifiedMuxProviders: resolved.target.muxProviders !== undefined,
+  };
+}
+
+function openRemoteAgentSafely(navigation: Navigation, agentId: string, serverId: string): void {
+  try {
+    navigation?.openAgent({ agentId, serverId });
+  } catch {
+    // Best-effort cross-host navigation if the host shell declines cross-host switching.
+  }
+}
+
 /**
  * Opens an agent's Paseo chat. An agent with none gets a chat bound to the running process (nothing new is started),
- * which then opens.
+ * which then opens. For a remote `herdr-core` pane matched to an online mux-capable Paseo host, opens or attaches the
+ * chat directly on that remote host (`serverId`) using its restored local `hc:<addr>` ID.
  */
-export function useOpenAgent(navigation: Navigation, onChanged: () => void) {
+export function useOpenAgent(
+  navigation: Navigation,
+  onChanged: () => void,
+  remoteHosts?: RemoteHostsState | null,
+) {
   const paseo = usePaseo();
   const ready = useRpc(muxChatReadyRpc);
   const markPaneSeen = useMarkPaneSeen();
   const link = useMutation({
-    mutationFn: ({ agent, label }: { agent: OverviewAgent; label: string }) => bindMuxChat(paseo, ready, agent, label),
-    onSuccess: (agentId, { agent }) => {
+    mutationFn: async ({
+      agent,
+      label,
+      crossHost,
+    }: {
+      agent: OverviewAgent;
+      label: string;
+      crossHost?: CrossHostBindPlan;
+    }) => {
+      const plan = crossHost ?? resolveCrossHostBindPlan(agent, navigation, remoteHosts);
+      if (!plan) {
+        return bindMuxChat(paseo, ready, agent, label);
+      }
+      const getClient = getPaseoClientFn();
+      if (!getClient) {
+        throw new Error("Cross-host Paseo client is unavailable");
+      }
+      const remoteClient = getClient(plan.serverId);
+      try {
+        return await bindMuxChat(
+          remoteClient,
+          NOOP_READY,
+          { ...agent, terminalId: plan.localTerminalId, paneId: plan.localPaneId },
+          label,
+        );
+      } catch (error) {
+        if (isMissingMuxProviderError(error, plan.preVerifiedMuxProviders)) {
+          remoteHosts?.markMissingPlugin(plan.serverId);
+        }
+        throw error;
+      }
+    },
+    onSuccess: (agentId, { agent, crossHost }) => {
+      const plan = crossHost ?? resolveCrossHostBindPlan(agent, navigation, remoteHosts);
+      if (plan) {
+        remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId);
+        remoteHosts?.refreshRemote(plan.serverId);
+        openRemoteAgentSafely(navigation, agentId, plan.serverId);
+        return;
+      }
       markPaneSeen({ terminalId: agent.terminalId });
       onChanged();
       navigation?.openAgent({ agentId });
     },
   });
   const { mutate, isPending } = link;
-  const open = useCallback((agent: OverviewAgent, label: string) => {
-    if (agent.paseoAgentId) {
-      markPaneSeen({ terminalId: agent.terminalId });
-      navigation?.openAgent({ agentId: agent.paseoAgentId });
-    } else if (!isPending) {
-      mutate({ agent, label });
-    }
-  }, [navigation, isPending, mutate, markPaneSeen]);
+  const open = useCallback(
+    (agent: OverviewAgent, label: string) => {
+      const crossHost = resolveCrossHostAction(agent, navigation, remoteHosts);
+      if (crossHost) {
+        const { actions, target } = crossHost;
+        if (actions.openAgent === "open") {
+          if (actions.serverId && actions.remoteAgentId) {
+            openRemoteAgentSafely(navigation, actions.remoteAgentId, actions.serverId);
+            return;
+          }
+          if (agent.paseoAgentId) {
+            markPaneSeen({ terminalId: agent.terminalId });
+            navigation?.openAgent({ agentId: agent.paseoAgentId });
+          }
+          return;
+        }
+        if (actions.openAgent === "bind" && actions.serverId) {
+          const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
+          if (!localTerminalId || isPending) return;
+          const localPaneId = localTerminalIdOnRemote(agent.paneId) ?? localTerminalId;
+          mutate({
+            agent,
+            label,
+            crossHost: {
+              serverId: actions.serverId,
+              localTerminalId,
+              localPaneId,
+              preVerifiedMuxProviders: target.muxProviders !== undefined,
+            },
+          });
+          return;
+        }
+        return;
+      }
+      if (agent.paseoAgentId) {
+        markPaneSeen({ terminalId: agent.terminalId });
+        navigation?.openAgent({ agentId: agent.paseoAgentId });
+      } else if (!isPending && remoteHostOf(agent.terminalId) === null) {
+        mutate({ agent, label });
+      }
+    },
+    [navigation, remoteHosts, isPending, mutate, markPaneSeen],
+  );
   return { link, open };
 }
 

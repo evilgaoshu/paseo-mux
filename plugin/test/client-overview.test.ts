@@ -1,5 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
+import { paneSections } from "../client/view.js";
 import { overviewAgentSchema, type CompanionStatus, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+
+type TestRemoteMachineStatus =
+  | { readonly kind: "ready"; readonly serverId: string; readonly hostLabel: string; readonly target: RemoteHostTargetState & { readonly serverId: string } }
+  | { readonly kind: "loading"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "offline"; readonly serverId: string; readonly hostLabel: string; readonly connectionStatus: RemoteHostConnectionStatus }
+  | { readonly kind: "missing-plugin"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "unmatched" }
+  | { readonly kind: "query-error"; readonly serverId: string; readonly hostLabel: string; readonly error: string };
+
+interface TestRemoteHostsState {
+  readonly supported: boolean;
+  readonly currentServerId: string | null;
+  readonly byMachine: ReadonlyMap<string, TestRemoteMachineStatus>;
+  readonly refreshRemote: (serverId?: string) => void;
+  readonly markMissingPlugin: (serverId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+}
 
 let mockOverviewState: {
   query: { data?: Record<string, unknown>; error?: unknown; dataUpdatedAt: number };
@@ -8,6 +28,9 @@ let mockOverviewState: {
 };
 
 let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
+let mockRemoteHostsState: TestRemoteHostsState;
+const mockCopyText = vi.fn();
+const useRemoteHostsSpy = vi.fn((_workspaces: unknown, _currentServerId?: string | null) => mockRemoteHostsState);
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
 
@@ -72,8 +95,10 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 const useTickSpy = vi.fn(() => 0);
 
 vi.mock("../client/ui/hooks.js", () => ({
+  useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
   useOverview: () => mockOverviewState,
+  useRemoteHosts: (workspaces: unknown, currentServerId?: string | null) => useRemoteHostsSpy(workspaces, currentServerId),
   useTick: useTickSpy,
 }));
 
@@ -86,14 +111,18 @@ const Badge = () => null;
 const Banner = () => null;
 const Button = () => null;
 const Chip = () => null;
+const HostBadge = () => null;
 const HostIcon = () => null;
 const IconButton = () => null;
+const RowButton = () => null;
+const PaneRow = () => null;
 const WorkspaceSection = () => null;
 const PaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ Badge, Banner, Button, Chip, HostIcon, IconButton }));
+vi.mock("../client/ui/primitives.js", () => ({ Badge, Banner, Button, Chip, HostBadge, HostIcon, IconButton, RowButton }));
+vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
@@ -168,7 +197,7 @@ const theme = {
 async function renderOverview(
   data: Record<string, unknown> | undefined,
   error?: unknown,
-  opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean; compact?: boolean } = {},
+  opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean; compact?: boolean; host?: { id: string; label: string } } = {},
 ) {
   stateCursor = 0;
   effectCursor = 0;
@@ -183,7 +212,12 @@ async function renderOverview(
   const { MuxOverviewScreen } = (await import(modPath)) as {
     MuxOverviewScreen: (props: Record<string, unknown>) => unknown;
   };
-  const tree = MuxOverviewScreen({ theme, layout: { compact: opts.compact ?? false }, navigation: {} });
+  const tree = MuxOverviewScreen({
+    ...("host" in opts ? { host: opts.host } : {}),
+    theme,
+    layout: { compact: opts.compact ?? false },
+    navigation: {},
+  });
   for (const idx of pendingEffects) effectSlots[idx]!.effect();
   return tree;
 }
@@ -192,6 +226,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   resetHooks();
   mockInstallCompanion = { isPending: false, mutate: vi.fn() };
+  mockRemoteHostsState = {
+    supported: false,
+    currentServerId: null,
+    byMachine: new Map(),
+    refreshRemote: vi.fn(),
+    markMissingPlugin: vi.fn(),
+    recordOptimisticBind: vi.fn(),
+  };
 });
 
 describe("MuxOverviewScreen banners", () => {
@@ -364,9 +406,10 @@ describe("MuxOverviewScreen banners", () => {
     const refreshControl = tree.props?.refreshControl as ElementNode | undefined;
     expect(refreshControl?.type).toBe("RefreshControl");
     expect(refreshControl?.props?.refreshing).toBe(true);
-    expect(refreshControl?.props?.onRefresh).toBe(refresh);
+    expect(typeof refreshControl?.props?.onRefresh).toBe("function");
     (refreshControl?.props?.onRefresh as (() => void) | undefined)?.();
     expect(refresh).toHaveBeenCalledOnce();
+    expect(mockRemoteHostsState.refreshRemote).toHaveBeenCalledOnce();
   });
 
   it("renders a cross-platform search clear button when query is non-empty and disables iOS-only clearButtonMode", async () => {
@@ -612,5 +655,183 @@ describe("MuxOverviewScreen banners", () => {
     expect(mockInstallCompanion.mutate).toHaveBeenCalledOnce();
     expect(mockInstallCompanion.mutate).toHaveBeenCalledWith("install");
     expect(collectElements(outdatedTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
+  });
+});
+
+function textContent(node: unknown): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textContent).join("");
+  if (node && typeof node === "object" && "props" in node) {
+    return textContent((node as ElementNode).props?.children);
+  }
+  return "";
+}
+
+describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading", () => {
+  it("passes host.id to useRemoteHosts, forwards remoteHosts to WorkspaceSection and PaneSheet, and refreshes both local and remote state", async () => {
+    const refresh = vi.fn();
+    const refreshRemote = vi.fn();
+    mockRemoteHostsState = {
+      supported: true,
+      currentServerId: "srv_mac",
+      byMachine: new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: { serverId: "srv_homelab", muxCapable: true, boundAgents: new Map() },
+          },
+        ],
+      ]),
+      refreshRemote,
+      markMissingPlugin: vi.fn(),
+      recordOptimisticBind: vi.fn(),
+    };
+    const workspaces = workspaceWith([piAgent("hc:homelab/t1")]);
+    const tree = await renderOverview(
+      {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces,
+      },
+      undefined,
+      { refresh, host: { id: "srv_mac", label: "MacBook Pro" } },
+    );
+
+    expect(useRemoteHostsSpy).toHaveBeenCalledWith(workspaces, "srv_mac");
+    const section = collectElements(tree, (el) => el.type === WorkspaceSection)[0];
+    expect(section?.props?.remoteHosts).toBe(mockRemoteHostsState);
+    const sheet = collectElements(tree, (el) => el.type === PaneSheet)[0];
+    expect(sheet?.props?.remoteHosts).toBe(mockRemoteHostsState);
+
+    const refreshBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.label === "Refresh")[0];
+    (refreshBtn?.props?.onPress as (() => void) | undefined)?.();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refreshRemote).toHaveBeenCalledTimes(1);
+
+    (section?.props?.onChanged as (() => void) | undefined)?.();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(refreshRemote).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides WorkspaceSection setup footer when remote herdr-core host is ready, shows accurate non-setup/setup footers, and keeps Rex unchanged", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const actualMod = (await vi.importActual(wsModPath)) as {
+      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
+    };
+    const RealWorkspaceSection = actualMod.WorkspaceSection;
+    const styles = new Proxy({}, { get: () => ({}) });
+
+    const renderSection = (workspaces: OverviewWorkspace[], remoteHosts?: TestRemoteHostsState | null) => {
+      const section = paneSections(workspaces, "all", "", "all", "all")[0]!;
+      return RealWorkspaceSection.type({
+        section,
+        skewMs: 0,
+        multiHost: false,
+        canEnablePiInput: false,
+        ...(remoteHosts !== undefined ? { remoteHosts } : {}),
+        compact: false,
+        theme,
+        styles,
+        navigation: {},
+        onChanged: vi.fn(),
+        onMore: vi.fn(),
+        onNew: vi.fn(),
+        onShowTerminals: vi.fn(),
+      });
+    };
+
+    const makeHosts = (
+      entries: Array<[string, TestRemoteMachineStatus]>,
+      supported = true,
+    ): TestRemoteHostsState => ({
+      supported,
+      currentServerId: "srv_local",
+      byMachine: new Map(entries),
+      refreshRemote: vi.fn(),
+      markMissingPlugin: vi.fn(),
+      recordOptimisticBind: vi.fn(),
+    });
+
+    const hcWorkspaces = workspaceWith([piAgent("hc:homelab/t1")]);
+
+    // 1. Cross-host ready -> hides setup footnote & Copy setup command button, and forwards remoteHosts to PaneRow.
+    const readyHosts = makeHosts([
+      [
+        "homelab",
+        {
+          kind: "ready",
+          serverId: "srv_homelab",
+          hostLabel: "homelab",
+          target: { serverId: "srv_homelab", muxCapable: true, boundAgents: new Map() },
+        },
+      ],
+    ]);
+    const readyTree = renderSection(hcWorkspaces, readyHosts);
+    expect(collectElements(readyTree, (el) => el.type === PaneRow)[0]?.props?.remoteHosts).toBe(readyHosts);
+    expect(textContent(readyTree)).not.toContain("set up Paseo");
+    expect(collectElements(readyTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    // 2. Offline -> concise offline footnote without Copy setup command button.
+    const offlineTree = renderSection(
+      hcWorkspaces,
+      makeHosts([["homelab", { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab", connectionStatus: "offline" }]]),
+    );
+    expect(textContent(offlineTree)).toContain("Remote host · homelab is offline in Paseo");
+    expect(collectElements(offlineTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    // 3. Ambiguous -> concise ambiguous footnote without Copy setup command button.
+    const ambiguousTree = renderSection(hcWorkspaces, makeHosts([["homelab", { kind: "ambiguous" }]]));
+    expect(textContent(ambiguousTree)).toContain("Remote host · multiple Paseo hosts match homelab");
+    expect(collectElements(ambiguousTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    // 4. Missing plugin -> install paseo-mux footnote WITH Copy setup command button.
+    const missingPluginTree = renderSection(
+      hcWorkspaces,
+      makeHosts([["homelab", { kind: "missing-plugin", serverId: "srv_homelab", hostLabel: "homelab" }]]),
+    );
+    expect(textContent(missingPluginTree)).toContain("Remote host · install paseo-mux on homelab to attach chats");
+    expect(collectElements(missingPluginTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
+
+    // 5. Multi-machine herdr-core workspace filters out ready host and only mentions unmatched host.
+    const mixedRemoteWs = workspaceWith([piAgent("hc:homelab/t1"), piAgent("hc:sgcc/t2")]);
+    const mixedTree = renderSection(
+      mixedRemoteWs,
+      makeHosts([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: { serverId: "srv_homelab", muxCapable: true, boundAgents: new Map() },
+          },
+        ],
+        ["sgcc", { kind: "unmatched" }],
+      ]),
+    );
+    expect(textContent(mixedTree)).toContain("Remote host · set up Paseo on sgcc to attach chats");
+    expect(textContent(mixedTree)).not.toContain("set up Paseo on homelab");
+    expect(collectElements(mixedTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
+
+    // 6. Rex workspace keeps existing setup footnote even when remoteHosts has a ready entry.
+    const rexWorkspaces: OverviewWorkspace[] = [
+      {
+        workspaceId: "rex:homelab/session:s-1",
+        backend: "rex",
+        number: 1,
+        label: "rex-main",
+        focused: true,
+        cwd: "/repo",
+        status: "idle",
+        tabs: [{ tabId: "rex:homelab/window:w-1", number: 1, label: "w1", focused: true, status: "idle", agents: [piAgent("rex:homelab/block:b-1")] }],
+      },
+    ];
+    const rexTree = renderSection(rexWorkspaces, readyHosts);
+    expect(textContent(rexTree)).toContain("Remote host · set up Paseo on homelab to attach chats");
+    expect(collectElements(rexTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
   });
 });

@@ -1,5 +1,18 @@
 import { cleanTitle } from "../shared/labels.js";
-import { remoteHostOf } from "../shared/remote.js";
+import {
+  localTerminalIdOnRemote,
+  matchRemoteHost,
+  remoteBoundIndex,
+  remoteHostOf,
+  remoteMuxProviders,
+  resolveRemoteHost,
+  type RemoteAgentListEntry,
+  type RemoteAgentSnapshot,
+  type RemoteHostConnectionStatus,
+  type RemoteHostResolution,
+  type RemoteHostSummary,
+  type RemoteProviderEntry,
+} from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, OverviewAgent, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
@@ -231,7 +244,20 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 /** Command that sets up Paseo and the paseo-mux plugin on another machine, so its own daemon can serve its panes. */
 export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
 
-export { remoteHostOf };
+export {
+  localTerminalIdOnRemote,
+  matchRemoteHost,
+  remoteBoundIndex,
+  remoteHostOf,
+  remoteMuxProviders,
+  resolveRemoteHost,
+  type RemoteAgentListEntry,
+  type RemoteAgentSnapshot,
+  type RemoteHostConnectionStatus,
+  type RemoteHostResolution,
+  type RemoteHostSummary,
+  type RemoteProviderEntry,
+};
 
 /**
  * Why the New sheet can't start an agent in `workspace`, or null when it can. A remote workspace's folder is on another
@@ -248,30 +274,154 @@ export function agentBlockedReason(workspace: { cwd: string | null; remoteMachin
   return null;
 }
 
+/** Mux capability and bound-chat index probed from an online remote Paseo host. */
+export interface RemoteHostTargetState {
+  /** Whether `paseo-mux` is installed on the target host. Derived from `muxProviders` when omitted. */
+  readonly muxCapable?: boolean;
+  /** Optional set or list of `mux-*` provider IDs registered on the target host (from `remoteMuxProviders`). */
+  readonly muxProviders?: ReadonlySet<string> | readonly string[];
+  /** `localTerminalId -> remoteAgentId` lookup on the target host (from `remoteBoundIndex`). */
+  readonly boundAgents?: ReadonlyMap<string, string>;
+}
+
+export interface RowActionsOptions {
+  readonly canNavigate: boolean;
+  /** Configured Paseo hosts (from `useHosts()`). */
+  readonly hosts?: readonly RemoteHostSummary[];
+  /** Current host's `serverId` (`props.host.id`), excluded from remote host matching. */
+  readonly currentServerId?: string | null;
+  /** Per-host mux capability and bound-chat lookup keyed by target `serverId`. */
+  readonly remoteTargets?: ReadonlyMap<string, RemoteHostTargetState> | Readonly<Record<string, RemoteHostTargetState>>;
+  /** Optional pre-resolved target host state for this row's remote machine. */
+  readonly remoteTarget?: (RemoteHostTargetState & { readonly serverId: string }) | null;
+}
+
 /** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
 export interface RowActions {
   /**
-   * Open the pane's Paseo chat (or bind one); never offered for a pane with no agent. A remote `herdr-core` pane only opens a
-   * chat it already has: binding runs in the agent's folder, which is on the other machine.
+   * Open the pane's Paseo chat (or bind one); never offered for a pane with no agent.
+   * For a remote `herdr-core` pane, offered when a chat is already bound or when `<machine>` matches an online,
+   * mux-capable Paseo host (`serverId`).
    */
   openAgent: "open" | "bind" | null;
   /** Open the pane as a Paseo terminal. Agent panes call it "Open in terminal"; plain panes "Open existing terminal". */
   openTerminal: boolean;
   /** Restart the agent in place; never offered for a remote `herdr-core` pane (its process is on the other machine). */
   restart: boolean;
+  /** Target Paseo host `serverId` when `openAgent` targets a matched remote `herdr-core` host; omitted otherwise. */
+  serverId?: string;
+  /** Bound Paseo chat `agentId` on `serverId` when `openAgent === "open"` targets a remote host (`null` when `"bind"`); omitted otherwise. */
+  remoteAgentId?: string | null;
+}
+
+function lookupRemoteTargetState(
+  remoteTargets: RowActionsOptions["remoteTargets"],
+  serverId: string,
+): RemoteHostTargetState | undefined {
+  if (!remoteTargets) return undefined;
+  if (remoteTargets instanceof Map || typeof (remoteTargets as ReadonlyMap<string, RemoteHostTargetState>).get === "function") {
+    return (remoteTargets as ReadonlyMap<string, RemoteHostTargetState>).get(serverId);
+  }
+  const record = remoteTargets as Readonly<Record<string, RemoteHostTargetState>>;
+  return Object.hasOwn(record, serverId) ? record[serverId] : undefined;
+}
+
+function hasMuxPluginOnTarget(state: RemoteHostTargetState | undefined): boolean {
+  if (!state || state.muxCapable === false) return false;
+  if (state.muxProviders !== undefined) {
+    for (const provider of state.muxProviders) {
+      if (typeof provider === "string" && provider.startsWith("mux-")) return true;
+    }
+    return false;
+  }
+  return state.muxCapable === true;
+}
+
+function targetSupportsProvider(state: RemoteHostTargetState, provider: string): boolean {
+  if (!hasMuxPluginOnTarget(state)) return false;
+  if (state.muxProviders === undefined) return true;
+  if (!provider.startsWith("mux-")) return false;
+  for (const candidate of state.muxProviders) {
+    if (candidate === provider) return true;
+  }
+  return false;
 }
 
 export function rowActions(
-  agent: { terminalId?: string; plain: boolean; paseoAgentId: string | null; provider: string | null; cwd: string | null; attach: unknown; canRestart: boolean },
-  opts: { canNavigate: boolean },
+  agent: {
+    terminalId?: string;
+    paneId?: string;
+    plain: boolean;
+    paseoAgentId: string | null;
+    provider: string | null;
+    cwd: string | null;
+    attach: unknown;
+    canRestart: boolean;
+  },
+  opts: RowActionsOptions,
 ): RowActions {
   const { canNavigate } = opts;
-  const remote = agent.terminalId ? remoteHostOf(agent.terminalId) !== null : false;
+  const machine = agent.terminalId ? remoteHostOf(agent.terminalId) : null;
+  const remote = machine !== null;
   const hasCwd = Boolean(agent.cwd);
+  const openTerminal = Boolean(canNavigate && agent.attach && (hasCwd || remote));
+  const restart = remote ? false : agent.canRestart;
+
+  if (!canNavigate) {
+    return { openAgent: null, openTerminal, restart };
+  }
+
+  if (remote && agent.terminalId?.startsWith("hc:") && machine) {
+    const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
+    const paneIdValid =
+      agent.paneId === undefined ||
+      (!agent.paneId.startsWith("hc:") && remoteHostOf(agent.paneId) === null) ||
+      (remoteHostOf(agent.paneId) === machine && localTerminalIdOnRemote(agent.paneId) !== null);
+
+    let resolvedTarget: (RemoteHostTargetState & { readonly serverId: string }) | null = null;
+    if (opts.remoteTarget) {
+      if (!opts.currentServerId || opts.remoteTarget.serverId !== opts.currentServerId) {
+        resolvedTarget = opts.remoteTarget;
+      }
+    } else if (opts.hosts) {
+      const host = matchRemoteHost(machine, opts.hosts, opts.currentServerId);
+      if (host) {
+        const state = lookupRemoteTargetState(opts.remoteTargets, host.serverId);
+        if (state) resolvedTarget = { ...state, serverId: host.serverId };
+      }
+    }
+
+    if (localTerminalId && paneIdValid && resolvedTarget && hasMuxPluginOnTarget(resolvedTarget)) {
+      const remoteAgentId = resolvedTarget.boundAgents?.get(localTerminalId) ?? null;
+      if (remoteAgentId) {
+        return {
+          openAgent: "open",
+          openTerminal,
+          restart,
+          serverId: resolvedTarget.serverId,
+          remoteAgentId,
+        };
+      }
+      if (agent.paseoAgentId) {
+        return { openAgent: "open", openTerminal, restart };
+      }
+      if (!agent.plain && agent.provider && hasCwd && targetSupportsProvider(resolvedTarget, agent.provider)) {
+        return {
+          openAgent: "bind",
+          openTerminal,
+          restart,
+          serverId: resolvedTarget.serverId,
+          remoteAgentId: null,
+        };
+      }
+      return { openAgent: null, openTerminal, restart };
+    }
+  }
+
   return {
-    openAgent: !canNavigate ? null : agent.paseoAgentId ? "open" : !remote && !agent.plain && agent.provider && hasCwd ? "bind" : null,
-    openTerminal: Boolean(canNavigate && agent.attach && (hasCwd || remote)),
-    restart: remote ? false : agent.canRestart,
+    openAgent: agent.paseoAgentId ? "open" : !remote && !agent.plain && agent.provider && hasCwd ? "bind" : null,
+    openTerminal,
+    restart,
   };
 }
 
