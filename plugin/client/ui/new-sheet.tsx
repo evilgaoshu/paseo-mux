@@ -80,6 +80,9 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const [localError, setLocalError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const submittedCompletionRef = useRef<string | null>(null);
+  // The call-level success callback below closes over the props of the render that submitted; read the latest ones instead.
+  const latestRef = useRef({ onClose, navigation, toast });
+  latestRef.current = { onClose, navigation, toast };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -145,13 +148,14 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
       // observer unmounts, and mountedRef guards against any custom harness invoking it after unmount.
       onSuccess: (result) => {
         if (!mountedRef.current) return;
-        onClose();
-        if (result.agentId !== null) navigation?.openAgent({ agentId: result.agentId });
-        else if (result.note === null) navigation?.openWorkspace({ workspaceId: result.workspaceId });
-        else toast.show(result.note, { variant: "info" });
+        const { onClose: close, navigation: nav, toast: notify } = latestRef.current;
+        close();
+        if (result.agentId !== null) nav?.openAgent({ agentId: result.agentId });
+        else if (result.note === null) nav?.openWorkspace({ workspaceId: result.workspaceId });
+        else notify.show(result.note, { variant: "info" });
       },
     });
-  }, [starting, navigation, agentBlocked, where.kind, folder, completionMessage, mutate, onClose, toast]);
+  }, [starting, navigation, agentBlocked, where.kind, folder, completionMessage, mutate]);
 
   const pickFolder = useCallback((next: string) => {
     setFolder(next);

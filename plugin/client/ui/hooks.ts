@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
@@ -7,6 +7,7 @@ import { muxChatReadyRpc, muxFoldersSuggestRpc, muxOverviewRpc, muxCompanionRpc,
 import { bindMuxChat, openMuxTerminal, type ResolveHome } from "../actions.js";
 import { backendLabel, backendOf, errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS, type CompanionAction } from "../helpers.js";
 import type { Navigation } from "./styles.js";
+import { useViewedAgentIds } from "../viewed-agents.js";
 
 interface VisibilityDocument {
   visibilityState?: string;
@@ -161,9 +162,16 @@ export function overviewQueryOptions(foreground: boolean) {
 export function useOverview() {
   const fetchOverview = useRpc(muxOverviewRpc);
   const foreground = useAppForeground();
+  const viewed = useViewedAgentIds();
+  // A new `select` per change of the viewed set makes TanStack re-run it on the cached data; the same set keeps it memoized.
+  const select = useMemo(
+    () => (data: Awaited<ReturnType<typeof fetchOverview>>) => maskViewedAgents(data, viewed),
+    [viewed],
+  );
   const query = useQuery({
     ...overviewQueryOptions(foreground),
     queryFn: () => fetchOverview({}),
+    select,
   });
   const [manual, setManual] = useState(false);
   const mounted = useRef(true);
@@ -222,6 +230,13 @@ export function clearFinishedUnseenInOverview<T extends OverviewCache | undefine
     return { ...workspace, tabs };
   });
   return changed ? ({ ...data, workspaces } as T) : data;
+}
+
+/** Hides `finishedUnseen` for every agent in `viewed` (chats open and focused on this client); returns `data` itself when nothing changes. */
+export function maskViewedAgents<T extends OverviewCache | undefined>(data: T, viewed: ReadonlySet<string>): T {
+  let out = data;
+  for (const agentId of viewed) out = clearFinishedUnseenInOverview(out, { agentId });
+  return out;
 }
 
 /** Optimistically clears `finishedUnseen` in the overview cache and notifies the daemon (best-effort for older daemons). */
