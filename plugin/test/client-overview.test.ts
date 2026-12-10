@@ -669,7 +669,7 @@ function textContent(node: unknown): string {
 }
 
 describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading", () => {
-  it("passes host.id to useRemoteHosts, forwards remoteHosts to WorkspaceSection and PaneSheet, and refreshes both local and remote state", async () => {
+  it("passes host.id to useRemoteHosts, forwards remoteHosts to WorkspaceSection and PaneSheet, and refreshes remote state only on an explicit refresh", async () => {
     const refresh = vi.fn();
     const refreshRemote = vi.fn();
     mockRemoteHostsState = {
@@ -713,9 +713,11 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(refreshRemote).toHaveBeenCalledTimes(1);
 
+    // A row action refreshes only the local overview; remote hosts are re-probed by the refresh button (above) or by a
+    // cross-host bind for its own host.
     (section?.props?.onChanged as (() => void) | undefined)?.();
     expect(refresh).toHaveBeenCalledTimes(2);
-    expect(refreshRemote).toHaveBeenCalledTimes(2);
+    expect(refreshRemote).toHaveBeenCalledTimes(1);
   });
 
   it("hides WorkspaceSection setup footer when remote herdr-core host is ready, shows accurate non-setup/setup footers, and keeps Rex unchanged", async () => {
