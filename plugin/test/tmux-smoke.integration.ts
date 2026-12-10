@@ -14,6 +14,7 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 
@@ -186,10 +187,26 @@ describe("TmuxClient real tmux integration smoke", () => {
   }, 20_000);
 
   it("guards prompt delivery against drafts, dim placeholders, lexical hazards, popups, and /cost against real tmux", async () => {
+    // The split path re-checks `agent.get` before writing, so the fake TUI must be detected as Claude Code: match the
+    // node process running it (tmux's `pane_current_command` fallback reports only `node`).
+    const fakeClaudeProbes = createAgentProbeTable([
+      {
+        kind: "claude",
+        isProcess: (proc) =>
+          proc.foreground_processes.some(
+            (p) =>
+              p.pid === proc.foreground_process_group_id &&
+              [p.name, p.argv0 ?? "", p.cmdline ?? ""].some(
+                (value) => value.includes("fake-claude-tui.mjs") || /(?:^|\/)node$/.test(value),
+              ),
+          ),
+      },
+    ]);
     const client = createTmuxClient({
       hookStore: { stateDir: join(smokeRoot, "hooks-guards"), home: smokeRoot, env: {} },
       observerPollMs: 100,
       promptEnterDelayMs: 50,
+      probes: fakeClaudeProbes,
     });
 
     const fakeTuiPath = join(workDir, "fake-claude-tui.mjs");
