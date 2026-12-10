@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { connectivityTargetLabel } from "../server/backend/attach.js";
 import { createCompositeBackend, type PaneBackendClient } from "../server/backend/composite.js";
 import { mergeSubscriptions } from "../server/backend/observer.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -8,7 +9,6 @@ import type { BackendSubscription, SubscriptionEventEnvelope } from "../server/b
 import { bindingOf } from "../server/binding.js";
 import {
   MuxHarnessSession,
-  connectivityTargetLabel,
   summarizeDisconnectReason,
   type SessionDeps,
 } from "../server/session.js";
@@ -121,6 +121,8 @@ describe("connectivity notice formatting", () => {
     expect(connectivityTargetLabel("hc:jpcc/t9")).toBe("herdr-core (jpcc)");
     expect(connectivityTargetLabel("rex:block:abc123")).toBe("Rex");
     expect(connectivityTargetLabel("rex:yue@100.112.26.64/block:abc123")).toBe("Rex (yue@100.112.26.64)");
+    // A malformed id names no host rather than echoing whatever precedes the slash.
+    expect(connectivityTargetLabel("rex:bad host/block:abc123")).toBe("Rex");
     expect(connectivityTargetLabel("tmux:%0")).toBe("tmux");
     expect(connectivityTargetLabel("terminal")).toBe("terminal backend");
   });
