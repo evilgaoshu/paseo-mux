@@ -3,12 +3,28 @@ import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
+import { LruCache } from "../../lru.js";
 import type { HarnessHostContext } from "../types.js";
 
 const SAFE_CODEX_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
 const YEAR_DIR = /^\d{4}$/;
 const TWO_DIGIT_DIR = /^\d{2}$/;
 const MAX_SCANNED_DIRS = 400;
+/** Bound on remembered `(CODEX_HOME, session id) -> rollout path` hits; one entry per recently resolved session. */
+export const MAX_CACHED_ROLLOUT_PATHS = 256;
+
+/**
+ * Last full-scan hit per `(CODEX_HOME, session id)`. Only spares the up-to-400-directory walk: every hit is re-verified
+ * as a regular file with `lstat` (no symlinks) before use, and a missing or replaced path falls back to the full scan.
+ * Codex appends a resumed session to its existing rollout and an archived one moves (so its old path disappears), so a
+ * still-present cached rollout is the file the scan would return.
+ */
+const rolloutPathCache = new LruCache<string, string>(MAX_CACHED_ROLLOUT_PATHS);
+
+/** Tests: forget remembered rollout paths. */
+export function clearCodexRolloutPathCache(): void {
+  rolloutPathCache.clear();
+}
 
 export type CodexPathContext = Partial<HarnessHostContext> & {
   cwd?: string;
@@ -105,6 +121,19 @@ export async function findCodexRolloutFile(
   if (!isSafeCodexSessionId(sessionId)) return null;
 
   const base = codexHome(ctx);
+  const cacheKey = `${base}\0${sessionId}`;
+  const cached = rolloutPathCache.get(cacheKey);
+  if (cached) {
+    if (await isRegularFile(cached)) return cached;
+    rolloutPathCache.delete(cacheKey);
+  }
+  effectiveSignal?.throwIfAborted();
+  const found = await scanCodexRolloutFile(base, sessionId, effectiveSignal);
+  if (found) rolloutPathCache.set(cacheKey, found);
+  return found;
+}
+
+async function scanCodexRolloutFile(base: string, sessionId: string, effectiveSignal?: AbortSignal): Promise<string | null> {
   const sessionsRoot = join(base, "sessions");
   const topEntries = await safeReaddir(sessionsRoot);
   effectiveSignal?.throwIfAborted();
