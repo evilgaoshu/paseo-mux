@@ -691,6 +691,42 @@ describe("rowActions with cross-host herdr-core targets", () => {
     ).toEqual({ openAgent: null, openTerminal: false, restart: false });
   });
 
+  it("waits instead of falling back to Open terminal while the remote target host is still loading (#109)", () => {
+    const loading = { canNavigate: true, currentServerId: "srv_A", remoteTarget: null, remoteLoading: true };
+
+    // Bindable and plain remote panes: no chat known yet, so the row waits rather than opening the terminal.
+    const unbound = rowActions(makePane(), loading);
+    expect(unbound).toEqual({ openAgent: null, openTerminal: true, restart: false, remoteLoading: true });
+    expect(primaryRowAction(unbound)).toBe("remoteLoading");
+    const plain = rowActions(makePane({ plain: true, kind: null, harness: null, provider: null }), loading);
+    expect(primaryRowAction(plain)).toBe("remoteLoading");
+    // Even without an attach command the row waits: a chat may still turn up once the host loads.
+    expect(primaryRowAction(rowActions(makePane({ attach: null }), loading))).toBe("remoteLoading");
+
+    // A pane that already has a chat on this host still opens it.
+    expect(rowActions(makePane({ paseoAgentId: "local-chat" }), loading)).toEqual({ openAgent: "open", openTerminal: true, restart: false });
+
+    // Once the host is resolved, its target wins over a stale loading flag.
+    const ready = rowActions(makePane(), {
+      ...loading,
+      remoteTarget: { serverId: "srv_B", muxCapable: true, boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") },
+    });
+    expect(ready).toEqual({ openAgent: "open", openTerminal: true, restart: false, serverId: "srv_B", remoteAgentId: "remote-chat" });
+    const readyNoPlugin = rowActions(makePane(), { ...loading, remoteTarget: { serverId: "srv_B", muxCapable: false } });
+    expect(primaryRowAction(readyNoPlugin)).toBe("openTerminal");
+
+    // IDs that can't map to the target host never get a chat there, so they keep the terminal fallback.
+    expect(primaryRowAction(rowActions(makePane({ terminalId: "hc:homelab/..bad", paneId: "hc:homelab/..bad" }), loading))).toBe("openTerminal");
+    expect(primaryRowAction(rowActions(makePane({ terminalId: "hc:homelab/t3", paneId: "hc:sgcc/t3" }), loading))).toBe("openTerminal");
+
+    // Local, Rex and no-navigation rows are unaffected.
+    expect(rowActions(makePane({ terminalId: "hc:t3", paneId: "hc:t3" }), loading)).toEqual({ openAgent: "bind", openTerminal: true, restart: false });
+    const rex = makePane({ backend: "rex", terminalId: "rex:homelab/block:b-1", paneId: "rex:homelab/block:b-1" });
+    expect(primaryRowAction(rowActions(rex, loading))).toBe("openTerminal");
+    expect(rowActions(makePane(), { ...loading, canNavigate: false })).toEqual({ openAgent: null, openTerminal: false, restart: false });
+    expect(primaryRowAction(rowActions(makePane(), { ...loading, canNavigate: false }))).toBeNull();
+  });
+
   it("type-checks directly against @getpaseo/plugin@0.20.0 PluginHostSummary and getPaseoClient types", () => {
     type SdkClient = ReturnType<typeof getPaseoClient>;
     type SdkEntries = Awaited<ReturnType<SdkClient["agents"]["list"]>>["entries"];
