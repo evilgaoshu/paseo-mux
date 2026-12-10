@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { raceAbort as raceAbortWith } from "../backend/async.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 
 const execFileAsync = promisify(execFile);
@@ -53,41 +54,13 @@ export function createTmuxExec({
   };
 }
 
-export function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    timer.unref?.();
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}
-
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || (error as NodeJS.ErrnoException).code === "ABORT_ERR");
 }
 
+/** The shared `raceAbort` with tmux's abort message. */
 export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new BackendError("aborted", "tmux request aborted"));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new BackendError("aborted", "tmux request aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
+  return raceAbortWith(promise, signal, "tmux request aborted");
 }
 
 export function isNoServerError(error: unknown): boolean {

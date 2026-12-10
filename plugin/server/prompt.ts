@@ -3,6 +3,7 @@ import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/prov
 import { remoteHostOf } from "../shared/remote.js";
 import type { PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
 export type { PromptErrorCode } from "./harness/types.js";
+import { sleep } from "./backend/async.js";
 import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
@@ -53,19 +54,6 @@ function shouldCachePromptResult(result: PromptResult): boolean {
 
 function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
   return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
-  });
 }
 
 export interface PromptExpectation {
@@ -496,7 +484,7 @@ export class PromptController {
               { signal: session.signal },
             );
             pastedCount += 1;
-            await sleepAbortable(settleMs, session.signal);
+            await sleep(settleMs, session.signal);
           } catch (error) {
             pasteError = error;
             break;
