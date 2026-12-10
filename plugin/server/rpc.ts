@@ -1115,6 +1115,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
                 })(),
                 inputMode: inputReady.get(agent.terminal_id) ?? null,
                 canRestart: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
+                sessionRef: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null ? sessionRefOf(agent) : null,
                 paneNumber: paneNumber.get(agent.pane_id) ?? null,
                 paneLabel: paneLabel.get(agent.pane_id) ?? null,
                 plain,
