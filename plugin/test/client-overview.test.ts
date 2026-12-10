@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
 import { paneSections } from "../client/view.js";
 import { overviewAgentSchema, type CompanionStatus, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+import { boundChats } from "./remote-fixtures.js";
 
 type TestRemoteMachineStatus =
   | { readonly kind: "ready"; readonly serverId: string; readonly hostLabel: string; readonly target: RemoteHostTargetState & { readonly serverId: string } }
@@ -18,7 +19,7 @@ interface TestRemoteHostsState {
   readonly byMachine: ReadonlyMap<string, TestRemoteMachineStatus>;
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
-  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
 }
 
 let mockOverviewState: {
@@ -681,7 +682,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
             kind: "ready",
             serverId: "srv_homelab",
             hostLabel: "homelab",
-            target: { serverId: "srv_homelab", muxCapable: true, boundAgents: new Map() },
+            target: { serverId: "srv_homelab", muxCapable: true, boundAgents: boundChats([]) },
           },
         ],
       ]),
@@ -766,7 +767,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
           kind: "ready",
           serverId: "srv_homelab",
           hostLabel: "homelab",
-          target: { serverId: "srv_homelab", muxCapable: true, boundAgents: new Map() },
+          target: { serverId: "srv_homelab", muxCapable: true, boundAgents: boundChats([]) },
         },
       ],
     ]);
@@ -782,6 +783,15 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     );
     expect(textContent(offlineTree)).toContain("Remote host · homelab is offline in Paseo");
     expect(collectElements(offlineTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    // 2b. Two machines resolving to the same offline Paseo host name that host once.
+    const sameHostOffline = { kind: "offline", serverId: "srv_homelab", hostLabel: "Homelab", connectionStatus: "offline" } as const;
+    const dedupeTree = renderSection(
+      workspaceWith([piAgent("hc:homelab/t1"), piAgent("hc:homelab2/t2")]),
+      makeHosts([["homelab", sameHostOffline], ["homelab2", sameHostOffline]]),
+    );
+    expect(textContent(dedupeTree)).toContain("Homelab is offline in Paseo");
+    expect(textContent(dedupeTree)).not.toContain("Homelab, Homelab");
 
     // 3. Ambiguous -> concise ambiguous footnote without Copy setup command button.
     const ambiguousTree = renderSection(hcWorkspaces, makeHosts([["homelab", { kind: "ambiguous" }]]));
@@ -807,7 +817,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
             kind: "ready",
             serverId: "srv_homelab",
             hostLabel: "homelab",
-            target: { serverId: "srv_homelab", muxCapable: true, boundAgents: new Map() },
+            target: { serverId: "srv_homelab", muxCapable: true, boundAgents: boundChats([]) },
           },
         ],
         ["sgcc", { kind: "unmatched" }],

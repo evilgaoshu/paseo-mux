@@ -144,6 +144,12 @@ export const overviewAgentSchema = z.object({
   }).nullable().default(null),
   /** True when the agent finished a turn while the user was not viewing this pane or its chat. */
   finishedUnseen: z.boolean().default(false),
+  /**
+   * Remote panes only: the native session the backend reports for the pane's agent, so the screen can tell a remote
+   * chat bound to this conversation from one left over from an earlier one. Null for local panes, plain panes, and
+   * when the backend didn't say.
+   */
+  sessionRef: z.object({ kind: z.string(), value: z.string() }).nullable().default(null),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 
