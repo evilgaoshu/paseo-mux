@@ -13,15 +13,35 @@ import {
   RpcTransportError,
 } from "./transport.js";
 import type { HcTerminal } from "./parse.js";
-import { HerdrCoreClientCore } from "./core.js";
+import type { HcDisposeScope } from "./core.js";
 
 /** Persistent UDS JSON-RPC connection and framed bracketed paste of `HerdrCoreClient`. */
-export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
+export class HerdrCoreRpc {
+  private readonly socketPath: string;
+  private readonly maxBufferBytes: number;
+  private readonly scope: HcDisposeScope;
+  private rpcConn: PersistentRpcConn | null = null;
+
+  constructor(deps: { socketPath: string; maxBufferBytes: number; scope: HcDisposeScope }) {
+    this.socketPath = deps.socketPath;
+    this.maxBufferBytes = deps.maxBufferBytes;
+    this.scope = deps.scope;
+  }
+
+  /** Fails every in-flight request and drops the persistent socket (client dispose). */
+  closeConnection(error: unknown): void {
+    if (this.rpcConn) {
+      const conn = this.rpcConn;
+      this.rpcConn = null;
+      conn.failAll(error);
+    }
+  }
+
   /**
    * Deliver a standalone bracketed paste (`\x1b[200~...\x1b[201~`) without pressing Enter via
    * `herdr-core`'s framed `terminal.attach` channel.
    */
-  protected async sendFramedBracketedPaste(
+  async sendFramedBracketedPaste(
     addr: string,
     text: string,
     timeoutMs: number,
@@ -37,13 +57,13 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
    * (`resumed: true` so existing viewer size is untouched; uses `AUTOMATIC_INPUT` kind 6 when
    * negotiated so `draft_wait` is not triggered).
    */
-  protected async sendFramedInput(
+  async sendFramedInput(
     addr: string,
     payloadBytes: Buffer,
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const effective = this.effectiveSignal(signal);
+    const effective = this.scope.effectiveSignal(signal);
     if (payloadBytes.byteLength === 0) return;
     const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
     const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
@@ -411,7 +431,7 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
       };
 
       const onAbort = () => {
-        const tearDown = this.disposed || !conn.isReady;
+        const tearDown = this.scope.disposed || !conn.isReady;
         finishReject(new BackendError("aborted", "herdr-core request aborted"), tearDown);
       };
 
@@ -478,13 +498,13 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
     });
   }
 
-  protected async rpcCall(
+  async rpcCall(
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    const effective = this.effectiveSignal(signal);
+    const effective = this.scope.effectiveSignal(signal);
     if (effective.aborted) throw new BackendError("aborted", "herdr-core request aborted");
     const { conn, reused } = this.getOrOpenRpcConn();
     try {
@@ -492,7 +512,7 @@ export abstract class HerdrCoreRpcLayer extends HerdrCoreClientCore {
     } catch (err) {
       const canRetry =
         reused &&
-        !this.disposed &&
+        !this.scope.disposed &&
         !effective.aborted &&
         err instanceof RpcTransportError &&
         conn.closed &&

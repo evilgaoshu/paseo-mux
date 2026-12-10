@@ -38,10 +38,41 @@ import {
   parseHcWhereLabel,
   pickHcTitle,
 } from "./parse.js";
-import { HerdrCoreRpcLayer } from "./rpc.js";
+import type { HcAddressState, HerdrCoreConfig } from "./core.js";
+import type { HerdrCoreRpc } from "./rpc.js";
 
 /** Snapshot/spaces caching, terminal mapping and process identity of `HerdrCoreClient`. */
-export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
+export class HerdrCoreSnapshots {
+  private readonly config: HerdrCoreConfig;
+  private readonly rpc: HerdrCoreRpc;
+  private readonly addresses: HcAddressState;
+  private snapshotCache: HerdrCoreSnapshot | null = null;
+  private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
+  private spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
+  private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
+  private snapshotGeneration = 0;
+
+  constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; addresses: HcAddressState }) {
+    this.config = deps.config;
+    this.rpc = deps.rpc;
+    this.addresses = deps.addresses;
+  }
+
+  /** Drops the cached snapshot and spaces; the generation bump keeps a fetch already in flight from caching its result. */
+  invalidate(): void {
+    this.snapshotGeneration++;
+    this.snapshotCache = null;
+    this.snapshotInFlight = null;
+    this.spacesCache = null;
+    this.spacesInFlight = null;
+  }
+
+  private freshSnapshotCache(): HerdrCoreSnapshot | null {
+    if (this.config.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
+    const age = this.config.now() - this.snapshotCache.fetchedAt;
+    return age >= 0 && age < this.config.snapshotCacheTtlMs ? this.snapshotCache : null;
+  }
+
   /**
    * Resolve a local terminal's TTY while preserving the last known TTY for the same `(address, pid)`
    * if `/proc/<pid>/fd/0` readlink transiently fails on Linux. Remote terminals never touch local `/proc`.
@@ -51,15 +82,15 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     const isRemote = addr.includes("/") || isRemoteHcAddress(term.address);
     if (isRemote || typeof term.pid !== "number" || term.pid <= 0) return null;
     const key = term.address || addr;
-    const resolved = await this.resolveTty(term.pid).catch(() => null);
+    const resolved = await this.config.resolveTty(term.pid).catch(() => null);
     const trimmed = resolved?.trim() || null;
     if (trimmed) {
-      this.lastTtyByAddr.set(key, { pid: term.pid, tty: trimmed });
+      this.addresses.lastTtyByAddr.set(key, { pid: term.pid, tty: trimmed });
       return trimmed;
     }
-    const prev = this.lastTtyByAddr.get(key);
+    const prev = this.addresses.lastTtyByAddr.get(key);
     if (prev && prev.pid === term.pid) return prev.tty;
-    if (prev) this.lastTtyByAddr.delete(key);
+    if (prev) this.addresses.lastTtyByAddr.delete(key);
     return null;
   }
 
@@ -168,7 +199,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     const nsPaneId = toHcPaneId(addr);
-    if (cached && this.snapshotCacheTtlMs > 0) {
+    if (cached && this.config.snapshotCacheTtlMs > 0) {
       const fresh = this.freshSnapshotCache();
       if (fresh) {
         const hit = await this.processInfoFromSnapshot(fresh, nsPaneId, addr);
@@ -181,7 +212,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
         if (!hadInFlight) throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
       }
     }
-    const term = (await this.rpcCall(
+    const term = (await this.rpc.rpcCall(
       "terminal.get",
       { terminal: addr },
       DEFAULT_REQUEST_TIMEOUT_MS,
@@ -199,7 +230,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     if (remoteHost !== null) {
       // Remote herdr-core terminal: NEVER read local `/proc`, run local `/bin/ps`, or call `resolveTty`.
       let term: HcTerminal | undefined;
-      if (cached && this.snapshotCacheTtlMs > 0) {
+      if (cached && this.config.snapshotCacheTtlMs > 0) {
         const fresh = this.freshSnapshotCache();
         if (fresh) {
           term = fresh.terminalsByPaneId.get(nsPaneId);
@@ -213,7 +244,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
         }
       }
       if (!term) {
-        term = (await this.rpcCall(
+        term = (await this.rpc.rpcCall(
           "terminal.get",
           { terminal: addr },
           DEFAULT_REQUEST_TIMEOUT_MS,
@@ -234,11 +265,11 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
       pid,
       tty: proc.tty ?? null,
       cached,
-      readProcessInstanceId: this.readProcessInstanceId,
+      readProcessInstanceId: this.config.readProcessInstanceId,
     });
   }
 
-  protected async buildSnapshot(options: RequestOptions, force = false): Promise<HerdrCoreSnapshot> {
+  async buildSnapshot(options: RequestOptions, force = false): Promise<HerdrCoreSnapshot> {
     if (options.signal?.aborted) {
       throw new BackendError("aborted", "herdr-core request aborted");
     }
@@ -253,7 +284,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
       // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
       const created = this.captureSnapshot({})
         .then((snap) => {
-          if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
+          if (this.config.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
             this.snapshotCache = snap;
           }
           return snap;
@@ -270,7 +301,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
 
     const generation = this.snapshotGeneration;
     const snap = await this.captureSnapshot(options);
-    if (this.snapshotCacheTtlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
+    if (this.config.snapshotCacheTtlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
       this.snapshotCache = snap;
     }
     return snap;
@@ -280,17 +311,17 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     const generation = this.snapshotGeneration;
     const terminals = await this.fetchLiveTerminals(options);
     const liveAddrs = new Set(terminals.map((t) => t.address));
-    const nowMs = this.now();
-    for (const key of this.lastTtyByAddr.keys()) {
-      if (!liveAddrs.has(key)) this.lastTtyByAddr.delete(key);
+    const nowMs = this.config.now();
+    for (const key of this.addresses.lastTtyByAddr.keys()) {
+      if (!liveAddrs.has(key)) this.addresses.lastTtyByAddr.delete(key);
     }
     if (this.snapshotGeneration === generation) {
-      for (const key of this.revisionByAddr.keys()) {
-        if (!liveAddrs.has(key)) this.revisionByAddr.delete(key);
+      for (const key of this.addresses.revisionByAddr.keys()) {
+        if (!liveAddrs.has(key)) this.addresses.revisionByAddr.delete(key);
       }
-      for (const [key, entry] of this.pendingLaunches) {
+      for (const [key, entry] of this.addresses.pendingLaunches) {
         if (!liveAddrs.has(key) || nowMs - entry.startedAt >= 60_000) {
-          this.pendingLaunches.delete(key);
+          this.addresses.pendingLaunches.delete(key);
         }
       }
     }
@@ -319,11 +350,11 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
       whereLabels: { spaces, tabs },
       terminalsByPaneId,
       processByPaneId: new Map(),
-      fetchedAt: this.now(),
+      fetchedAt: this.config.now(),
     };
   }
 
-  protected async mapTerminal(term: HcTerminal): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
+  async mapTerminal(term: HcTerminal): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
     const paneId = toHcPaneId(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
     const tabRawId = term.labels?.["herdr.tab"]?.trim() || DEFAULT_TAB_ID;
@@ -331,7 +362,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     const tabId = toHcTabId(spaceId, tabRawId);
 
     const proc = buildProcessInfo(term, null);
-    const probes = this.getProbes();
+    const probes = this.config.getProbes();
     const agentKind = detectHcAgentKind(term, proc, probes);
     const status = mapHcStatusState(term.status);
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
@@ -346,7 +377,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
             foregroundPid: isRemote ? null : (term.foreground?.pid ?? null),
             foregroundArgv: term.foreground?.argv,
           },
-          this.sessionResolveOpts,
+          this.config.sessionResolveOpts,
         )
       : null;
 
@@ -354,7 +385,7 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     const title = pickHcTitle(term, name);
     const cwd = term.cwd ?? null;
     const fgCwd = term.foreground?.cwd ?? cwd;
-    const revision = this.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
+    const revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
     const pane: PaneInfo = {
       pane_id: paneId,
@@ -381,13 +412,13 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     };
 
     if (agentKind !== null || term.state === "finished") {
-      this.pendingLaunches.delete(term.address);
+      this.addresses.pendingLaunches.delete(term.address);
     }
-    const rawPending = this.pendingLaunches.get(term.address);
+    const rawPending = this.addresses.pendingLaunches.get(term.address);
     const pendingLaunch =
-      rawPending && this.now() - rawPending.startedAt < 60_000
+      rawPending && this.config.now() - rawPending.startedAt < 60_000
         ? rawPending
-        : (rawPending ? (this.pendingLaunches.delete(term.address), undefined) : undefined);
+        : (rawPending ? (this.addresses.pendingLaunches.delete(term.address), undefined) : undefined);
 
     const agent: AgentInfo | null = agentKind
       ? {
@@ -446,14 +477,8 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     return { pane, agent };
   }
 
-  protected nextRevision(address: string): number {
-    const next = (this.revisionByAddr.get(address) ?? 1) + 1;
-    this.revisionByAddr.set(address, next);
-    return next;
-  }
-
-  protected async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {
-    const res = (await this.rpcCall(
+  async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {
+    const res = (await this.rpc.rpcCall(
       "terminal.list",
       { all: false },
       DEFAULT_REQUEST_TIMEOUT_MS,
@@ -466,9 +491,9 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     if (options.signal?.aborted) {
       throw new BackendError("aborted", "herdr-core request aborted");
     }
-    if (this.snapshotCacheTtlMs > 0 && this.spacesCache) {
-      const age = this.now() - this.spacesCache.fetchedAt;
-      if (age >= 0 && age < this.snapshotCacheTtlMs) return this.spacesCache.spaces;
+    if (this.config.snapshotCacheTtlMs > 0 && this.spacesCache) {
+      const age = this.config.now() - this.spacesCache.fetchedAt;
+      if (age >= 0 && age < this.config.snapshotCacheTtlMs) return this.spacesCache.spaces;
     }
     if (this.spacesInFlight) {
       return raceAbort(this.spacesInFlight, options.signal);
@@ -476,14 +501,14 @@ export abstract class HerdrCoreSnapshotLayer extends HerdrCoreRpcLayer {
     const generation = this.snapshotGeneration;
     const created = (async (): Promise<HcSpaceDoc[]> => {
       try {
-        const res = (await this.rpcCall(
+        const res = (await this.rpc.rpcCall(
           "doc.get",
           { name: "mux-app" },
           DEFAULT_REQUEST_TIMEOUT_MS,
         )) as { value?: { spaces?: HcSpaceDoc[] } | null };
         const spaces = Array.isArray(res?.value?.spaces) ? res.value.spaces : [];
-        if (this.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
-          this.spacesCache = { spaces, fetchedAt: this.now() };
+        if (this.config.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
+          this.spacesCache = { spaces, fetchedAt: this.config.now() };
         }
         return spaces;
       } catch {
