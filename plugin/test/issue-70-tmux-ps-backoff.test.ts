@@ -215,6 +215,32 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     expect(psCalls.every((args) => args[0] === "-ax" && args.includes("-ww"))).toBe(true);
   });
 
+  it("never resolves a new pane from a cached table's reused tty when the table predates the pane's shell", async () => {
+    let clock = 5_000;
+    const psCalls: string[][] = [];
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    // A closed pane's shell (pid 100) still sits on s000 in the cached table.
+    let tableOut = `  100   100   100 Ss+  s000     ${lstart}     bash -bash\n`;
+    const inspect = createTmuxProcessInspector({
+      platform: "darwin",
+      now: () => clock,
+      execFile: async (_file, args) => {
+        psCalls.push(args);
+        return { stdout: tableOut };
+      },
+    });
+    await inspect(makeSeed({ paneId: "tmux:%0", panePid: 100, paneTty: "/dev/ttys000" }));
+    expect(psCalls).toHaveLength(1);
+
+    // Within the TTL, macOS hands ttys000 to a new pane whose shell (300) runs node (310) in the foreground.
+    clock += 100;
+    tableOut = `  300   300   310 Ss   s000     ${lstart}     bash -bash\n  310   310   310 S+   s000     ${lstart}     node node tui.mjs\n`;
+    const info = await inspect(makeSeed({ paneId: "tmux:%1", panePid: 300, paneTty: "/dev/ttys000" }));
+    expect(info.foreground_process_group_id).toBe(310);
+    expect(info.foreground_processes[0]?.name).toBe("node");
+    expect(psCalls).toHaveLength(2);
+  });
+
   it("falls back to per-tty ps -t when shared ps fails or returns unparseable output", async () => {
     const psCalls: string[][] = [];
     const inspect = createTmuxProcessInspector({
