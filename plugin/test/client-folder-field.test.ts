@@ -98,9 +98,13 @@ vi.mock("react", async () => {
   };
 });
 
+let mockPlatformOS: "android" | "ios" | "web" = "android";
+
 vi.mock("react-native", () => ({
   Platform: {
-    OS: "android",
+    get OS() {
+      return mockPlatformOS;
+    },
     select: <T,>(spec: { android?: T; default?: T }) => spec.android ?? spec.default,
   },
   Pressable: RN_PRESSABLE,
@@ -198,6 +202,7 @@ beforeEach(() => {
   resetHooks();
   mockQueryData = undefined;
   lastQueryOptions = undefined;
+  mockPlatformOS = "android";
 });
 
 afterEach(() => {
@@ -252,6 +257,7 @@ describe("FolderField mobile UX fixes (Issue #19)", () => {
     expect(scrollViews[0]!.props).toMatchObject({
       accessibilityRole: "list",
       keyboardShouldPersistTaps: "handled",
+      keyboardDismissMode: "on-drag",
       nestedScrollEnabled: true,
       style: compactStyles.list,
     });
@@ -457,5 +463,135 @@ describe("FolderField mobile UX fixes (Issue #19)", () => {
     tree = render(false);
     expect(lastQueryOptions?.enabled).toBe(false);
     expect(collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW)).toEqual([]);
+  });
+});
+
+describe("FolderField nested scroll and keyboard inside Modal.Content (Issue #109)", () => {
+  type InputRef = { focus: ReturnType<typeof vi.fn>; isFocused: ReturnType<typeof vi.fn> };
+
+  async function setup() {
+    // useStyles only uses useMemo, which this file mocks as a plain call; renamed so rules-of-hooks allows it in a helper.
+    const { FolderField, useStyles: makeStyles } = await loadModules();
+    const styles = makeStyles(THEME, true);
+    mockQueryData = {
+      folders: [
+        { path: "/Users/dev/repo/paseo-mux", source: "backend" },
+        { path: "/Users/dev/repo/other", source: "paseo" },
+      ],
+    };
+    const onChangeText = vi.fn();
+    const render = () => {
+      beginRender();
+      return FolderField({ value: "/Users/dev/", onChangeText, accessibilityLabel: "Folder", placeholderTextColor: THEME.colors.foregroundMuted, styles });
+    };
+    const input = collectElements(render(), (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    const inputRef: InputRef = { focus: vi.fn(), isFocused: vi.fn(() => true) };
+    (input.props!.ref as { current: unknown }).current = inputRef;
+    (input.props!.onFocus as () => void)();
+    return { render, onChangeText, input, inputRef };
+  }
+
+  const listOf = (tree: unknown) => collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW);
+  const rowsOf = (tree: unknown) => collectElements(tree, (el) => el.type === RN_PRESSABLE);
+
+  it.each(["android", "ios"] as const)("on %s, dragging the bounded nested list dismisses the keyboard", async (os) => {
+    mockPlatformOS = os;
+    const { render } = await setup();
+    const list = listOf(render())[0]!;
+    expect(list.props).toMatchObject({
+      keyboardShouldPersistTaps: "handled",
+      keyboardDismissMode: "on-drag",
+      nestedScrollEnabled: true,
+    });
+    expect(typeof list.props!.onScrollBeginDrag).toBe("function");
+    expect((list.props!.style as Record<string, unknown>).maxHeight).toBe(220);
+  });
+
+  it("on web, keeps keyboardDismissMode off so a wheel scroll doesn't blur the input, and keeps the synchronous refocus", async () => {
+    mockPlatformOS = "web";
+    const { render, onChangeText, input, inputRef } = await setup();
+    let tree = render();
+    const list = listOf(tree)[0]!;
+    expect(list.props).toMatchObject({ keyboardShouldPersistTaps: "handled", keyboardDismissMode: "none", nestedScrollEnabled: true });
+    expect(list.props!.onScrollBeginDrag).toBeUndefined();
+
+    // mousedown on a row blurs the input; the pick restores focus synchronously, and the list stays.
+    inputRef.isFocused.mockReturnValue(false);
+    (input.props!.onBlur as () => void)();
+    (rowsOf(tree)[0]!.props!.onPress as () => void)();
+    expect(onChangeText).toHaveBeenCalledWith("/Users/dev/repo/paseo-mux/");
+    expect(inputRef.focus).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(300);
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+  });
+
+  it("keeps the list open after a drag dismissed the keyboard (Android order: drag, then the cancelled press and blur)", async () => {
+    const { render, input, inputRef } = await setup();
+    let tree = render();
+    const row = rowsOf(tree)[0]!;
+    const list = listOf(tree)[0]!;
+
+    // A finger lands on a row, then drags: the ScrollView dismisses the keyboard, cancels the press and blurs the input.
+    (row.props!.onPressIn as () => void)();
+    (list.props!.onScrollBeginDrag as () => void)();
+    inputRef.isFocused.mockReturnValue(false);
+    (row.props!.onPressOut as () => void)();
+    (input.props!.onBlur as () => void)();
+    vi.advanceTimersByTime(500);
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+  });
+
+  it("keeps the list open when the blur lands before the drag event (iOS order), within the hide delay", async () => {
+    const { render, input, inputRef } = await setup();
+    let tree = render();
+    inputRef.isFocused.mockReturnValue(false);
+    (input.props!.onBlur as () => void)();
+    vi.advanceTimersByTime(50);
+    (listOf(tree)[0]!.props!.onScrollBeginDrag as () => void)();
+    vi.advanceTimersByTime(500);
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+  });
+
+  it("a pick while browsing with the keyboard down fills the field without bringing the keyboard back", async () => {
+    const { render, onChangeText, input, inputRef } = await setup();
+    let tree = render();
+    (listOf(tree)[0]!.props!.onScrollBeginDrag as () => void)();
+    inputRef.isFocused.mockReturnValue(false);
+    (input.props!.onBlur as () => void)();
+
+    const row = rowsOf(tree)[1]!;
+    (row.props!.onPressIn as () => void)();
+    (row.props!.onPressOut as () => void)();
+    (row.props!.onPress as () => void)();
+    expect(onChangeText).toHaveBeenCalledWith("/Users/dev/repo/other/");
+    expect(inputRef.focus).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(500);
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+
+    // Tapping the input again ends browsing: typing resumes, and a later blur hides the list as before.
+    inputRef.isFocused.mockReturnValue(true);
+    (input.props!.onFocus as () => void)();
+    inputRef.isFocused.mockReturnValue(false);
+    (input.props!.onBlur as () => void)();
+    vi.advanceTimersByTime(200);
+    tree = render();
+    expect(listOf(tree)).toEqual([]);
+  });
+
+  it("a pick while typing keeps the keyboard up so a subpath can be typed next", async () => {
+    const { render, onChangeText, inputRef } = await setup();
+    const row = rowsOf(render())[0]!;
+    (row.props!.onPressIn as () => void)();
+    (row.props!.onPressOut as () => void)();
+    (row.props!.onPress as () => void)();
+    expect(onChangeText).toHaveBeenCalledWith("/Users/dev/repo/paseo-mux/");
+    // Still focused (keyboardShouldPersistTaps="handled"): nothing blurs or refocuses it, and the list stays.
+    expect(inputRef.focus).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(300);
+    expect(listOf(render())).toHaveLength(1);
   });
 });
