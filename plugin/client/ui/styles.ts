@@ -83,7 +83,11 @@ export function useStyles(theme: Theme, compact: boolean) {
     const iconSize = compact ? HIT : 32;
     return {
       screen: { flex: 1, backgroundColor: c.surface0 },
-      content: { padding: gutter, paddingBottom: SPACE.xl * 2, gap: SPACE.lg, width: "100%" as const, maxWidth: MAX_WIDTH, alignSelf: "center" as const },
+      // The overview list. A virtualized list spaces its cells with a separator, not `gap`: gap would also pad the spacers standing in for
+      // unrendered cells and throw off their measured offsets.
+      overviewList: { flex: 1 },
+      overviewContent: { padding: gutter, paddingBottom: SPACE.xl * 2, width: "100%" as const, maxWidth: MAX_WIDTH, alignSelf: "center" as const },
+      overviewHeader: { gap: SPACE.lg, marginBottom: SPACE.lg },
 
       // Text
       h1: { color: c.foreground, fontSize: 22, fontWeight: "700" as const },
