@@ -26,7 +26,7 @@ import {
 } from "../helpers.js";
 import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
-import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
+import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenAgentInFlight, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
@@ -185,6 +185,9 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const readOnly = !degraded && (agent.inputMode === "readonly" || agent.inputReady === false);
   const idle = agent.status === "idle" || agent.status === "done";
   const { link, open } = useOpenAgent(navigation, onChanged, remoteHosts);
+  // Also true when the attach started from the row, or from this sheet before it was closed and reopened.
+  const openInFlight = useOpenAgentInFlight(agent.terminalId);
+  const opening = link.isPending || openInFlight;
   const terminal = useOpenTerminal(navigation);
   const details = useMemo(() => detailLines(item, Date.now() + skewMs), [item, skewMs]);
   const [confirmRestart, setConfirmRestart] = useState(false);
@@ -252,7 +255,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   useEffect(() => {
     if (!replacingCompanion) setConfirmReplaceCompanion(false);
   }, [replacingCompanion, agent.terminalId]);
-  const busy = link.isPending || terminal.isPending || restarting || archive.isPending || installCompanion.isPending;
+  const busy = opening || terminal.isPending || restarting || archive.isPending || installCompanion.isPending;
   const summary = [
     agent.plain ? plainState(agent) : isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status),
     agent.harness,
@@ -260,7 +263,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
     remoteMachine ? `on ${remoteMachine}` : null,
     agent.model,
   ].filter(Boolean).join(" · ");
-  const openChatLabel = link.isPending ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
+  const openChatLabel = opening ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
   const canRestart = actions.restart && ((!readOnly && !degraded) || idle);
 
   return (
@@ -389,7 +392,6 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
         </Banner>
       ) : null}
 
-      <ErrorText error={link.error ? `Couldn't open a chat: ${errorMessage(link.error)}` : null} styles={styles} />
       <ErrorText error={terminal.error ? errorMessage(terminal.error) : null} styles={styles} />
 
       {agent.attachCommand ? (
