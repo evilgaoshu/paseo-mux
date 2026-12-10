@@ -1,21 +1,122 @@
 import { memo, useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
+import type { BackendKind } from "../../shared/rpc.js";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
-import { useCopyText } from "./hooks.js";
+import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
 import { Badge, HostBadge, IconButton, RowButton } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
+
+function remoteWorkspaceFootnote(
+  remoteMachines: readonly string[],
+  isRemote: boolean,
+  backend: BackendKind | null,
+  remoteHosts: RemoteHostsState | null | undefined,
+): { readonly text: string; readonly showCopySetup: boolean } | null {
+  if (remoteMachines.length === 0) return null;
+  if (backend !== "herdr-core" || !remoteHosts?.supported) {
+    const machines = remoteMachines.join(", ");
+    return {
+      text: isRemote
+        ? `Remote host · set up Paseo on ${machines} to attach chats`
+        : `Panes on ${machines} are remote · set up Paseo there to attach chats`,
+      showCopySetup: true,
+    };
+  }
+
+  const pending = remoteMachines.filter((machine) => {
+    const kind = remoteHosts.byMachine.get(machine)?.kind;
+    return kind !== "ready" && kind !== "loading";
+  });
+  if (pending.length === 0) return null;
+
+  const statuses = pending.map((machine) => ({ machine, status: remoteHosts.byMachine.get(machine) }));
+  const showCopySetup = statuses.some(({ status }) => {
+    const kind = status?.kind;
+    return kind === undefined || kind === "unmatched" || kind === "missing-plugin";
+  });
+  const kinds = new Set(statuses.map(({ status }) => status?.kind ?? "unmatched"));
+  const names = pending.join(", ");
+  // Several machines can resolve to one Paseo host: name each host once.
+  const hostLabels = [
+    ...new Set(statuses.map(({ machine, status }) => (status && "hostLabel" in status ? status.hostLabel : machine))),
+  ];
+  const labels = hostLabels.join(", ");
+
+  if (kinds.size === 1) {
+    const [onlyKind] = kinds;
+    switch (onlyKind) {
+      case "offline": {
+        const verb = hostLabels.length === 1 ? "is" : "are";
+        return {
+          text: isRemote
+            ? `Remote host · ${labels} ${verb} offline in Paseo`
+            : `Panes on ${names} are remote · ${labels} ${verb} offline in Paseo`,
+          showCopySetup: false,
+        };
+      }
+      case "ambiguous":
+        return {
+          text: isRemote
+            ? `Remote host · multiple Paseo hosts match ${names}`
+            : `Panes on ${names} are remote · multiple Paseo hosts match ${names}`,
+          showCopySetup: false,
+        };
+      case "query-error":
+        return {
+          text: isRemote
+            ? `Remote host · couldn't load chats from ${labels}`
+            : `Panes on ${names} are remote · couldn't load chats from ${labels}`,
+          showCopySetup: false,
+        };
+      case "missing-plugin":
+        return {
+          text: isRemote
+            ? `Remote host · install paseo-mux on ${names} to attach chats`
+            : `Panes on ${names} are remote · install paseo-mux there to attach chats`,
+          showCopySetup: true,
+        };
+      case "unmatched":
+        return {
+          text: isRemote
+            ? `Remote host · set up Paseo on ${names} to attach chats`
+            : `Panes on ${names} are remote · set up Paseo there to attach chats`,
+          showCopySetup: true,
+        };
+    }
+  }
+
+  const parts = statuses.map(({ machine, status }) => {
+    switch (status?.kind) {
+      case "offline":
+        return `${status.hostLabel} (offline)`;
+      case "ambiguous":
+        return `${machine} (multiple hosts match)`;
+      case "query-error":
+        return `${status.hostLabel} (couldn't load chats)`;
+      case "missing-plugin":
+        return `${machine} (install paseo-mux)`;
+      default:
+        return `${machine} (set up Paseo)`;
+    }
+  });
+  return {
+    text: `${isRemote ? "Remote hosts" : "Remote panes"} · ${parts.join(", ")}`,
+    showCopySetup,
+  };
+}
 
 /**
  * One backend workspace: its host badge (when multiple hosts or remote), name, backend tag, its panes as rows, and "+"
  * to start something new in it. A workspace with panes on another machine says so in its header and footer.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, canEnablePiInput = false, compact, theme, styles, navigation, onChanged, onMore, onNew, onShowTerminals }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onNew, onShowTerminals }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
   canEnablePiInput?: boolean;
+  remoteHosts?: RemoteHostsState | null;
   compact: boolean;
   theme: Theme;
   styles: Styles;
@@ -31,7 +132,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   const backend = backendOf({ backend: workspace.backend, workspaceId: workspace.id });
   // A workspace with a local pane is badged local, naming its remote machines too: "local, homelab".
   const isRemote = !hosts.includes(LOCAL_HOST);
-  const machines = remoteMachines.join(", ");
+  const footnote = remoteWorkspaceFootnote(remoteMachines, isRemote, backend, remoteHosts);
   const showHost = remoteMachines.length > 0 || multiHost;
   const terminals = `${hiddenTerminals} ${hiddenTerminals === 1 ? "terminal" : "terminals"}`;
   const handleNew = useCallback(() => onNew(workspace.id), [onNew, workspace.id]);
@@ -66,6 +167,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
             first={index === 0}
             showRowHost={hosts.length > 1}
             canEnablePiInput={canEnablePiInput}
+            remoteHosts={remoteHosts}
             compact={compact}
             theme={theme}
             styles={styles}
@@ -88,12 +190,12 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
             <Text style={styles.small}>{`+ ${terminals} without an agent · Show`}</Text>
           </Pressable>
         ) : null}
-        {machines ? (
+        {footnote ? (
           <View style={[styles.footnote, styles.wrap, items.length > 0 || hiddenTerminals > 0 ? null : { borderTopWidth: 0 }]}>
-            <Text style={[styles.small, styles.grow]}>
-              {isRemote ? `Remote host · set up Paseo on ${machines} to attach chats` : `Panes on ${machines} are remote · set up Paseo there to attach chats`}
-            </Text>
-            <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={handleCopySetup} styles={styles} />
+            <Text style={[styles.small, styles.grow]}>{footnote.text}</Text>
+            {footnote.showCopySetup ? (
+              <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={handleCopySetup} styles={styles} />
+            ) : null}
           </View>
         ) : null}
       </View>

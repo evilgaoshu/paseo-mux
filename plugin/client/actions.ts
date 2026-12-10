@@ -7,6 +7,7 @@ import type { OverviewAgent } from "../shared/rpc.js";
 export interface AttachSpec { command: string; args: string[] }
 
 type Paseo = PluginClientContext["paseo"];
+export type BindPaseo = { readonly workspaces: Pick<Paseo["workspaces"], "open"> };
 type Ready = (input: { terminalId: string }) => Promise<unknown>;
 
 /** A pane with a detected agent the screen can bind a chat to. */
@@ -101,7 +102,7 @@ export async function openMuxTerminal(
  * is launched), then tell the server Paseo is listening so the earlier conversation arrives (IMPLEMENTATION.md C27). A
  * failed `ready` call is harmless: the server re-sends after a fallback delay.
  */
-export async function bindMuxChat(paseo: Paseo, ready: Ready, agent: BindTarget, title: string): Promise<string> {
+export async function bindMuxChat(paseo: BindPaseo, ready: Ready, agent: BindTarget, title: string): Promise<string> {
   if (!agent.provider || !agent.cwd) throw new Error("This agent can't be opened in Paseo");
   const workspace = await paseo.workspaces.open(agent.cwd);
   const chat = await workspace.agents.create({
