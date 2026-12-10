@@ -27,13 +27,9 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs --include-prompts --
 | --- | --- | --- | --- | --- |
 | `claude` | `2.1.341 (Claude Code)` | `approval-bash` | `blocked` | `Do you want to proceed?` — `❯ 1. Yes` (once), `2. Yes, and always allow access to … from this project` (persistent), `3. Yes, and switch to auto mode · …` (persistent), `4. No` (deny) |
 | `claude` | `2.1.341 (Claude Code)` | `approval-write` | `blocked` | `Do you want to create fixture.txt?` — `❯ 1. Yes` (once), `2. Yes, and switch to accept edits … for this session (shift+tab)` (session), `3. No` (deny) |
+| `codex` | `codex-cli 0.172.0` | `approval-command` | `blocked` | `Would you like to run the following command?` — `› 1. Yes, proceed (y)` (once), `2. Yes, and don't ask again for commands that start with …` (persistent), `3. No, and tell Codex what to do differently (esc)` (deny) |
 
-`codex/approval-command` (read-only sandbox + `--ask-for-approval on-request`, isolated `CODEX_HOME` seeded with the host `auth.json`) is defined in the script but **not captured yet**: the capture host's Codex ChatGPT login had expired and could not be refreshed, so Codex only showed its sign-in screen. Re-run it after `codex login`:
-
-```bash
-cd plugin
-node scripts/capture-tui-fixtures.mjs --include-prompts --agents codex --scenarios approval-command
-```
+`codex/approval-command` was captured separately with `--agents codex --scenarios approval-command`: Codex ran with `--ask-for-approval on-request --sandbox read-only` in an isolated `CODEX_HOME` seeded with the host `auth.json`, was asked to `touch` a file outside the sandbox, and the approval was dismissed with `Esc`, so the command never ran.
 
 Codex rotates its refresh token whenever it refreshes an expired access token. If that happens during a capture, the script writes the refreshed `auth.json` back to the host, but only when the host file is still unchanged since it was copied, so the host login keeps working.
 
