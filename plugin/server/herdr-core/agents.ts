@@ -1,5 +1,3 @@
-import type { GuardedSendKeysOptions } from "../backend/pane-backend.js";
-import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { mapAgentExecutable, posixQuote, stripAnsi } from "../backend/shell-quote.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
@@ -7,7 +5,6 @@ import type {
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
-  GuardedSendKeysResult,
   PaneReadResult,
   TabCreatedResult,
   WorkspaceCreatedResult,
@@ -23,7 +20,9 @@ import {
   type HcTerminal,
   mapKeyNameForHc,
 } from "./parse.js";
-import { HerdrCoreObserverLayer } from "./observer.js";
+import type { HcAddressState, HerdrCoreConfig } from "./core.js";
+import type { HerdrCoreRpc } from "./rpc.js";
+import type { HerdrCoreSnapshots } from "./snapshot.js";
 
 /** Workspace/tab/pane writes and agent interaction of `HerdrCoreClient`. */
 /**
@@ -35,7 +34,19 @@ export function toLiteralTerminalText(text: string): string {
   return text.replace(/\r\n|\n/g, "\r").replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/g, "");
 }
 
-export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
+export class HerdrCoreAgents {
+  private readonly config: HerdrCoreConfig;
+  private readonly rpc: HerdrCoreRpc;
+  private readonly snapshots: HerdrCoreSnapshots;
+  private readonly addresses: HcAddressState;
+
+  constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; snapshots: HerdrCoreSnapshots; addresses: HcAddressState }) {
+    this.config = deps.config;
+    this.rpc = deps.rpc;
+    this.snapshots = deps.snapshots;
+    this.addresses = deps.addresses;
+  }
+
   async createWorkspace(
     params: { cwd?: string; label?: string },
     options: RequestOptions = {},
@@ -47,7 +58,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
       .replace(/^-+|-+$/g, "")
       .slice(0, 40) || `paseo-${Date.now().toString(36)}`;
     const tabId = DEFAULT_TAB_ID;
-    const term = (await this.rpcCall(
+    const term = (await this.rpc.rpcCall(
       "terminal.run",
       {
         ...(params.cwd ? { cwd: params.cwd } : {}),
@@ -63,7 +74,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     const fullTabId = toHcTabId(spaceId, tabId);
     const paneId = toHcPaneId(term.address);
     const cwd = term.cwd ?? params.cwd ?? null;
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return {
       type: "workspace_created",
       workspace: { workspace_id: wsId },
@@ -82,15 +93,15 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
   async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const spaceId = parseHcWorkspaceId(workspaceId);
     if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${workspaceId}`);
-    const terminals = await this.fetchLiveTerminals(options);
+    const terminals = await this.snapshots.fetchLiveTerminals(options);
     const matching = terminals.filter((t) => (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === spaceId);
     for (const term of matching) {
-      await this.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
+      await this.rpc.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
         () => undefined,
       );
-      this.pruneAddress(term.address);
+      this.addresses.prune(term.address);
     }
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return { type: "ok" };
   }
 
@@ -108,7 +119,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
         .replace(/^-+|-+$/g, "")
         .slice(0, 32) || `tab-${Date.now().toString(36)}`;
 
-    const term = (await this.rpcCall(
+    const term = (await this.rpc.rpcCall(
       "terminal.run",
       {
         ...(params.cwd ? { cwd: params.cwd } : {}),
@@ -124,7 +135,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     const fullTabId = toHcTabId(spaceId, tabRawId);
     const paneId = toHcPaneId(term.address);
     const cwd = term.cwd ?? params.cwd ?? null;
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return {
       type: "tab_created",
       tab: { tab_id: fullTabId, workspace_id: wsId },
@@ -142,19 +153,19 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
   async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const parsed = parseHcTabId(tabId);
     if (!parsed) throw new BackendError("invalid_params", `Invalid herdr-core tab_id: ${tabId}`);
-    const terminals = await this.fetchLiveTerminals(options);
+    const terminals = await this.snapshots.fetchLiveTerminals(options);
     const matching = terminals.filter(
       (t) =>
         (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === parsed.spaceId &&
         (t.labels?.["herdr.tab"] ?? DEFAULT_TAB_ID) === parsed.tabId,
     );
     for (const term of matching) {
-      await this.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
+      await this.rpc.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
         () => undefined,
       );
-      this.pruneAddress(term.address);
+      this.addresses.prune(term.address);
     }
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return { type: "ok" };
   }
 
@@ -166,7 +177,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     const lines = params.source === "visible" ? 0 : Math.max(0, Math.min(params.lines ?? 0, 2000));
-    const reply = (await this.rpcCall(
+    const reply = (await this.rpc.rpcCall(
       "terminal.read",
       { terminal: addr, lines },
       DEFAULT_REQUEST_TIMEOUT_MS,
@@ -186,23 +197,14 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     if (!keys.length) return { type: "ok" };
-    await this.rpcCall(
+    await this.rpc.rpcCall(
       "terminal.keys",
       { terminal: addr, keys: keys.map(mapKeyNameForHc) },
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     );
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return { type: "ok" };
-  }
-
-  guardedSendKeys(
-    paneId: string,
-    expectedScreenHash: string,
-    keys: readonly string[],
-    options: GuardedSendKeysOptions = {},
-  ): Promise<GuardedSendKeysResult> {
-    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(
@@ -215,25 +217,25 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     if (!text) return { type: "ok" };
     if (bracketed) {
-      await this.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      await this.rpc.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     } else {
       // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
       // deliver literal UTF-8 bytes over the framed `terminal.attach` channel instead.
       const literal = toLiteralTerminalText(text);
       if (!literal) return { type: "ok" };
-      await this.sendFramedInput(addr, Buffer.from(literal, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      await this.rpc.sendFramedInput(addr, Buffer.from(literal, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     }
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return { type: "ok" };
   }
 
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
-    const { agents } = await this.buildSnapshot(options, Boolean(terminalId));
+    const { agents } = await this.snapshots.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agents } = await this.buildSnapshot(options, true);
+    const { agents } = await this.snapshots.buildSnapshot(options, true);
     const addr = parseHcPaneId(target);
     const nsTarget = addr ? toHcPaneId(addr) : target;
     const found = agents.find(
@@ -246,13 +248,13 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
   async renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
     const { agent } = await this.agentGet(target, options);
     const addr = parseHcPaneId(agent.pane_id)!;
-    await this.rpcCall(
+    await this.rpc.rpcCall(
       "terminal.label",
       { terminal: addr, labels: { "paseo.name": name ?? "" } },
       DEFAULT_REQUEST_TIMEOUT_MS,
       options.signal,
     );
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     return { type: "agent_info", agent: { ...agent, name, revision: agent.revision + 1 } };
   }
 
@@ -282,7 +284,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     if (params.paneId) {
       const addr = parseHcPaneId(params.paneId);
       if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${params.paneId}`);
-      const term = (await this.rpcCall(
+      const term = (await this.rpc.rpcCall(
         "terminal.get",
         { terminal: addr },
         DEFAULT_REQUEST_TIMEOUT_MS,
@@ -292,7 +294,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
-      if (detectHcAgentKind(term, proc, this.getProbes()) !== null || !isShellForeground(proc)) {
+      if (detectHcAgentKind(term, proc, this.config.getProbes()) !== null || !isShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
       }
 
@@ -305,7 +307,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
         term.labels?.["herdr.tab"]?.trim() ||
         (params.tabId ? parseHcTabId(params.tabId)?.tabId : null) ||
         DEFAULT_TAB_ID;
-      await this.rpcCall(
+      await this.rpc.rpcCall(
         "terminal.label",
         { terminal: addr, labels: { "paseo.name": agentName } },
         DEFAULT_REQUEST_TIMEOUT_MS,
@@ -313,15 +315,15 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
       ).catch(() => undefined);
 
       const commandLine = argv.map(posixQuote).join(" ");
-      await this.rpcCall(
+      await this.rpc.rpcCall(
         "terminal.send",
         { terminal: addr, text: commandLine, force: false },
         PROMPT_REQUEST_TIMEOUT_MS,
         options.signal,
       );
 
-      this.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: this.now() });
-      this.invalidateSnapshotCache();
+      this.addresses.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: this.config.now() });
+      this.snapshots.invalidate();
       const paneId = toHcPaneId(addr);
       const agent: AgentInfo = {
         terminal_id: paneId,
@@ -346,7 +348,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
         completion_seq: null,
         cwd: term.cwd ?? params.cwd ?? null,
         foreground_cwd: term.foreground?.cwd ?? term.cwd ?? params.cwd ?? null,
-        revision: this.nextRevision(addr),
+        revision: this.addresses.nextRevision(addr),
       };
       return { type: "agent_started", agent };
     }
@@ -357,7 +359,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
     const labels: Record<string, string> = { "herdr.space": spaceId, "herdr.tab": tabRawId };
     if (params.name) labels["paseo.name"] = params.name;
 
-    const term = (await this.rpcCall(
+    const term = (await this.rpc.rpcCall(
       "terminal.run",
       {
         argv,
@@ -372,15 +374,15 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
       options.signal,
     )) as HcTerminal;
 
-    const mapped = await this.mapTerminal(term);
+    const mapped = await this.snapshots.mapTerminal(term);
     if (!mapped.agent) {
-      this.pendingLaunches.set(term.address, {
+      this.addresses.pendingLaunches.set(term.address, {
         name: params.name ?? term.name ?? `${params.kind}-${term.address}`,
         kind: params.kind,
-        startedAt: this.now(),
+        startedAt: this.config.now(),
       });
     }
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
     const agent: AgentInfo = mapped.agent ?? {
       terminal_id: toHcPaneId(term.address),
       name: params.name ?? term.name ?? null,
@@ -404,7 +406,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
       completion_seq: null,
       cwd: term.cwd ?? params.cwd ?? null,
       foreground_cwd: term.foreground?.cwd ?? term.cwd ?? params.cwd ?? null,
-      revision: this.nextRevision(term.address),
+      revision: this.addresses.nextRevision(term.address),
     };
     return { type: "agent_started", agent };
   }
@@ -427,13 +429,13 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
 
     // Do NOT pass `if: "idle"` because idle `herdr-core` agents frequently sit in `"done"`.
     // Server-side `force: false` still refuses `"blocked"` atomically on the daemon side.
-    const sendResult = (await this.rpcCall(
+    const sendResult = (await this.rpc.rpcCall(
       "terminal.send",
       { terminal: addr, text: params.text, force: false },
       PROMPT_REQUEST_TIMEOUT_MS,
       options.signal,
     )) as { turn?: number; started?: boolean | null };
-    this.invalidateSnapshotCache();
+    this.snapshots.invalidate();
 
     const turn = typeof sendResult?.turn === "number" ? sendResult.turn : agent.state_change_seq + 1;
     return {
@@ -442,7 +444,7 @@ export abstract class HerdrCoreAgentsLayer extends HerdrCoreObserverLayer {
         ...agent,
         agent_status: "working",
         state_change_seq: Math.max(agent.state_change_seq + 1, turn),
-        revision: this.nextRevision(addr),
+        revision: this.addresses.nextRevision(addr),
       },
     };
   }
