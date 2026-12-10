@@ -279,6 +279,39 @@ export function pickRemoteBoundChat(
 export interface RemoteProviderEntry {
   readonly provider: string;
   readonly available?: boolean;
+  /** Why the provider is unavailable, as the host reports it (paseo-mux's availability diagnostic). */
+  readonly error?: string | null;
+}
+
+/** What a remote Paseo host's `providers.listAvailable()` says about paseo-mux there (see {@link summarizeRemoteMuxProviders}). */
+export interface RemoteMuxProviderSummary {
+  /** Usable `mux-*` provider IDs (see {@link remoteMuxProviders}). */
+  readonly available: ReadonlySet<string>;
+  /** Whether the host lists any `mux-*` provider at all, usable or not: paseo-mux is installed there. */
+  readonly listed: boolean;
+  /** The first non-empty reason an unavailable `mux-*` provider gave, in listing order; null when none did. */
+  readonly unavailableReason: string | null;
+}
+
+/**
+ * Summarize the `mux-*` providers a remote Paseo host lists. A host that lists them but reports every one unavailable
+ * (`listed` with an empty `available`) has paseo-mux installed but no terminal backend it can use, which is not the same
+ * as a host without paseo-mux (nothing listed).
+ */
+export function summarizeRemoteMuxProviders(entries: readonly RemoteProviderEntry[]): RemoteMuxProviderSummary {
+  const available = new Set<string>();
+  let listed = false;
+  let unavailableReason: string | null = null;
+  for (const entry of entries) {
+    if (typeof entry?.provider !== "string" || !entry.provider.startsWith("mux-")) continue;
+    listed = true;
+    if (entry.available !== false) {
+      available.add(entry.provider);
+    } else if (unavailableReason === null && typeof entry.error === "string" && entry.error.trim()) {
+      unavailableReason = entry.error.trim();
+    }
+  }
+  return { available, listed, unavailableReason };
 }
 
 /**
@@ -287,11 +320,5 @@ export interface RemoteProviderEntry {
  * screen never offers a bind that would fail; an entry without `available` counts as usable.
  */
 export function remoteMuxProviders(entries: readonly RemoteProviderEntry[]): ReadonlySet<string> {
-  const out = new Set<string>();
-  for (const entry of entries) {
-    if (typeof entry?.provider === "string" && entry.provider.startsWith("mux-") && entry.available !== false) {
-      out.add(entry.provider);
-    }
-  }
-  return out;
+  return summarizeRemoteMuxProviders(entries).available;
 }

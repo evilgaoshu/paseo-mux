@@ -111,6 +111,14 @@ function remotePaneBanner(
         text: `Paseo host ${remoteStatus.hostLabel} is online, but paseo-mux is not installed on it yet. Run this on ${remoteMachine} to open or attach chats here; you can already open its terminal.`,
         showInstallCommand: true,
       };
+    case "no-backend":
+      // paseo-mux is installed there: the install command wouldn't help, a terminal backend on that host would.
+      return {
+        tone: "accent",
+        title,
+        text: `paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex reachable there to open or attach chats here; you can already open its terminal.`,
+        showInstallCommand: false,
+      };
     case "ambiguous":
       return {
         tone: "warning",

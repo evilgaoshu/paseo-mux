@@ -4,7 +4,7 @@ import * as pluginClient from "@getpaseo/plugin/client";
 import * as reactQuery from "@tanstack/react-query";
 import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
 import { MUX_METADATA_KEY } from "../../shared/contracts.js";
-import { agentActivityMs, unwrapAgentEntry } from "../../shared/remote.js";
+import { agentActivityMs, summarizeRemoteMuxProviders, unwrapAgentEntry, type RemoteMuxProviderSummary, type RemoteProviderEntry } from "../../shared/remote.js";
 import type { OverviewWorkspace } from "../../shared/rpc.js";
 import { remotePollServerIds, type HostFilter } from "../view.js";
 import {
@@ -12,7 +12,6 @@ import {
   OVERVIEW_STALE_MS,
   remoteBoundIndex,
   remoteHostOf,
-  remoteMuxProviders,
   resolveRemoteHost,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
@@ -55,6 +54,17 @@ export type RemoteMachineStatus =
       readonly kind: "missing-plugin";
       readonly serverId: string;
       readonly hostLabel: string;
+    }
+  | {
+      /**
+       * paseo-mux is installed on the host (it lists `mux-*` providers), but reports every one of them unavailable,
+       * e.g. no terminal backend (tmux, herdr-core, Rex) is reachable there. No bind is offered, as for `missing-plugin`.
+       */
+      readonly kind: "no-backend";
+      readonly serverId: string;
+      readonly hostLabel: string;
+      /** The reason the host gave for its mux providers being unavailable, if any. */
+      readonly reason: string | null;
     }
   | { readonly kind: "ambiguous" }
   | { readonly kind: "unmatched" }
@@ -99,6 +109,11 @@ const EMPTY_QUERY_RESULTS: readonly UseQueryResult<RemoteHostProbeData>[] = [];
 interface RemoteHostProbeData {
   readonly muxCapable: boolean;
   readonly muxProviders: ReadonlySet<string> | undefined;
+  /**
+   * Set when the host lists `mux-*` providers but none is available (paseo-mux installed, no usable backend), with the
+   * reason the host gave; null otherwise (usable providers, none listed, or the listing is unknown).
+   */
+  readonly noBackend: { readonly reason: string | null } | null;
   readonly boundAgents: RemoteBoundChats;
   readonly inactiveAgentIds: ReadonlySet<string>;
 }
@@ -217,14 +232,14 @@ async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
     throw new Error("Cross-host Paseo client is unavailable");
   }
   const client = getClient(serverId);
-  const providersPromise = (async (): Promise<ReadonlySet<string> | undefined> => {
+  const providersPromise = (async (): Promise<RemoteMuxProviderSummary | undefined> => {
     try {
-      const providersApi = (client as { providers?: { listAvailable?: () => Promise<{ providers?: readonly { provider: string; available?: boolean }[] }> } }).providers;
+      const providersApi = (client as { providers?: { listAvailable?: () => Promise<{ providers?: readonly RemoteProviderEntry[] }> } }).providers;
       const listAvailable = providersApi?.listAvailable;
       if (typeof listAvailable !== "function") return undefined;
       const res = await listAvailable.call(providersApi);
       if (!res || !Array.isArray(res.providers)) return undefined;
-      return remoteMuxProviders(res.providers);
+      return summarizeRemoteMuxProviders(res.providers);
     } catch {
       return undefined;
     }
@@ -245,11 +260,14 @@ async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
 
   const boundAgents = remoteBoundIndex(entries);
   const inactiveAgentIds = collectInactiveRemoteAgentIds(entries);
-  const muxProviders = await providersPromise;
-  if (muxProviders !== undefined) {
+  const summary = await providersPromise;
+  if (summary !== undefined) {
+    const muxCapable = summary.available.size > 0;
     return {
-      muxCapable: muxProviders.size > 0,
-      muxProviders,
+      muxCapable,
+      muxProviders: summary.available,
+      // Listed but all unavailable: paseo-mux is there, its backend isn't. Nothing listed: paseo-mux is missing.
+      noBackend: !muxCapable && summary.listed ? { reason: summary.unavailableReason } : null,
       boundAgents,
       inactiveAgentIds,
     };
@@ -257,6 +275,7 @@ async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
   return {
     muxCapable: true,
     muxProviders: undefined,
+    noBackend: null,
     boundAgents,
     inactiveAgentIds,
   };
@@ -429,6 +448,10 @@ function sameRemoteMachineStatus(a: RemoteMachineStatus, b: RemoteMachineStatus)
         a.hostLabel === other.hostLabel &&
         a.connectionStatus === other.connectionStatus
       );
+    }
+    case "no-backend": {
+      const other = b as typeof a;
+      return a.serverId === other.serverId && a.hostLabel === other.hostLabel && a.reason === other.reason;
     }
     case "query-error": {
       const other = b as typeof a;
@@ -633,7 +656,12 @@ export function useRemoteHosts(
         data.muxProviders !== undefined &&
         data.muxProviders.size > 0 &&
         providersKeyOf(data.muxProviders) !== mark.providersKey;
-      const isMarkedMissing = mark !== undefined && !autoRecovered;
+      // A probe newer than the mark that lists paseo-mux's providers, all unavailable, shows the plugin is installed: say
+      // so (`no-backend`) instead of "not installed". The mark stays, so the same providers coming back still don't offer
+      // the bind that failed.
+      const noBackendSinceMark =
+        mark !== undefined && data?.noBackend != null && (result?.dataUpdatedAt ?? 0) > mark.dataUpdatedAt;
+      const isMarkedMissing = mark !== undefined && !autoRecovered && !noBackendSinceMark;
 
       let status: RemoteMachineStatus;
       if (isMarkedMissing) {
@@ -649,7 +677,9 @@ export function useRemoteHosts(
         };
       } else if (data) {
         if (!data.muxCapable) {
-          status = { kind: "missing-plugin", serverId, hostLabel };
+          status = data.noBackend
+            ? { kind: "no-backend", serverId, hostLabel, reason: data.noBackend.reason }
+            : { kind: "missing-plugin", serverId, hostLabel };
         } else {
           const boundAgents = mergeOptimisticBinds(
             data.boundAgents,

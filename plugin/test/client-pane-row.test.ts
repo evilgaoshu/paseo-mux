@@ -10,6 +10,7 @@ type TestRemoteMachineStatus =
   | { readonly kind: "loading"; readonly serverId: string; readonly hostLabel: string }
   | { readonly kind: "offline"; readonly serverId: string; readonly hostLabel: string; readonly connectionStatus: RemoteHostConnectionStatus }
   | { readonly kind: "missing-plugin"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "no-backend"; readonly serverId: string; readonly hostLabel: string; readonly reason: string | null }
   | { readonly kind: "ambiguous" }
   | { readonly kind: "unmatched" }
   | { readonly kind: "query-error"; readonly serverId: string; readonly hostLabel: string; readonly error: string };
@@ -706,6 +707,25 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     );
     const offlineRender = await renderPaneRow({ item: remoteUnbound, remoteHosts: offline, compact: true });
     expect(offlineRender.contentNode?.props).toMatchObject({ primary: "openTerminal", busy: false, pressDisabled: false, pending: null });
+  });
+
+  it("offers no chat on a host whose paseo-mux has no terminal backend, keeping Open terminal as the row's action", async () => {
+    const remoteHosts = makeRemoteHosts(
+      new Map([["homelab", { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab", reason: "No terminal backend is reachable" }]]),
+    );
+    const remoteUnbound = makeItem({ terminalId: "hc:homelab/t4", paneId: "hc:homelab/t4", paseoAgentId: null, cwd: "/home/yue/repo/quipu" });
+
+    const wideRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: false });
+    const buttons = collectElements(wideRender.tree, (el) => el.type === RowButton);
+    expect(buttons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Open terminal", true]]);
+
+    const compactRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: true });
+    expect(compactRender.contentNode?.props).toMatchObject({ primary: "openTerminal", busy: false, pressDisabled: false, pending: null });
+    const pressable = collectElements(compactRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(pressable.props?.accessibilityHint).toBe("Opens the terminal");
+    (pressable.props!.onPress as () => void)();
+    expect(mockOpenTerminalState.mutate).toHaveBeenCalledTimes(1);
+    expect(mockOpenAgentState.open).not.toHaveBeenCalled();
   });
 
   it("hides 'Import it instead' on remote link errors while keeping it for local panes", async () => {
