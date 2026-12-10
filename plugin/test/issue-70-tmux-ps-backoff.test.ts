@@ -103,7 +103,7 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
   it("keeps the ucomm name and --resume argv intact when the executable path contains spaces", () => {
     // With `ucomm` the name column is the executable's basename, so a spaced macOS path only lives in `args`.
     const parsed = parsePsTableOutput(
-      "  105   105   105 S+   s000     claude   Thu Oct  3 22:13:44 2026   /Users/x/Library/Application Support/foo/bin/claude --resume abc\n",
+      "  105   105   105 S+   s000     Thu Oct  3 22:13:44 2026   claude   /Users/x/Library/Application Support/foo/bin/claude --resume abc\n",
     );
     const entry = parsed.byPid.get(105)!;
     expect(entry.lstart).toBe("Thu Oct  3 22:13:44 2026");
@@ -116,16 +116,16 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     const psCalls: string[][] = [];
     const lstart = "Thu Oct 30 22:13:44 2026";
     const psStdout = [
-      `    1     1    -1 Ss   ??       launchd  ${lstart} /sbin/launchd`,
-      `  500   500    -1 S    ??       Electron ${lstart} /Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=renderer`,
-      `  100   100   105 Ss   s000     zsh      ${lstart} -zsh`,
-      `  105   105   105 S+   s000     claude   ${lstart} claude --resume sess-1`,
-      `  200   200   205 Ss   s001     zsh      ${lstart} -zsh`,
-      `  206   205   205 S+   s001     node     ${lstart} node codex-helper.js`,
-      `  205   205   205 S+   s001     codex    ${lstart} codex --model gpt-5`,
-      `  300   300   300 Ss+  s002     zsh      ${lstart} -zsh`,
-      `  405   405   405 S+   s003     agy      ${lstart} agy --session agy-1`,
-      `  505   505   505 S+   ttys004  pi       ${lstart} pi --mode tui`,
+      `    1     1    -1 Ss   ??       ${lstart}  launchd /sbin/launchd`,
+      `  500   500    -1 S    ??       ${lstart} Electron /Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=renderer`,
+      `  100   100   105 Ss   s000     ${lstart}      zsh -zsh`,
+      `  105   105   105 S+   s000     ${lstart}   claude claude --resume sess-1`,
+      `  200   200   205 Ss   s001     ${lstart}      zsh -zsh`,
+      `  206   205   205 S+   s001     ${lstart}     node node codex-helper.js`,
+      `  205   205   205 S+   s001     ${lstart}    codex codex --model gpt-5`,
+      `  300   300   300 Ss+  s002     ${lstart}      zsh -zsh`,
+      `  405   405   405 S+   s003     ${lstart}      agy agy --session agy-1`,
+      `  505   505   505 S+   ttys004  ${lstart}       pi pi --mode tui`,
     ].join("\n");
 
     const parsed = parsePsTableOutput(psStdout, clock);
@@ -155,7 +155,7 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     ]);
 
     expect(psCalls).toHaveLength(1);
-    expect(psCalls[0]).toEqual(["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,ucomm=,lstart=,args="]);
+    expect(psCalls[0]).toEqual(["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,lstart=,ucomm=,args="]);
 
     expect(results[0]!.foreground_process_group_id).toBe(105);
     expect(results[0]!.foreground_processes[0]).toMatchObject({
@@ -190,7 +190,7 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
     let clock = 5_000;
     const psCalls: string[][] = [];
     const lstart = "Thu Oct 30 22:13:44 2026";
-    let tableOut = `  100   100   100 Ss+  s000     zsh      ${lstart} -zsh\n`;
+    let tableOut = `  100   100   100 Ss+  s000     ${lstart}      zsh -zsh\n`;
 
     const inspect = createTmuxProcessInspector({
       platform: "darwin",
@@ -207,7 +207,7 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
 
     // New pane %2 spawns within TTL on s001 -> misses cached table -> single fresh shared rescan resolves it.
     clock += 100;
-    tableOut += `  200   200   210 Ss   s001     zsh      ${lstart} -zsh\n  210   210   210 S+   s001     claude   ${lstart} claude\n`;
+    tableOut += `  200   200   210 Ss   s001     ${lstart}      zsh -zsh\n  210   210   210 S+   s001     ${lstart}   claude claude\n`;
     const p2 = await inspect(makeSeed({ paneId: "tmux:%2", panePid: 200, paneTty: "/dev/ttys001" }));
     expect(p2.foreground_process_group_id).toBe(210);
     expect(p2.foreground_processes[0]?.name).toBe("claude");
@@ -279,11 +279,11 @@ describe("TmuxClient TTL alignment and bounded-concurrency captureSnapshot (#70 
       if (n % 2 === 1) {
         const agentPid = 2000 + n;
         return [
-          `${shellPid} ${shellPid} ${agentPid} Ss ${tty} zsh ${lstart} -zsh`,
-          `${agentPid} ${agentPid} ${agentPid} S+ ${tty} claude ${lstart} claude`,
+          `${shellPid} ${shellPid} ${agentPid} Ss ${tty} ${lstart} zsh -zsh`,
+          `${agentPid} ${agentPid} ${agentPid} S+ ${tty} ${lstart} claude claude`,
         ].join("\n");
       }
-      return `${shellPid} ${shellPid} ${shellPid} Ss+ ${tty} zsh ${lstart} -zsh`;
+      return `${shellPid} ${shellPid} ${shellPid} Ss+ ${tty} ${lstart} zsh -zsh`;
     }).join("\n");
 
     const client = createTmuxClient({
