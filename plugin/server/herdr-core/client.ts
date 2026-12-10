@@ -8,6 +8,7 @@ import {
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
+import { DisposeScope } from "../backend/dispose-scope.js";
 import { listHookIntegrations } from "../backend/hook-store.js";
 import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
 import type {
@@ -41,7 +42,7 @@ import {
   toHcWorkspaceId,
 } from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS } from "./transport.js";
-import { HcAddressState, HcDisposeScope, resolveHerdrCoreConfig, type HerdrCoreClientOptions, type HerdrCoreConfig } from "./core.js";
+import { HcAddressState, resolveHerdrCoreConfig, type HerdrCoreClientOptions, type HerdrCoreConfig } from "./core.js";
 import { HerdrCoreRpc } from "./rpc.js";
 import { HerdrCoreSnapshots } from "./snapshot.js";
 import { HerdrCoreObserver } from "./observer.js";
@@ -96,7 +97,7 @@ export class HerdrCoreClient implements PaneBackend {
   readonly socketPath: string;
   readonly bin: string;
   private readonly config: HerdrCoreConfig;
-  private readonly scope = new HcDisposeScope();
+  private readonly scope = new DisposeScope();
   private readonly addresses = new HcAddressState();
   private readonly rpc: HerdrCoreRpc;
   private readonly snapshots: HerdrCoreSnapshots;

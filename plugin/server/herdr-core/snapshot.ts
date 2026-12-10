@@ -1,6 +1,7 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import { rollupStatus } from "../backend/shell-quote.js";
+import { raceAbort } from "../backend/async.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type {
@@ -23,7 +24,7 @@ import {
   toHcWorkspaceId,
 } from "./ids.js";
 import { resolveHcSessionRef } from "./session-resolve.js";
-import { DEFAULT_REQUEST_TIMEOUT_MS, raceAbort } from "./transport.js";
+import { DEFAULT_REQUEST_TIMEOUT_MS, HC_ABORT_MESSAGE } from "./transport.js";
 import {
   buildProcessInfo,
   cleanHcLabel,
@@ -58,7 +59,7 @@ export class HerdrCoreSnapshots {
     this.snapshotCache = new SnapshotCache({
       ttlMs: this.config.snapshotCacheTtlMs,
       now: () => this.config.now(),
-      raceAbort,
+      abortMessage: HC_ABORT_MESSAGE,
     });
   }
 
@@ -463,7 +464,7 @@ export class HerdrCoreSnapshots {
       if (age >= 0 && age < this.config.snapshotCacheTtlMs) return this.spacesCache.spaces;
     }
     if (this.spacesInFlight) {
-      return raceAbort(this.spacesInFlight, options.signal);
+      return raceAbort(this.spacesInFlight, options.signal, HC_ABORT_MESSAGE);
     }
     const generation = this.snapshotCache.generation;
     const created = (async (): Promise<HcSpaceDoc[]> => {
@@ -488,6 +489,6 @@ export class HerdrCoreSnapshots {
     });
     created.catch(() => undefined);
     this.spacesInFlight = created;
-    return raceAbort(created, options.signal);
+    return raceAbort(created, options.signal, HC_ABORT_MESSAGE);
   }
 }

@@ -95,9 +95,6 @@ export function resolveHerdrCoreConfig(options: HerdrCoreClientOptions = {}): He
   };
 }
 
-/** The client's dispose flag and abort signal (the shared backend `DisposeScope`). */
-export { DisposeScope as HcDisposeScope } from "../backend/dispose-scope.js";
-
 /** Per-terminal-address bookkeeping: revisions, pending launches and the last resolved TTY. */
 export class HcAddressState {
   readonly revisionByAddr = new Map<string, number>();

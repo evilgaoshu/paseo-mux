@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { raceAbort as raceAbortWith } from "../backend/async.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TMUX_TIMEOUT_MS = 5000;
+/** Message of tmux's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
+export const TMUX_ABORT_MESSAGE = "tmux request aborted";
 /** Tab delimiter used in `tmux -F` format strings (`tmux` octal-escapes non-tab C0 control chars like `\x1f`). */
 export const TMUX_FIELD_SEP = "\t";
 
@@ -56,11 +57,6 @@ export function createTmuxExec({
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || (error as NodeJS.ErrnoException).code === "ABORT_ERR");
-}
-
-/** The shared `raceAbort` with tmux's abort message. */
-export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  return raceAbortWith(promise, signal, "tmux request aborted");
 }
 
 export function isNoServerError(error: unknown): boolean {

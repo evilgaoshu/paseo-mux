@@ -13,16 +13,16 @@ import {
   RpcTransportError,
 } from "./transport.js";
 import type { HcTerminal } from "./parse.js";
-import type { HcDisposeScope } from "./core.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
 
 /** Persistent UDS JSON-RPC connection and framed bracketed paste of `HerdrCoreClient`. */
 export class HerdrCoreRpc {
   private readonly socketPath: string;
   private readonly maxBufferBytes: number;
-  private readonly scope: HcDisposeScope;
+  private readonly scope: DisposeScope;
   private rpcConn: PersistentRpcConn | null = null;
 
-  constructor(deps: { socketPath: string; maxBufferBytes: number; scope: HcDisposeScope }) {
+  constructor(deps: { socketPath: string; maxBufferBytes: number; scope: DisposeScope }) {
     this.socketPath = deps.socketPath;
     this.maxBufferBytes = deps.maxBufferBytes;
     this.scope = deps.scope;
