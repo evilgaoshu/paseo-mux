@@ -6,6 +6,12 @@ import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
 import { matchesSubscription } from "../backend/observer-hub.js";
 
 export const DEFAULT_REX_DEBOUNCE_MS = 80;
+/**
+ * Minimum spacing between the starts of two snapshot fetches of a remote host's observer. A remote fetch is a full
+ * `rex -S <host>` scan over SSH (sessions, layouts and one inspect per block), so a burst of pushed events must not run
+ * them back to back; the first event after a quiet spell still reconciles after `debounceMs`.
+ */
+export const DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS = 5_000;
 export const DEFAULT_REX_MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
@@ -38,6 +44,13 @@ export interface RexObserverOptions {
   subscriptions?: readonly SubscriptionDescriptor[];
   signal?: AbortSignal;
   debounceMs?: number;
+  /**
+   * Minimum ms between the starts of two snapshot fetches (default 0: back to back). Events arriving sooner coalesce
+   * into one trailing reconcile, which still fetches live once the interval has passed.
+   */
+  minReconcileIntervalMs?: number;
+  /** Tests: clock for `minReconcileIntervalMs` (default `Date.now`). */
+  now?: () => number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   /** Maximum UTF-8 byte length of a single NDJSON line before disconnecting and reconnecting (default 4 MiB). */
@@ -126,6 +139,10 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
   const rexBin = options.rexBin ?? "rex";
   const server = options.server ?? null;
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS);
+  const minReconcileIntervalMs = Math.max(0, options.minReconcileIntervalMs ?? 0);
+  const now = options.now ?? (() => Date.now());
+  /** Start of the latest snapshot fetch (priming or reconcile); spaces the next one by `minReconcileIntervalMs`. */
+  let lastFetchStartedAt = Number.NEGATIVE_INFINITY;
   const reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
   const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
   const maxLineBytes = Math.max(1, options.maxLineBytes ?? DEFAULT_REX_MAX_LINE_BYTES);
@@ -328,12 +345,14 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
           try {
             do {
               dirty = false;
+              lastFetchStartedAt = now();
               const snap = await options.snapshot(controller.signal);
               if (closed) return;
               const events = diffAndBuildEvents(known, snap, emitEvents);
               for (const ev of events) outQueue.push(ev);
               if (events.length > 0) notifyQueue();
-            } while (dirty && !closed);
+              // Spaced observers hand a burst that arrived meanwhile back to the scheduler instead of refetching now.
+            } while (dirty && !closed && minReconcileIntervalMs === 0);
           } catch (err) {
             if (!closed) {
               streamError = err instanceof Error ? err.message : String(err);
@@ -343,13 +362,15 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
           } finally {
             reconciling = false;
           }
+          if (dirty && !closed && !streamEnded) scheduleReconcile();
         };
 
         const scheduleReconcile = () => {
           if (closed) return;
           dirty = true;
           if (reconciling) return;
-          if (debounceMs === 0) {
+          const wait = Math.max(debounceMs, lastFetchStartedAt + minReconcileIntervalMs - now());
+          if (wait <= 0) {
             void runReconcile(true);
             return;
           }
@@ -357,12 +378,13 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
           debounceTimer = setTimeout(() => {
             debounceTimer = null;
             void runReconcile(true);
-          }, debounceMs);
+          }, wait);
           debounceTimer.unref?.();
         };
 
         // Prime initial snapshot before spawning the push stream.
         try {
+          lastFetchStartedAt = now();
           const initialSnap = await options.snapshot(controller.signal);
           if (closed) return;
           diffAndBuildEvents(known, initialSnap, false);
