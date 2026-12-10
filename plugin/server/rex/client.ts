@@ -1,18 +1,39 @@
 import {
   dispatchBackendRequest,
+  type BackendCapabilities,
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { mergeSubscriptions } from "../backend/observer.js";
+import { SharedObserverHub } from "../backend/observer-hub.js";
 import {
   BackendError,
+  type AgentPromptParams,
   type BackendSubscription,
   type RequestOptions,
   type SubscriptionDescriptor,
 } from "../backend/types.js";
-import type { IntegrationListResult, PingResult } from "../backend/protocol.js";
+import type {
+  AgentInfo,
+  AgentInfoResult,
+  AgentListResult,
+  AgentPromptedResult,
+  GuardedSendKeysResult,
+  IntegrationListResult,
+  PaneListResult,
+  PaneProcessIdentityResult,
+  PaneProcessInfoResult,
+  PaneReadResult,
+  PingResult,
+  TabCreatedResult,
+  TabListResult,
+  WorkspaceCreatedResult,
+  WorkspaceListResult,
+} from "../backend/protocol.js";
 import { listHookIntegrations } from "../backend/hook-store.js";
 import {
   clearRexSessionHook,
@@ -44,11 +65,26 @@ import {
   toRexWorkspaceId,
   type RexTarget,
 } from "./ids.js";
-import { createRexObserver, DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, type RexChildProcess, type RexSpawnFn } from "./observer.js";
+import {
+  createRexObserver,
+  DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS,
+  type RexChildProcess,
+  type RexObserverSnapshot,
+  type RexSpawnFn,
+} from "./observer.js";
 import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
 import { asNumber, asRecord, asString, parseJsonSafe, parseRexVersionJson } from "./parse.js";
-import type { RexClientOptions } from "./core.js";
-import { RexAgentsLayer } from "./agents.js";
+import {
+  RexBlockRegistry,
+  RexDisposeScope,
+  RexTransport,
+  resolveRexCoreConfig,
+  type RexClientOptions,
+  type RexCoreConfig,
+} from "./core.js";
+import { RexHostSnapshots } from "./snapshot.js";
+import { RexInspector } from "./session-resolve.js";
+import { RexAgents } from "./agents.js";
 export {
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
   isRexServerUnreachable,
@@ -110,36 +146,71 @@ export interface RexStatusInfo {
  * Superlogical `Rex` CLI backend implementing `PaneBackendClient`.
  * Enforces `--autostart=false` + `REX_AUTOSTART=0` on every call and validates `rex version --json`
  * so Debian/Fedora Perl `(R)?ex` is never misidentified as Superlogical Rex.
+ *
+ * A thin facade over injected collaborators: the resolved config, dispose scope, block registry and `rex` CLI
+ * transport (`core.ts`), the host snapshot cache and raw listings (`snapshot.ts`), block inspection and process
+ * identity (`session-resolve.ts`), and workspace/tab/pane writes and agent interaction (`agents.ts`).
  */
-export class RexClient extends RexAgentsLayer implements PaneBackend {
+export class RexClient implements PaneBackend {
+  private readonly config: RexCoreConfig;
+  private readonly scope = new RexDisposeScope();
+  private readonly blocks = new RexBlockRegistry();
+  private readonly transport: RexTransport;
+  private readonly snapshots: RexHostSnapshots;
+  private readonly inspector: RexInspector;
+  private readonly agents: RexAgents;
+  private readonly activeSubscriptions = new Set<() => void>();
+  private readonly observerHub = new SharedObserverHub();
+
+  constructor(options: RexClientOptions = {}) {
+    const config = resolveRexCoreConfig(options);
+    this.config = config;
+    this.transport = new RexTransport({ config, scope: this.scope });
+    this.snapshots = new RexHostSnapshots({
+      config,
+      scope: this.scope,
+      transport: this.transport,
+      blocks: this.blocks,
+      inspectBlock: (block, inspectOptions) => this.inspector.inspectBlock(block, inspectOptions),
+    });
+    this.inspector = new RexInspector({ config, transport: this.transport, snapshots: this.snapshots, blocks: this.blocks });
+    this.agents = new RexAgents({
+      config,
+      transport: this.transport,
+      snapshots: this.snapshots,
+      inspector: this.inspector,
+      blocks: this.blocks,
+    });
+  }
+
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: true,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+    };
+  }
+
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.disposeController.abort(new BackendError("aborted", "rex client disposed"));
+    if (this.scope.disposed) return;
+    this.scope.dispose(new BackendError("aborted", "rex client disposed"));
     this.observerHub.dispose();
     for (const close of [...this.activeSubscriptions]) {
       close();
     }
     this.activeSubscriptions.clear();
-    this.customNames.clear();
-    this.revisionByBlock.clear();
-    this.pendingLaunches.clear();
-    this.hostSnapshots.clear();
-    this.hostInFlight.clear();
-    this.hostGeneration.clear();
-    this.remoteFailureCount.clear();
-    this.cachedRemoteHosts = null;
-    this.remoteHostsInFlight = null;
+    this.blocks.clear();
+    this.snapshots.clear();
   }
 
   /** Probe Rex installation (rejecting Perl `(R)?ex`) and live server status without autostarting. */
   async rexStatus(options: RequestOptions = {}): Promise<RexStatusInfo> {
     let version: string | null = null;
     try {
-      const { stdout } = await this.execRex(["version", "--json"], {
+      const { stdout } = await this.transport.execRex(["version", "--json"], {
         signal: options.signal,
-        env: this.baseEnv,
+        env: this.config.baseEnv,
       });
       version = parseRexVersionJson(stdout);
       if (!version) {
@@ -167,20 +238,20 @@ export class RexClient extends RexAgentsLayer implements PaneBackend {
     }
 
     try {
-      const { stdout } = await this.runServerFor(null, ["server", "status", "--json"], { signal: options.signal });
+      const { stdout } = await this.transport.runServerFor(null, ["server", "status", "--json"], { signal: options.signal });
       const statusObj = asRecord(parseJsonSafe(stdout));
       const reportedSessions = asNumber(statusObj?.sessions) ?? asNumber(statusObj?.session_count);
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
-      const localSessions = reportedSessions === undefined ? (await this.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
-      const localBlocks = reportedBlocks === undefined ? (await this.rawListBlocksFor(null, options).catch(() => [])).length : reportedBlocks;
+      const localSessions = reportedSessions === undefined ? (await this.snapshots.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
+      const localBlocks = reportedBlocks === undefined ? (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length : reportedBlocks;
       let cachedRemoteSessions = 0;
       let cachedRemoteBlocks = 0;
-      for (const [key, snap] of this.hostSnapshots) {
+      for (const [key, snap] of this.snapshots.hostSnapshots) {
         if (!key) continue;
         cachedRemoteSessions += snap.sessions.length;
         cachedRemoteBlocks += snap.blocks.length;
       }
-      this.warmRemoteHostsInBackground();
+      this.snapshots.warmRemoteHostsInBackground();
       return {
         installed: true,
         running: true,
@@ -235,8 +306,8 @@ export class RexClient extends RexAgentsLayer implements PaneBackend {
   /** Report status of installed lightweight session hooks (Rex natively supports OSC 7501/7577 too). */
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
     const integrations = await listHookIntegrations("rex", {
-      home: this.hookOpts.home,
-      env: this.hookOpts.env,
+      home: this.config.hookOpts.home,
+      env: this.config.hookOpts.env,
     });
     return {
       type: "integration_list",
@@ -263,11 +334,11 @@ export class RexClient extends RexAgentsLayer implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
-    if (this.disposed) {
+    if (this.scope.disposed) {
       const empty = (async function* () {})();
       return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
-    const signal = this.effectiveSignal(options.signal);
+    const signal = this.scope.effectiveSignal(options.signal);
     const byHost = new Map<string | null, SubscriptionDescriptor[]>();
     const unscoped: SubscriptionDescriptor[] = [];
     for (const sub of subscriptions) {
@@ -307,26 +378,142 @@ export class RexClient extends RexAgentsLayer implements PaneBackend {
       subscriptions,
       (upstreamSignal) =>
         createRexObserver({
-          rexBin: this.explicitRexBin ?? "rex",
-          resolveRexBin: this.spawnRex ? undefined : () => this.resolveBin(),
+          rexBin: this.config.explicitRexBin ?? "rex",
+          resolveRexBin: this.config.spawnRex ? undefined : () => this.transport.resolveBin(),
           server,
-          env: this.baseEnv,
-          spawnRex: this.spawnRex,
+          env: this.config.baseEnv,
+          spawnRex: this.config.spawnRex,
           // Always fetch live for the observed host so pushed `rex events` never diff against a stale TTL cache. The
           // local fetch is shared with (and cached for) overview polls; see fetchLocalSnapshotLive.
           snapshot: (snapSignal) =>
             (server
-              ? this.fetchHostSnapshot(server, { signal: snapSignal })
-              : this.fetchLocalSnapshotLive({ signal: snapSignal })
+              ? this.snapshots.fetchHostSnapshot(server, { signal: snapSignal })
+              : this.snapshots.fetchLocalSnapshotLive({ signal: snapSignal })
             ).then((snap) => ({ panes: snap.panes, agents: snap.agents })),
           signal: upstreamSignal,
-          debounceMs: this.debounceMs,
+          debounceMs: this.config.debounceMs,
           // A remote fetch is a full SSH scan: space a burst's fetches, never longer than the host's cache TTL (0 when
           // tests inject the runner). Each fetch is still live, and the last event of a burst is always reconciled.
-          ...(server ? { minReconcileIntervalMs: Math.min(DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, this.remoteCacheTtlMs) } : {}),
+          ...(server ? { minReconcileIntervalMs: Math.min(DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, this.config.remoteCacheTtlMs) } : {}),
         }),
       { signal },
     );
+  }
+
+  listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
+    return this.snapshots.listWorkspaces(options);
+  }
+
+  listTabs(options: RequestOptions = {}): Promise<TabListResult> {
+    return this.snapshots.listTabs(options);
+  }
+
+  listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
+    return this.snapshots.listPanes(options);
+  }
+
+  /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
+  snapshotState(options: RequestOptions = {}): Promise<RexObserverSnapshot> {
+    return this.snapshots.snapshotState(options);
+  }
+
+  /**
+   * Live by default: identity checks (validation, restart, launch) must not see a pid that outlived an agent restart
+   * by a cache TTL. Only overview reads (`cached`, e.g. cross-backend dedup probes) may use the snapshot cache.
+   */
+  paneProcessInfo(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessInfoResult> {
+    return this.inspector.paneProcessInfo(paneId, options, cached);
+  }
+
+  inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    return this.inspector.inspectProcessIdentity(paneId, options, cached);
+  }
+
+  createWorkspace(params: { cwd?: string; label?: string }, options: RequestOptions = {}): Promise<WorkspaceCreatedResult> {
+    return this.agents.createWorkspace(params, options);
+  }
+
+  closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.closeWorkspace(workspaceId, options);
+  }
+
+  createTab(
+    params: { workspaceId?: string; cwd?: string; label?: string },
+    options: RequestOptions = {},
+  ): Promise<TabCreatedResult> {
+    return this.agents.createTab(params, options);
+  }
+
+  closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.closeTab(tabId, options);
+  }
+
+  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.closePane(paneId, options);
+  }
+
+  readPane(
+    paneId: string,
+    params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
+    options: RequestOptions = {},
+  ): Promise<PaneReadResult> {
+    return this.agents.readPane(paneId, params, options);
+  }
+
+  paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.paneSendKeys(paneId, keys, options);
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
+  }
+
+  sendText(paneId: string, text: string, options: RequestOptions = {}, bracketed = false): Promise<{ type: "ok" }> {
+    return this.agents.sendText(paneId, text, options, bracketed);
+  }
+
+  /**
+   * With `terminalId` (a session validating its bound pane) the list is read live from the pane's own host, bypassing
+   * the overview cache. A remote host that cannot be reached throws instead of yielding an empty list: an outage must
+   * surface as a disconnect, never as "agent unavailable".
+   */
+  agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+    return this.agents.agentList(options, terminalId);
+  }
+
+  agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    return this.agents.agentGet(target, options);
+  }
+
+  renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    return this.agents.renameAgent(target, name, options);
+  }
+
+  startAgent(
+    params: {
+      name?: string;
+      kind: string;
+      paneId?: string;
+      workspaceId?: string;
+      tabId?: string;
+      cwd?: string;
+      args?: readonly string[];
+    },
+    options: RequestOptions = {},
+  ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    return this.agents.startAgent(params, options);
+  }
+
+  agentPrompt(
+    params: AgentPromptParams & { allowWorking?: boolean },
+    options: RequestOptions = {},
+  ): Promise<AgentPromptedResult> {
+    return this.agents.agentPrompt(params, options);
   }
 }
 

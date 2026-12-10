@@ -719,7 +719,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
 
     // 3. Same-harness process replacement within cache TTL (same sessionRef, new PID) MUST freeze immediately
     // via live `pane.process_info` / `pane.process_identity`, even when the overview cache still holds the old PID.
-    (rexClient as unknown as { invalidateHostCache(host: string | null): void }).invalidateHostCache(null);
+    (rexClient as unknown as { snapshots: { invalidateHostCache(host: string | null): void } }).snapshots.invalidateHostCache(null);
     const rewarmed = await rexClient.request("agent.list", {});
     expect(rewarmed.agents[0]!.agent_session?.value).toBe("session-new");
     expect((await rexClient.request("pane.process_info", { pane_id: "rex:block:b1", cached: true })).process_info.foreground_process_group_id).toBe(302);
@@ -916,7 +916,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     // Simulate persistent remote outage so `startRemoteHostFetch` records failure count / empty snapshot in `hostSnapshots`.
     remoteDown = true;
     for (let i = 0; i < 3; i++) {
-      await (client as unknown as { startRemoteHostFetch(host: string): Promise<unknown> }).startRemoteHostFetch("devbox");
+      await (client as unknown as { snapshots: { startRemoteHostFetch(host: string): Promise<unknown> } }).snapshots.startRemoteHostFetch("devbox");
     }
 
     // Targeted agent.list MUST query strict liveAgentsFor and throw (disconnect, never freeze).

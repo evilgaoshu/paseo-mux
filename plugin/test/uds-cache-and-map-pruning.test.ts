@@ -657,11 +657,13 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
     });
     cleanups.push(() => client.dispose());
 
-    const internals = client as unknown as {
-      customNames: Map<string, string | null>;
-      revisionByBlock: Map<string, number>;
-      pendingLaunches: Map<string, unknown>;
-    };
+    const internals = (client as unknown as {
+      blocks: {
+        customNames: Map<string, string | null>;
+        revisionByBlock: Map<string, number>;
+        pendingLaunches: Map<string, unknown>;
+      };
+    }).blocks;
 
     // Populate maps across local blocks b1/b2/b3 and remote host block box/block:r1.
     for (const id of ["rex:block:b1", "rex:block:b2", "rex:block:b3", "rex:box/block:r1"]) {
