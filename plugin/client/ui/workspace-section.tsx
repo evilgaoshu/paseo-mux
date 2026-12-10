@@ -70,6 +70,13 @@ function remoteWorkspaceFootnote(
             : `Panes on ${names} are remote · couldn't load chats from ${labels}`,
           showCopySetup: false,
         };
+      case "no-backend":
+        return {
+          text: isRemote
+            ? `Remote host · paseo-mux on ${labels} has no terminal backend available`
+            : `Panes on ${names} are remote · paseo-mux on ${labels} has no terminal backend available`,
+          showCopySetup: false,
+        };
       case "missing-plugin":
         return {
           text: isRemote
@@ -95,6 +102,8 @@ function remoteWorkspaceFootnote(
         return `${machine} (multiple hosts match)`;
       case "query-error":
         return `${status.hostLabel} (couldn't load chats)`;
+      case "no-backend":
+        return `${status.hostLabel} (no terminal backend)`;
       case "missing-plugin":
         return `${machine} (install paseo-mux)`;
       default:
