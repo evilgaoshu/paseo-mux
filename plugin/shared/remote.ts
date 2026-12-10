@@ -89,14 +89,42 @@ export function matchRemoteHost<H extends RemoteHostSummary = RemoteHostSummary>
 /** Structural subset of a Paseo agent snapshot read from `agents.list().entries`. */
 export interface RemoteAgentSnapshot {
   readonly id: string;
+  /** Paseo provider id, e.g. `mux-claude`. */
+  readonly provider?: string | null;
   readonly archivedAt?: string | null;
   readonly updatedAt?: string | null;
   readonly lastUserMessageAt?: string | null;
   readonly createdAt?: string | null;
   readonly metadata?: Readonly<Record<string, unknown>> | null;
+  /** Paseo persistence handle; mux chats carry their binding in it (see `decodePluginPersistence` in server/rpc.ts). */
+  readonly persistence?: { readonly sessionId?: string; readonly metadata?: Readonly<Record<string, unknown>> | null } | null;
 }
 
 export type RemoteAgentListEntry = { readonly agent: RemoteAgentSnapshot } | RemoteAgentSnapshot;
+
+/** A native session reference (`agent_session`), as bindings and `metadata.mux` record it. */
+export interface RemoteSessionRef {
+  readonly kind: string;
+  readonly value: string;
+}
+
+/** One unarchived mux chat on a remote host, bound to a pane there. */
+export interface RemoteBoundChat {
+  readonly agentId: string;
+  /** Harness adapter id (`claude`, `pi`, ...); the pane's provider must be `mux-<harness>`. */
+  readonly harness: string;
+  /** The native session the chat was bound to; null for pane-mode bindings or a lazy ref not yet adopted. */
+  readonly sessionRef: RemoteSessionRef | null;
+  /** From `metadata.mux.outcome`; null when the remote host never mirrored metadata (binding read from persistence). */
+  readonly outcome: "active" | "readonly" | null;
+  readonly activityMs: number;
+}
+
+/** `localTerminalId -> chats bound to it`, best candidate first (see {@link remoteBoundIndex}). */
+export type RemoteBoundChats = ReadonlyMap<string, readonly RemoteBoundChat[]>;
+
+/** Must match `PERSISTENCE_VERSION` in server/binding.ts (a test pins this). */
+export const MUX_PERSISTENCE_VERSION = 1;
 
 function unwrapAgentEntry(entry: RemoteAgentListEntry): RemoteAgentSnapshot | null {
   if (typeof entry !== "object" || entry === null) return null;
@@ -113,24 +141,93 @@ function agentActivityMs(agent: RemoteAgentSnapshot): number {
   return agent.createdAt ? Date.parse(agent.createdAt) || 0 : 0;
 }
 
-function activeMuxTerminalId(metadata: RemoteAgentSnapshot["metadata"]): string | null {
-  if (!metadata || typeof metadata !== "object") return null;
-  const mux = metadata[MUX_METADATA_KEY];
-  if (!mux || typeof mux !== "object" || Array.isArray(mux)) return null;
-  const record = mux as Record<string, unknown>;
-  if ("version" in record && record.version !== undefined && record.version !== MUX_METADATA_VERSION) return null;
-  if ("outcome" in record && record.outcome !== undefined && record.outcome !== "active") return null;
-  return typeof record.terminalId === "string" && record.terminalId.length > 0 ? record.terminalId : null;
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function asSessionRef(value: unknown): RemoteSessionRef | null {
+  const record = asRecord(value);
+  if (!record || typeof record.kind !== "string" || typeof record.value !== "string" || !record.value) return null;
+  return { kind: record.kind, value: record.value };
+}
+
+function harnessOfProvider(provider: unknown): string | null {
+  return typeof provider === "string" && provider.startsWith("mux-") && provider.length > 4 ? provider.slice(4) : null;
+}
+
+interface DecodedBinding {
+  readonly terminalId: string;
+  readonly harness: string;
+  readonly sessionRef: RemoteSessionRef | null;
+}
+
+/** The binding a mux chat persists (always written, unlike the best-effort `metadata.mux` mirror). */
+function persistedBinding(agent: RemoteAgentSnapshot): DecodedBinding | null {
+  const harness = harnessOfProvider(agent.provider);
+  const handle = agent.persistence;
+  if (!harness || !handle) return null;
+  let raw: unknown = handle.metadata?.pluginProviderPersistence;
+  if (raw === undefined && typeof handle.sessionId === "string" && handle.sessionId.startsWith("plugin:")) {
+    try {
+      raw = JSON.parse(handle.sessionId.slice(7));
+    } catch {
+      return null;
+    }
+  }
+  const record = asRecord(raw);
+  if (!record || record.version !== MUX_PERSISTENCE_VERSION) return null;
+  const data = asRecord(record.data);
+  if (!data || typeof data.terminalId !== "string" || !data.terminalId || data.harness !== harness) return null;
+  return { terminalId: data.terminalId, harness, sessionRef: asSessionRef(data.sessionRef) };
+}
+
+interface DecodedMetadata extends DecodedBinding {
+  readonly outcome: "active" | "readonly" | null;
+}
+
+function metadataBinding(agent: RemoteAgentSnapshot): DecodedMetadata | null {
+  const mux = asRecord(agent.metadata?.[MUX_METADATA_KEY]);
+  if (!mux) return null;
+  if (mux.version !== undefined && mux.version !== MUX_METADATA_VERSION) return null;
+  if (typeof mux.terminalId !== "string" || !mux.terminalId) return null;
+  const harness = typeof mux.harness === "string" && mux.harness ? mux.harness : harnessOfProvider(agent.provider);
+  if (!harness) return null;
+  const outcome = mux.outcome === "active" || mux.outcome === "readonly" ? mux.outcome : null;
+  return { terminalId: mux.terminalId, harness, sessionRef: asSessionRef(mux.sessionRef), outcome };
+}
+
+/** The chat's binding: persistence is authoritative; `metadata.mux` adds the outcome, or stands in when persistence is unreadable. */
+function boundChatOf(agent: RemoteAgentSnapshot, activityMs: number): { terminalId: string; chat: RemoteBoundChat } | null {
+  const persisted = persistedBinding(agent);
+  const meta = metadataBinding(agent);
+  const binding = persisted ?? meta;
+  if (!binding) return null;
+  const outcome = meta && meta.terminalId === binding.terminalId && meta.harness === binding.harness ? meta.outcome : null;
+  return {
+    terminalId: binding.terminalId,
+    chat: { agentId: agent.id, harness: binding.harness, sessionRef: binding.sessionRef, outcome, activityMs },
+  };
+}
+
+/** Active chats first, then chats with an unknown outcome, then frozen ones; newest first; ties by agent id. */
+const OUTCOME_RANK = { active: 0, unknown: 1, readonly: 2 } as const;
+function compareBoundChats(a: RemoteBoundChat, b: RemoteBoundChat): number {
+  return (
+    OUTCOME_RANK[a.outcome ?? "unknown"] - OUTCOME_RANK[b.outcome ?? "unknown"] ||
+    b.activityMs - a.activityMs ||
+    a.agentId.localeCompare(b.agentId)
+  );
 }
 
 /**
- * Build a `localTerminalId -> agentId` lookup from a remote Paseo host's `agents.list` entries using `metadata.mux.terminalId`.
- *
- * - Deduplicates repeated `agent.id` entries across paginated results (newest snapshot wins).
- * - Excludes archived chats (`archivedAt` truthy) and frozen chats (`metadata.mux.outcome === "readonly"`).
- * - Selects the primary chat per `terminalId` using the same newest-activity + `agentId.localeCompare` tie-breaker as `server/rpc.ts`.
+ * Index a remote Paseo host's unarchived mux chats by the pane they are bound to (`localTerminalId -> chats`), mirroring
+ * how `muxChats` in server/rpc.ts reads them:
+ * - The binding comes from the chat's plugin persistence, falling back to the best-effort `metadata.mux` mirror.
+ * - Repeated `agent.id` entries across pages are deduplicated (newest snapshot wins); archived chats are dropped.
+ * - Frozen (`outcome: "readonly"`) chats are kept, ranked after active ones: like a local frozen chat, one whose pane still
+ *   runs the same session stays that pane's chat. {@link pickRemoteBoundChat} chooses which one a row opens.
  */
-export function remoteBoundIndex(entries: readonly RemoteAgentListEntry[]): ReadonlyMap<string, string> {
+export function remoteBoundIndex(entries: readonly RemoteAgentListEntry[]): RemoteBoundChats {
   const byId = new Map<string, { agent: RemoteAgentSnapshot; activityMs: number }>();
   for (const entry of entries) {
     const agent = unwrapAgentEntry(entry);
@@ -142,26 +239,39 @@ export function remoteBoundIndex(entries: readonly RemoteAgentListEntry[]): Read
     }
   }
 
-  const bestByTerminal = new Map<string, { agentId: string; activityMs: number }>();
+  const byTerminal = new Map<string, RemoteBoundChat[]>();
   for (const { agent, activityMs } of byId.values()) {
     if (agent.archivedAt) continue;
-    const terminalId = activeMuxTerminalId(agent.metadata);
-    if (!terminalId) continue;
-    const best = bestByTerminal.get(terminalId);
-    if (
-      !best ||
-      activityMs > best.activityMs ||
-      (activityMs === best.activityMs && agent.id.localeCompare(best.agentId) < 0)
-    ) {
-      bestByTerminal.set(terminalId, { agentId: agent.id, activityMs });
-    }
+    const bound = boundChatOf(agent, activityMs);
+    if (!bound) continue;
+    const list = byTerminal.get(bound.terminalId);
+    if (list) list.push(bound.chat);
+    else byTerminal.set(bound.terminalId, [bound.chat]);
   }
+  for (const list of byTerminal.values()) list.sort(compareBoundChats);
+  return byTerminal;
+}
 
-  const out = new Map<string, string>();
-  for (const [terminalId, { agentId }] of bestByTerminal) {
-    out.set(terminalId, agentId);
+/**
+ * The chat a remote pane's row should open, or null when none of the chats bound to its terminal belongs to the agent
+ * now running there. Mirrors `liveChat` in server/rpc.ts as far as the client can see: a plain pane or one with no
+ * harness has no chat; the chat's harness must be the pane's; and when both the chat and the pane know their native
+ * session, they must be the same session (an older conversation after `/new` is history, not the pane's chat).
+ */
+export function pickRemoteBoundChat(
+  chats: readonly RemoteBoundChat[] | undefined,
+  pane: { readonly plain: boolean; readonly provider: string | null; readonly sessionRef?: RemoteSessionRef | null },
+): RemoteBoundChat | null {
+  if (!chats || chats.length === 0 || pane.plain) return null;
+  const harness = harnessOfProvider(pane.provider);
+  if (!harness) return null;
+  const paneRef = pane.sessionRef ?? null;
+  for (const chat of chats) {
+    if (chat.harness !== harness) continue;
+    if (paneRef && chat.sessionRef && (paneRef.kind !== chat.sessionRef.kind || paneRef.value !== chat.sessionRef.value)) continue;
+    return chat;
   }
-  return out;
+  return null;
 }
 
 export interface RemoteProviderEntry {

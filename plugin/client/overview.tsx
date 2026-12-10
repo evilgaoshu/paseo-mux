@@ -50,6 +50,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const workspaces = data?.workspaces ?? NO_WORKSPACES;
   const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null);
   const refreshRemote = remoteHosts.refreshRemote;
+  // The refresh button and Retry re-probe every remote host too. A row or sheet action (`onChanged`) refreshes only
+  // this daemon's overview: a cross-host bind refetches its own host, and a local action changes nothing remote.
   const refreshAll = useCallback(() => {
     refresh();
     refreshRemote();
@@ -349,14 +351,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           theme={theme}
           styles={styles}
           navigation={navigation}
-          onChanged={refreshAll}
+          onChanged={refresh}
           onMore={openPane}
           onNew={openNew}
           onShowTerminals={showTerminals}
         />
       ))}
 
-      <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} remoteHosts={remoteHosts} theme={theme} styles={styles} navigation={navigation} onChanged={refreshAll} />
+      <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} remoteHosts={remoteHosts} theme={theme} styles={styles} navigation={navigation} onChanged={refresh} />
       <NewSheet
         open={sheet?.kind === "new"}
         initialWorkspaceId={sheet?.kind === "new" ? sheet.workspaceId : null}
@@ -366,7 +368,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         theme={theme}
         styles={styles}
         navigation={navigation}
-        onChanged={refreshAll}
+        onChanged={refresh}
       />
       <BackendsSheet
         open={sheet?.kind === "backends"}

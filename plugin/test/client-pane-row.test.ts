@@ -3,6 +3,7 @@ import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../clien
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import type { ThemeColors } from "../client/ui/theme-colors.js";
 import type { FlatAgent } from "../client/view.js";
+import { boundChats } from "./remote-fixtures.js";
 
 type TestRemoteMachineStatus =
   | { readonly kind: "ready"; readonly serverId: string; readonly hostLabel: string; readonly target: RemoteHostTargetState & { readonly serverId: string } }
@@ -19,7 +20,7 @@ interface TestRemoteHostsState {
   readonly byMachine: ReadonlyMap<string, TestRemoteMachineStatus>;
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
-  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
 }
 
 type TestTheme = { colors: ThemeColors };
@@ -606,7 +607,7 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-pi"]),
-              boundAgents: new Map([["hc:t3", "remote-agent-42"]]),
+              boundAgents: boundChats([["hc:t3", "remote-agent-42"]]),
             },
           },
         ],
@@ -641,7 +642,7 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-pi"]),
-              boundAgents: new Map(),
+              boundAgents: boundChats([]),
             },
           },
         ],

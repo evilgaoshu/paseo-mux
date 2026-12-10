@@ -38,15 +38,17 @@ function remoteWorkspaceFootnote(
   });
   const kinds = new Set(statuses.map(({ status }) => status?.kind ?? "unmatched"));
   const names = pending.join(", ");
-  const labels = statuses
-    .map(({ machine, status }) => (status && "hostLabel" in status ? status.hostLabel : machine))
-    .join(", ");
+  // Several machines can resolve to one Paseo host: name each host once.
+  const hostLabels = [
+    ...new Set(statuses.map(({ machine, status }) => (status && "hostLabel" in status ? status.hostLabel : machine))),
+  ];
+  const labels = hostLabels.join(", ");
 
   if (kinds.size === 1) {
     const [onlyKind] = kinds;
     switch (onlyKind) {
       case "offline": {
-        const verb = pending.length === 1 ? "is" : "are";
+        const verb = hostLabels.length === 1 ? "is" : "are";
         return {
           text: isRemote
             ? `Remote host · ${labels} ${verb} offline in Paseo`

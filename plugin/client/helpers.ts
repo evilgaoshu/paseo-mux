@@ -2,16 +2,20 @@ import { cleanTitle } from "../shared/labels.js";
 import {
   localTerminalIdOnRemote,
   matchRemoteHost,
+  pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
+  type RemoteBoundChat,
+  type RemoteBoundChats,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
   type RemoteProviderEntry,
+  type RemoteSessionRef,
 } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, OverviewAgent, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
@@ -247,16 +251,20 @@ export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo 
 export {
   localTerminalIdOnRemote,
   matchRemoteHost,
+  pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
+  type RemoteBoundChat,
+  type RemoteBoundChats,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
   type RemoteProviderEntry,
+  type RemoteSessionRef,
 };
 
 /**
@@ -280,8 +288,8 @@ export interface RemoteHostTargetState {
   readonly muxCapable?: boolean;
   /** Optional set or list of `mux-*` provider IDs registered on the target host (from `remoteMuxProviders`). */
   readonly muxProviders?: ReadonlySet<string> | readonly string[];
-  /** `localTerminalId -> remoteAgentId` lookup on the target host (from `remoteBoundIndex`). */
-  readonly boundAgents?: ReadonlyMap<string, string>;
+  /** `localTerminalId -> chats bound to it` on the target host, best first (from `remoteBoundIndex`). */
+  readonly boundAgents?: RemoteBoundChats;
 }
 
 export interface RowActionsOptions {
@@ -357,6 +365,8 @@ export function rowActions(
     cwd: string | null;
     attach: unknown;
     canRestart: boolean;
+    /** Remote panes: the native session the pane runs, when the backend reported it. */
+    sessionRef?: RemoteSessionRef | null;
   },
   opts: RowActionsOptions,
 ): RowActions {
@@ -392,7 +402,8 @@ export function rowActions(
     }
 
     if (localTerminalId && paneIdValid && resolvedTarget && hasMuxPluginOnTarget(resolvedTarget)) {
-      const remoteAgentId = resolvedTarget.boundAgents?.get(localTerminalId) ?? null;
+      // Only a chat bound to the agent now in the pane counts (same harness, same session when both are known).
+      const remoteAgentId = pickRemoteBoundChat(resolvedTarget.boundAgents?.get(localTerminalId), agent)?.agentId ?? null;
       if (remoteAgentId) {
         return {
           openAgent: "open",

@@ -6,6 +6,7 @@ import {
   type RemoteHostTargetState,
 } from "../client/helpers.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
+import { boundChats } from "./remote-fixtures.js";
 
 type TestRemoteMachineStatus =
   | { readonly kind: "ready"; readonly serverId: string; readonly hostLabel: string; readonly target: RemoteHostTargetState & { readonly serverId: string } }
@@ -22,7 +23,7 @@ interface TestRemoteHostsState {
   readonly byMachine: ReadonlyMap<string, TestRemoteMachineStatus>;
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
-  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
 }
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
@@ -468,7 +469,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-pi"]),
-              boundAgents: new Map([["hc:t3", "remote-agent-1"]]),
+              boundAgents: boundChats([["hc:t3", "remote-agent-1"]]),
             },
           },
         ],
@@ -496,7 +497,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-pi"]),
-              boundAgents: new Map(),
+              boundAgents: boundChats([]),
             },
           },
         ],
@@ -543,7 +544,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-claude", "mux-pi"]),
-              boundAgents: new Map(),
+              boundAgents: boundChats([]),
             },
           },
         ],
@@ -683,7 +684,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-pi"]),
-              boundAgents: new Map([["hc:t3", "remote-agent-1"]]),
+              boundAgents: boundChats([["hc:t3", "remote-agent-1"]]),
             },
           },
         ],

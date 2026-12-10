@@ -32,6 +32,8 @@ import {
   type CompanionAction,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
+  type RemoteBoundChat,
+  type RemoteBoundChats,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
@@ -332,12 +334,17 @@ export interface RemoteHostsState {
   readonly byMachine: ReadonlyMap<string, RemoteMachineStatus>;
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
-  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
 }
 
 export const REMOTE_HOST_QUERY_KEY_PREFIX = ["mux", "remote-host"] as const;
 export const remoteHostQueryKey = (serverId: string) => ["mux", "remote-host", serverId] as const;
 export const OPTIMISTIC_BIND_TTL_MS = 30_000;
+/**
+ * Remote hosts are polled less often than the local overview: each probe pages through every chat on that host, over
+ * the network, just to rebuild the pane-to-chat index. Explicit refreshes and cross-host binds still refetch at once.
+ */
+export const REMOTE_HOST_REFETCH_MS = 30_000;
 const REMOTE_HOST_PAGE_LIMIT = 200;
 const REMOTE_HOST_MAX_PAGES = 50;
 
@@ -345,18 +352,36 @@ const EMPTY_STRINGS: readonly string[] = [];
 const EMPTY_HOSTS: readonly RemoteHostSummary[] = [];
 const EMPTY_BY_MACHINE: ReadonlyMap<string, RemoteMachineStatus> = new Map();
 const EMPTY_QUERY_RESULTS: readonly UseQueryResult<RemoteHostProbeData>[] = [];
+/**
+ * A cross-host bind can't reach the remote plugin's `mux.chat.ready` RPC (`getPaseoClient` only exposes Paseo's core
+ * API), so the remote daemon flushes the replayed history after its own fallback delay (`BIND_HISTORY_FALLBACK_MS`,
+ * 5s in server/session.ts) instead of at once. Expected: the chat opens first and its history arrives a few seconds later.
+ */
 const NOOP_READY = async () => undefined;
 
 interface RemoteHostProbeData {
   readonly muxCapable: boolean;
   readonly muxProviders: ReadonlySet<string> | undefined;
-  readonly boundAgents: ReadonlyMap<string, string>;
+  readonly boundAgents: RemoteBoundChats;
   readonly inactiveAgentIds: ReadonlySet<string>;
 }
 
 interface OptimisticBindEntry {
   readonly remoteAgentId: string;
+  /** Harness adapter id of the bound pane (`claude`), so the row's harness check accepts the optimistic chat. */
+  readonly harness: string;
   readonly recordedAt: number;
+}
+
+/** A host marked as lacking paseo-mux after a failed bind, and the probe data it was marked against. */
+interface MissingPluginMark {
+  readonly dataUpdatedAt: number;
+  /** Sorted `mux-*` providers the host listed when marked; the mark clears only once that list changes. */
+  readonly providersKey: string | null;
+}
+
+function providersKeyOf(providers: ReadonlySet<string> | undefined): string | null {
+  return providers === undefined ? null : [...providers].sort().join(",");
 }
 
 function getPaseoClientFn(): ((serverId: string) => PaseoApi) | null {
@@ -523,11 +548,17 @@ export function remoteHostQueryOptions(
     enabled: foreground,
     retry: OVERVIEW_RETRY_COUNT,
     retryDelay: overviewRetryDelay,
-    refetchInterval: foreground ? overviewRefetchInterval : false,
+    refetchInterval: foreground ? remoteHostRefetchInterval : false,
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };
 }
+
+/** The overview's error backoff, but never more often than {@link REMOTE_HOST_REFETCH_MS}. */
+const remoteHostRefetchInterval = (query: OverviewRefetchQuery): number | false => {
+  const interval = overviewRefetchInterval(query);
+  return interval === false ? false : Math.max(interval, REMOTE_HOST_REFETCH_MS);
+};
 
 function collectRemoteHcMachines(workspaces: readonly OverviewWorkspace[]): string[] {
   const seen = new Set<string>();
@@ -543,20 +574,33 @@ function collectRemoteHcMachines(workspaces: readonly OverviewWorkspace[]): stri
   return [...seen];
 }
 
+/**
+ * Puts a just-bound chat first for its pane until the remote host lists it (or the TTL runs out), so the row doesn't fall
+ * back to "Attach chat" while the new chat is not yet in `agents.list`. Another chat already listed for the pane (an
+ * older or frozen one) doesn't hide the new chat.
+ */
 function mergeOptimisticBinds(
-  base: ReadonlyMap<string, string>,
+  base: RemoteBoundChats,
   inactiveAgentIds: ReadonlySet<string>,
   optimistic: ReadonlyMap<string, OptimisticBindEntry> | undefined,
   nowMs: number,
-): ReadonlyMap<string, string> {
+): RemoteBoundChats {
   if (!optimistic || optimistic.size === 0) return base;
-  let merged: Map<string, string> | null = null;
+  let merged: Map<string, readonly RemoteBoundChat[]> | null = null;
   for (const [localTerminalId, entry] of optimistic) {
     if (nowMs - entry.recordedAt > OPTIMISTIC_BIND_TTL_MS) continue;
-    if (base.has(localTerminalId)) continue;
     if (inactiveAgentIds.has(entry.remoteAgentId)) continue;
+    const listed = base.get(localTerminalId) ?? [];
+    if (listed.some((chat) => chat.agentId === entry.remoteAgentId)) continue;
     if (!merged) merged = new Map(base);
-    merged.set(localTerminalId, entry.remoteAgentId);
+    const optimisticChat: RemoteBoundChat = {
+      agentId: entry.remoteAgentId,
+      harness: entry.harness,
+      sessionRef: null,
+      outcome: "active",
+      activityMs: entry.recordedAt,
+    };
+    merged.set(localTerminalId, [optimisticChat, ...listed]);
   }
   return merged ?? base;
 }
@@ -595,17 +639,29 @@ function sameStringIterableSet(
   return true;
 }
 
-function sameStringMap(
-  a: ReadonlyMap<string, string> | undefined,
-  b: ReadonlyMap<string, string> | undefined,
-): boolean {
+function sameBoundChat(a: RemoteBoundChat, b: RemoteBoundChat): boolean {
+  return (
+    a.agentId === b.agentId &&
+    a.harness === b.harness &&
+    a.outcome === b.outcome &&
+    a.activityMs === b.activityMs &&
+    a.sessionRef?.kind === b.sessionRef?.kind &&
+    a.sessionRef?.value === b.sessionRef?.value
+  );
+}
+
+function sameBoundChats(a: RemoteBoundChats | undefined, b: RemoteBoundChats | undefined): boolean {
   if (a === b) return true;
   const sizeA = a?.size ?? 0;
   const sizeB = b?.size ?? 0;
   if (sizeA !== sizeB) return false;
   if (a && b) {
-    for (const [key, value] of a) {
-      if (!b.has(key) || b.get(key) !== value) return false;
+    for (const [key, chats] of a) {
+      const other = b.get(key);
+      if (!other || other.length !== chats.length) return false;
+      for (let i = 0; i < chats.length; i++) {
+        if (!sameBoundChat(chats[i]!, other[i]!)) return false;
+      }
     }
   }
   return true;
@@ -620,7 +676,7 @@ function sameRemoteTarget(
     a.serverId === b.serverId &&
     a.muxCapable === b.muxCapable &&
     sameStringIterableSet(a.muxProviders, b.muxProviders) &&
-    sameStringMap(a.boundAgents, b.boundAgents)
+    sameBoundChats(a.boundAgents, b.boundAgents)
   );
 }
 
@@ -698,11 +754,11 @@ export function useRemoteHosts(
   const { supported: hasHostsSdk, hosts } = useSafeSdkHosts();
   const supported = hasHostsSdk && hasUseQueriesFn();
 
-  const [missingPluginAt, setMissingPluginAt] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const [missingPluginAt, setMissingPluginAt] = useState<ReadonlyMap<string, MissingPluginMark>>(() => new Map());
   const [optimisticBinds, setOptimisticBinds] = useState<
     ReadonlyMap<string, ReadonlyMap<string, OptimisticBindEntry>>
   >(() => new Map());
-  const latestDataUpdatedAtRef = useRef<Map<string, number>>(new Map());
+  const latestProbeRef = useRef<Map<string, MissingPluginMark>>(new Map());
   const prevMachinesRef = useRef<readonly string[]>(EMPTY_STRINGS);
   const prevMatchedServerIdsRef = useRef<readonly string[]>(EMPTY_STRINGS);
   const prevResolutionsRef = useRef<{
@@ -764,14 +820,17 @@ export function useRemoteHosts(
   );
   const queryResults = useSafeQueries(queries);
 
-  const updatedAtByServer = new Map<string, number>();
+  const latestProbeByServer = new Map<string, MissingPluginMark>();
   resolutions.matchedServerIds.forEach((serverId, index) => {
     const result = queryResults[index];
     if (result && typeof result.dataUpdatedAt === "number") {
-      updatedAtByServer.set(serverId, result.dataUpdatedAt);
+      latestProbeByServer.set(serverId, {
+        dataUpdatedAt: result.dataUpdatedAt,
+        providersKey: providersKeyOf(result.data?.muxProviders),
+      });
     }
   });
-  latestDataUpdatedAtRef.current = updatedAtByServer;
+  latestProbeRef.current = latestProbeByServer;
 
   const byMachine = useMemo(() => {
     const out = new Map<string, RemoteMachineStatus>();
@@ -828,19 +887,24 @@ export function useRemoteHosts(
 
       const result = resultByServerId.get(serverId);
       const data = result?.data;
-      const markedAt = missingPluginAt.get(serverId);
+      const mark = missingPluginAt.get(serverId);
+      // A failed bind marks the host; a later probe clears the mark only when the host's mux providers changed (the
+      // plugin was installed or updated). The same list as when marked would just offer the failing bind again.
       const autoRecovered =
-        markedAt !== undefined &&
+        mark !== undefined &&
         data !== undefined &&
-        (result?.dataUpdatedAt ?? 0) > markedAt &&
+        (result?.dataUpdatedAt ?? 0) > mark.dataUpdatedAt &&
         data.muxProviders !== undefined &&
-        data.muxProviders.size > 0;
-      const isMarkedMissing = markedAt !== undefined && !autoRecovered;
+        data.muxProviders.size > 0 &&
+        providersKeyOf(data.muxProviders) !== mark.providersKey;
+      const isMarkedMissing = mark !== undefined && !autoRecovered;
 
       let status: RemoteMachineStatus;
       if (isMarkedMissing) {
         status = { kind: "missing-plugin", serverId, hostLabel };
-      } else if (Boolean(result?.error) || result?.isError) {
+      } else if (data === undefined && (Boolean(result?.error) || result?.isError)) {
+        // A failed background refetch keeps its last good `data` (TanStack sets `error` alongside it): keep using it, so
+        // a brief network drop doesn't hide every chat button on the host until the next successful poll.
         status = {
           kind: "query-error",
           serverId,
@@ -906,18 +970,19 @@ export function useRemoteHosts(
 
   const markMissingPlugin = useCallback((serverId: string) => {
     if (!serverId) return;
-    const markedAt = latestDataUpdatedAtRef.current.get(serverId) ?? 0;
+    const mark = latestProbeRef.current.get(serverId) ?? { dataUpdatedAt: 0, providersKey: null };
     setMissingPluginAt((prev) => {
-      if (prev.get(serverId) === markedAt) return prev;
+      const current = prev.get(serverId);
+      if (current && current.dataUpdatedAt === mark.dataUpdatedAt && current.providersKey === mark.providersKey) return prev;
       const next = new Map(prev);
-      next.set(serverId, markedAt);
+      next.set(serverId, mark);
       return next;
     });
   }, []);
 
   const recordOptimisticBind = useCallback(
-    (serverId: string, localTerminalId: string, remoteAgentId: string) => {
-      if (!serverId || !localTerminalId || !remoteAgentId) return;
+    (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => {
+      if (!serverId || !localTerminalId || !remoteAgentId || !harness) return;
       const nowMs = Date.now();
       setOptimisticBinds((prev) => {
         const next = new Map<string, ReadonlyMap<string, OptimisticBindEntry>>();
@@ -931,7 +996,7 @@ export function useRemoteHosts(
           if (kept.size > 0) next.set(srv, kept);
         }
         const forServer = new Map(next.get(serverId));
-        forServer.set(localTerminalId, { remoteAgentId, recordedAt: nowMs });
+        forServer.set(localTerminalId, { remoteAgentId, harness, recordedAt: nowMs });
         next.set(serverId, forServer);
         return next;
       });
@@ -967,6 +1032,12 @@ const MISSING_PROVIDER_CODES = new Set([
   "missing_provider",
 ]);
 
+/**
+ * Whether a failed cross-host bind means the target host has no such mux provider (paseo-mux missing or too old), as
+ * opposed to an ordinary bind error. Structured error codes decide when present; otherwise only messages that name
+ * the provider registry itself count. Words like "not installed" or "missing" are left out on purpose: they also appear
+ * in harness errors ("The Pi input companion is not installed") that a reinstall of paseo-mux wouldn't fix.
+ */
 function isMissingMuxProviderError(error: unknown, preVerifiedMuxProviders: boolean): boolean {
   if (typeof error === "object" && error !== null && "code" in error) {
     const rawCode = (error as { code?: unknown }).code;
@@ -984,23 +1055,13 @@ function isMissingMuxProviderError(error: unknown, preVerifiedMuxProviders: bool
       ? (error as { userMessage: string }).userMessage
       : "";
   const text = `${errorMessage(error)} ${userMsg}`;
-  if (/\bunknown provider\b/i.test(text) || /\bno provider\b/i.test(text)) return true;
-  if (
-    /\bprovider\b[^.\n]{0,80}\b(?:not found|not registered|unregistered|unsupported|not installed|does not exist|missing)\b/i.test(
-      text,
-    )
-  ) {
+  if (/\bunknown provider\b/i.test(text) || /\bno such provider\b/i.test(text)) return true;
+  // "Provider mux-pi not found", "provider 'mux-pi' is not registered": the provider id, then the registry verdict.
+  if (/\bprovider\s+["'`]?mux-[\w-]+["'`]?\s+(?:was\s+|is\s+)?(?:not found|not registered|unregistered|does not exist)\b/i.test(text)) {
     return true;
   }
-  if (
-    /\b(?:not found|not registered|unregistered|unsupported|missing)\b[^.\n]{0,40}\bprovider\b/i.test(
-      text,
-    )
-  ) {
+  if (!preVerifiedMuxProviders && /\bprovider\s+["'`]?mux-[\w-]+["'`]?\s+(?:is\s+)?(?:unavailable|not available)\b/i.test(text)) {
     return true;
-  }
-  if (!preVerifiedMuxProviders && /\bprovider\b[^.\n]{0,80}\b(?:is\s+|not\s+)?(?:unavailable|available)\b/i.test(text)) {
-    return /\bunavailable\b|\bnot\s+available\b/i.test(text);
   }
   return false;
 }
@@ -1098,8 +1159,12 @@ export function useOpenAgent(
     onSuccess: (agentId, { agent, crossHost }) => {
       const plan = crossHost ?? resolveCrossHostBindPlan(agent, navigation, remoteHosts);
       if (plan) {
-        remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId);
+        const harness = agent.provider?.startsWith("mux-") ? agent.provider.slice(4) : "";
+        remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId, harness);
         remoteHosts?.refreshRemote(plan.serverId);
+        // The "finished, unseen" state of a remote pane lives in this daemon (keyed by its `hc:<machine>/<addr>` id).
+        markPaneSeen({ terminalId: agent.terminalId });
+        onChanged();
         openRemoteAgentSafely(navigation, agentId, plan.serverId);
         return;
       }
@@ -1116,6 +1181,7 @@ export function useOpenAgent(
         const { actions, target } = crossHost;
         if (actions.openAgent === "open") {
           if (actions.serverId && actions.remoteAgentId) {
+            markPaneSeen({ terminalId: agent.terminalId });
             openRemoteAgentSafely(navigation, actions.remoteAgentId, actions.serverId);
             return;
           }

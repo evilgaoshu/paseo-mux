@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   localTerminalIdOnRemote,
   matchRemoteHost,
+  pickRemoteBoundChat,
   primaryRowAction,
   remoteBoundIndex,
   remoteHostOf,
@@ -14,7 +15,10 @@ import {
   type RemoteHostTargetState,
 } from "../client/helpers.js";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
+import { MUX_PERSISTENCE_VERSION } from "../shared/remote.js";
+import { PERSISTENCE_VERSION } from "../server/binding.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
+import { boundChats } from "./remote-fixtures.js";
 
 function makePane(overrides: Partial<OverviewAgent> = {}): OverviewAgent {
   const terminalId = overrides.terminalId ?? "hc:homelab/t3";
@@ -169,7 +173,7 @@ describe("resolveRemoteHost and matchRemoteHost", () => {
 });
 
 describe("remoteBoundIndex and remoteMuxProviders", () => {
-  it("indexes active unarchived chats by metadata.mux.terminalId and filters out archived and readonly chats", () => {
+  it("indexes unarchived chats by metadata.mux.terminalId, drops archived ones, and ranks frozen chats after active ones", () => {
     const entries: RemoteAgentListEntry[] = [
       {
         agent: {
@@ -199,7 +203,7 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
         },
       },
       {
-        // Frozen chat (e.g. after /new or in-place restart) has outcome: "readonly" and must be skipped.
+        // Frozen chat (e.g. companion unavailable) stays indexed, ranked after the active chat even though it is newer.
         agent: {
           id: "chat-frozen",
           updatedAt: "2026-12-10T06:00:00Z",
@@ -225,8 +229,9 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
         },
       },
       {
-        // Flat snapshot form with minimal metadata.mux.terminalId also works.
+        // Flat snapshot form with minimal metadata.mux.terminalId also works; the harness comes from the provider.
         id: "chat-flat",
+        provider: "mux-agy",
         updatedAt: "2026-12-10T04:30:00Z",
         archivedAt: undefined,
         metadata: { mux: { terminalId: "hc:t14" } },
@@ -234,9 +239,9 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
     ];
 
     const index = remoteBoundIndex(entries);
-    expect([...index.entries()]).toEqual([
-      ["hc:t3", "chat-active"],
-      ["hc:t14", "chat-flat"],
+    expect([...index.entries()].map(([terminalId, chats]) => [terminalId, chats.map((chat) => [chat.agentId, chat.outcome])])).toEqual([
+      ["hc:t3", [["chat-active", "active"], ["chat-frozen", "readonly"]]],
+      ["hc:t14", [["chat-flat", null]]],
     ]);
   });
 
@@ -283,8 +288,8 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
     ];
 
     const index = remoteBoundIndex(entries);
-    expect(index.get("hc:t3")).toBe("chat-newer-user-msg");
-    expect(index.get("hc:t6")).toBe("chat-a");
+    expect(index.get("hc:t3")?.map((chat) => chat.agentId)).toEqual(["chat-newer-user-msg", "chat-older"]);
+    expect(index.get("hc:t6")?.map((chat) => chat.agentId)).toEqual(["chat-a", "chat-b"]);
   });
 
   it("deduplicates repeated agent ids across paginated entries so a newer archived/readonly snapshot wins", () => {
@@ -307,6 +312,61 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
       },
     ];
     expect(remoteBoundIndex(entries).size).toBe(0);
+  });
+
+  it("reads the binding from plugin persistence when the remote host never mirrored metadata.mux", () => {
+    const persistence = (terminalId: string, harness: string, sessionRef: unknown = null) => ({
+      provider: `mux-${harness}`,
+      sessionId: "plugin:x",
+      metadata: { pluginProviderPersistence: { version: MUX_PERSISTENCE_VERSION, data: { harness, terminalId, sessionRef } } },
+    });
+    const entries: RemoteAgentListEntry[] = [
+      // No metadata at all (host without entity metadata, or the mirror write failed).
+      { agent: { id: "chat-persisted", provider: "mux-claude", updatedAt: "2026-12-10T04:00:00Z", metadata: {}, persistence: persistence("hc:t3", "claude", { kind: "id", value: "s1" }) } },
+      // Legacy handle: the persistence is JSON in the session id.
+      {
+        agent: {
+          id: "chat-legacy",
+          provider: "mux-pi",
+          updatedAt: "2026-12-10T04:00:00Z",
+          persistence: { sessionId: `plugin:${JSON.stringify({ version: MUX_PERSISTENCE_VERSION, data: { harness: "pi", terminalId: "hc:t4", sessionRef: null } })}` },
+        },
+      },
+      // A persisted harness that disagrees with the provider is foreign: ignored.
+      { agent: { id: "chat-foreign", provider: "mux-codex", updatedAt: "2026-12-10T04:00:00Z", persistence: persistence("hc:t5", "claude") } },
+      // Persistence is authoritative over a stale metadata mirror (pane moved from hc:t8 to hc:t9).
+      { agent: { id: "chat-moved", provider: "mux-agy", updatedAt: "2026-12-10T04:00:00Z", metadata: muxMeta("hc:t8"), persistence: persistence("hc:t9", "agy") } },
+    ];
+    const index = remoteBoundIndex(entries);
+    expect(index.get("hc:t3")).toEqual([
+      { agentId: "chat-persisted", harness: "claude", sessionRef: { kind: "id", value: "s1" }, outcome: null, activityMs: Date.parse("2026-12-10T04:00:00Z") },
+    ]);
+    expect(index.get("hc:t4")?.map((chat) => [chat.agentId, chat.harness])).toEqual([["chat-legacy", "pi"]]);
+    expect(index.has("hc:t5")).toBe(false);
+    expect(index.has("hc:t8")).toBe(false);
+    expect(index.get("hc:t9")?.map((chat) => [chat.agentId, chat.outcome])).toEqual([["chat-moved", null]]);
+  });
+
+  it("keeps the shared persistence version in step with the server's", () => {
+    expect(MUX_PERSISTENCE_VERSION).toBe(PERSISTENCE_VERSION);
+  });
+
+  it("picks only a chat that belongs to the agent now in the pane (harness, session, not a plain shell)", () => {
+    const chat = (agentId: string, harness: string, sessionRef: { kind: string; value: string } | null, outcome: "active" | "readonly" | null = "active") =>
+      ({ agentId, harness, sessionRef, outcome, activityMs: 0 });
+    const chats = [chat("claude-old", "claude", { kind: "id", value: "s-old" }), chat("claude-pane", "claude", null), chat("codex-1", "codex", null)];
+
+    expect(pickRemoteBoundChat(chats, { plain: false, provider: "mux-codex" })?.agentId).toBe("codex-1");
+    // Same harness, both sessions known and different: an earlier conversation, skipped.
+    expect(pickRemoteBoundChat(chats, { plain: false, provider: "mux-claude", sessionRef: { kind: "id", value: "s-new" } })?.agentId).toBe("claude-pane");
+    expect(pickRemoteBoundChat(chats, { plain: false, provider: "mux-claude", sessionRef: { kind: "id", value: "s-old" } })?.agentId).toBe("claude-old");
+    // Pane session unknown (older daemon): the best same-harness chat.
+    expect(pickRemoteBoundChat(chats, { plain: false, provider: "mux-claude" })?.agentId).toBe("claude-old");
+    expect(pickRemoteBoundChat(chats, { plain: false, provider: "mux-pi" })).toBeNull();
+    expect(pickRemoteBoundChat(chats, { plain: true, provider: "mux-claude" })).toBeNull();
+    expect(pickRemoteBoundChat(chats, { plain: false, provider: null })).toBeNull();
+    // A frozen chat of the same session is still the pane's chat when nothing better exists.
+    expect(pickRemoteBoundChat([chat("pi-frozen", "pi", { kind: "id", value: "p" }, "readonly")], { plain: false, provider: "mux-pi", sessionRef: { kind: "id", value: "p" } })?.agentId).toBe("pi-frozen");
   });
 
   it("extracts installed mux-* providers from providers.listAvailable entries", () => {
@@ -349,8 +409,8 @@ describe("rowActions with cross-host herdr-core targets", () => {
 
   it("leaves local herdr-core, tmux, and Rex remote panes unchanged even when remote hosts are configured", () => {
     const remoteTargets = new Map<string, RemoteHostTargetState>([
-      ["srv_B", { muxCapable: true, boundAgents: new Map([["hc:t3", "remote-chat"]]) }],
-      ["srv_rex", { muxCapable: true, boundAgents: new Map([["block:b-1", "rex-chat"]]) }],
+      ["srv_B", { muxCapable: true, boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") }],
+      ["srv_rex", { muxCapable: true, boundAgents: boundChats([["block:b-1", "rex-chat"]], "agy") }],
     ]);
     const hosts: RemoteHostSummary[] = [
       hostA,
@@ -421,6 +481,31 @@ describe("rowActions with cross-host herdr-core targets", () => {
     expect(primaryRowAction(actions)).toBe("openAgent");
   });
 
+  it("doesn't open a remote chat left over from another agent or a plain shell in the same pane", () => {
+    const opts = (boundAgents: ReturnType<typeof boundChats>) => ({
+      canNavigate: true,
+      hosts: [hostA, hostB],
+      currentServerId: "srv_A",
+      remoteTargets: { srv_B: { muxProviders: new Set(["mux-agy", "mux-claude"]), boundAgents } },
+    });
+    // A Claude chat was bound to hc:t3; the pane now runs agy -> attach a new agy chat instead of opening the Claude one.
+    expect(rowActions(makePane(), opts(boundChats([["hc:t3", "claude-chat"]], "claude")))).toEqual({
+      openAgent: "bind",
+      openTerminal: true,
+      restart: false,
+      serverId: "srv_B",
+      remoteAgentId: null,
+    });
+    // The pane is a plain shell now: no chat at all.
+    expect(
+      rowActions(makePane({ plain: true, kind: null, harness: null, provider: null }), opts(boundChats([["hc:t3", "agy-chat"]], "agy"))),
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false });
+    // Same harness, but the pane reports a different native session than the chat was bound to -> attach.
+    const stale = new Map([["hc:t3", [{ agentId: "agy-old", harness: "agy", sessionRef: { kind: "id", value: "old" }, outcome: "active" as const, activityMs: 0 }]]]);
+    expect(rowActions(makePane({ sessionRef: { kind: "id", value: "new" } }), opts(stale)).openAgent).toBe("bind");
+    expect(rowActions(makePane({ sessionRef: { kind: "id", value: "old" } }), opts(stale))).toMatchObject({ openAgent: "open", remoteAgentId: "agy-old" });
+  });
+
   it("offers openAgent: 'bind' with target serverId and remoteAgentId: null when unbound on online mux-capable target host", () => {
     const actions = rowActions(makePane({ terminalId: "hc:homelab/t6", paneId: "hc:homelab/t6" }), {
       canNavigate: true,
@@ -429,7 +514,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       remoteTargets: {
         srv_B: {
           muxProviders: remoteMuxProviders([{ provider: "mux-agy", available: true }]),
-          boundAgents: new Map([["hc:t3", "other-chat"]]),
+          boundAgents: boundChats([["hc:t3", "other-chat"]], "agy"),
         },
       },
     });
@@ -452,7 +537,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       remoteTargets: {
         srv_B: {
           muxProviders: new Set(["mux-pi"]),
-          boundAgents: new Map<string, string>(),
+          boundAgents: boundChats([]),
         },
       },
     };
@@ -466,7 +551,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
 
     const muxCapableOpts = {
       ...baseOpts,
-      remoteTargets: { srv_B: { muxCapable: true, boundAgents: new Map<string, string>() } },
+      remoteTargets: { srv_B: { muxCapable: true, boundAgents: boundChats([]) } },
     };
 
     // Plain shell pane on online mux-capable remote host
@@ -517,9 +602,9 @@ describe("rowActions with cross-host herdr-core targets", () => {
   it("falls back to openAgent: null for offline, ambiguous, unmatched, self-excluded, missing-mux-plugin, or !canNavigate", () => {
     const pane = makePane({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3", canRestart: true });
     const muxTargets = new Map<string, RemoteHostTargetState>([
-      ["srv_B", { muxCapable: true, boundAgents: new Map([["hc:t3", "remote-chat"]]) }],
-      ["srv_B2", { muxCapable: true, boundAgents: new Map([["hc:t3", "remote-chat-2"]]) }],
-      ["srv_A", { muxCapable: true, boundAgents: new Map([["hc:t3", "self-chat"]]) }],
+      ["srv_B", { muxCapable: true, boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") }],
+      ["srv_B2", { muxCapable: true, boundAgents: boundChats([["hc:t3", "remote-chat-2"]], "agy") }],
+      ["srv_A", { muxCapable: true, boundAgents: boundChats([["hc:t3", "self-chat"]], "agy") }],
     ]);
 
     // 1. Offline
@@ -565,7 +650,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       rowActions(pane, {
         canNavigate: true,
         currentServerId: "srv_A",
-        remoteTarget: { serverId: "srv_A", muxCapable: true, boundAgents: new Map([["hc:t3", "self-chat"]]) },
+        remoteTarget: { serverId: "srv_A", muxCapable: true, boundAgents: boundChats([["hc:t3", "self-chat"]], "agy") },
       }),
     ).toEqual({ openAgent: null, openTerminal: true, restart: false });
 
@@ -575,7 +660,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         canNavigate: true,
         hosts: [hostA, hostB],
         currentServerId: "srv_A",
-        remoteTargets: { srv_B: { muxCapable: false, boundAgents: new Map([["hc:t3", "remote-chat"]]) } },
+        remoteTargets: { srv_B: { muxCapable: false, boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") } },
       }),
     ).toEqual({ openAgent: null, openTerminal: true, restart: false });
     expect(
@@ -583,7 +668,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         canNavigate: true,
         hosts: [hostA, hostB],
         currentServerId: "srv_A",
-        remoteTargets: { srv_B: { muxProviders: new Set(), boundAgents: new Map([["hc:t3", "remote-chat"]]) } },
+        remoteTargets: { srv_B: { muxProviders: new Set(), boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") } },
       }),
     ).toEqual({ openAgent: null, openTerminal: true, restart: false });
     expect(

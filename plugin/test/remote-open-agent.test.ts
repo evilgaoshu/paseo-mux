@@ -57,7 +57,7 @@ interface RemoteHostsState {
   readonly byMachine: ReadonlyMap<string, RemoteMachineStatus>;
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
-  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string) => void;
+  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
 }
 
 interface TestNavigation {
@@ -624,9 +624,10 @@ describe("useRemoteHosts", () => {
     expect(status.hostLabel).toBe("homelab");
     expect(status.target.serverId).toBe("srv_homelab");
     expect(status.target.muxCapable).toBe(true);
-    expect(status.target.boundAgents?.get("hc:t3")).toBe("remote-agent-t3");
+    expect(status.target.boundAgents?.get("hc:t3")?.[0]?.agentId).toBe("remote-agent-t3");
     expect(status.target.boundAgents?.has("hc:t6")).toBe(false);
-    expect(status.target.boundAgents?.has("hc:t14")).toBe(false);
+    // A frozen chat stays indexed (ranked after active ones), as a local frozen chat stays its pane's chat.
+    expect(status.target.boundAgents?.get("hc:t14")?.map((chat) => [chat.agentId, chat.outcome])).toEqual([["remote-frozen", "readonly"]]);
 
     // Verify compatibility with rowActions for bound ("open") vs unbound ("bind").
     expect(
@@ -708,8 +709,8 @@ describe("useRemoteHosts", () => {
     const status = hook.current.byMachine.get("homelab");
     if (status?.kind !== "ready") throw new Error("Expected ready");
     expect(status.target.boundAgents?.has("hc:t1")).toBe(false);
-    expect(status.target.boundAgents?.get("hc:t2")).toBe("page1-agent");
-    expect(status.target.boundAgents?.get("hc:t3")).toBe("page2-agent");
+    expect(status.target.boundAgents?.get("hc:t2")?.[0]?.agentId).toBe("page1-agent");
+    expect(status.target.boundAgents?.get("hc:t3")?.[0]?.agentId).toBe("page2-agent");
   });
 
   it("handles providers.listAvailable without mux-*, with mux-*, and throwing/missing fallback", async () => {
@@ -769,7 +770,7 @@ describe("useRemoteHosts", () => {
     if (oldProv?.kind !== "ready") throw new Error("Expected ready");
     expect(oldProv.target.muxCapable).toBe(true);
     expect(oldProv.target.muxProviders).toBeUndefined();
-    expect(oldProv.target.boundAgents?.get("hc:t1")).toBe("a1");
+    expect(oldProv.target.boundAgents?.get("hc:t1")?.[0]?.agentId).toBe("a1");
 
     const noProv = hook.current.byMachine.get("noprov");
     if (noProv?.kind !== "ready") throw new Error("Expected ready");
@@ -813,7 +814,7 @@ describe("useRemoteHosts", () => {
     expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
     const healthy = hook.current.byMachine.get("homelab");
     if (healthy?.kind !== "ready") throw new Error("Expected healthy host ready");
-    expect(healthy.target.boundAgents?.get("hc:t3")).toBe("ok-chat");
+    expect(healthy.target.boundAgents?.get("hc:t3")?.[0]?.agentId).toBe("ok-chat");
 
     expect(hook.current.byMachine.get("lacc")).toEqual({
       kind: "query-error",
@@ -827,6 +828,16 @@ describe("useRemoteHosts", () => {
       hostLabel: "jpcc",
       error: "Host srv_broken_borrow is not connected",
     });
+
+    // A failed background refetch of a host that already loaded keeps its last good data: still ready, chats still open.
+    const healthyClient = mockRemoteClients.get("srv_healthy")!;
+    healthyClient.agents.list.mockRejectedValue(new Error("Wi-Fi dropped"));
+    void activeQueryClient.invalidateQueries({ queryKey: ["mux", "remote-host", "srv_healthy"] });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(healthyClient.agents.list.mock.calls.length).toBeGreaterThan(1);
+    const stillHealthy = hook.current.byMachine.get("homelab");
+    if (stillHealthy?.kind !== "ready") throw new Error("Expected the last good data to keep homelab ready");
+    expect(stillHealthy.target.boundAgents?.get("hc:t3")?.[0]?.agentId).toBe("ok-chat");
   });
 
   it("classifies offline, ambiguous, unmatched, and self-excluded (currentServerId) hosts without probing them", async () => {
@@ -964,7 +975,7 @@ describe("useRemoteHosts", () => {
     hook.current.refreshRemote("srv_homelab");
     await vi.waitFor(() => {
       const st = hook.current.byMachine.get("homelab");
-      expect(st?.kind === "ready" && st.target.boundAgents?.get("hc:t9")).toBe("remote-agent-t9");
+      expect(st?.kind === "ready" && st.target.boundAgents?.get("hc:t9")?.[0]?.agentId).toBe("remote-agent-t9");
     });
     const afterNewChat = hook.current;
     expect(Object.is(afterOpt, afterNewChat)).toBe(false);
@@ -994,7 +1005,7 @@ describe("useRemoteHosts", () => {
 });
 
 describe("useOpenAgent", () => {
-  it("opens an already-bound remote herdr-core chat via navigation.openAgent({ agentId, serverId }) without calling markPaneSeen", async () => {
+  it("opens an already-bound remote herdr-core chat via navigation.openAgent({ agentId, serverId }) and marks the pane seen", async () => {
     const { useOpenAgent, useRemoteHosts } = await loadHooks();
     mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
     mockRemoteClients.set(
@@ -1009,7 +1020,7 @@ describe("useOpenAgent", () => {
     const navigation = makeNavigation();
     const onChanged = vi.fn();
 
-    // Seed local overview cache to prove cross-host open does not mutate local finishedUnseen cache either.
+    // Seed the local overview cache: the remote pane's "finished, unseen" state lives in this daemon and is cleared on open.
     activeQueryClient.setQueryData(OVERVIEW_QUERY_KEY, { workspaces });
 
     const hook = trackMount(() => {
@@ -1029,7 +1040,7 @@ describe("useOpenAgent", () => {
       agentId: "remote-chat-42",
       serverId: "srv_homelab",
     });
-    expect(mockPaneSeenRpc).not.toHaveBeenCalled();
+    expect(mockPaneSeenRpc).toHaveBeenCalledWith({ terminalId: "hc:homelab/t3" });
     expect(onChanged).not.toHaveBeenCalled();
     expect(localPaseoMock.workspaces.open).not.toHaveBeenCalled();
 
@@ -1040,7 +1051,7 @@ describe("useOpenAgent", () => {
     expect(() => hook.current.openAgent.open(pane, "Quipu worker")).not.toThrow();
   });
 
-  it("binds an unbound remote herdr-core pane on target host with restored hc:<addr>, skips markPaneSeen & ready RPC, and preserves optimistic bind across immediate pre-mirror refetch", async () => {
+  it("binds an unbound remote herdr-core pane on target host with restored hc:<addr>, marks it seen, skips the ready RPC, and preserves optimistic bind across immediate pre-mirror refetch", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-10T05:00:00.000Z"));
     const { OPTIMISTIC_BIND_TTL_MS, useOpenAgent, useRemoteHosts } = await loadHooks();
@@ -1111,10 +1122,11 @@ describe("useOpenAgent", () => {
       },
     });
 
-    // Local mux.chat.ready, mux.pane.seen, and local onChanged are NOT called for cross-host bind.
+    // The local mux.chat.ready is NOT called (the chat lives on the remote daemon); the pane is marked seen locally and
+    // the local overview refreshes, as for a local bind.
     expect(mockReadyRpc).not.toHaveBeenCalled();
-    expect(mockPaneSeenRpc).not.toHaveBeenCalled();
-    expect(onChanged).not.toHaveBeenCalled();
+    expect(mockPaneSeenRpc).toHaveBeenCalledWith({ terminalId: "hc:homelab/t14" });
+    expect(onChanged).toHaveBeenCalledTimes(1);
 
     // Immediate refetch on srv_homelab ran, and optimistic bind survived the pre-mirror snapshot!
     await vi.advanceTimersByTimeAsync(0);
@@ -1126,7 +1138,7 @@ describe("useOpenAgent", () => {
 
     const afterPreMirror = hook.current.remoteHosts.byMachine.get("homelab");
     if (afterPreMirror?.kind !== "ready") throw new Error("Expected ready");
-    expect(afterPreMirror.target.boundAgents?.get("hc:t14")).toBe("newly-bound-99");
+    expect(afterPreMirror.target.boundAgents?.get("hc:t14")?.[0]?.agentId).toBe("newly-bound-99");
 
     // Subsequent tap immediately routes as cross-host "open" -> newly-bound-99 instead of creating a duplicate chat!
     hook.current.openAgent.open(pane, "Attach quipu");
@@ -1157,10 +1169,10 @@ describe("useOpenAgent", () => {
     expect(afterArchived.target.boundAgents?.has("hc:t14")).toBe(false);
 
     // Also verify TTL expiration when an optimistic bind is never mirrored within OPTIMISTIC_BIND_TTL_MS.
-    hook.current.remoteHosts.recordOptimisticBind("srv_homelab", "hc:t99", "ephemeral-agent");
+    hook.current.remoteHosts.recordOptimisticBind("srv_homelab", "hc:t99", "ephemeral-agent", "agy");
     const withEphemeral = hook.current.remoteHosts.byMachine.get("homelab");
     if (withEphemeral?.kind !== "ready") throw new Error("Expected ready");
-    expect(withEphemeral.target.boundAgents?.get("hc:t99")).toBe("ephemeral-agent");
+    expect(withEphemeral.target.boundAgents?.get("hc:t99")?.[0]?.agentId).toBe("ephemeral-agent");
 
     vi.setSystemTime(new Date(Date.now() + OPTIMISTIC_BIND_TTL_MS + 1_000));
     remoteClient.agents.list.mockResolvedValueOnce({
@@ -1254,6 +1266,63 @@ describe("useOpenAgent", () => {
     await vi.waitFor(() => {
       expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
     });
+  });
+
+  it("keeps a missing-plugin mark while the host lists the same mux providers, and ignores harness errors that mention 'not installed'", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_registry", label: "homelab", status: "online" },
+      { serverId: "srv_companion", label: "sgcc", status: "online" },
+    ];
+    const registryClient = makeMockRemoteClient({
+      providers: [{ provider: "mux-agy", available: true }],
+      createError: Object.assign(new Error("Provider mux-agy not found"), { code: "provider_not_found" }),
+    });
+    const companionClient = makeMockRemoteClient({
+      providers: [{ provider: "mux-agy", available: true }],
+      createError: new Error("Provider mux-agy: The Pi input companion is not installed"),
+    });
+    mockRemoteClients.set("srv_registry", registryClient);
+    mockRemoteClients.set("srv_companion", companionClient);
+
+    const paneHomelab = makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3" });
+    const paneSgcc = makeAgent({ terminalId: "hc:sgcc/t4", paneId: "hc:sgcc/t4" });
+    const workspaces = [makeWorkspace([paneHomelab, paneSgcc])];
+    const navigation = makeNavigation();
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, vi.fn(), remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+      expect(hook.current.remoteHosts.byMachine.get("sgcc")?.kind).toBe("ready");
+    });
+
+    // A harness error that happens to say "not installed" is not a missing paseo-mux.
+    hook.current.openAgent.open(paneSgcc, "Companion fail");
+    await vi.waitFor(() => expect(hook.current.openAgent.link.isError).toBe(true));
+    expect(hook.current.remoteHosts.byMachine.get("sgcc")?.kind).toBe("ready");
+
+    hook.current.openAgent.open(paneHomelab, "Registry fail");
+    await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("missing-plugin"));
+
+    // The next poll lists the same providers: the mark stays, so the failing bind isn't offered again.
+    const listsBefore = registryClient.agents.list.mock.calls.length;
+    await activeQueryClient.invalidateQueries({ queryKey: ["mux", "remote-host", "srv_registry"] });
+    await vi.waitFor(() => expect(registryClient.agents.list.mock.calls.length).toBeGreaterThan(listsBefore));
+    expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("missing-plugin");
+
+    // paseo-mux is updated on the host (its provider list changes): the mark clears on the next poll.
+    registryClient.providers = {
+      listAvailable: vi.fn(async () => ({
+        requestId: "req-prov-updated",
+        fetchedAt: "2026-12-10T05:10:00.000Z",
+        providers: [{ provider: "mux-agy", available: true }, { provider: "mux-claude", available: true }],
+      })),
+    };
+    await activeQueryClient.invalidateQueries({ queryKey: ["mux", "remote-host", "srv_registry"] });
+    await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready"));
   });
 
   it("preserves 100% existing local open and bind behavior (markPaneSeen, mux.chat.ready, onChanged, local navigation)", async () => {
