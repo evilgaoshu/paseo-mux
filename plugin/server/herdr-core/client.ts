@@ -1,13 +1,32 @@
 import {
   dispatchBackendRequest,
+  type BackendCapabilities,
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type GuardedSendKeysOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
+import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { listHookIntegrations } from "../backend/hook-store.js";
-import { BackendError, type RequestOptions } from "../backend/types.js";
-import type { IntegrationListResult, PingResult } from "../backend/protocol.js";
+import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
+import type {
+  AgentInfo,
+  AgentInfoResult,
+  AgentListResult,
+  AgentPromptedResult,
+  GuardedSendKeysResult,
+  IntegrationListResult,
+  PaneListResult,
+  PaneProcessIdentityResult,
+  PaneProcessInfoResult,
+  PaneReadResult,
+  PingResult,
+  TabCreatedResult,
+  TabListResult,
+  WorkspaceCreatedResult,
+  WorkspaceListResult,
+} from "../backend/protocol.js";
 import {
   hcAttachArgs,
   hcAttachCommand,
@@ -22,8 +41,11 @@ import {
   toHcWorkspaceId,
 } from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS } from "./transport.js";
-import type { HerdrCoreClientOptions } from "./core.js";
-import { HerdrCoreAgentsLayer } from "./agents.js";
+import { HcAddressState, HcDisposeScope, resolveHerdrCoreConfig, type HerdrCoreClientOptions, type HerdrCoreConfig } from "./core.js";
+import { HerdrCoreRpc } from "./rpc.js";
+import { HerdrCoreSnapshots } from "./snapshot.js";
+import { HerdrCoreObserver } from "./observer.js";
+import { HerdrCoreAgents } from "./agents.js";
 export {
   DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
   DEFAULT_HC_MAX_BUFFER_BYTES,
@@ -65,31 +87,57 @@ export interface HerdrCoreStatusInfo {
  * Native JSON-RPC 2.0 NDJSON client for `herdr-core` (`hc 0.1.x`).
  * Implements `PaneBackendClient` (`request`, `ping`, `integrationList`, `subscribe`) so `CompositeBackend`
  * can compose `herdr-core`, Rex and `tmux` simultaneously.
+ *
+ * A thin facade over injected collaborators: the resolved config and dispose scope (`core.ts`), the persistent
+ * JSON-RPC connection (`rpc.ts`), the snapshot cache and process identity (`snapshot.ts`), the event observer
+ * (`observer.ts`), and workspace/tab/pane writes and agent interaction (`agents.ts`).
  */
-export class HerdrCoreClient extends HerdrCoreAgentsLayer implements PaneBackend {
+export class HerdrCoreClient implements PaneBackend {
+  readonly socketPath: string;
+  readonly bin: string;
+  private readonly config: HerdrCoreConfig;
+  private readonly scope = new HcDisposeScope();
+  private readonly addresses = new HcAddressState();
+  private readonly rpc: HerdrCoreRpc;
+  private readonly snapshots: HerdrCoreSnapshots;
+  private readonly observer: HerdrCoreObserver;
+  private readonly agents: HerdrCoreAgents;
+
+  constructor(options: HerdrCoreClientOptions = {}) {
+    const config = resolveHerdrCoreConfig(options);
+    this.config = config;
+    this.socketPath = config.socketPath;
+    this.bin = config.bin;
+    this.rpc = new HerdrCoreRpc({ socketPath: config.socketPath, maxBufferBytes: config.maxBufferBytes, scope: this.scope });
+    this.snapshots = new HerdrCoreSnapshots({ config, rpc: this.rpc, addresses: this.addresses });
+    this.observer = new HerdrCoreObserver({ config, scope: this.scope, snapshots: this.snapshots, addresses: this.addresses });
+    this.agents = new HerdrCoreAgents({ config, rpc: this.rpc, snapshots: this.snapshots, addresses: this.addresses });
+  }
+
+  capabilities(_paneId?: string): BackendCapabilities {
+    return {
+      closePane: false,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+    };
+  }
+
   /** Close all active subscriptions, the persistent RPC socket, and abort any in-flight requests. Idempotent. */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this.scope.disposed) return;
     const disposeError = new BackendError("aborted", "herdr-core client disposed");
-    this.disposeController.abort(disposeError);
-    if (this.rpcConn) {
-      const conn = this.rpcConn;
-      this.rpcConn = null;
-      conn.failAll(disposeError);
-    }
-    this.observerHub.dispose();
+    this.scope.dispose(disposeError);
+    this.rpc.closeConnection(disposeError);
+    this.observer.dispose();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
-    this.invalidateSnapshotCache();
-    this.revisionByAddr.clear();
-    this.pendingLaunches.clear();
-    this.lastTtyByAddr.clear();
+    this.snapshots.invalidate();
+    this.addresses.clear();
   }
 
   /** Probe `herdr-core` daemon availability, version, and live terminal count. */
   async hcStatus(options: RequestOptions = {}): Promise<HerdrCoreStatusInfo> {
     try {
-      const status = (await this.rpcCall("server.status", {}, DEFAULT_REQUEST_TIMEOUT_MS, options.signal)) as {
+      const status = (await this.rpc.rpcCall("server.status", {}, DEFAULT_REQUEST_TIMEOUT_MS, options.signal)) as {
         version?: string;
         live?: number;
       };
@@ -134,8 +182,8 @@ export class HerdrCoreClient extends HerdrCoreAgentsLayer implements PaneBackend
   /** Report status of installed lightweight session hooks (`herdr-core` natively reports OSC 7501 status). */
   async integrationList(_options: RequestOptions = {}): Promise<IntegrationListResult> {
     const integrations = await listHookIntegrations("herdr-core", {
-      home: this.sessionResolveOpts.home,
-      env: this.sessionResolveOpts.env,
+      home: this.config.sessionResolveOpts.home,
+      env: this.config.sessionResolveOpts.env,
     });
     return {
       type: "integration_list",
@@ -150,6 +198,118 @@ export class HerdrCoreClient extends HerdrCoreAgentsLayer implements PaneBackend
     options: RequestOptions = {},
   ): Promise<BackendResults[M]> {
     return dispatchBackendRequest(this, "herdr-core", method, params, options);
+  }
+
+  /**
+   * Open (or join) the shared ref-counted JSON-RPC 2.0 `events.subscribe` stream on the `herdr-core` socket.
+   * Translates `created`/`status`/`turn`/`title`/`labels`/`finished`/`removed`/`missed` notifications
+   * into `SubscriptionEventEnvelope`s matching `SocketBackendClient.subscribe`.
+   */
+  subscribe(subscriptions: SubscriptionDescriptor[], options: { signal?: AbortSignal } = {}): BackendSubscription {
+    return this.observer.subscribe(subscriptions, options);
+  }
+
+  listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
+    return this.snapshots.listWorkspaces(options);
+  }
+
+  listTabs(options: RequestOptions = {}): Promise<TabListResult> {
+    return this.snapshots.listTabs(options);
+  }
+
+  listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
+    return this.snapshots.listPanes(options);
+  }
+
+  /**
+   * Live by default (`terminal.get`) so validation, restart, and launch checks never see stale PIDs.
+   * With `cached = true` (overview reads and cross-backend dedup), serves from the recent
+   * `buildSnapshot()` cache keyed by host-qualified `pane_id`, avoiding per-pane UDS connections.
+   */
+  paneProcessInfo(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessInfoResult> {
+    return this.snapshots.paneProcessInfo(paneId, options, cached);
+  }
+
+  inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
+    return this.snapshots.inspectProcessIdentity(paneId, options, cached);
+  }
+
+  createWorkspace(params: { cwd?: string; label?: string }, options: RequestOptions = {}): Promise<WorkspaceCreatedResult> {
+    return this.agents.createWorkspace(params, options);
+  }
+
+  closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.closeWorkspace(workspaceId, options);
+  }
+
+  createTab(
+    params: { workspaceId?: string; cwd?: string; label?: string },
+    options: RequestOptions = {},
+  ): Promise<TabCreatedResult> {
+    return this.agents.createTab(params, options);
+  }
+
+  closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.closeTab(tabId, options);
+  }
+
+  readPane(
+    paneId: string,
+    params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
+    options: RequestOptions = {},
+  ): Promise<PaneReadResult> {
+    return this.agents.readPane(paneId, params, options);
+  }
+
+  paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.paneSendKeys(paneId, keys, options);
+  }
+
+  guardedSendKeys(
+    paneId: string,
+    expectedScreenHash: string,
+    keys: readonly string[],
+    options: GuardedSendKeysOptions = {},
+  ): Promise<GuardedSendKeysResult> {
+    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
+  }
+
+  sendText(paneId: string, text: string, options: RequestOptions = {}, bracketed = false): Promise<{ type: "ok" }> {
+    return this.agents.sendText(paneId, text, options, bracketed);
+  }
+
+  agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+    return this.agents.agentList(options, terminalId);
+  }
+
+  agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    return this.agents.agentGet(target, options);
+  }
+
+  renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    return this.agents.renameAgent(target, name, options);
+  }
+
+  startAgent(
+    params: {
+      name?: string;
+      kind: string;
+      paneId?: string;
+      workspaceId?: string;
+      tabId?: string;
+      cwd?: string;
+      args?: readonly string[];
+    },
+    options: RequestOptions = {},
+  ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    return this.agents.startAgent(params, options);
+  }
+
+  agentPrompt(
+    params: AgentPromptParams & { allowWorking?: boolean },
+    options: RequestOptions = {},
+  ): Promise<AgentPromptedResult> {
+    return this.agents.agentPrompt(params, options);
   }
 }
 

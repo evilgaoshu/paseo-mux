@@ -1,5 +1,3 @@
-import type { BackendCapabilities } from "../backend/pane-backend.js";
-import { SharedObserverHub } from "../backend/observer-hub.js";
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
@@ -10,10 +8,9 @@ import {
   DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
   DEFAULT_RECONNECT_BASE_MS,
   DEFAULT_RECONNECT_MAX_MS,
-  type PersistentRpcConn,
   resolveHerdrCoreSocketPath,
 } from "./transport.js";
-import { defaultResolveTty, type HcSpaceDoc, type HerdrCoreSnapshot } from "./parse.js";
+import { defaultResolveTty } from "./parse.js";
 
 export interface HerdrCoreClientOptions {
   /** Explicit Unix socket path (takes precedence over `HC_SOCKET` and `XDG_RUNTIME_DIR`). */
@@ -48,96 +45,92 @@ export interface HerdrCoreClientOptions {
   maxEventQueue?: number;
 }
 
-/** Shared state and construction of `HerdrCoreClient` (split from client.ts; see `HerdrCoreClient`). */
-export abstract class HerdrCoreClientCore {
+/** Resolved, read-only settings shared by the `HerdrCoreClient` collaborators. */
+export interface HerdrCoreConfig {
   readonly socketPath: string;
   readonly bin: string;
-  protected readonly sessionResolveOpts: HcSessionResolveOptions;
-  protected readonly resolveTty: (pid: number) => Promise<string | null>;
-  protected readonly readProcessInstanceId?: LocalProcessIdentityReader;
-  protected readonly snapshotCacheTtlMs: number;
-  protected readonly now: () => number;
-  protected readonly reconnectBaseDelayMs: number;
-  protected readonly reconnectMaxDelayMs: number;
-  private readonly explicitProbes?: AgentProbeTable;
-  protected readonly maxBufferBytes: number;
-  protected readonly maxEventQueue: number;
-  protected readonly revisionByAddr = new Map<string, number>();
-  protected readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
-  protected disposed = false;
-  protected readonly disposeController = new AbortController();
-  protected readonly observerHub = new SharedObserverHub();
-  protected readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
-  protected rpcConn: PersistentRpcConn | null = null;
-  protected snapshotCache: HerdrCoreSnapshot | null = null;
-  protected snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
-  protected spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
-  protected spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
-  protected snapshotGeneration = 0;
+  readonly sessionResolveOpts: HcSessionResolveOptions;
+  readonly resolveTty: (pid: number) => Promise<string | null>;
+  readonly readProcessInstanceId?: LocalProcessIdentityReader;
+  readonly snapshotCacheTtlMs: number;
+  readonly now: () => number;
+  readonly reconnectBaseDelayMs: number;
+  readonly reconnectMaxDelayMs: number;
+  readonly maxBufferBytes: number;
+  readonly maxEventQueue: number;
+  /** The injected probe table, else the registered default (resolved on every call). */
+  getProbes(): AgentProbeTable;
+}
 
-  constructor(options: HerdrCoreClientOptions = {}) {
-    const env = options.env ?? process.env;
-    const home = options.home ?? homedir();
-    this.socketPath = resolveHerdrCoreSocketPath({
+export function resolveHerdrCoreConfig(options: HerdrCoreClientOptions = {}): HerdrCoreConfig {
+  const env = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  const explicitProbes = options.probes;
+  return {
+    socketPath: resolveHerdrCoreSocketPath({
       socketPath: options.socketPath,
       session: options.session,
       stateDir: options.stateDir,
       home,
       env,
-    });
-    this.bin = options.bin ?? "herdr-core";
-    this.sessionResolveOpts = {
+    }),
+    bin: options.bin ?? "herdr-core",
+    sessionResolveOpts: {
       home,
       env,
       hookStateDir: options.hookStateDir,
       hcStateDir: options.stateDir,
       session: options.session,
       probes: options.probes,
-    };
-    this.explicitProbes = options.probes;
-    this.resolveTty = options.resolveTty ?? defaultResolveTty;
-    this.readProcessInstanceId = options.readProcessInstanceId;
-    this.snapshotCacheTtlMs = Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS);
-    this.now = options.now ?? Date.now;
-    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
-    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
-    this.maxBufferBytes = Math.max(1, options.maxBufferBytes ?? DEFAULT_HC_MAX_BUFFER_BYTES);
-    this.maxEventQueue = Math.max(1, options.maxEventQueue ?? DEFAULT_HC_MAX_EVENT_QUEUE);
-  }
+    },
+    resolveTty: options.resolveTty ?? defaultResolveTty,
+    readProcessInstanceId: options.readProcessInstanceId,
+    snapshotCacheTtlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS),
+    now: options.now ?? Date.now,
+    reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS,
+    reconnectMaxDelayMs: options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS,
+    maxBufferBytes: Math.max(1, options.maxBufferBytes ?? DEFAULT_HC_MAX_BUFFER_BYTES),
+    maxEventQueue: Math.max(1, options.maxEventQueue ?? DEFAULT_HC_MAX_EVENT_QUEUE),
+    getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
+  };
+}
 
-  protected getProbes(): AgentProbeTable {
-    return this.explicitProbes ?? getDefaultAgentProbes();
-  }
+/** The client's dispose flag and abort signal; every request signal is combined with it. */
+export class HcDisposeScope {
+  disposed = false;
+  private readonly disposeController = new AbortController();
 
-  protected effectiveSignal(signal?: AbortSignal): AbortSignal {
+  effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
   }
 
-  capabilities(_paneId?: string): BackendCapabilities {
-    return {
-      closePane: false,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "best-effort",
-    };
+  dispose(reason: unknown): void {
+    this.disposed = true;
+    this.disposeController.abort(reason);
   }
+}
 
-  protected pruneAddress(addr: string): void {
+/** Per-terminal-address bookkeeping: revisions, pending launches and the last resolved TTY. */
+export class HcAddressState {
+  readonly revisionByAddr = new Map<string, number>();
+  readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
+  readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
+
+  prune(addr: string): void {
     this.revisionByAddr.delete(addr);
     this.pendingLaunches.delete(addr);
     this.lastTtyByAddr.delete(addr);
   }
 
-  protected invalidateSnapshotCache(): void {
-    this.snapshotGeneration++;
-    this.snapshotCache = null;
-    this.snapshotInFlight = null;
-    this.spacesCache = null;
-    this.spacesInFlight = null;
+  nextRevision(address: string): number {
+    const next = (this.revisionByAddr.get(address) ?? 1) + 1;
+    this.revisionByAddr.set(address, next);
+    return next;
   }
 
-  protected freshSnapshotCache(): HerdrCoreSnapshot | null {
-    if (this.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
-    const age = this.now() - this.snapshotCache.fetchedAt;
-    return age >= 0 && age < this.snapshotCacheTtlMs ? this.snapshotCache : null;
+  clear(): void {
+    this.revisionByAddr.clear();
+    this.pendingLaunches.clear();
+    this.lastTtyByAddr.clear();
   }
 }
