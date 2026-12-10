@@ -1,0 +1,83 @@
+name: CI (macOS)
+
+# macOS coverage for platform-sensitive code: process identity (Linux reads
+# /proc, macOS falls back to ps), tmux/shell handling, and filesystem details
+# (symlinks, os.tmpdir() under /var/folders, $HOME under /Users).
+#
+# Kept out of ci.yml on purpose: macOS runners can queue for an hour, and this
+# workflow is not a merge gate. Pull requests run it only when they touch the
+# paths below; every push to main and a nightly run cover the rest, since a
+# path list cannot catch every platform-dependent change.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/ci-macos.yml"
+      - "plugin/package.json"
+      - "plugin/package-lock.json"
+      - "plugin/vitest*.config.ts"
+      - "plugin/scripts/**"
+      - "plugin/server/tmux/**"
+      - "plugin/server/shell.ts"
+      - "plugin/server/backend/shell-quote.ts"
+      - "plugin/server/backend/process-*.ts"
+      - "plugin/server/harness/process-identity.ts"
+      - "plugin/server/harness/*/paths.ts"
+      - "plugin/server/harness/pi/session-path.ts"
+      - "plugin/server/harness/pi/companion-*.ts"
+      - "plugin/server/launch.ts"
+      - "plugin/server/restart.ts"
+      - "plugin/server/uninstall-cleanup*"
+      - "plugin/test/tmux-smoke.integration.ts"
+      - "plugin/test/setup-probes.ts"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Typecheck & test (macos-latest, Node 22)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  tmux-smoke:
+    name: Real tmux smoke test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install tmux
+        run: (command -v tmux || brew install tmux) && tmux -V
+      - run: npm ci
+      - run: npm run test:tmux-smoke
