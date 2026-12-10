@@ -4,6 +4,7 @@ import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
+import { sleep as defaultSleep } from "./backend/async.js";
 import { BackendError } from "./backend/types.js";
 import { attachHint, readHint } from "./backend/attach.js";
 import { supportsApprovals } from "./approvals.js";
@@ -87,18 +88,6 @@ const SHELL_INIT_GRACE_MS = 8_000;
 const UNREACHABLE_MS = 5_000;
 const MAX_NAMES = 3;
 const PANE_TAIL_LINES = 5;
-
-const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
-  new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
 
 async function defaultCheckDirectory(path: string): Promise<void> {
   if (!(await stat(path)).isDirectory()) throw new Error(`${path} is not a directory`);
