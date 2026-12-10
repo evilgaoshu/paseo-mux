@@ -1,5 +1,6 @@
 import { connect, type Socket } from "node:net";
 import { SharedObserverHub } from "../backend/observer-hub.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
 import {
   BackendError,
   type BackendSubscription,
@@ -9,18 +10,18 @@ import {
 import { toHcPaneId, toHcWorkspaceId } from "./ids.js";
 import { type JsonRpcResponse, mapHcRpcError } from "./transport.js";
 import { DEFAULT_SPACE_ID, type HcStatus, type HcTerminal, mapHcStatusState } from "./parse.js";
-import type { HcAddressState, HcDisposeScope, HerdrCoreConfig } from "./core.js";
+import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreSnapshots } from "./snapshot.js";
 
 /** `events.subscribe` upstream subscription and notification translation of `HerdrCoreClient`. */
 export class HerdrCoreObserver {
   private readonly config: HerdrCoreConfig;
-  private readonly scope: HcDisposeScope;
+  private readonly scope: DisposeScope;
   private readonly snapshots: HerdrCoreSnapshots;
   private readonly addresses: HcAddressState;
   private readonly observerHub = new SharedObserverHub();
 
-  constructor(deps: { config: HerdrCoreConfig; scope: HcDisposeScope; snapshots: HerdrCoreSnapshots; addresses: HcAddressState }) {
+  constructor(deps: { config: HerdrCoreConfig; scope: DisposeScope; snapshots: HerdrCoreSnapshots; addresses: HcAddressState }) {
     this.config = deps.config;
     this.scope = deps.scope;
     this.snapshots = deps.snapshots;

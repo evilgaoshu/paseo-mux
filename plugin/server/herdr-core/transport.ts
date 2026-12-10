@@ -1,11 +1,12 @@
 import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { raceAbort as raceAbortWith } from "../backend/async.js";
 import { BackendError } from "../backend/types.js";
 import { hcCoreStateDir } from "./session-resolve.js";
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+/** Message of herdr-core's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
+export const HC_ABORT_MESSAGE = "herdr-core request aborted";
 export const PROMPT_REQUEST_TIMEOUT_MS = 15000;
 export const DEFAULT_RECONNECT_BASE_MS = 500;
 export const DEFAULT_RECONNECT_MAX_MS = 5000;
@@ -123,11 +124,6 @@ export function resolveHerdrCoreSocketPath(opts: {
     session,
   });
   return join(stateDir, `${session}.sock`);
-}
-
-/** The shared `raceAbort` with herdr-core's abort message. */
-export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  return raceAbortWith(promise, signal, "herdr-core request aborted");
 }
 
 export function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): BackendError {

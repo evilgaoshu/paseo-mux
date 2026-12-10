@@ -8,6 +8,7 @@ import {
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
+import { DisposeScope } from "../backend/dispose-scope.js";
 import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import {
@@ -76,7 +77,6 @@ import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
 import { asNumber, asRecord, asString, parseJsonSafe, parseRexVersionJson } from "./parse.js";
 import {
   RexBlockRegistry,
-  RexDisposeScope,
   RexTransport,
   resolveRexCoreConfig,
   type RexClientOptions,
@@ -153,7 +153,7 @@ export interface RexStatusInfo {
  */
 export class RexClient implements PaneBackend {
   private readonly config: RexCoreConfig;
-  private readonly scope = new RexDisposeScope();
+  private readonly scope = new DisposeScope();
   private readonly blocks = new RexBlockRegistry();
   private readonly transport: RexTransport;
   private readonly snapshots: RexHostSnapshots;
