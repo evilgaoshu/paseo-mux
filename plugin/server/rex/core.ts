@@ -63,7 +63,10 @@ interface TrackedRexBlockState {
   status: AgentStatus;
   stateChangeSeq: number;
   completionSeq: number | null;
-  /** Bumped on local writes (`startAgent`, `agentPrompt`) so a stale pre-write `inspectBlock` cannot clobber post-write state. */
+  /**
+   * Taken from a tracker-wide clock on local writes (`startAgent`, `agentPrompt`) so a stale pre-write `inspectBlock`
+   * cannot clobber post-write state; never reused, even by an entry re-created after eviction.
+   */
   writeEpoch: number;
 }
 
@@ -71,9 +74,34 @@ interface TrackedRexBlockState {
  * Maintains monotonic per-block `state_change_seq` and `completion_seq` counters across `inspectBlock`,
  * `agentPrompt`, and `startAgent` calls so `TurnTracker` status-evidence logic sees reliable counters on Rex
  * even if a block's PID changes or the block is reconstructed/re-inspected.
+ *
+ * `RexBlockRegistry` evicts the entries of departed blocks when a snapshot reconciles. So that a block id which
+ * comes back still never sees its counters regress, eviction raises a floor that every new entry counts up from.
  */
 class RexBlockStateTracker {
   private readonly states = new Map<string, TrackedRexBlockState>();
+  /** The highest `stateChangeSeq` of any evicted entry (`completionSeq` never exceeds it, so this covers both). */
+  private evictedSeqFloor = 0;
+  private writeClock = 0;
+
+  get size(): number {
+    return this.states.size;
+  }
+
+  keys(): IterableIterator<string> {
+    return this.states.keys();
+  }
+
+  delete(paneId: string): boolean {
+    const state = this.states.get(paneId);
+    if (!state) return false;
+    this.evictedSeqFloor = Math.max(this.evictedSeqFloor, state.stateChangeSeq);
+    return this.states.delete(paneId);
+  }
+
+  clear(): void {
+    for (const paneId of [...this.states.keys()]) this.delete(paneId);
+  }
 
   writeEpochOf(paneId: string): number {
     return this.states.get(paneId)?.writeEpoch ?? 0;
@@ -90,7 +118,7 @@ class RexBlockStateTracker {
     const previousStatus: AgentStatus = prev?.status ?? "unknown";
     const statusChanged = previousStatus !== status;
 
-    let stateChangeSeq = prev?.stateChangeSeq ?? 0;
+    let stateChangeSeq = prev?.stateChangeSeq ?? this.evictedSeqFloor;
     let completionSeq = prev?.completionSeq ?? null;
 
     if (statusChanged) {
@@ -117,9 +145,9 @@ class RexBlockStateTracker {
     const prev = this.states.get(paneId);
     const next: TrackedRexBlockState = {
       status: "unknown",
-      stateChangeSeq: (prev?.stateChangeSeq ?? 0) + 1,
+      stateChangeSeq: (prev?.stateChangeSeq ?? this.evictedSeqFloor) + 1,
       completionSeq: prev?.completionSeq ?? null,
-      writeEpoch: (prev?.writeEpoch ?? 0) + 1,
+      writeEpoch: ++this.writeClock,
     };
     this.states.set(paneId, next);
     return next;
@@ -127,7 +155,7 @@ class RexBlockStateTracker {
 
   recordPromptSubmitted(paneId: string, minSeq = 0): TrackedRexBlockState {
     const prev = this.states.get(paneId);
-    const baseSeq = Math.max(prev?.stateChangeSeq ?? 0, minSeq);
+    const baseSeq = Math.max(prev?.stateChangeSeq ?? this.evictedSeqFloor, minSeq);
     // Advance `stateChangeSeq` monotonically without forging `status = "working"`: `prompt.ts` reconciles
     // immediately after `agent.prompt`, before the agent's PTY emits OSC 7501 `working`. Forging `working`
     // here would cause that immediate reconcile's pre-turn `idle`/`done` read to look like `working -> idle`
@@ -136,7 +164,7 @@ class RexBlockStateTracker {
       status: prev?.status ?? "unknown",
       stateChangeSeq: baseSeq + 1,
       completionSeq: prev?.completionSeq ?? null,
-      writeEpoch: (prev?.writeEpoch ?? 0) + 1,
+      writeEpoch: ++this.writeClock,
     };
     this.states.set(paneId, next);
     return next;
@@ -222,34 +250,34 @@ export class RexBlockRegistry {
   readonly blockStates = new RexBlockStateTracker();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
 
-  /** Drop entries of `host` whose block is gone, and pending launches (of any host) older than 60s. */
-  pruneHost(host: string | null, livePaneIds: ReadonlySet<string>): void {
-    const nowMs = Date.now();
-    for (const key of this.customNames.keys()) {
-      if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
-        this.customNames.delete(key);
-      }
-    }
-    for (const key of this.revisionByBlock.keys()) {
-      if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
-        this.revisionByBlock.delete(key);
-      }
-    }
-    for (const [key, entry] of this.pendingLaunches) {
-      if (nowMs - entry.startedAt >= 60_000 || (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key))) {
-        this.pendingLaunches.delete(key);
+  /** Every per-block store; all are keyed by Rex pane id. */
+  private stores(): ReadonlyArray<{ keys(): Iterable<string>; delete(key: string): boolean; clear(): void }> {
+    return [this.customNames, this.revisionByBlock, this.blockStates, this.pendingLaunches];
+  }
+
+  private dropKeys(shouldDrop: (key: string) => boolean): void {
+    for (const store of this.stores()) {
+      for (const key of [...store.keys()]) {
+        if (shouldDrop(key)) store.delete(key);
       }
     }
   }
 
+  /** Drop entries of `host` whose block is gone, and pending launches (of any host) older than 60s. */
+  pruneHost(host: string | null, livePaneIds: ReadonlySet<string>): void {
+    const nowMs = Date.now();
+    for (const [key, entry] of this.pendingLaunches) {
+      if (nowMs - entry.startedAt >= 60_000) this.pendingLaunches.delete(key);
+    }
+    this.dropKeys((key) => parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key));
+  }
+
   /** Drop entries of remote hosts that are no longer configured. */
   pruneRemovedHosts(liveHosts: ReadonlySet<string>): void {
-    for (const map of [this.customNames, this.revisionByBlock, this.pendingLaunches] as const) {
-      for (const key of map.keys()) {
-        const parsedHost = parseRexPaneTarget(key)?.host;
-        if (parsedHost && !liveHosts.has(parsedHost)) map.delete(key);
-      }
-    }
+    this.dropKeys((key) => {
+      const parsedHost = parseRexPaneTarget(key)?.host;
+      return Boolean(parsedHost && !liveHosts.has(parsedHost));
+    });
   }
 
   nextRevision(paneKey: string): number {
@@ -258,11 +286,9 @@ export class RexBlockRegistry {
     return next;
   }
 
-  /** Dispose: drop names, revisions and pending launches (the status counters are kept, as before). */
+  /** Dispose: drop every per-block entry, the status counters included. */
   clear(): void {
-    this.customNames.clear();
-    this.revisionByBlock.clear();
-    this.pendingLaunches.clear();
+    for (const store of this.stores()) store.clear();
   }
 }
 
