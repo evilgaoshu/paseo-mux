@@ -496,6 +496,8 @@ export const muxPaneSeenRpc = defineRpc({
     agentId: z.string().min(1).optional(),
     viewing: z.boolean().optional(),
     viewerId: z.string().min(1).max(64).optional(),
+    /** Per-viewer counter, increasing with every message; lets the daemon drop a lease message handled out of order. */
+    seq: z.number().int().nonnegative().optional(),
   }),
   output: z.object({
     cleared: z.boolean(),

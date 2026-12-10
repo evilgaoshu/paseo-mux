@@ -310,6 +310,35 @@ describe("overview finishedUnseen integration", () => {
     expect(agents(await overview())[0]).toMatchObject({ paneId: "p1", finishedUnseen: false });
   });
 
+  it("keeps the dot while agent.list omits a pane that pane.list still lists, and prunes it once the pane closes (#86)", async () => {
+    const sessionPath = await writeSession("unseen-omitted.jsonl", [header]);
+    const ref = { kind: "path" as const, value: sessionPath };
+    seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);
+    fake.reply("pane.process_info", {
+      type: "pane_process_info",
+      process_info: { pane_id: "p1", shell_pid: 100, foreground_process_group_id: 100, tty: "ttys1", foreground_processes: [{ pid: 100, name: "node" }] },
+    });
+    const store = new FinishedUnseenStore();
+    const { overview } = setup({ finishedUnseen: store });
+    await overview();
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview())[0]).toMatchObject({ paneId: "p1", finishedUnseen: true });
+
+    // Detection fails for a sample (e.g. a failed process scan): the pane shows as plain, its dot is kept.
+    fake.reply("agent.list", { type: "agent_list", agents: [] });
+    expect(agents(await overview())[0]).toMatchObject({ paneId: "p1", plain: true, finishedUnseen: false });
+    expect(store.isUnseen("t-p1", ref)).toBe(true);
+
+    // Detection recovers with the same session: the dot is back.
+    fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", { ...sessionOf(sessionPath), agent_status: "idle" })] });
+    expect(agents(await overview())[0]).toMatchObject({ paneId: "p1", plain: false, finishedUnseen: true });
+
+    // The pane closes: gone from pane.list as well, so the dot is pruned.
+    seed([], []);
+    await overview();
+    expect(store.isUnseen("t-p1", ref)).toBe(false);
+  });
+
   it("clears via mux.pane.seen by agentId and suppresses completion while viewing lease is active", async () => {
     const sessionPath = await writeSession("unseen-2.jsonl", [header]);
     seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);

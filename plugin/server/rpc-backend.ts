@@ -2,14 +2,26 @@ import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { BackendKind, BackendsHealth } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { listPaneTargets } from "./backend/targets.js";
-import type { AgentInfo } from "./backend/protocol.js";
+import { type AgentInfo, type PaneInfo, PaneListResultSchema } from "./backend/protocol.js";
 import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import type { ManagementDeps } from "./rpc-context.js";
+
+/** Backends whose list request succeeded: a set, or `"all"` for an injected single backend. */
+export type SucceededBackends = ReadonlySet<BackendKind> | "all";
+
+/** Backends that answered both listings (e.g. `agent.list` and `pane.list`), so a pane missing from both is gone. */
+export function bothSucceeded(a: SucceededBackends, b: SucceededBackends): SucceededBackends {
+  if (a === "all") return b;
+  if (b === "all") return a;
+  return new Set([...a].filter((kind) => b.has(kind)));
+}
 
 /** The request runner, agent listing and health of the backends active under one backend mode. */
 export interface ActiveBackend {
   req: BackendRequestFn;
-  listAgents: () => Promise<{ agents: AgentInfo[]; succeededBackends: ReadonlySet<BackendKind> | "all" }>;
+  listAgents: () => Promise<{ agents: AgentInfo[]; succeededBackends: SucceededBackends }>;
+  /** `pane.list` with the backends that answered it (otherwise a partial outage silently drops that backend's panes). */
+  listPanes: () => Promise<{ panes: PaneInfo[]; succeededBackends: SucceededBackends }>;
   version: string;
   backends?: BackendsHealth;
 }
@@ -56,6 +68,7 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
       return {
         req,
         listAgents: async () => ({ agents: await listPaneTargets(req), succeededBackends: "all" as const }),
+        listPanes: async () => ({ panes: PaneListResultSchema.parse(await req("pane.list", {})).panes, succeededBackends: "all" as const }),
         version,
       };
     }
@@ -115,6 +128,7 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
     return {
       req: (method, params) => composite.request(method, params),
       listAgents: () => composite.listAgentsWithSources({}),
+      listPanes: () => composite.listPanesWithSources({}),
       version: versionParts.join(" · ") || "available",
       backends,
     };
