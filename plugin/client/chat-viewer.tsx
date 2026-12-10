@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useAgent, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
-import { useQueryClient } from "@tanstack/react-query";
 import { muxPaneSeenRpc } from "../shared/rpc.js";
-import { OVERVIEW_QUERY_KEY } from "./helpers.js";
-import { clearFinishedUnseenInOverview, useAppForeground, type OverviewCache } from "./ui/hooks.js";
+import { useAppForeground } from "./ui/hooks.js";
+import { markAgentViewed } from "./viewed-agents.js";
 
 /** Renew active-viewer leases well before the server's 45 s TTL expires. */
 export const CHAT_VIEWER_RENEW_MS = 20_000;
@@ -72,13 +71,12 @@ const selectIsLiveMuxAgent = (agent: { provider: string; archivedAt?: string | n
 
 /**
  * Inner viewer mounted only for unarchived `mux-*` chats. Keeps foreground/window-focus
- * listeners, query-cache updates, and `mux.pane.seen` RPCs off non-Mux and archived chats.
+ * listeners, viewed-agent marks, and `mux.pane.seen` RPCs off non-Mux and archived chats.
  */
 function MuxChatViewerActive({ agentId }: { agentId: string }) {
   const foreground = useAppForeground();
   const focused = useWindowFocused();
   const markSeen = useRpc(muxPaneSeenRpc);
-  const queryClient = useQueryClient();
   const viewerIdRef = useRef<string | null>(null);
   if (viewerIdRef.current === null) viewerIdRef.current = createViewerId();
 
@@ -86,12 +84,9 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
 
   useEffect(() => {
     if (!active) return;
-    // Abort any in-flight overview fetch so a stale response cannot overwrite the optimistic clear;
-    // cancelQueries runs query.cancel({ revert: true }) synchronously and preserves refetchInterval polling.
-    void queryClient.cancelQueries({ queryKey: OVERVIEW_QUERY_KEY });
-    queryClient.setQueryData<OverviewCache | undefined>(OVERVIEW_QUERY_KEY, (prev) =>
-      clearFinishedUnseenInOverview(prev, { agentId }),
-    );
+    // The overview masks `finishedUnseen` for viewed agents at read time, so no stale overview response
+    // (one computed before the daemon handled `mux.pane.seen`) can bring the badge back while the chat is open.
+    const releaseViewed = markAgentViewed(agentId);
     const viewerId = viewerIdRef.current!;
     const send = (viewing: boolean) => {
       try {
@@ -104,9 +99,10 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
     const timer = setInterval(() => send(true), CHAT_VIEWER_RENEW_MS);
     return () => {
       clearInterval(timer);
+      releaseViewed();
       send(false);
     };
-  }, [active, agentId, markSeen, queryClient]);
+  }, [active, agentId, markSeen]);
 
   return null;
 }
@@ -114,7 +110,7 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
 /**
  * Invisible composer pill item mounted on visible agent tabs (Paseo >= 0.20).
  * For unarchived `mux-*` chats while the app is in the foreground and the window is focused,
- * optimistically clears `finishedUnseen` in the local overview cache and maintains a server-side
+ * hides `finishedUnseen` for the chat in this client's overview (see `viewed-agents.ts`) and maintains a server-side
  * active-viewer lease so completions while the user is already viewing the chat are not marked
  * unseen. Releases the lease on unmount, blur, or when the app moves to the background.
  */
