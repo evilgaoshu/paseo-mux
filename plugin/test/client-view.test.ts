@@ -11,7 +11,6 @@ import {
   chipCounts,
   compareMuxOrder,
   filterCounts,
-  finishedUnseenAgents,
   flattenOverview,
   hostCounts,
   indexOverview,
@@ -107,7 +106,6 @@ describe("filter buckets", () => {
     ];
     const flat = flattenOverview(withFinished);
     expect(filterCounts(flat)).toEqual({ all: 5, blocked: 1, finished: 2, working: 1, idle: 1, terminals: 1 });
-    expect(ids(finishedUnseenAgents(flat))).toEqual(["f1", "f2"]);
     expect(paneSections(withFinished, "finished", "").map((s) => ids(s.items))).toEqual([["f1", "f2"]]);
   });
 });

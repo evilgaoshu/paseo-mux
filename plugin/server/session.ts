@@ -705,6 +705,8 @@ export class MuxHarnessSession {
     if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
     return this.prompts.prompt(prompt);
   }
+  /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
+  promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
   interrupt(requestId: string): Promise<void> { return this.prompts.interrupt(requestId); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {
@@ -974,6 +976,7 @@ export class MuxHarnessSession {
           this.deps.finishedUnseen?.clearTerminal(terminalId);
         }
       }
+      if (effect.state !== "started") this.prompts.noteTurnEnded(effect.turnId, effect.state, effect.error);
       this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: effect.turnId, state: effect.state,
         ...(effect.error ? { error: { message: effect.error, ...(effect.code ? { code: effect.code } : {}) } } : {}) });
     } else if (effect.type === "prompt_failed") {
