@@ -1,9 +1,7 @@
-import type { BackendCapabilities } from "../backend/pane-backend.js";
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
-import { SharedObserverHub } from "../backend/observer-hub.js";
 import { homedir } from "node:os";
-import { BackendError, type RequestOptions } from "../backend/types.js";
-import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import { BackendError } from "../backend/types.js";
+import type { AgentStatus } from "../backend/protocol.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { RexHookStoreOptions } from "./hooks.js";
 import { parseRexPaneTarget } from "./ids.js";
@@ -23,7 +21,6 @@ import {
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
   type RexExecFn,
 } from "./transport.js";
-import type { HostSnapshot, RawRexBlock } from "./parse.js";
 
 export interface RexClientOptions {
   /** Path or name of the Superlogical `rex` CLI binary (empty auto-discovers `PATH` and standard Rex install locations). */
@@ -146,99 +143,87 @@ class RexBlockStateTracker {
   }
 }
 
-/** Shared state, construction and CLI plumbing of `RexClient` (split from client.ts; see `RexClient`). */
-export abstract class RexClientCore {
-  protected readonly explicitRexBin: string | null;
-  private resolvedRexBin: string | null = null;
-  private readonly homeDir: string;
-  private readonly platform: NodeJS.Platform;
-  protected readonly baseEnv: NodeJS.ProcessEnv;
-  protected readonly execRex: RexExecFn;
-  protected readonly spawnRex?: RexSpawnFn;
-  protected readonly hookOpts: RexHookStoreOptions;
-  protected readonly includeRemoteHosts: boolean;
-  protected readonly localCacheTtlMs: number;
-  protected readonly remoteCacheTtlMs: number;
-  protected readonly remoteColdWaitMs: number;
-  protected readonly hostListCacheTtlMs: number;
-  protected readonly debounceMs: number;
-  protected readonly promptEnterDelayMs: number;
-  protected readonly readProcArgv: (pid: number) => Promise<string[] | null>;
-  protected readonly readProcessInstanceId?: LocalProcessIdentityReader;
-  private readonly explicitProbes?: AgentProbeTable;
-  protected readonly customNames = new Map<string, string | null>();
-  protected readonly revisionByBlock = new Map<string, number>();
-  protected readonly blockStates = new RexBlockStateTracker();
-  protected readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
-  protected readonly hostSnapshots = new Map<string, HostSnapshot>();
-  protected readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
-  /** Bumped by every write to a host so a fetch that started before the write never caches its pre-write result. */
-  protected readonly hostGeneration = new Map<string, number>();
-  protected readonly remoteFailureCount = new Map<string, number>();
-  protected cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
-  protected remoteHostsInFlight: Promise<string[]> | null = null;
-  protected disposed = false;
-  protected readonly disposeController = new AbortController();
-  protected readonly activeSubscriptions = new Set<() => void>();
-  protected readonly observerHub = new SharedObserverHub();
+/** Resolved, read-only settings shared by the `RexClient` collaborators. */
+export interface RexCoreConfig {
+  readonly homeDir: string;
+  readonly platform: NodeJS.Platform;
+  readonly explicitRexBin: string | null;
+  readonly baseEnv: NodeJS.ProcessEnv;
+  /** The injected command runner (tests); without one the transport builds the default runner. */
+  readonly injectedExecRex?: RexExecFn;
+  readonly spawnRex?: RexSpawnFn;
+  readonly hookOpts: RexHookStoreOptions;
+  readonly includeRemoteHosts: boolean;
+  readonly localCacheTtlMs: number;
+  readonly remoteCacheTtlMs: number;
+  readonly remoteColdWaitMs: number;
+  readonly hostListCacheTtlMs: number;
+  readonly debounceMs: number;
+  readonly promptEnterDelayMs: number;
+  readonly readProcArgv: (pid: number) => Promise<string[] | null>;
+  readonly readProcessInstanceId?: LocalProcessIdentityReader;
+  /** The injected probe table, else the registered default (resolved on every call). */
+  getProbes(): AgentProbeTable;
+}
 
-  constructor(options: RexClientOptions = {}) {
-    this.homeDir = options.home ?? homedir();
-    this.platform = options.platform ?? process.platform;
-    this.explicitRexBin = options.rexBin?.trim() ? expandHomePath(options.rexBin.trim(), this.homeDir) : null;
-    this.baseEnv = { ...(options.env ?? process.env), REX_AUTOSTART: "0" };
-    const baseExec: RexExecFn =
-      options.execRex ??
-      defaultExecRex(
-        () => this.resolveBin(),
-        () => {
-          if (!this.explicitRexBin) this.resolvedRexBin = null;
-        },
-        this.baseEnv,
-      );
-    this.execRex = (args, execOpts) => {
-      const signal = this.effectiveSignal(execOpts?.signal);
-      if (signal.aborted) {
-        return Promise.reject(new BackendError("aborted", "rex request aborted"));
-      }
-      return baseExec(args, { ...execOpts, signal });
-    };
-    this.spawnRex = options.spawnRex;
-    this.hookOpts = {
+export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreConfig {
+  const homeDir = options.home ?? homedir();
+  const injectedRunner = Boolean(options.execRex);
+  const explicitProbes = options.probes;
+  return {
+    homeDir,
+    platform: options.platform ?? process.platform,
+    explicitRexBin: options.rexBin?.trim() ? expandHomePath(options.rexBin.trim(), homeDir) : null,
+    baseEnv: { ...(options.env ?? process.env), REX_AUTOSTART: "0" },
+    injectedExecRex: options.execRex,
+    spawnRex: options.spawnRex,
+    hookOpts: {
       hookStateDir: options.hookStateDir,
       home: options.home,
       env: options.env,
-    };
-    this.includeRemoteHosts = options.includeRemoteHosts ?? true;
-    const injectedRunner = Boolean(options.execRex);
-    this.localCacheTtlMs = options.localCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_LOCAL_CACHE_TTL_MS);
-    this.remoteCacheTtlMs = options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS);
-    this.remoteColdWaitMs = options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS);
-    this.hostListCacheTtlMs = options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS);
-    this.debounceMs = options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS;
-    this.promptEnterDelayMs = options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS;
-    this.readProcArgv = options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv);
-    this.readProcessInstanceId = options.readProcessInstanceId;
-    this.explicitProbes = options.probes;
+    },
+    includeRemoteHosts: options.includeRemoteHosts ?? true,
+    localCacheTtlMs: options.localCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_LOCAL_CACHE_TTL_MS),
+    remoteCacheTtlMs: options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS),
+    remoteColdWaitMs: options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS),
+    hostListCacheTtlMs: options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS),
+    debounceMs: options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS,
+    promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
+    readProcArgv: options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv),
+    readProcessInstanceId: options.readProcessInstanceId,
+    getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
+  };
+}
+
+/** The client's dispose flag and abort signal; every request signal is combined with it. */
+export class RexDisposeScope {
+  disposed = false;
+  private readonly disposeController = new AbortController();
+
+  /** The dispose signal alone, for shared fetches that no single caller may cancel. */
+  get signal(): AbortSignal {
+    return this.disposeController.signal;
   }
 
-  protected getProbes(): AgentProbeTable {
-    return this.explicitProbes ?? getDefaultAgentProbes();
-  }
-
-  protected effectiveSignal(signal?: AbortSignal): AbortSignal {
+  effectiveSignal(signal?: AbortSignal): AbortSignal {
     return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
   }
 
-  capabilities(_paneId?: string): BackendCapabilities {
-    return {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "best-effort",
-    };
+  dispose(reason: unknown): void {
+    this.disposed = true;
+    this.disposeController.abort(reason);
   }
+}
 
-  protected pruneHostPaneMaps(host: string | null, livePaneIds: ReadonlySet<string>): void {
+/** Per-block bookkeeping: custom names, revisions, status sequence counters and pending launches. */
+export class RexBlockRegistry {
+  readonly customNames = new Map<string, string | null>();
+  readonly revisionByBlock = new Map<string, number>();
+  readonly blockStates = new RexBlockStateTracker();
+  readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
+
+  /** Drop entries of `host` whose block is gone, and pending launches (of any host) older than 60s. */
+  pruneHost(host: string | null, livePaneIds: ReadonlySet<string>): void {
     const nowMs = Date.now();
     for (const key of this.customNames.keys()) {
       if (parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key)) {
@@ -257,16 +242,8 @@ export abstract class RexClientCore {
     }
   }
 
-  protected pruneRemovedRemoteHosts(liveHosts: ReadonlySet<string>): void {
-    for (const key of this.hostSnapshots.keys()) {
-      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostSnapshots.delete(key);
-    }
-    for (const key of this.remoteFailureCount.keys()) {
-      if (key && !liveHosts.has(key)) this.remoteFailureCount.delete(key);
-    }
-    for (const key of this.hostGeneration.keys()) {
-      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostGeneration.delete(key);
-    }
+  /** Drop entries of remote hosts that are no longer configured. */
+  pruneRemovedHosts(liveHosts: ReadonlySet<string>): void {
     for (const map of [this.customNames, this.revisionByBlock, this.pendingLaunches] as const) {
       for (const key of map.keys()) {
         const parsedHost = parseRexPaneTarget(key)?.host;
@@ -275,13 +252,54 @@ export abstract class RexClientCore {
     }
   }
 
-  protected async resolveBin(): Promise<string> {
-    if (this.explicitRexBin) return this.explicitRexBin;
+  nextRevision(paneKey: string): number {
+    const next = (this.revisionByBlock.get(paneKey) ?? 0) + 1;
+    this.revisionByBlock.set(paneKey, next);
+    return next;
+  }
+
+  /** Dispose: drop names, revisions and pending launches (the status counters are kept, as before). */
+  clear(): void {
+    this.customNames.clear();
+    this.revisionByBlock.clear();
+    this.pendingLaunches.clear();
+  }
+}
+
+/** `rex` binary discovery and CLI invocation (`--autostart=false`, `-S <host>`, per-host timeouts, dispose signal). */
+export class RexTransport {
+  readonly execRex: RexExecFn;
+  private resolvedRexBin: string | null = null;
+  private readonly config: RexCoreConfig;
+
+  constructor(deps: { config: RexCoreConfig; scope: RexDisposeScope }) {
+    const { config, scope } = deps;
+    this.config = config;
+    const baseExec: RexExecFn =
+      config.injectedExecRex ??
+      defaultExecRex(
+        () => this.resolveBin(),
+        () => {
+          if (!this.config.explicitRexBin) this.resolvedRexBin = null;
+        },
+        config.baseEnv,
+      );
+    this.execRex = (args, execOpts) => {
+      const signal = scope.effectiveSignal(execOpts?.signal);
+      if (signal.aborted) {
+        return Promise.reject(new BackendError("aborted", "rex request aborted"));
+      }
+      return baseExec(args, { ...execOpts, signal });
+    };
+  }
+
+  async resolveBin(): Promise<string> {
+    if (this.config.explicitRexBin) return this.config.explicitRexBin;
     if (this.resolvedRexBin) return this.resolvedRexBin;
     const found = await resolveRexBin({
-      home: this.homeDir,
-      env: this.baseEnv,
-      platform: this.platform,
+      home: this.config.homeDir,
+      env: this.config.baseEnv,
+      platform: this.config.platform,
     });
     if (found) {
       this.resolvedRexBin = found;
@@ -290,26 +308,7 @@ export abstract class RexClientCore {
     return "rex";
   }
 
-  protected invalidateHostCache(host: string | null): void {
-    const key = host ?? "";
-    this.hostSnapshots.delete(key);
-    // Callers arriving after a write must not join a fetch that started before it.
-    this.hostInFlight.delete(key);
-    this.hostGeneration.set(key, this.generationOf(key) + 1);
-    if (host) this.remoteFailureCount.delete(host);
-  }
-
-  protected generationOf(key: string): number {
-    return this.hostGeneration.get(key) ?? 0;
-  }
-
-  protected nextRevision(paneKey: string): number {
-    const next = (this.revisionByBlock.get(paneKey) ?? 0) + 1;
-    this.revisionByBlock.set(paneKey, next);
-    return next;
-  }
-
-  protected runServerFor(
+  runServerFor(
     host: string | null,
     args: readonly string[],
     options?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
@@ -319,7 +318,7 @@ export abstract class RexClientCore {
     return this.execRex([...prefix, ...args], {
       ...options,
       timeoutMs,
-      env: this.baseEnv,
+      env: this.config.baseEnv,
     });
   }
 
@@ -328,7 +327,7 @@ export abstract class RexClientCore {
    * params over {@link REX_BLOCK_EVENT_ARGV_MAX_BYTES} are passed as `-` + stdin to avoid `E2BIG`. A Rex CLI
    * without stdin params support fails that large call with an explicit `payload_too_large` error instead.
    */
-  protected async callBlockEvent(
+  async callBlockEvent(
     block: { host: string | null; sessionId: string },
     eventJson: string,
     signal?: AbortSignal,
@@ -353,27 +352,4 @@ export abstract class RexClientCore {
       );
     }
   }
-
-  protected warmRemoteHostsInBackground(): void {
-    if (this.disposed || !this.includeRemoteHosts || this.remoteCacheTtlMs <= 0) return;
-    void this.rawListRemoteHosts({ signal: this.disposeController.signal })
-      .then((hosts) => {
-        if (this.disposed) return;
-        for (const host of hosts) {
-          const cached = this.hostSnapshots.get(host);
-          if (!cached || Date.now() - cached.fetchedAt >= this.remoteCacheTtlMs) {
-            void this.startRemoteHostFetch(host);
-          }
-        }
-      })
-      .catch(() => undefined);
-  }
-
-  // Implemented by a later layer (split of the former single class; see client.ts).
-  protected abstract startRemoteHostFetch(host: string): Promise<HostSnapshot>;
-  protected abstract inspectBlock(
-    block: RawRexBlock,
-    options: RequestOptions,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo }>;
-  protected abstract rawListRemoteHosts(options: RequestOptions): Promise<string[]>;
 }

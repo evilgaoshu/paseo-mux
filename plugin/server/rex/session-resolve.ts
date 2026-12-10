@@ -24,10 +24,28 @@ import {
   parseRexFileUrl,
   type RawRexBlock,
 } from "./parse.js";
-import { RexSnapshotLayer } from "./snapshot.js";
+import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
+import type { RexHostSnapshots } from "./snapshot.js";
 
 /** Block inspection, process identity and native session resolution of `RexClient`. */
-export abstract class RexInspectLayer extends RexSnapshotLayer {
+export class RexInspector {
+  private readonly config: RexCoreConfig;
+  private readonly transport: RexTransport;
+  private readonly snapshots: RexHostSnapshots;
+  private readonly blocks: RexBlockRegistry;
+
+  constructor(deps: {
+    config: RexCoreConfig;
+    transport: RexTransport;
+    snapshots: RexHostSnapshots;
+    blocks: RexBlockRegistry;
+  }) {
+    this.config = deps.config;
+    this.transport = deps.transport;
+    this.snapshots = deps.snapshots;
+    this.blocks = deps.blocks;
+  }
+
   /**
    * Live by default: identity checks (validation, restart, launch) must not see a pid that outlived an agent restart
    * by a cache TTL. Only overview reads (`cached`, e.g. cross-backend dedup probes) may use the snapshot cache.
@@ -37,8 +55,8 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     if (cached) {
       const key = target.host ?? "";
-      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-      const cached = this.hostSnapshots.get(key);
+      const ttl = target.host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
+      const cached = this.snapshots.hostSnapshots.get(key);
       if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
         const hit = cached.processByPaneId.get(paneId);
         if (hit) {
@@ -67,8 +85,8 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     if (target.host !== null) {
       // Remote Rex pane: NEVER read local `/proc` or run local `/bin/ps`.
       if (cached) {
-        const ttl = this.remoteCacheTtlMs;
-        const snap = this.hostSnapshots.get(target.host);
+        const ttl = this.config.remoteCacheTtlMs;
+        const snap = this.snapshots.hostSnapshots.get(target.host);
         if (snap && ttl > 0 && Date.now() - snap.fetchedAt < ttl) {
           const hit = snap.processByPaneId.get(paneId);
           if (hit) {
@@ -97,18 +115,18 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
       pid,
       tty: proc.tty ?? null,
       cached,
-      readProcessInstanceId: this.readProcessInstanceId,
+      readProcessInstanceId: this.config.readProcessInstanceId,
     });
   }
 
-  protected async inspectBlock(
+  async inspectBlock(
     block: RawRexBlock,
     options: RequestOptions,
   ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo }> {
     const paneId = toRexPaneId(block.id, block.host);
     const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
     const tabId = toRexTabId(block.windowId, block.host);
-    const startWriteEpoch = this.blockStates.writeEpochOf(paneId);
+    const startWriteEpoch = this.blocks.blockStates.writeEpochOf(paneId);
 
     const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
       this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
@@ -122,7 +140,7 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
       await this.enrichProcessArgv(proc);
     }
     const progStatus = parseProgramStatusPayload(progStatusRaw);
-    const probes = this.getProbes();
+    const probes = this.config.getProbes();
     const agentFromStatus = probes.mapAppHint(progStatus?.app);
     const agentKind = agentFromStatus ?? probes.detectFromProcess(proc);
     const status = mapRexProgramStatus(progStatus);
@@ -132,11 +150,11 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
       agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options);
     }
 
-    const customName = this.customNames.get(paneId) ?? null;
+    const customName = this.blocks.customNames.get(paneId) ?? null;
     const rawTitle = progStatus?.title?.trim() || progStatus?.msg?.trim() || titleRaw || block.label || null;
     const cwd = pwd ?? proc.foreground_processes[0]?.cwd ?? null;
     const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
-    const revision = this.revisionByBlock.get(paneId) ?? 1;
+    const revision = this.blocks.revisionByBlock.get(paneId) ?? 1;
 
     const pane: PaneInfo = {
       pane_id: paneId,
@@ -163,16 +181,16 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     };
 
     if (agentKind !== null) {
-      this.pendingLaunches.delete(paneId);
+      this.blocks.pendingLaunches.delete(paneId);
     }
-    const rawPending = this.pendingLaunches.get(paneId);
+    const rawPending = this.blocks.pendingLaunches.get(paneId);
     const pendingLaunch =
       rawPending && Date.now() - rawPending.startedAt < 60_000
         ? rawPending
-        : (rawPending ? (this.pendingLaunches.delete(paneId), undefined) : undefined);
+        : (rawPending ? (this.blocks.pendingLaunches.delete(paneId), undefined) : undefined);
 
     const effectiveStatus: AgentStatus = agentKind !== null ? status : "unknown";
-    const seqState = this.blockStates.observe(paneId, effectiveStatus, startWriteEpoch);
+    const seqState = this.blocks.blockStates.observe(paneId, effectiveStatus, startWriteEpoch);
 
     const agent: AgentInfo | null = agentKind
       ? {
@@ -242,11 +260,11 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
       agentKind,
       argvSourcePrefix: "rex",
       isLocal: !block.host,
-      readHook: () => readRexSessionHook(block.id, agentKind, this.hookOpts),
+      readHook: () => readRexSessionHook(block.id, agentKind, this.config.hookOpts),
       foregroundArgv: fgProc?.argv,
       proc,
-      pidContext: { home: this.hookOpts.home, env: this.hookOpts.env },
-      probes: this.getProbes(),
+      pidContext: { home: this.config.hookOpts.home, env: this.config.hookOpts.env },
+      probes: this.config.getProbes(),
       readFallback: async () => {
         // Layer 4: Native OSC 7577 `program_resume_records`
         const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
@@ -260,19 +278,19 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     });
   }
 
-  protected async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
+  async resolveBlockTarget(paneId: string, options: RequestOptions, fresh = false): Promise<RawRexBlock> {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     if (!fresh) {
       const key = target.host ?? "";
-      const ttl = target.host ? this.remoteCacheTtlMs : this.localCacheTtlMs;
-      const cached = this.hostSnapshots.get(key);
+      const ttl = target.host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
+      const cached = this.snapshots.hostSnapshots.get(key);
       if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
         const hit = cached.blocks.find((b) => b.id === target.id);
         if (hit) return hit;
       }
     }
-    const blocks = await this.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
+    const blocks = await this.snapshots.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
     const match = blocks.find((b) => b.id === target.id);
     if (!match) throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
     return match;
@@ -286,7 +304,7 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     options: RequestOptions,
   ): Promise<unknown> {
     try {
-      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
+      const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
         signal: options.signal,
       });
       return parseJsonSafe(stdout);
@@ -303,7 +321,7 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     options: RequestOptions,
   ): Promise<string | null> {
     try {
-      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
+      const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
         signal: options.signal,
       });
       const trimmed = stdout.trim();
@@ -326,7 +344,7 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
     options: RequestOptions,
   ): Promise<string | null> {
     try {
-      const { stdout } = await this.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "title"], {
+      const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "title"], {
         signal: options.signal,
       });
       const trimmed = stdout.trim();
@@ -345,7 +363,7 @@ export abstract class RexInspectLayer extends RexSnapshotLayer {
   private async enrichProcessArgv(proc: PaneProcessInfo): Promise<void> {
     const fg = proc.foreground_processes[0];
     if (!fg || (fg.argv?.length ?? 0) > 1) return;
-    const fullArgv = await this.readProcArgv(fg.pid);
+    const fullArgv = await this.config.readProcArgv(fg.pid);
     if (fullArgv && fullArgv.length > 0) {
       fg.argv = fullArgv;
       fg.argv0 = fullArgv[0] ?? fg.argv0;
