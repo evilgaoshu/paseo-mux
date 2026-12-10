@@ -1,5 +1,6 @@
 import { agentLabel, backendOf, isFinishedUnseen, remoteHostOf, paneText, tabText, workspaceText } from "./helpers.js";
 import { clockTextMs } from "./time.js";
+import type { RemoteHostResolution } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
 /**
@@ -86,6 +87,27 @@ export function paneHost(agent: Pick<OverviewAgent, "terminalId">): string {
 
 export function matchesHost(agent: Pick<OverviewAgent, "terminalId">, hostFilter: HostFilter): boolean {
   return hostFilter === "all" || paneHost(agent) === hostFilter;
+}
+
+const NO_SERVER_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * The Paseo hosts whose remote-chat probe (paged `agents.list`) keeps polling: none while the app is in the background,
+ * none under the `"local"` Host filter, only the chosen machine's host under a remote one, and every matched online host
+ * under `"all"`. A host left out keeps its cached probe (same query key) but stops refetching until it is back in scope.
+ */
+export function remotePollServerIds(
+  resolutions: ReadonlyMap<string, RemoteHostResolution>,
+  hostFilter: HostFilter,
+  foreground: boolean,
+): ReadonlySet<string> {
+  if (!foreground || hostFilter === LOCAL_HOST) return NO_SERVER_IDS;
+  const out = new Set<string>();
+  for (const [machine, resolved] of resolutions) {
+    if (hostFilter !== "all" && machine !== hostFilter) continue;
+    if (resolved.status === "matched") out.add(resolved.host.serverId);
+  }
+  return out.size === 0 ? NO_SERVER_IDS : out;
 }
 
 /** Backend filter chip selection: `"all"` or one of the supported terminal backends. */
