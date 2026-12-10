@@ -778,6 +778,42 @@ describe("useRemoteHosts", () => {
     expect(noProv.target.muxProviders).toBeUndefined();
   });
 
+  it("leaves providers reported unavailable out of a remote host's mux providers", async () => {
+    const { useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_homelab", label: "homelab", status: "online" },
+      { serverId: "srv_muxdown", label: "muxdown", status: "online" },
+    ];
+    // Default provider list: mux-agy/claude/codex available, mux-pi reported unavailable.
+    mockRemoteClients.set("srv_homelab", makeMockRemoteClient());
+    mockRemoteClients.set(
+      "srv_muxdown",
+      makeMockRemoteClient({
+        providers: [
+          { provider: "claude", available: true },
+          { provider: "mux-agy", available: false },
+          { provider: "mux-pi", available: false },
+        ],
+      }),
+    );
+
+    const piPane = makeAgent({ terminalId: "hc:homelab/t1", kind: "pi", harness: "Pi", provider: "mux-pi" });
+    const workspaces = [makeWorkspace([piPane, makeAgent({ terminalId: "hc:muxdown/t1" })])];
+
+    const hook = trackMount(() => useRemoteHosts(workspaces, "srv_local"));
+
+    await vi.waitFor(() => {
+      expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+      expect(hook.current.byMachine.get("muxdown")?.kind).toBe("missing-plugin");
+    });
+
+    const homelab = hook.current.byMachine.get("homelab");
+    if (homelab?.kind !== "ready") throw new Error("Expected ready");
+    expect([...(homelab.target.muxProviders ?? [])].sort()).toEqual(["mux-agy", "mux-claude", "mux-codex"]);
+    // The unavailable harness isn't offered a bind on that host.
+    expect(rowActions(piPane, { canNavigate: true, remoteTarget: homelab.target, currentServerId: "srv_local" }).openAgent).toBeNull();
+  });
+
   it("isolates per-host query errors so one failing remote host never affects other remote hosts", async () => {
     vi.useFakeTimers();
     const { useRemoteHosts } = await loadHooks();
@@ -848,6 +884,9 @@ describe("useRemoteHosts", () => {
       { serverId: "srv_conn", label: "connecting-box", status: "connecting" },
       { serverId: "srv_dup_1", label: "dup", status: "online" },
       { serverId: "srv_dup_2", label: "dup", status: "offline" },
+      // One host's label is another host's serverId: both online, but neither may claim `clash`.
+      { serverId: "srv_clash", label: "clash", status: "online" },
+      { serverId: "clash", label: "elsewhere", status: "online" },
     ];
 
     const workspaces = [
@@ -857,6 +896,7 @@ describe("useRemoteHosts", () => {
         makeAgent({ terminalId: "hc:connecting-box/t3" }),
         makeAgent({ terminalId: "hc:dup/t4" }),
         makeAgent({ terminalId: "hc:unknown-box/t5" }),
+        makeAgent({ terminalId: "hc:clash/t6" }),
       ]),
     ];
 
@@ -879,6 +919,7 @@ describe("useRemoteHosts", () => {
     });
     expect(hook.current.byMachine.get("dup")).toEqual({ kind: "ambiguous" });
     expect(hook.current.byMachine.get("unknown-box")).toEqual({ kind: "unmatched" });
+    expect(hook.current.byMachine.get("clash")).toEqual({ kind: "ambiguous" });
   });
 
   it("degrades cleanly to supported=false and unmatched on older Paseo clients or unmocked SDK exports", async () => {
@@ -1186,6 +1227,61 @@ describe("useOpenAgent", () => {
     const afterTtl = hook.current.remoteHosts.byMachine.get("homelab");
     if (afterTtl?.kind !== "ready") throw new Error("Expected ready");
     expect(afterTtl.target.boundAgents?.has("hc:t99")).toBe(false);
+  });
+
+  it("keeps the bound pane's sessionRef on the optimistic chat, so a pane that moved to another session isn't routed to it", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
+    // Every agents.list is empty: the new chat never shows up before the optimistic bind is checked.
+    const remoteClient = makeMockRemoteClient({ createdAgentId: "bound-77" });
+    mockRemoteClients.set("srv_homelab", remoteClient);
+
+    const sessionA = { kind: "id", value: "sess-A" };
+    const pane = makeAgent({ terminalId: "hc:homelab/t14", paneId: "hc:homelab/t14", sessionRef: sessionA });
+    const workspaces = [makeWorkspace([pane])];
+    const navigation = makeNavigation();
+
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, vi.fn(), remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+
+    hook.current.openAgent.open(pane, "Attach quipu");
+
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "bound-77", serverId: "srv_homelab" });
+    });
+
+    const status = hook.current.remoteHosts.byMachine.get("homelab");
+    if (status?.kind !== "ready") throw new Error("Expected ready");
+    expect(status.target.boundAgents?.get("hc:t14")).toEqual([
+      { agentId: "bound-77", harness: "agy", sessionRef: sessionA, outcome: "active", activityMs: expect.any(Number) },
+    ]);
+
+    // The same session still opens the new chat...
+    expect(rowActions(pane, { canNavigate: true, remoteTarget: status.target, currentServerId: "srv_local" })).toMatchObject({
+      openAgent: "open",
+      serverId: "srv_homelab",
+      remoteAgentId: "bound-77",
+    });
+    // ...but after `/new` in that pane, the optimistic chat belongs to the old conversation: offer a bind instead.
+    const afterNew = { ...pane, sessionRef: { kind: "id", value: "sess-B" } };
+    expect(rowActions(afterNew, { canNavigate: true, remoteTarget: status.target, currentServerId: "srv_local" })).toMatchObject({
+      openAgent: "bind",
+      serverId: "srv_homelab",
+      remoteAgentId: null,
+    });
+
+    // A bind recorded without a known session keeps a null sessionRef (it matches whatever the pane runs).
+    hook.current.remoteHosts.recordOptimisticBind("srv_homelab", "hc:t15", "bound-78", "agy");
+    const withUnknown = hook.current.remoteHosts.byMachine.get("homelab");
+    if (withUnknown?.kind !== "ready") throw new Error("Expected ready");
+    expect(withUnknown.target.boundAgents?.get("hc:t15")?.[0]?.sessionRef).toBeNull();
   });
 
   it("transitions remote host to missing-plugin when providers.listAvailable threw and agents.create rejects with missing provider, without false-triggering on folder errors", async () => {

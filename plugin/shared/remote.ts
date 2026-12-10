@@ -58,8 +58,11 @@ export type RemoteHostResolution<H extends RemoteHostSummary = RemoteHostSummary
 /**
  * Deterministically resolve a remote `herdr-core` `<machine>` name against configured Paseo hosts:
  * 1. Exclude the current host (`currentServerId` when provided).
- * 2. Exact match on `label` first; only when 0 non-self hosts match `label`, exact match on `serverId`.
- * 3. Never guess when >1 non-self hosts match (`"ambiguous"`) or when the single match is not `"online"` (`"offline"`).
+ * 2. Exact, case-sensitive match on `label` or `serverId`. A host whose `label` and `serverId` both equal `machine` is
+ *    one match, not two.
+ * 3. Never guess when >1 non-self hosts match (`"ambiguous"`). This includes one host's `label` colliding with another
+ *    host's `serverId`: neither side wins, so a pane is never silently routed to the wrong host.
+ * 4. A single match that is not `"online"` is `"offline"`.
  */
 export function resolveRemoteHost<H extends RemoteHostSummary = RemoteHostSummary>(
   machine: string,
@@ -68,8 +71,7 @@ export function resolveRemoteHost<H extends RemoteHostSummary = RemoteHostSummar
 ): RemoteHostResolution<H> {
   if (!machine) return { status: "unmatched" };
   const candidates = currentServerId ? hosts.filter((host) => host.serverId !== currentServerId) : hosts;
-  const byLabel = candidates.filter((host) => host.label === machine);
-  const matches = byLabel.length > 0 ? byLabel : candidates.filter((host) => host.serverId === machine);
+  const matches = candidates.filter((host) => host.label === machine || host.serverId === machine);
   if (matches.length === 0) return { status: "unmatched" };
   if (matches.length > 1) return { status: "ambiguous" };
   const host = matches[0]!;
@@ -279,11 +281,15 @@ export interface RemoteProviderEntry {
   readonly available?: boolean;
 }
 
-/** Extract the set of `mux-*` provider IDs registered on a remote Paseo host from `providers.listAvailable().providers`. */
+/**
+ * Extract the set of usable `mux-*` provider IDs on a remote Paseo host from `providers.listAvailable().providers`.
+ * A provider the host reports as `available: false` (e.g. no terminal backend reachable there) is left out, so the
+ * screen never offers a bind that would fail; an entry without `available` counts as usable.
+ */
 export function remoteMuxProviders(entries: readonly RemoteProviderEntry[]): ReadonlySet<string> {
   const out = new Set<string>();
   for (const entry of entries) {
-    if (typeof entry?.provider === "string" && entry.provider.startsWith("mux-")) {
+    if (typeof entry?.provider === "string" && entry.provider.startsWith("mux-") && entry.available !== false) {
       out.add(entry.provider);
     }
   }
