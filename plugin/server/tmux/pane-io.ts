@@ -1,0 +1,352 @@
+import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneProcessInfo, PaneReadResult } from "../backend/protocol.js";
+import type { AgentProbeTable } from "../backend/agent-probes.js";
+import { mapAgentExecutable, posixSingleQuote, sanitizeBracketedText, stripAnsi } from "../backend/shell-quote.js";
+import { isShellForeground } from "../shell.js";
+import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
+import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
+import type { TmuxPaneSeed } from "./process.js";
+import { isNoServerError, safeRawListPanes, type TmuxExecFn } from "./exec.js";
+import type { TmuxLayout } from "./layout.js";
+import type { TmuxPaneProcesses } from "./pane-process.js";
+import { resolveTmuxAgent, type TmuxSnapshotStore } from "./snapshot.js";
+
+function mapKeyToTmux(key: string): string {
+  const trimmed = key.trim();
+  const lower = trimmed.toLowerCase();
+  switch (lower) {
+    case "esc":
+    case "escape":
+      return "Escape";
+    case "enter":
+    case "return":
+      return "Enter";
+    case "tab":
+      return "Tab";
+    case "shift+tab":
+      return "BTab";
+    case "space":
+      return "Space";
+    case "backspace":
+      return "BSpace";
+    case "delete":
+    case "del":
+      return "DC";
+    case "up":
+      return "Up";
+    case "down":
+      return "Down";
+    case "left":
+      return "Left";
+    case "right":
+      return "Right";
+    case "home":
+      return "Home";
+    case "end":
+      return "End";
+    case "pageup":
+    case "pgup":
+      return "PPage";
+    case "pagedown":
+    case "pgdn":
+      return "NPage";
+    case "minus":
+      return "-";
+    case "plus":
+      return "+";
+  }
+  const ctrlMatch = /^(?:ctrl|control)\+(.+)$/i.exec(trimmed);
+  if (ctrlMatch) return `C-${ctrlMatch[1]}`;
+  const altMatch = /^(?:alt|meta)\+(.+)$/i.exec(trimmed);
+  if (altMatch) return `M-${altMatch[1]}`;
+  if (/^f([1-9]|1[0-2])$/i.test(trimmed)) return trimmed.toUpperCase();
+  return trimmed;
+}
+
+export interface TmuxPaneIoDeps {
+  execTmux: TmuxExecFn;
+  tracker: TmuxStateTracker;
+  snapshots: TmuxSnapshotStore;
+  layout: TmuxLayout;
+  processes: TmuxPaneProcesses;
+  inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  getProbes: () => AgentProbeTable;
+  promptEnterDelayMs: number;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** Pane reads and writes: screen capture, keys, text, agent launch, prompt delivery and renaming. */
+export class TmuxPaneIo {
+  private readonly execTmux: TmuxExecFn;
+  private readonly tracker: TmuxStateTracker;
+  private readonly snapshots: TmuxSnapshotStore;
+  private readonly layout: TmuxLayout;
+  private readonly processes: TmuxPaneProcesses;
+  private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  private readonly getProbes: () => AgentProbeTable;
+  private readonly promptEnterDelayMs: number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private bufferSeq = 0;
+
+  constructor(deps: TmuxPaneIoDeps) {
+    this.execTmux = deps.execTmux;
+    this.tracker = deps.tracker;
+    this.snapshots = deps.snapshots;
+    this.layout = deps.layout;
+    this.processes = deps.processes;
+    this.inspectProcess = deps.inspectProcess;
+    this.getProbes = deps.getProbes;
+    this.promptEnterDelayMs = deps.promptEnterDelayMs;
+    this.sleep = deps.sleep;
+  }
+
+  async renameAgent(
+    target: string,
+    name: string | null,
+    options: RequestOptions = {},
+  ): Promise<AgentInfoResult> {
+    const { agents } = await this.snapshots.get(options, true);
+    const found = resolveTmuxAgent(agents, target);
+    if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
+    const rawPane = parseTmuxPaneId(found.pane_id);
+    if (!rawPane) throw new BackendError("agent_not_found", `invalid tmux pane: ${found.pane_id}`);
+    await this.execTmux(["select-pane", "-t", rawPane, "-T", name ?? ""], { signal: options.signal });
+    this.tracker.setName(found.pane_id, name);
+    this.snapshots.invalidate();
+    return {
+      type: "agent_info",
+      agent: { ...found, name, revision: found.revision + 1 },
+    };
+  }
+
+  async readPane(
+    paneId: string,
+    params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
+    options: RequestOptions = {},
+  ): Promise<PaneReadResult> {
+    const rawPane = parseTmuxPaneId(paneId);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    const args = ["capture-pane", "-p", ...(params.stripAnsi === false ? ["-e"] : []), "-t", rawPane];
+    if (params.source === "recent" || params.source === "recent-unwrapped") {
+      const lineCount = Math.max(1, Math.min(params.lines ?? 80, 2000));
+      args.push("-S", `-${lineCount}`);
+      if (params.source === "recent-unwrapped") args.push("-J");
+    }
+    try {
+      const { stdout } = await this.execTmux(args, { signal: options.signal });
+      const text = params.stripAnsi === false ? stdout : stripAnsi(stdout);
+      return { type: "pane_read", read: { pane_id: toTmuxPaneId(rawPane), text } };
+    } catch (error) {
+      if (isNoServerError(error)) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
+      throw error;
+    }
+  }
+
+  async paneSendKeys(
+    paneId: string,
+    keys: readonly string[],
+    options: RequestOptions = {},
+  ): Promise<{ type: "ok" }> {
+    const rawPane = parseTmuxPaneId(paneId);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!keys.length) return { type: "ok" };
+    const mapped = keys.map(mapKeyToTmux);
+    await this.execTmux(["send-keys", "-t", rawPane, "--", ...mapped], { signal: options.signal });
+    this.snapshots.invalidate();
+    return { type: "ok" };
+  }
+
+  async sendText(
+    paneId: string,
+    text: string,
+    options: RequestOptions = {},
+    bracketed = false,
+  ): Promise<{ type: "ok" }> {
+    const rawPane = parseTmuxPaneId(paneId);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (!text) return { type: "ok" };
+    if (bracketed) {
+      const safeText = sanitizeBracketedText(text);
+      if (!safeText) return { type: "ok" };
+      const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
+      await this.execTmux(["set-buffer", "-b", bufName, "--", safeText], { signal: options.signal });
+      try {
+        await this.execTmux(["paste-buffer", "-p", "-d", "-b", bufName, "-t", rawPane], { signal: options.signal });
+      } catch (error) {
+        await this.execTmux(["delete-buffer", "-b", bufName]).catch(() => undefined);
+        throw error;
+      }
+      this.snapshots.invalidate();
+      return { type: "ok" };
+    }
+    await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
+    this.snapshots.invalidate();
+    return { type: "ok" };
+  }
+
+  async startAgent(
+    params: {
+      name?: string;
+      kind: string;
+      paneId?: string;
+      workspaceId?: string;
+      tabId?: string;
+      cwd?: string;
+      args?: readonly string[];
+    },
+    options: RequestOptions = {},
+  ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    const extraArgs = params.args ?? [];
+    const argv = mapAgentExecutable(params.kind, extraArgs, { backendLabel: "tmux" });
+    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
+      throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
+    }
+
+    let paneId = params.paneId;
+    if (!paneId) {
+      const created = await this.layout.createTab(
+        { workspaceId: params.workspaceId, cwd: params.cwd, label: params.name ?? params.kind },
+        options,
+      );
+      paneId = created.root_pane.pane_id;
+    }
+
+    const rawPane = parseTmuxPaneId(paneId);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    const rawPanes = await safeRawListPanes(this.execTmux, options);
+    const pane = rawPanes.find((p) => p.id === rawPane);
+    if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
+
+    const proc = await this.inspectProcess({
+      paneId: toTmuxPaneId(pane.id),
+      panePid: pane.pid,
+      paneTty: pane.tty,
+      paneCurrentCommand: pane.command,
+      paneCurrentPath: pane.cwd,
+    });
+    const probes = this.getProbes();
+    if (detectTmuxAgentKind(proc, probes) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
+      throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
+    }
+
+    // Use `env` with a whole-token single-quoted assignment so non-POSIX shells (csh, tcsh, fish, nu, pwsh)
+    // execute it cleanly without failing on POSIX `VAR=... cmd` syntax or keeping literal mid-token quotes.
+    const commandLine = `env ${posixSingleQuote(`PASEO_MUX_TMUX_PANE=${rawPane}`)} ${argv.map(posixSingleQuote).join(" ")}`;
+    const agentName = params.name ?? `${params.kind}-${rawPane.slice(1)}`;
+    const nsPaneId = toTmuxPaneId(rawPane);
+
+    const tracked = this.tracker.beginLaunch(nsPaneId, agentName, params.kind);
+    await this.execTmux(["select-pane", "-t", rawPane, "-T", agentName], { signal: options.signal }).catch(
+      () => undefined,
+    );
+    await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", commandLine], { signal: options.signal });
+    await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
+    this.snapshots.invalidate();
+
+    const agent: AgentInfo = {
+      terminal_id: nsPaneId,
+      name: agentName,
+      agent: null,
+      title: agentName,
+      terminal_title: agentName,
+      terminal_title_stripped: agentName,
+      display_agent: params.kind,
+      agent_status: "unknown",
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      agent_session: null,
+      workspace_id: toTmuxWorkspaceId(pane.sessionId),
+      tab_id: toTmuxTabId(pane.windowId),
+      pane_id: nsPaneId,
+      focused: pane.active,
+      launch_pending: tracked.launchPending,
+      interactive_ready: false,
+      state_change_seq: tracked.stateChangeSeq,
+      completion_seq: tracked.completionSeq,
+      cwd: pane.cwd || params.cwd || null,
+      foreground_cwd: pane.cwd || params.cwd || null,
+      revision: tracked.revision,
+    };
+
+    return { type: "agent_started", agent };
+  }
+
+  /**
+   * Safe prompt delivery matching the backend's `agent.prompt` pre-write validation contract:
+   * - Rejects empty prompt (`empty_agent_prompt`)
+   * - Rejects missing target (`agent_not_found`)
+   * - Rejects blocked dialog (`agent_blocked`) BEFORE sending any keystrokes (both cached and live screen check)
+   * - Rejects pane whose foreground process is a shell or non-agent (`agent_not_ready`)
+   * - Accepts `allowWorking: true` for mid-turn steering while `agent_status === "working"` (still refusing `blocked` and shells)
+   * - Sends single-line text via `send-keys -l -- <text>` and multi-line text as one bracketed paste
+   *   (`paste-buffer -p`), waits settle delay, then presses `Enter` once.
+   */
+  async agentPrompt(
+    params: AgentPromptParams & { allowWorking?: boolean },
+    options: RequestOptions = {},
+  ): Promise<AgentPromptedResult> {
+    if (!params.text) {
+      throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
+    }
+    const { agents } = await this.snapshots.get(options, true);
+    const agent = resolveTmuxAgent(agents, params.target);
+    if (!agent) {
+      throw new BackendError("agent_not_found", `tmux agent not found: ${params.target}`);
+    }
+    const rawPane = parseTmuxPaneId(agent.pane_id);
+    if (!rawPane) {
+      throw new BackendError("agent_not_found", `invalid tmux pane: ${agent.pane_id}`);
+    }
+    if (agent.agent_status === "blocked") {
+      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+    }
+    if (agent.launch_pending || !agent.agent) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
+    }
+
+    // Re-verify foreground occupant right before writing so we never type a prompt into a shell.
+    const probes = this.getProbes();
+    const proc = await this.processes.getProcessInfo(agent.pane_id, options);
+    const liveKind = detectTmuxAgentKind(proc, probes);
+    if (!liveKind || liveKind !== agent.agent) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+
+    // Re-check live screen right before writing in case an approval dialog just appeared.
+    const liveScreen = await this.readPane(agent.pane_id, { source: "visible", stripAnsi: true }, options).catch(
+      () => null,
+    );
+    if (liveScreen && detectTmuxAgentKind(proc, probes) === agent.agent) {
+      const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
+      if (liveStatus === "blocked") {
+        throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+      }
+    }
+
+    // A literal newline typed into a TUI is Enter, which would submit the first line on its own:
+    // multi-line prompts go in as one bracketed paste, then a single Enter submits them.
+    if (/[\r\n]/.test(params.text)) {
+      await this.sendText(agent.pane_id, params.text, options, true);
+    } else {
+      await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", params.text], { signal: options.signal });
+    }
+    if (this.promptEnterDelayMs > 0) {
+      await this.sleep(this.promptEnterDelayMs, options.signal);
+    }
+    await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
+
+    this.tracker.markPromptSubmitted(agent.pane_id);
+    this.snapshots.invalidate();
+    const updated = this.tracker.get(agent.pane_id);
+    return {
+      type: "agent_prompted",
+      agent: {
+        ...agent,
+        agent_status: updated?.status ?? "working",
+        state_change_seq: updated?.stateChangeSeq ?? agent.state_change_seq + 1,
+        revision: updated?.revision ?? agent.revision + 1,
+      },
+    };
+  }
+}
