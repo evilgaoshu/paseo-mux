@@ -1,5 +1,5 @@
 import { type ComponentRef, useCallback, useEffect, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -52,6 +52,10 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
   });
   // Set while a finger or mouse button is down on a suggestion row, so the input's blur doesn't hide the list under it.
   const pressingRow = useRef(false);
+  // Native only: set when a drag on the list dismissed the keyboard (keyboardDismissMode="on-drag"). The input is then
+  // blurred on purpose, so the list stays open for browsing until the input is focused again, and picks don't bring the
+  // keyboard back. Never set on web, where blur and refocus work as before.
+  const browsing = useRef(false);
   const cancelHide = useCallback(() => {
     if (blurTimer.current) {
       clearTimeout(blurTimer.current);
@@ -68,12 +72,13 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
   const onFocus = useCallback(() => {
     cancelHide();
     pressingRow.current = false;
+    browsing.current = false;
     setFocused(true);
   }, [cancelHide]);
   // On web, mousedown on a suggestion row blurs the input before the row's onPress (on release), so the hide is
   // delayed, and a row held down keeps the list until it is released (see onRowPressIn/onRowPressOut).
   const onBlur = useCallback(() => {
-    if (pressingRow.current) return;
+    if (pressingRow.current || browsing.current) return;
     hideSoon();
   }, [hideSoon]);
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
@@ -84,18 +89,33 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
   // onPressOut runs before onPress: a completed tap's pick() cancels this hide; a drag or cancelled press lets it run.
   const onRowPressOut = useCallback(() => {
     pressingRow.current = false;
+    if (browsing.current) return;
     if (inputRef.current?.isFocused?.() !== true) hideSoon();
   }, [hideSoon]);
+  // The drag that starts scrolling the list also dismisses the native keyboard: keep the list open, and cancel a hide
+  // that the cancelled row press or the blur may already have scheduled, so the user can read and pick from it.
+  const onScrollBeginDrag = useCallback(() => {
+    browsing.current = true;
+    cancelHide();
+  }, [cancelHide]);
   // Fill the field and cancel any blur scheduled by the tap so the list refreshes to the picked folder's children.
+  // A pick leaves the keyboard as it was: the picked path ends in "/" and the list drills into its children, so someone
+  // typing usually goes on typing a subpath, and someone browsing with the keyboard down goes on tapping.
   // On native, ScrollView's keyboardShouldPersistTaps="handled" keeps focus; on web, restore focus synchronously.
   const pick = useCallback((path: string) => {
     cancelHide();
     onChangeText(folderFieldValue(path));
+    if (browsing.current) return;
     if (inputRef.current && !inputRef.current.isFocused?.()) {
       inputRef.current.focus();
     }
   }, [cancelHide, onChangeText]);
   const folders = focused && editable !== false ? (data?.folders ?? []) : [];
+  // Inside Modal.Content's own scroll view: nestedScrollEnabled lets the list scroll on Android, styles.list bounds its
+  // height (maxHeight) so there is something to scroll, and the SDK ScrollView coordinates with the sheet's gestures.
+  // Dragging the list dismisses the keyboard on native only: react-native-web's "on-drag" blurs the input on any
+  // scroll, the mouse wheel included, which would close the list under the pointer.
+  const native = Platform?.OS !== "web";
   return (
     <View>
       <TextInput
@@ -118,6 +138,8 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
           style={styles.list}
           accessibilityRole="list"
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={native ? "on-drag" : "none"}
+          onScrollBeginDrag={native ? onScrollBeginDrag : undefined}
           nestedScrollEnabled
         >
           {folders.map((folder) => {
