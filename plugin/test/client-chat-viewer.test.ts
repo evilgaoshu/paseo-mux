@@ -132,6 +132,7 @@ let mockOverviewCache: unknown = undefined;
 const mockAgentSelections: unknown[] = [];
 const mockUseAppForeground = vi.fn(() => mockForeground);
 const mockMarkSeen = vi.fn(async (_input: Record<string, unknown>) => ({ cleared: true }));
+const mockCancelQueries = vi.fn(async (_filters?: unknown) => undefined);
 const mockSetQueryData = vi.fn((queryKey: unknown, updater: unknown) => {
   if (
     Array.isArray(queryKey) &&
@@ -143,6 +144,7 @@ const mockSetQueryData = vi.fn((queryKey: unknown, updater: unknown) => {
   return mockOverviewCache;
 });
 const mockQueryClient = {
+  cancelQueries: mockCancelQueries,
   setQueryData: mockSetQueryData,
   invalidateQueries: vi.fn(),
 };
@@ -295,6 +297,7 @@ beforeEach(() => {
   mockOverviewCache = undefined;
   mockAgentSelections.length = 0;
   mockUseAppForeground.mockClear();
+  mockCancelQueries.mockClear();
   mockSetQueryData.mockClear();
   mockQueryClient.invalidateQueries.mockClear();
   mockMarkSeen.mockReset().mockResolvedValue({ cleared: true });
@@ -361,6 +364,7 @@ describe("MuxChatViewer", () => {
       expect(out).toBeNull();
       expect(mockAgentSelections).toEqual([false]);
       expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(mockCancelQueries).not.toHaveBeenCalled();
       expect(mockSetQueryData).not.toHaveBeenCalled();
       expect(mockUseAppForeground).not.toHaveBeenCalled();
       expect(win.addEventListener).not.toHaveBeenCalled();
@@ -394,6 +398,7 @@ describe("MuxChatViewer", () => {
       expect(out).toBeNull();
       expect(mockAgentSelections).toEqual([false]);
       expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(mockCancelQueries).not.toHaveBeenCalled();
       expect(mockSetQueryData).not.toHaveBeenCalled();
       expect(mockUseAppForeground).not.toHaveBeenCalled();
       expect(win.addEventListener).not.toHaveBeenCalled();
@@ -413,6 +418,7 @@ describe("MuxChatViewer", () => {
       // Initially unfocused desktop window: must NOT acquire viewer lease.
       renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
       expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(mockCancelQueries).not.toHaveBeenCalled();
 
       // Window gains focus -> acquires lease.
       win.setFocus(true);
@@ -439,7 +445,7 @@ describe("MuxChatViewer", () => {
     });
   });
 
-  it("optimistically clears finishedUnseen for the active agentId in the local overview cache", async () => {
+  it("cancels in-flight overview fetches before optimistically clearing finishedUnseen for the active agentId", async () => {
     const initialOverview = {
       workspaces: [
         {
@@ -459,18 +465,33 @@ describe("MuxChatViewer", () => {
     await withFocusWindow(false, async (win) => {
       const { MuxChatViewer } = await loadChatViewer();
 
-      // Unfocused window: inner viewer is mounted, but not active, so cache stays untouched.
+      // Unfocused window: inner viewer is mounted, but not active, so queries and cache stay untouched.
       renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(mockCancelQueries).not.toHaveBeenCalled();
       expect(mockSetQueryData).not.toHaveBeenCalled();
       expect(mockOverviewCache).toBe(initialOverview);
 
-      // Window gains focus -> viewer becomes active and clears only agent-1 in overview cache.
+      // Backgrounded while window is focused: still inactive, so queries and cache stay untouched.
+      mockForeground = false;
       win.setFocus(true);
       win.dispatch("focus");
       renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(mockCancelQueries).not.toHaveBeenCalled();
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+      expect(mockOverviewCache).toBe(initialOverview);
 
+      // Returning to foreground while focused -> viewer becomes active, cancels in-flight overview
+      // queries synchronously before clearing only agent-1 in the overview cache.
+      mockForeground = true;
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+
+      expect(mockCancelQueries).toHaveBeenCalledTimes(1);
+      expect(mockCancelQueries).toHaveBeenCalledWith({ queryKey: OVERVIEW_QUERY_KEY });
       expect(mockSetQueryData).toHaveBeenCalledTimes(1);
       expect(mockSetQueryData.mock.calls[0]![0]).toEqual(OVERVIEW_QUERY_KEY);
+      expect(mockCancelQueries.mock.invocationCallOrder[0]!).toBeLessThan(
+        mockSetQueryData.mock.invocationCallOrder[0]!,
+      );
       const updated = mockOverviewCache as typeof initialOverview;
       expect(updated).not.toBe(initialOverview);
       expect(updated.workspaces[0]!.tabs[0]!.agents[0]!.finishedUnseen).toBe(false);
