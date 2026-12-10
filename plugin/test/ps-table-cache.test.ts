@@ -26,6 +26,9 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+/** Fake pids in these tables do not exist on the test host; stand in for `kill(pid, 0)`. */
+const alive = () => true;
+
 function psRow(pid: number, lstart: string, opts: { pgid?: number; tpgid?: number; stat?: string; tty?: string; ucomm?: string; args?: string } = {}): string {
   const pgid = opts.pgid ?? pid;
   const tpgid = opts.tpgid ?? pgid;
@@ -33,16 +36,16 @@ function psRow(pid: number, lstart: string, opts: { pgid?: number; tpgid?: numbe
   const tty = opts.tty ?? "s000";
   const ucomm = opts.ucomm ?? "pi";
   const args = opts.args ?? `${ucomm} --mode tui`;
-  return `${String(pid).padStart(5)} ${String(pgid).padStart(5)} ${String(tpgid).padStart(5)} ${stat.padEnd(4)} ${tty.padEnd(7)} ${ucomm.padEnd(16)} ${lstart}   ${args}`;
+  return `${String(pid).padStart(5)} ${String(pgid).padStart(5)} ${String(tpgid).padStart(5)} ${stat.padEnd(4)} ${tty.padEnd(7)} ${lstart} ${ucomm.padEnd(16)}   ${args}`;
 }
 
 describe("parsePsTableOutput lstart parsing", () => {
   it("parses two-digit and space-padded single-digit days, preserves args with spaces, and allows empty args", () => {
     const stdout = [
-      "  105   105   105 S+   s000     claude   Thu Oct  3 22:13:44 2026     /Users/x/Library/Application Support/foo/bin/claude --resume abc",
-      "  205   205   205 S+   s001     codex    Thu Oct 30 08:05:09 2026     codex --model gpt-5",
-      "  305   305   305 S+   s002     zsh      Sat Nov  7 03:04:05 2026    ",
-      "    1     1     0 Ss   ??       launchd  Thu Nov 12 21:50:59 2026     /sbin/launchd",
+      "  105   105   105 S+   s000     Thu Oct  3 22:13:44 2026   claude     /Users/x/Library/Application Support/foo/bin/claude --resume abc",
+      "  205   205   205 S+   s001     Thu Oct 30 08:05:09 2026    codex     codex --model gpt-5",
+      "  305   305   305 S+   s002     Sat Nov  7 03:04:05 2026      zsh    ",
+      "    1     1     0 Ss   ??       Thu Nov 12 21:50:59 2026  launchd     /sbin/launchd",
     ].join("\n");
 
     const table = parsePsTableOutput(stdout, 1_000);
@@ -69,33 +72,50 @@ describe("parsePsTableOutput lstart parsing", () => {
     expect(table.lstartByPid.get(1)).toBe("Thu Nov 12 21:50:59 2026");
   });
 
-  it("ignores lines with missing, placeholder, or invalid lstart and never borrows dates from args", () => {
+  it("never takes an identity from a missing, placeholder, or invalid lstart, nor from a date inside args", () => {
     const stdout = [
-      // Placeholder `?`
-      "  101   101   101 S+   s000     claude   ?                            claude --resume abc",
-      // Placeholder `?` followed by a valid-looking date inside args (must NOT be accepted as lstart)
-      "  102   102   102 S+   s000     echo     ?                            echo Thu Oct 30 22:13:44 2026",
+      // Placeholder `?`: kept for pane inspection, never for identity.
+      "  101   101   101 S+   s000     ?                          claude   claude --resume abc",
+      // Placeholder `-` followed by a valid-looking date inside args: the date is args, not lstart.
+      "  102   102   102 S+   s000     -                          echo     echo Thu Oct 30 22:13:44 2026",
       // Missing year
-      "  103   103   103 S+   s000     claude   Thu Oct 30 22:13:44          claude",
+      "  103   103   103 S+   s000     Thu Oct 30 22:13:44        claude   claude",
       // Non-C locale month
-      "  104   104   104 S+   s000     claude   Thu Okt 30 22:13:44 2026     claude",
+      "  104   104   104 S+   s000     Thu Okt 30 22:13:44 2026   claude   claude",
       // Single-digit day missing space padding
-      "  105   105   105 S+   s000     claude   Thu Oct 3 22:13:44 2026      claude",
+      "  105   105   105 S+   s000     Thu Oct 3 22:13:44 2026    claude   claude",
       // Missing lstart column entirely, even when args contain a date
       "  106   106   106 S+   s000     claude   claude --date Thu Oct 30 22:13:44 2026",
       // Trailing characters glued to year
-      "  107   107   107 S+   s000     claude   Thu Oct 30 22:13:44 2026x    claude",
+      "  107   107   107 S+   s000     Thu Oct 30 22:13:44 2026x  claude   claude",
       // Valid control line
-      "  200   200   200 S+   s000     pi       Thu Oct  3 22:13:44 2026     pi --mode tui",
+      "  200   200   200 S+   s000     Thu Oct  3 22:13:44 2026   pi       pi --mode tui",
     ].join("\n");
 
     const table = parsePsTableOutput(stdout);
     for (const badPid of [101, 102, 103, 104, 105, 106, 107]) {
-      expect(table.byPid.has(badPid), `pid ${badPid} should not be in byPid`).toBe(false);
       expect(table.lstartByPid.has(badPid), `pid ${badPid} should not be in lstartByPid`).toBe(false);
+    }
+    expect(table.byPid.get(101)?.lstart).toBeNull();
+    expect(table.byPid.get(101)?.process.argv).toEqual(["claude", "--resume", "abc"]);
+    expect(table.byPid.get(102)?.process.cmdline).toBe("echo Thu Oct 30 22:13:44 2026");
+    for (const droppedPid of [103, 104, 105, 106, 107]) {
+      expect(table.byPid.has(droppedPid), `pid ${droppedPid} should not be in byPid`).toBe(false);
     }
     expect(table.byPid.get(200)?.lstart).toBe("Thu Oct  3 22:13:44 2026");
     expect(table.lstartByPid.get(200)).toBe("Thu Oct  3 22:13:44 2026");
+  });
+
+  it("keeps a process whose ucomm contains a space in the pane indices and the identity table", () => {
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    const stdout = [
+      `  700   700   700 Ss+  s000     ${lstart}   zsh            -zsh`,
+      `  710   710   710 S+   s001     ${lstart}   Code Helper    /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper --type=utility`,
+    ].join("\n");
+    const table = parsePsTableOutput(stdout);
+    expect(table.lstartByPid.get(710)).toBe(lstart);
+    expect(table.byPgrp.get(710)?.map((entry) => entry.pid)).toEqual([710]);
+    expect(table.byTty.get("s001")?.map((entry) => entry.pid)).toEqual([710]);
   });
 });
 
@@ -117,7 +137,7 @@ describe("shared PsTableCache reuse across tmux inspector and processInstanceId"
         return { stdout };
       },
     });
-    const inspect = createTmuxProcessInspector({ platform: "darwin", psTableCache: cache });
+    const inspect = createTmuxProcessInspector({ platform: "darwin", processAlive: alive, psTableCache: cache });
 
     // Concurrent tmux pane inspection + processInstanceId share one scan.
     const [paneInfo, claudeId, detachedId] = await Promise.all([
@@ -128,8 +148,8 @@ describe("shared PsTableCache reuse across tmux inspector and processInstanceId"
         paneCurrentCommand: "claude",
         paneCurrentPath: "/repo",
       }),
-      processInstanceId(105, { platform: "darwin", psTableCache: cache }),
-      processInstanceId(900, { platform: "darwin", psTableCache: cache }),
+      processInstanceId(105, { platform: "darwin", processAlive: alive, psTableCache: cache }),
+      processInstanceId(900, { platform: "darwin", processAlive: alive, psTableCache: cache }),
     ]);
 
     expect(psCalls).toHaveLength(1);
@@ -140,7 +160,7 @@ describe("shared PsTableCache reuse across tmux inspector and processInstanceId"
 
     // Sequential calls within 500ms still hit the same shared snapshot.
     clock += 450;
-    expect(await processInstanceId(105, { platform: "darwin", psTableCache: cache })).toBe(`105@${lstart}`);
+    expect(await processInstanceId(105, { platform: "darwin", processAlive: alive, psTableCache: cache })).toBe(`105@${lstart}`);
     await inspect({
       paneId: "tmux:%1",
       panePid: 100,
@@ -152,7 +172,7 @@ describe("shared PsTableCache reuse across tmux inspector and processInstanceId"
 
     // After 500ms TTL expires, the next call triggers one fresh scan shared again.
     clock += 100;
-    expect(await processInstanceId(105, { platform: "darwin", psTableCache: cache })).toBe(`105@${lstart}`);
+    expect(await processInstanceId(105, { platform: "darwin", processAlive: alive, psTableCache: cache })).toBe(`105@${lstart}`);
     expect(psCalls).toHaveLength(2);
   });
 
@@ -178,7 +198,7 @@ describe("processInstanceId throw-on-failure contract and per-pid fallback", () 
       },
       now: () => 1_000,
     });
-    await expect(processInstanceId(105, { platform: "darwin", psTableCache: failingCache })).rejects.toThrow(
+    await expect(processInstanceId(105, { platform: "darwin", processAlive: alive, psTableCache: failingCache })).rejects.toThrow(
       /ps table scan failed/,
     );
 
@@ -186,7 +206,7 @@ describe("processInstanceId throw-on-failure contract and per-pid fallback", () 
       execFile: async () => ({ stdout: psRow(100, "Thu Oct 30 22:13:44 2026") }),
       now: () => 1_000,
     });
-    await expect(processInstanceId(999, { platform: "darwin", psTableCache: partialCache })).rejects.toThrow(
+    await expect(processInstanceId(999, { platform: "darwin", processAlive: alive, psTableCache: partialCache })).rejects.toThrow(
       /no start time/,
     );
 
@@ -205,10 +225,10 @@ describe("processInstanceId throw-on-failure contract and per-pid fallback", () 
         },
       }),
     };
-    await expect(processInstanceId(10, { platform: "darwin", psTableCache: badStubCache })).rejects.toThrow(
+    await expect(processInstanceId(10, { platform: "darwin", processAlive: alive, psTableCache: badStubCache })).rejects.toThrow(
       /unrecognised start time/,
     );
-    await expect(processInstanceId(11, { platform: "darwin", psTableCache: badStubCache })).rejects.toThrow(
+    await expect(processInstanceId(11, { platform: "darwin", processAlive: alive, psTableCache: badStubCache })).rejects.toThrow(
       /no start time/,
     );
   });
@@ -223,13 +243,13 @@ describe("processInstanceId throw-on-failure contract and per-pid fallback", () 
 
     // Cache hit never invokes fallback execFile.
     const fallbackOk = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout: `${freshLstart}\n` }));
-    expect(await processInstanceId(105, { platform: "darwin", psTableCache: tableCache, execFile: fallbackOk })).toBe(
+    expect(await processInstanceId(105, { platform: "darwin", processAlive: alive, psTableCache: tableCache, execFile: fallbackOk })).toBe(
       `105@${tableLstart}`,
     );
     expect(fallbackOk).not.toHaveBeenCalled();
 
     // Missing pid falls back to per-pid `ps -o lstart= -p <pid>` and succeeds when valid.
-    expect(await processInstanceId(205, { platform: "darwin", psTableCache: tableCache, execFile: fallbackOk })).toBe(
+    expect(await processInstanceId(205, { platform: "darwin", processAlive: alive, psTableCache: tableCache, execFile: fallbackOk })).toBe(
       `205@${freshLstart}`,
     );
     expect(fallbackOk).toHaveBeenCalledTimes(1);
@@ -240,15 +260,53 @@ describe("processInstanceId throw-on-failure contract and per-pid fallback", () 
       throw new Error("ps exited 1");
     });
     await expect(
-      processInstanceId(999, { platform: "darwin", psTableCache: tableCache, execFile: fallbackFail }),
+      processInstanceId(999, { platform: "darwin", processAlive: alive, psTableCache: tableCache, execFile: fallbackFail }),
     ).rejects.toThrow(/ps exited 1/);
 
     // Null table + invalid fallback output throws.
     const nullCache: PsTableCacheLike = { get: async () => ({ table: null, fromCache: false }) };
     const fallbackBad = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout: "?\n" }));
     await expect(
-      processInstanceId(999, { platform: "darwin", psTableCache: nullCache, execFile: fallbackBad }),
+      processInstanceId(999, { platform: "darwin", processAlive: alive, psTableCache: nullCache, execFile: fallbackBad }),
     ).rejects.toThrow(/unrecognised start time/);
+  });
+
+  it("refuses a table-served id once the process has exited, even within the 500ms TTL", async () => {
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    let scans = 0;
+    const cache = new PsTableCache({
+      now: () => 1_000,
+      execFile: async () => {
+        scans++;
+        return { stdout: psRow(105, lstart) };
+      },
+    });
+    let running = true;
+    const deps = { platform: "darwin" as const, psTableCache: cache, processAlive: () => running };
+    expect(await processInstanceId(105, deps)).toBe(`105@${lstart}`);
+    // The agent exits; the cached table still lists it.
+    running = false;
+    await expect(processInstanceId(105, deps)).rejects.toThrow(/no longer running/);
+    expect(scans).toBe(1);
+
+    // Default liveness probe: a pid above Linux's and macOS's pid_max can never exist.
+    const ghost = 4_194_305;
+    const ghostCache: PsTableCacheLike = {
+      get: async () => ({ fromCache: true, table: parsePsTableOutput(psRow(ghost, lstart), 1_000) }),
+    };
+    await expect(processInstanceId(ghost, { platform: "darwin", psTableCache: ghostCache })).rejects.toThrow(
+      /no longer running/,
+    );
+  });
+
+  it("reads a fresh id with per-pid ps when available, never via a full table scan", async () => {
+    const cacheGet = vi.fn<PsTableCacheLike["get"]>();
+    const perPid = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout: "Fri Oct 31 01:02:03 2026\n" }));
+    expect(
+      await processInstanceId(105, { platform: "darwin", psTableCache: { get: cacheGet }, execFile: perPid, fresh: true }),
+    ).toBe("105@Fri Oct 31 01:02:03 2026");
+    expect(cacheGet).not.toHaveBeenCalled();
+    expect(perPid.mock.calls[0]![1]).toEqual(["-o", "lstart=", "-p", "105"]);
   });
 });
 
@@ -335,7 +393,7 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
     });
 
     // Warm the 500ms cache before inspectPiInput runs.
-    expect(await processInstanceId(pid, { platform: "darwin", psTableCache: cache })).toBe(`${pid}@${currentLstart}`);
+    expect(await processInstanceId(pid, { platform: "darwin", processAlive: alive, psTableCache: cache })).toBe(`${pid}@${currentLstart}`);
     expect(scans).toBe(1);
 
     // Hand-rolled companion socket so we can simulate PID replacement while the handshake is in flight.
@@ -373,7 +431,7 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
       const deps: PiInputDeps = {
         socketBases: [base],
         now: () => clock,
-        processIdentity: (p, options) => processInstanceId(p, { platform: "darwin", psTableCache: cache, ...options }),
+        processIdentity: (p, options) => processInstanceId(p, { platform: "darwin", processAlive: alive, psTableCache: cache, ...options }),
       };
 
       // Pre-handshake check reuses cached scan #1; post-handshake forces fresh scan #2 and catches replacement.
@@ -405,7 +463,7 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
       });
 
       // Warm cache at t=10000.
-      await processInstanceId(pid, { platform: "darwin", psTableCache: cache });
+      await processInstanceId(pid, { platform: "darwin", processAlive: alive, psTableCache: cache });
       expect(scanCount).toBe(1);
 
       // Start an unrelated in-flight fresh scan at t=10010 (BEFORE handshake starts at t=10020).
@@ -418,7 +476,7 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
       const deps: PiInputDeps = {
         socketBases: [started.base],
         now: () => clock,
-        processIdentity: (p, options) => processInstanceId(p, { platform: "darwin", psTableCache: cache, ...options }),
+        processIdentity: (p, options) => processInstanceId(p, { platform: "darwin", processAlive: alive, psTableCache: cache, ...options }),
       };
 
       // Pre-handshake uses warmed cache (t=10000, within 500ms); handshake runs at t=10020;
@@ -446,7 +504,7 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
       });
 
       // Warm cache at t=20000.
-      await processInstanceId(pid, { platform: "darwin", psTableCache: cache });
+      await processInstanceId(pid, { platform: "darwin", processAlive: alive, psTableCache: cache });
       expect(scanCount).toBe(1);
 
       const base = await tempBase();
@@ -489,7 +547,7 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
         const deps: PiInputDeps = {
           socketBases: [base],
           now: () => clock,
-          processIdentity: (p, options) => processInstanceId(p, { platform: "darwin", psTableCache: cache, ...options }),
+          processIdentity: (p, options) => processInstanceId(p, { platform: "darwin", processAlive: alive, psTableCache: cache, ...options }),
         };
 
         const live = await inspectPiInput(pid, REF, undefined, deps);

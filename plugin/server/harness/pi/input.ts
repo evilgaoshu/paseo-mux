@@ -7,6 +7,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
+import { monotonicNow } from "../../backend/ps-table-cache.js";
 import type { ConfigureResult, HarnessConfig, HarnessModel, InterruptResult, PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
@@ -28,6 +29,7 @@ export interface PiInputDeps {
    */
   processSocketBases?(pid: number): Promise<readonly string[]>;
   processIdentity(pid: number, options?: ProcessIdentityReadOptions): Promise<string>;
+  /** Clock for `startedAfter`; must be the table cache's monotonic clock (default `monotonicNow`). */
   now?: () => number;
   timeoutMs?: number;
 }
@@ -178,7 +180,8 @@ const SEPARATOR = "|";
 
 /**
  * Re-check that `pid` is still the process `instanceId` was issued for; returns the companion's token.
- * Reusing the 500 ms shared macOS `ps` table cache here is in the same risk class as macOS 1 s `lstart` resolution.
+ * On macOS the start time may come from the 500 ms shared `ps` table, but `processInstanceId` also checks that the pid
+ * exists now, so an exited Pi is refused; only a pid reused within the TTL slips through, as with 1 s `lstart`.
  */
 async function verifiedToken(pid: number, instanceId: string, deps: PiInputDeps): Promise<{ token: string } | { message: string }> {
   const split = instanceId.lastIndexOf(SEPARATOR);
@@ -209,7 +212,7 @@ function sameSession(ref: AgentSessionRef, reply: Record<string, unknown>): bool
 export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PiLiveState> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Pi input requires a valid foreground process PID.");
   const started = await deps.processIdentity(pid);
-  const handshakeStartedAt = (deps.now ?? Date.now)();
+  const handshakeStartedAt = (deps.now ?? monotonicNow)();
   const outcome = await call(pid, "inspect", { ref, models: false }, signal, deps);
   if (outcome.type === "failed") throw new Error(await unavailableMessage(outcome.message));
   const { reply } = outcome;

@@ -9,6 +9,7 @@ import {
   PS_TABLE_TTL_MS,
   PS_TIMEOUT_MS,
   PsTableCache,
+  monotonicNow,
   parsePsTableOutput,
   sharedPsTableCache,
   type PsTable,
@@ -55,7 +56,7 @@ const defaultDeps: ProcessInspectDeps = {
     });
     return { stdout };
   },
-  now: () => Date.now(),
+  now: monotonicNow,
 };
 
 interface LinuxStatFields {
@@ -355,12 +356,18 @@ export function createTmuxProcessInspector(
   };
 }
 
-/** One-shot inspection (no table sharing); prefer {@link createTmuxProcessInspector} for polling. */
+/**
+ * One-shot inspection with its own private `ps` table, so it never reuses another client's scan from up to 500 ms
+ * ago; prefer {@link createTmuxProcessInspector} for polling.
+ */
 export function inspectTmuxPaneProcess(
   seed: TmuxPaneSeed,
   overrides: Partial<ProcessInspectDeps> = {},
 ): Promise<PaneProcessInfo> {
-  return createTmuxProcessInspector(overrides)(seed);
+  const psTableCache =
+    overrides.psTableCache ??
+    new PsTableCache({ execFile: overrides.execFile ?? defaultDeps.execFile, now: overrides.now ?? defaultDeps.now });
+  return createTmuxProcessInspector({ ...overrides, psTableCache })(seed);
 }
 
 /** Conservative fallback when OS process inspection is restricted: report pane_pid + pane_current_command. */

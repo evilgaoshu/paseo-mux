@@ -12,11 +12,14 @@ import {
 
 /** Freshness controls for macOS `ps`-backed process-identity reads (ignored on Linux `/proc`). */
 export interface ProcessIdentityReadOptions {
-  /** Bypass the 500 ms shared macOS `ps` table cache. */
+  /**
+   * Read the start time live instead of from the 500 ms shared macOS `ps` table: a per-pid `ps -o lstart= -p <pid>`,
+   * or (when only a table cache is injected) a table scan that started after `startedAfter`.
+   */
   fresh?: boolean;
   /**
-   * Require a macOS `ps` scan that started strictly after this timestamp (`now()`).
-   * Prevents post-handshake verification from joining an in-flight scan that began before the handshake started.
+   * With `fresh` and no per-pid reader: require a table scan that started strictly after this timestamp, on the
+   * cache's monotonic clock (`monotonicNow` in ps-table-cache.ts). Keeps post-handshake verification off a scan that began before it.
    */
   startedAfter?: number;
 }
@@ -28,9 +31,21 @@ export interface ProcessIdentityDeps extends ProcessIdentityReadOptions {
   platform: NodeJS.Platform;
   /** Shared macOS `ps` table cache (defaults to {@link sharedPsTableCache} when `execFile` is not overridden). Pass `null` to skip the cache. */
   psTableCache?: PsTableCacheLike | null;
+  /** Whether `pid` exists right now (default: `kill(pid, 0)`, which sends no signal). Checked before a table-served id is returned. */
+  processAlive?: (pid: number) => boolean;
 }
 
 const execFileAsync = promisify(execFile);
+
+/** `kill(pid, 0)` delivers no signal; ESRCH means no such process, EPERM means it exists but belongs to another user. */
+function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 const defaultDeps: ProcessIdentityDeps = {
   execFile: async (file, args, options) => {
@@ -68,12 +83,13 @@ async function readPerPidLstart(pid: number, run: ProcessIdentityDeps["execFile"
  * Throws on any failure, empty answer or unrecognised start time; an id is never guessed.
  *
  * Limits:
- * - macOS: reads from the shared 500 ms `ps` table cache (falling back to per-pid `/bin/ps -o lstart= -p <pid>` on
- *   a cache miss or scan failure). Staleness of up to 500 ms is acceptable because macOS `lstart` already has 1 s
- *   resolution (a pid reused within the same second is indistinguishable); callers needing a live post-event check
- *   (such as post-handshake verification) pass `{ fresh: true, startedAfter }`. `lstart` also follows
- *   /etc/localtime, which `TZ` cannot override; a system timezone change makes live agents read as replaced, which
- *   fails safe.
+ * - macOS: reads `lstart` from the shared 500 ms `ps` table (falling back to per-pid `/bin/ps -o lstart= -p <pid>` on
+ *   a miss or a failed scan), then confirms with `kill(pid, 0)` that the pid still exists. The table alone is not
+ *   enough: validation must refuse a process that exited after the scan, as the old per-pid `ps` did. The remaining
+ *   gap is a pid that exited and was reused within those 500 ms, the same risk class as `lstart`'s 1 s resolution
+ *   (a pid reused within the same second is indistinguishable). `{ fresh: true }` skips the table and reads live.
+ *   `lstart` also follows /etc/localtime, which `TZ` cannot override; a system timezone change makes live agents
+ *   read as replaced, which fails safe.
  * - Linux: reads `/proc/<pid>/stat` directly and never spawns `ps` or touches the macOS table cache. The id is
  *   `pid@starttime-in-ticks-since-boot`, not stable across a reboot or across pid namespaces.
  * - A `ps` timeout or failure throws. Callers MUST treat a throw as "cannot validate, reject the prompt", never as
@@ -97,24 +113,22 @@ export async function processInstanceId(pid: number, deps: Partial<ProcessIdenti
   const fallbackExec: ProcessIdentityDeps["execFile"] | null =
     deps.execFile ?? (deps.psTableCache === undefined ? defaultDeps.execFile : null);
 
-  if (cache) {
+  // A live read with a per-pid reader available never touches the table: one tiny `ps -p` beats a full `ps -ax` scan.
+  if (cache && !(deps.fresh && fallbackExec)) {
     const cacheOptions: PsTableGetOptions = {};
     if (deps.fresh !== undefined) cacheOptions.fresh = deps.fresh;
     if (deps.startedAfter !== undefined) cacheOptions.startedAfter = deps.startedAfter;
     const { table } = await cache.get(cacheOptions);
-    if (table) {
-      const cachedStart = table.lstartByPid.get(pid);
-      if (cachedStart !== undefined) {
-        if (LSTART_RE.test(cachedStart)) return `${pid}@${cachedStart}`;
-        if (!fallbackExec) {
-          if (!cachedStart.trim()) throw new Error(`ps returned no start time for pid ${pid}`);
-          throw new Error(`ps returned an unrecognised start time for pid ${pid}`);
-        }
-      }
+    const cachedStart = table?.lstartByPid.get(pid);
+    // The parser only stores validated lstarts; this guards injected PsTableCacheLike implementations.
+    if (cachedStart !== undefined && LSTART_RE.test(cachedStart)) {
+      if (!(deps.processAlive ?? pidExists)(pid)) throw new Error(`process ${pid} is no longer running`);
+      return `${pid}@${cachedStart}`;
     }
     if (!fallbackExec) {
       if (!table) throw new Error(`ps table scan failed for pid ${pid}`);
-      throw new Error(`ps returned no start time for pid ${pid}`);
+      if (cachedStart === undefined || !cachedStart.trim()) throw new Error(`ps returned no start time for pid ${pid}`);
+      throw new Error(`ps returned an unrecognised start time for pid ${pid}`);
     }
   }
 

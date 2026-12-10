@@ -11,8 +11,10 @@ export const PS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 export const PS_TABLE_TTL_MS = 500;
 // `ucomm` (the executable's basename) rather than `comm`: macOS `comm` is the full executable path, and a path with
 // a space (`~/Library/Application Support/...`) would bleed into `args` and shift argv. Linux procps maps both to comm.
-// `lstart=` precedes `args=` so every entry carries a validated C-locale start time for shared process-identity lookups.
-export const PS_TABLE_ARGS = ["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,ucomm=,lstart=,args="];
+// `lstart=` sits right after the single-token columns, so its position is fixed: a `ucomm` with a space (`Code Helper`)
+// can never shift it, and a date inside `args` can never be taken for it. Such a `ucomm` splits into name + args, as
+// before the table carried lstart.
+export const PS_TABLE_ARGS = ["-ax", "-ww", "-o", "pid=,pgid=,tpgid=,stat=,tty=,lstart=,ucomm=,args="];
 
 const LSTART_BODY =
   "(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \\d]\\d \\d\\d:\\d\\d:\\d\\d \\d{4}";
@@ -21,8 +23,14 @@ const LSTART_BODY =
 export const LSTART_RE = new RegExp(`^${LSTART_BODY}$`);
 
 const PS_TABLE_LINE_RE = new RegExp(
-  `^(\\d+)\\s+(\\d+)\\s+(-?\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(${LSTART_BODY})(?:\\s+(.*))?$`,
+  `^(\\d+)\\s+(\\d+)\\s+(-?\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(${LSTART_BODY})\\s+(\\S+)(?:\\s+(.*))?$`,
 );
+// A row whose lstart ps reports as a one-token placeholder (`-`/`?`) still names a pane process: keep it for pane
+// inspection, never for identity. Any other malformed lstart leaves the ucomm/args boundary unknown, so the row is dropped.
+const PS_TABLE_LINE_NO_LSTART_RE = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(\S+)\s+[-?]\s+(\S+)(?:\s+(.*))?$/;
+
+/** Monotonic milliseconds for TTLs and scan ordering: a wall-clock step must never make an old scan look new. */
+export const monotonicNow = (): number => performance.now();
 
 export type PsTableExecFile = (
   file: string,
@@ -44,7 +52,7 @@ const defaultDeps: PsTableCacheDeps = {
     });
     return { stdout };
   },
-  now: () => Date.now(),
+  now: monotonicNow,
 };
 
 /** Normalize tmux/ps tty names so `/dev/ttys003`, `ttys003`, and macOS `ps`'s `s003` share one key. */
@@ -61,8 +69,8 @@ export interface PsTableEntry {
   tpgid: number;
   stat: string;
   ttyKey: string;
-  /** Validated C-locale `lstart` string (e.g. `Thu Oct  3 22:13:44 2026`). */
-  lstart: string;
+  /** Validated C-locale `lstart` string (e.g. `Thu Oct  3 22:13:44 2026`), or null when ps reported none. */
+  lstart: string | null;
   process: PaneProcessInfoProcess;
 }
 
@@ -80,7 +88,7 @@ export interface PsTableGetOptions {
   /** Bypass the 500 ms cached table and read from an in-flight or newly started scan. */
   fresh?: boolean;
   /**
-   * Require the scan to have started strictly after this timestamp (`deps.now()`).
+   * Require the scan to have started strictly after this timestamp, on the cache's monotonic clock (`deps.now()`).
    * Neither a cached table nor an in-flight scan started at or before `startedAfter` is reused.
    */
   startedAfter?: number;
@@ -95,7 +103,7 @@ export interface PsTableCacheLike {
   get(options?: PsTableGetOptions): Promise<PsTableResult>;
 }
 
-/** Parse `ps -ax -ww -o pid=,pgid=,tpgid=,stat=,tty=,ucomm=,lstart=,args=` output into shared pid/pgrp/tty/lstart indices. */
+/** Parse `ps -ax -ww -o pid=,pgid=,tpgid=,stat=,tty=,lstart=,ucomm=,args=` output into shared pid/pgrp/tty/lstart indices. */
 export function parsePsTableOutput(stdout: string, at = 0): PsTable {
   const byPid = new Map<number, PsTableEntry>();
   const byPgrp = new Map<number, PsTableEntry[]>();
@@ -104,31 +112,32 @@ export function parsePsTableOutput(stdout: string, at = 0): PsTable {
   for (const rawLine of stdout.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
-    const match = PS_TABLE_LINE_RE.exec(line);
+    const full = PS_TABLE_LINE_RE.exec(line);
+    const match = full ?? PS_TABLE_LINE_NO_LSTART_RE.exec(line);
     if (!match) continue;
     const pid = Number(match[1]);
     const pgid = Number(match[2]);
     const tpgid = Number(match[3]);
     const stat = match[4]!;
     const ttyRaw = match[5]!;
-    const comm = match[6]!;
-    const lstart = match[7]!;
+    const lstart = full ? match[6]! : null;
+    const comm = full ? match[7]! : match[6]!;
+    const rawArgs = full ? match[8] : match[7];
     if (
       !Number.isSafeInteger(pid) ||
       pid <= 0 ||
       !Number.isSafeInteger(pgid) ||
       pgid < 0 ||
-      !Number.isSafeInteger(tpgid) ||
-      !LSTART_RE.test(lstart)
+      !Number.isSafeInteger(tpgid)
     ) {
       continue;
     }
-    lstartByPid.set(pid, lstart);
+    if (lstart !== null) lstartByPid.set(pid, lstart);
     const ttyKey = normalizePsTty(ttyRaw);
     // Only processes attached to a controlling terminal can occupy a tmux pane; skipping `?`/`??`
     // also ignores background daemons and GUI apps in the pane-inspection indices.
     if (!ttyKey) continue;
-    const argsStr = (match[8] ?? "").trim();
+    const argsStr = (rawArgs ?? "").trim();
     const argv = argsStr ? argsStr.split(/\s+/) : [comm];
     const entry: PsTableEntry = {
       pid,
@@ -167,7 +176,7 @@ async function scanPsTable(deps: PsTableCacheDeps): Promise<PsTable | null> {
       { timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C" } },
     );
     const table = parsePsTableOutput(stdout, deps.now());
-    return table.lstartByPid.size > 0 ? table : null;
+    return table.byPid.size > 0 || table.lstartByPid.size > 0 ? table : null;
   } catch {
     return null;
   }
