@@ -42,6 +42,12 @@ type RemoteMachineStatus =
       readonly serverId: string;
       readonly hostLabel: string;
     }
+  | {
+      readonly kind: "no-backend";
+      readonly serverId: string;
+      readonly hostLabel: string;
+      readonly reason: string | null;
+    }
   | { readonly kind: "ambiguous" }
   | { readonly kind: "unmatched" }
   | {
@@ -481,7 +487,7 @@ function makeRemoteAgentEntry(input: {
 
 function makeMockRemoteClient(options: {
   entries?: ReturnType<typeof makeRemoteAgentEntry>[];
-  providers?: Array<{ provider: string; available: boolean }> | "throw" | "omit";
+  providers?: Array<{ provider: string; available: boolean; error?: string | null }> | "throw" | "omit";
   createdAgentId?: string;
   createError?: unknown;
 } = {}): MockRemoteClient & { workspaceAgentsCreate: ReturnType<typeof vi.fn> } {
@@ -805,8 +811,8 @@ describe("useRemoteHosts", () => {
       makeMockRemoteClient({
         providers: [
           { provider: "claude", available: true },
-          { provider: "mux-agy", available: false },
-          { provider: "mux-pi", available: false },
+          { provider: "mux-agy", available: false, error: null },
+          { provider: "mux-pi", available: false, error: "No terminal backend is reachable: herdr-core socket missing" },
         ],
       }),
     );
@@ -818,7 +824,15 @@ describe("useRemoteHosts", () => {
 
     await vi.waitFor(() => {
       expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
-      expect(hook.current.byMachine.get("muxdown")?.kind).toBe("missing-plugin");
+      expect(hook.current.byMachine.get("muxdown")?.kind).toBe("no-backend");
+    });
+    // paseo-mux is installed there (it lists mux-* providers), but none is usable: not "missing-plugin". The first
+    // reason a provider gave is kept for the hint.
+    expect(hook.current.byMachine.get("muxdown")).toEqual({
+      kind: "no-backend",
+      serverId: "srv_muxdown",
+      hostLabel: "muxdown",
+      reason: "No terminal backend is reachable: herdr-core socket missing",
     });
 
     const homelab = hook.current.byMachine.get("homelab");
@@ -1689,6 +1703,93 @@ describe("useOpenAgent", () => {
     };
     await activeQueryClient.invalidateQueries({ queryKey: ["mux", "remote-host", "srv_registry"] });
     await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready"));
+  });
+
+  it("offers no bind on a host whose paseo-mux has no available backend, and keeps the terminal as its action", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_nobackend", label: "homelab", status: "online" }];
+    const client = makeMockRemoteClient({
+      providers: [
+        { provider: "mux-claude", available: false, error: "No terminal backend is reachable" },
+        { provider: "mux-pi", available: false, error: "No terminal backend is reachable" },
+      ],
+    });
+    mockRemoteClients.set("srv_nobackend", client);
+
+    const pane = makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu" });
+    const workspaces = [makeWorkspace([pane])];
+    const navigation = makeNavigation();
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, vi.fn(), remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+    await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("no-backend"));
+
+    // The row gets no remote target, so it offers the terminal only.
+    expect(rowActions(pane, { canNavigate: true, remoteTarget: null, currentServerId: "srv_local" })).toMatchObject({
+      openAgent: null,
+      openTerminal: true,
+    });
+    // Opening the chat anyway does nothing: no remote create, no navigation, no local bind.
+    hook.current.openAgent.open(pane, "No backend");
+    await Promise.resolve();
+    expect(client.workspaces.open).not.toHaveBeenCalled();
+    expect(client.workspaceAgentsCreate).not.toHaveBeenCalled();
+    expect(navigation.openAgent).not.toHaveBeenCalled();
+    expect(hook.current.openAgent.link.isPending).toBe(false);
+  });
+
+  it("shows no-backend over an earlier missing-plugin mark once a newer probe lists paseo-mux, keeping the mark for the same providers", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_registry", label: "homelab", status: "online" }];
+    const registryClient = makeMockRemoteClient({
+      providers: [{ provider: "mux-agy", available: true }],
+      createError: Object.assign(new Error("Provider mux-agy not found"), { code: "provider_not_found" }),
+    });
+    mockRemoteClients.set("srv_registry", registryClient);
+
+    const pane = makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3" });
+    const workspaces = [makeWorkspace([pane])];
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(makeNavigation(), vi.fn(), remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+    await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready"));
+
+    // A missing-provider rejection still means "paseo-mux missing".
+    hook.current.openAgent.open(pane, "Registry fail");
+    await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("missing-plugin"));
+
+    // A newer probe lists paseo-mux's providers, all unavailable: the plugin is there, its backend isn't.
+    registryClient.providers = {
+      listAvailable: vi.fn(async () => ({
+        requestId: "req-prov-nobackend",
+        fetchedAt: "2026-12-10T05:10:00.000Z",
+        providers: [{ provider: "mux-agy", available: false, error: "No terminal backend is reachable" }],
+      })),
+    };
+    await activeQueryClient.invalidateQueries({ queryKey: ["mux", "remote-host", "srv_registry"] });
+    await vi.waitFor(() =>
+      expect(hook.current.remoteHosts.byMachine.get("homelab")).toEqual({
+        kind: "no-backend",
+        serverId: "srv_registry",
+        hostLabel: "homelab",
+        reason: "No terminal backend is reachable",
+      }),
+    );
+
+    // The backend comes back with the same providers the failed bind saw: the mark still holds, so no bind is offered.
+    registryClient.providers = {
+      listAvailable: vi.fn(async () => ({
+        requestId: "req-prov-back",
+        fetchedAt: "2026-12-10T05:11:00.000Z",
+        providers: [{ provider: "mux-agy", available: true }],
+      })),
+    };
+    await activeQueryClient.invalidateQueries({ queryKey: ["mux", "remote-host", "srv_registry"] });
+    await vi.waitFor(() => expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("missing-plugin"));
   });
 
   it("preserves 100% existing local open and bind behavior (markPaneSeen, mux.chat.ready, onChanged, local navigation)", async () => {

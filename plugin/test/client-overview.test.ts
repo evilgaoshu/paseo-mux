@@ -9,6 +9,7 @@ type TestRemoteMachineStatus =
   | { readonly kind: "loading"; readonly serverId: string; readonly hostLabel: string }
   | { readonly kind: "offline"; readonly serverId: string; readonly hostLabel: string; readonly connectionStatus: RemoteHostConnectionStatus }
   | { readonly kind: "missing-plugin"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "no-backend"; readonly serverId: string; readonly hostLabel: string; readonly reason: string | null }
   | { readonly kind: "ambiguous" }
   | { readonly kind: "unmatched" }
   | { readonly kind: "query-error"; readonly serverId: string; readonly hostLabel: string; readonly error: string };
@@ -857,6 +858,24 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     );
     expect(textContent(missingPluginTree)).toContain("Remote host · install paseo-mux on homelab to attach chats");
     expect(collectElements(missingPluginTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
+
+    // 4b. paseo-mux installed but no terminal backend -> says so, without the install command (it wouldn't help).
+    const noBackendStatus = { kind: "no-backend", serverId: "srv_homelab", hostLabel: "Homelab", reason: "No terminal backend is reachable" } as const;
+    const noBackendTree = renderSection(hcWorkspaces, makeHosts([["homelab", noBackendStatus]]));
+    expect(textContent(noBackendTree)).toContain("Remote host · paseo-mux on Homelab has no terminal backend available");
+    expect(textContent(noBackendTree)).not.toContain("install paseo-mux");
+    expect(collectElements(noBackendTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    // 4c. Mixed with a host that lacks paseo-mux: each is named for what it needs; the install command is for the latter.
+    const mixedNoBackendTree = renderSection(
+      workspaceWith([piAgent("hc:homelab/t1"), piAgent("hc:sgcc/t2")]),
+      makeHosts([
+        ["homelab", noBackendStatus],
+        ["sgcc", { kind: "missing-plugin", serverId: "srv_sgcc", hostLabel: "sgcc" }],
+      ]),
+    );
+    expect(textContent(mixedNoBackendTree)).toContain("Remote hosts · Homelab (no terminal backend), sgcc (install paseo-mux)");
+    expect(collectElements(mixedNoBackendTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
 
     // 5. Multi-machine herdr-core workspace filters out ready host and only mentions unmatched host.
     const mixedRemoteWs = workspaceWith([piAgent("hc:homelab/t1"), piAgent("hc:sgcc/t2")]);

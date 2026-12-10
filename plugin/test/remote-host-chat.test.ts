@@ -15,7 +15,7 @@ import {
   type RemoteHostTargetState,
 } from "../client/helpers.js";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
-import { MUX_PERSISTENCE_VERSION } from "../shared/remote.js";
+import { MUX_PERSISTENCE_VERSION, summarizeRemoteMuxProviders } from "../shared/remote.js";
 import { PERSISTENCE_VERSION } from "../server/binding.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import { boundChats } from "./remote-fixtures.js";
@@ -409,6 +409,34 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
 
     // Every mux-* provider unavailable leaves no usable provider (the host can't take a bind).
     expect(remoteMuxProviders([{ provider: "mux-pi", available: false }, { provider: "mux-agy", available: false }]).size).toBe(0);
+  });
+
+  it("tells a host without paseo-mux from one whose mux providers are all unavailable, keeping the first reason given", () => {
+    // Nothing mux-* listed: paseo-mux isn't installed.
+    expect(summarizeRemoteMuxProviders([{ provider: "claude", available: true }])).toEqual({
+      available: new Set(),
+      listed: false,
+      unavailableReason: null,
+    });
+    expect(summarizeRemoteMuxProviders([])).toEqual({ available: new Set(), listed: false, unavailableReason: null });
+
+    // Listed but all unavailable: installed, no backend. Blank reasons are skipped; the first real one is kept, trimmed.
+    expect(
+      summarizeRemoteMuxProviders([
+        { provider: "mux-agy", available: false, error: null },
+        { provider: "mux-claude", available: false, error: "   " },
+        { provider: "mux-pi", available: false, error: " No terminal backend is reachable " },
+        { provider: "mux-codex", available: false, error: "something else" },
+      ]),
+    ).toEqual({ available: new Set(), listed: true, unavailableReason: "No terminal backend is reachable" });
+
+    // Partly available: usable providers are kept (the host is ready); the reason is informational only.
+    const partial = summarizeRemoteMuxProviders([
+      { provider: "mux-agy", available: true },
+      { provider: "mux-pi", available: false, error: "Pi not set up" },
+    ]);
+    expect([...partial.available]).toEqual(["mux-agy"]);
+    expect(partial.listed).toBe(true);
   });
 });
 

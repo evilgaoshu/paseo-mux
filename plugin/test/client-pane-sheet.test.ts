@@ -13,6 +13,7 @@ type TestRemoteMachineStatus =
   | { readonly kind: "loading"; readonly serverId: string; readonly hostLabel: string }
   | { readonly kind: "offline"; readonly serverId: string; readonly hostLabel: string; readonly connectionStatus: RemoteHostConnectionStatus }
   | { readonly kind: "missing-plugin"; readonly serverId: string; readonly hostLabel: string }
+  | { readonly kind: "no-backend"; readonly serverId: string; readonly hostLabel: string; readonly reason: string | null }
   | { readonly kind: "ambiguous" }
   | { readonly kind: "unmatched" }
   | { readonly kind: "query-error"; readonly serverId: string; readonly hostLabel: string; readonly error: string };
@@ -627,7 +628,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
     ]);
   });
 
-  it("renders distinct hints for offline, missing-plugin, ambiguous, query-error, loading, and unmatched while keeping Open in terminal", async () => {
+  it("renders distinct hints for offline, missing-plugin, no-backend, ambiguous, query-error, loading, and unmatched while keeping Open in terminal", async () => {
     const remoteItem = flatItem(
       piAgent("hc:homelab/t3", {
         attach: { command: "hc", args: ["attach", "homelab/t3"] },
@@ -641,6 +642,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       status: TestRemoteMachineStatus;
       expectedSnippet: string;
       expectCopyCommand: boolean;
+      absentSnippet?: string;
     }> = [
       {
         name: "offline",
@@ -653,6 +655,21 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         status: { kind: "missing-plugin", serverId: "srv_homelab", hostLabel: "homelab-box" },
         expectedSnippet: "paseo-mux is not installed",
         expectCopyCommand: true,
+      },
+      {
+        name: "no-backend with a reason",
+        status: { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab-box", reason: "No terminal backend is reachable" },
+        expectedSnippet:
+          "paseo-mux on Paseo host homelab-box has no terminal backend available (No terminal backend is reachable). Make tmux, herdr-core or Rex reachable there to open or attach chats here; you can already open its terminal.",
+        expectCopyCommand: false,
+        absentSnippet: "not installed",
+      },
+      {
+        name: "no-backend without a reason",
+        status: { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab-box", reason: null },
+        expectedSnippet: "paseo-mux on Paseo host homelab-box has no terminal backend available. Make tmux",
+        expectCopyCommand: false,
+        absentSnippet: "not installed",
       },
       {
         name: "ambiguous",
@@ -689,6 +706,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       const bannerText = textContent(banner);
       expect(bannerText, c.name).toContain(c.expectedSnippet);
       expect(bannerText.includes(PASEO_MUX_INSTALL_COMMAND), c.name).toBe(c.expectCopyCommand);
+      if (c.absentSnippet) expect(bannerText, c.name).not.toContain(c.absentSnippet);
 
       const copyBtns = collectElements(banner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command");
       expect(copyBtns.length, c.name).toBe(c.expectCopyCommand ? 1 : 0);
