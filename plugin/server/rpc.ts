@@ -173,7 +173,9 @@ export async function findOnPath(
 export const FACTS_DEADLINE_MS = 1500;
 /** How long the background state-polling loop stays active after the last `mux.overview` request. */
 export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
-/** TTL (ms) for negatively caching `mux.pane.seen` agent IDs that do not resolve to a live mux chat. */
+/** Initial TTL (ms) for negatively caching a newly missed `mux.pane.seen` agent ID (must stay below the 20s viewer renew cadence). */
+export const PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS = 15_000;
+/** Maximum (capped) TTL (ms) for negatively caching `mux.pane.seen` agent IDs after exponential backoff. */
 export const PANE_SEEN_NEGATIVE_CACHE_TTL_MS = 90_000;
 /** Maximum number of negatively cached `mux.pane.seen` agent IDs retained in memory. */
 export const PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES = 256;
@@ -443,45 +445,63 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const lastRequiresAttention = new Map<string, boolean>();
   const agentIdToTerminalId = new Map<string, string>();
   const terminalIdToAgentId = new Map<string, string>();
-  const paneSeenNegativeCache = new Map<string, number>();
+  interface PaneSeenNegativeCacheEntry {
+    recordedAt: number;
+    expiresAt: number;
+    ttlMs: number;
+  }
+  const PANE_SEEN_NEGATIVE_CACHE_STALE_GRACE_MS = PANE_SEEN_NEGATIVE_CACHE_TTL_MS;
+  const paneSeenNegativeCache = new Map<string, PaneSeenNegativeCacheEntry>();
   let paneSeenMuxChatsInFlight: Promise<MuxChat[]> | null = null;
 
-  const purgeExpiredPaneSeenNegativeCache = (currentNow: number): void => {
-    for (const [id, recordedAt] of paneSeenNegativeCache) {
-      const age = currentNow - recordedAt;
-      if (age < 0 || age >= PANE_SEEN_NEGATIVE_CACHE_TTL_MS) {
+  const purgeStalePaneSeenNegativeCache = (currentNow: number): void => {
+    for (const [id, entry] of paneSeenNegativeCache) {
+      // Keep recently expired entries so a consecutive miss after TTL expiry still doubles its backoff;
+      // drop entries only when clock skew occurred or they are well past their backoff window.
+      if (currentNow < entry.recordedAt || currentNow - entry.expiresAt >= PANE_SEEN_NEGATIVE_CACHE_STALE_GRACE_MS) {
         paneSeenNegativeCache.delete(id);
       }
     }
   };
 
   const isPaneSeenNegativelyCached = (agentId: string): boolean => {
-    purgeExpiredPaneSeenNegativeCache(now());
-    return paneSeenNegativeCache.has(agentId);
+    const currentNow = now();
+    purgeStalePaneSeenNegativeCache(currentNow);
+    const entry = paneSeenNegativeCache.get(agentId);
+    return entry !== undefined && entry.expiresAt > currentNow;
   };
 
   const recordPaneSeenNegativeMiss = (agentId: string): void => {
     const currentNow = now();
-    purgeExpiredPaneSeenNegativeCache(currentNow);
+    purgeStalePaneSeenNegativeCache(currentNow);
+    const prev = paneSeenNegativeCache.get(agentId);
+    const nextTtlMs = prev
+      ? Math.min(PANE_SEEN_NEGATIVE_CACHE_TTL_MS, prev.ttlMs * 2)
+      : PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS;
     paneSeenNegativeCache.delete(agentId);
     while (paneSeenNegativeCache.size >= PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES) {
       const oldest = paneSeenNegativeCache.keys().next().value;
       if (oldest === undefined) break;
       paneSeenNegativeCache.delete(oldest);
     }
-    paneSeenNegativeCache.set(agentId, currentNow);
+    paneSeenNegativeCache.set(agentId, {
+      recordedAt: currentNow,
+      expiresAt: currentNow + nextTtlMs,
+      ttlMs: nextTtlMs,
+    });
   };
 
-  const loadPaneSeenMuxChats = (paseo: PaseoApi): Promise<MuxChat[]> => {
-    if (!paneSeenMuxChatsInFlight) {
-      const request = muxChats(paseo, deps.harnesses).finally(() => {
-        if (paneSeenMuxChatsInFlight === request) {
-          paneSeenMuxChatsInFlight = null;
-        }
-      });
-      paneSeenMuxChatsInFlight = request;
+  const loadPaneSeenMuxChats = async (paseo: PaseoApi): Promise<{ chats: MuxChat[]; joined: boolean }> => {
+    if (paneSeenMuxChatsInFlight) {
+      return { chats: await paneSeenMuxChatsInFlight, joined: true };
     }
-    return paneSeenMuxChatsInFlight;
+    const request = muxChats(paseo, deps.harnesses).finally(() => {
+      if (paneSeenMuxChatsInFlight === request) {
+        paneSeenMuxChatsInFlight = null;
+      }
+    });
+    paneSeenMuxChatsInFlight = request;
+    return { chats: await request, joined: false };
   };
   const hostContext = (): HarnessHostContext => ({ home: home(), env: deps.env ?? process.env });
   const sessionRootsFor = (adapter: HarnessAdapter): string[] =>
@@ -1300,13 +1320,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         paneSeenNegativeCache.delete(agentId);
       } else if (!isPaneSeenNegativelyCached(agentId)) {
         try {
-          const chats = await loadPaneSeenMuxChats(paseo);
+          const { chats, joined } = await loadPaneSeenMuxChats(paseo);
           for (const chat of chats) {
             agentIdToTerminalId.set(chat.agentId, chat.terminalId);
             paneSeenNegativeCache.delete(chat.agentId);
           }
           resolvedTerminalId = chats.find((chat) => chat.agentId === agentId)?.terminalId;
-          if (!resolvedTerminalId) {
+          if (!resolvedTerminalId && !joined) {
             recordPaneSeenNegativeMiss(agentId);
           }
         } catch {

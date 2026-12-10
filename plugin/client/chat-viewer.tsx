@@ -86,6 +86,9 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
 
   useEffect(() => {
     if (!active) return;
+    // Abort any in-flight overview fetch so a stale response cannot overwrite the optimistic clear;
+    // cancelQueries runs query.cancel({ revert: true }) synchronously and preserves refetchInterval polling.
+    void queryClient.cancelQueries({ queryKey: OVERVIEW_QUERY_KEY });
     queryClient.setQueryData<OverviewCache | undefined>(OVERVIEW_QUERY_KEY, (prev) =>
       clearFinishedUnseenInOverview(prev, { agentId }),
     );
