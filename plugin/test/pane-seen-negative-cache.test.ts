@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES,
   PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS,
   PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES,
+  PANE_SEEN_NEGATIVE_CACHE_STREAK_GRACE_MS,
   PANE_SEEN_NEGATIVE_CACHE_TTL_MS,
+  paneSeenNegativeCacheTtlMs,
   registerManagementRpcs,
 } from "../server/rpc.js";
 import { OpenSessions } from "../server/bound-sessions.js";
@@ -215,7 +218,12 @@ describe("mux.pane.seen negative cache", () => {
     expect(listCalls).toBe(2);
   });
 
-  it("applies exponential backoff (15s -> 30s -> 60s -> 90s cap) across consecutive misses", async () => {
+  it("keeps the short TTL for the first misses, then backs off (15s x3 -> 30s -> 60s -> 90s cap)", async () => {
+    expect(PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES).toBe(3);
+    expect([1, 2, 3, 4, 5, 6, 7].map(paneSeenNegativeCacheTtlMs)).toEqual([
+      15_000, 15_000, 15_000, 30_000, 60_000, 90_000, 90_000,
+    ]);
+
     let clock = 1_000_000;
     const { paneSeen } = setupHarness({ now: () => clock });
     let listCalls = 0;
@@ -228,62 +236,48 @@ describe("mux.pane.seen negative cache", () => {
       },
     };
 
-    // Miss #1 -> 15s TTL.
-    const t0 = clock;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(1);
+    // A viewer renewing every 20s keeps looking the chat up on every renew through the first three misses
+    // (a chat that is merely new gets ~60s of renew-paced lookups), then the backoff kicks in.
+    const expected = [15_000, 15_000, 15_000, 30_000, 60_000, 90_000, 90_000];
+    for (const [i, ttl] of expected.entries()) {
+      const at = clock;
+      expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
+      expect(listCalls).toBe(i + 1);
+      clock = at + ttl - 1;
+      expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
+      expect(listCalls).toBe(i + 1);
+      clock = at + ttl;
+    }
+  });
 
-    clock = t0 + PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS - 1;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(1);
+  it("starts a fresh streak when a miss comes long after the previous entry expired", async () => {
+    let clock = 1_500_000;
+    const { paneSeen } = setupHarness({ now: () => clock });
+    let listCalls = 0;
+    const paseo = {
+      agents: {
+        list: async () => {
+          listCalls += 1;
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+        },
+      },
+    };
 
-    // Miss #2 arrives at +20s (after the 15s TTL expired): must retry muxChats() AND double TTL to 30s (not reset to 15s).
-    const t1 = t0 + 20_000;
-    clock = t1;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(2);
+    // Build a streak up to the 30s step.
+    for (let i = 0; i < PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES + 1; i += 1) {
+      await paneSeen({ agentId: "returning" }, paseo);
+      clock += paneSeenNegativeCacheTtlMs(i + 1);
+    }
+    expect(listCalls).toBe(PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES + 1);
 
-    clock = t1 + 15_000;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(2);
-
-    clock = t1 + 30_000 - 1;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(2);
-
-    // Miss #3 -> doubles TTL to 60s.
-    const t2 = t1 + 30_000;
-    clock = t2;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(3);
-
-    clock = t2 + 60_000 - 1;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(3);
-
-    // Miss #4 -> doubles and caps at PANE_SEEN_NEGATIVE_CACHE_TTL_MS (90s).
-    const t3 = t2 + 60_000;
-    clock = t3;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(4);
-
-    clock = t3 + PANE_SEEN_NEGATIVE_CACHE_TTL_MS - 1;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(4);
-
-    // Miss #5 -> stays capped at 90s.
-    const t4 = t3 + PANE_SEEN_NEGATIVE_CACHE_TTL_MS;
-    clock = t4;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(5);
-
-    clock = t4 + PANE_SEEN_NEGATIVE_CACHE_TTL_MS - 1;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(5);
-
-    clock = t4 + PANE_SEEN_NEGATIVE_CACHE_TTL_MS;
-    expect(await paneSeen({ agentId: "missing-backoff" }, paseo)).toEqual({ cleared: false });
-    expect(listCalls).toBe(6);
+    // Come back well after the grace: the next miss is a first miss again (15s, not 60s).
+    clock += PANE_SEEN_NEGATIVE_CACHE_STREAK_GRACE_MS + 1;
+    const at = clock;
+    await paneSeen({ agentId: "returning" }, paseo);
+    expect(listCalls).toBe(PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES + 2);
+    clock = at + PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS;
+    await paneSeen({ agentId: "returning" }, paseo);
+    expect(listCalls).toBe(PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES + 3);
   });
 
   it("still records, renews, and releases viewing leases on agent:<id> during negative cache hits", async () => {
@@ -317,7 +311,7 @@ describe("mux.pane.seen negative cache", () => {
     clock += 40_000;
     expect(finishedUnseen.isViewing("hc:any", "missing-viewed")).toBe(true);
 
-    // Next miss doubles negative cache TTL to 30s; releasing viewing while inside negative cache skips muxChats and releases lease.
+    // Next miss comes >30s after expiry, so it starts a fresh 15s streak; releasing viewing while inside negative cache skips muxChats and releases lease.
     expect(await paneSeen({ agentId: "missing-viewed", viewing: true, viewerId: "desktop" }, paseo)).toEqual({
       cleared: false,
     });
@@ -422,6 +416,82 @@ describe("mux.pane.seen negative cache", () => {
     // Evicted `missing-0` must query muxChats again.
     await paneSeen({ agentId: "missing-0" }, paseo);
     expect(listCalls).toBe(PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES + 2);
+  });
+
+  it("evicts an already-expired entry before an active one when the cache is full", async () => {
+    let clock = 4_500_000;
+    const { paneSeen } = setupHarness({ now: () => clock });
+    let listCalls = 0;
+    const paseo = {
+      agents: {
+        list: async () => {
+          listCalls += 1;
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+        },
+      },
+    };
+
+    // `active-oldest` is recorded first: four consecutive misses, then a fifth that gets the 60s TTL.
+    for (let i = 0; i < PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES + 1; i += 1) {
+      await paneSeen({ agentId: "active-oldest" }, paseo);
+      clock += paneSeenNegativeCacheTtlMs(i + 1);
+    }
+    await paneSeen({ agentId: "active-oldest" }, paseo);
+    expect(paneSeenNegativeCacheTtlMs(PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES + 2)).toBe(60_000);
+    const callsAfterOldest = listCalls;
+
+    // Fill the rest with short (15s) entries.
+    for (let i = 1; i < PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES; i += 1) {
+      await paneSeen({ agentId: `short-${i}` }, paseo);
+    }
+    expect(listCalls).toBe(callsAfterOldest + PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES - 1);
+
+    // 20s later every short entry has expired (but is kept for its streak); `active-oldest` is still active.
+    clock += 20_000;
+    await paneSeen({ agentId: "overflow" }, paseo);
+    const afterOverflow = listCalls;
+
+    // The full cache dropped an expired entry, not the active oldest one: no new lookup for it.
+    await paneSeen({ agentId: "active-oldest" }, paseo);
+    expect(listCalls).toBe(afterOverflow);
+  });
+
+  it("does not lease or clear a pane that the last overview reconciled to a different chat", async () => {
+    const clock = 6_000_000;
+    const paneAgent = makeAgent("hc:t-shared", "6");
+    const { adapter, openSessions, finishedUnseen, paneSeen, overview } = setupHarness({
+      now: () => clock,
+      agents: () => [paneAgent],
+    });
+    const paseo = {
+      agents: {
+        list: async () => ({
+          entries: [makeMuxChatEntry("chat-current", paneAgent, adapter, clock)],
+          pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+        }),
+      },
+    };
+    // The overview reconciles hc:t-shared to `chat-current`.
+    await overview(paseo);
+
+    // An older chat whose agent exited still carries a binding to the same pane.
+    openSessions.add({
+      isAborted: false,
+      paseoAgentId: "chat-old",
+      state: { binding: { terminalId: "hc:t-shared" } },
+    } as unknown as MuxHarnessSession);
+    finishedUnseen.markTurnCompleted("hc:t-shared", ref1);
+    expect(finishedUnseen.isUnseen("hc:t-shared", ref1)).toBe(true);
+
+    // Viewing the old chat keeps only its own agent lease: the current chat's turn stays unseen and unsuppressed.
+    expect(await paneSeen({ agentId: "chat-old", viewing: true, viewerId: "desktop" }, paseo)).toEqual({ cleared: false });
+    expect(finishedUnseen.isUnseen("hc:t-shared", ref1)).toBe(true);
+    expect(finishedUnseen.isViewing("hc:t-shared")).toBe(false);
+    expect(finishedUnseen.isViewing("hc:t-shared", "chat-old")).toBe(true);
+
+    // Viewing the owning chat still resolves, leases and clears the pane.
+    expect(await paneSeen({ agentId: "chat-current", viewing: true, viewerId: "desktop" }, paseo)).toEqual({ cleared: true });
+    expect(finishedUnseen.isViewing("hc:t-shared")).toBe(true);
   });
 
   it("coalesces concurrent misses, skips negative caching for callers joining in-flight muxChats, and does not poison cache on transient errors", async () => {
