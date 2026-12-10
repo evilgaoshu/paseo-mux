@@ -91,6 +91,7 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
+  FlatList: "FlatList",
   ScrollView: "ScrollView",
   TextInput: "TextInput",
 }));
@@ -107,6 +108,7 @@ vi.mock("../client/ui/hooks.js", () => ({
 }));
 
 vi.mock("../client/ui/styles.js", () => ({
+  SPACE: { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 },
   toneColor: (_theme: unknown, tone: string) => tone,
   useStyles: () => new Proxy({}, { get: () => ({}) }),
 }));
@@ -147,8 +149,26 @@ function collectElements(node: unknown, predicate: (el: ElementNode) => boolean,
   if ("type" in el) {
     if (predicate(el)) out.push(el);
     if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+    if (el.type === "FlatList" && el.props) collectElements(flatListContent(el.props), predicate, out);
   }
   return out;
+}
+
+/** What the (mocked) FlatList would mount: its header, then every cell from `renderItem` (or the empty state), then its footer. */
+function flatListContent(props: Record<string, unknown>): unknown[] {
+  const data = (props.data ?? []) as readonly unknown[];
+  const renderItem = props.renderItem as (info: { item: unknown; index: number }) => unknown;
+  return [
+    props.ListHeaderComponent,
+    ...(data.length === 0 ? [props.ListEmptyComponent] : data.map((item, index) => renderItem({ item, index }))),
+    props.ListFooterComponent,
+  ];
+}
+
+function overviewList(tree: unknown): ElementNode {
+  const lists = collectElements(tree, (el) => el.type === "FlatList");
+  expect(lists).toHaveLength(1);
+  return lists[0]!;
 }
 
 function piAgent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
@@ -393,9 +413,9 @@ describe("MuxOverviewScreen banners", () => {
     expect(refresh).toHaveBeenCalledOnce();
   });
 
-  it("wires pull-to-refresh RefreshControl on ScrollView to refreshing and refresh", async () => {
+  it("wires pull-to-refresh RefreshControl on the overview list to refreshing and refresh", async () => {
     const refresh = vi.fn();
-    const tree = (await renderOverview(
+    const tree = await renderOverview(
       {
         connection: { status: "connected", version: "0.1.0", autoStarted: false },
         piEnabled: true,
@@ -404,10 +424,10 @@ describe("MuxOverviewScreen banners", () => {
       },
       undefined,
       { refresh, refreshing: true },
-    )) as ElementNode;
+    );
 
-    expect(tree.type).toBe("ScrollView");
-    const refreshControl = tree.props?.refreshControl as ElementNode | undefined;
+    expect(collectElements(tree, (el) => el.type === "ScrollView")).toEqual([]);
+    const refreshControl = overviewList(tree).props?.refreshControl as ElementNode | undefined;
     expect(refreshControl?.type).toBe("RefreshControl");
     expect(refreshControl?.props?.refreshing).toBe(true);
     expect(typeof refreshControl?.props?.onRefresh).toBe("function");
@@ -875,5 +895,76 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     const rexTree = renderSection(rexWorkspaces, readyHosts);
     expect(textContent(rexTree)).toContain("Remote host · set up Paseo on homelab to attach chats");
     expect(collectElements(rexTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
+  });
+});
+
+describe("MuxOverviewScreen virtualized list", () => {
+  const connection = { status: "connected", version: "0.1.0", autoStarted: false };
+  const twoWorkspaces = (): OverviewWorkspace[] => [
+    ...workspaceWith([piAgent("hc:t1", { status: "idle" })]),
+    {
+      workspaceId: "hc:ws:2",
+      number: 2,
+      label: "second",
+      focused: false,
+      cwd: "/repo2",
+      status: "idle",
+      tabs: [{ tabId: "hc:tab:2", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("hc:t2", { status: "working" })] }],
+    },
+  ];
+
+  it("renders one virtualized cell per workspace section, keyed by workspace, with the header and keyboard taps kept", async () => {
+    const tree = await renderOverview({ connection, piEnabled: true, chatError: null, workspaces: twoWorkspaces() });
+    const props = overviewList(tree).props!;
+
+    const data = props.data as { workspace: { id: string } }[];
+    expect(data.map((section) => section.workspace.id)).toEqual(["hc:ws:1", "hc:ws:2"]);
+    const keyExtractor = props.keyExtractor as (item: unknown, index: number) => string;
+    expect(data.map((section, index) => keyExtractor(section, index))).toEqual(["hc:ws:1", "hc:ws:2"]);
+    const renderItem = props.renderItem as (info: { item: unknown; index: number }) => ElementNode;
+    const cell = renderItem({ item: data[1], index: 1 });
+    expect(cell.type).toBe(WorkspaceSection);
+    expect(cell.props?.section).toBe(data[1]);
+    expect(typeof props.ItemSeparatorComponent).toBe("function");
+
+    // Taps on chips or the search's clear button land while the keyboard is up, as on the old ScrollView.
+    expect(props.keyboardShouldPersistTaps).toBe("handled");
+
+    // The header is an element, not a component type that would remount (and drop the search box's focus) on every
+    // render, and it holds the title bar, search and filters but no section.
+    const header = props.ListHeaderComponent as ElementNode;
+    expect(typeof header).toBe("object");
+    expect(header.type).toBe("View");
+    expect(collectElements(header, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")).toHaveLength(1);
+    expect(collectElements(header, (el) => el.type === "View" && el.props?.accessibilityRole === "tablist").length).toBeGreaterThan(0);
+    expect(collectElements(header, (el) => el.type === WorkspaceSection)).toEqual([]);
+
+    expect(props.ListEmptyComponent).toBeNull();
+
+    // The sheets stay outside the list, so they are mounted wherever it is scrolled.
+    expect(collectElements(flatListContent(props), (el) => el.type === PaneSheet || el.type === NewSheet || el.type === BackendsSheet)).toEqual([]);
+    expect(collectElements(tree, (el) => el.type === PaneSheet)).toHaveLength(1);
+  });
+
+  it("keeps the loading, no-workspaces and nothing-matches states as the list's empty component", async () => {
+    const empty = (tree: unknown) => overviewList(tree).props?.ListEmptyComponent;
+
+    expect(textContent(empty(await renderOverview(undefined)))).toContain("Loading…");
+    expect(empty(await renderOverview(undefined, new Error("down")))).toBeNull();
+
+    resetHooks();
+    expect(textContent(empty(await renderOverview({ connection, piEnabled: true, chatError: null, workspaces: [] })))).toContain("No workspaces yet");
+
+    resetHooks();
+    const data = { connection, piEnabled: true, chatError: null, workspaces: twoWorkspaces() };
+    const tree = await renderOverview(data);
+    const input = collectElements(tree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!;
+    (input.props!.onChangeText as (value: string) => void)("no such pane");
+    const searched = await renderOverview(data);
+    expect(overviewList(searched).props?.data).toEqual([]);
+    expect(textContent(empty(searched))).toContain("Nothing matches “no such pane”.");
+    const showEverything = collectElements(empty(searched), (el) => el.type === Button && el.props?.label === "Show everything")[0]!;
+    (showEverything.props!.onPress as () => void)();
+    expect(overviewList(await renderOverview(data)).props?.data).toHaveLength(2);
   });
 });
