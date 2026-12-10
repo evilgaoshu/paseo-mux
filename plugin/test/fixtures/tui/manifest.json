@@ -97,6 +97,15 @@
       "expectedStatus": "blocked",
       "expectedDialog": true,
       "cliVersion": "2.1.341 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "approval-command",
+      "screenFile": "codex/approval-command.screen.txt",
+      "metaFile": "codex/approval-command.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "codex-cli 0.172.0"
     }
   ]
 }
