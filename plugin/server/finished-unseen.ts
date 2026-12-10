@@ -480,8 +480,11 @@ export class FinishedUnseenStore {
   prune(liveAgents: Iterable<LivePaneIdentity>, healthyBackends: ReadonlySet<BackendKind> | "all"): number {
     const liveKeys = new Set<string>();
     const liveTerminals = new Set<string>();
+    const allLiveTerminals = new Set<string>();
     for (const agent of liveAgents) {
-      if (agent.plain || !agent.terminalId) continue;
+      if (!agent.terminalId) continue;
+      allLiveTerminals.add(agent.terminalId);
+      if (agent.plain) continue;
       liveKeys.add(paneSessionKey(agent.terminalId, agent.sessionRef));
       liveTerminals.add(agent.terminalId);
     }
@@ -505,7 +508,7 @@ export class FinishedUnseenStore {
       }
     }
     for (const [agentId, terminalId] of this.agentTerminalHint) {
-      if (isBackendHealthy(terminalId) && !liveTerminals.has(terminalId)) {
+      if (isBackendHealthy(terminalId) && !allLiveTerminals.has(terminalId)) {
         this.agentTerminalHint.delete(agentId);
       }
     }
@@ -513,7 +516,7 @@ export class FinishedUnseenStore {
     for (const [targetKey, viewers] of this.viewerLeases) {
       if (targetKey.startsWith("terminal:")) {
         const terminalId = targetKey.slice("terminal:".length);
-        if (isBackendHealthy(terminalId) && !liveTerminals.has(terminalId)) {
+        if (isBackendHealthy(terminalId) && !allLiveTerminals.has(terminalId)) {
           this.viewerLeases.delete(targetKey);
           continue;
         }
