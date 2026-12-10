@@ -1,0 +1,308 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { muxDiagnosticsRpc, muxOverviewRpc, muxTargetRpc, type BackendsHealth, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
+import { sessionRefOf } from "./binding.js";
+import { remoteHostOf } from "../shared/remote.js";
+import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
+import { PLUGIN_VERSION } from "./plugin-version.js";
+import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
+import { type AgentInfo, PaneListResultSchema, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { cacheInfo } from "./activity.js";
+import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
+import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
+import type { ManagementContext } from "./rpc-context.js";
+import type { AgentFacts } from "./rpc-probes.js";
+import { errorMessage } from "./rpc-support.js";
+
+export function registerTargetRpc(server: Pick<PluginServerContext, "handle">, { deps, enabledMap }: ManagementContext): void {
+  server.handle(muxTargetRpc, async () => {
+    const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
+    const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
+    return { piEnabled, enabledHarnesses: enabledMap(enabled), ...(backendMode ? { backendMode } : {}) };
+  });
+}
+
+export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const {
+    deps, resolver, now, enabledMap, stamper, finishedUnseen, agentIdToTerminalId, terminalIdToAgentId,
+    attach, statePoll, paneSeenCache, reconnects, probes,
+  } = ctx;
+  const lastRequiresAttention = new Map<string, boolean>();
+
+  server.handle(muxOverviewRpc, async ({ noAutoStart }, { paseo }) => {
+    await finishedUnseen.load();
+    const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
+    if (!noAutoStart) await statePoll.ensure();
+    const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
+    const [chatResult, backendResult] = await Promise.allSettled([
+      muxChats(paseo, deps.harnesses),
+      ctx.backend.resolve(backendMode),
+    ]);
+    const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
+    if (chatResult.status === "fulfilled") {
+      reconnects.prune(new Set(chats.map((chat) => chat.agentId)));
+    } else {
+      reconnects.prune();
+    }
+    const chatError = chatResult.status === "rejected" ? errorMessage(chatResult.reason) : null;
+    const [{ companion, companions }, paseoUsageGuard] = await Promise.all([probes.readCompanions(), probes.readUsageGuard()]);
+    const enabledHarnesses = enabledMap(enabled);
+    const unavailable = (error: unknown, backends?: BackendsHealth) => ({
+      piEnabled, enabledHarnesses, connection: { status: "unavailable" as const, error: errorMessage(error) },
+      companion, companions, paseoUsageGuard, ...(backends ? { backends } : {}), workspaces: [], chatError,
+    });
+    if (backendResult.status === "rejected") {
+      const err = backendResult.reason as Error & { backends?: BackendsHealth };
+      return unavailable(err, err?.backends);
+    }
+    const active = backendResult.value;
+    try {
+      const [hcPath, tmuxPath] = await Promise.all([
+        deps.herdrCoreClient ? attach.findHerdrCoreBinary() : Promise.resolve(null),
+        deps.tmuxClient ? attach.findTmuxBinary() : Promise.resolve(null),
+      ]);
+      const [workspaces, tabs, panes, agentListing] = await Promise.all([
+        active.req("workspace.list", {}).then((r) => WorkspaceListResultSchema.parse(r).workspaces),
+        active.req("tab.list", {}).then((r) => TabListResultSchema.parse(r).tabs),
+        active.req("pane.list", {}).then((r) => PaneListResultSchema.parse(r).panes),
+        active.listAgents(),
+      ]);
+      const rawAgents = agentListing.agents;
+      // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
+      const agents = mergePlainPanes(rawAgents, panes);
+      const isPlain = (agent: AgentInfo) => !agent.agent;
+      const programs = await probes.readPrograms(active.req, agents.filter(isPlain));
+      const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
+      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+      if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
+        const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
+        void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
+      }
+      const inputReady = await probes.readInputReady(active.req, agents, reconciled, enabled);
+      const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
+        const owner = ownerAdapter(reconciled, agent, resolver);
+        // A pane with no agent has no session file: nothing is read for it.
+        const activeOwner = owner && enabled(owner.id) && !isPlain(agent) ? owner : undefined;
+        return [agent.terminal_id, await probes.readFacts(agent, reconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
+      })));
+      // Keep each stamp current with what the backend says now (idempotent with the loop), so a change never leaves a gap before the next sample.
+      if (deps.statePollMs) {
+        const seen = now();
+        for (const agent of agents) if (!isPlain(agent)) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
+        // A one-off sight (noAutoStart while the loop is idle) doesn't make sampling continuous again.
+        if (!statePoll.isPolling()) stamper.markGap();
+      }
+      if (chatResult.status === "fulfilled") {
+        agentIdToTerminalId.clear();
+        for (const chat of chats) {
+          agentIdToTerminalId.set(chat.agentId, chat.terminalId);
+          paneSeenCache.delete(chat.agentId);
+        }
+        terminalIdToAgentId.clear();
+        for (const [terminalId, entry] of reconciled) {
+          terminalIdToAgentId.set(terminalId, entry.owner.agentId);
+        }
+      }
+      if (!noAutoStart) {
+        for (const agent of agents) {
+          if (isPlain(agent)) continue;
+          const bound = reconciled.get(agent.terminal_id);
+          const fact = facts.get(agent.terminal_id)!;
+          finishedUnseen.observePane({
+            terminalId: agent.terminal_id,
+            sessionRef: sessionRefOf(agent),
+            status: agent.agent_status,
+            completionSeq: agent.completion_seq ?? null,
+            lastAssistantAt: fact.transcriptRead ? fact.summary.lastAssistantAt : undefined,
+            paseoAgentId: bound?.owner.agentId ?? null,
+            plain: false,
+          });
+        }
+        if (chatResult.status === "fulfilled") {
+          const activeChatIds = new Set(chats.map((chat) => chat.agentId));
+          for (const [terminalId, entry] of reconciled) {
+            const owner = entry.owner;
+            if (typeof owner.requiresAttention === "boolean") {
+              const prevAttention = lastRequiresAttention.get(owner.agentId);
+              if (prevAttention === true && owner.requiresAttention === false) {
+                finishedUnseen.clearTerminal(terminalId);
+              }
+              lastRequiresAttention.set(owner.agentId, owner.requiresAttention);
+            }
+          }
+          for (const id of lastRequiresAttention.keys()) {
+            if (!activeChatIds.has(id)) lastRequiresAttention.delete(id);
+          }
+        }
+        finishedUnseen.prune(
+          agents.map((agent) => ({
+            terminalId: agent.terminal_id,
+            sessionRef: sessionRefOf(agent),
+            plain: isPlain(agent),
+          })),
+          agentListing.succeededBackends,
+        );
+      }
+      const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
+      // Pane numbers: the backend's own when it sends one, else the 1-based position among the tab's panes in list order.
+      const paneNumber = new Map<string, number>();
+      const perTab = new Map<string, number>();
+      for (const pane of panes) {
+        const position = (perTab.get(pane.tab_id) ?? 0) + 1;
+        perTab.set(pane.tab_id, position);
+        paneNumber.set(pane.pane_id, pane.number ?? position);
+      }
+      const tabNumber = new Map(tabs.map((tab) => [tab.tab_id, tab.number]));
+      const out: OverviewWorkspace[] = [...workspaces].sort((a, b) => a.number - b.number).map((workspace) => {
+        const firstPane = panes
+          .filter((pane) => pane.workspace_id === workspace.workspace_id)
+          .sort((a, b) => (tabNumber.get(a.tab_id) ?? 0) - (tabNumber.get(b.tab_id) ?? 0))[0];
+        const overviewTabs: OverviewTab[] = tabs
+          .filter((tab) => tab.workspace_id === workspace.workspace_id)
+          .sort((a, b) => a.number - b.number)
+          .map((tab) => ({
+            tabId: tab.tab_id,
+            number: tab.number,
+            label: tab.label,
+            focused: tab.focused,
+            status: tab.agent_status,
+            agents: agents.filter((agent) => agent.tab_id === tab.tab_id).map((agent): OverviewAgent => {
+              // A disabled adapter is hidden (no provider link, no restart); its bound chats stay openable.
+              const resolved = ownerAdapter(reconciled, agent, resolver);
+              const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
+              const plain = isPlain(agent);
+              const program = plain ? programs.get(agent.terminal_id) ?? null : null;
+              const bound = reconciled.get(agent.terminal_id);
+              const fact = facts.get(agent.terminal_id)!;
+              // A stamp counts only while it still matches the status and sequence the backend reports now.
+              const stamp = stamper.get(agent.terminal_id);
+              const stampCurrent = stamp !== null && stamp.status === agent.agent_status && stamp.seq === agent.state_change_seq;
+              const model = fact.summary.model;
+              const backendKind = backendKindOfId(agent.terminal_id);
+              const isHc = backendKind === "herdr-core";
+              const isRex = backendKind === "rex";
+              const isTmux = backendKind === "tmux";
+              const hcArgs = isHc ? attach.safeHcArgsFor(agent.terminal_id) : null;
+              const rexArgs = isRex ? attach.safeRexArgsFor(agent.terminal_id, agent.workspace_id) : null;
+              const tmuxArgs = isTmux
+                ? attach.tmuxArgsFor(agent.terminal_id, { workspaceId: agent.workspace_id, tabId: agent.tab_id })
+                : null;
+              return {
+                ...(backendKind ? { backend: backendKind } : {}),
+                terminalId: agent.terminal_id,
+                paneId: agent.pane_id,
+                name: agent.name ?? null,
+                title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
+                kind: agent.agent ?? null,
+                // A plain pane has no harness and no chat; it can only be opened as a terminal.
+                harness: plain ? null : adapter?.label ?? null,
+                provider: adapter && !plain ? `mux-${adapter.id}` : null,
+                status: plain ? "unknown" : agent.agent_status,
+                cwd: agent.cwd ?? agent.foreground_cwd ?? null,
+                paseoAgentId: bound?.owner.agentId ?? null,
+                duplicateChatIds: bound?.duplicates.map((chat) => chat.agentId) ?? [],
+                // Empty when the pane's backend has no command to reach it from another terminal.
+                attachCommand: isHc && hcArgs
+                  ? ["herdr-core", ...hcArgs.map(shellQuoteArg)].join(" ")
+                  : isRex && rexArgs
+                    ? ["rex", ...rexArgs.map(shellQuoteArg)].join(" ")
+                    : isTmux && tmuxArgs
+                      ? ["tmux", ...tmuxArgs.map(shellQuoteArg)].join(" ")
+                      : "",
+                attach: isHc
+                  ? (hcPath && hcArgs ? { command: hcPath, args: hcArgs } : null)
+                  : isTmux
+                    ? (tmuxPath && tmuxArgs ? { command: tmuxPath, args: tmuxArgs } : null)
+                    : null,
+                inputReady: (() => {
+                  const mode = inputReady.get(agent.terminal_id) ?? null;
+                  return mode === null ? null : mode === "companion";
+                })(),
+                inputMode: inputReady.get(agent.terminal_id) ?? null,
+                canRestart: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
+                sessionRef: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null ? sessionRefOf(agent) : null,
+                paneNumber: paneNumber.get(agent.pane_id) ?? null,
+                paneLabel: paneLabel.get(agent.pane_id) ?? null,
+                plain,
+                program: program?.name ?? null,
+                isShell: program?.isShell ?? false,
+                lastActivityAt: fact.lastActivity?.at ?? null,
+                lastActivitySource: fact.lastActivity?.source ?? null,
+                stateChangedAt: stampCurrent ? stamp.at : null,
+                stateChangedExact: stampCurrent ? stamp.exact : false,
+                stateChangeSeq: agent.state_change_seq,
+                sessionStartedAt: fact.summary.sessionStartedAt,
+                lastAssistantAt: fact.summary.lastAssistantAt,
+                model,
+                cache: cacheInfo(model, fact.summary),
+                finishedUnseen: plain || (agent.agent_status !== "idle" && agent.agent_status !== "done")
+                  ? false
+                  : finishedUnseen.isUnseen(agent.terminal_id, sessionRefOf(agent)),
+              };
+            }),
+          }));
+        return {
+          ...(backendKindOfId(workspace.workspace_id) ? { backend: backendKindOfId(workspace.workspace_id) } : {}),
+          workspaceId: workspace.workspace_id,
+          number: workspace.number,
+          label: workspace.label,
+          focused: workspace.focused,
+          cwd: firstPane?.cwd ?? firstPane?.foreground_cwd ?? null,
+          status: workspace.agent_status,
+          tabs: overviewTabs,
+        };
+      });
+      return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
+    } catch (error) {
+      return unavailable(error, active.backends);
+    }
+  });
+}
+
+export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, resolver, home, enabledMap, probes } = ctx;
+  server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
+    const { piEnabled, backendMode, rexBin, enabled: enabledFor } = await deps.readSettings();
+    const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
+    const cliVersionsPromise = probes.readCliVersions(rexBin, enabled);
+    const [{ companion, companions }, paseoUsageGuard] = await Promise.all([probes.readCompanions(), probes.readUsageGuard()]);
+    let backend: DiagnosticsInput["backend"] = { connected: false, version: null, error: null };
+    let backends: BackendsHealth | undefined;
+    let agents: DiagnosticsInput["agents"] = [];
+    try {
+      const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+      backends = active.backends;
+      backend = { connected: true, version: active.version, error: null };
+      const listed = await listPaneTargets(active.req);
+      const chats = await muxChats(paseo, deps.harnesses).catch((): MuxChat[] => []);
+      const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
+      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+      const inputReady = await probes.readInputReady(active.req, listed, reconciled, enabled);
+      agents = listed.map((agent) => {
+        const mode = inputReady.get(agent.terminal_id) ?? null;
+        return {
+          paneId: agent.pane_id,
+          inputReady: mode === null ? null : mode === "companion",
+          inputMode: mode,
+        };
+      });
+    } catch (error) {
+      const err = error as Error & { backends?: BackendsHealth };
+      if (err?.backends) backends = err.backends;
+      backend = { ...backend, error: errorMessage(error) };
+    }
+    const cliVersions = await cliVersionsPromise;
+    return buildDiagnostics({
+      pluginVersion: PLUGIN_VERSION,
+      piEnabled,
+      enabledHarnesses: enabledMap(enabled),
+      backend,
+      companion,
+      companions,
+      paseoUsageGuard,
+      ...(backends ? { backends } : {}),
+      ...(cliVersions ? { cliVersions } : {}),
+      agents,
+      home: home(),
+    });
+  });
+}
