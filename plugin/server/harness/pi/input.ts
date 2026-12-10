@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentSessionRef } from "../../backend/protocol.js";
-import { processInstanceId } from "../process-identity.js";
+import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
+import { monotonicNow } from "../../backend/ps-table-cache.js";
 import type { ConfigureResult, HarnessConfig, HarnessModel, InterruptResult, PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
@@ -27,7 +28,9 @@ export interface PiInputDeps {
    * Pi's `$XDG_RUNTIME_DIR`/`$TMPDIR`, which can differ from (or be missing in) this daemon's environment.
    */
   processSocketBases?(pid: number): Promise<readonly string[]>;
-  processIdentity(pid: number): Promise<string>;
+  processIdentity(pid: number, options?: ProcessIdentityReadOptions): Promise<string>;
+  /** Clock for `startedAfter`; must be the table cache's monotonic clock (default `monotonicNow`). */
+  now?: () => number;
   timeoutMs?: number;
 }
 /** Candidate base directories for `pi-input-<pid>/sock`, synchronized with `harness-extension/pi.ts`. */
@@ -175,7 +178,11 @@ const uncertainText = (reply: Record<string, unknown>, fallback: string): string
 
 const SEPARATOR = "|";
 
-/** Re-check that `pid` is still the process `instanceId` was issued for; returns the companion's token. */
+/**
+ * Re-check that `pid` is still the process `instanceId` was issued for; returns the companion's token.
+ * On macOS the start time may come from the 500 ms shared `ps` table, but `processInstanceId` also checks that the pid
+ * exists now, so an exited Pi is refused; only a pid reused within the TTL slips through, as with 1 s `lstart`.
+ */
 async function verifiedToken(pid: number, instanceId: string, deps: PiInputDeps): Promise<{ token: string } | { message: string }> {
   const split = instanceId.lastIndexOf(SEPARATOR);
   if (!Number.isSafeInteger(pid) || pid <= 0 || split <= 0) return { message: "Pi input requires a verified process instance; reconnect first." };
@@ -205,6 +212,7 @@ function sameSession(ref: AgentSessionRef, reply: Record<string, unknown>): bool
 export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PiLiveState> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Pi input requires a valid foreground process PID.");
   const started = await deps.processIdentity(pid);
+  const handshakeStartedAt = (deps.now ?? monotonicNow)();
   const outcome = await call(pid, "inspect", { ref, models: false }, signal, deps);
   if (outcome.type === "failed") throw new Error(await unavailableMessage(outcome.message));
   const { reply } = outcome;
@@ -217,7 +225,11 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
       (reply.leafId !== null && typeof reply.leafId !== "string")) {
     throw new Error("Pi input companion did not confirm this interactive session; this session is read-only.");
   }
-  if (await deps.processIdentity(pid) !== started) throw new Error("The Pi process changed during the handshake.");
+  // Post-handshake check MUST be fresh (never reuse the pre-handshake snapshot) and may only join an
+  // in-flight ps scan that started strictly after this handshake began.
+  if (await deps.processIdentity(pid, { fresh: true, startedAfter: handshakeStartedAt }) !== started) {
+    throw new Error("The Pi process changed during the handshake.");
+  }
   return {
     pid, instanceId: `${started}${SEPARATOR}${reply.instanceId as string}`,
     paneId: typeof reply.paneId === "string" ? reply.paneId : null, leafId: reply.leafId, idle: reply.idle,
