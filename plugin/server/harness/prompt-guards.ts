@@ -67,9 +67,10 @@ const BOX_TOP_RE = /^\s*[╭┌][─━═]{6,}[╮┐]\s*$/;
 const BOX_BOTTOM_RE = /^\s*[╰└][─━═]{6,}[╯┘]\s*$/;
 const BOX_SIDE_RE = /^\s*[│┃](.*)[│┃]\s*$/;
 
-const LEADING_BLOCK_CURSOR_RE = /^[█▏▎▍▌▋▊▉]+/;
-const TRAILING_BLOCK_CURSOR_RE = /[█▏▎▍▌▋▊▉]+$/;
-const CURSOR_ONLY_RE = /^[█▏▎▍▌▋▊▉\s]*$/;
+/** A single block-cursor glyph (the terminal cursor occupies exactly one cell). */
+const LEADING_BLOCK_CURSOR_RE = /^[█▏▎▍▌▋▊▉]/;
+const TRAILING_BLOCK_CURSOR_RE = /[█▏▎▍▌▋▊▉]$/;
+const CURSOR_ONLY_RE = /^\s*[█▏▎▍▌▋▊▉]?\s*$/;
 
 const ANSI_SGR_PRESENT_RE = /\x1b\[[0-9;]*m/;
 
@@ -95,6 +96,16 @@ const SLASH_COMPLETION_ROW_RE =
 /** Cursor-highlighted slash command row used to verify Enter will execute the exact typed command (not a prefix completion). */
 const HIGHLIGHTED_SLASH_ROW_RE =
   /^\s*[❯›>▶]\s+(\/[A-Za-z][A-Za-z0-9:_-]*)(?:\s+\(([^)\n]+)\))?(?:\s{2,}\S.*|\s*)$/;
+
+/**
+ * A parenthetical after a highlighted slash command is read as aliases only when it is wholly a
+ * comma-separated list of command names (`(cost)`, `(reset, new)`, `(/q)`); anything else such as
+ * `(current: opus)` or `(runs the tests)` is a label, not an alias, and grants nothing.
+ */
+const SLASH_ALIAS_TOKEN_SRC = String.raw`\/?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*`;
+const SLASH_ALIAS_LIST_RE = new RegExp(String.raw`^\s*${SLASH_ALIAS_TOKEN_SRC}(?:\s*,\s*${SLASH_ALIAS_TOKEN_SRC})*\s*$`);
+/** Source/status tags Claude Code and others render in parentheses next to a command name; never aliases. */
+const SLASH_LABEL_WORDS = new Set(["user", "project", "local", "mcp", "plugin", "builtin", "beta", "experimental", "deprecated"]);
 
 /** Bare slash command prompt with no arguments (e.g. `/cost`, `/status`, `/compact`). */
 const BARE_SLASH_COMMAND_RE = /^\/[A-Za-z][A-Za-z0-9:_-]*$/;
@@ -126,8 +137,11 @@ function isClaudeFilePlusRow(line: string): boolean {
   return isFileOrMentionCandidateLine(match[1]!);
 }
 
-/** Trailing `@mention` lexical hazard (excludes email addresses like `user@example.com`). */
-const TRAILING_MENTION_RE = /(?:^|[\s([{"'])(@[A-Za-z0-9._/-]*)$/;
+/**
+ * Trailing `@mention` lexical hazard (excludes email addresses like `user@example.com`).
+ * Unicode-aware: `@文档/设计.md` or `@café` opens the TUI's mention menu just like ASCII paths.
+ */
+const TRAILING_MENTION_RE = /(?:^|[\s([{"'])(@[\p{L}\p{M}\p{N}._/-]*)$/u;
 
 /** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`) and Codex (`[Pasted Content 1234 chars]`). */
 const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+\d+ lines?)?\]$/;
@@ -182,10 +196,18 @@ interface ParsedAnsiLine {
   hadDimChars: boolean;
 }
 
+/**
+ * Truecolor grey band treated as placeholder styling. The lower bound keeps black and near-black
+ * foregrounds (normal text on light themes, e.g. `#000` / `#333`) from being mistaken for a dim
+ * placeholder, which would hide a real draft; placeholder greys sit well above it (`#666`–`#aaa`).
+ */
+const MUTED_RGB_MIN = 80;
+const MUTED_RGB_MAX = 170;
+
 function isMutedRgb(r: number, g: number, b: number): boolean {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
-  return max - min <= 24 && max <= 170;
+  return max - min <= 24 && min >= MUTED_RGB_MIN && max <= MUTED_RGB_MAX;
 }
 
 function applySgrCodes(codes: readonly number[], state: SgrState): void {
@@ -229,67 +251,106 @@ function applySgrCodes(codes: readonly number[], state: SgrState): void {
 }
 
 /**
+ * Consume one escape sequence starting at `rawLine[start] === "\x1b"`, applying any SGR codes to
+ * `state`, and return the index of the sequence's last character.
+ * Handles CSI (`ESC [ … final`), OSC (`ESC ] … BEL|ST`, e.g. OSC 8 hyperlinks) and 2-byte ESC sequences.
+ */
+function consumeEscapeSequence(rawLine: string, start: number, state: SgrState): number {
+  const next = rawLine[start + 1];
+  if (next === "[") {
+    // CSI sequence: ESC [ <params> <final byte 0x40..0x7E>
+    let j = start + 2;
+    while (j < rawLine.length) {
+      const code = rawLine.charCodeAt(j);
+      if (code >= 0x40 && code <= 0x7e) break;
+      j++;
+    }
+    if (j < rawLine.length && rawLine[j] === "m") {
+      const paramStr = rawLine.slice(start + 2, j);
+      const codes =
+        paramStr.length === 0
+          ? [0]
+          : paramStr.split(";").map((part) => (part === "" ? 0 : Number.parseInt(part, 10)));
+      if (codes.every((n) => Number.isFinite(n))) {
+        applySgrCodes(codes, state);
+      }
+    }
+    return j;
+  }
+  if (next === "]") {
+    // OSC sequence: terminated by BEL (\x07) or ST (ESC \).
+    let j = start + 2;
+    while (j < rawLine.length) {
+      if (rawLine[j] === "\x07") break;
+      if (rawLine[j] === "\x1b" && rawLine[j + 1] === "\\") {
+        j++;
+        break;
+      }
+      j++;
+    }
+    return j;
+  }
+  // Other 2-byte ESC sequence.
+  return start + 1 < rawLine.length ? start + 1 : start;
+}
+
+/**
+ * The single CSI/OSC walker shared by every ANSI line parser: walks `rawLine`, keeping `state` in
+ * sync with SGR codes, and calls `visit` for each visible character with its index in `rawLine`.
+ */
+function walkAnsiLine(
+  rawLine: string,
+  state: SgrState,
+  visit: (ch: string, index: number) => void,
+): void {
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i]!;
+    if (ch === "\x1b") {
+      i = consumeEscapeSequence(rawLine, i, state);
+      continue;
+    }
+    visit(ch, i);
+  }
+}
+
+/** Accumulates visible characters into plain / non-dim text according to the current SGR state. */
+function createStyledTextCollector(state: SgrState): {
+  push: (ch: string) => void;
+  result: () => ParsedAnsiLine;
+} {
+  let plain = "";
+  let nonDim = "";
+  let hadDimChars = false;
+  return {
+    push(ch) {
+      plain += ch;
+      if (!state.dim && !state.mutedGray) {
+        nonDim += ch;
+      } else if (!/\s/.test(ch)) {
+        hadDimChars = true;
+      }
+    },
+    result: () => ({ plain: plain.trimEnd(), nonDim: nonDim.trimEnd(), hadDimChars }),
+  };
+}
+
+/**
  * Walk a single terminal line with ANSI escape sequences, returning its stripped plain text
  * alongside the subset of characters rendered with non-dim/non-placeholder foreground styling.
  */
 function parseAnsiStyledLine(rawLine: string, state: SgrState): ParsedAnsiLine {
-  let plain = "";
-  let nonDim = "";
-  let hadDimChars = false;
+  const collector = createStyledTextCollector(state);
+  walkAnsiLine(rawLine, state, (ch) => collector.push(ch));
+  return collector.result();
+}
 
-  for (let i = 0; i < rawLine.length; i++) {
-    const ch = rawLine[i]!;
-    if (ch === "\x1b") {
-      const next = rawLine[i + 1];
-      if (next === "[") {
-        // CSI sequence: ESC [ <params> <final byte 0x40..0x7E>
-        let j = i + 2;
-        while (j < rawLine.length) {
-          const code = rawLine.charCodeAt(j);
-          if (code >= 0x40 && code <= 0x7e) break;
-          j++;
-        }
-        if (j < rawLine.length && rawLine[j] === "m") {
-          const paramStr = rawLine.slice(i + 2, j);
-          const codes =
-            paramStr.length === 0
-              ? [0]
-              : paramStr.split(";").map((part) => (part === "" ? 0 : Number.parseInt(part, 10)));
-          if (codes.every((n) => Number.isFinite(n))) {
-            applySgrCodes(codes, state);
-          }
-        }
-        i = j;
-        continue;
-      }
-      if (next === "]") {
-        // OSC sequence (e.g. OSC 8 hyperlinks): terminated by BEL (\x07) or ST (ESC \).
-        let j = i + 2;
-        while (j < rawLine.length) {
-          if (rawLine[j] === "\x07") break;
-          if (rawLine[j] === "\x1b" && rawLine[j + 1] === "\\") {
-            j++;
-            break;
-          }
-          j++;
-        }
-        i = j;
-        continue;
-      }
-      // Other 2-byte ESC sequence.
-      if (i + 1 < rawLine.length) i++;
-      continue;
-    }
-
-    plain += ch;
-    if (!state.dim && !state.mutedGray) {
-      nonDim += ch;
-    } else if (!/\s/.test(ch)) {
-      hadDimChars = true;
-    }
+/** Index of the last `│`/`┃` in a raw line (the right box border), or `rawLine.length` if none. */
+function findRightBorderIndex(rawLine: string): number {
+  for (let k = rawLine.length - 1; k >= 0; k--) {
+    const ch = rawLine[k]!;
+    if (ch === "│" || ch === "┃") return k;
   }
-
-  return { plain: plain.trimEnd(), nonDim: nonDim.trimEnd(), hadDimChars };
+  return rawLine.length;
 }
 
 interface NormalizedScreen {
@@ -341,91 +402,24 @@ function parseAfterPromptGlyphAnsi(
     return parseAnsiStyledLine(rawLine, state);
   }
   const glyph = match[1]!;
-  // If boxed, locate the last vertical border index in `rawLine` so we don't include the right `│` in content.
-  let rightBorderIdx = rawLine.length;
-  if (stripOuterBoxSides) {
-    for (let k = rawLine.length - 1; k >= 0; k--) {
-      const ch = rawLine[k]!;
-      if (ch === "│" || ch === "┃") {
-        rightBorderIdx = k;
-        break;
-      }
-    }
-  }
+  // If boxed, skip the right `│` border (and anything after it) so it is not counted as content.
+  const rightBorderIdx = stripOuterBoxSides ? findRightBorderIndex(rawLine) : rawLine.length;
   let seenLeftBorder = !stripOuterBoxSides;
   let seenGlyph = false;
-  let plainRest = "";
-  let nonDimRest = "";
-  let hadDimChars = false;
-
-  for (let i = 0; i < rawLine.length; i++) {
-    const ch = rawLine[i]!;
-    if (ch === "\x1b") {
-      const next = rawLine[i + 1];
-      if (next === "[") {
-        let j = i + 2;
-        while (j < rawLine.length) {
-          const code = rawLine.charCodeAt(j);
-          if (code >= 0x40 && code <= 0x7e) break;
-          j++;
-        }
-        if (j < rawLine.length && rawLine[j] === "m") {
-          const paramStr = rawLine.slice(i + 2, j);
-          const codes =
-            paramStr.length === 0
-              ? [0]
-              : paramStr.split(";").map((part) => (part === "" ? 0 : Number.parseInt(part, 10)));
-          if (codes.every((n) => Number.isFinite(n))) {
-            applySgrCodes(codes, state);
-          }
-        }
-        i = j;
-        continue;
-      }
-      if (next === "]") {
-        let j = i + 2;
-        while (j < rawLine.length) {
-          if (rawLine[j] === "\x07") break;
-          if (rawLine[j] === "\x1b" && rawLine[j + 1] === "\\") {
-            j++;
-            break;
-          }
-          j++;
-        }
-        i = j;
-        continue;
-      }
-      if (i + 1 < rawLine.length) i++;
-      continue;
-    }
-
-    if (i >= rightBorderIdx) {
-      continue;
-    }
-
+  const collector = createStyledTextCollector(state);
+  walkAnsiLine(rawLine, state, (ch, i) => {
+    if (i >= rightBorderIdx) return;
     if (!seenLeftBorder) {
-      if (ch === "│" || ch === "┃") {
-        seenLeftBorder = true;
-      }
-      continue;
+      if (ch === "│" || ch === "┃") seenLeftBorder = true;
+      return;
     }
-
     if (!seenGlyph) {
-      if (ch === glyph) {
-        seenGlyph = true;
-      }
-      continue;
+      if (ch === glyph) seenGlyph = true;
+      return;
     }
-
-    plainRest += ch;
-    if (!state.dim && !state.mutedGray) {
-      nonDimRest += ch;
-    } else if (!/\s/.test(ch)) {
-      hadDimChars = true;
-    }
-  }
-
-  return { plain: plainRest.trimEnd(), nonDim: nonDimRest.trimEnd(), hadDimChars };
+    collector.push(ch);
+  });
+  return collector.result();
 }
 
 function parseBoxContinuationLineAnsi(
@@ -436,80 +430,37 @@ function parseBoxContinuationLineAnsi(
   if (!stripOuterBoxSides) {
     return parseAnsiStyledLine(rawLine, state);
   }
-  let rightBorderIdx = rawLine.length;
-  for (let k = rawLine.length - 1; k >= 0; k--) {
-    const ch = rawLine[k]!;
-    if (ch === "│" || ch === "┃") {
-      rightBorderIdx = k;
-      break;
-    }
-  }
+  const rightBorderIdx = findRightBorderIndex(rawLine);
   let seenLeftBorder = false;
-  let plain = "";
-  let nonDim = "";
-  let hadDimChars = false;
-  for (let i = 0; i < rawLine.length; i++) {
-    const ch = rawLine[i]!;
-    if (ch === "\x1b") {
-      const next = rawLine[i + 1];
-      if (next === "[") {
-        let j = i + 2;
-        while (j < rawLine.length) {
-          const code = rawLine.charCodeAt(j);
-          if (code >= 0x40 && code <= 0x7e) break;
-          j++;
-        }
-        if (j < rawLine.length && rawLine[j] === "m") {
-          const paramStr = rawLine.slice(i + 2, j);
-          const codes =
-            paramStr.length === 0
-              ? [0]
-              : paramStr.split(";").map((part) => (part === "" ? 0 : Number.parseInt(part, 10)));
-          if (codes.every((n) => Number.isFinite(n))) {
-            applySgrCodes(codes, state);
-          }
-        }
-        i = j;
-        continue;
-      }
-      if (next === "]") {
-        let j = i + 2;
-        while (j < rawLine.length) {
-          if (rawLine[j] === "\x07") break;
-          if (rawLine[j] === "\x1b" && rawLine[j + 1] === "\\") {
-            j++;
-            break;
-          }
-          j++;
-        }
-        i = j;
-        continue;
-      }
-      if (i + 1 < rawLine.length) i++;
-      continue;
-    }
-    if (i >= rightBorderIdx) continue;
+  const collector = createStyledTextCollector(state);
+  walkAnsiLine(rawLine, state, (ch, i) => {
+    if (i >= rightBorderIdx) return;
     if (!seenLeftBorder) {
       if (ch === "│" || ch === "┃") seenLeftBorder = true;
-      continue;
+      return;
     }
-    plain += ch;
-    if (!state.dim && !state.mutedGray) nonDim += ch;
-    else if (!/\s/.test(ch)) hadDimChars = true;
-  }
-  return { plain: plain.trimEnd(), nonDim: nonDim.trimEnd(), hadDimChars };
+    collector.push(ch);
+  });
+  return collector.result();
 }
 
 // ---------------------------------------------------------------------------
 // Line normalization & box extraction helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * A terminal shows at most one cursor cell, so strip at most ONE trailing block glyph: runs of
+ * real `█▌` characters in user text (progress bars, drawings) must survive.
+ */
 function stripLineCursors(text: string): string {
-  return text.replace(TRAILING_BLOCK_CURSOR_RE, "").trimEnd();
+  return text.trimEnd().replace(TRAILING_BLOCK_CURSOR_RE, "").trimEnd();
 }
 
+/** Strip a single block cursor glyph at the start of the prompt text, or else at its end (never both). */
 function stripPromptLineCursors(text: string): string {
-  return text.trimStart().replace(LEADING_BLOCK_CURSOR_RE, "").replace(TRAILING_BLOCK_CURSOR_RE, "").trim();
+  const trimmed = text.trim();
+  if (LEADING_BLOCK_CURSOR_RE.test(trimmed)) return trimmed.replace(LEADING_BLOCK_CURSOR_RE, "").trim();
+  return trimmed.replace(TRAILING_BLOCK_CURSOR_RE, "").trim();
 }
 
 function normalizeComparisonText(text: string): string {
@@ -720,12 +671,10 @@ function extractHighlightedSlashCommands(lines: readonly string[]): string[] {
       return [];
     }
     const cmds = [m[1]!.toLowerCase()];
-    if (m[2]) {
-      for (const rawAlias of m[2].split(/[,/;\s]+/)) {
-        const cleaned = rawAlias.trim().replace(/^\/+/, "");
-        if (/^[A-Za-z][A-Za-z0-9:_-]*$/.test(cleaned)) {
-          cmds.push(`/${cleaned.toLowerCase()}`);
-        }
+    if (m[2] && SLASH_ALIAS_LIST_RE.test(m[2])) {
+      for (const rawAlias of m[2].split(",")) {
+        const alias = rawAlias.trim().replace(/^\//, "").toLowerCase();
+        if (!SLASH_LABEL_WORDS.has(alias)) cmds.push(`/${alias}`);
       }
     }
     matched = cmds;
@@ -751,6 +700,7 @@ function detectCompletionOverlayBelow(
   let slashRows = 0;
   let fileRows = 0;
   let cursorRows = 0;
+  let candidateRows = 0;
   let hasHint = false;
 
   for (const line of nonEmpty) {
@@ -762,6 +712,7 @@ function detectCompletionOverlayBelow(
     if (footer.isExplicitFooter(trimmed)) continue;
     if (COMPLETION_CURSOR_ROW_RE.test(line)) {
       cursorRows++;
+      candidateRows++;
       if (SLASH_COMPLETION_ROW_RE.test(line)) {
         slashRows++;
       } else if (isFileOrMentionCandidateLine(line) || isClaudeFilePlusRow(line)) {
@@ -772,15 +723,29 @@ function detectCompletionOverlayBelow(
     if (footer.isStatusBar(trimmed)) continue;
     if (SLASH_COMPLETION_ROW_RE.test(line)) {
       slashRows++;
+      candidateRows++;
       continue;
     }
     if (isClaudeFilePlusRow(line) || isFileOrMentionCandidateLine(line)) {
       fileRows++;
+      candidateRows++;
       continue;
     }
     if (hasSlashTrigger && /^\/[A-Za-z0-9:_-]+/.test(trimmed)) {
       slashRows++;
+      candidateRows++;
     }
+  }
+
+  // With an EMPTY box there is no `/` or `@` trigger that could have opened a menu, so a lone `/word`,
+  // cursor or hint row (e.g. a wrapped Claude footer `/effort`) is not evidence of one. Require a
+  // multi-row candidate list that is highlighted, hinted, or several rows of one candidate kind.
+  // Boxes with text keep the per-trigger rules below (fail-closed).
+  if (
+    boxText.trim() === "" &&
+    !(candidateRows >= 2 && (hasHint || cursorRows >= 1 || slashRows >= 2 || fileRows >= 2))
+  ) {
+    return null;
   }
 
   if (fileRows > 0 && (hasAtTrigger || fileRows >= 2 || cursorRows > 0 || hasHint)) {
@@ -866,6 +831,16 @@ function detectCompletionOverlayAbove(
       fileRows++;
     }
     if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
+  }
+
+  // Above the box is normally assistant output, so with an empty box (no trigger) require a multi-row
+  // candidate list that is visibly a popup: highlighted, hinted, or framed in its own box. A plain list
+  // of commands or files in the transcript, or a stray `> quote` line, is not one.
+  if (
+    boxText.trim() === "" &&
+    !(slashRows + fileRows >= 2 && (hasHint || cursorRows >= 1 || insidePopupBox))
+  ) {
+    return null;
   }
 
   const slashOverlay = (): DetectedOverlay => {
