@@ -184,6 +184,7 @@ vi.mock("react", async () => {
         pendingEffects.push(idx);
       }
     },
+    useCallback: <T,>(fn: T) => fn,
   };
 });
 
@@ -229,7 +230,7 @@ interface FocusHarness {
   addEventListener: ReturnType<typeof vi.fn>;
   removeEventListener: ReturnType<typeof vi.fn>;
   setFocus(focused: boolean): void;
-  dispatch(type: "focus" | "blur"): void;
+  dispatch(type: string): void;
 }
 
 async function withFocusWindow(
@@ -332,13 +333,13 @@ describe("MuxChatViewer", () => {
 
     vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS);
     expect(mockMarkSeen).toHaveBeenCalledTimes(2);
-    expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId });
+    expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId, seq: 2 });
 
     // Backgrounding releases the lease and stops renewal.
     mockForeground = false;
     renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
     expect(mockMarkSeen).toHaveBeenCalledTimes(3);
-    expect(mockMarkSeen.mock.calls[2]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
+    expect(mockMarkSeen.mock.calls[2]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId, seq: 3 });
 
     vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
     expect(mockMarkSeen).toHaveBeenCalledTimes(3);
@@ -347,11 +348,11 @@ describe("MuxChatViewer", () => {
     mockForeground = true;
     renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
     expect(mockMarkSeen).toHaveBeenCalledTimes(4);
-    expect(mockMarkSeen.mock.calls[3]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId });
+    expect(mockMarkSeen.mock.calls[3]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId, seq: 4 });
 
     resetHookRuntime();
     expect(mockMarkSeen).toHaveBeenCalledTimes(5);
-    expect(mockMarkSeen.mock.calls[4]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
+    expect(mockMarkSeen.mock.calls[4]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId, seq: 5 });
   });
 
   it("does not call RPC or attach focus/blur listeners for archived mux chats, and tears down if archived while open", async () => {
@@ -381,7 +382,7 @@ describe("MuxChatViewer", () => {
       mockArchivedAt = "2026-12-02T00:00:00.000Z";
       renderComponent(MuxChatViewer, { agentId: "agent-live", workspaceId: "ws-1" });
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
-      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-live", viewing: false, viewerId });
+      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-live", viewing: false, viewerId, seq: 2 });
       expect(win.listeners.get("focus")?.size ?? 0).toBe(0);
       expect(win.listeners.get("blur")?.size ?? 0).toBe(0);
 
@@ -426,14 +427,14 @@ describe("MuxChatViewer", () => {
       renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
       expect(mockMarkSeen).toHaveBeenCalledTimes(1);
       const viewerId = mockMarkSeen.mock.calls[0]![0].viewerId as string;
-      expect(mockMarkSeen.mock.calls[0]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId });
+      expect(mockMarkSeen.mock.calls[0]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId, seq: 1 });
 
       // Window blurs (user switches apps) -> releases lease and stops renewing.
       win.setFocus(false);
       win.dispatch("blur");
       renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
-      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
+      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId, seq: 2 });
 
       vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
@@ -484,6 +485,96 @@ describe("MuxChatViewer", () => {
       resetHookRuntime();
       expect(viewedAgentIds().size).toBe(0);
     });
+  });
+});
+
+describe("MuxChatViewer attention (#86)", () => {
+  async function loadAttention() {
+    const modPath = "../client/chat-viewer.js";
+    return (await import(modPath)) as {
+      CHAT_VIEWER_RENEW_MS: number;
+      CHAT_VIEWER_IDLE_MS: number;
+      CHAT_VIEWER_ATTENTION_CHECK_MS: number;
+      MuxChatViewer: (props: Record<string, unknown>) => unknown;
+    };
+  }
+  const props = { agentId: "agent-1", workspaceId: "ws-1" };
+
+  it("releases the lease once the focused window gets no input for the idle timeout, and re-acquires on input", async () => {
+    await withFocusWindow(true, async (win) => {
+      const { CHAT_VIEWER_RENEW_MS, CHAT_VIEWER_IDLE_MS, CHAT_VIEWER_ATTENTION_CHECK_MS, MuxChatViewer } = await loadAttention();
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(win.addEventListener).toHaveBeenCalledWith("pointermove", expect.any(Function), { capture: true, passive: true });
+
+      // Input before the timeout restarts the idle clock.
+      vi.advanceTimersByTime(CHAT_VIEWER_IDLE_MS - CHAT_VIEWER_ATTENTION_CHECK_MS);
+      win.dispatch("keydown");
+      vi.advanceTimersByTime(CHAT_VIEWER_ATTENTION_CHECK_MS * 2);
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen.mock.calls.every(([input]) => input.viewing === true)).toBe(true);
+
+      // No input for the whole timeout: the next check releases the lease and renewals stop.
+      vi.advanceTimersByTime(CHAT_VIEWER_IDLE_MS);
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ agentId: "agent-1", viewing: false });
+      const released = mockMarkSeen.mock.calls.length;
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(released);
+
+      // Any input counts as viewing again, with a newer seq.
+      win.dispatch("pointermove");
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(released + 1);
+      expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ agentId: "agent-1", viewing: true, seq: released + 1 });
+
+      resetHookRuntime();
+      for (const type of ["focus", "blur", "keydown", "pointerdown", "pointermove", "wheel", "touchstart"]) {
+        expect(win.listeners.get(type)?.size ?? 0).toBe(0);
+      }
+    });
+  });
+
+  it("keeps the lease when focus moves into an embedded frame, and drops it when the app is left from inside the frame", async () => {
+    await withFocusWindow(true, async (win) => {
+      const { CHAT_VIEWER_ATTENTION_CHECK_MS, MuxChatViewer } = await loadAttention();
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+
+      // Focus moves into an iframe / <webview>: the window blurs but the document still has focus.
+      win.dispatch("blur");
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+
+      // The user switches apps from inside the frame: no blur reaches the window, the periodic check notices.
+      win.setFocus(false);
+      vi.advanceTimersByTime(CHAT_VIEWER_ATTENTION_CHECK_MS);
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toMatchObject({ agentId: "agent-1", viewing: false, seq: 2 });
+    });
+  });
+});
+
+describe("useMarkPaneSeen", () => {
+  it("cancels an in-flight overview fetch before the optimistic update (#86)", async () => {
+    // Computed specifier: keep react-native ambient types out of server tsconfig.json.
+    const basePath = "../client/ui/base-hooks.js";
+    type Mark = (input: { terminalId?: string; agentId?: string }) => void;
+    const { useMarkPaneSeen } = (await import(basePath)) as { useMarkPaneSeen: () => Mark };
+    const holder: { mark?: Mark } = {};
+    renderComponent(() => {
+      holder.mark = useMarkPaneSeen();
+      return null;
+    }, {});
+    mockOverviewCache = { workspaces: [{ tabs: [{ agents: [makeAgent("hc:t1", { finishedUnseen: true })] }] }] };
+
+    holder.mark!({ terminalId: "hc:t1" });
+    expect(mockCancelQueries).toHaveBeenCalledWith({ queryKey: OVERVIEW_QUERY_KEY });
+    expect(mockCancelQueries.mock.invocationCallOrder[0]!).toBeLessThan(mockSetQueryData.mock.invocationCallOrder[0]!);
+    const cache = mockOverviewCache as { workspaces: { tabs: { agents: OverviewAgent[] }[] }[] };
+    expect(cache.workspaces[0]!.tabs[0]!.agents[0]!.finishedUnseen).toBe(false);
+    expect(mockMarkSeen).toHaveBeenCalledWith({ terminalId: "hc:t1" });
   });
 });
 

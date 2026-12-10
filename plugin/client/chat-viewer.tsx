@@ -6,14 +6,29 @@ import { markAgentViewed } from "./viewed-agents.js";
 
 /** Renew active-viewer leases well before the server's 45 s TTL expires. */
 export const CHAT_VIEWER_RENEW_MS = 20_000;
+/**
+ * No keyboard, pointer, wheel or touch input in the focused desktop/web window for this long: the open chat stops
+ * counting as viewed (a window left focused while the user stepped away). Any input counts as viewing again.
+ */
+export const CHAT_VIEWER_IDLE_MS = 5 * 60_000;
+/**
+ * How often window focus and idleness are re-checked. Needed for focus too: once focus is inside an embedded frame
+ * (an iframe or Electron `<webview>`), leaving the app sends this window no further `blur`.
+ */
+export const CHAT_VIEWER_ATTENTION_CHECK_MS = 10_000;
+
+/** Input that shows someone is at the window. Listened to in the capture phase, so a handler stopping it can't hide it. */
+const ACTIVITY_EVENTS = ["keydown", "pointerdown", "pointermove", "wheel", "touchstart"] as const;
+type AttentionEvent = "focus" | "blur" | (typeof ACTIVITY_EVENTS)[number];
+const ACTIVITY_LISTENER_OPTIONS = { capture: true, passive: true } as const;
 
 interface FocusDocument {
   hasFocus?(): boolean;
 }
 
 interface FocusWindow {
-  addEventListener?(type: "focus" | "blur", listener: () => void): void;
-  removeEventListener?(type: "focus" | "blur", listener: () => void): void;
+  addEventListener?(type: AttentionEvent, listener: () => void, options?: { capture?: boolean; passive?: boolean }): void;
+  removeEventListener?(type: AttentionEvent, listener: () => void, options?: { capture?: boolean; passive?: boolean }): void;
 }
 
 function getFocusDocument(): FocusDocument | undefined {
@@ -27,29 +42,63 @@ function getFocusWindow(): FocusWindow | undefined {
 /**
  * True when the desktop/web window has OS focus, or on platforms without `document.hasFocus()`
  * (React Native mobile, where `useAppForeground()` already tracks active/inactive/background).
+ * `hasFocus()` stays true while focus is inside a frame embedded in the window.
  */
 export function isWindowFocused(doc: FocusDocument | undefined = getFocusDocument()): boolean {
   return typeof doc?.hasFocus === "function" ? Boolean(doc.hasFocus()) : true;
 }
 
-/** Tracks desktop/web window focus so an unfocused desktop window does not hold an active-viewer lease. */
-function useWindowFocused(): boolean {
-  const [focused, setFocused] = useState(() => isWindowFocused());
+/**
+ * Whether someone is attending the desktop/web window: it has focus (embedded frames included) and got input within
+ * {@link CHAT_VIEWER_IDLE_MS}. Always true on platforms without window events (React Native), where
+ * `useAppForeground()` and the OS screen lock cover the same ground.
+ */
+function useWindowAttended(): boolean {
+  const [attended, setAttended] = useState(() => isWindowFocused());
   useEffect(() => {
     const win = getFocusWindow();
     const doc = getFocusDocument();
     if (!win?.addEventListener && typeof doc?.hasFocus !== "function") return;
-    const onFocus = () => setFocused(true);
-    const onBlur = () => setFocused(false);
-    setFocused(isWindowFocused(doc));
+    let focused = isWindowFocused(doc);
+    let idle = false;
+    let lastInputAt = Date.now();
+    const publish = () => setAttended(focused && !idle);
+    const onFocus = () => {
+      focused = true;
+      idle = false;
+      lastInputAt = Date.now();
+      publish();
+    };
+    // Focus moving into an embedded frame (a plugin HTML frame or Mermaid diagram in the chat, a desktop browser tab)
+    // blurs the window too, while the document keeps focus: ask the document instead of assuming the app was left.
+    const onBlur = () => {
+      focused = isWindowFocused(doc);
+      publish();
+    };
+    const onInput = () => {
+      lastInputAt = Date.now();
+      if (!idle) return;
+      idle = false;
+      publish();
+    };
+    const recheck = () => {
+      focused = isWindowFocused(doc);
+      idle = Date.now() - lastInputAt >= CHAT_VIEWER_IDLE_MS;
+      publish();
+    };
+    publish();
     win?.addEventListener?.("focus", onFocus);
     win?.addEventListener?.("blur", onBlur);
+    for (const type of ACTIVITY_EVENTS) win?.addEventListener?.(type, onInput, ACTIVITY_LISTENER_OPTIONS);
+    const timer = setInterval(recheck, CHAT_VIEWER_ATTENTION_CHECK_MS);
     return () => {
+      clearInterval(timer);
       win?.removeEventListener?.("focus", onFocus);
       win?.removeEventListener?.("blur", onBlur);
+      for (const type of ACTIVITY_EVENTS) win?.removeEventListener?.(type, onInput, ACTIVITY_LISTENER_OPTIONS);
     };
   }, []);
-  return focused;
+  return attended;
 }
 
 let nextViewerSeq = 0;
@@ -75,12 +124,14 @@ const selectIsLiveMuxAgent = (agent: { provider: string; archivedAt?: string | n
  */
 function MuxChatViewerActive({ agentId }: { agentId: string }) {
   const foreground = useAppForeground();
-  const focused = useWindowFocused();
+  const attended = useWindowAttended();
   const markSeen = useRpc(muxPaneSeenRpc);
   const viewerIdRef = useRef<string | null>(null);
   if (viewerIdRef.current === null) viewerIdRef.current = createViewerId();
+  /** Numbers this viewer's messages so the daemon applies them in order (an acquire and a release can overtake). */
+  const seqRef = useRef(0);
 
-  const active = foreground && focused;
+  const active = foreground && attended;
 
   useEffect(() => {
     if (!active) return;
@@ -89,8 +140,9 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
     const releaseViewed = markAgentViewed(agentId);
     const viewerId = viewerIdRef.current!;
     const send = (viewing: boolean) => {
+      seqRef.current += 1;
       try {
-        void Promise.resolve(markSeen({ agentId, viewing, viewerId })).catch(() => undefined);
+        void Promise.resolve(markSeen({ agentId, viewing, viewerId, seq: seqRef.current })).catch(() => undefined);
       } catch {
         // Older daemons without `mux.pane.seen`: ignore cleanly.
       }
@@ -109,10 +161,10 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
 
 /**
  * Invisible composer pill item mounted on visible agent tabs (Paseo >= 0.20).
- * For unarchived `mux-*` chats while the app is in the foreground and the window is focused,
+ * For unarchived `mux-*` chats while the app is in the foreground and the window is focused and not idle,
  * hides `finishedUnseen` for the chat in this client's overview (see `viewed-agents.ts`) and maintains a server-side
  * active-viewer lease so completions while the user is already viewing the chat are not marked
- * unseen. Releases the lease on unmount, blur, or when the app moves to the background.
+ * unseen. Releases the lease on unmount, blur, idle, or when the app moves to the background.
  */
 export function MuxChatViewer({ agentId }: PluginComposerPillItemProps) {
   const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
