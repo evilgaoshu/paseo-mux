@@ -114,12 +114,15 @@ vi.mock("@tanstack/react-query", () => ({
 const mockCopyText = vi.fn();
 const mockOpenAgent = { link: { isPending: false, error: null as unknown }, open: vi.fn() };
 const useOpenAgentSpy = vi.fn((..._args: unknown[]) => mockOpenAgent);
+let mockOpenAgentInFlight = false;
+const useOpenAgentInFlightSpy = vi.fn((_terminalId: string) => mockOpenAgentInFlight);
 
 vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
   useMarkPaneSeen: () => vi.fn(),
   useOpenAgent: (...args: unknown[]) => useOpenAgentSpy(...args),
+  useOpenAgentInFlight: (terminalId: string) => useOpenAgentInFlightSpy(terminalId),
   useOpenTerminal: () => ({ isPending: false, error: null, mutate: vi.fn() }),
 }));
 
@@ -261,6 +264,7 @@ beforeEach(() => {
   mockArchiveMutation = { isPending: false, error: null, mutate: vi.fn() };
   mockOpenAgent.link.isPending = false;
   mockOpenAgent.link.error = null;
+  mockOpenAgentInFlight = false;
   mockIsMutatingImpl = () => 0;
 });
 
@@ -338,6 +342,33 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     );
     (readyButtons.find((b) => b.props?.label === "Restart")!.props!.onPress as () => void)();
     expect(mockRestartMutation.mutate).toHaveBeenCalledOnce();
+  });
+});
+
+describe("PaneSheet open-chat re-entry guard and error surface", () => {
+  const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+
+  it("shows Opening… and disables the actions while an attach for this pane runs in another instance", async () => {
+    const item = flatItem(piAgent("hc:t7"));
+    const idleTree = await renderPaneSheet({ item, navigation });
+    expect(useOpenAgentInFlightSpy).toHaveBeenCalledWith("hc:t7");
+    const idleOpen = collectElements(idleTree, (el) => el.type === Button && el.props?.kind === "primary")[0];
+    expect(idleOpen?.props).toMatchObject({ label: "Attach a chat", disabled: false });
+
+    // Reopened sheet: this instance's link.isPending is false, but the row (or the closed sheet) is still attaching.
+    resetHooks();
+    mockOpenAgentInFlight = true;
+    const reopenedTree = await renderPaneSheet({ item, navigation });
+    const opening = collectElements(reopenedTree, (el) => el.type === Button && el.props?.kind === "primary")[0];
+    expect(opening?.props).toMatchObject({ label: "Opening…", disabled: true });
+    const restartBtn = collectElements(reopenedTree, (el) => el.type === Button && el.props?.label === "Restart agent")[0];
+    expect(restartBtn?.props?.disabled).toBe(true);
+  });
+
+  it("leaves a failed open to useOpenAgent's toast instead of repeating it inline", async () => {
+    mockOpenAgent.link.error = new Error("attach failed");
+    const tree = await renderPaneSheet({ item: flatItem(piAgent("hc:t8")), navigation });
+    expect(collectElements(tree, (el) => el.type === ErrorText && el.props?.error != null)).toEqual([]);
   });
 });
 

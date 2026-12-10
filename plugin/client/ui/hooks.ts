@@ -1123,11 +1123,45 @@ function resolveCrossHostBindPlan(
   };
 }
 
-function openRemoteAgentSafely(navigation: Navigation, agentId: string, serverId: string): void {
+type Toast = ReturnType<typeof useToast>;
+
+/**
+ * Prefix key of every `useOpenAgent` bind. The pane's terminal id lives in the mutation's variables, so any instance
+ * (its row, its sheet, or the sheet reopened) can see an attach already in flight for the same pane.
+ */
+export const OPEN_AGENT_MUTATION_KEY = ["mux", "open-agent"] as const;
+
+/** Toast after a cross-host attach: the remote daemon replays the history only after its fallback delay (see NOOP_READY). */
+export const CROSS_HOST_HISTORY_HINT = "Chat attached on the other host. Its history can take a few seconds to appear.";
+
+/** True when `variables` are those of an open-agent mutation for the pane `terminalId`. */
+export function isOpenAgentVariablesFor(variables: unknown, terminalId: string): boolean {
+  if (typeof variables !== "object" || variables === null) return false;
+  const agent = (variables as { agent?: unknown }).agent;
+  return typeof agent === "object" && agent !== null && (agent as { terminalId?: unknown }).terminalId === terminalId;
+}
+
+function openAgentMutationFilters(terminalId: string) {
+  return {
+    mutationKey: OPEN_AGENT_MUTATION_KEY,
+    predicate: (mutation: { state: { variables?: unknown } }) => isOpenAgentVariablesFor(mutation.state.variables, terminalId),
+  };
+}
+
+/** True while any `useOpenAgent` instance is attaching a chat to the pane `terminalId`. */
+export function useOpenAgentInFlight(terminalId: string): boolean {
+  // Read lazily: tests that mock `@tanstack/react-query` without `useIsMutating` still load this module.
+  return reactQuery.useIsMutating(openAgentMutationFilters(terminalId)) > 0;
+}
+
+/** Opens a chat on another host; says so in a toast (and returns false) when the host shell declines the switch. */
+function openRemoteAgentSafely(navigation: Navigation, agentId: string, serverId: string, toast: Toast): boolean {
   try {
     navigation?.openAgent({ agentId, serverId });
-  } catch {
-    // Best-effort cross-host navigation if the host shell declines cross-host switching.
+    return true;
+  } catch (error) {
+    toast.error(`Couldn't open the chat on the other host: ${errorMessage(error)}`);
+    return false;
   }
 }
 
@@ -1144,7 +1178,10 @@ export function useOpenAgent(
   const paseo = usePaseo();
   const ready = useRpc(muxChatReadyRpc);
   const markPaneSeen = useMarkPaneSeen();
+  const queryClient = useQueryClient();
+  const toast = useToast();
   const link = useMutation({
+    mutationKey: OPEN_AGENT_MUTATION_KEY,
     mutationFn: async ({
       agent,
       label,
@@ -1186,24 +1223,30 @@ export function useOpenAgent(
         // The "finished, unseen" state of a remote pane lives in this daemon (keyed by its `hc:<machine>/<addr>` id).
         markPaneSeen({ terminalId: agent.terminalId });
         onChanged();
-        openRemoteAgentSafely(navigation, agentId, plan.serverId);
+        if (openRemoteAgentSafely(navigation, agentId, plan.serverId, toast)) {
+          toast.show(CROSS_HOST_HISTORY_HINT, { variant: "info" });
+        }
         return;
       }
       markPaneSeen({ terminalId: agent.terminalId });
       onChanged();
       navigation?.openAgent({ agentId });
     },
+    // Options-level, so it still shows if the row or sheet that started the attach unmounted meanwhile.
+    onError: (error) => toast.error(`Couldn't open a chat: ${errorMessage(error)}`),
   });
   const { mutate, isPending } = link;
   const open = useCallback(
     (agent: OverviewAgent, label: string) => {
+      // `isPending` lags a render behind a double tap and is per instance; the mutation cache is neither.
+      const inFlight = () => isPending || queryClient.isMutating(openAgentMutationFilters(agent.terminalId)) > 0;
       const crossHost = resolveCrossHostAction(agent, navigation, remoteHosts);
       if (crossHost) {
         const { actions, target } = crossHost;
         if (actions.openAgent === "open") {
           if (actions.serverId && actions.remoteAgentId) {
             markPaneSeen({ terminalId: agent.terminalId });
-            openRemoteAgentSafely(navigation, actions.remoteAgentId, actions.serverId);
+            openRemoteAgentSafely(navigation, actions.remoteAgentId, actions.serverId, toast);
             return;
           }
           if (agent.paseoAgentId) {
@@ -1214,7 +1257,7 @@ export function useOpenAgent(
         }
         if (actions.openAgent === "bind" && actions.serverId) {
           const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
-          if (!localTerminalId || isPending) return;
+          if (!localTerminalId || inFlight()) return;
           const localPaneId = localTerminalIdOnRemote(agent.paneId) ?? localTerminalId;
           mutate({
             agent,
@@ -1233,11 +1276,11 @@ export function useOpenAgent(
       if (agent.paseoAgentId) {
         markPaneSeen({ terminalId: agent.terminalId });
         navigation?.openAgent({ agentId: agent.paseoAgentId });
-      } else if (!isPending && remoteHostOf(agent.terminalId) === null) {
+      } else if (!inFlight() && remoteHostOf(agent.terminalId) === null) {
         mutate({ agent, label });
       }
     },
-    [navigation, remoteHosts, isPending, mutate, markPaneSeen],
+    [navigation, remoteHosts, isPending, mutate, markPaneSeen, queryClient, toast],
   );
   return { link, open };
 }
