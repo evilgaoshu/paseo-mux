@@ -191,6 +191,9 @@ export function useMarkPaneSeen() {
   return useCallback(
     (input: { terminalId?: string; agentId?: string }) => {
       if (!input.terminalId && !input.agentId) return;
+      // An overview fetch already in flight was computed before the daemon saw this; landing after the optimistic
+      // write it would bring the dot back until the next refresh. Cancel it (synchronously) first.
+      void queryClient.cancelQueries({ queryKey: OVERVIEW_QUERY_KEY }).catch(() => undefined);
       queryClient.setQueryData<OverviewCache | undefined>(OVERVIEW_QUERY_KEY, (prev) =>
         clearFinishedUnseenInOverview(prev, input),
       );
