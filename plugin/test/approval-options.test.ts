@@ -441,13 +441,15 @@ describe("scope classification against real harness labels", () => {
       "  2. Yes, and auto-accept edits",
       "❯ 3. Yes, and manually approve edits",
       "  4. Yes, and bypass permissions",
-      "  5. No, keep planning",
+      "  5. Yes, and switch to auto mode · auto mode handles these prompts for you",
+      "  6. No, keep planning",
     ]);
     expect(claude.options.map((o) => [o.label, o.scope])).toEqual([
       ["Yes, clear context and auto-accept edits (shift+tab)", "persistent"],
       ["Yes, and auto-accept edits", "persistent"],
       ["Yes, and manually approve edits", "once"],
       ["Yes, and bypass permissions", "persistent"],
+      ["Yes, and switch to auto mode · auto mode handles these prompts for you", "persistent"],
       ["No, keep planning", "deny"],
     ]);
 
