@@ -2,7 +2,11 @@ import { execFile } from "node:child_process";
 import { access, constants, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import { raceAbort as raceAbortWith } from "../backend/async.js";
 import { BackendError } from "../backend/types.js";
+
+/** Re-exported for the snapshot store; the implementation lives in `backend/async.ts`. */
+export { mapConcurrent } from "../backend/async.js";
 
 export const DEFAULT_REX_TIMEOUT_MS = 5000;
 export const REMOTE_REX_TIMEOUT_MS = 15_000;
@@ -153,20 +157,6 @@ export async function defaultReadProcArgv(pid: number): Promise<string[] | null>
   }
 }
 
-export function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    timer.unref?.();
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}
-
 export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => void, baseEnv: NodeJS.ProcessEnv): RexExecFn {
   return async (args, options) => {
     if (options?.signal?.aborted) {
@@ -215,36 +205,7 @@ export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => vo
   };
 }
 
-export async function mapConcurrent<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  const workerCount = Math.max(1, Math.min(limit, items.length));
-  let nextIdx = 0;
-  const worker = async () => {
-    while (nextIdx < items.length) {
-      const i = nextIdx++;
-      results[i] = await fn(items[i]!, i);
-    }
-  };
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return results;
-}
-
+/** The shared `raceAbort` with Rex's abort message. */
 export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new BackendError("aborted", "rex request aborted"));
-  let onAbort: (() => void) | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_resolve, reject) => {
-      onAbort = () => reject(new BackendError("aborted", "rex request aborted"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    }),
-  ]).finally(() => {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  });
+  return raceAbortWith(promise, signal, "rex request aborted");
 }

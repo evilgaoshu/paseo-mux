@@ -1,3 +1,4 @@
+import { sleep } from "../backend/async.js";
 import { isTmuxBackendId } from "../backend/composite.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import type { BackendRequestFn } from "../backend/pane-backend.js";
@@ -35,20 +36,6 @@ export interface TuiPromptOptions {
   readonly nativeKind: string;
   /** Settle delay between pasting text and re-reading the visible screen before Enter on tmux (default 120ms). */
   readonly defaultSettleMs?: number;
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    timer.unref?.();
-    signal.addEventListener("abort", done, { once: true });
-  });
 }
 
 async function readVisibleScreen(
@@ -241,7 +228,7 @@ export function createTuiPromptSupport(
         }
 
         const settleMs = ctx.promptSettleMs ?? defaultSettleMs;
-        await sleepAbortable(settleMs, ctx.signal);
+        await sleep(settleMs, ctx.signal);
         if (ctx.signal.aborted) {
           return {
             type: "written_not_submitted",

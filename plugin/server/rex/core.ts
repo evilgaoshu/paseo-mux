@@ -1,5 +1,6 @@
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
+import { DisposeScope as RexDisposeScope } from "../backend/dispose-scope.js";
 import { BackendError } from "../backend/types.js";
 import type { AgentStatus } from "../backend/protocol.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
@@ -195,25 +196,8 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
   };
 }
 
-/** The client's dispose flag and abort signal; every request signal is combined with it. */
-export class RexDisposeScope {
-  disposed = false;
-  private readonly disposeController = new AbortController();
-
-  /** The dispose signal alone, for shared fetches that no single caller may cancel. */
-  get signal(): AbortSignal {
-    return this.disposeController.signal;
-  }
-
-  effectiveSignal(signal?: AbortSignal): AbortSignal {
-    return signal ? AbortSignal.any([signal, this.disposeController.signal]) : this.disposeController.signal;
-  }
-
-  dispose(reason: unknown): void {
-    this.disposed = true;
-    this.disposeController.abort(reason);
-  }
-}
+/** The client's dispose flag and abort signal (the shared backend `DisposeScope`). */
+export { RexDisposeScope };
 
 /** Per-block bookkeeping: custom names, revisions, status sequence counters and pending launches. */
 export class RexBlockRegistry {
