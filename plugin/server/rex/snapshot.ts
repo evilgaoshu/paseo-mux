@@ -71,7 +71,6 @@ export class RexHostSnapshots {
         now: () => Date.now(),
         raceAbort,
         canStore: () => !this.scope.disposed,
-        negativeAgeIsFresh: true,
       });
       this.hosts.set(key, cache);
     }
@@ -225,7 +224,8 @@ export class RexHostSnapshots {
     const cache = this.hostCache(host);
     // A remote fetch never rejects: a failure resolves to the stale snapshot (until MAX_REMOTE_STALE_FAILURES) or an
     // empty one. The cache stores whichever it resolves to, unless the host was written to (or the client disposed)
-    // since the fetch started.
+    // since the fetch started, or a fetch that started later has stored already: the fallback re-stamps `fetchedAt`,
+    // but the cache orders stores by start order, so it can never replace a newer snapshot.
     return cache.join(() => {
       const generation = cache.generation;
       const current = () => !this.scope.disposed && cache.generation === generation;
@@ -359,8 +359,10 @@ export class RexHostSnapshots {
     if (effective.aborted) {
       throw new BackendError("aborted", "rex request aborted");
     }
-    if (this.cachedRemoteHosts && this.config.hostListCacheTtlMs > 0 && Date.now() - this.cachedRemoteHosts.fetchedAt < this.config.hostListCacheTtlMs) {
-      return this.cachedRemoteHosts.hosts;
+    if (this.cachedRemoteHosts && this.config.hostListCacheTtlMs > 0) {
+      // A negative age (the clock stepped back) is stale, like the host snapshots.
+      const age = Date.now() - this.cachedRemoteHosts.fetchedAt;
+      if (age >= 0 && age < this.config.hostListCacheTtlMs) return this.cachedRemoteHosts.hosts;
     }
     let promise = this.remoteHostsInFlight;
     if (!promise) {

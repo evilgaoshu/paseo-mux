@@ -8,11 +8,6 @@ export interface SnapshotCacheOptions {
   raceAbort: SnapshotRaceAbort;
   /** Extra guard checked before a finished fetch is stored (rex: the client is not disposed). */
   canStore?: () => boolean;
-  /**
-   * Whether a snapshot with a negative age (the clock stepped back past `fetchedAt`) still counts as fresh.
-   * tmux and herdr-core treat it as stale; rex has always treated it as fresh.
-   */
-  negativeAgeIsFresh?: boolean;
 }
 
 /**
@@ -23,12 +18,21 @@ export interface SnapshotCacheOptions {
  * - Errors are never cached: a failed shared fetch rejects every caller waiting on it and frees the slot.
  * - `invalidate()` bumps a generation, drops the cached value and forgets the in-flight fetch, so callers arriving after
  *   a write never join a fetch that started before it and that fetch can never store its pre-write result.
+ * - Stores are ordered by when a fetch *started*, not when it finished: each fetch takes a sequence number as it starts
+ *   and only stores if no fetch that started later has stored already, so an older shared fetch that finishes after a
+ *   newer `start` or `bypass` fetch cannot roll the cache back. `fetchedAt` is not used for ordering: it is stamped when
+ *   a fetch finishes (rex's remote fallback even re-stamps an old snapshot), and the wall clock behind it can step.
+ * - Freshness is `0 <= now() - fetchedAt < ttlMs`. A negative age (the clock stepped back past `fetchedAt`) is stale,
+ *   so a backward clock step costs one refetch instead of keeping a snapshot fresh until the clock catches up.
  */
 export class SnapshotCache<T extends { readonly fetchedAt: number }> {
   private readonly options: SnapshotCacheOptions;
   private value: T | null = null;
   private inFlight: Promise<T> | null = null;
   private gen = 0;
+  /** Sequence number of the last fetch started, and of the fetch whose result is stored (0: none). */
+  private startedSeq = 0;
+  private storedSeq = 0;
 
   constructor(options: SnapshotCacheOptions) {
     this.options = options;
@@ -46,10 +50,10 @@ export class SnapshotCache<T extends { readonly fetchedAt: number }> {
 
   /** The stored snapshot if it is still within the TTL. */
   fresh(): T | null {
-    const { ttlMs, now, negativeAgeIsFresh } = this.options;
+    const { ttlMs, now } = this.options;
     if (ttlMs <= 0 || !this.value) return null;
     const age = now() - this.value.fetchedAt;
-    return (age >= 0 || negativeAgeIsFresh === true) && age < ttlMs ? this.value : null;
+    return age >= 0 && age < ttlMs ? this.value : null;
   }
 
   /** Whether a shared fetch is currently running. */
@@ -77,13 +81,13 @@ export class SnapshotCache<T extends { readonly fetchedAt: number }> {
 
   /**
    * Start a new shared fetch even if one is running, and publish it as the one later callers join. The fetch it
-   * replaces still finishes (and may still store, if no invalidation happened since it started).
+   * replaces still finishes, but its result is no longer stored once this newer one has stored.
    */
   start(fetch: () => Promise<T>): Promise<T> {
-    const generation = this.gen;
+    const ticket = this.ticket();
     const created: Promise<T> = fetch()
       .then((snap) => {
-        this.store(snap, generation);
+        this.store(snap, ticket);
         return snap;
       })
       .finally(() => {
@@ -96,18 +100,35 @@ export class SnapshotCache<T extends { readonly fetchedAt: number }> {
 
   /**
    * A caller-owned fetch outside the single flight (a forced live read with the caller's own signal): neither joins
-   * nor publishes an in-flight fetch, and stores its result unless the caller aborted or the generation moved on.
+   * nor publishes an in-flight fetch, and stores its result unless the caller aborted, the generation moved on, or a
+   * fetch that started later has stored already.
    */
   async bypass(fetch: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-    const generation = this.gen;
+    const ticket = this.ticket();
     const snap = await fetch();
-    if (!signal?.aborted) this.store(snap, generation);
+    if (!signal?.aborted) this.store(snap, ticket);
     return snap;
   }
 
-  private store(snap: T, generation: number): void {
-    if (this.options.ttlMs > 0 && this.gen === generation && (this.options.canStore?.() ?? true)) {
+  /** Taken synchronously as a fetch starts: the generation it belongs to and its place in start order. */
+  private ticket(): FetchTicket {
+    return { generation: this.gen, seq: ++this.startedSeq };
+  }
+
+  private store(snap: T, ticket: FetchTicket): void {
+    if (
+      this.options.ttlMs > 0 &&
+      this.gen === ticket.generation &&
+      ticket.seq > this.storedSeq &&
+      (this.options.canStore?.() ?? true)
+    ) {
       this.value = snap;
+      this.storedSeq = ticket.seq;
     }
   }
+}
+
+interface FetchTicket {
+  readonly generation: number;
+  readonly seq: number;
 }

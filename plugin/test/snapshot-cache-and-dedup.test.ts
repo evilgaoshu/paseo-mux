@@ -14,6 +14,7 @@ import {
   createHerdrCoreClient,
   DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
 } from "../server/herdr-core/client.js";
+import { createRexClient } from "../server/rex/client.js";
 import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { MuxHarnessSession } from "../server/session.js";
 import {
@@ -918,5 +919,234 @@ describe("Issue #22 Defect 1: TTY dedup rule and null-safe TTY validation compar
     reportedTty = "/dev/pts/9";
     const ov2 = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo }));
     expect(ov2.workspaces[0]!.tabs[0]!.agents[0]!.paseoAgentId).toBeNull();
+  });
+});
+
+describe("Snapshot cache store ordering and clock steps in every backend (#109 follow-up)", () => {
+  async function waitUntil(cond: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 2));
+    expect(cond()).toBe(true);
+  }
+
+  /** A gate per call while `gated` is set, so a test can finish concurrent fetches in any order. */
+  function gateQueue() {
+    const gates: Array<PromiseWithResolvers<void>> = [];
+    const state = { gated: true };
+    return {
+      gates,
+      state,
+      async pass(): Promise<void> {
+        if (!state.gated) return;
+        const gate = Promise.withResolvers<void>();
+        gates.push(gate);
+        await gate.promise;
+      },
+    };
+  }
+
+  function tmuxClient(now: () => number, title: () => string, pass: () => Promise<void>) {
+    const counts = { listPanes: 0 };
+    const client = createTmuxClient({
+      now,
+      hookStore: { stateDir: join(tmpdir(), "nonexistent-tmux-hooks"), home: tmpdir(), env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          counts.listPanes++;
+          const snapshotTitle = title();
+          await pass();
+          return {
+            stdout: [`%1`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `zsh`, snapshotTitle].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 100,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+      }),
+    });
+    return { client, counts };
+  }
+
+  async function herdrCoreClient(now: () => number, title: () => string, pass: () => Promise<void>) {
+    const { socketPath, calls } = await startFakeHcServer(async (method) => {
+      if (method === "terminal.list") {
+        const snapshotTitle = title();
+        await pass();
+        return {
+          terminals: [
+            {
+              address: "t1",
+              pid: 500,
+              cwd: "/work",
+              state: "live",
+              turn: 2,
+              title: snapshotTitle,
+              labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+              status: { app: "claude-code", state: "idle" },
+              foreground: { pid: 501, name: "claude", argv: ["claude"], cwd: "/work" },
+            },
+          ],
+        };
+      }
+      return {};
+    });
+    const client = createHerdrCoreClient({ socketPath, now, resolveTty: async () => "/dev/pts/11", home: tmpdir(), env: {} });
+    const terminalLists = () => calls.filter((c) => c.method === "terminal.list").length;
+    const agentTitle = async () => (await client.agentList()).agents.find((a) => a.pane_id === "hc:t1")?.title;
+    return { client, terminalLists, agentTitle };
+  }
+
+  function rexClient(label: () => string, pass: () => Promise<void>, includeRemoteHosts: boolean) {
+    const counts = { ls: 0, hosts: 0 };
+    const client = createRexClient({
+      home: tmpdir(),
+      env: {},
+      includeRemoteHosts,
+      localCacheTtlMs: 5_000,
+      remoteCacheTtlMs: 5_000,
+      hostListCacheTtlMs: 5_000,
+      execRex: async (args) => {
+        const command = args.filter((a) => !a.startsWith("--autostart"));
+        if (command[0] === "hosts") {
+          counts.hosts++;
+          return { stdout: JSON.stringify({ hosts: [] }), stderr: "" };
+        }
+        if (command[0] === "ls") {
+          counts.ls++;
+          const snapshotLabel = label();
+          await pass();
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-loc", label: snapshotLabel }] }), stderr: "" };
+        }
+        if (command[0] === "window") return { stdout: JSON.stringify({ windows: [] }), stderr: "" };
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    cleanups.push(() => client.dispose());
+    const workspaceLabel = async () => (await client.listWorkspaces()).workspaces[0]?.label;
+    return { client, counts, workspaceLabel };
+  }
+
+  it("tmux: an older shared capture that finishes after a newer forced capture does not overwrite it", async () => {
+    const q = gateQueue();
+    let title = "v1";
+    const { client, counts } = tmuxClient(() => 1_000, () => title, q.pass);
+
+    const older = client.listPanes(); // shared fetch
+    await waitUntil(() => q.gates.length === 1);
+    title = "v2";
+    const newer = client.agentList({}, "tmux:%1"); // forced (bypass) fetch, started later
+    await waitUntil(() => q.gates.length === 2);
+    q.gates[1]!.resolve();
+    await newer;
+    q.gates[0]!.resolve();
+    expect((await older).panes[0]?.label).toBe("v1"); // its own caller still gets its answer
+
+    q.state.gated = false;
+    title = "v3";
+    expect((await client.listPanes()).panes[0]?.label).toBe("v2");
+    expect(counts.listPanes).toBe(2);
+  });
+
+  it("herdr-core: an older shared snapshot that finishes after a newer forced one does not overwrite it", async () => {
+    const q = gateQueue();
+    let title = "Claude v1";
+    const { client, terminalLists, agentTitle } = await herdrCoreClient(() => 100_000, () => title, q.pass);
+
+    const older = client.agentList(); // shared fetch
+    await waitUntil(() => q.gates.length === 1);
+    title = "Claude v2";
+    const newer = client.agentList({}, "hc:t1"); // forced (bypass) fetch, started later
+    await waitUntil(() => q.gates.length === 2);
+    q.gates[1]!.resolve();
+    await newer;
+    q.gates[0]!.resolve();
+    expect((await older).agents[0]?.title).toBe("Claude v1");
+
+    q.state.gated = false;
+    title = "Claude v3";
+    expect(await agentTitle()).toBe("Claude v2");
+    expect(terminalLists()).toBe(2);
+  });
+
+  it("rex local: an older shared fetch that finishes after a newer live (start) fetch does not overwrite it", async () => {
+    const q = gateQueue();
+    let label = "v1";
+    const { client, counts, workspaceLabel } = rexClient(() => label, q.pass, false);
+    const snapshots = (client as unknown as { snapshots: { fetchLocalSnapshotLive(o: object): Promise<unknown> } }).snapshots;
+
+    const older = client.listWorkspaces(); // shared fetch
+    await waitUntil(() => q.gates.length === 1);
+    label = "v2";
+    const newer = snapshots.fetchLocalSnapshotLive({}); // the observer's live fetch, started later
+    await waitUntil(() => q.gates.length === 2);
+    q.gates[1]!.resolve();
+    await newer;
+    q.gates[0]!.resolve();
+    expect((await older).workspaces[0]?.label).toBe("v1");
+
+    q.state.gated = false;
+    label = "v3";
+    expect(await workspaceLabel()).toBe("v2");
+    expect(counts.ls).toBe(2);
+  });
+
+  it("tmux: a backward clock step makes the snapshot stale instead of fresh until the clock catches up", async () => {
+    let clock = 10_000;
+    let title = "v1";
+    const { client, counts } = tmuxClient(() => clock, () => title, async () => {});
+    expect((await client.listPanes()).panes[0]?.label).toBe("v1");
+    expect((await client.listPanes()).panes[0]?.label).toBe("v1");
+    expect(counts.listPanes).toBe(1);
+
+    title = "v2";
+    clock -= 3_600_000;
+    expect((await client.listPanes()).panes[0]?.label).toBe("v2");
+    expect(counts.listPanes).toBe(2);
+    // Stamped in the new clock frame, so it is cached normally again.
+    expect((await client.listPanes()).panes[0]?.label).toBe("v2");
+    expect(counts.listPanes).toBe(2);
+  });
+
+  it("herdr-core: a backward clock step makes the snapshot stale instead of fresh until the clock catches up", async () => {
+    let clock = 100_000;
+    let title = "Claude v1";
+    const { terminalLists, agentTitle } = await herdrCoreClient(() => clock, () => title, async () => {});
+    expect(await agentTitle()).toBe("Claude v1");
+    expect(await agentTitle()).toBe("Claude v1");
+    expect(terminalLists()).toBe(1);
+
+    title = "Claude v2";
+    clock -= 3_600_000;
+    expect(await agentTitle()).toBe("Claude v2");
+    expect(terminalLists()).toBe(2);
+    expect(await agentTitle()).toBe("Claude v2");
+    expect(terminalLists()).toBe(2);
+  });
+
+  it("rex: a backward clock step makes the host snapshot and the host list stale (rex used to keep them fresh)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      let label = "v1";
+      const { counts, workspaceLabel } = rexClient(() => label, async () => {}, true);
+      expect(await workspaceLabel()).toBe("v1");
+      expect(await workspaceLabel()).toBe("v1");
+      expect(counts).toEqual({ ls: 1, hosts: 1 });
+
+      label = "v2";
+      vi.setSystemTime(new Date("2026-12-10T11:00:00.000Z")); // the wall clock steps back an hour
+      expect(await workspaceLabel()).toBe("v2");
+      expect(counts).toEqual({ ls: 2, hosts: 2 });
+      // Stamped in the new clock frame, so both are cached normally again.
+      expect(await workspaceLabel()).toBe("v2");
+      expect(counts).toEqual({ ls: 2, hosts: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
