@@ -463,11 +463,6 @@ export function blockedAgents(items: readonly FlatAgent[]): FlatAgent[] {
   return items.filter(({ agent }) => !agent.plain && agent.status === "blocked").sort(compareMuxOrder);
 }
 
-/** Agents that finished a turn while unseen, in the backend's order. */
-export function finishedUnseenAgents(items: readonly FlatAgent[]): FlatAgent[] {
-  return items.filter(({ agent }) => isFinishedUnseen(agent)).sort(compareMuxOrder);
-}
-
 export interface BackendSummaryOptions {
   /** Query error from the latest overview refresh; prevents showing a stale "Connected" status. */
   error?: unknown;

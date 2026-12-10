@@ -31,6 +31,38 @@ interface InFlightEntry {
   settled: boolean;
 }
 
+/** How a turn named by a recorded `turn`/`steer` result ended. */
+interface TurnEnd {
+  readonly state: "completed" | "failed" | "canceled";
+  readonly message?: string;
+}
+
+/** The idempotency record of one `clientMessageId`: its settled result and, for a turn or steer, how that turn ended. */
+interface PromptRecord {
+  readonly result: PromptResult;
+  end?: TurnEnd;
+}
+
+/** Where a delivery attempt got to, so a failure that escapes it can be classified honestly. */
+interface DeliveryProgress {
+  /** Set just before the first terminal write; until then nothing of this attempt can have reached the pane. */
+  deliveryStarted: boolean;
+}
+
+/**
+ * The replay for a duplicate of a prompt whose turn ended other than `completed` (or whose end was never observed).
+ * The text was (or may have been) written, so this is never `not_written`: the daemon must not send it again.
+ */
+function endedTurnReplay(end: TurnEnd | undefined): PromptResult {
+  const what = end === undefined ? "its turn ended with an unknown outcome"
+    : end.state === "canceled" ? "its turn was canceled" : "its turn failed";
+  const detail = end?.message?.trim().replace(/[.!?]+$/, "");
+  return { type: "failed", error: {
+    message: `This message was already handled and ${what}${detail ? `: ${detail}` : ""}. It was not sent again.`,
+    code: "delivery_uncertain",
+  } };
+}
+
 function dedupKey(clientMessageId: string | undefined | null): string | null {
   if (typeof clientMessageId !== "string" || clientMessageId.trim().length === 0) return null;
   return clientMessageId;
@@ -40,7 +72,7 @@ function dedupKey(clientMessageId: string | undefined | null): string | null {
  * Cache every settled delivery outcome where bytes may have reached the terminal (`turn`, `steer`,
  * and `failed` with `written_not_submitted` or `delivery_uncertain`). `{ type: "completed" }` is
  * never emitted or cached directly; it is only synthesized on replay when a cached `turn`/`steer`
- * refers to a turn that has already ended.
+ * refers to a turn that has already ended `completed` (any other end replays `delivery_uncertain`).
  *
  * Intentionally do NOT cache `failed` with `code: "not_written"`: nothing was written, so legitimate
  * daemon retries using the same `clientMessageId` (e.g. `steer` → `auto` fallback or queued `handBack`
@@ -90,7 +122,7 @@ export class PromptController {
   /** The submission being admitted/delivered; a Stop that arrives meanwhile waits for it (see `interrupt`). */
   private inFlight: Promise<void> | null = null;
   private readonly maxResultCache: number;
-  private readonly results = new Map<string, PromptResult>();
+  private readonly results = new Map<string, PromptRecord>();
   private readonly inFlightById = new Map<string, InFlightEntry>();
   /**
    * Scoped formatter active ONLY while an in-flight delivery is inside a post-paste pre-Enter window
@@ -127,18 +159,69 @@ export class PromptController {
   }
 
   /**
-   * Project a cached/coalesced result for duplicate replay: if a recorded `turn`/`steer` refers to a turn
-   * that has already ended, return `{ type: "completed" }` so Paseo daemon does not hang waiting for a
-   * terminal `session.turn` event that will never fire again.
+   * Project a cached/coalesced result for duplicate replay. A recorded `turn`/`steer` whose turn has already ended is
+   * not replayed as is, or Paseo daemon would wait for a terminal `session.turn` event that will never fire again:
+   * a turn that ended `completed` replays `{ type: "completed" }`; one that failed, was canceled, or whose end was
+   * never observed replays `failed` with `delivery_uncertain`, so the duplicate neither reads as success nor is resent.
    */
-  private replayResult(result: PromptResult): PromptResult {
-    if (
-      (result.type === "turn" || result.type === "steer") &&
-      this.session.state.tracker.activeTurn !== result.turnId
-    ) {
-      return { type: "completed" };
+  private replayResult(result: PromptResult, end: TurnEnd | undefined): PromptResult {
+    if ((result.type !== "turn" && result.type !== "steer") || this.session.state.tracker.activeTurn === result.turnId) {
+      return result;
     }
-    return result;
+    return end?.state === "completed" ? { type: "completed" } : endedTurnReplay(end);
+  }
+
+  private emitReplay(clientMessageId: string, result: PromptResult, end: TurnEnd | undefined): void {
+    this.session.emit({
+      type: "session.prompt_result",
+      sessionId: this.session.sessionId,
+      clientMessageId,
+      result: this.replayResult(result, end),
+    });
+  }
+
+  /**
+   * Answer a duplicate `clientMessageId` from its idempotency record, or from the in-flight attempt once it settles.
+   * Returns null (synchronously, so no second attempt can slip in) when this id has no outcome and nothing in flight.
+   */
+  private replayDuplicate(key: string, clientMessageId: string): Promise<void> | null {
+    const cached = this.results.get(key);
+    if (cached !== undefined) {
+      this.emitReplay(clientMessageId, cached.result, cached.end);
+      return Promise.resolve();
+    }
+    const existing = this.inFlightById.get(key);
+    if (!existing) return null;
+    return existing.promise.then((result) => {
+      if (result === null || this.session.isAborted) return;
+      const record = this.results.get(key);
+      this.emitReplay(clientMessageId, result, record?.result === result ? record.end : undefined);
+    });
+  }
+
+  /** Record how a turn ended on every `turn`/`steer` record that names it, so duplicates replay the real outcome. */
+  noteTurnEnded(turnId: string, state: TurnEnd["state"], message?: string): void {
+    for (const record of this.results.values()) {
+      const { result } = record;
+      if ((result.type === "turn" || result.type === "steer") && result.turnId === turnId && !record.end) {
+        record.end = message ? { state, message } : { state };
+      }
+    }
+  }
+
+  /**
+   * A `session.prompt` dispatch for this session threw outside {@link prompt}'s own handling (for example before the
+   * controller ran). Settle it through the idempotency record: a `clientMessageId` that already has an outcome (or an
+   * attempt in flight) gets that outcome; otherwise nothing proves the text was not written, so report
+   * `delivery_uncertain`, which also keeps a retry of the same id from being resent.
+   */
+  promptFailed(prompt: ProviderPrompt, message: string): Promise<void> {
+    if (this.session.isAborted) return Promise.resolve();
+    const key = dedupKey(prompt.clientMessageId);
+    const duplicate = key !== null ? this.replayDuplicate(key, prompt.clientMessageId) : null;
+    if (duplicate) return duplicate;
+    this.emitResult(prompt.clientMessageId, { type: "failed", error: { message, code: "delivery_uncertain" } });
+    return Promise.resolve();
   }
 
   /** Single choke point for all session-level `session.prompt_result` emissions (recording, waiter wakeup, emit). */
@@ -170,7 +253,7 @@ export class PromptController {
       const oldest = this.results.keys().next().value;
       if (oldest !== undefined) this.results.delete(oldest);
     }
-    this.results.set(key, result);
+    this.results.set(key, { result });
   }
 
   /** Release cached results and wake any pending duplicate waiters when the session closes. */
@@ -191,31 +274,8 @@ export class PromptController {
     const session = this.session;
     if (session.isAborted) return;
     const key = dedupKey(prompt.clientMessageId);
-    if (key !== null) {
-      const cached = this.results.get(key);
-      if (cached !== undefined) {
-        session.emit({
-          type: "session.prompt_result",
-          sessionId: session.sessionId,
-          clientMessageId: prompt.clientMessageId,
-          result: this.replayResult(cached),
-        });
-        return;
-      }
-      const existing = this.inFlightById.get(key);
-      if (existing) {
-        const result = await existing.promise;
-        if (result !== null && !session.isAborted) {
-          session.emit({
-            type: "session.prompt_result",
-            sessionId: session.sessionId,
-            clientMessageId: prompt.clientMessageId,
-            result: this.replayResult(result),
-          });
-        }
-        return;
-      }
-    }
+    const duplicate = key !== null ? this.replayDuplicate(key, prompt.clientMessageId) : null;
+    if (duplicate) return duplicate;
     let entry: InFlightEntry | null = null;
     if (key !== null) {
       let resolve!: (result: PromptResult | null) => void;
@@ -223,8 +283,19 @@ export class PromptController {
       entry = { promise, resolve, settled: false };
       this.inFlightById.set(key, entry);
     }
+    const progress: DeliveryProgress = { deliveryStarted: false };
     try {
-      await this.admit(prompt);
+      await this.admit(prompt, progress);
+    } catch (error) {
+      // `admit` settles its own failures, so this one escaped it. Settle it here, through `emitResult`, so waiting
+      // duplicates get the same answer and a replay matches it; skip it if this attempt already has a result. Only an
+      // attempt that never reached its first terminal write is provably `not_written`. (A blank clientMessageId has
+      // no in-flight entry, so whether it already got a result cannot be told; it gets this one too.)
+      if (!session.isAborted && (entry === null || !entry.settled)) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.emitResult(prompt.clientMessageId, { type: "failed",
+          error: { message, code: progress.deliveryStarted ? "delivery_uncertain" : "not_written" } });
+      }
     } finally {
       if (key !== null && entry !== null) {
         if (!entry.settled) {
@@ -238,7 +309,7 @@ export class PromptController {
     }
   }
 
-  private async admit(prompt: ProviderPrompt): Promise<void> {
+  private async admit(prompt: ProviderPrompt, progress: DeliveryProgress): Promise<void> {
     const session = this.session;
     const state = session.state;
     if (session.isAborted) return;
@@ -298,7 +369,7 @@ export class PromptController {
     const steerTurnId = isSteer ? state.tracker.activeTurn : null;
     // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
     // fast-fail rejections and duplicate dedup hits never clobber an active admission's `inFlight`.
-    const run = this.admitAndDeliver(prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments }, fail);
+    const run = this.admitAndDeliver(prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments }, fail, progress);
     this.inFlight = run;
     try {
       await run;
@@ -318,6 +389,7 @@ export class PromptController {
       hasAttachments: boolean;
     },
     fail: (message: string, code?: PromptErrorCode) => void,
+    progress: DeliveryProgress,
   ): Promise<void> {
     const session = this.session;
     const state = session.state;
@@ -326,7 +398,6 @@ export class PromptController {
     state.admitting = true;
     const generation = state.generation;
     let reserved = false;
-    let deliveryStarted = false;
     let pastedCount = 0;
     try {
       const agent = await session.validateAgent();
@@ -469,7 +540,7 @@ export class PromptController {
       }
 
       let outcome: PromptDelivery;
-      deliveryStarted = true;
+      progress.deliveryStarted = true;
       if (wantsBracketedPaste) {
         const useSingleLine = pasteMode === "bracketed-line" && savedImagePaths.every((p) => !/\s/.test(p));
         const payloads = useSingleLine ? [savedImagePaths.join(" ")] : savedImagePaths;
@@ -711,7 +782,7 @@ export class PromptController {
       if (session.isAborted) return;
       const message = error instanceof Error ? error.message : String(error);
       if (reserved) state.tracker.pendingUncertain(message);
-      else fail(message, deliveryStarted ? "delivery_uncertain" : "not_written");
+      else fail(message, progress.deliveryStarted ? "delivery_uncertain" : "not_written");
     } finally {
       state.admitting = false;
     }

@@ -1,7 +1,7 @@
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
-import type { FinishedUnseenStore } from "./finished-unseen.js";
-import type { ActiveBackendResolver } from "./rpc-backend.js";
+import { type FinishedUnseenStore, livePaneIdentities } from "./finished-unseen.js";
+import { type ActiveBackendResolver, bothSucceeded } from "./rpc-backend.js";
 import type { ManagementDeps } from "./rpc-context.js";
 
 /** How long the background state-polling loop stays active after the last `mux.overview` request. */
@@ -41,8 +41,10 @@ export function createStatePoller({
     try {
       await finishedUnseen.load();
       const { backendMode } = await deps.readSettings();
-      const { listAgents } = await backend.resolve(backendMode);
-      const { agents, succeededBackends } = await listAgents();
+      const { listAgents, listPanes } = await backend.resolve(backendMode);
+      const listedAt = now();
+      // `pane.list` tells a pane `agent.list` left out (failed detection) from a closed one; without it nothing is pruned.
+      const [{ agents, succeededBackends }, paneListing] = await Promise.all([listAgents(), listPanes().catch(() => null)]);
       const at = now();
       for (const agent of agents) {
         stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
@@ -54,18 +56,19 @@ export function createStatePoller({
             completionSeq: agent.completion_seq ?? null,
             paseoAgentId: terminalIdToAgentId.get(agent.terminal_id) ?? null,
             plain: false,
+            agentKind: agent.agent,
+            stateChangeSeq: agent.state_change_seq,
+            observedAt: listedAt,
           });
         }
       }
       stamper.retain(new Set(agents.map((agent) => agent.terminal_id)));
-      finishedUnseen.prune(
-        agents.map((agent) => ({
-          terminalId: agent.terminal_id,
-          sessionRef: sessionRefOf(agent),
-          plain: !agent.agent,
-        })),
-        succeededBackends,
-      );
+      if (paneListing) {
+        finishedUnseen.prune(
+          livePaneIdentities(agents, paneListing.panes),
+          bothSucceeded(succeededBackends, paneListing.succeededBackends),
+        );
+      }
     } catch {
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
     }
