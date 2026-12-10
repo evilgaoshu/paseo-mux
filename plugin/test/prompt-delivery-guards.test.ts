@@ -1601,17 +1601,19 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
   });
 
   it("returns written_not_submitted (never rejected) when the check fails after images were pasted", async () => {
-    const cases: Array<[{ agent?: Partial<AgentInfo>; pid?: number }, string]> = [
+    const cases: Array<[{ agent?: Partial<AgentInfo>; pid?: number }, string, string[]]> = [
       [
         { pid: 9999 },
         "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+        ["pane.read", "agent.get", "pane.process_info"],
       ],
       [
         { agent: { agent_status: "blocked" } },
         "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: Claude Code is waiting for approval in the terminal. Submit or clear it in the terminal.",
+        ["pane.read", "agent.get"],
       ],
     ];
-    for (const [overrides, expectedMessage] of cases) {
+    for (const [overrides, expectedMessage, expectedCalls] of cases) {
       const calls: string[] = [];
       const result = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
         signal: new AbortController().signal,
@@ -1628,7 +1630,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
       });
 
       expect(result).toEqual({ type: "written_not_submitted", message: expectedMessage });
-      expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info"]);
+      expect(calls).toEqual(expectedCalls);
     }
   });
 
