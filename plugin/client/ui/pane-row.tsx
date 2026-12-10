@@ -142,9 +142,12 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const actions = rowActions(agent, {
     canNavigate: Boolean(navigation),
     remoteTarget: remoteStatus?.kind === "ready" ? remoteStatus.target : null,
+    remoteLoading: remoteStatus?.kind === "loading",
     currentServerId: remoteHosts?.currentServerId,
   });
   const primary = primaryRowAction(actions);
+  // Until the remote host's chats load, the tap waits (disabled, "Checking …") instead of opening the terminal.
+  const checkingRemote = primary === "remoteLoading" && remoteStatus?.kind === "loading" ? `Checking ${remoteStatus.hostLabel}…` : null;
   // When attaching fails, Paseo's own Import session lists the agent under the same name.
   const importInstead = useMutation({
     mutationFn: async () => {
@@ -207,9 +210,18 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const finishedUnseen = isFinishedUnseen(agent);
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
-  const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : null;
-  const pressDisabled = !primary || busy;
-  const actionHint = primary === "openAgent" ? (actions.openAgent === "open" ? "Opens its chat" : "Attaches a chat") : primary === "openTerminal" ? "Opens the terminal" : undefined;
+  const pending = link.isPending ? "Opening chat…" : terminal.isPending ? "Opening terminal…" : checkingRemote;
+  const pressDisabled = !primary || busy || primary === "remoteLoading";
+  const actionHint =
+    primary === "openAgent"
+      ? actions.openAgent === "open"
+        ? "Opens its chat"
+        : "Attaches a chat"
+      : primary === "openTerminal"
+        ? "Opens the terminal"
+        : primary === "remoteLoading"
+          ? "Checking the remote host for its chat"
+          : undefined;
   const leading = (
     <>
       <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
@@ -239,7 +251,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
           head={head}
           pending={pending}
           primary={primary}
-          busy={busy}
+          busy={busy || primary === "remoteLoading"}
           pressDisabled={pressDisabled}
           actionHint={actionHint}
           onPress={press}

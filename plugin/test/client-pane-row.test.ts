@@ -677,6 +677,37 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     expect(rexPressable.props?.accessibilityHint).toBe("Opens the terminal");
   });
 
+  it("disables the row tap and shows Checking <host>… while the remote host loads, instead of falling back to Open terminal (#109)", async () => {
+    const remoteHosts = makeRemoteHosts(new Map([["homelab", { kind: "loading", serverId: "srv_homelab", hostLabel: "homelab" }]]));
+    const remoteUnbound = makeItem({ terminalId: "hc:homelab/t4", paneId: "hc:homelab/t4", paseoAgentId: null, cwd: "/home/yue/repo/quipu" });
+
+    const compactRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: true });
+    expect(compactRender.contentNode?.props).toMatchObject({ primary: "remoteLoading", busy: true, pressDisabled: true, pending: "Checking homelab…" });
+    const pressable = collectElements(compactRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(pressable.props).toMatchObject({
+      accessibilityRole: "button",
+      accessibilityState: { busy: true, disabled: true },
+      accessibilityHint: "Checking the remote host for its chat",
+      disabled: true,
+    });
+    expect(textContent(findMetaRow(compactRender.metaTree, compactRender.styles))).toContain("Checking homelab…");
+    (pressable.props!.onPress as () => void)();
+    expect(mockOpenTerminalState.mutate).not.toHaveBeenCalled();
+    expect(mockOpenAgentState.open).not.toHaveBeenCalled();
+
+    // Wide rows keep an explicit Open terminal button, but it isn't the highlighted primary action.
+    const wideRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: false });
+    const buttons = collectElements(wideRender.tree, (el) => el.type === RowButton);
+    expect(buttons.map((b) => [b.props?.label, b.props?.on, b.props?.disabled])).toEqual([["Open terminal", false, false]]);
+
+    // Settled states (offline etc.) still fall back to the terminal.
+    const offline = makeRemoteHosts(
+      new Map([["homelab", { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab", connectionStatus: "offline" }]]),
+    );
+    const offlineRender = await renderPaneRow({ item: remoteUnbound, remoteHosts: offline, compact: true });
+    expect(offlineRender.contentNode?.props).toMatchObject({ primary: "openTerminal", busy: false, pressDisabled: false, pending: null });
+  });
+
   it("hides 'Import it instead' on remote link errors while keeping it for local panes", async () => {
     mockOpenAgentState.link.error = new Error("attach failed");
 
