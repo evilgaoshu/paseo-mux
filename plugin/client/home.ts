@@ -19,6 +19,11 @@ function formatRuntimeModelBadge(runtimeInfo: { model?: string | null; thinkingO
 
 const doNothing = () => {};
 
+/** Observing the chat list retries until dispose, backing off 1s, 2s, 4s, ... up to this cap. */
+const OBSERVE_RETRY_BASE_MS = 1_000;
+export const OBSERVE_RETRY_MAX_MS = 30_000;
+const OLDER_PAGE_LIMIT = 50;
+
 /**
  * The model pill is read-only: tapping it shows the full model id and thinking level instead of navigating away (the
  * Mux pill next to it already opens the home screen). The model itself is changed through Paseo's own model picker.
@@ -64,15 +69,18 @@ export function registerMuxHome(client: PluginClientContext): () => void {
     for (const agentId of reconnectPills.keys()) removeReconnect(agentId);
     for (const agentId of modelPills.keys()) removeModel(agentId);
   };
+  const heldIds = () => new Set<string>([...pills.keys(), ...reconnectPills.keys(), ...modelPills.keys()]);
   const pruneMissing = (present: ReadonlySet<string>) => {
-    const existingIds = new Set<string>([
-      ...pills.keys(),
-      ...reconnectPills.keys(),
-      ...modelPills.keys(),
-    ]);
-    for (const agentId of existingIds) {
+    for (const agentId of heldIds()) {
       if (!present.has(agentId) && !touched.has(agentId)) remove(agentId);
     }
+  };
+  /** Whether every chat we hold a pill for has fresh data: seen in this snapshot or updated since. */
+  const accountedFor = (present: ReadonlySet<string>) => {
+    for (const agentId of heldIds()) {
+      if (!present.has(agentId) && !touched.has(agentId)) return false;
+    }
+    return true;
   };
   const triggerReconnect = (agentId?: string, force = false) => {
     if (lifetime.signal.aborted) return;
@@ -208,66 +216,116 @@ export function registerMuxHome(client: PluginClientContext): () => void {
       removeReconnect(agent.id);
     }
   };
-  void client.paseo.agents.list({ page: { limit: 200 }, subscribe: {}, signal: lifetime.signal }).then(({ subscription }) => {
-    if (lifetime.signal.aborted) return;
-    subscription.subscribe({
-      snapshot: ({ entries, pageInfo }) => {
-        const snapshotGeneration = ++generation;
-        touched = new Set();
-        const seen = new Set<string>();
-        let hasLiveMuxChat = false;
-        for (const { agent } of entries) {
-          seen.add(agent.id);
-          register(agent);
-          if (agent.provider.startsWith("mux-") && !agent.archivedAt) hasLiveMuxChat = true;
-        }
-        if (hasLiveMuxChat) triggerReconnect();
-        if (!pageInfo.hasMore || !pageInfo.nextCursor) {
-          pruneMissing(seen);
-          return;
-        }
-        // The observed first page supplies live updates; fetch the remainder for older chats before pruning.
-        void (async () => {
-          let next = pageInfo;
-          for (let page = 1; page < 50 && next.hasMore && next.nextCursor; page++) {
-            if (lifetime.signal.aborted || generation !== snapshotGeneration) return;
-            const result = await client.paseo.agents.list({
-              page: { limit: 200, cursor: next.nextCursor }, signal: lifetime.signal,
-            });
-            if (lifetime.signal.aborted || generation !== snapshotGeneration) return;
-            for (const { agent } of result.entries) {
-              seen.add(agent.id);
-              if (!touched.has(agent.id)) register(agent);
-            }
-            next = result.pageInfo;
+  /**
+   * Whether a scan of the older pages has finished in this lifetime. Until one has, every snapshot pages the whole
+   * directory. After it, a resync snapshot (reconnect) only pages until each pill already held is accounted for:
+   * `agents.list` has no provider filter, so this is what keeps the reconnect re-fetch narrow.
+   */
+  let fullScanDone = false;
+  // One observation at a time: an attempt in flight, a live subscription or a scheduled retry blocks another.
+  let observing = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let failures = 0;
+  lifetime.signal.addEventListener("abort", () => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+  }, { once: true });
+  const scheduleRetry = (warning: string) => {
+    observing = false;
+    if (lifetime.signal.aborted || retryTimer) return;
+    // Warn once per failure streak; the next delivered snapshot reports the recovery.
+    if (failures === 0) console.warn(`${warning}; retrying`);
+    failures++;
+    const delay = Math.min(OBSERVE_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 15), OBSERVE_RETRY_MAX_MS);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      observe();
+    }, delay);
+  };
+  const observe = () => {
+    if (lifetime.signal.aborted || observing || retryTimer) return;
+    observing = true;
+    let failed = false;
+    const fail = (warning: string) => {
+      if (failed) return;
+      failed = true;
+      scheduleRetry(warning);
+    };
+    void client.paseo.agents.list({ page: { limit: 200 }, subscribe: {}, signal: lifetime.signal }).then(({ subscription }) => {
+      if (lifetime.signal.aborted) return;
+      subscription.subscribe({
+        snapshot: ({ entries, pageInfo }) => {
+          // A delivered snapshot is a healthy observation: a later failure starts again from the shortest delay.
+          if (failures > 0) console.info("[mux] Observing chats for home buttons again");
+          failures = 0;
+          const snapshotGeneration = ++generation;
+          touched = new Set();
+          const seen = new Set<string>();
+          let hasLiveMuxChat = false;
+          for (const { agent } of entries) {
+            seen.add(agent.id);
+            register(agent);
+            if (agent.provider.startsWith("mux-") && !agent.archivedAt) hasLiveMuxChat = true;
           }
-          if (!lifetime.signal.aborted && generation === snapshotGeneration && !next.hasMore) {
+          if (hasLiveMuxChat) triggerReconnect();
+          if (!pageInfo.hasMore || !pageInfo.nextCursor) {
             pruneMissing(seen);
+            fullScanDone = true;
+            return;
           }
-        })().catch(() => {
-          if (!lifetime.signal.aborted) console.warn("[mux] Could not load older chat home buttons");
-        });
-      },
-      update: (message) => {
-        if (message.type !== "agent_update") return;
-        touched.add(message.payload.kind === "upsert" ? message.payload.agent.id : message.payload.agentId);
-        if (message.payload.kind === "upsert") {
-          register(message.payload.agent);
-          const updated = message.payload.agent;
-          if (!updated.archivedAt && updated.provider.startsWith("mux-") && needsReconnect(updated)) {
-            triggerReconnect(updated.id);
+          // A resync whose first page already covers every pill held has nothing older to refresh or prune.
+          const resync = fullScanDone;
+          if (resync && accountedFor(seen)) return;
+          // The observed first page supplies live updates; fetch the remainder for older chats before pruning.
+          void (async () => {
+            let next = pageInfo;
+            for (let page = 1; page < OLDER_PAGE_LIMIT && next.hasMore && next.nextCursor; page++) {
+              if (lifetime.signal.aborted || generation !== snapshotGeneration) return;
+              const result = await client.paseo.agents.list({
+                page: { limit: 200, cursor: next.nextCursor }, signal: lifetime.signal,
+              });
+              if (lifetime.signal.aborted || generation !== snapshotGeneration) return;
+              for (const { agent } of result.entries) {
+                seen.add(agent.id);
+                if (!touched.has(agent.id)) register(agent);
+              }
+              next = result.pageInfo;
+              // Every held pill now has fresh data, so pruning would remove nothing: stop paging.
+              if (resync && accountedFor(seen)) return;
+            }
+            if (lifetime.signal.aborted || generation !== snapshotGeneration) return;
+            fullScanDone = true;
+            if (!next.hasMore) pruneMissing(seen);
+          })().catch(() => {
+            if (!lifetime.signal.aborted) console.warn("[mux] Could not load older chat home buttons");
+          });
+        },
+        update: (message) => {
+          if (message.type !== "agent_update") return;
+          touched.add(message.payload.kind === "upsert" ? message.payload.agent.id : message.payload.agentId);
+          if (message.payload.kind === "upsert") {
+            register(message.payload.agent);
+            const updated = message.payload.agent;
+            if (!updated.archivedAt && updated.provider.startsWith("mux-") && needsReconnect(updated)) {
+              triggerReconnect(updated.id);
+            }
+          } else {
+            remove(message.payload.agentId);
           }
-        } else {
-          remove(message.payload.agentId);
-        }
-      },
-      error: () => {
-        if (!lifetime.signal.aborted) console.warn("[mux] Could not update chat home buttons");
-      },
+        },
+        error: () => {
+          if (lifetime.signal.aborted) return;
+          // A failed resync already released the subscription; release it anyway in case a host keeps it, then observe again.
+          void Promise.resolve((subscription as { release?: () => Promise<void> }).release?.()).catch(() => {});
+          fail("[mux] Could not update chat home buttons");
+        },
+      });
+    }).catch(() => {
+      if (lifetime.signal.aborted) return;
+      fail("[mux] Could not observe chats for home buttons");
     });
-  }).catch(() => {
-    if (!lifetime.signal.aborted) console.warn("[mux] Could not observe chats for home buttons");
-  });
+  };
+  observe();
   return () => {
     lifetime.abort();
     clear();
