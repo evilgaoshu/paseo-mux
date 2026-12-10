@@ -48,14 +48,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const { query, refresh, refreshing } = useOverview();
   const data = query.data;
   const workspaces = data?.workspaces ?? NO_WORKSPACES;
-  const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null);
-  const refreshRemote = remoteHosts.refreshRemote;
-  // The refresh button and Retry re-probe every remote host too. A row or sheet action (`onChanged`) refreshes only
-  // this daemon's overview: a cross-host bind refetches its own host, and a local action changes nothing remote.
-  const refreshAll = useCallback(() => {
-    refresh();
-    refreshRemote();
-  }, [refresh, refreshRemote]);
   const connected = data?.connection.status === "connected";
 
   const [filter, setFilter] = useState<PaneFilter>("all");
@@ -78,6 +70,15 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const items = useMemo(() => flattenOverview(workspaces), [workspaces]);
   const hosts = useMemo(() => availableHosts(workspaces), [workspaces]);
   const activeHost: HostFilter = hostFilter === "all" || hosts.includes(hostFilter) ? hostFilter : "all";
+  // Remote hosts poll only within the Host filter: none under "local", just the chosen one under a remote host.
+  const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null, activeHost);
+  const refreshRemote = remoteHosts.refreshRemote;
+  // The refresh button and Retry re-probe the remote hosts in the Host filter too. A row or sheet action (`onChanged`)
+  // refreshes only this daemon's overview: a cross-host bind refetches its own host, and a local action changes nothing remote.
+  const refreshAll = useCallback(() => {
+    refresh();
+    refreshRemote();
+  }, [refresh, refreshRemote]);
   const multiHost = hosts.length > 1;
   const backends = useMemo(() => availableBackends(workspaces, data?.backends), [workspaces, data?.backends]);
   const activeBackend: BackendFilter = backendFilter === "all" || backends.includes(backendFilter) ? backendFilter : "all";

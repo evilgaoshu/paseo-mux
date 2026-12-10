@@ -22,8 +22,10 @@ import {
   paneBackend,
   paneHost,
   paneSections,
+  remotePollServerIds,
   workspaceBackends,
 } from "../client/view.js";
+import type { RemoteHostResolution } from "../shared/remote.js";
 
 function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
   return overviewAgentSchema.parse({
@@ -437,5 +439,45 @@ describe("backendSummary", () => {
     expect(backendSummary(undefined, undefined)).toEqual({ tone: "muted", text: "Connecting…" });
     expect(backendSummary({ status: "connected" }, undefined)).toEqual({ tone: "success", text: "Connected" });
     expect(backendSummary({ status: "unavailable" }, undefined)).toEqual({ tone: "danger", text: "No backend reachable" });
+  });
+});
+
+describe("remote poll gating", () => {
+  const homelab = { serverId: "srv_homelab", label: "homelab", status: "online" as const };
+  const sgcc = { serverId: "srv_sgcc", label: "sgcc", status: "online" as const };
+  const resolutions: ReadonlyMap<string, RemoteHostResolution> = new Map<string, RemoteHostResolution>([
+    ["homelab", { status: "matched", host: homelab }],
+    // A second machine name resolving to the same Paseo host (by its serverId).
+    ["srv_homelab", { status: "matched", host: homelab }],
+    ["sgcc", { status: "matched", host: sgcc }],
+    ["lacc", { status: "offline", host: { serverId: "srv_lacc", label: "lacc", status: "offline" } }],
+    ["dup", { status: "ambiguous" }],
+    ["nowhere", { status: "unmatched" }],
+  ]);
+
+  it("polls every matched online host under the all filter, and nothing unmatched, offline, or ambiguous", () => {
+    expect([...remotePollServerIds(resolutions, "all", true)]).toEqual(["srv_homelab", "srv_sgcc"]);
+  });
+
+  it("polls no remote host under the local filter", () => {
+    expect(remotePollServerIds(resolutions, LOCAL_HOST, true).size).toBe(0);
+  });
+
+  it("polls only the chosen machine's host under a remote host filter", () => {
+    expect([...remotePollServerIds(resolutions, "sgcc", true)]).toEqual(["srv_sgcc"]);
+    expect([...remotePollServerIds(resolutions, "srv_homelab", true)]).toEqual(["srv_homelab"]);
+    expect(remotePollServerIds(resolutions, "lacc", true).size).toBe(0);
+    expect(remotePollServerIds(resolutions, "gone", true).size).toBe(0);
+  });
+
+  it("polls nothing while the app is in the background, whatever the filter", () => {
+    for (const filter of ["all", LOCAL_HOST, "homelab", "sgcc"]) {
+      expect(remotePollServerIds(resolutions, filter, false).size).toBe(0);
+    }
+  });
+
+  it("returns one shared empty set when nothing polls, so callers' memos stay stable", () => {
+    expect(remotePollServerIds(resolutions, LOCAL_HOST, true)).toBe(remotePollServerIds(new Map(), "all", false));
+    expect(remotePollServerIds(new Map(), "all", true)).toBe(remotePollServerIds(resolutions, "nowhere", true));
   });
 });
