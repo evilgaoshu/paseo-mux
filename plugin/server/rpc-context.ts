@@ -1,0 +1,127 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { CliVersions, CompanionStatus, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendMode } from "../shared/settings.js";
+import type { restartAgent } from "./restart.js";
+import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
+import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
+import type { AdapterResolver } from "./harness/resolve.js";
+import type { PaneBackendClient } from "./backend/composite.js";
+import type { StateStamper, TranscriptSummaryCache } from "./activity.js";
+import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { ActiveBackendResolver } from "./rpc-backend.js";
+import type { AttachCommands } from "./rpc-attach.js";
+import type { StatePoller } from "./rpc-state-poll.js";
+import type { PaneSeenNegativeCache } from "./rpc-pane-seen.js";
+import type { Reconnector } from "./rpc-reconnect.js";
+import type { StatusProbes } from "./rpc-probes.js";
+
+// Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules.
+export type PaseoApi = PluginHandlerContext["paseo"];
+
+export interface ManagementDeps {
+  /**
+   * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
+   * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
+   */
+  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; rexBin?: string; enabled?(adapterId: string): boolean }>;
+  /**
+   * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
+   * throws when it is unreachable. Production leaves it out and supplies the clients below.
+   */
+  backend?: { connect(): Promise<{ version: string }>; request: BackendRequestFn };
+  /** Optional `herdr-core` (`hc`) backend client or lazy factory; when supplied, `auto`/`herdr-core` modes include it. */
+  herdrCoreClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
+  /** Absolute path of the `herdr-core` CLI, or null. Defaults to a PATH lookup when `herdrCoreClient` is configured. */
+  findHerdrCore?(): Promise<string | null>;
+  /** Safe argv builder for attaching to a `herdr-core` terminal (`herdr-core <args...>`). */
+  hcAttachArgs?(terminalId: string): string[];
+  /** Optional `rex` backend client or lazy factory; when supplied, `auto`/`rex` modes include it. */
+  rexClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
+  /** Safe argv builder for focusing a Rex block (`rex <args...>`). */
+  rexFocusArgs?(terminalId: string, sessionId?: string): string[];
+  /** Optional tmux backend client; when supplied, `auto`/`tmux` modes run herdr-core + Rex + tmux simultaneously. */
+  tmuxClient?: PaneBackendClient;
+  /** Absolute path of the `tmux` CLI, or null. Defaults to a PATH lookup when `tmuxClient` is configured. */
+  findTmux?(): Promise<string | null>;
+  /** Safe argv builder for attaching to a tmux pane (`tmux <args...>`). */
+  tmuxAttachArgs?(terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[];
+  harnesses: readonly HarnessAdapter[];
+  /** Adapter routing for new work (overview rows without a chat, restart); defaults to a resolver over `harnesses`. */
+  resolver?: AdapterResolver;
+  /** Tests: replaces the stat/realpath check; resolves the canonical directory or throws a user-facing Error. */
+  checkDirectory?(path: string): Promise<string>;
+  /** Tests: the daemon user's home directory for `~` expansion; defaults to `os.homedir()`. */
+  homedir?(): string;
+  /** Tests: replaces the in-place restart. */
+  restart?: typeof restartAgent;
+  /** Bound chats awaiting `mux.chat.ready`. */
+  boundSessions?: BoundSessions;
+  /** Open conversations by Paseo agent id. */
+  openSessions?: OpenSessions;
+  /** Shared finished-unseen state store; defaults to a fresh in-memory store. */
+  finishedUnseen?: FinishedUnseenStore;
+  /** Environment the CLI would resolve its socket with; defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Optional legacy override for the primary companion status check (used by tests). When absent, status is
+   * collected directly from registered adapters implementing `HarnessAdapter.companionStatus`.
+   */
+  companionStatus?(): Promise<CompanionStatus>;
+  /** Optional override for the Paseo ToS safety check (`daemon.usage.enabled`); defaults to reading `$PASEO_HOME/config.json`. */
+  paseoUsageGuard?(): Promise<PaseoUsageGuard>;
+  /** Optional override for probing installed backend & agent CLI versions in `mux.diagnostics`. */
+  cliVersions?(): Promise<CliVersions>;
+  /**
+   * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
+   * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,
+   * and never starts the backend.
+   */
+  statePollMs?: number;
+  /**
+   * How long (ms) the state-change polling loop stays active after the last `mux.overview` request before stopping.
+   * Defaults to `DEFAULT_STATE_POLL_LEASE_MS` (60s).
+   */
+  statePollLeaseMs?: number;
+  /** TTL (ms) for caching `CompositeBackendClient.checkHealth()` results. Defaults to `DEFAULT_HEALTH_CACHE_TTL_MS` (10s). */
+  healthCacheTtlMs?: number;
+  /**
+   * Directories a harness's session files may be read from (the overview reads a session file's times and model).
+   * Defaults to calling `adapter.sessionRoots({ home, env })` for each registered adapter.
+   */
+  sessionRoots?(adapterId: string): string[];
+  /** Tests: a transcript summary cache to inspect; defaults to a fresh one. */
+  transcripts?: TranscriptSummaryCache;
+  /** Tests: the clock, in ms. */
+  now?: () => number;
+  /** Per-agent cooldown between automatic/RPC reconnect attempts, in ms. Defaults to 20s. */
+  reconnectCooldownMs?: number;
+  /** Minimum cooldown between manual quota refreshes per adapter, in ms. Overrides adapter default (60s). */
+  quotaRefreshCooldownMs?: number;
+  /** Tests: a reconnect cooldown map to inspect; defaults to a fresh one. */
+  reconnectLastAttempt?: Map<string, number>;
+}
+
+/** Per-registration state and collaborators shared by the management RPC handlers. */
+export interface ManagementContext {
+  deps: ManagementDeps;
+  resolver: AdapterResolver;
+  now: () => number;
+  home: () => string;
+  /** Validates a folder path (`deps.checkDirectory` or the real stat/realpath check). */
+  check: (path: string) => Promise<string>;
+  hostContext: () => HarnessHostContext;
+  enabledMap: (enabled: (adapterId: string) => boolean) => Record<string, boolean>;
+  stamper: StateStamper;
+  finishedUnseen: FinishedUnseenStore;
+  /** Chat agent id -> its bound terminal, refreshed by each overview with a chat list and by `mux.pane.seen` lookups. */
+  agentIdToTerminalId: Map<string, string>;
+  /** Terminal -> the agent id of the chat the last overview reconciled as its owner. */
+  terminalIdToAgentId: Map<string, string>;
+  backend: ActiveBackendResolver;
+  attach: AttachCommands;
+  statePoll: StatePoller;
+  paneSeenCache: PaneSeenNegativeCache;
+  reconnects: Reconnector;
+  probes: StatusProbes;
+}
