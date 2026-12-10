@@ -2,6 +2,7 @@ import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { resolveLayeredSessionRef } from "../backend/session-ref.js";
+import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
@@ -67,9 +68,7 @@ export class TmuxSnapshotStore {
   private readonly getProbes: () => AgentProbeTable;
   readonly ttlMs: number;
   private readonly now: () => number;
-  private snapshotCache: TmuxCachedSnapshot | null = null;
-  private snapshotInFlight: Promise<TmuxCachedSnapshot> | null = null;
-  private snapshotGeneration = 0;
+  private readonly cache: SnapshotCache<TmuxCachedSnapshot>;
   private readonly activityListeners = new Set<() => void>();
 
   constructor(deps: TmuxSnapshotStoreDeps) {
@@ -80,18 +79,17 @@ export class TmuxSnapshotStore {
     this.getProbes = deps.getProbes;
     this.ttlMs = deps.ttlMs;
     this.now = deps.now;
+    this.cache = new SnapshotCache({ ttlMs: deps.ttlMs, now: deps.now, raceAbort });
   }
 
   /** Whether a shared snapshot fetch is currently running. */
   hasInFlight(): boolean {
-    return this.snapshotInFlight !== null;
+    return this.cache.hasInFlight();
   }
 
   /** Every tmux write goes through here, so it doubles as the activity signal that resets observer idle backoff. */
   invalidate(): void {
-    this.snapshotGeneration++;
-    this.snapshotCache = null;
-    this.snapshotInFlight = null;
+    this.cache.invalidate();
     for (const listener of this.activityListeners) listener();
   }
 
@@ -101,9 +99,7 @@ export class TmuxSnapshotStore {
   };
 
   fresh(): TmuxCachedSnapshot | null {
-    if (this.ttlMs <= 0 || !this.snapshotCache) return null;
-    const age = this.now() - this.snapshotCache.fetchedAt;
-    return age >= 0 && age < this.ttlMs ? this.snapshotCache : null;
+    return this.cache.fresh();
   }
 
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached). */
@@ -117,38 +113,9 @@ export class TmuxSnapshotStore {
     if (options.signal?.aborted) {
       throw new BackendError("aborted", "tmux request aborted");
     }
-    if (!force) {
-      const fresh = this.fresh();
-      if (fresh) return fresh;
-
-      if (this.snapshotInFlight) {
-        return raceAbort(this.snapshotInFlight, options.signal);
-      }
-      const generation = this.snapshotGeneration;
-      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
-      const created = this.captureSnapshot({})
-        .then((snap) => {
-          if (this.ttlMs > 0 && this.snapshotGeneration === generation) {
-            this.snapshotCache = snap;
-          }
-          return snap;
-        })
-        .finally(() => {
-          if (this.snapshotInFlight === created) {
-            this.snapshotInFlight = null;
-          }
-        });
-      created.catch(() => undefined);
-      this.snapshotInFlight = created;
-      return raceAbort(created, options.signal);
-    }
-
-    const generation = this.snapshotGeneration;
-    const snap = await this.captureSnapshot(options);
-    if (this.ttlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
-      this.snapshotCache = snap;
-    }
-    return snap;
+    // The shared fetch runs without a caller-specific signal so one caller aborting cannot cancel another.
+    if (!force) return this.cache.get(() => this.captureSnapshot({}), options.signal);
+    return this.cache.bypass(() => this.captureSnapshot(options), options.signal);
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<TmuxCachedSnapshot> {

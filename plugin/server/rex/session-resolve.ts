@@ -54,11 +54,9 @@ export class RexInspector {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     if (cached) {
-      const key = target.host ?? "";
-      const ttl = target.host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
-      const cached = this.snapshots.hostSnapshots.get(key);
-      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-        const hit = cached.processByPaneId.get(paneId);
+      const fresh = this.snapshots.freshHostSnapshot(target.host ?? "");
+      if (fresh) {
+        const hit = fresh.processByPaneId.get(paneId);
         if (hit) {
           return { type: "pane_process_info", process_info: hit };
         }
@@ -85,9 +83,8 @@ export class RexInspector {
     if (target.host !== null) {
       // Remote Rex pane: NEVER read local `/proc` or run local `/bin/ps`.
       if (cached) {
-        const ttl = this.config.remoteCacheTtlMs;
-        const snap = this.snapshots.hostSnapshots.get(target.host);
-        if (snap && ttl > 0 && Date.now() - snap.fetchedAt < ttl) {
+        const snap = this.snapshots.freshHostSnapshot(target.host);
+        if (snap) {
           const hit = snap.processByPaneId.get(paneId);
           if (hit) {
             return buildRemoteProcessIdentity({
@@ -282,10 +279,8 @@ export class RexInspector {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     if (!fresh) {
-      const key = target.host ?? "";
-      const ttl = target.host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
-      const cached = this.snapshots.hostSnapshots.get(key);
-      if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
+      const cached = this.snapshots.freshHostSnapshot(target.host ?? "");
+      if (cached) {
         const hit = cached.blocks.find((b) => b.id === target.id);
         if (hit) return hit;
       }

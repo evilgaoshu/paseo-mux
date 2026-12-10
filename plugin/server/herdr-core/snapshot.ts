@@ -1,6 +1,7 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import { rollupStatus } from "../backend/shell-quote.js";
+import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -46,31 +47,26 @@ export class HerdrCoreSnapshots {
   private readonly config: HerdrCoreConfig;
   private readonly rpc: HerdrCoreRpc;
   private readonly addresses: HcAddressState;
-  private snapshotCache: HerdrCoreSnapshot | null = null;
-  private snapshotInFlight: Promise<HerdrCoreSnapshot> | null = null;
+  private readonly snapshotCache: SnapshotCache<HerdrCoreSnapshot>;
   private spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
   private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
-  private snapshotGeneration = 0;
 
   constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; addresses: HcAddressState }) {
     this.config = deps.config;
     this.rpc = deps.rpc;
     this.addresses = deps.addresses;
+    this.snapshotCache = new SnapshotCache({
+      ttlMs: this.config.snapshotCacheTtlMs,
+      now: () => this.config.now(),
+      raceAbort,
+    });
   }
 
   /** Drops the cached snapshot and spaces; the generation bump keeps a fetch already in flight from caching its result. */
   invalidate(): void {
-    this.snapshotGeneration++;
-    this.snapshotCache = null;
-    this.snapshotInFlight = null;
+    this.snapshotCache.invalidate();
     this.spacesCache = null;
     this.spacesInFlight = null;
-  }
-
-  private freshSnapshotCache(): HerdrCoreSnapshot | null {
-    if (this.config.snapshotCacheTtlMs <= 0 || !this.snapshotCache) return null;
-    const age = this.config.now() - this.snapshotCache.fetchedAt;
-    return age >= 0 && age < this.config.snapshotCacheTtlMs ? this.snapshotCache : null;
   }
 
   /**
@@ -200,12 +196,12 @@ export class HerdrCoreSnapshots {
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     const nsPaneId = toHcPaneId(addr);
     if (cached && this.config.snapshotCacheTtlMs > 0) {
-      const fresh = this.freshSnapshotCache();
+      const fresh = this.snapshotCache.fresh();
       if (fresh) {
         const hit = await this.processInfoFromSnapshot(fresh, nsPaneId, addr);
         if (hit) return { type: "pane_process_info", process_info: hit };
       } else {
-        const hadInFlight = this.snapshotInFlight !== null;
+        const hadInFlight = this.snapshotCache.hasInFlight();
         const snap = await this.buildSnapshot(options, false);
         const hit = await this.processInfoFromSnapshot(snap, nsPaneId, addr);
         if (hit) return { type: "pane_process_info", process_info: hit };
@@ -231,11 +227,11 @@ export class HerdrCoreSnapshots {
       // Remote herdr-core terminal: NEVER read local `/proc`, run local `/bin/ps`, or call `resolveTty`.
       let term: HcTerminal | undefined;
       if (cached && this.config.snapshotCacheTtlMs > 0) {
-        const fresh = this.freshSnapshotCache();
+        const fresh = this.snapshotCache.fresh();
         if (fresh) {
           term = fresh.terminalsByPaneId.get(nsPaneId);
         } else {
-          const hadInFlight = this.snapshotInFlight !== null;
+          const hadInFlight = this.snapshotCache.hasInFlight();
           const snap = await this.buildSnapshot(options, false);
           term = snap.terminalsByPaneId.get(nsPaneId);
           if (!term && !hadInFlight) {
@@ -273,49 +269,20 @@ export class HerdrCoreSnapshots {
     if (options.signal?.aborted) {
       throw new BackendError("aborted", "herdr-core request aborted");
     }
-    if (!force) {
-      const fresh = this.freshSnapshotCache();
-      if (fresh) return fresh;
-
-      if (this.snapshotInFlight) {
-        return raceAbort(this.snapshotInFlight, options.signal);
-      }
-      const generation = this.snapshotGeneration;
-      // Run shared in-flight fetch without a caller-specific signal so one caller aborting cannot cancel another.
-      const created = this.captureSnapshot({})
-        .then((snap) => {
-          if (this.config.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
-            this.snapshotCache = snap;
-          }
-          return snap;
-        })
-        .finally(() => {
-          if (this.snapshotInFlight === created) {
-            this.snapshotInFlight = null;
-          }
-        });
-      created.catch(() => undefined);
-      this.snapshotInFlight = created;
-      return raceAbort(created, options.signal);
-    }
-
-    const generation = this.snapshotGeneration;
-    const snap = await this.captureSnapshot(options);
-    if (this.config.snapshotCacheTtlMs > 0 && !options.signal?.aborted && this.snapshotGeneration === generation) {
-      this.snapshotCache = snap;
-    }
-    return snap;
+    // The shared fetch runs without a caller-specific signal so one caller aborting cannot cancel another.
+    if (!force) return this.snapshotCache.get(() => this.captureSnapshot({}), options.signal);
+    return this.snapshotCache.bypass(() => this.captureSnapshot(options), options.signal);
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<HerdrCoreSnapshot> {
-    const generation = this.snapshotGeneration;
+    const generation = this.snapshotCache.generation;
     const terminals = await this.fetchLiveTerminals(options);
     const liveAddrs = new Set(terminals.map((t) => t.address));
     const nowMs = this.config.now();
     for (const key of this.addresses.lastTtyByAddr.keys()) {
       if (!liveAddrs.has(key)) this.addresses.lastTtyByAddr.delete(key);
     }
-    if (this.snapshotGeneration === generation) {
+    if (this.snapshotCache.generation === generation) {
       for (const key of this.addresses.revisionByAddr.keys()) {
         if (!liveAddrs.has(key)) this.addresses.revisionByAddr.delete(key);
       }
@@ -498,7 +465,7 @@ export class HerdrCoreSnapshots {
     if (this.spacesInFlight) {
       return raceAbort(this.spacesInFlight, options.signal);
     }
-    const generation = this.snapshotGeneration;
+    const generation = this.snapshotCache.generation;
     const created = (async (): Promise<HcSpaceDoc[]> => {
       try {
         const res = (await this.rpc.rpcCall(
@@ -507,7 +474,7 @@ export class HerdrCoreSnapshots {
           DEFAULT_REQUEST_TIMEOUT_MS,
         )) as { value?: { spaces?: HcSpaceDoc[] } | null };
         const spaces = Array.isArray(res?.value?.spaces) ? res.value.spaces : [];
-        if (this.config.snapshotCacheTtlMs > 0 && this.snapshotGeneration === generation) {
+        if (this.config.snapshotCacheTtlMs > 0 && this.snapshotCache.generation === generation) {
           this.spacesCache = { spaces, fetchedAt: this.config.now() };
         }
         return spaces;
