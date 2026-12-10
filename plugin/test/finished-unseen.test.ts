@@ -460,6 +460,83 @@ describe("FinishedUnseenStore safe pruning", () => {
     expect(store.prune([], "all")).toBe(0);
     expect(internals.viewerLeases.size).toBe(0);
   });
+
+  it("preserves terminal viewerLeases and agentTerminalHint for live panes temporarily marked plain, while keeping plain-excluding behavior for entries/baselines", () => {
+    const clock = 2_000_000;
+    const store = new FinishedUnseenStore({ now: () => clock, viewerLeaseTtlMs: 30_000 });
+    const internals = store as unknown as {
+      baselines: Map<string, unknown>;
+      viewerLeases: Map<string, Map<string, number>>;
+      agentTerminalHint: Map<string, string>;
+    };
+
+    // Pane 1: actively viewed pane whose agent is briefly undetected (`plain: true`).
+    store.observePane({
+      terminalId: "hc:plain-viewed",
+      sessionRef: ref1,
+      status: "working",
+      paseoAgentId: "chat-plain",
+    });
+    store.setViewing({
+      agentId: "chat-plain",
+      terminalId: "hc:plain-viewed",
+      viewerId: "desktop",
+      viewing: true,
+    });
+
+    // Pane 2: unseen pane whose agent is briefly undetected (`plain: true`).
+    store.observePane({ terminalId: "hc:plain-unseen", sessionRef: ref1, status: "working" });
+    expect(store.observePane({ terminalId: "hc:plain-unseen", sessionRef: ref1, status: "idle" })).toBe(true);
+    expect(store.isUnseen("hc:plain-unseen", ref1)).toBe(true);
+
+    // Pane 3: unhealthy backend pane (tmux) to verify unhealthy-backend invariant remains intact.
+    store.setViewing({
+      agentId: "chat-tmux-unhealthy",
+      terminalId: "tmux:%9",
+      viewerId: "desktop",
+      viewing: true,
+    });
+
+    // Prune while herdr-core is healthy (tmux unhealthy) and both hc panes appear as `plain: true`.
+    const removed = store.prune(
+      [
+        { terminalId: "hc:plain-viewed", sessionRef: null, plain: true },
+        { terminalId: "hc:plain-unseen", sessionRef: ref1, plain: true },
+      ],
+      new Set(["herdr-core"]),
+    );
+
+    // `entries` and `baselines` still exclude `plain: true` panes.
+    expect(removed).toBe(1);
+    expect(store.isUnseen("hc:plain-unseen", ref1)).toBe(false);
+    expect(internals.baselines.has("hc:plain-viewed")).toBe(false);
+    expect(internals.baselines.has("hc:plain-unseen")).toBe(false);
+
+    // `terminal:<id>` viewer lease and `agentTerminalHint` survive while the pane is live as `plain: true`.
+    expect(internals.agentTerminalHint.get("chat-plain")).toBe("hc:plain-viewed");
+    expect(internals.viewerLeases.has("terminal:hc:plain-viewed")).toBe(true);
+    expect(store.isViewing("hc:plain-viewed")).toBe(true);
+
+    // Unhealthy backend state is preserved.
+    expect(internals.agentTerminalHint.get("chat-tmux-unhealthy")).toBe("tmux:%9");
+    expect(internals.viewerLeases.has("terminal:tmux:%9")).toBe(true);
+    expect(store.isViewing("tmux:%9")).toBe(true);
+
+    // When `hc:plain-viewed` truly disappears from the live list on a healthy backend, hint and lease ARE deleted,
+    // while unhealthy tmux state still survives.
+    expect(store.prune([], new Set(["herdr-core"]))).toBe(0);
+    expect(internals.agentTerminalHint.has("chat-plain")).toBe(false);
+    expect(internals.viewerLeases.has("terminal:hc:plain-viewed")).toBe(false);
+    expect(store.isViewing("hc:plain-viewed")).toBe(false);
+    expect(internals.agentTerminalHint.get("chat-tmux-unhealthy")).toBe("tmux:%9");
+    expect(internals.viewerLeases.has("terminal:tmux:%9")).toBe(true);
+
+    // Once all backends are healthy and tmux pane is gone, its hint and lease ARE deleted too.
+    expect(store.prune([], "all")).toBe(0);
+    expect(internals.agentTerminalHint.has("chat-tmux-unhealthy")).toBe(false);
+    expect(internals.viewerLeases.has("terminal:tmux:%9")).toBe(false);
+    expect(store.isViewing("tmux:%9")).toBe(false);
+  });
 });
 
 describe("FinishedUnseenStore atomic persistence and safety", () => {

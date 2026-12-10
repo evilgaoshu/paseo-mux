@@ -1,12 +1,48 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaunchAgentOption } from "../client/helpers.js";
 
-let stateSlots: unknown[] = [];
+interface EffectSlot {
+  deps: readonly unknown[] | undefined;
+  cleanup?: () => void;
+  effect: () => unknown;
+}
+
+interface HookInstance {
+  stateSlots: unknown[];
+  refSlots: Array<{ current: unknown }>;
+  effectSlots: EffectSlot[];
+  unmounted: boolean;
+}
+
+function createHookInstance(): HookInstance {
+  return { stateSlots: [], refSlots: [], effectSlots: [], unmounted: false };
+}
+
+function unmountHookInstance(inst: HookInstance | null): void {
+  if (!inst || inst.unmounted) return;
+  inst.unmounted = true;
+  for (const entry of inst.effectSlots) entry.cleanup?.();
+  inst.effectSlots = [];
+}
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return next.some((v, i) => !Object.is(v, prev[i]));
+}
+
+let activeInstance: HookInstance = createHookInstance();
 let stateCursor = 0;
+let refCursor = 0;
+let effectCursor = 0;
+let pendingEffects: number[] = [];
 
 function resetHooks(): void {
-  stateSlots = [];
+  unmountHookInstance(activeInstance);
+  activeInstance = createHookInstance();
   stateCursor = 0;
+  refCursor = 0;
+  effectCursor = 0;
+  pendingEffects = [];
 }
 
 const mockToast = { show: vi.fn(), error: vi.fn() };
@@ -20,14 +56,32 @@ vi.mock("react", async () => {
   return {
     ...actual,
     useState: <T,>(init: T | (() => T)) => {
+      const inst = activeInstance;
       const idx = stateCursor++;
-      if (!(idx in stateSlots)) {
-        stateSlots[idx] = typeof init === "function" ? (init as () => T)() : init;
+      if (!(idx in inst.stateSlots)) {
+        inst.stateSlots[idx] = typeof init === "function" ? (init as () => T)() : init;
       }
       const setState = (next: T | ((prev: T) => T)) => {
-        stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateSlots[idx] as T) : next;
+        inst.stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(inst.stateSlots[idx] as T) : next;
       };
-      return [stateSlots[idx] as T, setState] as const;
+      return [inst.stateSlots[idx] as T, setState] as const;
+    },
+    useRef: <T,>(init: T) => {
+      const inst = activeInstance;
+      const idx = refCursor++;
+      if (!(idx in inst.refSlots)) {
+        inst.refSlots[idx] = { current: init };
+      }
+      return inst.refSlots[idx] as { current: T };
+    },
+    useEffect: (effect: () => unknown, deps?: readonly unknown[]) => {
+      const inst = activeInstance;
+      const idx = effectCursor++;
+      const prev = inst.effectSlots[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        inst.effectSlots[idx] = { deps, cleanup: prev?.cleanup, effect };
+        pendingEffects.push(idx);
+      }
     },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
@@ -153,7 +207,12 @@ async function loadNewSheetModule(): Promise<NewSheetModule> {
   return (await import(modPath)) as NewSheetModule;
 }
 
+interface MutateCallOptions {
+  onSuccess?: (result: Record<string, unknown>) => void;
+}
+
 async function renderNewSheet(overrides: {
+  instance?: HookInstance;
   open?: boolean;
   initialWorkspaceId?: string | null;
   workspaces?: typeof defaultWorkspaces;
@@ -162,7 +221,12 @@ async function renderNewSheet(overrides: {
   onChanged?: ReturnType<typeof vi.fn>;
   onClose?: ReturnType<typeof vi.fn>;
 } = {}) {
+  const inst = overrides.instance ?? activeInstance;
+  activeInstance = inst;
   stateCursor = 0;
+  refCursor = 0;
+  effectCursor = 0;
+  pendingEffects = [];
   capturedMutations = [];
   const { NewSheet, NEW_SHEET_CREATE_MUTATION_KEY } = await loadNewSheetModule();
   const navigation = overrides.navigation ?? { openAgent: vi.fn(), openWorkspace: vi.fn() };
@@ -181,7 +245,42 @@ async function renderNewSheet(overrides: {
       onChanged,
     }),
   );
-  return { tree, navigation, onChanged, onClose, mutationKey: NEW_SHEET_CREATE_MUTATION_KEY };
+  for (const idx of pendingEffects) {
+    const entry = inst.effectSlots[idx]!;
+    entry.cleanup?.();
+    const cleanup = entry.effect();
+    entry.cleanup = typeof cleanup === "function" ? (cleanup as () => void) : undefined;
+  }
+  pendingEffects = [];
+  return {
+    instance: inst,
+    unmount: () => unmountHookInstance(inst),
+    replayStrictModeEffects: () => {
+      for (const entry of inst.effectSlots) {
+        entry.cleanup?.();
+        const cleanup = entry.effect();
+        entry.cleanup = typeof cleanup === "function" ? (cleanup as () => void) : undefined;
+      }
+    },
+    tree,
+    navigation,
+    onChanged,
+    onClose,
+    mutationOptions: capturedMutations[0],
+    mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
+  };
+}
+
+function submitStart(tree: unknown): MutateCallOptions {
+  const startBtn = collectElements(tree, (el) => el.type === Button && el.props?.kind === "primary")[0];
+  expect(startBtn).toBeDefined();
+  const callsBefore = mockCreateMutation.mutate.mock.calls.length;
+  (startBtn!.props!.onPress as () => void)();
+  expect(mockCreateMutation.mutate.mock.calls.length).toBe(callsBefore + 1);
+  const [variables, callOptions] = mockCreateMutation.mutate.mock.calls[callsBefore] as [unknown, MutateCallOptions | undefined];
+  expect(variables).toBeUndefined();
+  expect(typeof callOptions?.onSuccess).toBe("function");
+  return callOptions!;
 }
 
 beforeEach(() => {
@@ -274,27 +373,190 @@ describe("NewSheet error toast and re-entry guard", () => {
     expect(mockCreateMutation.mutate).toHaveBeenCalledOnce();
   });
 
-  it("preserves success path behavior for agent, workspace, and note results", async () => {
+  it("preserves mounted success path for agent, workspace, and note results without duplicate toasts", async () => {
     const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
     const onChanged = vi.fn();
     const onClose = vi.fn();
-    await renderNewSheet({ navigation, onChanged, onClose });
+    const rendered = await renderNewSheet({ navigation, onChanged, onClose });
+    const mutationOnSuccess = rendered.mutationOptions!.onSuccess as (result: Record<string, unknown>) => void;
 
-    const onSuccess = capturedMutations[0]!.onSuccess as (result: Record<string, unknown>) => void;
-
-    onSuccess({ agentId: "ag-1", note: null });
+    // Agent launch while sheet remains mounted: closes, navigates to agent, no completion toast.
+    const agentCall = submitStart(rendered.tree);
+    const agentResult = { agentId: "ag-1", note: null };
+    mutationOnSuccess(agentResult);
+    agentCall.onSuccess!(agentResult);
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "ag-1" });
+    expect(mockToast.show).not.toHaveBeenCalled();
 
-    onSuccess({ agentId: null, workspaceId: "ws-2", note: null });
+    // Workspace terminal open while mounted: closes, navigates to workspace, no completion toast.
+    const workspaceCall = submitStart(rendered.tree);
+    const workspaceResult = { agentId: null, workspaceId: "ws-2", note: null };
+    mutationOnSuccess(workspaceResult);
+    workspaceCall.onSuccess!(workspaceResult);
     expect(onChanged).toHaveBeenCalledTimes(2);
     expect(onClose).toHaveBeenCalledTimes(2);
     expect(navigation.openWorkspace).toHaveBeenCalledWith({ workspaceId: "ws-2" });
+    expect(mockToast.show).not.toHaveBeenCalled();
 
-    onSuccess({ agentId: null, note: "Opened in external terminal" });
+    // Note result while mounted: closes and shows the note toast exactly once (no duplicate from mutation-level onSuccess).
+    const noteCall = submitStart(rendered.tree);
+    const noteResult = { agentId: null, note: "Opened in external terminal" };
+    mutationOnSuccess(noteResult);
+    noteCall.onSuccess!(noteResult);
     expect(onChanged).toHaveBeenCalledTimes(3);
     expect(onClose).toHaveBeenCalledTimes(3);
+    expect(mockToast.show).toHaveBeenCalledTimes(1);
     expect(mockToast.show).toHaveBeenCalledWith("Opened in external terminal", { variant: "info" });
+  });
+
+  it("does not close or navigate a reopened sheet when an unmounted create resolves, and shows a completion toast", async () => {
+    const firstInstance = createHookInstance();
+    const firstNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const firstOnChanged = vi.fn();
+    const firstOnClose = vi.fn();
+    const firstSheet = await renderNewSheet({
+      instance: firstInstance,
+      navigation: firstNav,
+      onChanged: firstOnChanged,
+      onClose: firstOnClose,
+    });
+
+    const firstCall = submitStart(firstSheet.tree);
+
+    // Simulate a prop update while the create is pending (TanStack Query updates the pending mutation's hook-level
+    // options on re-render) to ensure the unmounted completion toast keeps the label captured at submission time.
+    mockCreateMutation.isPending = true;
+    const updatedWorkspaces = [
+      { id: "hc:ws:1", number: 1, label: "renamed-later", cwd: "/repo", remoteMachines: [] as readonly string[] },
+    ];
+    const firstRerendered = await renderNewSheet({
+      instance: firstInstance,
+      workspaces: updatedWorkspaces,
+      navigation: firstNav,
+      onChanged: firstOnChanged,
+      onClose: firstOnClose,
+    });
+    const latestFirstMutationOnSuccess = firstRerendered.mutationOptions!.onSuccess as (result: Record<string, unknown>) => void;
+
+    // User closes the first sheet while create is still in flight, then reopens a brand-new sheet instance.
+    firstSheet.unmount();
+
+    mockCreateMutation.isPending = false;
+    mockIsMutatingImpl = (filters) => {
+      const key = filters?.mutationKey;
+      return Array.isArray(key) && key[0] === "mux" && key[1] === "new-sheet" && key[2] === "create" ? 1 : 0;
+    };
+    const secondInstance = createHookInstance();
+    const secondNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const secondOnChanged = vi.fn();
+    const secondOnClose = vi.fn();
+    const secondSheet = await renderNewSheet({
+      instance: secondInstance,
+      navigation: secondNav,
+      onChanged: secondOnChanged,
+      onClose: secondOnClose,
+    });
+    const secondBtn = collectElements(secondSheet.tree, (el) => el.type === Button && el.props?.kind === "primary")[0];
+    expect(secondBtn?.props).toMatchObject({ label: "Starting Claude Code…", disabled: true });
+
+    // Old mutation resolves after unmount: TanStack Query invokes hook-level onSuccess only (skipping call-level
+    // onSuccess because the old observer unsubscribed on unmount).
+    const resolved = { agentId: "ag-old", note: null };
+    latestFirstMutationOnSuccess(resolved);
+
+    expect(firstOnChanged).toHaveBeenCalledOnce();
+    expect(firstOnClose).not.toHaveBeenCalled();
+    expect(secondOnClose).not.toHaveBeenCalled();
+    expect(firstNav.openAgent).not.toHaveBeenCalled();
+    expect(firstNav.openWorkspace).not.toHaveBeenCalled();
+    expect(secondNav.openAgent).not.toHaveBeenCalled();
+    expect(secondNav.openWorkspace).not.toHaveBeenCalled();
+    expect(mockToast.show).toHaveBeenCalledOnce();
+    expect(mockToast.show).toHaveBeenCalledWith("Started Claude Code in main", { variant: "success" });
+
+    // Belt-and-suspenders: even if a custom harness invokes the old call-level onSuccess after unmount, it is a no-op.
+    firstCall.onSuccess!(resolved);
+    expect(firstOnClose).not.toHaveBeenCalled();
+    expect(secondOnClose).not.toHaveBeenCalled();
+    expect(firstNav.openAgent).not.toHaveBeenCalled();
+    expect(secondNav.openAgent).not.toHaveBeenCalled();
+    expect(mockToast.show).toHaveBeenCalledOnce();
+
+    secondSheet.unmount();
+  });
+
+  it("shows the note or terminal completion toast when an unmounted create resolves", async () => {
+    // Note result after unmount: shows result.note once as info, never closes or navigates.
+    const noteInstance = createHookInstance();
+    const noteNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const noteOnChanged = vi.fn();
+    const noteOnClose = vi.fn();
+    const noteSheet = await renderNewSheet({
+      instance: noteInstance,
+      navigation: noteNav,
+      onChanged: noteOnChanged,
+      onClose: noteOnClose,
+    });
+    const noteMutationOnSuccess = noteSheet.mutationOptions!.onSuccess as (result: Record<string, unknown>) => void;
+    const noteCall = submitStart(noteSheet.tree);
+    noteSheet.unmount();
+
+    const noteResult = { agentId: null, note: "Opened a new terminal in main. Open it from the list below." };
+    noteMutationOnSuccess(noteResult);
+    noteCall.onSuccess!(noteResult);
+    expect(noteOnChanged).toHaveBeenCalledOnce();
+    expect(noteOnClose).not.toHaveBeenCalled();
+    expect(noteNav.openAgent).not.toHaveBeenCalled();
+    expect(noteNav.openWorkspace).not.toHaveBeenCalled();
+    expect(mockToast.show).toHaveBeenCalledOnce();
+    expect(mockToast.show).toHaveBeenCalledWith("Opened a new terminal in main. Open it from the list below.", { variant: "info" });
+
+    // Terminal creation after unmount: shows terminal completion toast once as success.
+    mockToast.show.mockClear();
+    const termInstance = createHookInstance();
+    const termNav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const termOnChanged = vi.fn();
+    const termOnClose = vi.fn();
+    const termSheet = await renderNewSheet({
+      instance: termInstance,
+      launchAgents: [],
+      navigation: termNav,
+      onChanged: termOnChanged,
+      onClose: termOnClose,
+    });
+    const termMutationOnSuccess = termSheet.mutationOptions!.onSuccess as (result: Record<string, unknown>) => void;
+    const termCall = submitStart(termSheet.tree);
+    termSheet.unmount();
+
+    const termResult = { agentId: null, workspaceId: "ws-2", note: null };
+    termMutationOnSuccess(termResult);
+    termCall.onSuccess!(termResult);
+    expect(termOnChanged).toHaveBeenCalledOnce();
+    expect(termOnClose).not.toHaveBeenCalled();
+    expect(termNav.openWorkspace).not.toHaveBeenCalled();
+    expect(mockToast.show).toHaveBeenCalledOnce();
+    expect(mockToast.show).toHaveBeenCalledWith("Opened terminal in main", { variant: "success" });
+  });
+
+  it("keeps mountedRef true across React StrictMode effect replay", async () => {
+    const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+    const sheet = await renderNewSheet({ navigation, onChanged, onClose });
+    // StrictMode runs effect cleanup then re-runs the effect while the component stays mounted.
+    sheet.replayStrictModeEffects();
+
+    const mutationOnSuccess = sheet.mutationOptions!.onSuccess as (result: Record<string, unknown>) => void;
+    const call = submitStart(sheet.tree);
+    const result = { agentId: "ag-strict", note: null };
+    mutationOnSuccess(result);
+    call.onSuccess!(result);
+
+    expect(onChanged).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "ag-strict" });
+    expect(mockToast.show).not.toHaveBeenCalled();
   });
 });

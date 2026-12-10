@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -78,6 +78,15 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const [folder, setFolder] = useState("");
   const [name, setName] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const submittedCompletionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const agent = launchAgents.find((option) => option.provider === what) ?? null;
   const workspace = where.kind === "workspace" ? workspaces.find((candidate) => candidate.id === where.id) ?? null : null;
@@ -85,6 +94,10 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const blockedReason = agent ? agentBlockedReason(workspace) : null;
   const agentBlocked = blockedReason !== null;
   const resolveHome = useResolveHome();
+  const place = workspace ? workspaceText(workspace) : folder.trim() ? shortPath(folder.trim()) : null;
+  const completionMessage = agent
+    ? (place ? `Started ${agent.label} in ${place}` : `Started ${agent.label}`)
+    : (place ? `Opened terminal in ${place}` : "Opened terminal");
 
   const mutation = useMutation({
     mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
@@ -101,12 +114,14 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
         return { label: created.label, paneId: created.paneId, terminalId: created.terminalId, cwd: created.cwd, attach: created.attach ?? null };
       }, resolveHome);
     },
+    // Instance-independent side effects only: refresh the list, and if this sheet instance already unmounted while
+    // creating, surface a completion toast instead of closing or navigating whatever the user opened afterwards.
     onSuccess: (result) => {
       onChanged();
-      onClose();
-      if (result.agentId !== null) navigation?.openAgent({ agentId: result.agentId });
-      else if (result.note === null) navigation?.openWorkspace({ workspaceId: result.workspaceId });
-      else toast.show(result.note, { variant: "info" });
+      if (!mountedRef.current) {
+        if (result.note !== null) toast.show(result.note, { variant: "info" });
+        else toast.show(submittedCompletionRef.current ?? (result.agentId !== null ? "Started agent" : "Opened terminal"), { variant: "success" });
+      }
     },
     // A pane may exist even when opening it failed, so refresh the list either way.
     // Toast the error too so it still surfaces if the sheet was closed while creating.
@@ -123,15 +138,26 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
     if (starting || !navigation || agentBlocked) return;
     const invalid = where.kind === "folder" ? validateFolder(folder) : null;
     setLocalError(invalid);
-    if (!invalid) mutate();
-  }, [starting, navigation, agentBlocked, where.kind, folder, mutate]);
+    if (invalid) return;
+    submittedCompletionRef.current = completionMessage;
+    mutate(undefined, {
+      // UI-instance-bound actions stay in the call-level callback: TanStack Query skips it once the initiating
+      // observer unmounts, and mountedRef guards against any custom harness invoking it after unmount.
+      onSuccess: (result) => {
+        if (!mountedRef.current) return;
+        onClose();
+        if (result.agentId !== null) navigation?.openAgent({ agentId: result.agentId });
+        else if (result.note === null) navigation?.openWorkspace({ workspaceId: result.workspaceId });
+        else toast.show(result.note, { variant: "info" });
+      },
+    });
+  }, [starting, navigation, agentBlocked, where.kind, folder, completionMessage, mutate, onClose, toast]);
 
   const pickFolder = useCallback((next: string) => {
     setFolder(next);
     if (localError) setLocalError(null);
   }, [localError]);
 
-  const place = workspace ? workspaceText(workspace) : folder.trim() ? shortPath(folder.trim()) : null;
   const verb = agent ? `Start ${agent.label}` : "Open terminal";
   const startLabel = starting ? (agent ? `Starting ${agent.label}…` : "Opening…") : place ? `${verb} in ${place}` : verb;
   const sortedWorkspaces = useMemo(() => [...workspaces].sort((a, b) => a.number - b.number), [workspaces]);
