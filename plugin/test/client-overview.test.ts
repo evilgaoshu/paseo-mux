@@ -33,7 +33,7 @@ let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn>
 let mockRemoteHostsState: TestRemoteHostsState;
 const mockCopyText = vi.fn();
 const useRemoteHostsSpy = vi.fn(
-  (_workspaces: unknown, _currentServerId?: string | null, _hostFilter?: string) => mockRemoteHostsState,
+  (_workspaces: unknown, _currentServerId?: string | null, _hostFilter?: string, _backendFilter?: string) => mockRemoteHostsState,
 );
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
@@ -103,8 +103,8 @@ vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
   useOverview: () => mockOverviewState,
-  useRemoteHosts: (workspaces: unknown, currentServerId?: string | null, hostFilter?: string) =>
-    useRemoteHostsSpy(workspaces, currentServerId, hostFilter),
+  useRemoteHosts: (workspaces: unknown, currentServerId?: string | null, hostFilter?: string, backendFilter?: string) =>
+    useRemoteHostsSpy(workspaces, currentServerId, hostFilter, backendFilter),
   useTick: useTickSpy,
 }));
 
@@ -726,7 +726,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
       { refresh, host: { id: "srv_mac", label: "MacBook Pro" } },
     );
 
-    expect(useRemoteHostsSpy).toHaveBeenCalledWith(workspaces, "srv_mac", "all");
+    expect(useRemoteHostsSpy).toHaveBeenCalledWith(workspaces, "srv_mac", "all", "all");
     const section = collectElements(tree, (el) => el.type === WorkspaceSection)[0];
     expect(section?.props?.remoteHosts).toBe(mockRemoteHostsState);
     const sheet = collectElements(tree, (el) => el.type === PaneSheet)[0];
@@ -769,6 +769,74 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     // A host filter whose panes are gone falls back to "all", and so does polling.
     await renderOverview({ ...data, workspaces: workspaceWith([piAgent("hc:t1"), piAgent("hc:homelab/t2")]) });
     expect(lastHostFilter()).toBe("all");
+  });
+
+  it("scopes remote host polling to the active Backend filter chip, and keeps the refresh button re-probing in scope", async () => {
+    const refresh = vi.fn();
+    const refreshRemote = vi.fn();
+    mockRemoteHostsState = { ...mockRemoteHostsState, refreshRemote };
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      backends: {
+        herdrCore: { enabled: true, status: "connected" },
+        rex: { enabled: true, status: "connected" },
+        tmux: { enabled: true, status: "connected" },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: [
+        ...workspaceWith([piAgent("hc:t1"), piAgent("hc:homelab/t2")]),
+        {
+          workspaceId: "tmux:ws:2",
+          number: 2,
+          label: "tmux-ws",
+          focused: false,
+          cwd: "/repo2",
+          status: "idle",
+          tabs: [{ tabId: "tmux:tab:1", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("tmux:%1")] }],
+        },
+      ],
+    };
+    const backendChip = (tree: unknown, label: string) => {
+      const tablist = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Backend")[0];
+      return collectElements(tablist, (el) => el.type === Chip && el.props?.label === label)[0];
+    };
+    const lastScope = () => useRemoteHostsSpy.mock.calls.at(-1)?.slice(2);
+    const render = () => renderOverview(data, undefined, { refresh });
+
+    let tree = await render();
+    expect(lastScope()).toEqual(["all", "all"]);
+
+    // tmux and Rex hide every remote (herdr-core) pane, and the screen passes the filter on so nothing remote polls.
+    (backendChip(tree, "tmux")?.props?.onPress as (() => void) | undefined)?.();
+    tree = await render();
+    expect(lastScope()).toEqual(["all", "tmux"]);
+    expect(collectElements(tree, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { workspace: { id: string } }).workspace.id)).toEqual([
+      "tmux:ws:2",
+    ]);
+    // The refresh button still goes through refreshRemote, which re-probes only the hosts in scope (none here).
+    (collectElements(tree, (el) => el.type === IconButton && el.props?.label === "Refresh")[0]!.props!.onPress as () => void)();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refreshRemote).toHaveBeenCalledTimes(1);
+
+    (backendChip(tree, "Rex")?.props?.onPress as (() => void) | undefined)?.();
+    tree = await render();
+    expect(lastScope()).toEqual(["all", "rex"]);
+
+    (backendChip(tree, "herdr-core")?.props?.onPress as (() => void) | undefined)?.();
+    tree = await render();
+    expect(lastScope()).toEqual(["all", "herdr-core"]);
+
+    // A backend filter the daemon no longer offers falls back to "all", and so does polling.
+    (backendChip(tree, "tmux")?.props?.onPress as (() => void) | undefined)?.();
+    await render();
+    expect(lastScope()).toEqual(["all", "tmux"]);
+    await renderOverview({
+      ...data,
+      backends: { herdrCore: { enabled: true, status: "connected" }, tmux: { enabled: false, status: "disabled" } },
+      workspaces: data.workspaces.slice(0, 1),
+    });
+    expect(lastScope()).toEqual(["all", "all"]);
   });
 
   it("hides WorkspaceSection setup footer when remote herdr-core host is ready, shows accurate non-setup/setup footers, and keeps Rex unchanged", async () => {
@@ -948,13 +1016,17 @@ describe("MuxOverviewScreen virtualized list", () => {
 
     // Taps on chips or the search's clear button land while the keyboard is up, as on the old ScrollView.
     expect(props.keyboardShouldPersistTaps).toBe("handled");
+    // Scrolling the list puts the keyboard away.
+    expect(props.keyboardDismissMode).toBe("on-drag");
 
     // The header is an element, not a component type that would remount (and drop the search box's focus) on every
     // render, and it holds the title bar, search and filters but no section.
     const header = props.ListHeaderComponent as ElementNode;
     expect(typeof header).toBe("object");
     expect(header.type).toBe("View");
-    expect(collectElements(header, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")).toHaveLength(1);
+    const searchInputs = collectElements(header, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes");
+    expect(searchInputs).toHaveLength(1);
+    expect(searchInputs[0]!.props?.returnKeyType).toBe("search");
     expect(collectElements(header, (el) => el.type === "View" && el.props?.accessibilityRole === "tablist").length).toBeGreaterThan(0);
     expect(collectElements(header, (el) => el.type === WorkspaceSection)).toEqual([]);
 
