@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { FolderField } from "../folder-field.js";
@@ -16,6 +16,9 @@ import type { Navigation, Styles, Theme } from "./styles.js";
 type Workspace = FlatAgent["workspace"] & { remoteMachines: readonly string[] };
 /** Where the new pane goes: a new tab in an existing backend workspace, or a new workspace in a folder. */
 type Where = { kind: "workspace"; id: string } | { kind: "folder" };
+
+/** Stable TanStack Query mutation key so closing and reopening the sheet still reflects an in-flight create. */
+export const NEW_SHEET_CREATE_MUTATION_KEY = ["mux", "new-sheet", "create"] as const;
 
 /**
  * One sheet for everything "new": pick what to run (an agent, or a plain terminal) and where (an existing workspace, or a
@@ -84,6 +87,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const resolveHome = useResolveHome();
 
   const mutation = useMutation({
+    mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
     mutationFn: async (): Promise<NewAgentResult> => {
       const title = name.trim() || undefined;
       if (workspace) {
@@ -105,16 +109,22 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
       else toast.show(result.note, { variant: "info" });
     },
     // A pane may exist even when opening it failed, so refresh the list either way.
-    onError: () => onChanged(),
+    // Toast the error too so it still surfaces if the sheet was closed while creating.
+    onError: (error) => {
+      onChanged();
+      toast.error(errorMessage(error));
+    },
   });
   const { isPending, error, mutate } = mutation;
+  const createInFlight = useIsMutating({ mutationKey: NEW_SHEET_CREATE_MUTATION_KEY }) > 0;
+  const starting = isPending || createInFlight;
 
   const start = useCallback(() => {
-    if (isPending || !navigation || agentBlocked) return;
+    if (starting || !navigation || agentBlocked) return;
     const invalid = where.kind === "folder" ? validateFolder(folder) : null;
     setLocalError(invalid);
     if (!invalid) mutate();
-  }, [isPending, navigation, agentBlocked, where.kind, folder, mutate]);
+  }, [starting, navigation, agentBlocked, where.kind, folder, mutate]);
 
   const pickFolder = useCallback((next: string) => {
     setFolder(next);
@@ -123,7 +133,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
 
   const place = workspace ? workspaceText(workspace) : folder.trim() ? shortPath(folder.trim()) : null;
   const verb = agent ? `Start ${agent.label}` : "Open terminal";
-  const startLabel = isPending ? (agent ? `Starting ${agent.label}…` : "Opening…") : place ? `${verb} in ${place}` : verb;
+  const startLabel = starting ? (agent ? `Starting ${agent.label}…` : "Opening…") : place ? `${verb} in ${place}` : verb;
   const sortedWorkspaces = useMemo(() => [...workspaces].sort((a, b) => a.number - b.number), [workspaces]);
 
   return (
@@ -131,9 +141,9 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
       <SheetSection label="Run" styles={styles}>
         <View style={styles.wrap}>
           {launchAgents.map((option) => (
-            <Chip key={option.provider} label={option.label} selected={what === option.provider} disabled={isPending} onPress={() => setWhat(option.provider)} styles={styles} theme={theme} />
+            <Chip key={option.provider} label={option.label} selected={what === option.provider} disabled={starting} onPress={() => setWhat(option.provider)} styles={styles} theme={theme} />
           ))}
-          <Chip label="Terminal" selected={!agent} disabled={isPending} onPress={() => setWhat(TERMINAL_LAUNCH_ID)} styles={styles} theme={theme} />
+          <Chip label="Terminal" selected={!agent} disabled={starting} onPress={() => setWhat(TERMINAL_LAUNCH_ID)} styles={styles} theme={theme} />
         </View>
         {!agent ? <Text style={styles.small}>An empty pane, opened here as a terminal. Start anything you like in it.</Text> : null}
       </SheetSection>
@@ -145,13 +155,13 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
               key={candidate.id}
               label={candidate.remoteMachines.length ? `${workspaceText(candidate)} · on ${candidate.remoteMachines.join(", ")}` : workspaceText(candidate)}
               selected={where.kind === "workspace" && where.id === candidate.id}
-              disabled={isPending}
+              disabled={starting}
               onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
               styles={styles}
               theme={theme}
             />
           ))}
-          <Chip label="New folder…" selected={where.kind === "folder"} disabled={isPending} onPress={() => setWhere({ kind: "folder" })} styles={styles} theme={theme} />
+          <Chip label="New folder…" selected={where.kind === "folder"} disabled={starting} onPress={() => setWhere({ kind: "folder" })} styles={styles} theme={theme} />
         </View>
         {workspace?.cwd ? (
           <Text style={styles.small} numberOfLines={1}>{workspace.remoteMachines.length ? `${workspace.remoteMachines.join(", ")}: ${workspace.cwd}` : workspace.cwd}</Text>
@@ -164,7 +174,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
               placeholderTextColor={theme.colors.foregroundMuted}
               value={folder}
               onChangeText={pickFolder}
-              editable={!isPending}
+              editable={!starting}
               onSubmitEditing={start}
               styles={styles}
             />
@@ -180,14 +190,14 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
           placeholderTextColor={theme.colors.foregroundMuted}
           value={name}
           onChangeText={setName}
-          editable={!isPending}
+          editable={!starting}
           maxLength={80}
           style={styles.input}
         />
       </SheetSection>
 
       <View style={styles.actions}>
-        <Button kind="primary" label={startLabel} disabled={isPending || !navigation || agentBlocked} onPress={start} styles={styles} />
+        <Button kind="primary" label={startLabel} disabled={starting || !navigation || agentBlocked} onPress={start} styles={styles} />
       </View>
       <ErrorText error={localError ?? (error ? errorMessage(error) : null)} styles={styles} />
     </>

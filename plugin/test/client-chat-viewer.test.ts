@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OVERVIEW_QUERY_KEY } from "../client/helpers.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
@@ -7,21 +8,38 @@ type EffectEntry = {
   effect: () => (() => void) | void;
 };
 
-let stateValues: unknown[] = [];
+interface ComponentInstance {
+  type: (props: Record<string, unknown>) => unknown;
+  props: Record<string, unknown>;
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  effects: EffectEntry[];
+  child: ComponentInstance | null;
+  unmounted: boolean;
+}
+
+let rootInstance: ComponentInstance | null = null;
+let activeInstance: ComponentInstance | null = null;
 let stateIdx = 0;
-let refValues: { current: unknown }[] = [];
 let refIdx = 0;
-let effectEntries: EffectEntry[] = [];
 let effectIdx = 0;
 let pendingEffects: number[] = [];
 
-function resetHookRuntime() {
-  for (const entry of effectEntries) entry.cleanup?.();
-  stateValues = [];
+function unmountInstance(inst: ComponentInstance | null): void {
+  if (!inst || inst.unmounted) return;
+  inst.unmounted = true;
+  unmountInstance(inst.child);
+  inst.child = null;
+  for (const entry of inst.effects) entry.cleanup?.();
+  inst.effects = [];
+}
+
+function resetHookRuntime(): void {
+  unmountInstance(rootInstance);
+  rootInstance = null;
+  activeInstance = null;
   stateIdx = 0;
-  refValues = [];
   refIdx = 0;
-  effectEntries = [];
   effectIdx = 0;
   pendingEffects = [];
 }
@@ -31,48 +49,132 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
   return next.some((v, i) => !Object.is(v, prev[i]));
 }
 
-function renderComponent<T>(fn: () => T): T {
+function renderInstance(inst: ComponentInstance): unknown {
+  const prevActive = activeInstance;
+  const prevState = stateIdx;
+  const prevRef = refIdx;
+  const prevEffect = effectIdx;
+  const prevPending = pendingEffects;
+
+  activeInstance = inst;
   stateIdx = 0;
   refIdx = 0;
   effectIdx = 0;
   pendingEffects = [];
-  const result = fn();
-  for (const idx of pendingEffects) {
-    const entry = effectEntries[idx]!;
+
+  const result = inst.type(inst.props);
+  const toRun = pendingEffects;
+
+  activeInstance = prevActive;
+  stateIdx = prevState;
+  refIdx = prevRef;
+  effectIdx = prevEffect;
+  pendingEffects = prevPending;
+
+  let leaf: unknown = result;
+  if (result && typeof result === "object" && "type" in result && typeof (result as { type: unknown }).type === "function") {
+    const el = result as { type: (props: Record<string, unknown>) => unknown; props?: Record<string, unknown> };
+    const nextProps = el.props ?? {};
+    if (inst.child && inst.child.type === el.type) {
+      inst.child.props = nextProps;
+    } else {
+      unmountInstance(inst.child);
+      inst.child = {
+        type: el.type,
+        props: nextProps,
+        states: [],
+        refs: [],
+        effects: [],
+        child: null,
+        unmounted: false,
+      };
+    }
+    leaf = renderInstance(inst.child);
+  } else if (inst.child) {
+    unmountInstance(inst.child);
+    inst.child = null;
+  }
+
+  for (const idx of toRun) {
+    const entry = inst.effects[idx]!;
     entry.cleanup?.();
     entry.cleanup = entry.effect();
   }
-  return result;
+
+  return leaf;
+}
+
+function renderComponent(
+  Component: (props: Record<string, unknown>) => unknown,
+  props: Record<string, unknown>,
+): unknown {
+  if (rootInstance && rootInstance.type === Component) {
+    rootInstance.props = props;
+  } else {
+    unmountInstance(rootInstance);
+    rootInstance = {
+      type: Component,
+      props,
+      states: [],
+      refs: [],
+      effects: [],
+      child: null,
+      unmounted: false,
+    };
+  }
+  return renderInstance(rootInstance);
 }
 
 let mockProvider: string | null = "mux-claude";
+let mockArchivedAt: string | null = null;
 let mockForeground = true;
+let mockOverviewCache: unknown = undefined;
+const mockAgentSelections: unknown[] = [];
+const mockUseAppForeground = vi.fn(() => mockForeground);
 const mockMarkSeen = vi.fn(async (_input: Record<string, unknown>) => ({ cleared: true }));
+const mockSetQueryData = vi.fn((queryKey: unknown, updater: unknown) => {
+  if (
+    Array.isArray(queryKey) &&
+    queryKey.length === OVERVIEW_QUERY_KEY.length &&
+    queryKey.every((part, i) => part === OVERVIEW_QUERY_KEY[i])
+  ) {
+    mockOverviewCache = typeof updater === "function" ? (updater as (prev: unknown) => unknown)(mockOverviewCache) : updater;
+  }
+  return mockOverviewCache;
+});
+const mockQueryClient = {
+  setQueryData: mockSetQueryData,
+  invalidateQueries: vi.fn(),
+};
 
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
   return {
     ...actual,
     useState: <T,>(init: T | (() => T)) => {
+      const inst = activeInstance!;
       const idx = stateIdx++;
-      if (!(idx in stateValues)) {
-        stateValues[idx] = typeof init === "function" ? (init as () => T)() : init;
+      if (!(idx in inst.states)) {
+        inst.states[idx] = typeof init === "function" ? (init as () => T)() : init;
       }
       const setState = (next: T | ((prev: T) => T)) => {
-        stateValues[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateValues[idx] as T) : next;
+        if (inst.unmounted) return;
+        inst.states[idx] = typeof next === "function" ? (next as (prev: T) => T)(inst.states[idx] as T) : next;
       };
-      return [stateValues[idx] as T, setState] as const;
+      return [inst.states[idx] as T, setState] as const;
     },
     useRef: <T,>(init: T) => {
+      const inst = activeInstance!;
       const idx = refIdx++;
-      if (!(idx in refValues)) refValues[idx] = { current: init };
-      return refValues[idx] as { current: T };
+      if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
+      return inst.refs[idx] as { current: T };
     },
     useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
+      const inst = activeInstance!;
       const idx = effectIdx++;
-      const prev = effectEntries[idx];
+      const prev = inst.effects[idx];
       if (!prev) {
-        effectEntries[idx] = { deps, effect };
+        inst.effects[idx] = { deps, effect };
         pendingEffects.push(idx);
       } else if (deps === undefined || depsChanged(prev.deps, deps)) {
         prev.deps = deps;
@@ -88,10 +190,12 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useAgent: (_agentId: string, selector?: (agent: { provider: string }) => unknown) => {
+  useAgent: (_agentId: string, selector?: (agent: { provider: string; archivedAt?: string | null }) => unknown) => {
     if (mockProvider === null) return null;
-    const snap = { provider: mockProvider };
-    return selector ? selector(snap) : snap;
+    const snap = { provider: mockProvider, archivedAt: mockArchivedAt };
+    const selected = selector ? selector(snap) : snap;
+    if (selector) mockAgentSelections.push(selected);
+    return selected;
   },
   usePaseo: () => ({}),
   useRpc: () => mockMarkSeen,
@@ -105,7 +209,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 vi.mock("@tanstack/react-query", () => ({
   useMutation: vi.fn(),
   useQuery: vi.fn(),
-  useQueryClient: () => ({ setQueryData: vi.fn(), invalidateQueries: vi.fn() }),
+  useQueryClient: () => mockQueryClient,
 }));
 
 vi.mock("../client/ui/hooks.js", async () => {
@@ -114,14 +218,85 @@ vi.mock("../client/ui/hooks.js", async () => {
   const actual = (await vi.importActual(hooksPath)) as Record<string, unknown>;
   return {
     ...actual,
-    useAppForeground: () => mockForeground,
+    useAppForeground: () => mockUseAppForeground(),
   };
 });
+
+interface FocusHarness {
+  listeners: Map<string, Set<() => void>>;
+  addEventListener: ReturnType<typeof vi.fn>;
+  removeEventListener: ReturnType<typeof vi.fn>;
+  setFocus(focused: boolean): void;
+  dispatch(type: "focus" | "blur"): void;
+}
+
+async function withFocusWindow(
+  initialHasFocus: boolean,
+  run: (env: FocusHarness) => Promise<void> | void,
+): Promise<void> {
+  const listeners = new Map<string, Set<() => void>>();
+  let hasFocus = initialHasFocus;
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origWin = (globalThis as { window?: unknown }).window;
+  const addEventListener = vi.fn((type: string, fn: () => void) => {
+    const set = listeners.get(type) ?? new Set<() => void>();
+    set.add(fn);
+    listeners.set(type, set);
+  });
+  const removeEventListener = vi.fn((type: string, fn: () => void) => {
+    listeners.get(type)?.delete(fn);
+  });
+  (globalThis as { document?: unknown }).document = { hasFocus: () => hasFocus };
+  (globalThis as { window?: unknown }).window = { addEventListener, removeEventListener };
+  try {
+    await run({
+      listeners,
+      addEventListener,
+      removeEventListener,
+      setFocus: (focused) => {
+        hasFocus = focused;
+      },
+      dispatch: (type) => {
+        for (const fn of listeners.get(type) ?? []) fn();
+      },
+    });
+  } finally {
+    if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = origDoc;
+    if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWin;
+  }
+}
+
+const makeAgent = (id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent =>
+  overviewAgentSchema.parse({
+    terminalId: id,
+    paneId: `p-${id}`,
+    name: null,
+    title: id,
+    kind: "pi",
+    harness: "Pi",
+    provider: "mux-pi",
+    status: "idle",
+    cwd: "/repo",
+    paseoAgentId: null,
+    attachCommand: "x",
+    attach: null,
+    inputReady: true,
+    canRestart: false,
+    ...extra,
+  });
 
 beforeEach(() => {
   vi.useFakeTimers();
   mockProvider = "mux-claude";
+  mockArchivedAt = null;
   mockForeground = true;
+  mockOverviewCache = undefined;
+  mockAgentSelections.length = 0;
+  mockUseAppForeground.mockClear();
+  mockSetQueryData.mockClear();
+  mockQueryClient.invalidateQueries.mockClear();
   mockMarkSeen.mockReset().mockResolvedValue({ cleared: true });
   resetHookRuntime();
 });
@@ -136,15 +311,16 @@ async function loadChatViewer() {
   const modPath = "../client/chat-viewer.js";
   return (await import(modPath)) as {
     CHAT_VIEWER_RENEW_MS: number;
-    MuxChatViewer: (props: Record<string, unknown>) => null;
+    MuxChatViewer: (props: Record<string, unknown>) => unknown;
   };
 }
 
 describe("MuxChatViewer", () => {
   it("sends viewing:true on mount, renews every 20s, and sends viewing:false on background and unmount", async () => {
     const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
-    const out = renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+    const out = renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
     expect(out).toBeNull();
+    expect(mockAgentSelections).toEqual([true]);
     expect(mockMarkSeen).toHaveBeenCalledTimes(1);
     const firstCall = mockMarkSeen.mock.calls[0]![0];
     expect(firstCall).toMatchObject({ agentId: "agent-1", viewing: true });
@@ -157,7 +333,7 @@ describe("MuxChatViewer", () => {
 
     // Backgrounding releases the lease and stops renewal.
     mockForeground = false;
-    renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+    renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
     expect(mockMarkSeen).toHaveBeenCalledTimes(3);
     expect(mockMarkSeen.mock.calls[2]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
 
@@ -166,7 +342,7 @@ describe("MuxChatViewer", () => {
 
     // Returning to foreground re-acquires with the same viewerId; unmount releases.
     mockForeground = true;
-    renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+    renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
     expect(mockMarkSeen).toHaveBeenCalledTimes(4);
     expect(mockMarkSeen.mock.calls[3]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId });
 
@@ -175,54 +351,81 @@ describe("MuxChatViewer", () => {
     expect(mockMarkSeen.mock.calls[4]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
   });
 
-  it("does nothing for non-mux providers and swallows RPC rejections cleanly", async () => {
-    const { MuxChatViewer } = await loadChatViewer();
-    mockProvider = "claude";
-    renderComponent(() => MuxChatViewer({ agentId: "agent-native", workspaceId: "ws-1" }));
-    expect(mockMarkSeen).not.toHaveBeenCalled();
+  it("does not call RPC or attach focus/blur listeners for archived mux chats, and tears down if archived while open", async () => {
+    await withFocusWindow(true, async (win) => {
+      const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
+      mockProvider = "mux-claude";
+      mockArchivedAt = "2026-12-01T00:00:00.000Z";
 
-    resetHookRuntime();
-    mockProvider = "mux-pi";
-    mockMarkSeen.mockRejectedValue(new Error("unknown rpc mux.pane.seen"));
-    expect(() => renderComponent(() => MuxChatViewer({ agentId: "agent-pi", workspaceId: "ws-1" }))).not.toThrow();
-    await Promise.resolve();
-    expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      const out = renderComponent(MuxChatViewer, { agentId: "agent-archived", workspaceId: "ws-1" });
+      expect(out).toBeNull();
+      expect(mockAgentSelections).toEqual([false]);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+      expect(mockUseAppForeground).not.toHaveBeenCalled();
+      expect(win.addEventListener).not.toHaveBeenCalled();
+
+      // Archiving an already-mounted active mux chat releases its lease and removes listeners.
+      resetHookRuntime();
+      mockArchivedAt = null;
+      renderComponent(MuxChatViewer, { agentId: "agent-live", workspaceId: "ws-1" });
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      const viewerId = mockMarkSeen.mock.calls[0]![0].viewerId as string;
+      expect(win.listeners.get("focus")?.size).toBe(1);
+      expect(win.listeners.get("blur")?.size).toBe(1);
+
+      mockArchivedAt = "2026-12-02T00:00:00.000Z";
+      renderComponent(MuxChatViewer, { agentId: "agent-live", workspaceId: "ws-1" });
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-live", viewing: false, viewerId });
+      expect(win.listeners.get("focus")?.size ?? 0).toBe(0);
+      expect(win.listeners.get("blur")?.size ?? 0).toBe(0);
+
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("does not call RPC or attach focus/blur listeners for non-mux chats, and swallows old-daemon RPC failures", async () => {
+    await withFocusWindow(true, async (win) => {
+      const { MuxChatViewer } = await loadChatViewer();
+      mockProvider = "claude";
+      const out = renderComponent(MuxChatViewer, { agentId: "agent-native", workspaceId: "ws-1" });
+      expect(out).toBeNull();
+      expect(mockAgentSelections).toEqual([false]);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+      expect(mockUseAppForeground).not.toHaveBeenCalled();
+      expect(win.addEventListener).not.toHaveBeenCalled();
+
+      resetHookRuntime();
+      mockProvider = "mux-pi";
+      mockMarkSeen.mockRejectedValue(new Error("unknown rpc mux.pane.seen"));
+      expect(() => renderComponent(MuxChatViewer, { agentId: "agent-pi", workspaceId: "ws-1" })).not.toThrow();
+      await Promise.resolve();
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("releases the viewer lease when the desktop/web window blurs and re-acquires on focus", async () => {
-    const listeners = new Map<string, Set<() => void>>();
-    let hasFocus = false;
-    const origDoc = (globalThis as { document?: unknown }).document;
-    const origWin = (globalThis as { window?: unknown }).window;
-    (globalThis as { document?: unknown }).document = { hasFocus: () => hasFocus };
-    (globalThis as { window?: unknown }).window = {
-      addEventListener: (type: string, fn: () => void) => {
-        const set = listeners.get(type) ?? new Set<() => void>();
-        set.add(fn);
-        listeners.set(type, set);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        listeners.get(type)?.delete(fn);
-      },
-    };
-    try {
+    await withFocusWindow(false, async (win) => {
       const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
       // Initially unfocused desktop window: must NOT acquire viewer lease.
-      renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
       expect(mockMarkSeen).not.toHaveBeenCalled();
 
       // Window gains focus -> acquires lease.
-      hasFocus = true;
-      for (const fn of listeners.get("focus") ?? []) fn();
-      renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+      win.setFocus(true);
+      win.dispatch("focus");
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
       expect(mockMarkSeen).toHaveBeenCalledTimes(1);
       const viewerId = mockMarkSeen.mock.calls[0]![0].viewerId as string;
       expect(mockMarkSeen.mock.calls[0]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId });
 
       // Window blurs (user switches apps) -> releases lease and stops renewing.
-      hasFocus = false;
-      for (const fn of listeners.get("blur") ?? []) fn();
-      renderComponent(() => MuxChatViewer({ agentId: "agent-1", workspaceId: "ws-1" }));
+      win.setFocus(false);
+      win.dispatch("blur");
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
       expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId });
 
@@ -231,37 +434,52 @@ describe("MuxChatViewer", () => {
 
       // Unmount cleans up window listeners cleanly.
       resetHookRuntime();
-      expect(listeners.get("focus")?.size ?? 0).toBe(0);
-      expect(listeners.get("blur")?.size ?? 0).toBe(0);
-    } finally {
-      if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
-      else (globalThis as { document?: unknown }).document = origDoc;
-      if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
-      else (globalThis as { window?: unknown }).window = origWin;
-    }
+      expect(win.listeners.get("focus")?.size ?? 0).toBe(0);
+      expect(win.listeners.get("blur")?.size ?? 0).toBe(0);
+    });
+  });
+
+  it("optimistically clears finishedUnseen for the active agentId in the local overview cache", async () => {
+    const initialOverview = {
+      workspaces: [
+        {
+          tabs: [
+            {
+              agents: [
+                makeAgent("hc:t1", { finishedUnseen: true, paseoAgentId: "agent-1" }),
+                makeAgent("hc:t2", { finishedUnseen: true, paseoAgentId: "agent-2" }),
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    mockOverviewCache = initialOverview;
+
+    await withFocusWindow(false, async (win) => {
+      const { MuxChatViewer } = await loadChatViewer();
+
+      // Unfocused window: inner viewer is mounted, but not active, so cache stays untouched.
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+      expect(mockOverviewCache).toBe(initialOverview);
+
+      // Window gains focus -> viewer becomes active and clears only agent-1 in overview cache.
+      win.setFocus(true);
+      win.dispatch("focus");
+      renderComponent(MuxChatViewer, { agentId: "agent-1", workspaceId: "ws-1" });
+
+      expect(mockSetQueryData).toHaveBeenCalledTimes(1);
+      expect(mockSetQueryData.mock.calls[0]![0]).toEqual(OVERVIEW_QUERY_KEY);
+      const updated = mockOverviewCache as typeof initialOverview;
+      expect(updated).not.toBe(initialOverview);
+      expect(updated.workspaces[0]!.tabs[0]!.agents[0]!.finishedUnseen).toBe(false);
+      expect(updated.workspaces[0]!.tabs[0]!.agents[1]!.finishedUnseen).toBe(true);
+    });
   });
 });
 
 describe("clearFinishedUnseenInOverview", () => {
-  const makeAgent = (id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent =>
-    overviewAgentSchema.parse({
-      terminalId: id,
-      paneId: `p-${id}`,
-      name: null,
-      title: id,
-      kind: "pi",
-      harness: "Pi",
-      provider: "mux-pi",
-      status: "idle",
-      cwd: "/repo",
-      paseoAgentId: null,
-      attachCommand: "x",
-      attach: null,
-      inputReady: true,
-      canRestart: false,
-      ...extra,
-    });
-
   it("optimistically clears finishedUnseen only for matching panes and preserves reference when unchanged", async () => {
     // Computed specifier: keep react-native ambient types out of server tsconfig.json.
     const hooksPath = "../client/ui/hooks.js";

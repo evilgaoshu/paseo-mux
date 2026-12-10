@@ -173,6 +173,10 @@ export async function findOnPath(
 export const FACTS_DEADLINE_MS = 1500;
 /** How long the background state-polling loop stays active after the last `mux.overview` request. */
 export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
+/** TTL (ms) for negatively caching `mux.pane.seen` agent IDs that do not resolve to a live mux chat. */
+export const PANE_SEEN_NEGATIVE_CACHE_TTL_MS = 90_000;
+/** Maximum number of negatively cached `mux.pane.seen` agent IDs retained in memory. */
+export const PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES = 256;
 
 /** `promise`'s value, or null when it hasn't settled within `ms`: a hung mount can't stall the overview. */
 export async function withDeadline<T>(promise: Promise<T | null>, ms: number): Promise<T | null> {
@@ -439,6 +443,46 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const lastRequiresAttention = new Map<string, boolean>();
   const agentIdToTerminalId = new Map<string, string>();
   const terminalIdToAgentId = new Map<string, string>();
+  const paneSeenNegativeCache = new Map<string, number>();
+  let paneSeenMuxChatsInFlight: Promise<MuxChat[]> | null = null;
+
+  const purgeExpiredPaneSeenNegativeCache = (currentNow: number): void => {
+    for (const [id, recordedAt] of paneSeenNegativeCache) {
+      const age = currentNow - recordedAt;
+      if (age < 0 || age >= PANE_SEEN_NEGATIVE_CACHE_TTL_MS) {
+        paneSeenNegativeCache.delete(id);
+      }
+    }
+  };
+
+  const isPaneSeenNegativelyCached = (agentId: string): boolean => {
+    purgeExpiredPaneSeenNegativeCache(now());
+    return paneSeenNegativeCache.has(agentId);
+  };
+
+  const recordPaneSeenNegativeMiss = (agentId: string): void => {
+    const currentNow = now();
+    purgeExpiredPaneSeenNegativeCache(currentNow);
+    paneSeenNegativeCache.delete(agentId);
+    while (paneSeenNegativeCache.size >= PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES) {
+      const oldest = paneSeenNegativeCache.keys().next().value;
+      if (oldest === undefined) break;
+      paneSeenNegativeCache.delete(oldest);
+    }
+    paneSeenNegativeCache.set(agentId, currentNow);
+  };
+
+  const loadPaneSeenMuxChats = (paseo: PaseoApi): Promise<MuxChat[]> => {
+    if (!paneSeenMuxChatsInFlight) {
+      const request = muxChats(paseo, deps.harnesses).finally(() => {
+        if (paneSeenMuxChatsInFlight === request) {
+          paneSeenMuxChatsInFlight = null;
+        }
+      });
+      paneSeenMuxChatsInFlight = request;
+    }
+    return paneSeenMuxChatsInFlight;
+  };
   const hostContext = (): HarnessHostContext => ({ home: home(), env: deps.env ?? process.env });
   const sessionRootsFor = (adapter: HarnessAdapter): string[] =>
     deps.sessionRoots ? deps.sessionRoots(adapter.id) : (adapter.sessionRoots?.(hostContext()) ?? []);
@@ -901,7 +945,10 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       }
       if (chatResult.status === "fulfilled") {
         agentIdToTerminalId.clear();
-        for (const chat of chats) agentIdToTerminalId.set(chat.agentId, chat.terminalId);
+        for (const chat of chats) {
+          agentIdToTerminalId.set(chat.agentId, chat.terminalId);
+          paneSeenNegativeCache.delete(chat.agentId);
+        }
         terminalIdToAgentId.clear();
         for (const [terminalId, entry] of reconciled) {
           terminalIdToAgentId.set(terminalId, entry.owner.agentId);
@@ -1249,15 +1296,25 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       if (!resolvedTerminalId) {
         resolvedTerminalId = agentIdToTerminalId.get(agentId);
       }
-      if (!resolvedTerminalId) {
+      if (resolvedTerminalId) {
+        paneSeenNegativeCache.delete(agentId);
+      } else if (!isPaneSeenNegativelyCached(agentId)) {
         try {
-          const chats = await muxChats(paseo, deps.harnesses);
-          for (const chat of chats) agentIdToTerminalId.set(chat.agentId, chat.terminalId);
+          const chats = await loadPaneSeenMuxChats(paseo);
+          for (const chat of chats) {
+            agentIdToTerminalId.set(chat.agentId, chat.terminalId);
+            paneSeenNegativeCache.delete(chat.agentId);
+          }
           resolvedTerminalId = chats.find((chat) => chat.agentId === agentId)?.terminalId;
+          if (!resolvedTerminalId) {
+            recordPaneSeenNegativeMiss(agentId);
+          }
         } catch {
           // Best-effort lookup; viewer leases still attach to `agent:${agentId}` when `viewing` is set.
         }
       }
+    } else if (resolvedTerminalId && agentId) {
+      paneSeenNegativeCache.delete(agentId);
     }
     if (viewing !== undefined) {
       const cleared = finishedUnseen.setViewing({
