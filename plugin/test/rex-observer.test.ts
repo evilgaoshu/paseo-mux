@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import type { AgentInfo, PaneInfo } from "../server/backend/protocol.js";
 import { createRexObserver, isRelevantRexEvent, type RexChildProcess } from "../server/rex/observer.js";
@@ -315,5 +315,133 @@ setInterval(() => {}, 1000);
     } finally {
       sub.close();
     }
+  });
+
+  describe("minReconcileIntervalMs (remote hosts)", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const event = JSON.stringify({ type: "block_event", block_id: "block:b-1", name: "program_status_changed" }) + "\n";
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    /** Skips the `pane.updated` that accompanies each status change. */
+    async function nextStatus(iter: AsyncIterator<SubscriptionEventEnvelope>): Promise<SubscriptionEventEnvelope> {
+      for (;;) {
+        const { value, done } = await iter.next();
+        if (done) throw new Error("observer ended");
+        if (value.event === "pane.agent_status_changed") return value;
+      }
+    }
+
+    function setup(snapshotDelay?: () => Promise<void>) {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      let clock = 0;
+      let fetches = 0;
+      let status: PaneInfo["agent_status"] = "idle";
+      const children: FakeRexChild[] = [];
+      const sub = createRexObserver({
+        server: "box",
+        debounceMs: 80,
+        minReconcileIntervalMs: 5_000,
+        now: () => clock,
+        snapshot: async () => {
+          fetches++;
+          await snapshotDelay?.();
+          const current = makePane(status);
+          return { panes: [current.pane], agents: [current.agent] };
+        },
+        spawnRex: () => {
+          const child = new FakeRexChild();
+          children.push(child);
+          return child;
+        },
+      });
+      return {
+        sub,
+        fetches: () => fetches,
+        setStatus(next: PaneInfo["agent_status"]) {
+          status = next;
+        },
+        async push(count = 1) {
+          for (let i = 0; i < count; i++) children[0]!.stdout.write(event);
+          await settle();
+        },
+        async advance(ms: number) {
+          clock += ms;
+          await vi.advanceTimersByTimeAsync(ms);
+          await settle();
+        },
+      };
+    }
+
+    it("coalesces an event burst into one live fetch per interval and always reconciles the burst's last event", async () => {
+      const h = setup();
+      const iter = h.sub[Symbol.asyncIterator]();
+      try {
+        expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+        expect(h.fetches()).toBe(1);
+
+        // A burst right after the priming fetch waits out the interval, then fetches once.
+        h.setStatus("working");
+        await h.push(5);
+        await h.advance(4_900);
+        expect(h.fetches()).toBe(1);
+        await h.advance(100);
+        expect(h.fetches()).toBe(2);
+        expect(await nextStatus(iter)).toMatchObject({ data: { agent_status: "working" } });
+
+        // More events keep arriving: still one fetch per interval, and the final state is fetched live.
+        h.setStatus("done");
+        for (let i = 0; i < 4; i++) {
+          await h.push(3);
+          await h.advance(1_000);
+        }
+        expect(h.fetches()).toBe(2);
+        await h.advance(1_000);
+        expect(h.fetches()).toBe(3);
+        expect(await nextStatus(iter)).toMatchObject({ data: { agent_status: "done" } });
+
+        // After a quiet spell the next event only waits for the debounce.
+        await h.advance(20_000);
+        h.setStatus("idle");
+        await h.push();
+        await h.advance(80);
+        expect(h.fetches()).toBe(4);
+        expect(await nextStatus(iter)).toMatchObject({ data: { agent_status: "idle" } });
+      } finally {
+        h.sub.close();
+      }
+    });
+
+    it("does not refetch back to back when events arrive during a slow fetch", async () => {
+      const gate = { release: () => {} };
+      const h = setup(() => new Promise<void>((resolve) => { gate.release = resolve; }));
+      const iter = h.sub[Symbol.asyncIterator]();
+      try {
+        const connected = iter.next();
+        await h.advance(0);
+        gate.release();
+        expect((await connected).value).toEqual({ event: "observer.connected", data: undefined });
+
+        await h.advance(10_000);
+        await h.push();
+        await h.advance(80);
+        expect(h.fetches()).toBe(2);
+        // The fetch is still running when the next events land.
+        await h.push(3);
+        await h.advance(500);
+        gate.release();
+        await h.advance(0);
+        expect(h.fetches()).toBe(2);
+        // The trailing fetch starts one interval after the previous one started, not right after it finished.
+        await h.advance(4_400);
+        expect(h.fetches()).toBe(2);
+        await h.advance(100);
+        expect(h.fetches()).toBe(3);
+        gate.release();
+      } finally {
+        h.sub.close();
+      }
+    });
   });
 });
