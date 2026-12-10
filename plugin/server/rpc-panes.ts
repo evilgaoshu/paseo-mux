@@ -1,0 +1,156 @@
+import { basename, isAbsolute } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { muxAgentRestartRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type FolderSuggestion } from "../shared/rpc.js";
+import { expandHome, suggestFolders } from "./folders.js";
+import { remoteHostOf } from "../shared/remote.js";
+import { RestartError, restartAgent } from "./restart.js";
+import { listPaneTargets } from "./backend/targets.js";
+import { BackendError } from "./backend/types.js";
+import { type AgentInfo, type PaneProcessIdentityResult, PaneProcessIdentityResultSchema, PaneListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema } from "./backend/protocol.js";
+import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
+import type { ManagementContext } from "./rpc-context.js";
+import { errorMessage } from "./rpc-support.js";
+
+// Only folders the backend/tmux already uses are offered as known: Paseo's own workspaces are not the backend's and never leak in here.
+export function registerFoldersSuggestRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, home } = ctx;
+  /** Folders the configured backends' workspaces and agents are in; empty when unavailable. */
+  const muxFolders = async (): Promise<string[]> => {
+    try {
+      const { backendMode } = await deps.readSettings();
+      const { req } = await ctx.backend.resolve(backendMode);
+      const [agents, panes] = await Promise.all([
+        listPaneTargets(req).then((listed) => listed.map((a) => a.cwd ?? a.foreground_cwd)),
+        req("pane.list", {}).then((r) => PaneListResultSchema.parse(r).panes.map((p) => p.cwd ?? p.foreground_cwd)),
+      ]);
+      return [...agents, ...panes].filter((cwd): cwd is string => typeof cwd === "string" && isAbsolute(cwd));
+    } catch {
+      return [];
+    }
+  };
+
+  server.handle(muxFoldersSuggestRpc, async ({ query }) => {
+    const known: FolderSuggestion[] = (await muxFolders()).map((path) => ({ path, source: "backend" as const }));
+    return suggestFolders(query, home(), known);
+  });
+}
+
+export function registerDuplicatesArchiveRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, resolver } = ctx;
+  server.handle(muxDuplicatesArchiveRpc, async ({ terminalId, paneId, ownerId, ids }, { paseo }) => {
+    const { backendMode } = await deps.readSettings();
+    // A button tap must not spawn the backend: an unreachable backend fails the call with its real reason.
+    const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+    const agents = await listPaneTargets(active.req);
+    let chats: MuxChat[];
+    try { chats = await muxChats(paseo, deps.harnesses); }
+    catch (error) { throw new Error(`Paseo's chat list is unavailable (${errorMessage(error)}), so the chats can't be checked.`); }
+    const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
+    const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+    if (live.get(terminalId)?.pane_id !== paneId) return { skip: "agent-gone" as const, archived: [], failures: [] };
+    const bound = reconciled.get(terminalId);
+    if (bound?.owner.agentId !== ownerId) return { skip: "owner-changed" as const, archived: [], failures: [] };
+    const stillDuplicates = new Set(bound.duplicates.map((chat) => chat.agentId));
+    // Defence in depth: the owner is never a duplicate, whatever the chat list looked like.
+    const wanted = [...new Set(ids)].filter((id) => id !== ownerId && stillDuplicates.has(id));
+    if (wanted.length === 0) return { skip: "none-left" as const, archived: [], failures: [] };
+    // `async` turns a synchronous throw from ref()/archive() into that id's failure instead of rejecting the whole call.
+    const results = await Promise.allSettled(wanted.map(async (id) => paseo.agents.ref(id).archive()));
+    return {
+      skip: null,
+      archived: wanted.filter((_id, index) => results[index]!.status === "fulfilled"),
+      failures: results.flatMap((result, index) => (result.status === "rejected" ? [{ id: wanted[index]!, error: errorMessage(result.reason) }] : [])),
+    };
+  });
+}
+
+export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, resolver } = ctx;
+  const restartInFlight = new Map<string, Promise<{ pid: number }>>();
+  server.handle(muxAgentRestartRpc, async ({ terminalId, paneId }, { paseo }) => {
+    const remoteHost = remoteHostOf(terminalId) ?? remoteHostOf(paneId);
+    if (remoteHost) {
+      throw new RestartError(`Agents on remote host ${remoteHost} can't be restarted from this Paseo daemon.`);
+    }
+    if (restartInFlight.has(terminalId)) {
+      throw new RestartError("A restart is already in progress for this agent.");
+    }
+    const run = Promise.resolve().then(async (): Promise<{ pid: number }> => {
+      const { backendMode, enabled: enabledFor } = await deps.readSettings();
+      const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+      const agents = await listPaneTargets(active.req);
+      const agent = agents.find((candidate) => candidate.terminal_id === terminalId);
+      if (!agent) throw new Error("The agent is no longer running in its terminal.");
+      const liveRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
+      if (liveRemoteHost) {
+        throw new RestartError(`Agents on remote host ${liveRemoteHost} can't be restarted from this Paseo daemon.`);
+      }
+      let restartIdentity: PaneProcessIdentityResult | null = null;
+      try {
+        const raw = await active.req("pane.process_identity", { pane_id: agent.pane_id });
+        const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+        if (parsed.success) restartIdentity = parsed.data;
+      } catch (error) {
+        // A backend without the identity contract falls back to the prefix check above; anything else aborts the restart.
+        if (!(error instanceof BackendError && error.code === "unknown_method")) throw error;
+      }
+      if (restartIdentity && (restartIdentity.remote || restartIdentity.host !== null)) {
+        throw new RestartError(`Agents on remote host ${restartIdentity.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
+      }
+      // Same routing as the overview row: the owner chat's adapter if one exists, else new-work routing.
+      // Without the chat list the owner is unknown and `select` could pick a different adapter than the
+      // overview offered, so a failed listing refuses the restart instead of guessing.
+      let chats: MuxChat[];
+      try { chats = await muxChats(paseo, deps.harnesses); }
+      catch (error) { throw new Error(`Can't restart this agent: Paseo's chat list is unavailable (${errorMessage(error)}), so the adapter that owns it is unknown. Try again.`); }
+      const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
+      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+      const adapter = ownerAdapter(reconciled, agent, resolver);
+      if (!adapter) throw new Error("The agent is no longer running in its terminal.");
+      // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
+      if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
+      // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
+      return (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
+    });
+    restartInFlight.set(terminalId, run);
+    try {
+      return await run;
+    } finally {
+      if (restartInFlight.get(terminalId) === run) restartInFlight.delete(terminalId);
+    }
+  });
+}
+
+export function registerWorkspaceCreateRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, check, home, attach } = ctx;
+  server.handle(muxWorkspaceCreateRpc, async ({ cwd, label }) => {
+    const real = await check(expandHome(cwd.trim(), home()));
+    const { backendMode } = await deps.readSettings();
+    const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+    const name = label || basename(real) || real;
+    const created = WorkspaceCreatedResultSchema.parse(await active.req("workspace.create", { cwd: real, label: name, focus: false }));
+    return {
+      workspaceId: created.workspace.workspace_id, label: name, cwd: real,
+      paneId: created.root_pane.pane_id, terminalId: created.root_pane.terminal_id,
+      attach: await attach.terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id }),
+    };
+  });
+}
+
+export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, attach } = ctx;
+  server.handle(muxPaneCreateRpc, async ({ workspaceId }) => {
+    const { backendMode } = await deps.readSettings();
+    const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+    // One new tab with one shell pane; no program is started in it. Without `cwd` the backend roots it in the workspace.
+    const created = TabCreatedResultSchema.parse(await active.req("tab.create", { workspace_id: workspaceId, focus: false }));
+    return {
+      workspaceId: created.tab.workspace_id,
+      tabId: created.tab.tab_id,
+      paneId: created.root_pane.pane_id,
+      terminalId: created.root_pane.terminal_id,
+      cwd: created.root_pane.cwd ?? created.root_pane.foreground_cwd ?? null,
+      attach: await attach.terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id }),
+    };
+  });
+}
