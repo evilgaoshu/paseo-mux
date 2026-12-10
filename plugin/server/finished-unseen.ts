@@ -1,8 +1,9 @@
 import { rm } from "node:fs/promises";
 import type { BackendKind } from "../shared/rpc.js";
-import type { AgentSessionRef, AgentStatus } from "./backend/protocol.js";
+import { remoteHostOf } from "../shared/remote.js";
+import type { AgentInfo, AgentSessionRef, AgentStatus, PaneInfo } from "./backend/protocol.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
-import { sameRef } from "./binding.js";
+import { sameRef, sessionRefOf } from "./binding.js";
 import { readSafeJsonFile, writeQuotaCacheAtomic } from "./quota.js";
 
 export const FINISHED_UNSEEN_VERSION = 1;
@@ -14,11 +15,20 @@ export const MAX_FINISHED_UNSEEN_ENTRIES = 256;
  * taken to have exited, so a later agent in the same pane is never treated as viewed by the old chat's viewer.
  */
 export const PLAIN_PANE_VIEWER_GRACE_MS = 60_000;
+/** How long the last `seq` of a viewer is remembered for ordering its lease messages (see {@link SetViewingInput.seq}). */
+export const VIEWER_SEQ_RETENTION_MS = 10 * 60_000;
+/** Maximum number of viewers whose last `seq` is remembered. */
+export const MAX_VIEWER_SEQS = 1024;
 
 export interface FinishedUnseenEntry {
   terminalId: string;
   sessionRef: AgentSessionRef | null;
   finishedAt: string;
+  /**
+   * Backend agent kind (`claude`, `codex`, …) that finished, when known. Only consulted for a session-less entry
+   * (`sessionRef: null`), so a different kind of agent started later in the same pane doesn't inherit the dot.
+   */
+  agentKind?: string;
 }
 
 export interface FinishedUnseenStoreOptions {
@@ -44,12 +54,25 @@ export interface ObservePaneInput {
   lastAssistantAt?: string | null;
   paseoAgentId?: string | null;
   plain?: boolean;
+  /** Backend agent kind (`AgentInfo.agent`); a change of kind in the same pane counts as a new agent. */
+  agentKind?: string | null;
+  /** The backend's `state_change_seq` for this pane: an observation below the baseline's is an older listing. */
+  stateChangeSeq?: number | null;
+  /** When the listing behind this observation was requested (ms); orders observations from the overview and the poll loop. */
+  observedAt?: number;
 }
 
+/**
+ * One pane of the current listing, passed to {@link FinishedUnseenStore.prune}. The listing must name every pane the
+ * backend's `pane.list` returned, including panes `agent.list` left out (as `plain: true`, see `mergePlainPanes`):
+ * only a pane missing from it counts as gone.
+ */
 export interface LivePaneIdentity {
   terminalId: string;
   sessionRef: AgentSessionRef | null;
+  /** No agent detected in this pane; its agent may have exited, or detection failed (e.g. a failed process scan). */
   plain?: boolean;
+  agentKind?: string | null;
 }
 
 export interface SetViewingInput {
@@ -57,11 +80,22 @@ export interface SetViewingInput {
   agentId?: string;
   viewing: boolean;
   viewerId?: string;
+  /**
+   * Per-viewer message counter, increasing with every message the viewer sends. A message whose `seq` is not above the
+   * last one applied for the same `viewerId` is stale (delivered or handled out of order) and ignored, so a late release
+   * can't drop a newer acquire and a late acquire can't revive a released lease.
+   */
+  seq?: number;
 }
 
 interface PaneBaseline {
   sessionRef: AgentSessionRef | null;
+  agentKind: string | null;
   status: AgentStatus;
+  /** Last applied `state_change_seq` (`null` = not reported). */
+  stateChangeSeq: number | null;
+  /** When the last applied observation's listing was requested (`null` = unknown). */
+  observedAt: number | null;
   /** `undefined` = needs resync (adopt next observed value without triggering); `null` = observed with no completionSeq. */
   completionSeq: number | null | undefined;
   /** `undefined` = needs resync / transcript not read; `null` = transcript read with no assistant message. */
@@ -85,6 +119,21 @@ export function backendKindOfTerminalId(terminalId: string): BackendKind | undef
   if (isRexBackendId(terminalId)) return "rex";
   if (isTmuxBackendId(terminalId)) return "tmux";
   return undefined;
+}
+
+/** `hc:<machine>` / `rex:<host>` for a remote pane (the group an unreachable machine drops at once), else `null`. */
+function remoteGroupOf(terminalId: string): string | null {
+  if (remoteHostOf(terminalId) === null) return null;
+  return terminalId.slice(0, terminalId.indexOf("/"));
+}
+
+function finiteOrNull(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Two known agent kinds that differ (an unknown kind on either side never counts as a difference). */
+function kindsDiffer(a: string | null | undefined, b: string | null | undefined): boolean {
+  return Boolean(a) && Boolean(b) && a !== b;
 }
 
 function isLaterIso(next: string, prev: string | null): boolean {
@@ -123,9 +172,39 @@ function parsePersistedEntries(raw: Record<string, unknown> | null): { entries: 
       clean = false;
       continue;
     }
-    entries.push({ terminalId, sessionRef, finishedAt });
+    const agentKind = typeof rec.agentKind === "string" && rec.agentKind.length > 0 ? rec.agentKind : null;
+    entries.push(agentKind ? { terminalId, sessionRef, finishedAt, agentKind } : { terminalId, sessionRef, finishedAt });
   }
   return { entries, clean };
+}
+
+/**
+ * The {@link FinishedUnseenStore.prune} listing for one sample: every `agent.list` entry, plus each `pane.list` pane
+ * that `agent.list` left out, as plain (no agent detected, which may be a failed detection rather than an exit).
+ */
+export function livePaneIdentities(agents: readonly AgentInfo[], panes: readonly PaneInfo[]): LivePaneIdentity[] {
+  const out: LivePaneIdentity[] = agents.map((agent) => ({
+    terminalId: agent.terminal_id,
+    sessionRef: sessionRefOf(agent),
+    plain: !agent.agent,
+    agentKind: agent.agent ?? null,
+  }));
+  const listed = new Set(agents.map((agent) => agent.terminal_id));
+  for (const pane of panes) {
+    if (listed.has(pane.terminal_id)) continue;
+    listed.add(pane.terminal_id);
+    out.push({ terminalId: pane.terminal_id, sessionRef: null, plain: true });
+  }
+  return out;
+}
+
+/** The pane's current agent is provably not the one that left `entry`: another session, or another kind of agent. */
+function entryContradicts(entry: FinishedUnseenEntry, live: LivePaneIdentity): boolean {
+  if (live.sessionRef === null) {
+    // No session reported now (not resolved yet, or resolution failed): only a session-less entry can be checked.
+    return entry.sessionRef === null && kindsDiffer(entry.agentKind, live.agentKind);
+  }
+  return entry.sessionRef === null || !sameRef(entry.sessionRef, live.sessionRef);
 }
 
 /**
@@ -157,6 +236,8 @@ export class FinishedUnseenStore {
    * Such an agent can't lease the pane again (its chat may still be bound there) unless it is again the pane's owner.
    */
   private readonly detachedAgents = new Map<string, Set<string>>();
+  /** viewerId -> the last applied `seq` and when it was applied (see {@link SetViewingInput.seq}). */
+  private readonly viewerSeqs = new Map<string, { seq: number; at: number }>();
 
   private loaded: boolean;
   private loadPromise: Promise<void> | null = null;
@@ -228,9 +309,14 @@ export class FinishedUnseenStore {
     await this.writeQueue;
   }
 
-  /** True if `(terminalId, sessionRef)` currently has a finished-unseen entry. */
-  isUnseen(terminalId: string, sessionRef: AgentSessionRef | null): boolean {
-    return this.entries.has(paneSessionKey(terminalId, sessionRef));
+  /**
+   * True if `(terminalId, sessionRef)` currently has a finished-unseen entry. A session-less entry left by one kind of
+   * agent never matches a different `agentKind` now running in the pane.
+   */
+  isUnseen(terminalId: string, sessionRef: AgentSessionRef | null, agentKind?: string | null): boolean {
+    const entry = this.entries.get(paneSessionKey(terminalId, sessionRef));
+    if (!entry) return false;
+    return !(entry.sessionRef === null && kindsDiffer(entry.agentKind, agentKind));
   }
 
   /** Snapshot of currently unseen entries (for inspection/tests). */
@@ -245,6 +331,9 @@ export class FinishedUnseenStore {
   observePane(input: ObservePaneInput): boolean {
     if (input.plain || !input.terminalId) return false;
     const { terminalId, sessionRef, status, paseoAgentId } = input;
+    const agentKind = input.agentKind || null;
+    const stateChangeSeq = finiteOrNull(input.stateChangeSeq);
+    const observedAt = finiteOrNull(input.observedAt);
     const incomingSeq: number | null | undefined =
       input.completionSeq === undefined
         ? undefined
@@ -252,46 +341,68 @@ export class FinishedUnseenStore {
           ? input.completionSeq
           : null;
     const incomingLastAssistantAt = input.lastAssistantAt;
-    const prev = this.baselines.get(terminalId);
+    let prev = this.baselines.get(terminalId);
+
+    // Back from plain: a long gap or a different session means a new agent, so earlier views no longer apply. Past the
+    // grace the pane also starts over (first sight): the agent may have been replaced, and a session-less dot can't be
+    // told apart from one left by the old agent, so it goes too. A dot tied to a session survives and is checked by ref.
+    const plain = this.plainSince.get(terminalId);
+    if (plain) {
+      this.plainSince.delete(terminalId);
+      const newSession = plain.sessionRef !== null && sessionRef !== null && !sameRef(plain.sessionRef, sessionRef);
+      const stale = this.now() - plain.since >= PLAIN_PANE_VIEWER_GRACE_MS;
+      if (newSession || stale) {
+        this.forgetTerminalViewers(terminalId, paseoAgentId ?? null);
+      }
+      if (stale) {
+        this.baselines.delete(terminalId);
+        prev = undefined;
+        this.dropSessionlessEntries(terminalId);
+      }
+    }
+
+    const fresh = (): PaneBaseline => ({
+      sessionRef,
+      agentKind,
+      status,
+      stateChangeSeq,
+      observedAt,
+      completionSeq: incomingSeq ?? null,
+      lastAssistantAt: incomingLastAssistantAt,
+      paseoAgentId: paseoAgentId ?? null,
+    });
 
     // First sight of this terminal: record baseline only; never mark unseen on startup,
     // but clear any persisted unseen entry if the pane is actively working/blocked.
     if (!prev) {
-      // Back from plain: a long gap or a different session means a new agent, so earlier views no longer apply.
-      const plain = this.plainSince.get(terminalId);
-      if (plain) {
-        this.plainSince.delete(terminalId);
-        const newSession = plain.sessionRef !== null && sessionRef !== null && !sameRef(plain.sessionRef, sessionRef);
-        if (newSession || this.now() - plain.since >= PLAIN_PANE_VIEWER_GRACE_MS) {
-          this.forgetTerminalViewers(terminalId, paseoAgentId ?? null);
-        }
-      }
       if (status === "working" || status === "blocked") {
         this.clearTerminal(terminalId);
       }
-      this.baselines.set(terminalId, {
-        sessionRef,
-        status,
-        completionSeq: incomingSeq ?? null,
-        lastAssistantAt: incomingLastAssistantAt,
-        paseoAgentId: paseoAgentId ?? null,
-      });
+      this.baselines.set(terminalId, fresh());
       return false;
     }
 
-    // Session switch: reset baseline (old session's unseen entry stops matching and will be pruned).
-    if (prev.sessionRef !== null && !sameRef(prev.sessionRef, sessionRef)) {
+    // Session switch (or another kind of agent in the pane): reset baseline (the old session's unseen entry stops
+    // matching and will be pruned).
+    if ((prev.sessionRef !== null && !sameRef(prev.sessionRef, sessionRef)) || kindsDiffer(prev.agentKind, agentKind)) {
       this.forgetTerminalViewers(terminalId, paseoAgentId !== undefined ? paseoAgentId : prev.paseoAgentId);
       if (status === "working" || status === "blocked") {
         this.clearTerminal(terminalId);
       }
-      this.baselines.set(terminalId, {
-        sessionRef,
-        status,
-        completionSeq: incomingSeq ?? null,
-        lastAssistantAt: incomingLastAssistantAt,
-        paseoAgentId: paseoAgentId ?? null,
-      });
+      this.baselines.set(terminalId, fresh());
+      return false;
+    }
+
+    // Out-of-order observation: the overview reads its listing, then awaits transcripts and probes before observing,
+    // so the poll loop may already have applied a newer state of the same agent. An older listing (lower
+    // `state_change_seq`, and requested earlier when both times are known) must not roll the baseline back, e.g.
+    // replay `working` and clear the dot that the newer `idle` set.
+    if (
+      stateChangeSeq !== null &&
+      prev.stateChangeSeq !== null &&
+      stateChangeSeq < prev.stateChangeSeq &&
+      (observedAt === null || prev.observedAt === null || observedAt < prev.observedAt)
+    ) {
       return false;
     }
 
@@ -314,17 +425,22 @@ export class FinishedUnseenStore {
     const mergedSeq = incomingSeq !== undefined ? incomingSeq : prev.completionSeq;
     const mergedLastAssistantAt = incomingLastAssistantAt !== undefined ? incomingLastAssistantAt : prev.lastAssistantAt;
     const mergedAgentId = paseoAgentId !== undefined ? paseoAgentId : prev.paseoAgentId;
+    const base = prev;
+    const merged = (): PaneBaseline => ({
+      sessionRef,
+      agentKind: agentKind ?? base.agentKind,
+      status,
+      stateChangeSeq: stateChangeSeq ?? base.stateChangeSeq,
+      observedAt: observedAt ?? base.observedAt,
+      completionSeq: mergedSeq,
+      lastAssistantAt: mergedLastAssistantAt,
+      paseoAgentId: mergedAgentId,
+    });
 
     // Active work clears any unseen state for this terminal and advances the baseline.
     if (status === "working" || status === "blocked") {
       this.clearTerminal(terminalId);
-      this.baselines.set(terminalId, {
-        sessionRef,
-        status,
-        completionSeq: mergedSeq,
-        lastAssistantAt: mergedLastAssistantAt,
-        paseoAgentId: mergedAgentId,
-      });
+      this.baselines.set(terminalId, merged());
       return false;
     }
 
@@ -348,13 +464,7 @@ export class FinishedUnseenStore {
       triggered = statusCompleted || seqCompleted || assistantCompleted;
     }
 
-    this.baselines.set(terminalId, {
-      sessionRef,
-      status,
-      completionSeq: mergedSeq,
-      lastAssistantAt: mergedLastAssistantAt,
-      paseoAgentId: mergedAgentId,
-    });
+    this.baselines.set(terminalId, merged());
 
     if (!triggered) return false;
     if (this.isViewing(terminalId, mergedAgentId)) {
@@ -366,7 +476,7 @@ export class FinishedUnseenStore {
       }
       return false;
     }
-    return this.markEntryUnseen(terminalId, sessionRef);
+    return this.markEntryUnseen(terminalId, sessionRef, this.baselines.get(terminalId)?.agentKind ?? null);
   }
 
   /**
@@ -397,7 +507,10 @@ export class FinishedUnseenStore {
     } else {
       this.baselines.set(terminalId, {
         sessionRef,
+        agentKind: null,
         status: "done",
+        stateChangeSeq: null,
+        observedAt: null,
         completionSeq: undefined,
         lastAssistantAt: undefined,
         paseoAgentId: paseoAgentId ?? null,
@@ -405,7 +518,7 @@ export class FinishedUnseenStore {
     }
     const effectiveAgentId = paseoAgentId ?? prev?.paseoAgentId ?? null;
     if (this.isViewing(terminalId, effectiveAgentId)) return false;
-    return this.markEntryUnseen(terminalId, sessionRef);
+    return this.markEntryUnseen(terminalId, sessionRef, prev?.agentKind ?? null);
   }
 
   /**
@@ -417,6 +530,17 @@ export class FinishedUnseenStore {
     const vid = input.viewerId?.trim() || "default";
     const matchedTerminals = new Set<string>();
     const currentNow = this.now();
+    if (input.viewerId && typeof input.seq === "number" && Number.isFinite(input.seq)) {
+      const last = this.viewerSeqs.get(vid);
+      if (last && input.seq <= last.seq) return false;
+      this.viewerSeqs.delete(vid);
+      this.viewerSeqs.set(vid, { seq: input.seq, at: currentNow });
+      while (this.viewerSeqs.size > MAX_VIEWER_SEQS) {
+        const oldest = this.viewerSeqs.keys().next().value;
+        if (oldest === undefined) break;
+        this.viewerSeqs.delete(oldest);
+      }
+    }
     const agentId = input.agentId;
     // An agent's view only reaches panes still running its session: not a pane plain past the grace, nor one whose
     // session changed under it (see `detachedAgents`).
@@ -503,58 +627,69 @@ export class FinishedUnseenStore {
   /**
    * Prune unseen entries, stale baselines, stale agent-terminal hints, and expired/dead viewer leases.
    * Terminal-scoped state is pruned ONLY for backends proven healthy; a partial backend outage or
-   * disabled backend never wipes state belonging to that backend.
+   * disabled backend never wipes state belonging to that backend. A remote machine (`hc:<machine>/…`, `rex:<host>/…`)
+   * with no pane in the listing counts as unreachable, so its state is kept too.
+   *
+   * An unseen entry or baseline goes only when its pane has left the listing, or the pane now runs a different session
+   * (or, for a session-less entry, a different kind of agent). A pane listed without a detected agent (`plain`) keeps
+   * them: its agent may have exited, but detection may as well have failed (a failed process scan, an offline remote).
    */
   prune(liveAgents: Iterable<LivePaneIdentity>, healthyBackends: ReadonlySet<BackendKind> | "all"): number {
     const currentNow = this.now();
-    const liveKeys = new Set<string>();
-    const liveTerminals = new Set<string>();
+    const liveWithAgent = new Map<string, LivePaneIdentity>();
     const allLiveTerminals = new Set<string>();
+    const liveRemoteGroups = new Set<string>();
     for (const agent of liveAgents) {
       if (!agent.terminalId) continue;
       allLiveTerminals.add(agent.terminalId);
+      const group = remoteGroupOf(agent.terminalId);
+      if (group) liveRemoteGroups.add(group);
       if (agent.plain) {
         if (!this.plainSince.has(agent.terminalId)) {
-          // Read before the baseline is pruned below, so a return to a different session is recognisable.
           const sessionRef = this.baselines.get(agent.terminalId)?.sessionRef ?? null;
           this.plainSince.set(agent.terminalId, { since: currentNow, sessionRef });
         }
         continue;
       }
       this.plainSince.delete(agent.terminalId);
-      liveKeys.add(paneSessionKey(agent.terminalId, agent.sessionRef));
-      liveTerminals.add(agent.terminalId);
+      liveWithAgent.set(agent.terminalId, agent);
     }
 
-    const isBackendHealthy = (terminalId: string): boolean => {
-      if (healthyBackends === "all") return true;
-      const backend = backendKindOfTerminalId(terminalId);
-      return backend !== undefined && healthyBackends.has(backend);
+    const mayPrune = (terminalId: string): boolean => {
+      if (healthyBackends !== "all") {
+        const backend = backendKindOfTerminalId(terminalId);
+        if (backend === undefined || !healthyBackends.has(backend)) return false;
+      }
+      const group = remoteGroupOf(terminalId);
+      return group === null || liveRemoteGroups.has(group);
     };
     // Viewer state survives a pane that is live with an agent, or plain only briefly (a detection gap).
     const keepsViewers = (terminalId: string): boolean =>
-      liveTerminals.has(terminalId) || (allLiveTerminals.has(terminalId) && !this.isStalePlain(terminalId, currentNow));
+      liveWithAgent.has(terminalId) || (allLiveTerminals.has(terminalId) && !this.isStalePlain(terminalId, currentNow));
 
     let removed = 0;
     for (const [key, entry] of this.entries) {
-      if (isBackendHealthy(entry.terminalId) && !liveKeys.has(key)) {
+      if (!mayPrune(entry.terminalId)) continue;
+      const live = liveWithAgent.get(entry.terminalId);
+      const gone = !allLiveTerminals.has(entry.terminalId);
+      if (gone || (live !== undefined && entryContradicts(entry, live))) {
         this.entries.delete(key);
         removed += 1;
       }
     }
     for (const terminalId of this.baselines.keys()) {
-      if (isBackendHealthy(terminalId) && !liveTerminals.has(terminalId)) {
+      if (mayPrune(terminalId) && !allLiveTerminals.has(terminalId)) {
         this.baselines.delete(terminalId);
       }
     }
     for (const terminalId of [...this.plainSince.keys(), ...this.detachedAgents.keys()]) {
-      if (isBackendHealthy(terminalId) && !allLiveTerminals.has(terminalId)) {
+      if (mayPrune(terminalId) && !allLiveTerminals.has(terminalId)) {
         this.plainSince.delete(terminalId);
         this.detachedAgents.delete(terminalId);
       }
     }
     for (const [agentId, terminalId] of this.agentTerminalHint) {
-      if (isBackendHealthy(terminalId) && !keepsViewers(terminalId)) {
+      if (mayPrune(terminalId) && !keepsViewers(terminalId)) {
         this.agentTerminalHint.delete(agentId);
         // Still live but plain past the grace: the agent exited, so its chat must not re-lease the pane.
         if (allLiveTerminals.has(terminalId)) this.detachAgent(terminalId, agentId);
@@ -563,7 +698,7 @@ export class FinishedUnseenStore {
     for (const [targetKey, viewers] of this.viewerLeases) {
       if (targetKey.startsWith("terminal:")) {
         const terminalId = targetKey.slice("terminal:".length);
-        if (isBackendHealthy(terminalId) && !keepsViewers(terminalId)) {
+        if (mayPrune(terminalId) && !keepsViewers(terminalId)) {
           this.viewerLeases.delete(targetKey);
           continue;
         }
@@ -577,8 +712,23 @@ export class FinishedUnseenStore {
         this.viewerLeases.delete(targetKey);
       }
     }
+    for (const [viewerId, { at }] of this.viewerSeqs) {
+      if (currentNow < at || currentNow - at >= VIEWER_SEQ_RETENTION_MS) this.viewerSeqs.delete(viewerId);
+    }
     if (removed > 0) this.schedulePersist();
     return removed;
+  }
+
+  /** Drop the session-less unseen entries of `terminalId`: nothing ties them to the agent that runs there now. */
+  private dropSessionlessEntries(terminalId: string): void {
+    let dropped = false;
+    for (const [key, entry] of this.entries) {
+      if (entry.terminalId === terminalId && entry.sessionRef === null) {
+        this.entries.delete(key);
+        dropped = true;
+      }
+    }
+    if (dropped) this.schedulePersist();
   }
 
   private isStalePlain(terminalId: string, currentNow: number): boolean {
@@ -652,14 +802,14 @@ export class FinishedUnseenStore {
     return active;
   }
 
-  private markEntryUnseen(terminalId: string, sessionRef: AgentSessionRef | null): boolean {
+  private markEntryUnseen(terminalId: string, sessionRef: AgentSessionRef | null, agentKind: string | null): boolean {
     const key = paneSessionKey(terminalId, sessionRef);
     const finishedAt = new Date(this.now()).toISOString();
     const existing = this.entries.get(key);
     this.entries.delete(key);
-    this.entries.set(key, { terminalId, sessionRef, finishedAt });
+    this.entries.set(key, agentKind ? { terminalId, sessionRef, finishedAt, agentKind } : { terminalId, sessionRef, finishedAt });
     this.evictOverflow();
-    if (!existing || existing.finishedAt !== finishedAt) {
+    if (!existing || existing.finishedAt !== finishedAt || existing.agentKind !== (agentKind ?? undefined)) {
       this.schedulePersist();
     }
     return true;
