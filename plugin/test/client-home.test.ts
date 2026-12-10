@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { bindMuxChat, createMuxTerminal, launchMuxAgent, openMuxTerminal, openNewPane } from "../client/actions.js";
 import { availableLaunchAgents } from "../client/helpers.js";
-import { registerMuxHome } from "../client/home.js";
+import { OBSERVE_RETRY_MAX_MS, registerMuxHome } from "../client/home.js";
 import { createPaseoApi } from "@getpaseo/client";
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 
@@ -508,5 +508,229 @@ describe("The backend home buttons", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+/** A live agent-list subscription whose observer the test drives. */
+function liveSubscription() {
+  let observer: { snapshot(input: any): void; update(input: any): void; error?(error: unknown): void } | undefined;
+  const subscribe = vi.fn((value: NonNullable<typeof observer>) => { observer = value; });
+  const release = vi.fn(async () => {});
+  return {
+    subscription: { subscribe, release },
+    subscribe,
+    release,
+    snapshot: (agents: object[], pageInfo = { hasMore: false, nextCursor: null as string | null }) =>
+      observer!.snapshot({ entries: agents.map((value) => ({ agent: value })), pageInfo }),
+    error: () => observer!.error?.(new Error("resync failed")),
+  };
+}
+
+function observedHome(list: (options: any) => Promise<unknown>) {
+  const buttons: { remove: ReturnType<typeof vi.fn>; input: any }[] = [];
+  const addComposerPill = vi.fn((input: any) => {
+    const remove = vi.fn();
+    buttons.push({ input, remove });
+    return { update: vi.fn(), remove };
+  });
+  const cleanup = registerMuxHome({ paseo: { agents: { list } }, addComposerPill, openScreen: vi.fn() } as never);
+  return { buttons, addComposerPill, cleanup };
+}
+
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+describe("Observing chats for the home buttons", () => {
+  let warn: MockInstance<typeof console.warn>;
+  let info: MockInstance<typeof console.info>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    info = vi.spyOn(console, "info").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    warn.mockRestore();
+    info.mockRestore();
+  });
+
+  /** Advances fake time to the next agents.list call and returns how long that took. */
+  const nextCallDelay = async (list: { mock: { calls: unknown[] } }) => {
+    const calls = list.mock.calls.length;
+    let waited = 0;
+    while (list.mock.calls.length === calls) {
+      await vi.advanceTimersByTimeAsync(500);
+      waited += 500;
+    }
+    return waited;
+  };
+
+  it("retries the first agents.list after a failure, with backoff, and then shows the pills", async () => {
+    const live = liveSubscription();
+    const list = vi.fn()
+      .mockRejectedValueOnce(new Error("daemon unreachable"))
+      .mockResolvedValue({ subscription: live.subscription });
+    const h = observedHome(list);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("[mux] Could not observe chats for home buttons; retrying");
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(list).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list.mock.calls[1][0]).toMatchObject({ page: { limit: 200 }, subscribe: {} });
+    expect(live.subscribe).toHaveBeenCalledOnce();
+
+    live.snapshot([agent("a")]);
+    expect(h.buttons.map((b) => [b.input.id, b.input.agentId])).toEqual([["mux-home", "a"]]);
+    expect(info).toHaveBeenCalledExactlyOnceWith("[mux] Observing chats for home buttons again");
+    h.cleanup();
+  });
+
+  it("keeps retrying at the 30s cap until dispose, warning once", async () => {
+    const list = vi.fn(async () => { throw new Error("daemon unreachable"); });
+    const h = observedHome(list);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list).toHaveBeenCalledTimes(1);
+    const delays: number[] = [];
+    for (let i = 0; i < 9; i++) delays.push(await nextCallDelay(list));
+    expect(delays).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, OBSERVE_RETRY_MAX_MS, OBSERVE_RETRY_MAX_MS, OBSERVE_RETRY_MAX_MS, OBSERVE_RETRY_MAX_MS]);
+    expect(list).toHaveBeenCalledTimes(10);
+
+    // An hour later it is still trying, once per cap, and has warned only for the first failure.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(list).toHaveBeenCalledTimes(10 + (60 * 60_000) / OBSERVE_RETRY_MAX_MS);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("[mux] Could not observe chats for home buttons; retrying");
+    expect(info).not.toHaveBeenCalled();
+
+    // Dispose while waiting at the cap: the pending retry is cancelled and nothing else runs.
+    const calls = list.mock.calls.length;
+    expect(vi.getTimerCount()).toBe(1);
+    h.cleanup();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(list).toHaveBeenCalledTimes(calls);
+  });
+
+  it("does not retry after dispose, whether the attempt is in flight or a retry is scheduled", async () => {
+    // Disposed while the first attempt is still in flight.
+    let rejectFirst!: (error: Error) => void;
+    const inFlight = vi.fn(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
+    const first = observedHome(inFlight);
+    first.cleanup();
+    rejectFirst(new Error("aborted"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(inFlight).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Disposed while a retry is waiting for its delay.
+    const failing = vi.fn(async () => { throw new Error("daemon unreachable"); });
+    const second = observedHome(failing);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    second.cleanup();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(failing).toHaveBeenCalledOnce();
+  });
+
+  it("never runs two observations at once and re-observes once when the live subscription fails", async () => {
+    const live = liveSubscription();
+    const next = liveSubscription();
+    let resolveFirst!: (value: unknown) => void;
+    const list = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({ subscription: next.subscription });
+    const h = observedHome(list);
+    // A slow first attempt is never stacked with another one.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(list).toHaveBeenCalledOnce();
+
+    resolveFirst({ subscription: live.subscription });
+    await vi.advanceTimersByTimeAsync(0);
+    live.snapshot([agent("a")]);
+    expect(h.addComposerPill).toHaveBeenCalledOnce();
+    // While the subscription is live, nothing else is started.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(list).toHaveBeenCalledOnce();
+
+    // A failed resync kills the subscription: release it and observe again, once, however often it reports.
+    live.error();
+    live.error();
+    expect(live.release).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(next.subscribe).toHaveBeenCalledOnce();
+
+    // The fresh snapshot keeps the existing pill instead of duplicating it.
+    next.snapshot([agent("a")]);
+    expect(h.addComposerPill).toHaveBeenCalledOnce();
+    expect(h.buttons[0].remove).not.toHaveBeenCalled();
+    h.cleanup();
+  });
+});
+
+describe("The reconnect re-fetch of older chats", () => {
+  type Page = { entries: { agent: object }[]; pageInfo: { hasMore: boolean; nextCursor: string | null } };
+  type ListOptions = { subscribe?: object; page: { cursor?: string } };
+
+  it("pages the whole directory once, then pages a reconnect snapshot only until held pills are accounted for", async () => {
+    const live = liveSubscription();
+    const pages: Record<string, Page> = {
+      p2: { entries: [{ agent: agent("older") }, { agent: agent("x", { provider: "codex" }) }], pageInfo: { hasMore: true, nextCursor: "p3" } },
+      p3: { entries: [{ agent: agent("y", { provider: "codex" }) }], pageInfo: { hasMore: false, nextCursor: null } },
+    };
+    const list = vi.fn(async (options: ListOptions) =>
+      options.subscribe ? { subscription: live.subscription } : pages[options.page.cursor!]!);
+    const cursors = () => list.mock.calls.map(([options]) => options.page.cursor).filter(Boolean);
+    const h = observedHome(list);
+    await vi.waitFor(() => expect(live.subscribe).toHaveBeenCalledOnce());
+    const more = { hasMore: true, nextCursor: "p2" };
+
+    // First snapshot: the whole directory is paged so older chats get their pills.
+    live.snapshot([agent("a")], more);
+    await vi.waitFor(() => expect(cursors()).toEqual(["p2", "p3"]));
+    expect(h.buttons.map((b) => b.input.agentId)).toEqual(["a", "older"]);
+
+    // Reconnect, every held pill on the first page: no older page is fetched.
+    live.snapshot([agent("a"), agent("older")], more);
+    await flush();
+    expect(cursors()).toEqual(["p2", "p3"]);
+
+    // Reconnect, a held pill only on page 2: paging stops there instead of reading page 3.
+    live.snapshot([agent("a")], more);
+    await vi.waitFor(() => expect(cursors()).toEqual(["p2", "p3", "p2"]));
+    await flush();
+    expect(cursors()).toEqual(["p2", "p3", "p2"]);
+    expect(h.buttons[1].remove).not.toHaveBeenCalled();
+
+    // Reconnect, a held chat gone from the server: the scan runs to the end and prunes its pill.
+    pages.p2 = { entries: [{ agent: agent("x", { provider: "codex" }) }], pageInfo: { hasMore: true, nextCursor: "p3" } };
+    live.snapshot([agent("a")], more);
+    await vi.waitFor(() => expect(h.buttons[1].remove).toHaveBeenCalledOnce());
+    expect(cursors()).toEqual(["p2", "p3", "p2", "p2", "p3"]);
+    expect(h.buttons[0].remove).not.toHaveBeenCalled();
+    expect(h.addComposerPill).toHaveBeenCalledTimes(2);
+    h.cleanup();
+  });
+
+  it("pages the whole directory again when the first scan was superseded before it finished", async () => {
+    const live = liveSubscription();
+    let releasePage!: () => void;
+    const list = vi.fn(async (options: ListOptions): Promise<unknown> => {
+      if (options.subscribe) return { subscription: live.subscription };
+      if (list.mock.calls.length === 2) await new Promise<void>((resolve) => { releasePage = resolve; });
+      return { entries: [{ agent: agent("older") }], pageInfo: { hasMore: false, nextCursor: null } } satisfies Page;
+    });
+    const h = observedHome(list);
+    await vi.waitFor(() => expect(live.subscribe).toHaveBeenCalledOnce());
+    live.snapshot([agent("a")], { hasMore: true, nextCursor: "p2" });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    // The reconnect snapshot lands before the first scan finished: it still pages for older chats.
+    live.snapshot([agent("a")], { hasMore: true, nextCursor: "p2" });
+    releasePage();
+    await vi.waitFor(() => expect(h.buttons.map((b) => b.input.agentId)).toEqual(["a", "older"]));
+    expect(list).toHaveBeenCalledTimes(3);
+    h.cleanup();
   });
 });
