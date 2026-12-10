@@ -42,3 +42,18 @@ export function fillAttachPlaceholder(hint: string, terminalId: string): string 
   const command = attachHint(terminalId);
   return command ? hint.replace(ATTACH_PLACEHOLDER, command) : hint.replace(` — run: ${ATTACH_PLACEHOLDER}`, "");
 }
+
+/** Which backend (and remote host, when the pane lives on one) a connectivity notice is about. */
+export function connectivityTargetLabel(terminalId: string): string {
+  if (terminalId.startsWith("hc:")) {
+    const raw = parseHcPaneId(terminalId);
+    const slash = raw?.indexOf("/") ?? -1;
+    return raw && slash > 0 ? `herdr-core (${raw.slice(0, slash)})` : "herdr-core";
+  }
+  if (terminalId.startsWith("rex:")) {
+    const host = parseRexPaneTarget(terminalId)?.host;
+    return host ? `Rex (${host})` : "Rex";
+  }
+  if (terminalId.startsWith("tmux:")) return "tmux";
+  return "terminal backend";
+}
