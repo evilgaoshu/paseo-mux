@@ -76,6 +76,8 @@ export interface SessionDeps {
   connectivityNoticeCooldownMs?: number;
   /** Tests: override max cached prompt results per session (default {@link MAX_PROMPT_RESULT_CACHE}). */
   promptResultCacheSize?: number;
+  /** Tests: clock for the passive quota read throttle (default `Date.now`). */
+  now?: () => number;
 }
 /**
  * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
@@ -83,6 +85,11 @@ export interface SessionDeps {
  * resolves (so Paseo is listening), which flushes; this fallback covers a client that never does.
  */
 export const BIND_HISTORY_FALLBACK_MS = 5000;
+/**
+ * Minimum spacing of passive quota disk reads (`adapter.readQuota`) driven by transcript snapshots. Quota is a display
+ * row, not a correctness input: between reads the last result is re-shown, and a manual refresh always reads at once.
+ */
+export const PASSIVE_QUOTA_READ_INTERVAL_MS = 15_000;
 
 /** Placeholder binding for a session whose agent is still being launched. */
 export function pendingBinding(adapter: HarnessAdapter, cwd: string): Binding {
@@ -208,6 +215,13 @@ export class MuxHarnessSession {
   private emittedUsageKey: string | null = null;
   private emittedMetricsKey: string | null = null;
   private quotaError: string | null = null;
+  /** Last passive quota read (`adapter.readQuota`) and when it finished; `null` until the first read. */
+  private passiveQuota: { quota: QuotaSnapshot | null; readAt: number } | null = null;
+  private passiveQuotaReading = false;
+  private passiveQuotaRereadQueued = false;
+  /** Base rows (Model/Thinking/Context) of the latest metrics that show the passive quota; `null` when they show another source. */
+  private passiveMetricsBase: SessionMetric[] | null = null;
+  private lastPassiveSnapshot: TranscriptSnapshot | null = null;
   private commandsEmitted = false;
   private degradedNoticeEmitted = false;
   /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
@@ -277,11 +291,15 @@ export class MuxHarnessSession {
     } else if (quota) {
       this.quotaError = null;
     }
-    this.publishSnapshotTelemetry(this.state.snapshot, quota);
+    this.publishTelemetry(this.state.snapshot, quota, quota === undefined && !(options && "error" in options));
   }
 
   /** Emit deduped `session.usage` (context window meter) and optional `session.metrics` (model/thinking/context/quota popover). */
   publishSnapshotTelemetry(snapshot: TranscriptSnapshot | null, explicitQuota?: QuotaSnapshot | null): void {
+    this.publishTelemetry(snapshot, explicitQuota, false);
+  }
+
+  private publishTelemetry(snapshot: TranscriptSnapshot | null, explicitQuota: QuotaSnapshot | null | undefined, forceQuotaRead: boolean): void {
     if (this.isAborted) return;
     const raw = snapshot?.usage;
     const usage: ProviderUsage = {};
@@ -330,47 +348,90 @@ export class MuxHarnessSession {
           tone,
         });
       }
-      const fallbackQuotaRows = (): SessionMetric[] => {
-        if (this.quotaError) return [{ label: "Quota", value: this.quotaError, tone: "warning" }];
-        return this.adapter.quotaEmptyHint ? [{ label: "Quota", value: this.adapter.quotaEmptyHint }] : [];
-      };
-      const emitMetrics = (quotaRows: SessionMetric[]) => {
-        const metrics = [...baseMetrics, ...quotaRows];
-        if (metrics.length === 0) return;
-        const metricsKey = JSON.stringify(metrics);
-        if (metricsKey !== this.emittedMetricsKey) {
-          this.emittedMetricsKey = metricsKey;
-          this.emit({ type: "session.metrics", sessionId: this.sessionId, metrics } as unknown as ProviderEvent);
-        }
-      };
-
       const directQuota = explicitQuota ?? snapshot?.quota;
       const inlineQuota = directQuota ? formatQuotaMetrics(directQuota) : null;
       if (inlineQuota && inlineQuota.length > 0) {
         this.quotaError = null;
-        emitMetrics(inlineQuota);
+        this.passiveMetricsBase = null;
+        // A fetched snapshot is the freshest quota there is; later snapshot-driven rows start from it.
+        if (explicitQuota) this.passiveQuota = { quota: explicitQuota, readAt: this.now() };
+        this.emitMetrics(baseMetrics, inlineQuota);
       } else if (explicitQuota === null && this.quotaError) {
-        emitMetrics(fallbackQuotaRows());
+        this.passiveMetricsBase = null;
+        this.emitMetrics(baseMetrics, this.fallbackQuotaRows());
       } else if (typeof this.adapter.readQuota === "function") {
-        // Emit base metrics immediately so Model/Thinking/Context never wait for passive disk reads.
-        emitMetrics([]);
-        const generation = this.state.generation;
-        const host = { home: homedir(), env: process.env };
-        void Promise.resolve(this.adapter.readQuota({ snapshot, host }))
-          .then((quota) => {
-            if (!this.current(generation) || this.isAborted) return;
-            const rows = formatQuotaMetrics(quota);
-            if (rows.length > 0) this.quotaError = null;
-            emitMetrics(rows.length > 0 ? rows : fallbackQuotaRows());
-          })
-          .catch(() => {
-            if (!this.current(generation) || this.isAborted) return;
-            emitMetrics(fallbackQuotaRows());
-          });
+        // Model/Thinking/Context go out at once with the last passive quota rows, so streaming emits one
+        // `session.metrics` per real change instead of a base-only event and then base+quota for every snapshot.
+        this.passiveMetricsBase = baseMetrics;
+        this.lastPassiveSnapshot = snapshot;
+        this.emitMetrics(baseMetrics, this.passiveQuotaRows());
+        this.readPassiveQuota(forceQuotaRead);
       } else {
-        emitMetrics([]);
+        this.passiveMetricsBase = null;
+        this.emitMetrics(baseMetrics, []);
       }
     }
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  private fallbackQuotaRows(): SessionMetric[] {
+    if (this.quotaError) return [{ label: "Quota", value: this.quotaError, tone: "warning" }];
+    return this.adapter.quotaEmptyHint ? [{ label: "Quota", value: this.adapter.quotaEmptyHint }] : [];
+  }
+
+  /** Rows for the last passive read, re-formatted now so expired windows drop out; none before the first read. */
+  private passiveQuotaRows(): SessionMetric[] {
+    if (!this.passiveQuota) return [];
+    const rows = formatQuotaMetrics(this.passiveQuota.quota);
+    return rows.length > 0 ? rows : this.fallbackQuotaRows();
+  }
+
+  private emitMetrics(baseMetrics: SessionMetric[], quotaRows: SessionMetric[]): void {
+    const metrics = [...baseMetrics, ...quotaRows];
+    if (metrics.length === 0) return;
+    const metricsKey = JSON.stringify(metrics);
+    if (metricsKey !== this.emittedMetricsKey) {
+      this.emittedMetricsKey = metricsKey;
+      this.emit({ type: "session.metrics", sessionId: this.sessionId, metrics } as unknown as ProviderEvent);
+    }
+  }
+
+  /**
+   * Passive quota disk read, at most one in flight and at most one per {@link PASSIVE_QUOTA_READ_INTERVAL_MS} unless
+   * forced (manual refresh). When it lands, the metrics are re-emitted with the newest base rows if they still show the
+   * passive quota.
+   */
+  private readPassiveQuota(force: boolean): void {
+    const readQuota = this.adapter.readQuota;
+    if (typeof readQuota !== "function") return;
+    if (this.passiveQuotaReading) {
+      if (force) this.passiveQuotaRereadQueued = true;
+      return;
+    }
+    if (!force && this.passiveQuota && this.now() - this.passiveQuota.readAt < PASSIVE_QUOTA_READ_INTERVAL_MS) return;
+    this.passiveQuotaReading = true;
+    const generation = this.state.generation;
+    const host = { home: homedir(), env: process.env };
+    const snapshot = this.lastPassiveSnapshot;
+    const settle = (quota: QuotaSnapshot | null) => {
+      if (!this.current(generation)) return;
+      this.passiveQuota = { quota, readAt: this.now() };
+      if (formatQuotaMetrics(quota).length > 0) this.quotaError = null;
+      if (this.passiveMetricsBase) this.emitMetrics(this.passiveMetricsBase, this.passiveQuotaRows());
+    };
+    void Promise.resolve()
+      .then(() => readQuota.call(this.adapter, { snapshot, host }))
+      .then((quota) => settle(quota ?? null), () => settle(null))
+      .finally(() => {
+        this.passiveQuotaReading = false;
+        if (this.passiveQuotaRereadQueued && !this.isAborted) {
+          this.passiveQuotaRereadQueued = false;
+          this.readPassiveQuota(true);
+        }
+      });
   }
 
   /** Advertise harness slash commands & local skills to Paseo's composer `/` autocomplete. */
