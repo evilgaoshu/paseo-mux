@@ -1,46 +1,58 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { FlatList, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, degradedInputNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
 import { clockSkewMs } from "./time.js";
 import {
   availableBackends,
   availableHosts,
-  backendCounts,
   backendSummary,
   blockedAgents,
+  chipCounts,
   filterCounts,
   flattenOverview,
-  hostCounts,
+  indexOverview,
   LOCAL_HOST,
   matchesBackend,
   matchesHost,
   PANE_FILTERS,
-  paneSections,
+  paneSectionsOf,
   workspaceMachines,
   type BackendFilter,
   type FlatAgent,
   type HostFilter,
   type PaneFilter,
+  type PaneSection,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
-import { toneColor, useStyles } from "./ui/styles.js";
+import { SPACE, toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet = { kind: "pane"; item: FlatAgent } | { kind: "new"; workspaceId: string | null } | { kind: "backends" };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
+/** A section's list key: its workspace, which keeps its cell (and scroll place) across refetches and filter changes. */
+function sectionKey(section: PaneSection): string {
+  return section.workspace.id;
+}
+
+/** The space between workspace sections (the list's cells can't use `gap`; see `styles.overviewContent`). */
+function SectionGap() {
+  return <View style={{ height: SPACE.lg }} />;
+}
+
 /**
  * The Mux screen. Top to bottom: the title bar (refresh, + New) and backend status; anything that needs attention; search
  * and filter chips; then one section per backend workspace. A row's tap does the obvious thing and "⋯" holds the rest, so
- * the list itself carries no toggles.
+ * the list itself carries no toggles. Everything above the sections is the list's header; the sections are its virtualized
+ * cells, so a large overview only mounts the workspaces near the viewport.
  */
 export function MuxOverviewScreen({ host, theme, layout, navigation, params }: PluginScreenProps) {
   const compact = layout.compact;
@@ -88,9 +100,15 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     [items, activeHost, activeBackend],
   );
   const counts = useMemo(() => filterCounts(scopedItems), [scopedItems]);
-  const perHostCounts = useMemo(() => hostCounts(workspaces, hosts, filter, activeBackend), [workspaces, hosts, filter, activeBackend]);
-  const perBackendCounts = useMemo(() => backendCounts(workspaces, backends, filter, activeHost), [workspaces, backends, filter, activeHost]);
-  const sections = useMemo(() => paneSections(workspaces, filter, search, activeHost, activeBackend), [workspaces, filter, search, activeHost, activeBackend]);
+  // Panes are flattened, sorted and grouped once per data change; the chip counts and the visible sections only filter that.
+  const index = useMemo(() => indexOverview(workspaces), [workspaces]);
+  const chips = useMemo(
+    () => chipCounts(index, hosts, backends, filter, activeHost, activeBackend),
+    [index, hosts, backends, filter, activeHost, activeBackend],
+  );
+  const perHostCounts = chips.hosts;
+  const perBackendCounts = chips.backends;
+  const sections = useMemo(() => paneSectionsOf(index, filter, search, activeHost, activeBackend), [index, filter, search, activeHost, activeBackend]);
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({ id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd, remoteMachines: workspaceMachines(workspace) })),
@@ -129,20 +147,32 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
   const clearSearch = useCallback(() => setSearch(""), []);
 
-  return (
-    <ScrollView
-      style={styles.screen}
-      contentContainerStyle={styles.content}
-      keyboardShouldPersistTaps="handled"
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={refreshAll}
-          tintColor={theme.colors.foregroundMuted}
-          colors={[theme.colors.accent]}
-        />
-      }
-    >
+  // A new function whenever anything a section shows changes, which is also what tells the (pure) list to re-render its
+  // mounted cells; the memoized WorkspaceSection then skips the sections whose props are unchanged.
+  const renderSection = useCallback(
+    ({ item: section }: { item: PaneSection }) => (
+      <WorkspaceSection
+        section={section}
+        skewMs={skew}
+        multiHost={multiHost}
+        canEnablePiInput={canEnablePiInput}
+        remoteHosts={remoteHosts}
+        compact={compact}
+        theme={theme}
+        styles={styles}
+        navigation={navigation}
+        onChanged={refresh}
+        onMore={openPane}
+        onNew={openNew}
+        onShowTerminals={showTerminals}
+      />
+    ),
+    [skew, multiHost, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openNew, showTerminals],
+  );
+
+  // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
+  const header = (
+    <View style={styles.overviewHeader}>
       <View style={styles.stackTight}>
         <View style={styles.header}>
           <Text style={[styles.h1, styles.grow]} accessibilityRole="header">Mux</Text>
@@ -322,43 +352,46 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           ) : null}
         </View>
       ) : null}
+    </View>
+  );
 
-      {!data && !query.error ? <Text style={styles.muted}>Loading…</Text> : null}
+  // Shown below the header only while there are no sections; the three cases never overlap.
+  const emptyState = !data && !query.error ? (
+    <Text style={styles.muted}>Loading…</Text>
+  ) : connected && workspaces.length === 0 ? (
+    <View style={[styles.card, styles.empty]}>
+      <Text style={styles.strong}>No workspaces yet</Text>
+      <Text style={[styles.muted, { textAlign: "center" }]}>Start Claude Code, Codex, Antigravity or Pi in a folder, or open a terminal.</Text>
+      {navigation ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
+    </View>
+  ) : connected && sections.length === 0 ? (
+    <View style={[styles.card, styles.empty]}>
+      <Text style={styles.muted}>{search.trim() ? `Nothing matches “${search.trim()}”.` : "Nothing here right now."}</Text>
+      <Button label="Show everything" onPress={clear} styles={styles} />
+    </View>
+  ) : null;
 
-      {connected && workspaces.length === 0 ? (
-        <View style={[styles.card, styles.empty]}>
-          <Text style={styles.strong}>No workspaces yet</Text>
-          <Text style={[styles.muted, { textAlign: "center" }]}>Start Claude Code, Codex, Antigravity or Pi in a folder, or open a terminal.</Text>
-          {navigation ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
-        </View>
-      ) : null}
-
-      {connected && workspaces.length > 0 && sections.length === 0 ? (
-        <View style={[styles.card, styles.empty]}>
-          <Text style={styles.muted}>{search.trim() ? `Nothing matches “${search.trim()}”.` : "Nothing here right now."}</Text>
-          <Button label="Show everything" onPress={clear} styles={styles} />
-        </View>
-      ) : null}
-
-      {sections.map((section) => (
-        <WorkspaceSection
-          key={section.workspace.id}
-          section={section}
-          skewMs={skew}
-          multiHost={multiHost}
-          canEnablePiInput={canEnablePiInput}
-          remoteHosts={remoteHosts}
-          compact={compact}
-          theme={theme}
-          styles={styles}
-          navigation={navigation}
-          onChanged={refresh}
-          onMore={openPane}
-          onNew={openNew}
-          onShowTerminals={showTerminals}
-        />
-      ))}
-
+  return (
+    <View style={styles.screen}>
+      <FlatList
+        style={styles.overviewList}
+        contentContainerStyle={styles.overviewContent}
+        data={sections}
+        keyExtractor={sectionKey}
+        renderItem={renderSection}
+        ItemSeparatorComponent={SectionGap}
+        ListHeaderComponent={header}
+        ListEmptyComponent={emptyState}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={refreshAll}
+            tintColor={theme.colors.foregroundMuted}
+            colors={[theme.colors.accent]}
+          />
+        }
+      />
       <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} remoteHosts={remoteHosts} theme={theme} styles={styles} navigation={navigation} onChanged={refresh} />
       <NewSheet
         open={sheet?.kind === "new"}
@@ -380,6 +413,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         refreshQuotaKey={refreshQuotaKey}
         styles={styles}
       />
-    </ScrollView>
+    </View>
   );
 }

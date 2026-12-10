@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { overviewAgentSchema, type BackendsHealth, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+import { overviewAgentSchema, type BackendKind, type BackendsHealth, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import {
   availableBackends,
   availableHosts,
@@ -8,11 +8,13 @@ import {
   backendSummary,
   blockedAgents,
   bucketOf,
+  chipCounts,
   compareMuxOrder,
   filterCounts,
   finishedUnseenAgents,
   flattenOverview,
   hostCounts,
+  indexOverview,
   LOCAL_HOST,
   matchesBackend,
   matchesFilter,
@@ -22,8 +24,15 @@ import {
   paneBackend,
   paneHost,
   paneSections,
+  paneSectionsOf,
   remotePollServerIds,
   workspaceBackends,
+  workspaceHosts,
+  workspaceMachines,
+  type BackendFilter,
+  type HostFilter,
+  type PaneFilter,
+  type PaneSection,
 } from "../client/view.js";
 import type { RemoteHostResolution } from "../shared/remote.js";
 
@@ -479,5 +488,181 @@ describe("remote poll gating", () => {
   it("returns one shared empty set when nothing polls, so callers' memos stay stable", () => {
     expect(remotePollServerIds(resolutions, LOCAL_HOST, true)).toBe(remotePollServerIds(new Map(), "all", false));
     expect(remotePollServerIds(new Map(), "all", true)).toBe(remotePollServerIds(resolutions, "nowhere", true));
+  });
+});
+
+/**
+ * `paneSections` as it was before #109 §2, verbatim: it re-flattened, re-sorted and re-grouped the overview on every call,
+ * and every Host and Backend chip count was one more call. The reference the single-pass index must match exactly.
+ */
+function legacyPaneSections(
+  workspaces: readonly OverviewWorkspace[],
+  filter: PaneFilter,
+  query: string,
+  hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
+): PaneSection[] {
+  const items = flattenOverview(workspaces).sort(compareMuxOrder);
+  const showEmpty = filter === "all" && !query.trim();
+  const ordered = [...workspaces]
+    .map((workspace) => ({
+      workspace,
+      remoteMachines: workspaceMachines(workspace),
+      hosts: workspaceHosts(workspace),
+      backends: workspaceBackends(workspace),
+    }))
+    .sort((a, b) => Number(!a.hosts.includes(LOCAL_HOST)) - Number(!b.hosts.includes(LOCAL_HOST)) || a.workspace.number - b.workspace.number);
+  const sections: PaneSection[] = [];
+  for (const { workspace, remoteMachines, hosts, backends } of ordered) {
+    const own = items.filter(
+      (item) =>
+        item.workspace.id === workspace.workspaceId &&
+        matchesHost(item.agent, hostFilter) &&
+        matchesBackend(item.agent, backendFilter, item.workspace),
+    );
+    const matched = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
+    const fallbackTerminals = showEmpty && matched.length === 0 ? own.filter((item) => item.agent.plain) : [];
+    const shown = matched.length > 0 ? matched : fallbackTerminals;
+    const isEmptyWorkspace = workspace.tabs.every((tab) => tab.agents.length === 0);
+    const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
+    const backendMatches = backendFilter === "all" || backends.includes(backendFilter);
+    if (shown.length === 0 && !(showEmpty && isEmptyWorkspace && hostMatches && backendMatches)) continue;
+    sections.push({
+      workspace: {
+        id: workspace.workspaceId,
+        number: workspace.number,
+        label: workspace.label,
+        cwd: workspace.cwd,
+        ...(workspace.backend ? { backend: workspace.backend } : {}),
+      },
+      items: shown,
+      hiddenTerminals: filter === "all" && fallbackTerminals.length === 0 ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
+      remoteMachines,
+      hosts,
+    });
+  }
+  return sections;
+}
+
+const listedRows = (sections: readonly PaneSection[]) => sections.reduce((sum, section) => sum + section.items.length, 0);
+
+function legacyHostCounts(workspaces: readonly OverviewWorkspace[], hosts: readonly string[], filter: PaneFilter, backendFilter: BackendFilter): Record<string, number> {
+  const rows = (host: HostFilter) => listedRows(legacyPaneSections(workspaces, filter, "", host, backendFilter));
+  return Object.fromEntries([["all", rows("all")], ...hosts.map((host) => [host, rows(host)])]);
+}
+
+function legacyBackendCounts(workspaces: readonly OverviewWorkspace[], backends: readonly BackendKind[], filter: PaneFilter, hostFilter: HostFilter): Record<string, number> {
+  const rows = (backend: BackendFilter) => listedRows(legacyPaneSections(workspaces, filter, "", hostFilter, backend));
+  return Object.fromEntries([["all", rows("all")], ...backends.map((backend) => [backend, rows(backend)])]);
+}
+
+/** mulberry32: a small seeded generator, so a failing fixture can be replayed from its seed. */
+function seeded(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * A random overview covering what the grouping has to get right: local and remote (herdr-core and Rex) panes, every
+ * status with and without finished-unseen, plain terminals, panes whose backend comes from an explicit field, their ID or
+ * only their workspace, empty workspaces and tabs, tied workspace and tab numbers, unknown pane numbers, and the odd
+ * workspace ID listed twice.
+ */
+function randomOverview(rand: () => number): OverviewWorkspace[] {
+  const pick = <T,>(choices: readonly T[]): T => choices[Math.floor(rand() * choices.length)]!;
+  const below = (n: number) => Math.floor(rand() * n);
+  const statuses = ["blocked", "working", "idle", "done", "unknown"] as const;
+  let serial = 0;
+  return Array.from({ length: below(7) }, (): OverviewWorkspace => {
+    const prefix = pick(["hc:", "rex:", "tmux:", ""] as const);
+    const backend = pick([undefined, undefined, "herdr-core", "rex", "tmux"] as const);
+    const tabs = Array.from({ length: below(3) }, (_, t) =>
+      tab(1 + below(3), `t${t}`, Array.from({ length: below(5) }, () => {
+        const host = pick([null, null, "lacc", "homelab"] as const);
+        const paneId = pick(["hc:", "hc:", "rex:", "tmux:", ""] as const);
+        const id = `${paneId}${host && paneId !== "tmux:" && paneId !== "" ? `${host}/` : ""}p${serial++}`;
+        const extra: Partial<OverviewAgent> = {
+          status: pick(statuses),
+          finishedUnseen: rand() < 0.3,
+          paneNumber: rand() < 0.2 ? null : 1 + below(4),
+          title: pick(["Deploy fix", "lint the repo", id]),
+          ...(rand() < 0.2 ? { backend: pick(["herdr-core", "rex", "tmux"] as const) } : {}),
+        };
+        return rand() < 0.35 ? plain(id, extra) : agent(id, extra);
+      })),
+    );
+    return {
+      workspaceId: `${prefix}ws${below(8)}`,
+      number: 1 + below(5),
+      label: pick(["alpha", "beta", "ops"]),
+      focused: false,
+      cwd: pick(["/a", null]),
+      status: "idle",
+      tabs,
+      ...(backend ? { backend } : {}),
+    };
+  });
+}
+
+describe("single-pass overview index", () => {
+  const SEEDS = 80;
+  const filters = PANE_FILTERS.map((entry) => entry.id);
+
+  it("lists the same sections as the legacy per-call grouping, for every filter, host, backend and search", () => {
+    for (let seed = 1; seed <= SEEDS; seed++) {
+      const workspaces = randomOverview(seeded(seed));
+      const index = indexOverview(workspaces);
+      for (const filter of filters) {
+        for (const host of ["all", ...availableHosts(workspaces), "nowhere"]) {
+          for (const backend of ["all", ...BACKEND_FILTERS.map((entry) => entry.id)] as BackendFilter[]) {
+            for (const query of ["", "lint", "LACC"]) {
+              expect(paneSectionsOf(index, filter, query, host, backend), `seed ${seed} ${filter}/${host}/${backend}/"${query}"`).toEqual(
+                legacyPaneSections(workspaces, filter, query, host, backend),
+              );
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it("counts on every Host and Backend chip exactly the rows that chip would list, as the legacy per-chip calls did", () => {
+    const seen = { remote: false, fallback: false, zeroChip: false, empty: false };
+    for (let seed = 1; seed <= SEEDS; seed++) {
+      const workspaces = randomOverview(seeded(seed));
+      const index = indexOverview(workspaces);
+      const hosts = availableHosts(workspaces);
+      const backends = availableBackends(workspaces);
+      seen.remote ||= hosts.some((host) => host !== LOCAL_HOST);
+      seen.empty ||= workspaces.some((workspace) => workspace.tabs.every((t) => t.agents.length === 0));
+      for (const filter of filters) {
+        for (const activeHost of ["all", ...hosts]) {
+          for (const activeBackend of ["all", ...backends] as BackendFilter[]) {
+            const label = `seed ${seed} ${filter}/${activeHost}/${activeBackend}`;
+            const counts = chipCounts(index, hosts, backends, filter, activeHost, activeBackend);
+            expect(counts.hosts, label).toEqual(legacyHostCounts(workspaces, hosts, filter, activeBackend));
+            expect(counts.backends, label).toEqual(legacyBackendCounts(workspaces, backends, filter, activeHost));
+            // And against what the new sections list when that chip is chosen.
+            for (const host of ["all", ...hosts]) {
+              expect(counts.hosts[host], `${label} host ${host}`).toBe(listedRows(paneSectionsOf(index, filter, "", host, activeBackend)));
+            }
+            for (const backend of ["all", ...backends] as BackendFilter[]) {
+              expect(counts.backends[backend], `${label} backend ${backend}`).toBe(listedRows(paneSectionsOf(index, filter, "", activeHost, backend)));
+            }
+            seen.zeroChip ||= Object.values(counts.hosts).includes(0);
+            seen.fallback ||=
+              filter === "all" && paneSectionsOf(index, filter, "", activeHost, activeBackend).some((s) => s.items.length > 0 && s.items.every((item) => item.agent.plain));
+          }
+        }
+      }
+    }
+    // The fixtures did exercise the cases the counts have to get right.
+    expect(seen).toEqual({ remote: true, fallback: true, zeroChip: true, empty: true });
   });
 });
