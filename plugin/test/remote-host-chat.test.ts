@@ -108,7 +108,7 @@ describe("resolveRemoteHost and matchRemoteHost", () => {
   const hostB: RemoteHostSummary = { serverId: "srv_ft6-PbXAv8H7", label: "homelab", status: "online" };
   const hostC: RemoteHostSummary = { serverId: "srv_sgcc", label: "sgcc", status: "offline" };
 
-  it("matches an online non-self host by exact label first, then exact serverId when 0 non-self hosts match label", () => {
+  it("matches an online non-self host by exact label or by exact serverId", () => {
     expect(resolveRemoteHost("homelab", [hostA, hostB, hostC], "srv_A")).toEqual({
       status: "matched",
       host: hostB,
@@ -135,15 +135,42 @@ describe("resolveRemoteHost and matchRemoteHost", () => {
     expect(matchRemoteHost("homelab", [selfSameLabel, hostB], "srv_self")).toBe(hostB);
   });
 
-  it("never falls through from an offline label match to another host's serverId", () => {
-    const offlineLabel: RemoteHostSummary = { serverId: "srv_1", label: "homelab", status: "offline" };
-    const onlineServerIdCollision: RemoteHostSummary = { serverId: "homelab", label: "other", status: "online" };
+  it("reports ambiguous when one host's label collides with another host's serverId, in either host order", () => {
+    const labelHost: RemoteHostSummary = { serverId: "srv_1", label: "homelab", status: "online" };
+    const serverIdHost: RemoteHostSummary = { serverId: "homelab", label: "other", status: "online" };
 
-    expect(resolveRemoteHost("homelab", [offlineLabel, onlineServerIdCollision], "srv_A")).toEqual({
-      status: "offline",
-      host: offlineLabel,
-    });
-    expect(matchRemoteHost("homelab", [offlineLabel, onlineServerIdCollision], "srv_A")).toBeNull();
+    // Neither the label match nor the serverId match wins, whichever host is listed first.
+    expect(resolveRemoteHost("homelab", [labelHost, serverIdHost], "srv_A")).toEqual({ status: "ambiguous" });
+    expect(resolveRemoteHost("homelab", [serverIdHost, labelHost], "srv_A")).toEqual({ status: "ambiguous" });
+    expect(matchRemoteHost("homelab", [labelHost, serverIdHost], "srv_A")).toBeNull();
+    expect(matchRemoteHost("homelab", [serverIdHost, labelHost], "srv_A")).toBeNull();
+
+    // An offline side of the collision still blocks routing to the online side (no silent fall-through).
+    const offlineLabel: RemoteHostSummary = { ...labelHost, status: "offline" };
+    const offlineServerId: RemoteHostSummary = { ...serverIdHost, status: "offline" };
+    expect(resolveRemoteHost("homelab", [offlineLabel, serverIdHost], "srv_A")).toEqual({ status: "ambiguous" });
+    expect(resolveRemoteHost("homelab", [labelHost, offlineServerId], "srv_A")).toEqual({ status: "ambiguous" });
+    expect(matchRemoteHost("homelab", [offlineLabel, serverIdHost], "srv_A")).toBeNull();
+    expect(matchRemoteHost("homelab", [labelHost, offlineServerId], "srv_A")).toBeNull();
+  });
+
+  it("resolves a label/serverId collision when the colliding host is the current host", () => {
+    const labelHost: RemoteHostSummary = { serverId: "srv_1", label: "homelab", status: "online" };
+    const serverIdHost: RemoteHostSummary = { serverId: "homelab", label: "other", status: "online" };
+
+    // Self is excluded before matching, so its label or serverId never makes a remote match ambiguous.
+    expect(resolveRemoteHost("homelab", [labelHost, serverIdHost], "homelab")).toEqual({ status: "matched", host: labelHost });
+    expect(resolveRemoteHost("homelab", [labelHost, serverIdHost], "srv_1")).toEqual({ status: "matched", host: serverIdHost });
+  });
+
+  it("counts a host whose label equals its own serverId as one exact match, not an ambiguity", () => {
+    const sameNameHost: RemoteHostSummary = { serverId: "homelab", label: "homelab", status: "online" };
+    expect(resolveRemoteHost("homelab", [hostA, sameNameHost], "srv_A")).toEqual({ status: "matched", host: sameNameHost });
+    expect(matchRemoteHost("homelab", [hostA, sameNameHost], "srv_A")).toBe(sameNameHost);
+
+    // ...but it still collides with a different host carrying the same name.
+    const otherLabel: RemoteHostSummary = { serverId: "srv_2", label: "homelab", status: "online" };
+    expect(resolveRemoteHost("homelab", [sameNameHost, otherLabel], "srv_A")).toEqual({ status: "ambiguous" });
   });
 
   it("reports ambiguous when >1 non-self hosts match label (even if only one is online) and returns null", () => {
@@ -369,14 +396,19 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
     expect(pickRemoteBoundChat([chat("pi-frozen", "pi", { kind: "id", value: "p" }, "readonly")], { plain: false, provider: "mux-pi", sessionRef: { kind: "id", value: "p" } })?.agentId).toBe("pi-frozen");
   });
 
-  it("extracts installed mux-* providers from providers.listAvailable entries", () => {
+  it("extracts usable mux-* providers from providers.listAvailable entries, dropping ones reported unavailable", () => {
     const set = remoteMuxProviders([
       { provider: "claude", available: true },
       { provider: "mux-agy", available: true },
       { provider: "mux-pi", available: false },
+      { provider: "mux-claude" },
       { provider: "codex", available: true },
     ]);
-    expect([...set]).toEqual(["mux-agy", "mux-pi"]);
+    // `available: false` is dropped; an entry that doesn't say is kept.
+    expect([...set]).toEqual(["mux-agy", "mux-claude"]);
+
+    // Every mux-* provider unavailable leaves no usable provider (the host can't take a bind).
+    expect(remoteMuxProviders([{ provider: "mux-pi", available: false }, { provider: "mux-agy", available: false }]).size).toBe(0);
   });
 });
 

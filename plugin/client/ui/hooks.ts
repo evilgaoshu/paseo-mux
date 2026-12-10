@@ -334,7 +334,13 @@ export interface RemoteHostsState {
   readonly byMachine: ReadonlyMap<string, RemoteMachineStatus>;
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
-  readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
+  readonly recordOptimisticBind: (
+    serverId: string,
+    localTerminalId: string,
+    remoteAgentId: string,
+    harness: string,
+    sessionRef?: RemoteBoundChat["sessionRef"],
+  ) => void;
 }
 
 export const REMOTE_HOST_QUERY_KEY_PREFIX = ["mux", "remote-host"] as const;
@@ -370,6 +376,8 @@ interface OptimisticBindEntry {
   readonly remoteAgentId: string;
   /** Harness adapter id of the bound pane (`claude`), so the row's harness check accepts the optimistic chat. */
   readonly harness: string;
+  /** The native session the pane ran when bound, if known, so the row's session check still applies before the listing. */
+  readonly sessionRef: RemoteBoundChat["sessionRef"];
   readonly recordedAt: number;
 }
 
@@ -577,7 +585,8 @@ function collectRemoteHcMachines(workspaces: readonly OverviewWorkspace[]): stri
 /**
  * Puts a just-bound chat first for its pane until the remote host lists it (or the TTL runs out), so the row doesn't fall
  * back to "Attach chat" while the new chat is not yet in `agents.list`. Another chat already listed for the pane (an
- * older or frozen one) doesn't hide the new chat.
+ * older or frozen one) doesn't hide the new chat. The chat keeps the session the pane ran when bound, so a pane that has
+ * since moved on to another session (`/new`) doesn't pick it up.
  */
 function mergeOptimisticBinds(
   base: RemoteBoundChats,
@@ -596,7 +605,7 @@ function mergeOptimisticBinds(
     const optimisticChat: RemoteBoundChat = {
       agentId: entry.remoteAgentId,
       harness: entry.harness,
-      sessionRef: null,
+      sessionRef: entry.sessionRef,
       outcome: "active",
       activityMs: entry.recordedAt,
     };
@@ -981,7 +990,7 @@ export function useRemoteHosts(
   }, []);
 
   const recordOptimisticBind = useCallback(
-    (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => {
+    (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string, sessionRef?: RemoteBoundChat["sessionRef"]) => {
       if (!serverId || !localTerminalId || !remoteAgentId || !harness) return;
       const nowMs = Date.now();
       setOptimisticBinds((prev) => {
@@ -996,7 +1005,7 @@ export function useRemoteHosts(
           if (kept.size > 0) next.set(srv, kept);
         }
         const forServer = new Map(next.get(serverId));
-        forServer.set(localTerminalId, { remoteAgentId, harness, recordedAt: nowMs });
+        forServer.set(localTerminalId, { remoteAgentId, harness, sessionRef: sessionRef ?? null, recordedAt: nowMs });
         next.set(serverId, forServer);
         return next;
       });
@@ -1160,7 +1169,7 @@ export function useOpenAgent(
       const plan = crossHost ?? resolveCrossHostBindPlan(agent, navigation, remoteHosts);
       if (plan) {
         const harness = agent.provider?.startsWith("mux-") ? agent.provider.slice(4) : "";
-        remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId, harness);
+        remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId, harness, agent.sessionRef);
         remoteHosts?.refreshRemote(plan.serverId);
         // The "finished, unseen" state of a remote pane lives in this daemon (keyed by its `hc:<machine>/<addr>` id).
         markPaneSeen({ terminalId: agent.terminalId });
