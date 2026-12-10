@@ -1,3 +1,4 @@
+import { sleep } from "../backend/async.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -20,7 +21,7 @@ import {
   toRexTabId,
   toRexWorkspaceId,
 } from "./ids.js";
-import { CAPTURE_MAX_BUFFER_BYTES, DEFAULT_CAPTURE_MAX_LINES, sleepMs } from "./transport.js";
+import { CAPTURE_MAX_BUFFER_BYTES, DEFAULT_CAPTURE_MAX_LINES } from "./transport.js";
 import { asRecord, asString, mapRexKeyName, parseJsonSafe } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
@@ -493,7 +494,7 @@ export class RexAgents {
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
     });
     await this.transport.callBlockEvent(block, eventJson, options.signal);
-    await sleepMs(this.config.promptEnterDelayMs, options.signal);
+    await sleep(this.config.promptEnterDelayMs, options.signal);
     await this.transport.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
     });
