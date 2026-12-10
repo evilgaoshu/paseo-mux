@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
 import { lstat, type FileHandle } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
+import { StatWatch, type StatPollResult, type StatWatchOptions } from "../../stat-watch.js";
 import type { HarnessAdapter, InputMode, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
@@ -228,12 +228,12 @@ async function matchesFileRange(file: FileHandle, expected: Buffer, position: nu
  */
 export function openPiTranscript(locator: PiTranscriptLocator, options: {
   liveLeaf?: () => string | null | undefined | Promise<string | null | undefined>;
+  /** Tests: watcher-health tuning and seams for the fallback stat poll (see {@link StatWatch}). */
+  watch?: Pick<StatWatchOptions, "fastMs" | "idleMs" | "hotMs" | "warmupMs" | "deps">;
 } = {}): PiTranscriptReader {
   const path = normalizePiSessionPath(locator.path);
   const listeners = new Set<() => void>();
   let closed = false;
-  let watcher: FSWatcher | undefined;
-  let timer: NodeJS.Timeout | undefined;
   let observedStatKey: string | null = null;
   let polling = false;
   let cached: { fileRevision: string; leaf: string | null | undefined; snapshot: PiTranscriptSnapshot; racy: boolean } | undefined;
@@ -243,54 +243,39 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     for (const listener of listeners) listener();
   }
 
-  async function pollStatAndNotify(): Promise<void> {
-    if (closed || !listeners.size || polling || !path) return;
+  async function pollStatAndNotify(): Promise<StatPollResult | undefined> {
+    if (closed || !listeners.size || polling || !path) return undefined;
     polling = true;
     try {
       const st = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         return undefined;
       });
-      if (closed || !listeners.size || st === undefined) return;
+      if (closed || !listeners.size || st === undefined) return undefined;
       const key = st && st.isFile()
         ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
         : "missing";
+      const missing = key === "missing";
       if (observedStatKey === null) {
         observedStatKey = key;
-        if (key !== "missing") notify();
-        return;
+        if (!missing) notify();
+        return { changed: false, missing };
       }
       if (key !== observedStatKey) {
         observedStatKey = key;
         notify();
+        return { changed: true, missing };
       }
+      return { changed: false, missing };
     } finally {
       polling = false;
     }
   }
 
-  function ensureWatcher() {
-    if (!path || watcher || closed) return;
-    try {
-      const handle = watch(dirname(path), { persistent: false }, (_event, name) => {
-        if (!name || name.toString() === basename(path)) notify();
-      });
-      handle.on("error", () => {
-        handle.close();
-        if (watcher === handle) watcher = undefined;
-      });
-      watcher = handle;
-    } catch {
-      // The interval also observes first creation and directory replacement.
-    }
-  }
-
-  function stopWatching() {
-    watcher?.close();
-    watcher = undefined;
-    clearInterval(timer);
-    timer = undefined;
-  }
+  // Watches the parent directory; the fallback poll also observes first creation and directory replacement.
+  const statWatch = path
+    ? new StatWatch({ ...options.watch, path, notify, poll: pollStatAndNotify })
+    : undefined;
 
   // `readState` is mutated across awaits, so overlapping snapshots must run one at a time: two concurrent appends
   // from the same offset would otherwise stage the same entries twice and poison the state as duplicate ids.
@@ -564,22 +549,10 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     subscribe(listener) {
       if (closed) throw new Error("Pi transcript reader is closed");
       listeners.add(listener);
-      if (!timer) {
-        ensureWatcher();
-        timer = setInterval(() => {
-          const hadWatcher = Boolean(watcher);
-          ensureWatcher();
-          if (!hadWatcher && watcher) {
-            notify();
-            return;
-          }
-          void pollStatAndNotify();
-        }, 2000);
-        timer.unref();
-      }
+      statWatch?.start();
       return () => {
         listeners.delete(listener);
-        if (!listeners.size) stopWatching();
+        if (!listeners.size) statWatch?.stop();
       };
     },
     close() {
@@ -588,7 +561,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       readState = undefined;
       observedStatKey = null;
       listeners.clear();
-      stopWatching();
+      statWatch?.stop();
     },
   };
 }

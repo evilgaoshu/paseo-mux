@@ -2,7 +2,8 @@ name: CI (macOS)
 
 # macOS coverage for platform-sensitive code: process identity (Linux reads
 # /proc, macOS falls back to ps), tmux/shell handling, and filesystem details
-# (symlinks, os.tmpdir() under /var/folders, $HOME under /Users).
+# (symlinks, os.tmpdir() under /var/folders, $HOME under /Users, FSEvents-backed
+# fs.watch behind the transcript fallback poll).
 #
 # Kept out of ci.yml on purpose: macOS runners can queue for an hour, and this
 # workflow is not a merge gate. Pull requests run it only when they touch the
@@ -22,6 +23,8 @@ on:
       - "plugin/scripts/**"
       - "plugin/server/tmux/**"
       - "plugin/server/shell.ts"
+      - "plugin/server/file-tail.ts"
+      - "plugin/server/stat-watch.ts"
       - "plugin/server/backend/shell-quote.ts"
       - "plugin/server/backend/process-*.ts"
       - "plugin/server/backend/ps-table-cache.ts"
