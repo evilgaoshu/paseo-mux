@@ -83,6 +83,7 @@ interface HooksModule {
     workspaces: readonly OverviewWorkspace[],
     currentServerId?: string | null,
     hostFilter?: string,
+    backendFilter?: "all" | "herdr-core" | "rex" | "tmux",
   ) => RemoteHostsState;
   useOpenAgent: (
     navigation: TestNavigation,
@@ -1152,6 +1153,57 @@ describe("useRemoteHosts", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(homelab.agents.list).toHaveBeenCalledTimes(homelabCalls);
     expect(sgcc.agents.list).toHaveBeenCalledTimes(sgccCalls);
+  });
+
+  it("polls no remote host under a tmux or Rex Backend filter, and polls as the Host filter says under herdr-core", async () => {
+    const { remoteHostQueryKey, useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_local", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_homelab", label: "homelab", status: "online" },
+    ];
+    const homelab = makeMockRemoteClient({
+      entries: [makeRemoteAgentEntry({ id: "remote-agent-t3", terminalId: "hc:t3" })],
+    });
+    mockRemoteClients.set("srv_homelab", homelab);
+    const workspaces = [makeWorkspace([makeAgent({ terminalId: "hc:t1" }), makeAgent({ terminalId: "hc:homelab/t3" })])];
+    const queryShape = () =>
+      (lastUseQueriesInput ?? []).map((opts) => ({ queryKey: opts.queryKey, enabled: opts.enabled }));
+
+    // tmux: the remote host keeps its (disabled) query but is never probed, not even by a manual refresh.
+    let backendFilter: "all" | "herdr-core" | "rex" | "tmux" = "tmux";
+    const hook = trackMount(() => useRemoteHosts(workspaces, "srv_local", "all", backendFilter));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getPaseoClientSpy).not.toHaveBeenCalled();
+    expect(queryShape()).toEqual([{ queryKey: remoteHostQueryKey("srv_homelab"), enabled: false }]);
+    expect(lastUseQueriesInput?.every((opts) => opts.refetchInterval === false)).toBe(true);
+    hook.current.refreshRemote();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getPaseoClientSpy).not.toHaveBeenCalled();
+
+    // Rex: the same.
+    backendFilter = "rex";
+    hook.rerender();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(queryShape()).toEqual([{ queryKey: remoteHostQueryKey("srv_homelab"), enabled: false }]);
+    expect(getPaseoClientSpy).not.toHaveBeenCalled();
+
+    // herdr-core: remote panes are back in scope, so the host polls.
+    backendFilter = "herdr-core";
+    hook.rerender();
+    await vi.waitFor(() => {
+      expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+    expect(queryShape()).toEqual([{ queryKey: remoteHostQueryKey("srv_homelab"), enabled: true }]);
+    expect(homelab.agents.list).toHaveBeenCalledTimes(1);
+
+    // Back to tmux: polling stops, the cached probe keeps rendering, and a refresh doesn't reach the host.
+    backendFilter = "tmux";
+    hook.rerender();
+    expect(queryShape()).toEqual([{ queryKey: remoteHostQueryKey("srv_homelab"), enabled: false }]);
+    expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    hook.current.refreshRemote();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(homelab.agents.list).toHaveBeenCalledTimes(1);
   });
 });
 
