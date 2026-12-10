@@ -1,6 +1,6 @@
-import { constants, watch, type FSWatcher } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { StatWatch, type StatPollResult, type StatWatchOptions } from "./stat-watch.js";
 
 /** Default upper bound on file size tailed into memory (64 MiB). */
 export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
@@ -15,7 +15,10 @@ const UNSAFE_OPEN_CODES = new Set(["ELOOP", "EMLINK", "EISDIR", "ENXIO"]);
 const NEWLINE_BUF = Buffer.from([10]);
 
 export interface FileTailOptions {
+  /** Fallback `lstat` poll while `fs.watch` cannot be relied on (default 2000ms); see {@link StatWatch}. */
   pollMs?: number;
+  /** Watcher-health tuning and test seams for the fallback poll (idle interval, hot window, warm-up, fake watch/clock). */
+  watch?: Pick<StatWatchOptions, "idleMs" | "hotMs" | "warmupMs" | "deps">;
   maxBytes?: number;
   maxLineBytes?: number;
   maxLines?: number;
@@ -68,8 +71,7 @@ export class FileTail {
   private closed = false;
   private reads: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
-  private watcher?: FSWatcher;
-  private timer?: NodeJS.Timeout;
+  private readonly statWatch: StatWatch;
   private readonly pollMs: number;
   private readonly maxBytes: number;
   private readonly maxLineBytes: number;
@@ -86,6 +88,18 @@ export class FileTail {
     if (this.maxLines !== undefined && (!Number.isFinite(this.maxLines) || this.maxLines <= 0)) {
       throw new Error("maxLines must be positive");
     }
+    this.statWatch = new StatWatch({
+      ...options.watch,
+      path: this.path,
+      fastMs: this.pollMs,
+      notify: () => this.notify(),
+      poll: () => this.pollStatAndNotify(),
+    });
+  }
+
+  /** Current fallback poll interval in ms (0 while nobody is subscribed). */
+  get pollIntervalMs(): number {
+    return this.statWatch.pollIntervalMs;
   }
 
   snapshot(): Promise<FileTailSnapshot> {
@@ -97,22 +111,10 @@ export class FileTail {
   subscribe(listener: () => void): () => void {
     if (this.closed) throw new Error("File tail is closed");
     this.listeners.add(listener);
-    if (!this.timer) {
-      this.ensureWatcher();
-      this.timer = setInterval(() => {
-        const hadWatcher = Boolean(this.watcher);
-        this.ensureWatcher();
-        if (!hadWatcher && this.watcher) {
-          this.notify();
-          return;
-        }
-        void this.pollStatAndNotify();
-      }, this.pollMs);
-      this.timer.unref();
-    }
+    this.statWatch.start();
     return () => {
       this.listeners.delete(listener);
-      if (!this.listeners.size) this.stopWatching();
+      if (!this.listeners.size) this.statWatch.stop();
     };
   }
 
@@ -121,57 +123,38 @@ export class FileTail {
     this.cachedSnapshot = null;
     this.observedStatKey = null;
     this.listeners.clear();
-    this.stopWatching();
+    this.statWatch.stop();
   }
 
   private notify(): void {
     if (!this.closed) for (const listener of this.listeners) listener();
   }
 
-  private async pollStatAndNotify(): Promise<void> {
-    if (this.closed || !this.listeners.size || this.polling) return;
+  private async pollStatAndNotify(): Promise<StatPollResult | undefined> {
+    if (this.closed || !this.listeners.size || this.polling) return undefined;
     this.polling = true;
     try {
       const st = await lstat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
         return undefined;
       });
-      if (this.closed || !this.listeners.size || st === undefined) return;
+      if (this.closed || !this.listeners.size || st === undefined) return undefined;
       const key = st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}` : "missing";
+      const missing = key === "missing";
       if (this.observedStatKey === null) {
         this.observedStatKey = key;
-        if (key !== "missing") this.notify();
-        return;
+        if (!missing) this.notify();
+        return { changed: false, missing };
       }
       if (key !== this.observedStatKey) {
         this.observedStatKey = key;
         this.notify();
+        return { changed: true, missing };
       }
+      return { changed: false, missing };
     } finally {
       this.polling = false;
     }
-  }
-
-  private ensureWatcher(): void {
-    if (this.closed || this.watcher) return;
-    try {
-      this.watcher = watch(dirname(this.path), { persistent: false }, (_event, file) => {
-        if (!file || file.toString() === basename(this.path)) this.notify();
-      });
-      this.watcher.on("error", () => {
-        this.watcher?.close();
-        this.watcher = undefined;
-      });
-    } catch {
-      // Polling remains active when the parent is absent or this filesystem cannot watch.
-    }
-  }
-
-  private stopWatching(): void {
-    this.watcher?.close();
-    this.watcher = undefined;
-    clearInterval(this.timer);
-    this.timer = undefined;
   }
 
   private reset(): void {
