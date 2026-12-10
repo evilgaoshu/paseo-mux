@@ -8,6 +8,7 @@ import type {
   WorkspaceListResult,
 } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
+import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import type { RexObserverSnapshot } from "./observer.js";
 import { isEnoentBinaryError, isRexServerUnreachable, mapConcurrent, MAX_REMOTE_STALE_FAILURES, raceAbort } from "./transport.js";
@@ -33,10 +34,11 @@ export type RexBlockInspectFn = (
 
 /** Host snapshot caching and raw `rex` list queries of `RexClient`. */
 export class RexHostSnapshots {
-  readonly hostSnapshots = new Map<string, HostSnapshot>();
-  readonly hostInFlight = new Map<string, Promise<HostSnapshot>>();
-  /** Bumped by every write to a host so a fetch that started before the write never caches its pre-write result. */
-  readonly hostGeneration = new Map<string, number>();
+  /**
+   * One TTL + single-flight cache per host (`""` = local). Its generation is bumped by every write to the host so a
+   * fetch that started before the write never caches its pre-write result.
+   */
+  private readonly hosts = new Map<string, SnapshotCache<HostSnapshot>>();
   readonly remoteFailureCount = new Map<string, number>();
   cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   remoteHostsInFlight: Promise<string[]> | null = null;
@@ -61,28 +63,52 @@ export class RexHostSnapshots {
     this.inspectBlock = deps.inspectBlock;
   }
 
+  private hostCache(key: string): SnapshotCache<HostSnapshot> {
+    let cache = this.hosts.get(key);
+    if (!cache) {
+      cache = new SnapshotCache<HostSnapshot>({
+        ttlMs: key ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs,
+        now: () => Date.now(),
+        raceAbort,
+        canStore: () => !this.scope.disposed,
+        negativeAgeIsFresh: true,
+      });
+      this.hosts.set(key, cache);
+    }
+    return cache;
+  }
+
+  /** A host's (`""` = local) cached snapshot if it is still within that host's TTL. */
+  freshHostSnapshot(key: string): HostSnapshot | null {
+    return this.hosts.get(key)?.fresh() ?? null;
+  }
+
+  /** Every cached remote host snapshot, fresh or stale. */
+  cachedRemoteSnapshots(): HostSnapshot[] {
+    const out: HostSnapshot[] = [];
+    for (const [key, cache] of this.hosts) {
+      const snap = key ? cache.peek() : null;
+      if (snap) out.push(snap);
+    }
+    return out;
+  }
+
   invalidateHostCache(host: string | null): void {
-    const key = host ?? "";
-    this.hostSnapshots.delete(key);
     // Callers arriving after a write must not join a fetch that started before it.
-    this.hostInFlight.delete(key);
-    this.hostGeneration.set(key, this.generationOf(key) + 1);
+    this.hostCache(host ?? "").invalidate();
     if (host) this.remoteFailureCount.delete(host);
   }
 
   generationOf(key: string): number {
-    return this.hostGeneration.get(key) ?? 0;
+    return this.hosts.get(key)?.generation ?? 0;
   }
 
   private pruneRemovedRemoteHosts(liveHosts: ReadonlySet<string>): void {
-    for (const key of this.hostSnapshots.keys()) {
-      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostSnapshots.delete(key);
+    for (const [key, cache] of this.hosts) {
+      if (key && !liveHosts.has(key) && !cache.hasInFlight()) this.hosts.delete(key);
     }
     for (const key of this.remoteFailureCount.keys()) {
       if (key && !liveHosts.has(key)) this.remoteFailureCount.delete(key);
-    }
-    for (const key of this.hostGeneration.keys()) {
-      if (key && !liveHosts.has(key) && !this.hostInFlight.has(key)) this.hostGeneration.delete(key);
     }
     this.blocks.pruneRemovedHosts(liveHosts);
   }
@@ -93,10 +119,7 @@ export class RexHostSnapshots {
       .then((hosts) => {
         if (this.scope.disposed) return;
         for (const host of hosts) {
-          const cached = this.hostSnapshots.get(host);
-          if (!cached || Date.now() - cached.fetchedAt >= this.config.remoteCacheTtlMs) {
-            void this.startRemoteHostFetch(host);
-          }
+          if (!this.freshHostSnapshot(host)) void this.startRemoteHostFetch(host);
         }
       })
       .catch(() => undefined);
@@ -104,9 +127,7 @@ export class RexHostSnapshots {
 
   /** Dispose: drop every cached and in-flight host snapshot and the remote host list. */
   clear(): void {
-    this.hostSnapshots.clear();
-    this.hostInFlight.clear();
-    this.hostGeneration.clear();
+    this.hosts.clear();
     this.remoteFailureCount.clear();
     this.cachedRemoteHosts = null;
     this.remoteHostsInFlight = null;
@@ -201,45 +222,27 @@ export class RexHostSnapshots {
 
   startRemoteHostFetch(host: string): Promise<HostSnapshot> {
     if (this.scope.disposed) return Promise.resolve(emptyHostSnapshot(host));
-    const existing = this.hostInFlight.get(host);
-    if (existing) return existing;
-    const generation = this.generationOf(host);
-    const promise = this.fetchHostSnapshot(host, { signal: this.scope.signal }, { throwOnRemoteError: true })
-      .then((snap) => {
-        if (this.scope.disposed || this.generationOf(host) !== generation) return snap;
-        this.remoteFailureCount.delete(host);
-        if (this.config.remoteCacheTtlMs > 0) {
-          this.hostSnapshots.set(host, snap);
-        }
-        return snap;
-      })
-      .catch(() => {
-        if (this.scope.disposed || this.generationOf(host) !== generation) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
-        const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
-        this.remoteFailureCount.set(host, failures);
-        const prev = this.hostSnapshots.get(host);
-        if (prev && failures < MAX_REMOTE_STALE_FAILURES) {
-          const preserved: HostSnapshot = { ...prev, fetchedAt: Date.now() };
-          if (this.config.remoteCacheTtlMs > 0) {
-            this.hostSnapshots.set(host, preserved);
-          }
-          return preserved;
-        }
-        const empty: HostSnapshot = { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
-        if (this.config.remoteCacheTtlMs > 0) {
-          this.hostSnapshots.set(host, empty);
-        } else {
-          this.hostSnapshots.delete(host);
-        }
-        return empty;
-      })
-      .finally(() => {
-        if (this.hostInFlight.get(host) === promise) {
-          this.hostInFlight.delete(host);
-        }
-      });
-    this.hostInFlight.set(host, promise);
-    return promise;
+    const cache = this.hostCache(host);
+    // A remote fetch never rejects: a failure resolves to the stale snapshot (until MAX_REMOTE_STALE_FAILURES) or an
+    // empty one. The cache stores whichever it resolves to, unless the host was written to (or the client disposed)
+    // since the fetch started.
+    return cache.join(() => {
+      const generation = cache.generation;
+      const current = () => !this.scope.disposed && cache.generation === generation;
+      return this.fetchHostSnapshot(host, { signal: this.scope.signal }, { throwOnRemoteError: true })
+        .then((snap) => {
+          if (current()) this.remoteFailureCount.delete(host);
+          return snap;
+        })
+        .catch((): HostSnapshot => {
+          if (!current()) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+          const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
+          this.remoteFailureCount.set(host, failures);
+          const prev = cache.peek();
+          if (prev && failures < MAX_REMOTE_STALE_FAILURES) return { ...prev, fetchedAt: Date.now() };
+          return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+        });
+    });
   }
 
   private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
@@ -247,17 +250,15 @@ export class RexHostSnapshots {
     if (effective.aborted) {
       throw new BackendError("aborted", "rex request aborted");
     }
-    const key = host ?? "";
-    const ttl = host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
-    const cached = this.hostSnapshots.get(key);
-    if (cached && ttl > 0 && Date.now() - cached.fetchedAt < ttl) {
-      return cached;
-    }
+    const cache = this.hostCache(host ?? "");
+    const fresh = cache.fresh();
+    if (fresh) return fresh;
 
     if (host !== null) {
+      const cached = cache.peek();
       const promise = this.startRemoteHostFetch(host);
       // Warm cache: stale-while-revalidate immediately so remote SSH latency never stalls overview polls.
-      if (cached && ttl > 0) {
+      if (cached && this.config.remoteCacheTtlMs > 0) {
         return cached;
       }
       if (this.config.remoteColdWaitMs <= 0) {
@@ -286,7 +287,7 @@ export class RexHostSnapshots {
       }
     }
 
-    return raceAbort(this.hostInFlight.get(key) ?? this.startLocalHostFetch(), effective);
+    return cache.get(this.fetchLocalShared, effective);
   }
 
   /**
@@ -299,29 +300,12 @@ export class RexHostSnapshots {
     if (effective.aborted) {
       return Promise.reject(new BackendError("aborted", "rex request aborted"));
     }
-    return raceAbort(this.startLocalHostFetch(), effective);
+    return raceAbort(this.hostCache("").start(this.fetchLocalShared), effective);
   }
 
   /** Shared local fetch without a caller-specific signal, so one caller aborting cannot cancel another. */
-  private startLocalHostFetch(): Promise<HostSnapshot> {
-    const key = "";
-    const generation = this.generationOf(key);
-    const created: Promise<HostSnapshot> = this.fetchHostSnapshot(null, { signal: this.scope.signal })
-      .then((snap) => {
-        if (!this.scope.disposed && this.config.localCacheTtlMs > 0 && this.generationOf(key) === generation) {
-          this.hostSnapshots.set(key, snap);
-        }
-        return snap;
-      })
-      .finally(() => {
-        if (this.hostInFlight.get(key) === created) {
-          this.hostInFlight.delete(key);
-        }
-      });
-    this.hostInFlight.set(key, created);
-    void created.catch(() => undefined);
-    return created;
-  }
+  private readonly fetchLocalShared = (): Promise<HostSnapshot> =>
+    this.fetchHostSnapshot(null, { signal: this.scope.signal });
 
   async fetchHostSnapshot(
     host: string | null,
