@@ -1,12 +1,9 @@
-import type { GuardedSendKeysOptions } from "../backend/pane-backend.js";
-import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
-  GuardedSendKeysResult,
   PaneReadResult,
   TabCreatedResult,
   WorkspaceCreatedResult,
@@ -25,10 +22,32 @@ import {
 } from "./ids.js";
 import { CAPTURE_MAX_BUFFER_BYTES, DEFAULT_CAPTURE_MAX_LINES, sleepMs } from "./transport.js";
 import { asRecord, asString, mapRexKeyName, parseJsonSafe } from "./parse.js";
-import { RexInspectLayer } from "./session-resolve.js";
+import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
+import type { RexHostSnapshots } from "./snapshot.js";
+import type { RexInspector } from "./session-resolve.js";
 
 /** Workspace/tab/pane writes and agent interaction of `RexClient`. */
-export abstract class RexAgentsLayer extends RexInspectLayer {
+export class RexAgents {
+  private readonly config: RexCoreConfig;
+  private readonly transport: RexTransport;
+  private readonly snapshots: RexHostSnapshots;
+  private readonly inspector: RexInspector;
+  private readonly blocks: RexBlockRegistry;
+
+  constructor(deps: {
+    config: RexCoreConfig;
+    transport: RexTransport;
+    snapshots: RexHostSnapshots;
+    inspector: RexInspector;
+    blocks: RexBlockRegistry;
+  }) {
+    this.config = deps.config;
+    this.transport = deps.transport;
+    this.snapshots = deps.snapshots;
+    this.inspector = deps.inspector;
+    this.blocks = deps.blocks;
+  }
+
   async createWorkspace(
     params: { cwd?: string; label?: string },
     options: RequestOptions = {},
@@ -39,8 +58,8 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     if (params.cwd) args.push("--cwd", params.cwd);
     args.push("--json");
 
-    const { stdout } = await this.runServerFor(null, args, { signal: options.signal });
-    this.invalidateHostCache(null);
+    const { stdout } = await this.transport.runServerFor(null, args, { signal: options.signal });
+    this.snapshots.invalidateHostCache(null);
     const created = asRecord(parseJsonSafe(stdout));
     const rawSessionId = asString(created?.session_id) ?? asString(created?.id);
     if (!rawSessionId) {
@@ -57,7 +76,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
       (Array.isArray(firstInitWin?.block_ids) ? asString(firstInitWin.block_ids[0]) : undefined);
 
     if (!windowId || !blockId) {
-      const { windows, blocks } = await this.rawListSessionLayoutFor(null, sessionId, options);
+      const { windows, blocks } = await this.snapshots.rawListSessionLayoutFor(null, sessionId, options);
       windowId = windowId ?? windows[0]?.id;
       blockId = blockId ?? blocks[0]?.id;
     }
@@ -86,8 +105,8 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
   async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const target = parseRexWorkspaceTarget(workspaceId);
     if (!target) throw new BackendError("invalid_params", `Invalid Rex workspace_id: ${workspaceId}`);
-    await this.runServerFor(target.host, ["kill", target.id], { signal: options.signal });
-    this.invalidateHostCache(target.host);
+    await this.transport.runServerFor(target.host, ["kill", target.id], { signal: options.signal });
+    this.snapshots.invalidateHostCache(target.host);
     return { type: "ok" };
   }
 
@@ -106,7 +125,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
       sessionId = target.id;
     }
     if (!sessionId) {
-      const sessions = await this.rawListSessionsFor(null, options);
+      const sessions = await this.snapshots.rawListSessionsFor(null, options);
       if (sessions.length === 0) {
         const created = await this.createWorkspace({ cwd: params.cwd, label: params.label ?? "paseo" }, options);
         return {
@@ -124,8 +143,8 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     if (params.cwd) args.push("--cwd", params.cwd);
     args.push("--focus=false", "--json");
 
-    const { stdout } = await this.runServerFor(host, args, { signal: options.signal });
-    this.invalidateHostCache(host);
+    const { stdout } = await this.transport.runServerFor(host, args, { signal: options.signal });
+    this.snapshots.invalidateHostCache(host);
     const created = asRecord(parseJsonSafe(stdout));
     const windowId = asString(created?.window_id) ?? asString(created?.id);
     const blockId =
@@ -153,28 +172,28 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
   async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     const target = parseRexTabTarget(tabId);
     if (!target) throw new BackendError("invalid_params", `Invalid Rex tab_id: ${tabId}`);
-    const windows = await this.rawListWindowsFor(target.host, options);
+    const windows = await this.snapshots.rawListWindowsFor(target.host, options);
     const match = windows.find((w) => w.id === target.id);
     if (!match) throw new BackendError("tab_not_found", `Rex window not found: ${tabId}`);
-    await this.runServerFor(target.host, ["window", "close", "-s", match.sessionId, target.id], {
+    await this.transport.runServerFor(target.host, ["window", "close", "-s", match.sessionId, target.id], {
       signal: options.signal,
     });
-    this.invalidateHostCache(target.host);
+    this.snapshots.invalidateHostCache(target.host);
     return { type: "ok" };
   }
 
   async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const block = await this.resolveBlockTarget(paneId, options);
-    await this.runServerFor(block.host, ["block", "close", "-s", block.sessionId, block.id], {
+    const block = await this.inspector.resolveBlockTarget(paneId, options);
+    await this.transport.runServerFor(block.host, ["block", "close", "-s", block.sessionId, block.id], {
       signal: options.signal,
     });
     const closedPaneId = toRexPaneId(block.id, block.host);
-    this.customNames.delete(closedPaneId);
-    this.revisionByBlock.delete(closedPaneId);
-    this.pendingLaunches.delete(closedPaneId);
-    this.invalidateHostCache(block.host);
+    this.blocks.customNames.delete(closedPaneId);
+    this.blocks.revisionByBlock.delete(closedPaneId);
+    this.blocks.pendingLaunches.delete(closedPaneId);
+    this.snapshots.invalidateHostCache(block.host);
     if (!block.host) {
-      await clearRexSessionHook(block.id, this.hookOpts);
+      await clearRexSessionHook(block.id, this.config.hookOpts);
     }
     return { type: "ok" };
   }
@@ -184,9 +203,9 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
     options: RequestOptions = {},
   ): Promise<PaneReadResult> {
-    const block = await this.resolveBlockTarget(paneId, options);
+    const block = await this.inspector.resolveBlockTarget(paneId, options);
     const format = params.stripAnsi === false ? "vt" : "text";
-    const { stdout } = await this.runServerFor(
+    const { stdout } = await this.transport.runServerFor(
       block.host,
       ["capture", "-s", block.sessionId, "-b", block.id, `--format=${format}`, "--trim"],
       { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
@@ -207,26 +226,17 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
   }
 
   async paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const block = await this.resolveBlockTarget(paneId, options);
+    const block = await this.inspector.resolveBlockTarget(paneId, options);
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
     if (!mapped.length) return { type: "ok" };
     // `--` only when needed: a key starting with `-` must not be parsed as a CLI flag; plain key lists keep the original argv.
     const separator = mapped.some((key) => key.startsWith("-")) ? ["--"] : [];
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...separator, ...mapped], {
+    await this.transport.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, ...separator, ...mapped], {
       signal: options.signal,
     });
-    this.invalidateHostCache(block.host);
+    this.snapshots.invalidateHostCache(block.host);
     return { type: "ok" };
-  }
-
-  guardedSendKeys(
-    paneId: string,
-    expectedScreenHash: string,
-    keys: readonly string[],
-    options: GuardedSendKeysOptions = {},
-  ): Promise<GuardedSendKeysResult> {
-    return runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
   }
 
   async sendText(
@@ -235,7 +245,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     options: RequestOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
-    const block = await this.resolveBlockTarget(paneId, options);
+    const block = await this.inspector.resolveBlockTarget(paneId, options);
     if (!text) return { type: "ok" };
     const payload = bracketed ? sanitizeBracketedText(text) : text;
     if (!payload) return { type: "ok" };
@@ -245,16 +255,16 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
         block_id: block.id,
         event: { type: "paste", payload: { text: payload } },
       });
-      await this.callBlockEvent(block, eventJson, options.signal);
-      this.invalidateHostCache(block.host);
+      await this.transport.callBlockEvent(block, eventJson, options.signal);
+      this.snapshots.invalidateHostCache(block.host);
       return { type: "ok" };
     }
     // `rex send` sends exact UTF-8 text from stdin without adding a newline.
-    await this.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
+    await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
       stdin: payload,
       signal: options.signal,
     });
-    this.invalidateHostCache(block.host);
+    this.snapshots.invalidateHostCache(block.host);
     return { type: "ok" };
   }
 
@@ -268,7 +278,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     if (target) {
       return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
     }
-    const { agents } = await this.snapshotState(options);
+    const { agents } = await this.snapshots.snapshotState(options);
     return { type: "agent_list", agents };
   }
 
@@ -278,13 +288,13 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
    */
   private async liveAgentsFor(target: { id: string; host: string | null }, options: RequestOptions): Promise<AgentInfo[]> {
     const strict = { throwOnRemoteError: true };
-    const blocks = await this.rawListBlocksFor(target.host, options, strict);
+    const blocks = await this.snapshots.rawListBlocksFor(target.host, options, strict);
     const block = blocks.find((b) => b.id === target.id);
     if (block) {
-      const item = await this.inspectBlock(block, options);
+      const item = await this.inspector.inspectBlock(block, options);
       if (item.agent) return [item.agent];
     }
-    return (await this.fetchHostSnapshot(target.host, options, strict)).agents;
+    return (await this.snapshots.fetchHostSnapshot(target.host, options, strict)).agents;
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
@@ -293,7 +303,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     // Prompt readiness checks (working/blocked) read live state, never the overview cache.
     const agents = parsed
       ? await this.liveAgentsFor(parsed, options)
-      : (await this.snapshotState(options)).agents;
+      : (await this.snapshots.snapshotState(options)).agents;
     const found = agents.find(
       (a) => a.pane_id === nsTarget || a.terminal_id === nsTarget || a.name === target,
     );
@@ -305,9 +315,9 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     const { agent } = await this.agentGet(target, options);
     const parsed = parseRexPaneTarget(agent.pane_id);
     const trimmed = name?.trim() || null;
-    this.customNames.set(agent.pane_id, trimmed);
-    this.invalidateHostCache(parsed?.host ?? null);
-    return { type: "agent_info", agent: { ...agent, name: trimmed, revision: this.nextRevision(agent.pane_id) } };
+    this.blocks.customNames.set(agent.pane_id, trimmed);
+    this.snapshots.invalidateHostCache(parsed?.host ?? null);
+    return { type: "agent_info", agent: { ...agent, name: trimmed, revision: this.blocks.nextRevision(agent.pane_id) } };
   }
 
   async startAgent(
@@ -334,8 +344,8 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
-      const block = await this.resolveBlockTarget(params.paneId, options);
-      const { pane, proc } = await this.inspectBlock(block, options);
+      const block = await this.inspector.resolveBlockTarget(params.paneId, options);
+      const { pane, proc } = await this.inspector.inspectBlock(block, options);
       if (pane.agent !== null || !isShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
@@ -343,18 +353,18 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
       const wsId = toRexWorkspaceId(block.sessionId, block.host);
       const tabId = toRexTabId(block.windowId, block.host);
       const agentName = params.name?.trim() || `${params.kind}-${block.id}`;
-      this.customNames.set(paneId, agentName);
+      this.blocks.customNames.set(paneId, agentName);
       const commandLine = argv.map(posixQuote).join(" ");
-      await this.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
+      await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
         stdin: commandLine,
         signal: options.signal,
       });
-      await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
+      await this.transport.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
         signal: options.signal,
       });
-      this.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });
-      this.invalidateHostCache(block.host);
-      const seqState = this.blockStates.recordLaunch(paneId);
+      this.blocks.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });
+      this.snapshots.invalidateHostCache(block.host);
+      const seqState = this.blocks.blockStates.recordLaunch(paneId);
       const agent: AgentInfo = {
         terminal_id: paneId,
         name: agentName,
@@ -378,7 +388,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
         completion_seq: seqState.completionSeq,
         cwd: pane.cwd ?? params.cwd ?? null,
         foreground_cwd: pane.foreground_cwd ?? pane.cwd ?? params.cwd ?? null,
-        revision: this.nextRevision(paneId),
+        revision: this.blocks.nextRevision(paneId),
       };
       return { type: "agent_started", agent };
     }
@@ -396,12 +406,12 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
       const tabTarget = parseRexTabTarget(params.tabId);
       if (tabTarget) {
         host = tabTarget.host;
-        const wins = await this.rawListWindowsFor(host, options);
+        const wins = await this.snapshots.rawListWindowsFor(host, options);
         sessionId = wins.find((w) => w.id === tabTarget.id)?.sessionId ?? null;
       }
     }
     if (!sessionId) {
-      const sessions = await this.rawListSessionsFor(null, options);
+      const sessions = await this.snapshots.rawListSessionsFor(null, options);
       if (sessions.length > 0) {
         sessionId = sessions[0]!.id;
       } else {
@@ -414,8 +424,8 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     if (params.cwd) args.push("--cwd", params.cwd);
     args.push("--keep-open", "--focus=false", "--json", "--", ...argv);
 
-    const { stdout } = await this.runServerFor(host, args, { signal: options.signal });
-    this.invalidateHostCache(host);
+    const { stdout } = await this.transport.runServerFor(host, args, { signal: options.signal });
+    this.snapshots.invalidateHostCache(host);
     const created = asRecord(parseJsonSafe(stdout));
     const windowId = asString(created?.window_id);
     const blockId =
@@ -428,9 +438,9 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     const tabId = toRexTabId(windowId, host);
     const paneId = toRexPaneId(blockId, host);
     if (params.name?.trim()) {
-      this.customNames.set(paneId, params.name.trim());
+      this.blocks.customNames.set(paneId, params.name.trim());
     }
-    const seqState = this.blockStates.recordLaunch(paneId);
+    const seqState = this.blocks.blockStates.recordLaunch(paneId);
     const agent: AgentInfo = {
       terminal_id: paneId,
       name: params.name?.trim() || null,
@@ -454,7 +464,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
       completion_seq: seqState.completionSeq,
       cwd: params.cwd ?? null,
       foreground_cwd: params.cwd ?? null,
-      revision: this.nextRevision(paneId),
+      revision: this.blocks.nextRevision(paneId),
     };
     return { type: "agent_started", agent };
   }
@@ -477,18 +487,18 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
     if (agent.agent_status === "working" && !allowWorking) {
       throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
     }
-    const block = await this.resolveBlockTarget(agent.pane_id, options);
+    const block = await this.inspector.resolveBlockTarget(agent.pane_id, options);
     const eventJson = JSON.stringify({
       block_id: block.id,
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
     });
-    await this.callBlockEvent(block, eventJson, options.signal);
-    await sleepMs(this.promptEnterDelayMs, options.signal);
-    await this.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
+    await this.transport.callBlockEvent(block, eventJson, options.signal);
+    await sleepMs(this.config.promptEnterDelayMs, options.signal);
+    await this.transport.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
     });
-    this.invalidateHostCache(block.host);
-    const seqState = this.blockStates.recordPromptSubmitted(agent.pane_id, agent.state_change_seq);
+    this.snapshots.invalidateHostCache(block.host);
+    const seqState = this.blocks.blockStates.recordPromptSubmitted(agent.pane_id, agent.state_change_seq);
     return {
       type: "agent_prompted",
       agent: {
@@ -496,7 +506,7 @@ export abstract class RexAgentsLayer extends RexInspectLayer {
         agent_status: "working",
         state_change_seq: seqState.stateChangeSeq,
         completion_seq: seqState.completionSeq,
-        revision: this.nextRevision(agent.pane_id),
+        revision: this.blocks.nextRevision(agent.pane_id),
       },
     };
   }
