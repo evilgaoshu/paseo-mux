@@ -26,6 +26,13 @@ on:
       - "plugin/server/file-tail.ts"
       - "plugin/server/stat-watch.ts"
       - "plugin/server/backend/shell-quote.ts"
+      # Shared primitives the tmux backend runs on (and the merge its stream goes through): a change here reaches
+      # tmux behaviour without touching tmux/**.
+      - "plugin/server/backend/async.ts"
+      - "plugin/server/backend/dispose-scope.ts"
+      - "plugin/server/backend/snapshot-cache.ts"
+      - "plugin/server/backend/observer.ts"
+      - "plugin/server/backend/observer-hub.ts"
       - "plugin/server/backend/process-*.ts"
       - "plugin/server/backend/ps-table-cache.ts"
       - "plugin/server/harness/process-identity.ts"
