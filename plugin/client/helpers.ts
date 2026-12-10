@@ -302,6 +302,8 @@ export interface RowActionsOptions {
   readonly remoteTargets?: ReadonlyMap<string, RemoteHostTargetState> | Readonly<Record<string, RemoteHostTargetState>>;
   /** Optional pre-resolved target host state for this row's remote machine. */
   readonly remoteTarget?: (RemoteHostTargetState & { readonly serverId: string }) | null;
+  /** The row's remote machine matched a Paseo host that is still being probed (`loading`): its chat action isn't known yet. */
+  readonly remoteLoading?: boolean;
 }
 
 /** What a pane's row offers. Pure so the tests can pin it: the row only renders these. */
@@ -320,6 +322,11 @@ export interface RowActions {
   serverId?: string;
   /** Bound Paseo chat `agentId` on `serverId` when `openAgent === "open"` targets a remote host (`null` when `"bind"`); omitted otherwise. */
   remoteAgentId?: string | null;
+  /**
+   * Set (only) while a remote `herdr-core` pane's target host is still being probed and no chat is known yet: the chat
+   * action may appear once it loads, so the row waits rather than falling back to Open terminal.
+   */
+  remoteLoading?: true;
 }
 
 function lookupRemoteTargetState(
@@ -427,6 +434,11 @@ export function rowActions(
       }
       return { openAgent: null, openTerminal, restart };
     }
+
+    // Still probing the target host: a chat may be bound there, so don't let a tap fall through to the terminal yet.
+    if (localTerminalId && paneIdValid && !resolvedTarget && opts.remoteLoading && !agent.paseoAgentId) {
+      return { openAgent: null, openTerminal, restart, remoteLoading: true };
+    }
   }
 
   return {
@@ -436,15 +448,20 @@ export function rowActions(
   };
 }
 
-/** Which single action button compact view shows for a row, or null when none applies. */
-export type PrimaryRowAction = "openAgent" | "openTerminal" | null;
+/**
+ * Which single action button compact view shows for a row, or null when none applies. `remoteLoading` is a wait state:
+ * the row is disabled until the remote host's chats load, so a tap can't open the terminal in place of the chat.
+ */
+export type PrimaryRowAction = "openAgent" | "openTerminal" | "remoteLoading" | null;
 
 /**
  * The one main button shown in compact view: open or bind the agent's chat first, else open the pane as a terminal.
+ * While a remote pane's host is still loading, it waits (`remoteLoading`) instead of falling back to the terminal.
  * Restart, duplicate archiving and secondary buttons appear in expanded view.
  */
 export function primaryRowAction(actions: RowActions): PrimaryRowAction {
   if (actions.openAgent) return "openAgent";
+  if (actions.remoteLoading) return "remoteLoading";
   if (actions.openTerminal) return "openTerminal";
   return null;
 }
