@@ -113,6 +113,10 @@ Unit tests run the TypeScript sources; they cannot see how Paseo bundles and loa
 
 Everything lives in one `/tmp/pmx-e2e-*` directory (short, for macOS's 104-byte socket limit): `PASEO_HOME`, the daemon socket, `HOME`, every `XDG_*` dir, `TMUX_TMPDIR` and `HC_SOCKET`; inherited `PASEO_*`, `HC_*`, `HERDR_*`, `REX_*`, `TMUX*` and agent config variables are dropped. `~/.paseo`, the user's tmux server and any running herdr-core or Rex are never touched. Teardown stops the daemon's process group, kills the sandbox tmux server and removes the directory, and fails if any survive. Agent create/bind, message delivery, freeze and finished-unseen need a fake agent fixture and are not covered yet (#143).
 
+### Real-CLI canary (`npm run test:e2e:real-cli`)
+
+`test/real-cli-canary.integration.ts` is an opt-in local / scheduled canary (not run in per-PR CI) that launches real locally installed `claude`, `codex`, `pi`, and `agy` CLIs inside an isolated `/tmp/pmx-canary-*` sandbox with placeholder credentials (zero LLM tokens), verifies Claude workspace-trust Allow (`<= 5s` to input-ready), Codex/Pi/Antigravity cold-start identification & Pi companion socket handshake, and runs `scripts/capture-tui-fixtures.mjs --diff` for upstream TUI drift detection. See [plugin/test/fixtures/tui/README.md](../plugin/test/fixtures/tui/README.md) for prerequisites, isolation details, and drift troubleshooting.
+
 ## Conventions
 
 - Server code imports types only from `@getpaseo/plugin`, never `@getpaseo/client` or `@getpaseo/server`.
