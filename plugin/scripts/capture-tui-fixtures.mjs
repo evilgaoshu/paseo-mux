@@ -463,26 +463,28 @@ export function redactScreenText(text, ctx = {}) {
  * @returns {string}
  */
 export function normalizeScreenForDiff(text) {
-  return trimCapturedScreen(text)
-    .replace(/^\n+/, "")
-    .replace(/^Pane is dead \(status (\d+), [^)]+\)$/gm, "Pane is dead (status $1, <DATE>)")
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
-    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TIMESTAMP>")
-    .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<TIME>")
-    .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
-    .replace(/\/(?:Users|home)\/[A-Za-z0-9._-]+/g, "/home/fixture-user")
-    .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
-    .replace(/\bv?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b/g, "<VERSION>")
-    .replace(/^❯[\s\u00a0]*(?:Try "[^"]*")?$/gm, "❯ <PROMPT>")
-    .replace(/^(\s*⏸ [^\n]*?)\s+◐ [^\n]*$/gm, "$1")
-    .replace(/^\s+◐ [^\n]*$/gm, "")
-    .replace(/^\s{20,}(?:(?:auto|plan|accept-edits)\s*·\s*)?Gemini [^\n]*$/gm, "")
-    .replace(/(?:^[ \u2800-\u28FF]*[\u2801-\u28FF][ \u2800-\u28FF]*\n){4,}/gm, "<SPLASH_ART>\n")
-    .replace(
-      /^  To get started, describe a task or try one of these commands:\n\n(?:  \/[a-z]+ - [^\n]+\n)+/gm,
-      "<SPLASH_ART>\n",
-    )
-    .replace(/\n{3,}/g, "\n\n");
+  return trimCapturedScreen(
+    trimCapturedScreen(text)
+      .replace(/^\n+/, "")
+      .replace(/^Pane is dead \(status (\d+), [^)]+\)$/gm, "Pane is dead (status $1, <DATE>)")
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
+      .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TIMESTAMP>")
+      .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<TIME>")
+      .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
+      .replace(/\/(?:Users|home)\/[A-Za-z0-9._-]+/g, "/home/fixture-user")
+      .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
+      .replace(/\bv?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b/g, "<VERSION>")
+      .replace(/^❯[\s\u00a0]*(?:Try "[^"]*")?$/gm, "❯ <PROMPT>")
+      .replace(/^(\s*⏸ [^\n]*?)\s+◐ [^\n]*$/gm, "$1")
+      .replace(/^\s+◐ [^\n]*$/gm, "")
+      .replace(/^\s{20,}(?:(?:auto|plan|accept-edits)\s*·\s*)?Gemini [^\n]*$/gm, "")
+      .replace(/(?:^[ \u2800-\u28FF]*[\u2801-\u28FF][ \u2800-\u28FF]*\n){4,}/gm, "<SPLASH_ART>\n")
+      .replace(
+        /^  To get started, describe a task or try one of these commands:\n\n(?:  \/[a-z]+ - [^\n]+\n)+/gm,
+        "<SPLASH_ART>\n",
+      )
+      .replace(/\n{3,}/g, "\n\n"),
+  );
 }
 
 /**

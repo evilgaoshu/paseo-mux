@@ -106,7 +106,7 @@ node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,pi
 
 ## Checking for Upstream TUI Drift
 
-When any local agent CLI updates, re-run the capture script in `--diff` mode to re-capture into a temporary directory and diff normalized screens against the checked-in fixtures (exits non-zero on drift):
+When any local agent CLI updates, re-run the capture script in `--diff` mode to re-capture into a temporary directory and diff normalized screens (both static fixtures and interactive frame sequences) against the checked-in fixtures (exits non-zero on drift):
 
 ```bash
 cd plugin
@@ -118,8 +118,28 @@ To refresh checked-in fixtures after reviewing an intentional upstream UI change
 ```bash
 cd plugin
 node scripts/capture-tui-fixtures.mjs
-npm run test -- test/tui-fixtures.test.ts
+npm run test -- test/tui-fixtures.test.ts test/tui-approvals.test.ts
 ```
+
+## Real-CLI Canary (`npm run test:e2e:real-cli`)
+
+To verify end-to-end compatibility against real locally installed CLIs (`claude`, `codex`, `pi`, `agy`) through an isolated `paseo daemon` + real `tmux` server — **with zero LLM token consumption** — run:
+
+```bash
+cd plugin
+npm run test:e2e:real-cli
+```
+
+- **Not in per-PR CI**: this is a local / scheduled canary gate; per-PR Linux CI runs the recorded fixture & PTY replay tests (`npm test` + `npm run test:tmux-smoke`) without requiring upstream agent CLIs.
+- **Prerequisites**: `paseo` (`@getpaseo/cli`), `tmux`, and any subset of `claude`, `codex`, `pi`, `agy` on `PATH` (each per-CLI test skips cleanly if its binary is absent; set `PASEO_MUX_E2E_REQUIRED=1` to fail instead of skipping when `paseo` or `tmux` is missing).
+- **Strict isolation & zero LLM tokens**: everything runs inside one temporary `/tmp/pmx-canary-*` root (`PASEO_HOME`, `HOME`, `XDG_*`, `TMUX_TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, stubbed `rex`, placeholder API keys). Host `~/.paseo`, the user's tmux server, and host CLI configs (including `~/.gemini/antigravity-cli/settings.json`) are never mutated; teardown kills the daemon process group + sandbox tmux server and removes `/tmp/pmx-canary-*`.
+- **What it verifies**:
+  1. **Claude Code** workspace-trust approval in a brand-new untrusted folder: detects the trust prompt, sends Allow through Paseo's permission API (`Down` → verified cursor → `Enter`), and asserts Claude reaches input-ready `idle` within **5 seconds** with zero duplicate permission cards.
+  2. **Codex** cold-start process identification, catalog discovery, and zero-token interrupt (`cancelAgent`).
+  3. **Pi** isolated companion installation (`mux.companion`), live Unix-socket companion handshake (`inputMode: "companion"`, `inputReady: true`), and zero-token interrupt.
+  4. **Antigravity (`agy`)** isolated cold-start process identification (`Select login method` in isolated `HOME`, asserting host `~/.gemini/antigravity-cli/settings.json` stays untouched).
+  5. **Drift check**: runs `capture-tui-fixtures.mjs --diff` against checked-in fixtures (must exit `0`) and against a perturbed fixture copy (must exit `1` with unified diff).
+- **Drift troubleshooting**: if `capture-tui-fixtures.mjs --diff` exits non-zero, inspect the printed unified diff to check whether an upstream CLI changed its prompt wording, cursor glyph, or layout; update parser logic in `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`) if needed, then refresh fixtures with `node scripts/capture-tui-fixtures.mjs --scenarios <name>` and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli`.
 
 ## Privacy & Redaction
 
