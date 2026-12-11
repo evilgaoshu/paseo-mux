@@ -36,6 +36,8 @@ export const muxSettings = defineSettings({
     enableCodex: z.boolean().default(true),
     /** Off: no new Antigravity (agy) discovery, import or launch. Open chats stay observable and can finish or stop. */
     enableAgy: z.boolean().default(true),
+    /** On: collapse consecutive thinking, shell, and read steps into one expandable row. File edits keep native cards. */
+    compactTimeline: z.boolean().default(true),
   }).transform(({ enablePi, enableOmp, ...values }) => ({
     ...values,
     enablePi: enablePi ?? (enableOmp !== false),

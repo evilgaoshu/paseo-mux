@@ -173,6 +173,7 @@ export default function contribute(server: PluginServerContext) {
         return { backendMode, defaultLaunchBackend };
       },
       isEnabled: async () => harnessEnabled(await readSettings(), adapter.id),
+      isCompactTimelineEnabled: async () => (await readSettings()).compactTimeline,
       resolver,
       boundSessions,
       openSessions,

@@ -232,7 +232,7 @@ describe("Pi fork detection", () => {
     expect(piAdapter.matches({ agent: "other" })).toBe(false);
     expect(capabilitiesFor(piAdapter)).toContain("session.configure");
     expect(capabilitiesFor(piAdapter)).not.toContain("permission");
-    expect(capabilitiesFor(piAdapter)).not.toContain("timeline.plugin");
+    expect(capabilitiesFor(piAdapter)).toContain("timeline.plugin");
     const target = { pid: process.pid, ref: { kind: "id" as const, value: parentId }, instanceId: "example", paneId: "pane", terminalId: "terminal" };
     expect(await piAdapter.submitPrompt(target, "example", { signal: new AbortController().signal, request: vi.fn() }))
       .toMatchObject({ type: "rejected" });

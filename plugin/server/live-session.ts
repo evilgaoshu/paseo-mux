@@ -595,7 +595,7 @@ export class LiveSession {
     }
     const sampledScreen = snapshot.screen;
     const updatedEntries: Array<{ id: string; entry: TimelineEntry }> = [];
-    const rows = diffTimeline(snapshot, state.timeline, state.binding.submittedMessages, {
+    const rows = diffTimeline(session.transformSnapshot(snapshot), state.timeline, state.binding.submittedMessages, {
       excludeId: sampledScreen?.itemId,
       onEntry: (id, entry) => { updatedEntries.push({ id, entry }); },
     });

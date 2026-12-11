@@ -10,6 +10,7 @@ vi.mock("../client/settings", () => ({ MuxSettings: () => null }));
 vi.mock("../client/sidebar", () => ({ MuxSidebarItem: () => null }));
 vi.mock("../client/chat-viewer", () => ({ MuxChatViewer: () => null }));
 vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
+vi.mock("../client/activity-group-row", () => ({ ActivityGroupRow: () => null }));
 vi.mock("../client/home", () => ({ registerMuxHome: () => () => {} }));
 
 // Paseo's client loader (packages/app/src/plugins/evaluate.ts) rejects any id or renderer kind outside this pattern,
