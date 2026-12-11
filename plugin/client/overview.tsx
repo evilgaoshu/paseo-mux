@@ -53,7 +53,7 @@ function SectionGap() {
  * the list itself carries no toggles. Everything above the sections is the list's header; the sections are its virtualized
  * cells, so a large overview only mounts the workspaces near the viewport.
  */
-export function MuxOverviewScreen({ host, theme, layout, navigation, params }: PluginScreenProps) {
+export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScreenProps) {
   const compact = layout.compact;
   const styles = useStyles(theme, compact);
   const { query, refresh, refreshing } = useOverview();
@@ -67,12 +67,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const [search, setSearch] = useState("");
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
-  // The "Refresh Antigravity quota" command opens this screen on the Backends sheet, where the result is shown.
-  const sheetParam = params?.sheet;
-  const refreshQuotaKey = params?.refreshQuota ?? null;
-  useEffect(() => {
-    if (sheetParam === "backends") setSheet({ kind: "backends" });
-  }, [sheetParam, refreshQuotaKey]);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
   const showTerminals = useCallback(() => setFilter("terminals"), []);
@@ -415,8 +409,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         onClose={closeSheet}
         connection={data?.connection ?? null}
         backends={data?.backends}
-        agyEnabled={data?.enabledHarnesses?.agy !== false}
-        refreshQuotaKey={refreshQuotaKey}
         styles={styles}
       />
     </View>
