@@ -586,7 +586,7 @@ afterEach(() => {
 });
 
 describe("useRemoteHosts", () => {
-  it("probes online matched herdr-core hosts and indexes bound & unbound panes while ignoring local, tmux, and Rex panes", async () => {
+  it("probes online matched herdr-core and Rex hosts while ignoring local herdr-core, local Rex, and tmux panes", async () => {
     const { useRemoteHosts } = await loadHooks();
     mockHosts = [
       { serverId: "srv_local", label: "MacBook Pro", status: "online" },
@@ -612,29 +612,31 @@ describe("useRemoteHosts", () => {
     const boundRemotePane = makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3" });
     const unboundRemotePane = makeAgent({ terminalId: "hc:homelab/t6", paneId: "hc:homelab/t6" });
     const localHcPane = makeAgent({ terminalId: "hc:t1", paneId: "hc:t1" });
+    const localRexPane = makeAgent({ terminalId: "rex:block:local-1", paneId: "rex:block:local-1", attach: null });
     const rexRemotePane = makeAgent({
       terminalId: "rex:yue@100.112.26.64/block:b1",
       paneId: "rex:yue@100.112.26.64/block:b1",
+      attach: null,
     });
     const tmuxPane = makeAgent({ terminalId: "tmux:%1", paneId: "tmux:%1" });
 
     const workspaces = [
-      makeWorkspace([boundRemotePane, unboundRemotePane, localHcPane, rexRemotePane, tmuxPane]),
+      makeWorkspace([boundRemotePane, unboundRemotePane, localHcPane, localRexPane, rexRemotePane, tmuxPane]),
     ];
 
     const hook = trackMount(() => useRemoteHosts(workspaces, "srv_local"));
 
-    // Starts loading while the async probe resolves.
+    // Starts loading for matched homelab and reports unmatched for the unconfigured Rex host; local/tmux panes never enter.
     expect(hook.current.supported).toBe(true);
     expect(hook.current.currentServerId).toBe("srv_local");
-    expect([...hook.current.byMachine.keys()]).toEqual(["homelab"]);
+    expect([...hook.current.byMachine.keys()]).toEqual(["homelab", "yue@100.112.26.64"]);
+    expect(hook.current.byMachine.get("yue@100.112.26.64")).toEqual({ kind: "unmatched" });
 
     await vi.waitFor(() => {
       expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
     });
 
-    // Rex, tmux, and local hc panes never enter byMachine or trigger getPaseoClient.
-    expect(hook.current.byMachine.has("yue@100.112.26.64")).toBe(false);
+    // Only matched online hosts trigger getPaseoClient; unmatched Rex host and local/tmux panes do not.
     expect(getPaseoClientSpy).toHaveBeenCalledTimes(1);
     expect(getPaseoClientSpy).toHaveBeenCalledWith("srv_homelab");
 
@@ -1204,6 +1206,74 @@ describe("useRemoteHosts", () => {
     hook.current.refreshRemote();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(homelab.agents.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("probes online matched Rex hosts and gates polling per backend filter across herdr-core and Rex hosts", async () => {
+    const { remoteHostQueryKey, useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_local", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_homelab", label: "homelab", status: "online" },
+      { serverId: "srv_rexbox", label: "yue@100.112.26.64", status: "online" },
+    ];
+    const homelab = makeMockRemoteClient({
+      entries: [makeRemoteAgentEntry({ id: "hc-chat-1", terminalId: "hc:t3" })],
+    });
+    const rexbox = makeMockRemoteClient({
+      entries: [
+        makeRemoteAgentEntry({
+          id: "rex-chat-1",
+          metadata: muxMetadata("rex:block:b1", { backend: "rex", workspaceId: "rex:session:s1" }),
+        }),
+      ],
+    });
+    mockRemoteClients.set("srv_homelab", homelab);
+    mockRemoteClients.set("srv_rexbox", rexbox);
+
+    const workspaces = [
+      makeWorkspace([makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3" })]),
+      makeWorkspace(
+        [makeAgent({ terminalId: "rex:yue@100.112.26.64/block:b1", paneId: "rex:yue@100.112.26.64/block:b1", attach: null })],
+        "rex:yue@100.112.26.64/session:s1",
+      ),
+    ];
+    const queryShape = () =>
+      (lastUseQueriesInput ?? []).map((opts) => ({ queryKey: opts.queryKey, enabled: opts.enabled }));
+
+    // Under Rex filter: only the Rex host polls; the herdr-core-only host stays disabled.
+    let backendFilter: "all" | "herdr-core" | "rex" | "tmux" = "rex";
+    const hook = trackMount(() => useRemoteHosts(workspaces, "srv_local", "all", backendFilter));
+    await vi.waitFor(() => {
+      expect(hook.current.byMachine.get("yue@100.112.26.64")?.kind).toBe("ready");
+    });
+    expect(queryShape()).toEqual([
+      { queryKey: remoteHostQueryKey("srv_homelab"), enabled: false },
+      { queryKey: remoteHostQueryKey("srv_rexbox"), enabled: true },
+    ]);
+    expect(rexbox.agents.list).toHaveBeenCalledTimes(1);
+    expect(homelab.agents.list).not.toHaveBeenCalled();
+
+    const rexStatus = hook.current.byMachine.get("yue@100.112.26.64");
+    if (rexStatus?.kind !== "ready") throw new Error("Expected ready");
+    expect(rexStatus.target.boundAgents?.get("rex:block:b1")?.[0]?.agentId).toBe("rex-chat-1");
+
+    // Under herdr-core filter: herdr-core host polls and Rex-only host stops polling.
+    backendFilter = "herdr-core";
+    hook.rerender();
+    await vi.waitFor(() => {
+      expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+    expect(queryShape()).toEqual([
+      { queryKey: remoteHostQueryKey("srv_homelab"), enabled: true },
+      { queryKey: remoteHostQueryKey("srv_rexbox"), enabled: false },
+    ]);
+
+    // Under tmux filter: neither polls.
+    backendFilter = "tmux";
+    hook.rerender();
+    expect(queryShape()).toEqual([
+      { queryKey: remoteHostQueryKey("srv_homelab"), enabled: false },
+      { queryKey: remoteHostQueryKey("srv_rexbox"), enabled: false },
+    ]);
   });
 });
 
@@ -1891,5 +1961,211 @@ describe("useOpenAgent", () => {
     expect(mockPaneSeenRpc).toHaveBeenCalledWith({ terminalId: "tmux:%2" });
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(navigation.openAgent).toHaveBeenLastCalledWith({ agentId: "local-created-1" });
+  });
+
+  it("opens an already-bound remote Rex chat via navigation.openAgent({ agentId, serverId }) and marks the pane seen", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_rex", label: "yue@100.112.26.64", status: "online" }];
+    mockRemoteClients.set(
+      "srv_rex",
+      makeMockRemoteClient({
+        entries: [
+          makeRemoteAgentEntry({
+            id: "remote-rex-chat-1",
+            metadata: muxMetadata("rex:block:550e8400-e29b-41d4-a716-446655440000", {
+              backend: "rex",
+              workspaceId: "rex:session:s-1",
+            }),
+          }),
+        ],
+      }),
+    );
+
+    const pane = makeAgent({
+      terminalId: "rex:yue@100.112.26.64/block:550e8400-e29b-41d4-a716-446655440000",
+      paneId: "rex:yue@100.112.26.64/block:550e8400-e29b-41d4-a716-446655440000",
+      attach: null,
+      finishedUnseen: true,
+    });
+    const workspaces = [makeWorkspace([pane], "rex:yue@100.112.26.64/session:s-1")];
+    activeQueryClient.setQueryData(OVERVIEW_QUERY_KEY, { workspaces });
+
+    const navigation = makeNavigation();
+    const onChanged = vi.fn();
+
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, onChanged, remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("yue@100.112.26.64")?.kind).toBe("ready");
+    });
+
+    hook.current.openAgent.open(pane, "Rex worker");
+
+    expect(navigation.openAgent).toHaveBeenCalledTimes(1);
+    expect(navigation.openAgent).toHaveBeenCalledWith({
+      agentId: "remote-rex-chat-1",
+      serverId: "srv_rex",
+    });
+    expect(mockPaneSeenRpc).toHaveBeenCalledTimes(1);
+    expect(mockPaneSeenRpc).toHaveBeenCalledWith({
+      terminalId: "rex:yue@100.112.26.64/block:550e8400-e29b-41d4-a716-446655440000",
+    });
+    expect(localPaseoMock.workspaces.open).not.toHaveBeenCalled();
+    expect(mockReadyRpc).not.toHaveBeenCalled();
+  });
+
+  it("binds an unbound remote Rex pane on target host with restored rex:block:<uuid>, skips ready RPC, and records optimistic bind", async () => {
+    const { CROSS_HOST_HISTORY_HINT, useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
+    const remoteClient = makeMockRemoteClient({
+      entries: [],
+      createdAgentId: "remote-rex-bound-9",
+    });
+    mockRemoteClients.set("srv_homelab", remoteClient);
+
+    const pane = makeAgent({
+      terminalId: "rex:homelab/block:b-9",
+      paneId: "rex:homelab/block:b-9",
+      attach: null,
+      cwd: "/home/yue/repo/quipu",
+      finishedUnseen: true,
+    });
+    const workspaces = [makeWorkspace([pane], "rex:homelab/session:s-1")];
+    activeQueryClient.setQueryData(OVERVIEW_QUERY_KEY, { workspaces });
+
+    const navigation = makeNavigation();
+    const onChanged = vi.fn();
+
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, onChanged, remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+    });
+
+    hook.current.openAgent.open(pane, "Rex attach");
+
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenCalledTimes(1);
+    });
+
+    expect(remoteClient.workspaces.open).toHaveBeenCalledWith("/home/yue/repo/quipu");
+    expect(remoteClient.workspaceAgentsCreate).toHaveBeenCalledWith({
+      title: "Rex attach",
+      config: {
+        provider: `mux-agy/${NATIVE_DEFAULT_MODEL}`,
+        options: {
+          [MUX_BIND_OPTION]: {
+            terminalId: "rex:block:b-9",
+            paneId: "rex:block:b-9",
+          },
+        },
+      },
+    });
+    expect(localPaseoMock.workspaces.open).not.toHaveBeenCalled();
+    expect(mockReadyRpc).not.toHaveBeenCalled();
+    expect(mockPaneSeenRpc).toHaveBeenCalledWith({ terminalId: "rex:homelab/block:b-9" });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(navigation.openAgent).toHaveBeenCalledWith({
+      agentId: "remote-rex-bound-9",
+      serverId: "srv_homelab",
+    });
+    expect(mockToast.show).toHaveBeenCalledWith(CROSS_HOST_HISTORY_HINT, { variant: "info" });
+
+    // Optimistic bind survives an immediate pre-mirror refetch and resolves rowActions to "open".
+    await vi.waitFor(() => {
+      expect(remoteClient.agents.list.mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+    const status = hook.current.remoteHosts.byMachine.get("homelab");
+    if (status?.kind !== "ready") throw new Error("Expected ready");
+    expect(status.target.boundAgents?.get("rex:block:b-9")?.[0]?.agentId).toBe("remote-rex-bound-9");
+    expect(
+      rowActions(pane, {
+        canNavigate: true,
+        remoteTarget: status.target,
+        currentServerId: "srv_local",
+      }),
+    ).toMatchObject({
+      openAgent: "open",
+      serverId: "srv_homelab",
+      remoteAgentId: "remote-rex-bound-9",
+    });
+  });
+
+  it("refuses cross-host bind for unmappable Rex ids (session id, malformed block) and offline/missing-plugin Rex hosts", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_homelab", label: "homelab", status: "online" },
+      { serverId: "srv_offline", label: "offline-box", status: "offline" },
+    ];
+    const missingErr = new DaemonRpcError({
+      requestId: "req-rex-missing",
+      requestType: "create_agent",
+      code: "provider_not_found",
+      error: "Provider mux-agy not found",
+    });
+    const remoteClient = makeMockRemoteClient({
+      entries: [],
+      providers: "omit",
+      createError: missingErr,
+    });
+    mockRemoteClients.set("srv_homelab", remoteClient);
+
+    const sessionIdPane = makeAgent({
+      terminalId: "rex:homelab/session:s-1",
+      paneId: "rex:homelab/session:s-1",
+      attach: null,
+    });
+    const malformedPane = makeAgent({
+      terminalId: "rex:homelab/block:..bad",
+      paneId: "rex:homelab/block:..bad",
+      attach: null,
+    });
+    const offlinePane = makeAgent({
+      terminalId: "rex:offline-box/block:b-1",
+      paneId: "rex:offline-box/block:b-1",
+      attach: null,
+    });
+    const validRexPane = makeAgent({
+      terminalId: "rex:homelab/block:b-1",
+      paneId: "rex:homelab/block:b-1",
+      attach: null,
+    });
+    const workspaces = [makeWorkspace([sessionIdPane, malformedPane, offlinePane, validRexPane], "rex:homelab/session:s-1")];
+    const navigation = makeNavigation();
+    const onChanged = vi.fn();
+
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, onChanged, remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+      expect(hook.current.remoteHosts.byMachine.get("offline-box")?.kind).toBe("offline");
+    });
+
+    // Session ID, malformed block ID, and offline host are no-ops (neither remote nor local bind runs).
+    hook.current.openAgent.open(sessionIdPane, "Bad session id");
+    hook.current.openAgent.open(malformedPane, "Malformed block");
+    hook.current.openAgent.open(offlinePane, "Offline rex");
+    expect(remoteClient.workspaces.open).not.toHaveBeenCalled();
+    expect(localPaseoMock.workspaces.open).not.toHaveBeenCalled();
+    expect(navigation.openAgent).not.toHaveBeenCalled();
+
+    // Valid Rex bind failing with provider_not_found marks the host missing-plugin.
+    hook.current.openAgent.open(validRexPane, "Missing plugin rex");
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("missing-plugin");
+    });
+    expect(mockToast.error).toHaveBeenCalled();
   });
 });

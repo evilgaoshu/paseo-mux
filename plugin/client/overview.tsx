@@ -88,7 +88,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const activeBackend: BackendFilter = backendFilter === "all" || backends.includes(backendFilter) ? backendFilter : "all";
   const multiBackend = backends.length > 1;
   // Remote hosts poll only within the Host and Backend filters: none under "local", just the chosen one under a remote
-  // host, and none under a tmux or Rex backend (remote panes are all herdr-core, so those filters hide every one).
+  // host, none under tmux, and only machines with panes on the chosen backend under herdr-core or Rex.
   const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null, activeHost, activeBackend);
   const refreshRemote = remoteHosts.refreshRemote;
   // The refresh button and Retry re-probe the remote hosts in those filters too (a host out of scope is only marked stale,
