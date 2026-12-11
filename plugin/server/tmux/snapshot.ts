@@ -9,11 +9,28 @@ import { readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { TmuxObserverSnapshot } from "./observer.js";
 import type { TmuxPaneSeed } from "./process.js";
-import { safeRawListPanes, TMUX_ABORT_MESSAGE, type TmuxExecFn } from "./exec.js";
+import { safeRawListPanes, TMUX_ABORT_MESSAGE, type RawTmuxPane, type TmuxExecFn } from "./exec.js";
 
 /** Default TTL (ms) for caching full `TmuxClient.snapshotState()` results and serving `pane.process_info({ cached: true })`. */
 export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1500;
 const SNAPSHOT_PANE_CONCURRENCY = 8;
+
+interface InspectedPane {
+  raw: RawTmuxPane;
+  nsPaneId: string;
+  proc: PaneProcessInfo;
+  detectedKind: ReturnType<typeof detectTmuxAgentKind>;
+}
+
+interface EnrichedPane extends InspectedPane {
+  screenText: string | null;
+  agentSession: AgentInfo["agent_session"];
+}
+
+/** A pane title that doubles as an agent name (`select-pane -T <name>` on launch/rename). */
+function paneTitleName(title: string): string | null {
+  return title && /^[a-z][a-z0-9_-]{0,31}$/.test(title) ? title : null;
+}
 
 export interface TmuxCachedSnapshot extends TmuxObserverSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
@@ -102,6 +119,141 @@ export class TmuxSnapshotStore {
     return this.cache.bypass(() => this.captureSnapshot(options), options.signal);
   }
 
+  /**
+   * The agent `target` names (see {@link resolveTmuxAgent}), captured live for that pane only: one `list-panes` plus the
+   * matching pane's process inspection and `capture-pane`, instead of a full-server snapshot that inspects and captures
+   * every agent pane. Leaves the snapshot cache and other panes' tracker state untouched.
+   */
+  async getAgent(target: string, options: RequestOptions = {}): Promise<AgentInfo | undefined> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "tmux request aborted");
+    }
+    const rawPanes = await safeRawListPanes(this.execTmux, options);
+    const rawTarget = parseTmuxPaneId(target);
+    // Superset of the panes `resolveTmuxAgent` could pick (the tracker may still drop a stale name below); checked in
+    // list order, so the first pane that resolves is the one a full snapshot would have returned.
+    const candidates = rawPanes.filter((raw) => {
+      if (raw.id === rawTarget) return true;
+      const nsPaneId = toTmuxPaneId(raw.id);
+      return this.tracker.get(nsPaneId)?.name === target || paneTitleName(raw.title) === target;
+    });
+    const probes = this.getProbes();
+    for (const raw of candidates) {
+      const entry = await this.enrichPane(await this.inspectPane(raw, probes, options), probes, options);
+      const { agent } = this.buildPane(entry);
+      if (agent && resolveTmuxAgent([agent], target)) return agent;
+    }
+    return undefined;
+  }
+
+  private async inspectPane(raw: RawTmuxPane, probes: AgentProbeTable, options: RequestOptions): Promise<InspectedPane> {
+    if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
+    const nsPaneId = toTmuxPaneId(raw.id);
+    const proc = await this.inspectProcess({
+      paneId: nsPaneId,
+      panePid: raw.pid,
+      paneTty: raw.tty,
+      paneCurrentCommand: raw.command,
+      paneCurrentPath: raw.cwd,
+    });
+    return { raw, nsPaneId, proc, detectedKind: detectTmuxAgentKind(proc, probes) };
+  }
+
+  private async enrichPane(entry: InspectedPane, probes: AgentProbeTable, options: RequestOptions): Promise<EnrichedPane> {
+    if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
+    const { raw, proc, detectedKind } = entry;
+    if (detectedKind === null) {
+      return { ...entry, screenText: null, agentSession: null };
+    }
+    const leaderProc =
+      (proc.foreground_process_group_id != null
+        ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
+        : undefined) ?? proc.foreground_processes[0];
+    const [screenText, agentSession] = await Promise.all([
+      this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
+        .then(({ stdout }) => stdout)
+        .catch(() => null),
+      resolveLayeredSessionRef({
+        agentKind: detectedKind,
+        argvSourcePrefix: "tmux",
+        isLocal: true,
+        readHook: async () => {
+          const hookSession = await readTmuxSessionHook(raw.id, this.hookStore);
+          return hookSession && hookSession.agent === detectedKind ? hookSession : null;
+        },
+        foregroundArgv: leaderProc?.argv,
+        proc,
+        pidContext: { home: this.hookStore.home, env: this.hookStore.env },
+        probes,
+      }),
+    ]);
+    return { ...entry, screenText, agentSession };
+  }
+
+  /** Feeds the pane's screen to the state tracker and builds its `PaneInfo` (and `AgentInfo` when it hosts an agent). */
+  private buildPane({ raw, nsPaneId, proc, detectedKind, screenText, agentSession }: EnrichedPane): {
+    pane: PaneInfo;
+    agent: AgentInfo | null;
+  } {
+    const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
+    const nsTabId = toTmuxTabId(raw.windowId);
+    const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
+    const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
+    const title = raw.title || raw.windowName || null;
+
+    const pane: PaneInfo = {
+      pane_id: nsPaneId,
+      terminal_id: nsPaneId,
+      workspace_id: nsWorkspaceId,
+      tab_id: nsTabId,
+      focused: raw.active,
+      number: raw.index + 1,
+      cwd: raw.cwd || null,
+      foreground_cwd: fgCwd,
+      restore_error: null,
+      label: raw.title || raw.windowName || null,
+      agent: detectedKind,
+      title,
+      terminal_title: title,
+      terminal_title_stripped: title,
+      display_agent: detectedKind,
+      agent_status: state.status,
+      state_labels: {},
+      tokens: {},
+      agent_session: agentSession,
+      scroll: null,
+      revision: state.revision,
+    };
+
+    if (detectedKind === null && !state.launchPending) return { pane, agent: null };
+    const agent: AgentInfo = {
+      terminal_id: nsPaneId,
+      name: state.name ?? paneTitleName(raw.title),
+      agent: detectedKind,
+      title,
+      terminal_title: title,
+      terminal_title_stripped: title,
+      display_agent: detectedKind ?? state.launchKind,
+      agent_status: state.status,
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      agent_session: agentSession,
+      workspace_id: nsWorkspaceId,
+      tab_id: nsTabId,
+      pane_id: nsPaneId,
+      focused: raw.active,
+      launch_pending: state.launchPending,
+      interactive_ready: !state.launchPending && (state.status === "idle" || state.status === "done"),
+      state_change_seq: state.stateChangeSeq,
+      completion_seq: state.completionSeq,
+      cwd: raw.cwd || null,
+      foreground_cwd: fgCwd,
+      revision: state.revision,
+    };
+    return { pane, agent };
+  }
+
   private async captureSnapshot(options: RequestOptions): Promise<TmuxCachedSnapshot> {
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const liveIds = new Set(rawPanes.map((p) => toTmuxPaneId(p.id)));
@@ -111,116 +263,19 @@ export class TmuxSnapshotStore {
 
     // Inspect every pane's foreground processes first with bounded concurrency so all panes share
     // a single `/proc` or `ps` table scan before any `capture-pane` latency can age out the table TTL.
-    const inspected = await mapConcurrent(rawPanes, SNAPSHOT_PANE_CONCURRENCY, async (raw) => {
-      if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
-      const nsPaneId = toTmuxPaneId(raw.id);
-      const proc = await this.inspectProcess({
-        paneId: nsPaneId,
-        panePid: raw.pid,
-        paneTty: raw.tty,
-        paneCurrentCommand: raw.command,
-        paneCurrentPath: raw.cwd,
-      });
-      const detectedKind = detectTmuxAgentKind(proc, probes);
-      return { raw, nsPaneId, proc, detectedKind };
-    });
-
-    const enriched = await mapConcurrent(inspected, SNAPSHOT_PANE_CONCURRENCY, async (entry) => {
-      if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
-      const { raw, proc, detectedKind } = entry;
-      if (detectedKind === null) {
-        return { ...entry, screenText: null as string | null, agentSession: null };
-      }
-      const leaderProc =
-        (proc.foreground_process_group_id != null
-          ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
-          : undefined) ?? proc.foreground_processes[0];
-      const [screenText, agentSession] = await Promise.all([
-        this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
-          .then(({ stdout }) => stdout)
-          .catch(() => null),
-        resolveLayeredSessionRef({
-          agentKind: detectedKind,
-          argvSourcePrefix: "tmux",
-          isLocal: true,
-          readHook: async () => {
-            const hookSession = await readTmuxSessionHook(raw.id, this.hookStore);
-            return hookSession && hookSession.agent === detectedKind ? hookSession : null;
-          },
-          foregroundArgv: leaderProc?.argv,
-          proc,
-          pidContext: { home: this.hookStore.home, env: this.hookStore.env },
-          probes,
-        }),
-      ]);
-      return { ...entry, screenText, agentSession };
-    });
+    const inspected = await mapConcurrent(rawPanes, SNAPSHOT_PANE_CONCURRENCY, (raw) => this.inspectPane(raw, probes, options));
+    const enriched = await mapConcurrent(inspected, SNAPSHOT_PANE_CONCURRENCY, (entry) =>
+      this.enrichPane(entry, probes, options),
+    );
 
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
-
-    for (const { raw, nsPaneId, proc, detectedKind, screenText, agentSession } of enriched) {
-      const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
-      const nsTabId = toTmuxTabId(raw.windowId);
-      processByPaneId.set(nsPaneId, proc);
-
-      const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
-      const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
-      const title = raw.title || raw.windowName || null;
-
-      const paneInfo: PaneInfo = {
-        pane_id: nsPaneId,
-        terminal_id: nsPaneId,
-        workspace_id: nsWorkspaceId,
-        tab_id: nsTabId,
-        focused: raw.active,
-        number: raw.index + 1,
-        cwd: raw.cwd || null,
-        foreground_cwd: fgCwd,
-        restore_error: null,
-        label: raw.title || raw.windowName || null,
-        agent: detectedKind,
-        title,
-        terminal_title: title,
-        terminal_title_stripped: title,
-        display_agent: detectedKind,
-        agent_status: state.status,
-        state_labels: {},
-        tokens: {},
-        agent_session: agentSession,
-        scroll: null,
-        revision: state.revision,
-      };
-      panes.push(paneInfo);
-
-      if (detectedKind !== null || state.launchPending) {
-        agents.push({
-          terminal_id: nsPaneId,
-          name: state.name ?? (raw.title && /^[a-z][a-z0-9_-]{0,31}$/.test(raw.title) ? raw.title : null),
-          agent: detectedKind,
-          title,
-          terminal_title: title,
-          terminal_title_stripped: title,
-          display_agent: detectedKind ?? state.launchKind,
-          agent_status: state.status,
-          screen_detection_skipped: false,
-          state_labels: {},
-          tokens: {},
-          agent_session: agentSession,
-          workspace_id: nsWorkspaceId,
-          tab_id: nsTabId,
-          pane_id: nsPaneId,
-          focused: raw.active,
-          launch_pending: state.launchPending,
-          interactive_ready: !state.launchPending && (state.status === "idle" || state.status === "done"),
-          state_change_seq: state.stateChangeSeq,
-          completion_seq: state.completionSeq,
-          cwd: raw.cwd || null,
-          foreground_cwd: fgCwd,
-          revision: state.revision,
-        });
-      }
+    for (const entry of enriched) {
+      processByPaneId.set(entry.nsPaneId, entry.proc);
+      const { pane, agent } = this.buildPane(entry);
+      panes.push(pane);
+      if (agent) agents.push(agent);
     }
 
     return { panes, agents, processByPaneId, fetchedAt: this.now() };

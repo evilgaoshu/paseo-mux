@@ -15,7 +15,7 @@ import type { TmuxPaneSeed } from "./process.js";
 import { isNoServerError, safeRawListPanes, type TmuxExecFn } from "./exec.js";
 import type { TmuxLayout } from "./layout.js";
 import type { TmuxPaneProcesses } from "./pane-process.js";
-import { resolveTmuxAgent, type TmuxSnapshotStore } from "./snapshot.js";
+import type { TmuxSnapshotStore } from "./snapshot.js";
 
 function mapKeyToTmux(key: string): string {
   const trimmed = key.trim();
@@ -111,8 +111,7 @@ export class TmuxPaneIo {
     name: string | null,
     options: RequestOptions = {},
   ): Promise<AgentInfoResult> {
-    const { agents } = await this.snapshots.get(options, true);
-    const found = resolveTmuxAgent(agents, target);
+    const found = await this.snapshots.getAgent(target, options);
     if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
     const rawPane = parseTmuxPaneId(found.pane_id);
     if (!rawPane) throw new BackendError("agent_not_found", `invalid tmux pane: ${found.pane_id}`);
@@ -298,6 +297,8 @@ export class TmuxPaneIo {
    * - Rejects missing target (`agent_not_found`)
    * - Rejects blocked dialog (`agent_blocked`) BEFORE sending any keystrokes (both cached and live screen check)
    * - Rejects pane whose foreground process is a shell or non-agent (`agent_not_ready`)
+   * - With `expectedPid`, rejects (`process_changed`) when the pane's live foreground process group is not that PID, so a
+   *   caller can verify its bound occupant in this one call instead of a separate `agent.get` + `pane.process_info`
    * - Accepts `allowWorking: true` for mid-turn steering while `agent_status === "working"` (still refusing `blocked` and shells)
    * - Sends plain single-line text via `send-keys -l -- <text>` and text with CR/LF/Tab as one bracketed paste
    *   (`paste-buffer -p`), waits settle delay, then presses `Enter` once.
@@ -312,8 +313,7 @@ export class TmuxPaneIo {
     if (DISALLOWED_CONTROL_CHAR_RE.test(params.text)) {
       throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
-    const { agents } = await this.snapshots.get(options, true);
-    const agent = resolveTmuxAgent(agents, params.target);
+    const agent = await this.snapshots.getAgent(params.target, options);
     if (!agent) {
       throw new BackendError("agent_not_found", `tmux agent not found: ${params.target}`);
     }
@@ -334,6 +334,9 @@ export class TmuxPaneIo {
     const liveKind = detectTmuxAgentKind(proc, probes);
     if (!liveKind || liveKind !== agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+    if (params.expectedPid !== undefined && proc.foreground_process_group_id !== params.expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
 
     // Re-check live screen right before writing in case an approval dialog just appeared.

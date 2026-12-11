@@ -49,7 +49,7 @@ import {
 import { createTmuxObserver, DEFAULT_TMUX_POLL_MS, type TmuxObserverSnapshot } from "./observer.js";
 import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxPaneSeed } from "./process.js";
 import { createTmuxExec, isEnoentBinaryError, isNoServerError, rawListSessions, type TmuxExecFn } from "./exec.js";
-import { DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS, resolveTmuxAgent, TmuxSnapshotStore } from "./snapshot.js";
+import { DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS, TmuxSnapshotStore } from "./snapshot.js";
 import { TmuxPaneProcesses } from "./pane-process.js";
 import { TmuxLayout } from "./layout.js";
 import { TmuxPaneIo } from "./pane-io.js";
@@ -330,8 +330,7 @@ export class TmuxClient implements PaneBackend {
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    const { agents } = await this.snapshots.get(options, true);
-    const found = resolveTmuxAgent(agents, target);
+    const found = await this.snapshots.getAgent(target, options);
     if (!found) throw new BackendError("agent_not_found", `tmux agent not found: ${target}`);
     return { type: "agent_info", agent: found };
   }
