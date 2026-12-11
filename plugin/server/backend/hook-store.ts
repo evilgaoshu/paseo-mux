@@ -121,12 +121,20 @@ export interface WriteHookSessionOptions {
   tmpPrefix?: string;
 }
 
+/**
+ * Atomic-write temp path for a session hook record: `<file>.<pid>-<hex>.tmp`, or `<dir>/.<tmpPrefix>-<pid>-<hex>.tmp`.
+ * Uninstall cleanup (`uninstall-cleanup-core.mjs`) must recognise orphans of this exact shape.
+ */
+export function hookSessionTempPath(filePath: string, tmpPrefix?: string, pid: number = process.pid): string {
+  const suffix = `${pid}-${randomBytes(4).toString("hex")}.tmp`;
+  return tmpPrefix ? join(dirname(filePath), `.${tmpPrefix}-${suffix}`) : `${filePath}.${suffix}`;
+}
+
 /** Atomically write a session hook JSON record (`0o700` parent directory, `0o600` file via `wx` + `rename`). */
 export async function writeHookSessionRecord(opts: WriteHookSessionOptions): Promise<string> {
   const dir = dirname(opts.filePath);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const suffix = `${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
-  const tmp = opts.tmpPrefix ? join(dir, `.${opts.tmpPrefix}-${suffix}`) : `${opts.filePath}.${suffix}`;
+  const tmp = hookSessionTempPath(opts.filePath, opts.tmpPrefix);
   try {
     await writeFile(tmp, `${JSON.stringify(opts.payload)}\n`, { flag: "wx", mode: 0o600 });
     await rename(tmp, opts.filePath);
