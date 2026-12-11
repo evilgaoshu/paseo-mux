@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-draft-multiline",
+  "description": "Short three-line bracketed paste shown inline, not submitted (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, Enter never pressed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "paste-buffer -p <SHORT_MULTILINE_TEXT>",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-11T00:30:14.079Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "5bccbce55975504c131e62dbc60148d2f04e17a4f3404ab54aa4cb3b819e215a"
+}

@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-cmd-hint",
+  "description": "`/model ` typed: the slash command with its argument hint / options, if any (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, Enter never pressed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "send-keys -l '/model '",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-11T00:31:17.834Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "9ad483bd74e28173c144e3c360d733f3c5968f25b44af2ecee8a0081c6d28d99"
+}

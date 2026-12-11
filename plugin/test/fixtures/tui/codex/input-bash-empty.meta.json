@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "input-bash-empty",
+  "description": "Shell mode entered with `!`, nothing typed after it (ANSI; isolated CODEX_HOME with the temp repo pre-trusted, placeholder API key, Enter never pressed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.172.0",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "send-keys -l '!'",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-11T00:33:13.722Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "02380bb94d58611c8017ae04d130d414da4c09117e3a45405c8a160186dba93c"
+}
