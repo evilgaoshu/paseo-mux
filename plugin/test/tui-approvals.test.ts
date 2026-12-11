@@ -729,6 +729,80 @@ describe("createTuiApprovalSupport", () => {
       expect(res).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "denied" } });
       expect(h.sentKeys).toEqual([["esc"]]);
     });
+
+    it("suppresses transient unrecognized redraw frames after resolution while still showing a genuine second recognized dialog", async () => {
+      const agyCommand = [
+        "Ran 11 commands",
+        "Command",
+        "────────────────────────────────────────",
+        "Reason: Switches active GitHub CLI account.",
+        "Requesting permission for:",
+        "  gh auth switch --user evilgaoshu",
+        "",
+        "Run this command?",
+        "> 1. Yes, run command",
+        "  2. No, cancel",
+        "esc to cancel    auto · Gemini 4 Neon · high",
+      ].join("\n");
+
+      const h = harness(agyCommand, { label: "Antigravity", harness: "agy" });
+      const [first] = await h.snap();
+      expect(first?.kind).toBe("tool");
+      if (first?.kind === "tool") {
+        expect(first.title).toBe("Antigravity: Requesting permission for: gh auth switch --user evilgaoshu");
+        expect(first.detail).toEqual({ type: "shell", command: "gh auth switch --user evilgaoshu" });
+        expect(first.reason).not.toContain("Ran 11 commands");
+        expect(first.reason).not.toContain("> 1. Yes, run command");
+      }
+
+      expect(await h.resolve(first!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+
+      // TUI redraws away from the dialog while status is briefly still "blocked" -> must NOT emit a fallback card.
+      h.state.screen = "Running gh auth switch --user evilgaoshu...\n⠋ working";
+      expect(await h.snap()).toEqual([]);
+      h.state.screen = "Switched active account for github.com to evilgaoshu";
+      expect(await h.snap()).toEqual([]);
+
+      // A genuinely NEW recognized dialog arriving while still "blocked" MUST still appear immediately.
+      h.state.screen = [
+        "Command",
+        "────────────────────────────────────────",
+        "Requesting permission for:",
+        "  git push origin HEAD",
+        "Run this command?",
+        "> 1. Yes, run command",
+        "  2. No, cancel",
+      ].join("\n");
+      const [second] = await h.snap();
+      expect(second).toBeDefined();
+      expect(second!.id).not.toBe(first!.id);
+      expect(second!.kind === "tool" && second!.title).toBe("Antigravity: Requesting permission for: git push origin HEAD");
+
+      // Once the second dialog is active, a transient unrecognized flicker keeps it stable rather than withdrawing it.
+      h.state.screen = "⠋ redrawing";
+      const [stillSecond] = await h.snap();
+      expect(stillSecond?.id).toBe(second!.id);
+
+      // Leaving blocked resets the episode so a future blocked episode's initial loading frame is shown again.
+      h.state.status = "working";
+      expect(await h.snap()).toEqual([]);
+      h.state.status = "blocked";
+      h.state.screen = "Loading next prompt…";
+      const [freshFallback] = await h.snap();
+      expect(freshFallback).toBeDefined();
+      expect(freshFallback!.kind === "tool" && freshFallback!.title).toBe("Antigravity needs approval");
+    });
+
+    it("suppresses post-deny transitioning frames after a PR #39 double-null Deny until status leaves blocked", async () => {
+      const h = harness("⠋ Loading frame 1", { label: "Antigravity", harness: "agy" });
+      const [card] = await h.snap();
+      h.state.screen = "⠙ Loading frame 2";
+      expect(await h.resolve(card!.id, "deny")).toMatchObject({ type: "resolved", outcome: { outcome: "denied" } });
+
+      // Redrawing screen while still blocked must not re-emit another fallback card.
+      h.state.screen = "Cancelled in terminal";
+      expect(await h.snap()).toEqual([]);
+    });
   });
 
   describe("parseDialog", () => {
@@ -1009,6 +1083,184 @@ describe("createTuiApprovalSupport", () => {
         expect(parsed.preview).toContain("line_40:");
         expect(parsed.preview).toContain("Do you want to proceed?");
         expect(parsed.preview).toContain("❯ 1. Yes");
+      });
+
+      it("stops at outer dialog divider in Antigravity Command prompt, strips footer/options from card context, formats title, and extracts shell detail", () => {
+        const screen = [
+          "Run git status",
+          "Thought for 1m 10s",
+          "Used 5 tools",
+          "Ran 11 commands",
+          "",
+          "Command",
+          "────────────────────────────────────────────────────────────────────────────────",
+          "Reason: The command mutates persistent host configuration outside the workspace by switching the active GitHub CLI account in ~/.config/gh/hosts.yml.",
+          "Requesting permission for:",
+          "  gh auth switch --user evilgaoshu",
+          "",
+          "Run this command?",
+          "> 1. Yes, run command",
+          "  2. Yes, and always allow in this conversation for commands that start with 'gh'",
+          "  3. Yes, and always allow for commands that start with 'gh' (Persist to settings.json)",
+          "  4. No, cancel",
+          "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command · ctrl+r Review",
+          "esc to cancel                                          auto · Gemini 4 Neon · high",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Antigravity", "agy");
+        expect(parsed.title).toBe("Antigravity: Requesting permission for: gh auth switch --user evilgaoshu");
+        expect(parsed.detail).toEqual({ type: "shell", command: "gh auth switch --user evilgaoshu" });
+        expect(parsed.highlighted).toBe("Yes, run command");
+        expect(parsed.options.map((opt) => [opt.index, opt.scope, opt.highlighted, opt.readOnly])).toEqual([
+          [1, "once", true, false],
+          [2, "session", false, true],
+          [3, "persistent", false, true],
+          [4, "deny", false, false],
+        ]);
+
+        // Prior terminal activity above the divider must not leak into preview or contextPreview.
+        for (const leaked of ["Run git status", "Thought for 1m 10s", "Used 5 tools", "Ran 11 commands"]) {
+          expect(parsed.preview).not.toContain(leaked);
+          expect(parsed.contextPreview).not.toContain(leaked);
+        }
+        // Raw TUI footer and status bar noise must not appear in preview or contextPreview.
+        for (const footer of ["↑/↓ Navigate", "tab Amend", "esc to cancel", "auto · Gemini 4 Neon · high"]) {
+          expect(parsed.preview).not.toContain(footer);
+          expect(parsed.contextPreview).not.toContain(footer);
+        }
+        // contextPreview keeps dialog context and omits raw option rows (rendered once via formatApprovalOptions).
+        expect(parsed.contextPreview).toContain("Reason: The command mutates persistent host configuration");
+        expect(parsed.contextPreview).toContain("Requesting permission for:");
+        expect(parsed.contextPreview).toContain("gh auth switch --user evilgaoshu");
+        expect(parsed.contextPreview).toContain("Run this command?");
+        expect(parsed.contextPreview).not.toContain("> 1. Yes, run command");
+        expect(parsed.contextPreview).not.toContain("2. Yes, and always allow");
+        expect(parsed.contextPreview).not.toContain("4. No, cancel");
+
+        // Key stays stable across cursor and footer/spinner redraws.
+        const redrawn = screen
+          .replace("> 1. Yes, run command", "  1. Yes, run command")
+          .replace("  4. No, cancel", "> 4. No, cancel")
+          .replace("auto · Gemini 4 Neon · high", "⠋ auto · Gemini 4 Neon · high");
+        expect(parseDialog(redrawn, "Antigravity", "agy").key).toBe(parsed.key);
+      });
+
+      it("stops at outer divider above a nested Edit file box without leaking prior terminal history", () => {
+        const screen = [
+          "Thought for 14s",
+          "Ran 3 commands",
+          "────────────────────────────────────",
+          "Edit file",
+          "╭──────────────────────────────────╮",
+          "│ src/auth.ts                      │",
+          "│  10 - const allow = false;       │",
+          "│  11 + const allow = true;        │",
+          "╰──────────────────────────────────╯",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Claude Code", "claude");
+        expect(parsed.preview).not.toContain("Thought for 14s");
+        expect(parsed.preview).not.toContain("Ran 3 commands");
+        expect(parsed.preview).toContain("Edit file");
+        expect(parsed.preview).toContain("src/auth.ts");
+        expect(parsed.detail).toEqual({
+          type: "plain_text",
+          label: "Edit file",
+          text: expect.stringContaining("src/auth.ts"),
+        });
+      });
+
+      it("handles Requesting permission title edge cases and never labels non-command dialogs as shell", () => {
+        // Long target after `Requesting permission for:` truncates cleanly with an ellipsis.
+        const longTarget = `gh api /repos/org/repo/pulls/${"x".repeat(120)}`;
+        const longParsed = parseDialog(
+          ["Command", "────────────────", "Requesting permission for:", `  ${longTarget}`, "Run this command?", "> 1. Yes", "  2. No"].join("\n"),
+          "Antigravity",
+          "agy",
+        );
+        expect(longParsed.title.startsWith("Antigravity: Requesting permission for: gh api")).toBe(true);
+        expect(longParsed.title.endsWith("…")).toBe(true);
+        expect(longParsed.title.length).toBeLessThanOrEqual("Antigravity: ".length + 100);
+
+        // Missing target line strips the dangling `for:` instead of leaving a trailing colon.
+        const noTarget = parseDialog(
+          ["Requesting permission for:", "Run this command?", "> 1. Yes", "  2. No"].join("\n"),
+          "Antigravity",
+          "agy",
+        );
+        expect(noTarget.title).toBe("Antigravity: Requesting permission");
+
+        // Single-line `Requesting permission for: <cmd>` keeps the inline target intact.
+        const inline = parseDialog(
+          ["Command", "────────────────", "Requesting permission for: ls -la", "Run this command?", "> 1. Yes", "  2. No"].join("\n"),
+          "Antigravity",
+          "agy",
+        );
+        expect(inline.title).toBe("Antigravity: Requesting permission for: ls -la");
+        expect(inline.detail).toEqual({ type: "shell", command: "ls -la" });
+
+        // Non-command MCP Tool dialog must NOT be labeled as `shell` even if its Reason mentions "run this command".
+        const mcpDialog = parseDialog(
+          [
+            "MCP Tool",
+            "────────────────────────────────────────",
+            "Reason: Checks whether CI can run this command safely.",
+            "Requesting permission for:",
+            "  github.create_pull_request",
+            "Proceed?",
+            "> 1. Yes, allow",
+            "  2. No, cancel",
+          ].join("\n"),
+          "Antigravity",
+          "agy",
+        );
+        expect(mcpDialog.title).toBe("Antigravity: Requesting permission for: github.create_pull_request");
+        expect(mcpDialog.detail).toEqual({
+          type: "plain_text",
+          label: "MCP Tool",
+          text: "github.create_pull_request",
+        });
+
+        // Also when `Allow ...?` is the matched prompt line under a non-command header.
+        const mcpAllowDialog = parseDialog(
+          [
+            "MCP Tool",
+            "────────────────────────────────────────",
+            "Reason: Checks whether CI can run this command safely.",
+            "  github.create_pull_request",
+            "Allow this tool call?",
+            "> 1. Yes, allow",
+            "  2. No, cancel",
+          ].join("\n"),
+          "Antigravity",
+          "agy",
+        );
+        expect(mcpAllowDialog.title).toBe("Antigravity: Allow this tool call?");
+        expect(mcpAllowDialog.detail?.type).toBe("plain_text");
+
+        // Unnumbered menu with cursor on option 2 still excludes option 1 from contextPreview.
+        const trustCursorSecond = parseDialog(
+          [
+            "Accessing workspace:",
+            "/tmp/pmx-workspace",
+            "Do you trust the contents of this project?",
+            "  Yes, I trust this folder",
+            "> No, exit",
+            "  ↑/↓ Navigate · enter Confirm",
+          ].join("\n"),
+          "Antigravity",
+          "agy",
+        );
+        expect(trustCursorSecond.contextPreview).not.toContain("Yes, I trust this folder");
+        expect(trustCursorSecond.contextPreview).not.toContain("No, exit");
+        expect(trustCursorSecond.detail).toEqual({
+          type: "plain_text",
+          label: "Workspace trust",
+          text: "/tmp/pmx-workspace",
+        });
       });
     });
   });

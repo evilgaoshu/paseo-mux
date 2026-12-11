@@ -10,6 +10,8 @@ import {
 import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { formatApprovalOptions, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
+import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import type { PermissionResponder } from "../server/host.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { ApprovalOptionDescriptor, PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
@@ -817,4 +819,136 @@ it("omits feedback on deny when ProviderPermissionResponse.message is absent or 
     { id: "t-blank", decision: { type: "deny" } },
     { id: "t-none", decision: { type: "deny" } },
   ]);
+});
+
+it("emits a clean Antigravity TUI approval card with shell detail, no history/footer/option duplication, and zero bogus post-approval withdrawn rows", async () => {
+  let screenText = [
+    "Run git status",
+    "Thought for 1m 10s",
+    "Used 5 tools",
+    "Ran 11 commands",
+    "",
+    "Command",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "Reason: The command mutates persistent host configuration outside the workspace by switching the active GitHub CLI account in ~/.config/gh/hosts.yml.",
+    "Requesting permission for:",
+    "  gh auth switch --user evilgaoshu",
+    "",
+    "Run this command?",
+    "> 1. Yes, run command",
+    "  2. Yes, and always allow in this conversation for commands that start with 'gh'",
+    "  3. Yes, and always allow for commands that start with 'gh' (Persist to settings.json)",
+    "  4. No, cancel",
+    "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command · ctrl+r Review",
+    "esc to cancel                                          auto · Gemini 4 Neon · high",
+  ].join("\n");
+
+  const agent = makeAgent("blocked");
+  const store = new FakeTranscript();
+  store.set([{ id: "u1", kind: "user", text: "switch gh account" }]);
+  const tuiApprovals = createTuiApprovalSupport({ label: "Antigravity", harness: "agy" });
+  const adapter = {
+    ...makeFakeAdapter(store),
+    label: "Antigravity",
+    ...tuiApprovals,
+  };
+  const events: ProviderEvent[] = [];
+  const waiting: Array<() => void> = [];
+  const binding = bindingOf(agent, adapter);
+  const session = new MuxHarnessSession("agy-ui", binding, {
+    adapter,
+    listAgents: async () => [agent],
+    request: mockBackendRequest(async (method, params = {}) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: agent.pane_id, text: screenText } };
+      if (method === "agent.get") return { type: "agent_info", agent };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: agent.pane_id,
+            foreground_process_group_id: 100,
+            tty: "/dev/pts/agy",
+            foreground_processes: [{ pid: 100, name: "agy" }],
+          },
+        };
+      }
+      if (method === "pane.guarded_send_keys") {
+        if (params.expected_screen_hash !== hashGuardedScreen(screenText)) {
+          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+        }
+        return { type: "ok", mode: "best-effort" };
+      }
+      return { type: "agent_prompted", agent };
+    }),
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: (event) => {
+      // Every emitted event (including `detail` on `session.permission`) must pass protocol schema validation.
+      events.push(ProviderEventSchema.parse(event));
+    },
+    approvalSleep: (_ms, signal) =>
+      new Promise<void>((resolve) => {
+        const done = () => resolve();
+        waiting.push(done);
+        signal.addEventListener("abort", done, { once: true });
+      }),
+  });
+  sessions.push(session);
+
+  await session.open(config, "skip");
+  await session.live.reconcile();
+  await vi.waitFor(() => expect(permissions(events)).toHaveLength(1));
+
+  const card = permissions(events)[0]!;
+  expect(card.title).toBe("Antigravity: Requesting permission for: gh auth switch --user evilgaoshu");
+  expect(card.detail).toEqual({ type: "shell", command: "gh auth switch --user evilgaoshu" });
+  expect(card.actions).toEqual([
+    { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect(card.description).toContain("Reason: The command mutates persistent host configuration");
+  expect(card.description).toContain("Options on terminal (read-only):");
+  expect(card.description).toContain("▸ 1. Yes, run command [Allow once]");
+  expect(card.description).not.toContain("Thought for 1m 10s");
+  expect(card.description).not.toContain("Ran 11 commands");
+  expect(card.description).not.toContain("↑/↓ Navigate");
+  expect(card.description).not.toContain("esc to cancel");
+  expect(card.description).not.toContain("auto · Gemini 4 Neon · high");
+  expect(card.description).not.toContain("> 1. Yes, run command");
+  expect(card.description!.split("No, cancel")).toHaveLength(2);
+
+  // User approves in Paseo, then TUI redraws away while status is briefly still "blocked".
+  await session.approvals.respond(card.id, { behavior: "allow", selectedActionId: "allow" });
+  screenText = "Running gh auth switch --user evilgaoshu...\n⠋ working";
+  await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+  waiting.shift()?.();
+  await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+
+  // Status transitions to working and triggers the leaving-blocked poll.
+  agent.agent_status = "working";
+  await session.live.reconcile();
+
+  // Zero spurious fallback cards and zero "Decided in the terminal; details were not retained" rows.
+  expect(permissions(events)).toHaveLength(1);
+  expect(rows(events).map((row) => [row.data.outcome, row.data.source, row.data.title])).toEqual([
+    ["approved", "paseo", "Antigravity: Requesting permission for: gh auth switch --user evilgaoshu"],
+  ]);
+});
+
+it("falls back to plain_text detail on tool requests with no input and no explicit detail, while preserving input-only cards", async () => {
+  const rig = await setup();
+  rig.approvals.add(tool("t-no-input", { args: undefined, reason: "Approve workspace trust", detail: undefined }));
+  rig.approvals.add(tool("t-explicit-detail", { args: undefined, reason: "Run build", detail: { type: "shell", command: "npm run build" } }));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+
+  const fallbackCard = permissions(rig.events).find((req) => req.id === "t-no-input")!;
+  expect(fallbackCard.input).toBeUndefined();
+  expect(fallbackCard.detail).toEqual({
+    type: "plain_text",
+    label: "bash",
+    text: "Approve workspace trust",
+  });
+
+  const explicitCard = permissions(rig.events).find((req) => req.id === "t-explicit-detail")!;
+  expect(explicitCard.detail).toEqual({ type: "shell", command: "npm run build" });
 });
