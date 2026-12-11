@@ -419,6 +419,48 @@ function buildRichCodexLines(): string[] {
       type: "event_msg",
       payload: { type: "task_complete", turn_id: "turn-2" },
     }),
+    // Turn 3: event_msg:error followed by identical task_complete error -> deduped across chunk boundaries
+    j({
+      timestamp: "2026-12-06T08:00:10.000Z",
+      ordinal: 23,
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-3" },
+    }),
+    j({
+      timestamp: "2026-12-06T08:00:10.100Z",
+      ordinal: 24,
+      type: "event_msg",
+      payload: { type: "error", message: "The 'gpt-6.2-sol' model is not supported." },
+    }),
+    j({
+      timestamp: "2026-12-06T08:00:10.200Z",
+      ordinal: 25,
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        turn_id: "turn-3",
+        last_agent_message: null,
+        error: { message: "The 'gpt-6.2-sol' model is not supported.", codex_error_info: "model_not_found" },
+      },
+    }),
+    // Turn 4: standalone task_complete error with the same message -> must emit in the new turn
+    j({
+      timestamp: "2026-12-06T08:00:11.000Z",
+      ordinal: 26,
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-4" },
+    }),
+    j({
+      timestamp: "2026-12-06T08:00:11.100Z",
+      ordinal: 27,
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        turn_id: "turn-4",
+        last_agent_message: null,
+        error: { message: "The 'gpt-6.2-sol' model is not supported.", codex_error_info: "model_not_found" },
+      },
+    }),
     '{"partial": true',
   ];
 }
