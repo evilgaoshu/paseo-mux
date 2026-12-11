@@ -25,20 +25,32 @@ export class ModelCache {
 
   catalog(): ProviderCatalog {
     const config = this.config;
-    if (!config) return { models: [{ id: NATIVE_DEFAULT_MODEL, label: "Configured default", isDefault: true }], modes: [] };
+    if (!config || config.models.length === 0) {
+      return { models: [{ id: NATIVE_DEFAULT_MODEL, label: "Configured default", isDefault: true }], modes: [] };
+    }
     const labelCount = new Map<string, number>();
     for (const model of config.models) labelCount.set(model.label, (labelCount.get(model.label) ?? 0) + 1);
-    const models = config.models.map((model): ProviderModel => ({
-      id: model.id,
-      label: (labelCount.get(model.label) ?? 0) > 1 ? `${model.label} (${model.provider})` : model.label,
-      description: model.provider,
-      ...(model.contextWindow !== undefined ? { contextWindowMaxTokens: model.contextWindow } : {}),
-      ...(model.thinkingLevels.length
-        ? { thinkingOptions: [{ id: "off", label: "Off" }, ...model.thinkingLevels.map((level) => ({ id: level, label: level }))] }
-        : {}),
-      ...(model.defaultThinkingLevel ? { defaultThinkingOptionId: model.defaultThinkingLevel } : {}),
-      ...(config.model === model.id ? { isDefault: true } : {}),
-    }));
+    const models = config.models.map((model): ProviderModel => {
+      const description = model.description ?? model.provider;
+      const thinkingOptions = model.thinkingLevels.length
+        ? [
+            ...(model.allowThinkingOff === false ? [] : [{ id: "off", label: "Off" }]),
+            ...model.thinkingLevels.map((level) => ({
+              id: level,
+              label: model.thinkingLevelLabels?.[level] ?? level,
+            })),
+          ]
+        : undefined;
+      return {
+        id: model.id,
+        label: (labelCount.get(model.label) ?? 0) > 1 && model.provider ? `${model.label} (${model.provider})` : model.label,
+        ...(description ? { description } : {}),
+        ...(model.contextWindow !== undefined ? { contextWindowMaxTokens: model.contextWindow } : {}),
+        ...(thinkingOptions ? { thinkingOptions } : {}),
+        ...(model.defaultThinkingLevel ? { defaultThinkingOptionId: model.defaultThinkingLevel } : {}),
+        ...(config.model === model.id ? { isDefault: true } : {}),
+      };
+    });
     return { models, modes: [] };
   }
 }
@@ -86,7 +98,11 @@ export class ConfigController {
     if (selection && model) {
       if (model.thinkingLevels.length) {
         const level = selection.thinkingLevel;
-        thinkingOption = level !== null && model.thinkingLevels.includes(level) ? level : "off";
+        if (level !== null && model.thinkingLevels.includes(level)) {
+          thinkingOption = level;
+        } else if (model.allowThinkingOff !== false) {
+          thinkingOption = "off";
+        }
       }
     } else if (selection?.model && selection.thinkingLevel !== null) {
       thinkingOption = selection.thinkingLevel;
@@ -196,7 +212,7 @@ export class ConfigController {
       model: modelChanged && snapshot.model !== undefined ? snapshot.model : current.model,
       thinkingLevel: thinkingChanged && snapshot.thinkingLevel !== undefined ? level(snapshot.thinkingLevel) ?? null : current.thinkingLevel,
     };
-    if (!hasModels && !next.model && !next.thinkingLevel) return;
+    if ((!hasModels || !this.selection) && !next.model && !next.thinkingLevel) return;
     this.selection = next;
     this.publish();
   }

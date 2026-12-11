@@ -105,27 +105,37 @@ export function stripSessionArgsFromArgv(
   const cleanConfig = configArgs.filter((arg) => !DISALLOWED_CONTROL_CHAR_RE.test(arg) && !/[\r\n\t]/.test(arg));
   if (!argv || argv.length < 2) return [...cleanConfig];
 
-  const overrideModel = cleanConfig.includes("--model");
+  const overrideModel = cleanConfig.includes("--model") || cleanConfig.includes("-m");
   const overrideThinking = cleanConfig.includes("--thinking");
+  const overrideEffort = cleanConfig.includes("--effort");
+  const overrideCodexEffort = cleanConfig.some((arg) => arg.startsWith("model_reasoning_effort="));
 
   const valueFlags = new Set<string>();
-  const boolFlags = new Set<string>(["--continue", "-c"]);
+  const boolFlags = new Set<string>(["--continue"]);
 
   switch (agentKind) {
     case "claude":
       valueFlags.add("--resume");
       valueFlags.add("-r");
       valueFlags.add("--session-id");
+      boolFlags.add("-c");
+      if (overrideModel) valueFlags.add("--model");
+      if (overrideEffort) valueFlags.add("--effort");
       break;
     case "codex":
       valueFlags.add("--resume");
       valueFlags.add("--session");
+      if (overrideModel) {
+        valueFlags.add("--model");
+        valueFlags.add("-m");
+      }
       break;
     case "pi":
       valueFlags.add("--session");
       valueFlags.add("-s");
       boolFlags.add("--resume");
       boolFlags.add("-r");
+      boolFlags.add("-c");
       if (overrideModel) {
         valueFlags.add("--model");
         valueFlags.add("-m");
@@ -138,8 +148,12 @@ export function stripSessionArgsFromArgv(
       valueFlags.add("--conversation");
       valueFlags.add("--resume");
       valueFlags.add("-r");
+      boolFlags.add("-c");
+      if (overrideModel) valueFlags.add("--model");
+      if (overrideEffort) valueFlags.add("--effort");
       break;
     default:
+      boolFlags.add("-c");
       break;
   }
 
@@ -162,6 +176,14 @@ export function stripSessionArgsFromArgv(
         if (!DISALLOWED_CONTROL_CHAR_RE.test(rest) && !/[\r\n\t]/.test(rest)) preserved.push(rest);
       }
       break;
+    }
+
+    if (agentKind === "codex" && overrideCodexEffort) {
+      if ((token === "-c" || token === "--config") && i + 1 < argv.length && argv[i + 1]!.startsWith("model_reasoning_effort=")) {
+        i++;
+        continue;
+      }
+      if (token.startsWith("--config=model_reasoning_effort=")) continue;
     }
 
     if (valueFlags.has(token)) {
