@@ -392,6 +392,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     let hcStatus: "working" | "idle" = "working";
     let hcTurn = 1;
     let hcListCalls = 0;
+    let hcGetCalls = 0;
     const hcDir = await mkdtemp(join(tmpdir(), "hc-issue70-stale-"));
     const hcSockPath = join(hcDir, "hc.sock");
     const hcSockets = new Set<Socket>();
@@ -426,6 +427,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
             hcListCalls++;
             sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { terminals: [term] } }) + "\n");
           } else if (req.method === "terminal.get") {
+            hcGetCalls++;
             sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: term }) + "\n");
           } else if (req.method === "doc.get") {
             sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { value: { spaces: [] } } }) + "\n");
@@ -488,6 +490,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     await hcClient.request("agent.list", {});
     hcClock += 200;
     const callsBeforeIdleEvent = hcListCalls;
+    const getCallsBeforeIdleEvent = hcGetCalls;
 
     // Backend transitions from working -> idle while the snapshot cache STILL holds `working`.
     hcStatus = "idle";
@@ -504,7 +507,8 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
       data: { pane_id: "hc:t1", agent_status: "idle" },
     });
     await vi.waitFor(() => expect(session.state.status).toBe("idle"));
-    expect(hcListCalls).toBeGreaterThan(callsBeforeIdleEvent);
+    expect(hcGetCalls).toBeGreaterThan(getCallsBeforeIdleEvent);
+    expect(hcListCalls).toBe(callsBeforeIdleEvent);
 
     // Repeat the same warm-cache check for `pane.agent_detected`.
     hcStatus = "working";

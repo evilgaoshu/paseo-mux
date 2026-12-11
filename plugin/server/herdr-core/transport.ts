@@ -61,6 +61,15 @@ export const IDEMPOTENT_RPC_METHODS = new Set([
   "doc.get",
 ]);
 
+export type RpcLane = "fast" | "list";
+
+/**
+ * Slow cluster-wide list RPC methods that fan out over SSH to remote machines.
+ * Routed onto a dedicated persistent UDS lane so they never head-of-line block
+ * fast local / single-terminal RPCs on the primary lane.
+ */
+export const SLOW_LIST_RPC_METHODS = new Set(["terminal.list"]);
+
 export class RpcTransportError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -77,6 +86,7 @@ interface PendingRpc {
 }
 
 export interface PersistentRpcConn {
+  lane: RpcLane;
   socket: Socket;
   buffer: string;
   /** UTF-8 byte length of the unterminated tail held in `buffer` (capped at maxBufferBytes). */

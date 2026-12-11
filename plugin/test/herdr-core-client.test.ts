@@ -360,26 +360,29 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
 
   it("handles agent.prompt (accepts done/idle, refuses blocked), agent.start (--no-daemon for codex), read, and keys", async () => {
     let t6Status = { app: "claude-code", state: "done" };
+    const t6Term = () => ({
+      address: "t6",
+      pid: 200,
+      cwd: "/repo",
+      state: "live",
+      turn: 5,
+      reported: true,
+      title: "claude",
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+      status: t6Status,
+      foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+    });
 
     fake
       .on("terminal.list", () => ({
-        terminals: [
-          {
-            address: "t6",
-            pid: 200,
-            cwd: "/repo",
-            state: "live",
-            turn: 5,
-            reported: true,
-            title: "claude",
-            labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
-            status: t6Status,
-            foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
-          },
-        ],
+        terminals: [t6Term()],
         hidden_finished: 0,
         machines: [],
       }))
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t6") return t6Term();
+        throw { kind: "not_found", message: "not found" };
+      })
       .on("terminal.send", (p) => ({ turn: 6, started: true, text: p.text }))
       .on("terminal.read", () => ({ text: "\u001b[32mHello\u001b[0m\nWorld", complete: true, how: "screen" }))
       .on("terminal.keys", () => ({ status: "idle", turn: 6 }))
@@ -813,21 +816,24 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
 
   it("supports allowWorking: true on agent.prompt for mid-turn steering while still refusing blocked", async () => {
     let state: "working" | "blocked" = "working";
+    const t1Term = () => ({
+      address: "t1",
+      pid: 601,
+      cwd: "/repo",
+      state: "live",
+      turn: 10,
+      labels: { "herdr.space": "repo", "herdr.tab": "1" },
+      status: { app: "antigravity-cli", state },
+      foreground: { pid: 602, name: "agy", argv: ["agy"], cwd: "/repo" },
+    });
     fake
       .on("terminal.list", () => ({
-        terminals: [
-          {
-            address: "t1",
-            pid: 601,
-            cwd: "/repo",
-            state: "live",
-            turn: 10,
-            labels: { "herdr.space": "repo", "herdr.tab": "1" },
-            status: { app: "antigravity-cli", state },
-            foreground: { pid: 602, name: "agy", argv: ["agy"], cwd: "/repo" },
-          },
-        ],
+        terminals: [t1Term()],
       }))
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t1") return t1Term();
+        throw { kind: "not_found", message: "not found" };
+      })
       .on("terminal.send", () => ({ turn: 11, started: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
