@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+  <defs>
+    <linearGradient id="sbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111413"/>
+      <stop offset="100%" stop-color="#171C1A"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="20" fill="url(#sbg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="19.5" fill="none" stroke="#2B3130" stroke-width="1.5"/>
+
+  <text x="36" y="36" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.9">SAFETY BY DESIGN · HOW MUX PROTECTS LIVE TERMINALS</text>
+  <text x="1164" y="36" text-anchor="end" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Never types into a plain shell or wrong process</text>
+
+  <!-- Step 1 -->
+  <g transform="translate(36, 58)">
+    <rect width="260" height="224" rx="13" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <rect x="16" y="16" width="28" height="28" rx="8" fill="#30201F"/>
+    <text x="30" y="34.5" text-anchor="middle" fill="#E08B82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="800">1</text>
+    <text x="54" y="35" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Identity Check</text>
+    <line x1="16" y1="56" x2="244" y2="56" stroke="#2B3130" stroke-width="1"/>
+    <text x="16" y="80" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Verifies terminal ID, foreground</text>
+    <text x="16" y="98" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">PID + start time, agent kind,</text>
+    <text x="16" y="116" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">and native session ref.</text>
+    <rect x="16" y="140" width="228" height="66" rx="8" fill="#30201F" stroke="#693B38" stroke-width="1"/>
+    <text x="28" y="161" fill="#E08B82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Mismatch? Auto-freeze</text>
+    <text x="28" y="179" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Chat becomes read-only &amp;</text>
+    <text x="28" y="194" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">never sends keys again.</text>
+  </g>
+
+  <line x1="296" y1="170" x2="320" y2="170" stroke="#4CC38A" stroke-width="2"/>
+  <polygon points="318,165 326,170 318,175" fill="#4CC38A"/>
+
+  <!-- Step 2 -->
+  <g transform="translate(326, 58)">
+    <rect width="260" height="224" rx="13" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <rect x="16" y="16" width="28" height="28" rx="8" fill="#272A29"/>
+    <text x="30" y="34.5" text-anchor="middle" fill="#7AA2F7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="800">2</text>
+    <text x="54" y="35" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Pre-Send Guards</text>
+    <line x1="16" y1="56" x2="244" y2="56" stroke="#2B3130" stroke-width="1"/>
+    <text x="16" y="80" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Reads terminal ANSI attributes</text>
+    <text x="16" y="98" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">to separate dim placeholders</text>
+    <text x="16" y="116" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">from real unsent drafts.</text>
+    <rect x="16" y="140" width="228" height="66" rx="8" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="28" y="161" fill="#7AA2F7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Blocks collisions early</text>
+    <text x="28" y="179" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Draft text, bash mode (!),</text>
+    <text x="28" y="194" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">open menus, trailing @word.</text>
+  </g>
+
+  <line x1="586" y1="170" x2="610" y2="170" stroke="#4CC38A" stroke-width="2"/>
+  <polygon points="608,165 616,170 608,175" fill="#4CC38A"/>
+
+  <!-- Step 3 -->
+  <g transform="translate(616, 58)">
+    <rect width="260" height="224" rx="13" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <rect x="16" y="16" width="28" height="28" rx="8" fill="#1B3328"/>
+    <text x="30" y="34.5" text-anchor="middle" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="800">3</text>
+    <text x="54" y="35" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Verified Delivery</text>
+    <line x1="16" y1="56" x2="244" y2="56" stroke="#2B3130" stroke-width="1"/>
+    <text x="16" y="80" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Idempotent clientMessageId</text>
+    <text x="16" y="98" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">dedup. On tmux: paste, verify</text>
+    <text x="16" y="116" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">screen hash, then guarded Enter.</text>
+    <rect x="16" y="140" width="228" height="66" rx="8" fill="#1B3328" stroke="#2F664B" stroke-width="1"/>
+    <text x="28" y="161" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Zero blind retries</text>
+    <text x="28" y="179" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Uncertain or unsubmitted text</text>
+    <text x="28" y="194" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">is reported, never resent.</text>
+  </g>
+
+  <line x1="876" y1="170" x2="900" y2="170" stroke="#4CC38A" stroke-width="2"/>
+  <polygon points="898,165 906,170 898,175" fill="#4CC38A"/>
+
+  <!-- Step 4 -->
+  <g transform="translate(906, 58)">
+    <rect width="258" height="224" rx="13" fill="#1E2120" stroke="#6B5434" stroke-width="1.2"/>
+    <rect x="16" y="16" width="28" height="28" rx="8" fill="#2D251B"/>
+    <text x="30" y="34.5" text-anchor="middle" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="800">4</text>
+    <text x="54" y="35" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Safe Approvals</text>
+    <line x1="16" y1="56" x2="242" y2="56" stroke="#2B3130" stroke-width="1"/>
+    <text x="16" y="80" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Tapping [Allow] re-reads the</text>
+    <text x="16" y="98" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">live terminal dialog before</text>
+    <text x="16" y="116" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">pressing any key.</text>
+    <rect x="16" y="140" width="226" height="66" rx="8" fill="#2D251B" stroke="#6B5434" stroke-width="1"/>
+    <text x="28" y="161" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">One-time Yes only</text>
+    <text x="28" y="179" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Refuses if the dialog changed</text>
+    <text x="28" y="194" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">or cursor left one-time Yes.</text>
+  </g>
+</svg>

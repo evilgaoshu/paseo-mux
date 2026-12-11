@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="476" viewBox="0 0 1200 476">
+  <defs>
+    <linearGradient id="hbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111413"/>
+      <stop offset="50%" stop-color="#171B1A"/>
+      <stop offset="100%" stop-color="#121715"/>
+    </linearGradient>
+    <radialGradient id="hglowC" cx="50%" cy="46%" r="42%">
+      <stop offset="0%" stop-color="#20744A" stop-opacity="0.30"/>
+      <stop offset="60%" stop-color="#4CC38A" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#111413" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iconBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#323A5C"/>
+      <stop offset="100%" stop-color="#151927"/>
+    </linearGradient>
+    <linearGradient id="iconPane" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3A4366"/>
+      <stop offset="100%" stop-color="#2A3150"/>
+    </linearGradient>
+    <linearGradient id="wireL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6CB17B" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#4CC38A" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="wireR" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4CC38A" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#9DB4FF" stop-opacity="0.8"/>
+    </linearGradient>
+    <filter id="hsh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.5"/>
+    </filter>
+    <pattern id="hgrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#4CC38A" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="476" rx="20" fill="url(#hbg)"/>
+  <rect width="1200" height="476" rx="20" fill="url(#hgrid)"/>
+  <rect width="1200" height="476" rx="20" fill="url(#hglowC)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="474.5" rx="19.5" fill="none" stroke="#2B3632" stroke-width="1.5"/>
+
+  <!-- Top eyebrow pill -->
+  <g transform="translate(448, 22)">
+    <rect width="304" height="28" rx="14" fill="#1C2923" stroke="#2D5240" stroke-width="1"/>
+    <circle cx="18" cy="14" r="4" fill="#4CC38A"/>
+    <text x="30" y="18.5" fill="#C7F0DA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.5">PASEO PLUGIN  ·  CHAT &amp; TERMINAL MUX</text>
+  </g>
+
+  <!-- LEFT: Live Multiplexer Panes -->
+  <g transform="translate(42, 74)" filter="url(#hsh)">
+    <rect width="414" height="298" rx="14" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <path d="M 0 14 Q 0 0 14 0 L 400 0 Q 414 0 414 14 L 414 34 L 0 34 Z" fill="#181B1A"/>
+    <line x1="0" y1="34" x2="414" y2="34" stroke="#2B3130" stroke-width="1"/>
+    <circle cx="18" cy="17" r="5" fill="#FF5F56" opacity="0.85"/>
+    <circle cx="34" cy="17" r="5" fill="#FFBD2E" opacity="0.85"/>
+    <circle cx="50" cy="17" r="5" fill="#27C93F" opacity="0.85"/>
+    <text x="72" y="21" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">herdr-core · Rex · tmux</text>
+    <rect x="330" y="8" width="70" height="18" rx="9" fill="#272A29"/>
+    <text x="365" y="20.5" text-anchor="middle" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">live panes</text>
+
+    <!-- Pane 1: Claude Code -->
+    <rect x="12" y="46" width="194" height="238" rx="9" fill="#131615" stroke="#2B3130" stroke-width="1"/>
+    <text x="22" y="65" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">▶</text>
+    <text x="36" y="65" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">claude</text>
+    <rect x="148" y="52" width="48" height="17" rx="8.5" fill="#1B3328"/>
+    <text x="172" y="63.5" text-anchor="middle" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="9.5">working</text>
+    <text x="22" y="92" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">&gt; fix auth middleware</text>
+    <text x="22" y="114" fill="#9DB4FF" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">● Read(src/auth/jwt.ts)</text>
+    <text x="22" y="132" fill="#9DB4FF" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">● Edit(src/auth/guard.ts)</text>
+    <text x="22" y="150" fill="#6CB17B" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">✓ 42 tests passed</text>
+    <line x1="22" y1="168" x2="194" y2="168" stroke="#2B3130" stroke-width="1"/>
+    <text x="22" y="188" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">JSONL transcript live</text>
+    <rect x="22" y="202" width="140" height="7" rx="3.5" fill="#272A29"/>
+    <rect x="22" y="218" width="96" height="7" rx="3.5" fill="#272A29"/>
+    <rect x="22" y="250" width="174" height="22" rx="6" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="30" y="264.5" fill="#6E7472" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">&gt; Type in terminal or...</text>
+
+    <!-- Pane 2: Codex approval -->
+    <rect x="216" y="46" width="186" height="114" rx="9" fill="#131615" stroke="#5E4A2E" stroke-width="1"/>
+    <text x="226" y="65" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800">!</text>
+    <text x="238" y="65" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">codex</text>
+    <rect x="330" y="52" width="62" height="17" rx="8.5" fill="#2D251B"/>
+    <text x="361" y="63.5" text-anchor="middle" fill="#D4A36A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="9">blocked</text>
+    <text x="226" y="90" fill="#FAFAFA" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">Run shell command?</text>
+    <text x="226" y="108" fill="#D4A36A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="9.5">$ npm run test:smoke</text>
+    <rect x="226" y="122" width="166" height="24" rx="5" fill="#2D251B" stroke="#6B5434" stroke-width="0.9"/>
+    <text x="234" y="137.5" fill="#D4A36A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="9.5">&gt; 1. Yes (once)   2. No</text>
+
+    <!-- Pane 3: Pi / Shell -->
+    <rect x="216" y="170" width="186" height="114" rx="9" fill="#131615" stroke="#2B3130" stroke-width="1"/>
+    <text x="226" y="189" fill="#6CB17B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">✓</text>
+    <text x="240" y="189" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">pi · agy · zsh</text>
+    <rect x="352" y="176" width="40" height="17" rx="8.5" fill="#272A29"/>
+    <text x="372" y="187.5" text-anchor="middle" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="9.5">idle</text>
+    <text x="226" y="214" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">pane %12 · ~/api</text>
+    <circle cx="231" cy="231" r="4" fill="#6CB17B"/>
+    <text x="242" y="235" fill="#6CB17B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">Finished (unseen)</text>
+    <text x="226" y="260" fill="#6E7472" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">$ npm run dev  (shell)</text>
+  </g>
+
+  <!-- CONNECTOR WIRES -->
+  <path d="M 456 164 C 492 164, 496 204, 536 204" fill="none" stroke="url(#wireL)" stroke-width="2.2" stroke-dasharray="5 4"/>
+  <path d="M 456 222 L 536 222" fill="none" stroke="url(#wireL)" stroke-width="2.5"/>
+  <path d="M 456 280 C 492 280, 496 240, 536 240" fill="none" stroke="url(#wireL)" stroke-width="2.2" stroke-dasharray="5 4"/>
+  <path d="M 664 204 C 704 204, 708 164, 744 164" fill="none" stroke="url(#wireR)" stroke-width="2.2" stroke-dasharray="5 4"/>
+  <path d="M 664 222 L 744 222" fill="none" stroke="url(#wireR)" stroke-width="2.5"/>
+  <path d="M 664 240 C 704 240, 708 280, 744 280" fill="none" stroke="url(#wireR)" stroke-width="2.2" stroke-dasharray="5 4"/>
+
+  <!-- CENTER: Mux Hub -->
+  <g transform="translate(536, 150)" filter="url(#hsh)">
+    <rect x="-8" y="-8" width="144" height="144" rx="34" fill="#20744A" fill-opacity="0.14" stroke="#4CC38A" stroke-opacity="0.35" stroke-width="1.2"/>
+    <rect width="128" height="128" rx="28" fill="url(#iconBg)" stroke="#4F5E94" stroke-width="1.5"/>
+    <rect x="20" y="24" width="41.5" height="80" rx="7" fill="url(#iconPane)"/>
+    <rect x="66.5" y="24" width="41.5" height="37.5" rx="7" fill="url(#iconPane)"/>
+    <rect x="66.5" y="66.5" width="41.5" height="37.5" rx="7" fill="url(#iconPane)"/>
+    <circle cx="28.5" cy="32.5" r="3.4" fill="#4ADE80"/>
+    <circle cx="75" cy="32.5" r="3.4" fill="#FBBF24"/>
+    <circle cx="75" cy="75" r="3.4" fill="#60A5FA"/>
+    <path d="M 29 55.5 L 39 64 L 29 72.5" fill="none" stroke="#9DB4FF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="42.5" y="70" width="11.5" height="5" rx="2.5" fill="#9DB4FF"/>
+    <rect x="73.5" y="43" width="28" height="4" rx="2" fill="#6474A8"/>
+    <rect x="73.5" y="50.5" width="18" height="4" rx="2" fill="#6474A8"/>
+    <rect x="73.5" y="85.5" width="25" height="4" rx="2" fill="#6474A8"/>
+    <rect x="73.5" y="93" width="15" height="4" rx="2" fill="#6474A8"/>
+  </g>
+  <text x="600" y="313" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.3">paseo-mux</text>
+  <text x="600" y="333" text-anchor="middle" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Same process · Chat &amp; Terminal</text>
+  <rect x="512" y="346" width="176" height="24" rx="12" fill="#1B3328" stroke="#2F664B" stroke-width="1"/>
+  <text x="600" y="361.5" text-anchor="middle" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">Chat ⇄ Live Terminal</text>
+
+  <!-- RIGHT: Paseo Desktop & Phone (Chat + Terminal tabs!) -->
+  <g transform="translate(744, 74)" filter="url(#hsh)">
+    <rect width="414" height="298" rx="14" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <!-- Tab header showing BOTH Chat and Terminal -->
+    <path d="M 0 14 Q 0 0 14 0 L 400 0 Q 414 0 414 14 L 414 42 L 0 42 Z" fill="#181B1A"/>
+    <line x1="0" y1="42" x2="414" y2="42" stroke="#2B3130" stroke-width="1"/>
+    <text x="16" y="26" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Paseo</text>
+    <!-- Active Chat tab pill -->
+    <rect x="68" y="10" width="108" height="22" rx="11" fill="#1B3328" stroke="#2F664B" stroke-width="1"/>
+    <circle cx="80" cy="21" r="3.5" fill="#4CC38A"/>
+    <text x="90" y="24.5" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">Agent Chat</text>
+    <!-- Terminal tab pill -->
+    <rect x="184" y="10" width="96" height="22" rx="11" fill="#272A29" stroke="#38403E" stroke-width="1"/>
+    <text x="232" y="24.5" text-anchor="middle" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">&gt;_ Terminal</text>
+    <text x="398" y="25" text-anchor="end" fill="#6E7472" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Mac &amp; Phone</text>
+
+    <!-- User prompt bubble -->
+    <rect x="116" y="54" width="280" height="34" rx="11" fill="#272A29" stroke="#38403E" stroke-width="1"/>
+    <text x="132" y="75" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Run the smoke suite and fix any flaky check</text>
+
+    <!-- Tool call row -->
+    <rect x="18" y="99" width="378" height="30" rx="8" fill="#181B1A" stroke="#2B3130" stroke-width="1"/>
+    <circle cx="32" cy="114" r="4" fill="#6CB17B"/>
+    <text x="44" y="118" fill="#FAFAFA" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">Edit plugin/server/prompt.ts</text>
+    <text x="384" y="118" text-anchor="end" fill="#6CB17B" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">+18 -4</text>
+
+    <!-- Native Approval Card -->
+    <rect x="18" y="140" width="378" height="94" rx="10" fill="#2D251B" stroke="#6B5434" stroke-width="1.2"/>
+    <rect x="18" y="140" width="3.5" height="94" rx="1.5" fill="#D4A36A"/>
+    <text x="32" y="162" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Terminal approval requested</text>
+    <text x="384" y="162" text-anchor="end" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">once only</text>
+    <text x="32" y="185" fill="#FAFAFA" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">npm run test:tmux-smoke</text>
+    <!-- Full-pill Paseo buttons -->
+    <rect x="32" y="198" width="84" height="25" rx="12.5" fill="#20744A"/>
+    <text x="74" y="214.5" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Allow</text>
+    <rect x="124" y="198" width="76" height="25" rx="12.5" fill="#272A29" stroke="#38403E" stroke-width="1"/>
+    <text x="162" y="214.5" text-anchor="middle" fill="#E08B82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Deny</text>
+    <text x="384" y="214.5" text-anchor="end" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">Screen re-verified</text>
+
+    <!-- Composer bar -->
+    <rect x="18" y="246" width="378" height="36" rx="11" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <rect x="26" y="253" width="44" height="22" rx="11" fill="#1B3328"/>
+    <text x="48" y="267.5" text-anchor="middle" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">Mux</text>
+    <text x="82" y="268" fill="#6E7472" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Message, image, or mid-turn steer...</text>
+    <rect x="344" y="253" width="44" height="22" rx="11" fill="#20744A"/>
+    <text x="366" y="267.5" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">Send</text>
+  </g>
+
+  <!-- Bottom 3-pillar highlight bar -->
+  <g transform="translate(42, 396)">
+    <!-- Pillar 1: Backends -->
+    <rect width="356" height="58" rx="12" fill="#1E2120" stroke="#2C3834" stroke-width="1.1"/>
+    <rect x="14" y="13" width="84" height="19" rx="9.5" fill="#1B3328"/>
+    <text x="56" y="26" text-anchor="middle" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.4">BACKENDS</text>
+    <text x="108" y="26.5" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Auto-dedup · Multi-host</text>
+    <text x="14" y="47" fill="#FAFAFA" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">tmux  ·  herdr-core  ·  Rex</text>
+
+    <!-- Pillar 2: Agents -->
+    <rect x="372" width="400" height="58" rx="12" fill="#1E2120" stroke="#2C3834" stroke-width="1.1"/>
+    <rect x="386" y="13" width="72" height="19" rx="9.5" fill="#272A29" stroke="#38403E" stroke-width="0.8"/>
+    <text x="422" y="26" text-anchor="middle" fill="#7AA2F7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.4">AGENTS</text>
+    <text x="468" y="26.5" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Transcripts, tools &amp; approvals</text>
+    <text x="386" y="47" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Claude Code · Codex · Antigravity · Pi · +More</text>
+
+    <!-- Pillar 3: Dual Mode -->
+    <rect x="788" width="328" height="58" rx="12" fill="#1B3328" stroke="#2F664B" stroke-width="1.2"/>
+    <rect x="802" y="13" width="94" height="19" rx="9.5" fill="#20744A"/>
+    <text x="849" y="26" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.4">DUAL MODE</text>
+    <text x="906" y="26.5" fill="#C7F0DA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Switch anytime</text>
+    <text x="802" y="47" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Full Agent Chat  +  Live Terminal</text>
+  </g>
+</svg>

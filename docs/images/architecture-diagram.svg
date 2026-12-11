@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470">
+  <defs>
+    <linearGradient id="abg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111413"/>
+      <stop offset="100%" stop-color="#171C1A"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="470" rx="20" fill="url(#abg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="468.5" rx="19.5" fill="none" stroke="#2B3130" stroke-width="1.5"/>
+
+  <text x="36" y="34" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.9">ARCHITECTURE OVERVIEW</text>
+  <rect x="846" y="16" width="318" height="24" rx="12" fill="#1B3328" stroke="#2F664B" stroke-width="1"/>
+  <text x="1005" y="31.5" text-anchor="middle" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Local-only · Zero background vendor API calls</text>
+
+  <!-- LAYER 1: Paseo Client Bundle -->
+  <g transform="translate(36, 54)">
+    <rect width="1128" height="82" rx="13" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <text x="20" y="26" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.6">PASEO CLIENT (DESKTOP &amp; PHONE)  ·  index.client.tsx</text>
+
+    <rect x="20" y="38" width="206" height="32" rx="8" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="123" y="58" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Mux Overview &amp; Filters</text>
+
+    <rect x="240" y="38" width="214" height="32" rx="8" fill="#1B3328" stroke="#2F664B" stroke-width="1"/>
+    <text x="347" y="58" text-anchor="middle" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Agent Chats &amp; Steer</text>
+
+    <rect x="468" y="38" width="200" height="32" rx="8" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="568" y="58" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Live Terminal Attach</text>
+
+    <rect x="682" y="38" width="210" height="32" rx="8" fill="#2D251B" stroke="#6B5434" stroke-width="1"/>
+    <text x="787" y="58" text-anchor="middle" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">[Allow] / [Deny] Cards</text>
+
+    <rect x="906" y="38" width="202" height="32" rx="8" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="1007" y="58" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Cross-Host &amp; Quota UI</text>
+  </g>
+
+  <line x1="600" y1="136" x2="600" y2="164" stroke="#4CC38A" stroke-width="2"/>
+  <polygon points="595,160 600,168 605,160" fill="#4CC38A"/>
+  <text x="614" y="155" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">Paseo Plugin API · mux.* RPCs · session.*</text>
+
+  <!-- LAYER 2: paseo-mux Server Core -->
+  <g transform="translate(36, 168)">
+    <rect width="1128" height="122" rx="13" fill="#1E2120" stroke="#315946" stroke-width="1.3"/>
+    <text x="20" y="25" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.6">PASEO-MUX SERVER CORE  ·  index.server.ts</text>
+
+    <rect x="20" y="37" width="374" height="70" rx="9" fill="#181B1A" stroke="#2B3130" stroke-width="1"/>
+    <text x="34" y="56" fill="#7AA2F7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Harness Adapters (server/harness/)</text>
+    <text x="34" y="76" fill="#FAFAFA" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">mux-claude · mux-codex · mux-agy</text>
+    <text x="34" y="94" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">mux-pi (companion) · mux-generic</text>
+
+    <rect x="408" y="37" width="356" height="70" rx="9" fill="#181B1A" stroke="#2B3130" stroke-width="1"/>
+    <text x="422" y="56" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Neutral Session Core (server/*.ts)</text>
+    <text x="422" y="76" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Binding Validation · TurnTracker · Prompt Guards</text>
+    <text x="422" y="94" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">TUI Approval Parser · Idempotency · Unseen Sync</text>
+
+    <rect x="778" y="37" width="330" height="70" rx="9" fill="#181B1A" stroke="#2B3130" stroke-width="1"/>
+    <text x="792" y="56" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Composite PaneBackend</text>
+    <text x="792" y="76" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Auto-discovery + single-flight snapshot cache</text>
+    <text x="792" y="94" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">Dedup priority: herdr-core &gt; Rex &gt; tmux</text>
+  </g>
+
+  <!-- Vertical connectors 2->3 -->
+  <line x1="172" y1="290" x2="172" y2="324" stroke="#4CC38A" stroke-width="1.8"/>
+  <polygon points="167,320 172,328 177,320" fill="#4CC38A"/>
+  <line x1="456" y1="290" x2="456" y2="324" stroke="#4CC38A" stroke-width="1.8"/>
+  <polygon points="451,320 456,328 461,320" fill="#4CC38A"/>
+  <line x1="740" y1="290" x2="740" y2="324" stroke="#4CC38A" stroke-width="1.8"/>
+  <polygon points="735,320 740,328 745,320" fill="#4CC38A"/>
+  <line x1="1026" y1="290" x2="1026" y2="324" stroke="#6CB17B" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <polygon points="1021,320 1026,328 1031,320" fill="#6CB17B"/>
+
+  <!-- LAYER 3 -->
+  <g transform="translate(36, 328)">
+    <rect width="272" height="106" rx="12" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <circle cx="20" cy="24" r="4.5" fill="#4CC38A"/>
+    <text x="32" y="28" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">herdr-core</text>
+    <rect x="206" y="13" width="50" height="19" rx="9.5" fill="#1B3328"/>
+    <text x="231" y="26" text-anchor="middle" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">hc:…</text>
+    <text x="16" y="54" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">JSON-RPC 2.0 over Unix socket</text>
+    <text x="16" y="74" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Local &amp; remote host panes</text>
+    <text x="16" y="92" fill="#6E7472" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">Atomic terminal.send</text>
+
+    <rect x="286" width="272" height="106" rx="12" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <circle cx="306" cy="24" r="4.5" fill="#7AA2F7"/>
+    <text x="318" y="28" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Rex</text>
+    <rect x="486" y="13" width="56" height="19" rx="9.5" fill="#272A29"/>
+    <text x="514" y="26" text-anchor="middle" fill="#7AA2F7" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">rex:…</text>
+    <text x="302" y="54" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">CLI + NDJSON event stream</text>
+    <text x="302" y="74" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Connect-only (--autostart=false)</text>
+    <text x="302" y="92" fill="#6E7472" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">ANSI VT draft inspection</text>
+
+    <rect x="572" width="272" height="106" rx="12" fill="#1E2120" stroke="#38403E" stroke-width="1.2"/>
+    <circle cx="592" cy="24" r="4.5" fill="#D4A36A"/>
+    <text x="604" y="28" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">tmux</text>
+    <rect x="764" y="13" width="64" height="19" rx="9.5" fill="#272A29"/>
+    <text x="796" y="26" text-anchor="middle" fill="#D4A36A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">tmux:…</text>
+    <text x="588" y="54" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">tmux CLI + shared /proc scan</text>
+    <text x="588" y="74" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Paste → verify → guarded Enter</text>
+    <text x="588" y="92" fill="#6E7472" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">Optional exact-binding hooks</text>
+
+    <rect x="858" width="270" height="106" rx="12" fill="#1B3328" stroke="#2F664B" stroke-width="1.2"/>
+    <circle cx="878" cy="24" r="4.5" fill="#6CB17B"/>
+    <text x="890" y="28" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Transcripts &amp; Pi</text>
+    <text x="874" y="54" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Torn-line-safe JSONL tailing</text>
+    <text x="874" y="74" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">~/.claude · ~/.codex · ~/.pi · agy</text>
+    <text x="874" y="92" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">pi-input-&lt;pid&gt;/sock companion</text>
+  </g>
+</svg>
