@@ -632,12 +632,17 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
       if (bangRes.type === "rejected") expect(bangRes.message).toContain('starts with "!"');
       expect(bangCalls).toEqual(["pane.read"]);
 
-      // /command -> allowed, falls through to agent.prompt
+      // /command -> allowed, falls through to agent.prompt (tmux still runs live occupant check first)
+      const isTmux = paneId.startsWith("tmux:");
       const cmdCalls: string[] = [];
       const cmdRes = await claudeAdapter.submitPrompt(target, "/compact", {
         signal: new AbortController().signal,
         request: mockBackendRequest(async (method) => {
           cmdCalls.push(method);
+          if (isTmux) {
+            const occupant = occupantReply(method);
+            if (occupant !== undefined) return occupant;
+          }
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
           if (method === "agent.prompt") {
             return {
@@ -659,12 +664,18 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
         }),
       });
       expect(cmdRes).toEqual({ type: "accepted" });
-      expect(cmdCalls).toEqual(["pane.read", "agent.prompt"]);
+      expect(cmdCalls).toEqual(
+        isTmux ? ["pane.read", "agent.get", "pane.process_info", "agent.prompt"] : ["pane.read", "agent.prompt"],
+      );
 
       // Email -> allowed
       const emailRes = await claudeAdapter.submitPrompt(target, "contact dev@example.com", {
         signal: new AbortController().signal,
         request: mockBackendRequest(async (method) => {
+          if (isTmux) {
+            const occupant = occupantReply(method);
+            if (occupant !== undefined) return occupant;
+          }
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
           return {
             type: "agent_prompted",
@@ -1355,6 +1366,7 @@ describe("regression tests for review P1/P2 fixes", () => {
             },
           };
         }
+        if (method === "agent.get") return { type: "agent_info", agent };
         if (method === "pane.read") {
           return { type: "pane_read", read: { pane_id: "tmux:%7", text: unrecognisedScreen } };
         }
@@ -1402,6 +1414,11 @@ describe("regression tests for review P1/P2 fixes", () => {
         },
       });
       expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
+      const fallbackPromptIdx = calls.findIndex((c) => c.method === "agent.prompt");
+      expect(calls.slice(fallbackPromptIdx - 2, fallbackPromptIdx).map((c) => c.method)).toEqual([
+        "agent.get",
+        "pane.process_info",
+      ]);
       expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
         { method: "agent.prompt", params: { target: "tmux:%7", text: "describe this screenshot" } },
       ]);
@@ -1462,13 +1479,15 @@ describe("regression tests for review P1/P2 fixes", () => {
     expect(mentionRes.type).toBe("rejected");
     if (mentionRes.type === "rejected") expect(mentionRes.message).toContain("@foo");
 
-    // 3. Clean steer text uses agent.prompt({ allowWorking: true }), never pane.send_text / pane.guarded_send_keys.
+    // 3. Clean steer text re-verifies occupant and uses agent.prompt({ allowWorking: true }), never pane.send_text / pane.guarded_send_keys.
     const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
     const okRes = await claudeAdapter.submitPrompt(target, "focus on unit tests", {
       delivery: "steer",
       signal: new AbortController().signal,
       request: mockBackendRequest(async (method, params) => {
         calls.push({ method, params });
+        const occupant = occupantReply(method, { agent: { agent_status: "working" } });
+        if (occupant !== undefined) return occupant;
         if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
         if (method === "agent.prompt") {
           return {
@@ -1493,6 +1512,8 @@ describe("regression tests for review P1/P2 fixes", () => {
     expect(okRes).toEqual({ type: "accepted" });
     expect(calls).toEqual([
       { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: false } },
+      { method: "agent.get", params: { target: "tmux:%1" } },
+      { method: "pane.process_info", params: { pane_id: "tmux:%1" } },
       { method: "agent.prompt", params: { target: "tmux:%1", text: "focus on unit tests", allowWorking: true } },
     ]);
   });
@@ -1683,6 +1704,273 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
   });
 });
 
+describe("tmux fallback path (steer & unrecognised box): live occupant check before agent.prompt (#86)", () => {
+  const UNRECOGNISED_SCREEN = "custom wrapper screen without recognisable box chrome";
+  const FALLBACK_MODES = [
+    {
+      label: "tmux steer",
+      delivery: "steer" as const,
+      preScreen: CLAUDE_EMPTY_SCREEN,
+      baseAgent: { agent_status: "working" as const },
+    },
+    {
+      label: "tmux unrecognised-box fallback",
+      delivery: undefined,
+      preScreen: UNRECOGNISED_SCREEN,
+      baseAgent: { agent_status: "idle" as const },
+    },
+  ] as const;
+
+  for (const mode of FALLBACK_MODES) {
+    describe(mode.label, () => {
+      const failureCases: Array<[string, { agent?: Partial<AgentInfo>; pid?: number }, string]> = [
+        ["the foreground process changed", { pid: 9999 }, "The foreground process in the terminal changed"],
+        ["the agent is blocked on approval", { agent: { agent_status: "blocked" } }, "Claude Code is waiting for approval in the terminal"],
+        ["the agent is still launching", { agent: { launch_pending: true } }, "Claude Code is not ready for input yet"],
+        ["no agent is detected", { agent: { agent: null } }, "Claude Code is not ready for input yet"],
+        ["another agent kind took over", { agent: { agent: "codex" } }, "The terminal no longer runs Claude Code"],
+      ];
+      it.each(failureCases)("rejects without calling agent.prompt when %s", async (_reason, overrides, expectedMessage) => {
+        const calls: string[] = [];
+        const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
+          ...(mode.delivery ? { delivery: mode.delivery } : {}),
+          signal: new AbortController().signal,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method) => {
+            calls.push(method);
+            const occupant = occupantReply(method, {
+              ...overrides,
+              agent: { ...mode.baseAgent, ...overrides.agent },
+            });
+            if (occupant !== undefined) return occupant;
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: mode.preScreen } };
+            throw new Error(`must not write: ${method}`);
+          }),
+        });
+
+        expect(result).toEqual({ type: "rejected", message: `${expectedMessage}; input was not sent` });
+        expect(calls).not.toContain("agent.prompt");
+        expect(calls).not.toContain("pane.send_text");
+        expect(calls).not.toContain("pane.guarded_send_keys");
+      });
+
+      it.each([
+        [
+          "agent.get fails",
+          (method: string): unknown => {
+            if (method === "agent.get") throw new BackendError("agent_not_found", "tmux agent not found: tmux:%1");
+            return occupantReply(method, { agent: mode.baseAgent });
+          },
+          "Could not verify Claude Code in the terminal before writing: tmux agent not found: tmux:%1; input was not sent",
+        ],
+        [
+          "agent.get replies unexpectedly",
+          (method: string): unknown => (method === "agent.get" ? { type: "ok" } : occupantReply(method, { agent: mode.baseAgent })),
+          "Could not verify Claude Code in the terminal before writing: unexpected agent.get reply; input was not sent",
+        ],
+        [
+          "pane.process_info fails",
+          (method: string): unknown => {
+            if (method === "pane.process_info") throw new Error("ps failed");
+            return occupantReply(method, { agent: mode.baseAgent });
+          },
+          "Could not verify the terminal process before writing: ps failed; input was not sent",
+        ],
+        [
+          "pane.process_info replies unexpectedly",
+          (method: string): unknown => (method === "pane.process_info" ? { type: "ok" } : occupantReply(method, { agent: mode.baseAgent })),
+          "Could not verify the terminal process before writing: unexpected pane.process_info reply; input was not sent",
+        ],
+      ] as const)("rejects without writing when %s", async (_reason, occupant, expectedMessage) => {
+        const calls: string[] = [];
+        const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
+          ...(mode.delivery ? { delivery: mode.delivery } : {}),
+          signal: new AbortController().signal,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method) => {
+            calls.push(method);
+            const reply = occupant(method);
+            if (reply !== undefined) return reply;
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: mode.preScreen } };
+            throw new Error(`must not write: ${method}`);
+          }),
+        });
+
+        expect(result).toEqual({ type: "rejected", message: expectedMessage });
+        expect(calls).not.toContain("agent.prompt");
+        expect(calls).not.toContain("pane.send_text");
+      });
+
+      it("returns written_not_submitted (never rejected) without calling agent.prompt when check fails after images were pasted", async () => {
+        const prefix = mode.delivery === "steer" ? [] : ["pane.read"];
+        const cases: Array<[{ agent?: Partial<AgentInfo>; pid?: number }, string, string[]]> = [
+          [
+            { pid: 9999 },
+            "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+            [...prefix, "agent.get", "pane.process_info"],
+          ],
+          [
+            { agent: { agent_status: "blocked" } },
+            "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: Claude Code is waiting for approval in the terminal. Submit or clear it in the terminal.",
+            [...prefix, "agent.get"],
+          ],
+          [
+            { agent: { launch_pending: true } },
+            "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: Claude Code is not ready for input yet. Submit or clear it in the terminal.",
+            [...prefix, "agent.get"],
+          ],
+          [
+            { agent: { agent: "codex" } },
+            "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+            [...prefix, "agent.get"],
+          ],
+        ];
+
+        for (const [overrides, expectedMessage, expectedCalls] of cases) {
+          const calls: string[] = [];
+          const result = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
+            ...(mode.delivery ? { delivery: mode.delivery } : {}),
+            signal: new AbortController().signal,
+            promptSettleMs: 0,
+            hasPastedAttachments: true,
+            expectedAttachmentPaths: ["/tmp/img.png"],
+            request: mockBackendRequest(async (method) => {
+              calls.push(method);
+              const occupant = occupantReply(method, {
+                ...overrides,
+                agent: { ...mode.baseAgent, ...overrides.agent },
+              });
+              if (occupant !== undefined) return occupant;
+              if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: mode.preScreen } };
+              throw new Error(`must not write: ${method}`);
+            }),
+          });
+
+          expect(result).toEqual({ type: "written_not_submitted", message: expectedMessage });
+          expect(calls).toEqual(expectedCalls);
+        }
+      });
+
+      it("stops without calling agent.prompt when delivery is aborted during the occupant check", async () => {
+        for (const hasPastedAttachments of [false, true]) {
+          const ctrl = new AbortController();
+          const calls: string[] = [];
+          const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
+            ...(mode.delivery ? { delivery: mode.delivery } : {}),
+            signal: ctrl.signal,
+            promptSettleMs: 0,
+            hasPastedAttachments,
+            request: mockBackendRequest(async (method) => {
+              calls.push(method);
+              if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: mode.preScreen } };
+              if (method === "agent.get") {
+                ctrl.abort();
+                throw new BackendError("aborted", "request aborted");
+              }
+              throw new Error(`must not write: ${method}`);
+            }),
+          });
+
+          if (hasPastedAttachments) {
+            expect(result).toEqual({
+              type: "written_not_submitted",
+              message:
+                "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: delivery aborted. Submit or clear it in the terminal.",
+            });
+          } else {
+            expect(result).toEqual({
+              type: "rejected",
+              message: "Prompt delivery was aborted before input was sent",
+            });
+          }
+          expect(calls).not.toContain("agent.prompt");
+        }
+      });
+    });
+  }
+
+  it("checks the adapter's own native kind on tmux fallback (Codex refuses Claude occupant, accepts matching Codex)", async () => {
+    const rejectCalls: string[] = [];
+    const rejected = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), "focus on lint", {
+      delivery: "steer",
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method) => {
+        rejectCalls.push(method);
+        const occupant = occupantReply(method, { agent: { agent: "claude", agent_status: "working" } });
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CODEX_EMPTY_SCREEN } };
+        throw new Error(`must not write: ${method}`);
+      }),
+    });
+    expect(rejected).toEqual({ type: "rejected", message: "The terminal no longer runs Codex; input was not sent" });
+    expect(rejectCalls).toEqual(["pane.read", "agent.get"]);
+
+    const okCalls: string[] = [];
+    const accepted = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), "focus on lint", {
+      delivery: "steer",
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method) => {
+        okCalls.push(method);
+        const occupant = occupantReply(method, { agent: { agent: "codex", agent_status: "working" } });
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CODEX_EMPTY_SCREEN } };
+        if (method === "agent.prompt") {
+          return {
+            type: "agent_prompted",
+            agent: makeAgent({
+              pane_id: "tmux:%1",
+              terminal_id: "tmux:%1",
+              agent: "codex",
+              agent_status: "working",
+              agent_session: {
+                source: "herdr:codex",
+                agent: "codex",
+                kind: "id",
+                value: "12345678-1234-1234-1234-1234567890ab",
+              },
+            }),
+          };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(accepted).toEqual({ type: "accepted" });
+    expect(okCalls).toEqual(["pane.read", "agent.get", "pane.process_info", "agent.prompt"]);
+  });
+
+  it("does not run tmux occupant checks on non-tmux steer (herdr-core)", async () => {
+    const calls: string[] = [];
+    const result = await claudeAdapter.submitPrompt(makeTarget({ paneId: "hc:t1", terminalId: "hc:t1" }), "focus on tests", {
+      delivery: "steer",
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: CLAUDE_EMPTY_SCREEN } };
+        if (method === "agent.prompt") {
+          return {
+            type: "agent_prompted",
+            agent: makeAgent({
+              pane_id: "hc:t1",
+              terminal_id: "hc:t1",
+              agent: "claude",
+              agent_status: "working",
+              agent_session: {
+                source: "herdr:claude",
+                agent: "claude",
+                kind: "id",
+                value: "12345678-1234-1234-1234-1234567890ab",
+              },
+            }),
+          };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(result).toEqual({ type: "accepted" });
+    expect(calls).toEqual(["pane.read", "agent.prompt"]);
+  });
+});
+
 describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () => {
   const UNRECOGNISED_AFTER_PASTE =
     "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear it in the terminal.";
@@ -1778,7 +2066,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
   });
 
   it("wraps a fallback agent.prompt rejection as written_not_submitted after images were pasted (tmux steer and unrecognised box)", async () => {
-    // tmux steer never runs the split path: it delegates to agent.prompt({ allowWorking: true }).
+    // tmux steer never runs the split path: it runs the live occupant check, then delegates to agent.prompt({ allowWorking: true }).
     const steerCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
     const steerRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       delivery: "steer",
@@ -1787,6 +2075,8 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       expectedAttachmentPaths: ["/tmp/img.png"],
       request: mockBackendRequest(async (method, params) => {
         steerCalls.push({ method, params });
+        const occupant = occupantReply(method, { agent: { agent_status: "working" } });
+        if (occupant !== undefined) return occupant;
         if (method === "agent.prompt") throw new BackendError("agent_blocked", "agent tmux:%1 is blocked");
         throw new Error(`unexpected call: ${method}`);
       }),
@@ -1797,10 +2087,12 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
         "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: agent tmux:%1 is blocked. Submit or clear it in the terminal.",
     });
     expect(steerCalls).toEqual([
+      { method: "agent.get", params: { target: "tmux:%1" } },
+      { method: "pane.process_info", params: { pane_id: "tmux:%1" } },
       { method: "agent.prompt", params: { target: "tmux:%1", text: "describe image", allowWorking: true } },
     ]);
 
-    // tmux auto with an unrecognised input box falls back to agent.prompt as well.
+    // tmux auto with an unrecognised input box runs the live occupant check, then falls back to agent.prompt as well.
     const unknownCalls: string[] = [];
     const unknownRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       signal: new AbortController().signal,
@@ -1809,6 +2101,8 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       expectedAttachmentPaths: ["/tmp/img.png"],
       request: mockBackendRequest(async (method) => {
         unknownCalls.push(method);
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
         if (method === "pane.read") {
           return { type: "pane_read", read: { pane_id: "tmux:%1", text: "custom wrapper screen without recognisable box chrome" } };
         }
@@ -1818,7 +2112,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     });
     expect(unknownRes.type).toBe("written_not_submitted");
     if (unknownRes.type === "written_not_submitted") expect(unknownRes.message).toContain("agent tmux:%1 is blocked");
-    expect(unknownCalls).toEqual(["pane.read", "agent.prompt"]);
+    expect(unknownCalls).toEqual(["pane.read", "agent.get", "pane.process_info", "agent.prompt"]);
 
     // An uncertain fallback outcome is never downgraded, and without attachments a rejection stays a rejection.
     const uncertainRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
@@ -1826,6 +2120,8 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       signal: new AbortController().signal,
       hasPastedAttachments: true,
       request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method, { agent: { agent_status: "working" } });
+        if (occupant !== undefined) return occupant;
         if (method === "agent.prompt") throw new Error("socket closed mid-write");
         throw new Error(`unexpected call: ${method}`);
       }),
@@ -1836,6 +2132,8 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       delivery: "steer",
       signal: new AbortController().signal,
       request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method, { agent: { agent_status: "working" } });
+        if (occupant !== undefined) return occupant;
         if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
         if (method === "agent.prompt") throw new BackendError("agent_blocked", "agent tmux:%1 is blocked");
         throw new Error(`unexpected call: ${method}`);
