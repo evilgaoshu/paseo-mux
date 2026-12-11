@@ -508,11 +508,11 @@ describe("real captured TUI screen fixtures", () => {
       return fixture!;
     };
 
-    it("classifies real agy idle Auto-mode SGR 90 placeholder as empty with ANSI and unknown without ANSI", () => {
+    it("classifies real agy idle Auto-mode SGR 90 placeholder as empty both with and without ANSI", () => {
       const { screen } = findAgyAnsi("idle-ansi");
       expect(screen).toContain("\x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m");
       expect(parseInputBox("agy", screen)).toEqual({ kind: "empty" });
-      expect(parseInputBox("agy", stripAnsi(screen))).toEqual({ kind: "unknown", boxRecognised: true });
+      expect(parseInputBox("agy", stripAnsi(screen))).toEqual({ kind: "empty" });
     });
 
     it("classifies real agy empty idle composer as empty both with and without ANSI", () => {
