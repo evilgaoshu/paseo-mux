@@ -24,6 +24,7 @@ import { MuxHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } 
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
 import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -61,6 +62,8 @@ export interface ProviderHooks {
   openSessions?: OpenSessions;
   /** Shared finished-unseen state store (cleared on bind/create/prompt; updated on live turn events). */
   finishedUnseen?: FinishedUnseenStore;
+  /** Shared live pending-steer state store keyed by Paseo `agentId`. */
+  pendingSteers?: PendingSteerStore;
   /** The Paseo API handle captured from a lifecycle hook (null until one has fired). */
   getPaseo?: () => PaseoSessionApi | null;
   /**
@@ -199,6 +202,7 @@ export function createMuxProvider(
           compactTimeline,
           ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
           ...(hooks.finishedUnseen ? { finishedUnseen: hooks.finishedUnseen } : {}),
+          ...(hooks.pendingSteers ? { pendingSteers: hooks.pendingSteers } : {}),
           ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
           routesNewWork: (kind) => resolver.select(kind) === adapter,
           ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
@@ -566,6 +570,7 @@ export function createMuxProvider(
                   if (originRelease) {
                     claims.set(session, originRelease);
                     rememberConsumedOrigin(eligibleOrigin.agentId);
+                    hooks.pendingSteers?.clear(eligibleOrigin.agentId);
                     const reused = await resetInPane(config, eligibleOrigin, signal);
                     if (reused) {
                       if (!closed && !signal.aborted && reused.terminalId !== eligibleOrigin.terminalId) {

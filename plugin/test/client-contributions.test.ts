@@ -9,6 +9,7 @@ vi.mock("../client/overview", () => ({ MuxOverviewScreen: () => null }));
 vi.mock("../client/settings", () => ({ MuxSettings: () => null }));
 vi.mock("../client/sidebar", () => ({ MuxSidebarItem: () => null }));
 vi.mock("../client/chat-viewer", () => ({ MuxChatViewer: () => null }));
+vi.mock("../client/pending-steers-pill", () => ({ MuxPendingSteersPill: () => null }));
 vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
 vi.mock("../client/activity-group-row", () => ({ ActivityGroupRow: () => null }));
 vi.mock("../client/home", () => ({ registerMuxHome: () => () => {} }));
@@ -44,7 +45,10 @@ describe("client contributions", () => {
     const cleanup = contribute(client as never);
     expect(ids.length).toBeGreaterThan(0);
     expect(ids.filter((id) => !PASEO_ID.test(id))).toEqual([]);
-    expect(pillItems).toEqual([{ id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) }]);
+    expect(pillItems).toEqual([
+      { id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) },
+      { id: "mux-pending-steers", title: "Queued", Component: expect.any(Function) },
+    ]);
 
     const quotaCommand = commands.find((cmd) => cmd.id === "mux-refresh-agy-quota");
     expect(quotaCommand).toBeDefined();
