@@ -116,7 +116,7 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
@@ -129,6 +129,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   navigation: Navigation;
   onChanged(): void;
   onMore(item: FlatAgent): void;
+  onClosePane?(item: FlatAgent): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -264,6 +265,9 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
           styles={styles}
         />
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
+        {!compact && actions.closePane && onClosePane ? (
+          <IconButton glyph="×" label={`Close ${label}`} disabled={busy} onPress={() => onClosePane(item)} styles={styles} />
+        ) : null}
         <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>
       {linkError || terminal.error || importInstead.error ? (

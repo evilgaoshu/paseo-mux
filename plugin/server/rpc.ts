@@ -9,7 +9,7 @@ import { createActiveBackendResolver } from "./rpc-backend.js";
 import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
 import { registerDiagnosticsRpc, registerOverviewRpc, registerTargetRpc } from "./rpc-overview.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "./rpc-pane-seen.js";
-import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
+import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCloseRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
 import { createStatusProbes } from "./rpc-probes.js";
 import { registerCompanionRpc, registerQuotaRefreshRpcs } from "./rpc-quota.js";
 import { createReconnector, registerChatReadyRpc, registerChatReconnectRpc } from "./rpc-reconnect.js";
@@ -79,6 +79,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerChatReconnectRpc(server, ctx);
   registerWorkspaceCreateRpc(server, ctx);
   registerPaneCreateRpc(server, ctx);
+  registerPaneCloseRpc(server, ctx);
   registerCompanionRpc(server, ctx);
   registerQuotaRefreshRpcs(server, ctx);
 

@@ -273,7 +273,8 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     );
     const secondTabId = createdTab.tab.tab_id;
     const secondPaneId = createdTab.root_pane.pane_id;
-    expect(secondTabId).toBe("hc:tab:smoke:second");
+    expect(secondTabId).toMatch(/^hc:tab:smoke:tb[0-9a-f]{32}$/);
+    expect(secondTabId).not.toBe(createdWs.tab.tab_id);
     expect(secondPaneId).toMatch(/^hc:t\d+$/);
 
     const tabs = TabListResultSchema.parse(await client.listTabs());

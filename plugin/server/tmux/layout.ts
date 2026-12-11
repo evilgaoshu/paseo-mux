@@ -1,7 +1,7 @@
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { PaneListResult, TabCreatedResult, TabListResult, WorkspaceCreatedResult, WorkspaceListResult } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
-import { parseTmuxTabId, parseTmuxWorkspaceId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
+import { parseTmuxPaneId, parseTmuxTabId, parseTmuxWorkspaceId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import { isNoServerError, safeRawListSessions, safeRawListWindows, TMUX_FIELD_SEP, type TmuxExecFn } from "./exec.js";
 import type { TmuxSnapshotStore } from "./snapshot.js";
 
@@ -214,5 +214,18 @@ export class TmuxLayout {
   async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
     const { panes } = await this.snapshots.snapshotState(options);
     return { type: "pane_list", panes };
+  }
+
+  async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    const rawPaneId = parseTmuxPaneId(paneId);
+    if (!rawPaneId) throw new BackendError("invalid_params", `Invalid tmux pane_id: ${paneId}`);
+    try {
+      await this.execTmux(["kill-pane", "-t", rawPaneId], { signal: options.signal });
+      this.snapshots.invalidate();
+      return { type: "ok" };
+    } catch (error) {
+      if (isNoServerError(error)) throw new BackendError("not_found", `tmux pane not found: ${paneId}`);
+      throw error;
+    }
   }
 }
