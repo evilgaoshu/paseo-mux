@@ -1,13 +1,16 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   codexHome,
   codexSessionRoots,
+  extractCodexSessionIdFromRolloutFilename,
   findCodexRolloutFile,
   isSafeCodexSessionId,
   normalizeCodexPath,
+  parseLsofNameLines,
+  readCodexPidSessionId,
   resolveCodexSessionFile,
 } from "../server/harness/codex/paths.js";
 import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../server/harness/codex/adapter.js";
@@ -168,5 +171,234 @@ describe("codex paths", () => {
     } finally {
       reader.close();
     }
+  });
+
+  it("extracts validated session IDs from rollout filenames and rejects unsafe or malformed names", () => {
+    const uuid = "01a263bb-2910-72b1-8c8f-84cb38cfe055";
+    expect(extractCodexSessionIdFromRolloutFilename(`rollout-2026-12-11T07-25-33-${uuid}.jsonl`)).toBe(uuid);
+    expect(extractCodexSessionIdFromRolloutFilename(`rollout-2026-12-11T07-25-33.123Z-${uuid}.jsonl`)).toBe(uuid);
+    expect(extractCodexSessionIdFromRolloutFilename("rollout-2026-12-11T07-25-33-sess_alpha1.jsonl")).toBe("sess_alpha1");
+    expect(extractCodexSessionIdFromRolloutFilename(`${uuid}.jsonl`)).toBe(uuid);
+    expect(extractCodexSessionIdFromRolloutFilename(`rollout-custom-${uuid}.jsonl`)).toBe(uuid);
+
+    for (const bad of [
+      "rollout-2026-12-11T07-25-33--evil-flag.jsonl",
+      "rollout-2026-12-11T07-25-33-a..b.jsonl",
+      "rollout-2026-12-11T07-25-33-.jsonl",
+      "rollout-2026-12-11T07-25-33-abc.jsonl",
+      "rollout-default.jsonl",
+      "-evil-flag.jsonl",
+      "a..b.jsonl",
+      "abc.jsonl",
+      "not-a-rollout.txt",
+    ]) {
+      expect(extractCodexSessionIdFromRolloutFilename(bad)).toBeNull();
+    }
+  });
+
+  it("reads active codex session ID from /proc/<pid>/fd rollout and lock files while ignoring deleted/foreign/unsafe FDs", async () => {
+    const root = await makeTempDir();
+    const procRoot = join(root, "proc");
+    const codexDir = join(root, "codex-home");
+    const dayDir = join(codexDir, "sessions", "2026", "12", "11");
+    const archiveDir = join(codexDir, "archived_sessions");
+    const locksDir = join(codexDir, "thread-writer-locks");
+    await mkdir(dayDir, { recursive: true });
+    await mkdir(archiveDir, { recursive: true });
+    await mkdir(locksDir, { recursive: true });
+
+    const rolloutId = "01a263bb-2910-72b1-8c8f-84cb38cfe055";
+    const rolloutPath = join(dayDir, `rollout-2026-12-11T07-25-33-${rolloutId}.jsonl`);
+    await writeFile(rolloutPath, "{}\n", "utf8");
+
+    const fdDir = join(procRoot, "515001", "fd");
+    await mkdir(fdDir, { recursive: true });
+    // Ignored targets: tty, foreign dir, deleted target, unexpected nesting, unsafe IDs, non-jsonl/non-lock
+    await symlink("/dev/pts/3", join(fdDir, "0"));
+    await symlink(join(root, "other-codex", "sessions", "2026", "12", "11", `rollout-2026-12-11T07-25-33-11111111-1111-1111-1111-111111111111.jsonl`), join(fdDir, "10"));
+    await symlink(`${join(dayDir, "rollout-2026-12-11T07-25-33-22222222-2222-2222-2222-222222222222.jsonl")} (deleted)`, join(fdDir, "11"));
+    await symlink(`${join(locksDir, "33333333-3333-3333-3333-333333333333.lock")} (deleted)`, join(fdDir, "12"));
+    await symlink(join(codexDir, "sessions", "nested", "44444444-4444-4444-4444-444444444444.jsonl"), join(fdDir, "13"));
+    await symlink(join(locksDir, "nested", "55555555-5555-5555-5555-555555555555.lock"), join(fdDir, "14"));
+    await symlink(join(dayDir, "rollout-2026-12-11T07-25-33--evil-flag.jsonl"), join(fdDir, "15"));
+    await symlink(join(locksDir, "-evil-flag.lock"), join(fdDir, "16"));
+    await symlink(join(locksDir, "not-a-lock.txt"), join(fdDir, "17"));
+    await symlink(rolloutPath, join(fdDir, "20"));
+
+    const ctx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
+    expect(await readCodexPidSessionId(515001, ctx)).toBe(rolloutId);
+
+    // Lock-only FD resolves from thread-writer-locks/<id>.lock
+    const lockId = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const lockPath = join(locksDir, `${lockId}.lock`);
+    await writeFile(lockPath, "", "utf8");
+    const lockFdDir = join(procRoot, "515002", "fd");
+    await mkdir(lockFdDir, { recursive: true });
+    await symlink(lockPath, join(lockFdDir, "31"));
+    expect(await readCodexPidSessionId(515002, ctx)).toBe(lockId);
+
+    // Flat sessions/<id>.jsonl and archived_sessions/rollout-...-<id>.jsonl also resolve
+    const flatId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    const flatPath = join(codexDir, "sessions", `${flatId}.jsonl`);
+    await writeFile(flatPath, "{}\n", "utf8");
+    const flatFdDir = join(procRoot, "515003", "fd");
+    await mkdir(flatFdDir, { recursive: true });
+    await symlink(flatPath, join(flatFdDir, "32"));
+    expect(await readCodexPidSessionId(515003, ctx)).toBe(flatId);
+
+    const archivedId = "88888888-9999-4aaa-8bbb-cccccccccccc";
+    const archivedPath = join(archiveDir, `rollout-2026-12-10T12-00-00-${archivedId}.jsonl`);
+    await writeFile(archivedPath, "{}\n", "utf8");
+    const archFdDir = join(procRoot, "515004", "fd");
+    await mkdir(archFdDir, { recursive: true });
+    await symlink(archivedPath, join(archFdDir, "33"));
+    expect(await readCodexPidSessionId(515004, ctx)).toBe(archivedId);
+
+    // Invalid PIDs or missing /proc/<pid>/fd return null cleanly
+    expect(await readCodexPidSessionId(0, ctx)).toBeNull();
+    expect(await readCodexPidSessionId(-5, ctx)).toBeNull();
+    expect(await readCodexPidSessionId(1.5, ctx)).toBeNull();
+    expect(await readCodexPidSessionId(999999, ctx)).toBeNull();
+  });
+
+  it("matches default ~/.codex when CODEX_HOME differs and handles realpath-symlinked CODEX_HOME", async () => {
+    const root = await makeTempDir();
+    const procRoot = join(root, "proc-env");
+
+    // Daemon has CODEX_HOME pointing elsewhere, while live pane process uses default ~/.codex
+    const defaultDayDir = join(root, ".codex", "sessions", "2026", "12", "11");
+    await mkdir(defaultDayDir, { recursive: true });
+    const defaultId = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    const defaultRollout = join(defaultDayDir, `rollout-2026-12-11T08-00-00-${defaultId}.jsonl`);
+    await writeFile(defaultRollout, "{}\n", "utf8");
+
+    const fdDir1 = join(procRoot, "610001", "fd");
+    await mkdir(fdDir1, { recursive: true });
+    await symlink(defaultRollout, join(fdDir1, "19"));
+
+    expect(
+      await readCodexPidSessionId(610001, {
+        home: root,
+        env: { CODEX_HOME: join(root, "custom-codex") },
+        procRoot,
+      }),
+    ).toBe(defaultId);
+
+    // Symlinked CODEX_HOME (like macOS /var -> /private/var) where FD target uses the realpath
+    const realCodex = join(root, "real-codex");
+    const linkCodex = join(root, "link-codex");
+    await mkdir(join(realCodex, "thread-writer-locks"), { recursive: true });
+    await symlink(realCodex, linkCodex);
+
+    const realLockId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const realLockPath = join(realCodex, "thread-writer-locks", `${realLockId}.lock`);
+    await writeFile(realLockPath, "", "utf8");
+
+    expect(
+      await readCodexPidSessionId(610002, {
+        home: root,
+        env: { CODEX_HOME: linkCodex },
+        platform: "darwin",
+        listOpenFiles: async () => [realLockPath],
+      }),
+    ).toBe(realLockId);
+  });
+
+  it("tie-breaks multiple open codex candidates by rollout presence and newest rollout/lock mtime", async () => {
+    const root = await makeTempDir();
+    const procRoot = join(root, "proc-tie");
+    const codexDir = join(root, "codex-tie");
+    const dayDir = join(codexDir, "sessions", "2026", "12", "11");
+    const locksDir = join(codexDir, "thread-writer-locks");
+    await mkdir(dayDir, { recursive: true });
+    await mkdir(locksDir, { recursive: true });
+    const ctx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
+
+    // 1. Two open rollout FDs -> newest rollout mtime wins
+    const olderId = "11110000-1111-4111-8111-111111111111";
+    const newerId = "22220000-2222-4222-8222-222222222222";
+    const olderRollout = join(dayDir, `rollout-2026-12-11T01-00-00-${olderId}.jsonl`);
+    const newerRollout = join(dayDir, `rollout-2026-12-11T02-00-00-${newerId}.jsonl`);
+    await writeFile(olderRollout, "{}\n", "utf8");
+    await writeFile(newerRollout, "{}\n", "utf8");
+    await utimes(olderRollout, new Date("2026-12-11T01:00:00Z"), new Date("2026-12-11T01:00:00Z"));
+    await utimes(newerRollout, new Date("2026-12-11T02:00:00Z"), new Date("2026-12-11T02:00:00Z"));
+
+    const fdDir1 = join(procRoot, "710001", "fd");
+    await mkdir(fdDir1, { recursive: true });
+    await symlink(olderRollout, join(fdDir1, "40"));
+    await symlink(newerRollout, join(fdDir1, "41"));
+    expect(await readCodexPidSessionId(710001, ctx)).toBe(newerId);
+
+    // 2. Rollout-backed candidate beats a lock-only candidate (no rollout on disk) even if lock mtime is newer
+    const lockOnlyId = "33330000-3333-4333-8333-333333333333";
+    const newerLockOnly = join(locksDir, `${lockOnlyId}.lock`);
+    await writeFile(newerLockOnly, "", "utf8");
+    await utimes(newerLockOnly, new Date("2026-12-11T05:00:00Z"), new Date("2026-12-11T05:00:00Z"));
+
+    const fdDir2 = join(procRoot, "710002", "fd");
+    await mkdir(fdDir2, { recursive: true });
+    await symlink(newerLockOnly, join(fdDir2, "40"));
+    await symlink(olderRollout, join(fdDir2, "41"));
+    expect(await readCodexPidSessionId(710002, ctx)).toBe(olderId);
+
+    // 3. Two lock-only candidates (no rollouts on disk) -> falls back to newest lock mtime
+    const lockOnlyOldId = "44440000-4444-4444-8444-444444444444";
+    const lockOnlyOld = join(locksDir, `${lockOnlyOldId}.lock`);
+    await writeFile(lockOnlyOld, "", "utf8");
+    await utimes(lockOnlyOld, new Date("2026-12-11T03:00:00Z"), new Date("2026-12-11T03:00:00Z"));
+
+    const fdDir3 = join(procRoot, "710003", "fd");
+    await mkdir(fdDir3, { recursive: true });
+    await symlink(lockOnlyOld, join(fdDir3, "40"));
+    await symlink(newerLockOnly, join(fdDir3, "41"));
+    expect(await readCodexPidSessionId(710003, ctx)).toBe(lockOnlyId);
+
+    // 4. Two lock FDs whose rollouts exist on disk -> resolves via on-disk rollout mtime
+    const olderLockForRollout = join(locksDir, `${olderId}.lock`);
+    const newerLockForRollout = join(locksDir, `${newerId}.lock`);
+    await writeFile(olderLockForRollout, "", "utf8");
+    await writeFile(newerLockForRollout, "", "utf8");
+    // Deliberately make olderId's lock newer than newerId's lock so rollout mtime proves decisive
+    await utimes(olderLockForRollout, new Date("2026-12-11T09:00:00Z"), new Date("2026-12-11T09:00:00Z"));
+    await utimes(newerLockForRollout, new Date("2026-12-11T01:00:00Z"), new Date("2026-12-11T01:00:00Z"));
+
+    const fdDir4 = join(procRoot, "710004", "fd");
+    await mkdir(fdDir4, { recursive: true });
+    await symlink(olderLockForRollout, join(fdDir4, "40"));
+    await symlink(newerLockForRollout, join(fdDir4, "41"));
+    expect(await readCodexPidSessionId(710004, ctx)).toBe(newerId);
+  });
+
+  it("parses lsof -Fn output and resolves rollout/lock FDs on macOS via listOpenFiles", async () => {
+    const root = await makeTempDir();
+    const codexDir = join(root, "codex-macos");
+    const dayDir = join(codexDir, "sessions", "2026", "12", "11");
+    await mkdir(dayDir, { recursive: true });
+    const liveId = "01a263bb-2910-72b1-8c8f-84cb38cfe055";
+    const rolloutPath = join(dayDir, `rollout-2026-12-11T07-25-33-${liveId}.jsonl`);
+    await writeFile(rolloutPath, "{}\n", "utf8");
+
+    const lsofOut = [
+      "p54703",
+      "fcwd",
+      "n/Users/alice/repo\r",
+      "f42",
+      `n${dayDir}`,
+      "f81",
+      `n${rolloutPath}`,
+      "",
+    ].join("\n");
+    const parsed = parseLsofNameLines(lsofOut);
+    expect(parsed).toEqual(["/Users/alice/repo", dayDir, rolloutPath]);
+
+    expect(
+      await readCodexPidSessionId(54703, {
+        home: root,
+        env: { CODEX_HOME: codexDir },
+        platform: "darwin",
+        listOpenFiles: async () => parsed,
+      }),
+    ).toBe(liveId);
   });
 });

@@ -312,4 +312,69 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
     );
     expect(fromHook?.value).toBe("hook-agy-priority-uuid");
   });
+
+  it("falls back to /proc/<foregroundPid>/fd codex rollout or writer lock when hook and argv are absent", async () => {
+    const fakeHome = join(dir, "home-codex-pid");
+    const procRoot = join(dir, "proc-codex");
+    const hookStateDir = join(dir, "empty-codex-hooks");
+    const hcStateDir = join(dir, "empty-codex-hc-state");
+    const dayDir = join(fakeHome, ".codex", "sessions", "2026", "12", "11");
+    const locksDir = join(fakeHome, ".codex", "thread-writer-locks");
+    await mkdir(dayDir, { recursive: true });
+    await mkdir(locksDir, { recursive: true });
+
+    const rolloutSessionId = "01a263bb-2910-72b1-8c8f-84cb38cfe055";
+    const rolloutPath = join(dayDir, `rollout-2026-12-11T07-25-33-${rolloutSessionId}.jsonl`);
+    await writeFile(rolloutPath, "{}\n");
+    const fdDir1 = join(procRoot, "912345", "fd");
+    await mkdir(fdDir1, { recursive: true });
+    await symlink(rolloutPath, join(fdDir1, "24"));
+
+    const fromRollout = await resolveHcSessionRef(
+      { address: "t12", agentKind: "codex", foregroundPid: 912345, foregroundArgv: ["codex", "--no-daemon"] },
+      { hookStateDir, hcStateDir, home: fakeHome, env: {}, procRoot },
+    );
+    expect(fromRollout).toEqual({
+      source: "herdr-core:codex-pid",
+      agent: "codex",
+      kind: "id",
+      value: rolloutSessionId,
+    });
+
+    // Lock-only FD fallback when rollout isn't open
+    const lockSessionId = "01a263bb-2910-72b1-8c8f-111111111111";
+    const lockPath = join(locksDir, `${lockSessionId}.lock`);
+    await writeFile(lockPath, "");
+    const fdDir2 = join(procRoot, "912346", "fd");
+    await mkdir(fdDir2, { recursive: true });
+    await symlink(lockPath, join(fdDir2, "25"));
+
+    const fromLock = await resolveHcSessionRef(
+      { address: "t13", agentKind: "codex", foregroundPid: 912346, foregroundArgv: ["codex", "--no-daemon"] },
+      { hookStateDir, hcStateDir, home: fakeHome, env: {}, procRoot },
+    );
+    expect(fromLock).toEqual({
+      source: "herdr-core:codex-pid",
+      agent: "codex",
+      kind: "id",
+      value: lockSessionId,
+    });
+
+    // Layer 2 (argv resume) and Layer 1 (hook) still take priority over Layer 3 PID fallback
+    const fromArgv = await resolveHcSessionRef(
+      { address: "t12", agentKind: "codex", foregroundPid: 912345, foregroundArgv: ["codex", "resume", "argv-priority-uuid"] },
+      { hookStateDir, hcStateDir, home: fakeHome, env: {}, procRoot },
+    );
+    expect(fromArgv?.value).toBe("argv-priority-uuid");
+
+    await writeHcSessionHook(
+      { address: "t12", agent: "codex", kind: "id", value: "hook-codex-priority-uuid" },
+      { hookStateDir },
+    );
+    const fromHook = await resolveHcSessionRef(
+      { address: "t12", agentKind: "codex", foregroundPid: 912345, foregroundArgv: ["codex", "resume", "argv-priority-uuid"] },
+      { hookStateDir, hcStateDir, home: fakeHome, env: {}, procRoot },
+    );
+    expect(fromHook?.value).toBe("hook-codex-priority-uuid");
+  });
 });

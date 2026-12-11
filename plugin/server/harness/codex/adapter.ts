@@ -14,6 +14,7 @@ import {
   findCodexRolloutFile,
   isSafeCodexSessionId,
   normalizeCodexPath,
+  readCodexPidSessionId,
   resolveCodexSessionFile,
   type CodexPathContext,
 } from "./paths.js";
@@ -135,6 +136,8 @@ export const codexAdapter: CodexAdapter = {
   label: "Codex",
   settingKey: "enableCodex",
   nativeKinds: ["codex"],
+  readPidSessionId: (pid, ctx) => readCodexPidSessionId(pid, ctx),
+  pidSessionStrategy: "fg-first",
   muxIntegration: "codex",
   binding: "native-ref",
   sessionRefTiming: "lazy",

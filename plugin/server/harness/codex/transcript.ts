@@ -9,6 +9,7 @@ import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from 
 import {
   codexTimelineSnapshot,
   createCodexTimelineState,
+  extractCodexErrorMessage,
   foldCodexTimeline,
   mapCodexRecordsToProviderItems,
   nonEmptyString,
@@ -268,7 +269,7 @@ function observeCodexTurnState(
         case "task_complete":
           sawTaskLifecycle = true;
           turnState = "idle";
-          lastTurnEnd = "completed";
+          lastTurnEnd = extractCodexErrorMessage(payload.error) ? "error" : "completed";
           lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
           break;
         case "turn_aborted":
@@ -533,7 +534,7 @@ export function foldCodexIncrementalState(
           case "task_complete":
             state.sawTaskLifecycle = true;
             state.turnState = "idle";
-            state.lastTurnEnd = "completed";
+            state.lastTurnEnd = extractCodexErrorMessage(payload.error) ? "error" : "completed";
             state.lastTurnEndId = nonEmptyString(payload.turn_id) ?? recId;
             break;
           case "turn_aborted":

@@ -17,6 +17,15 @@ function bounded(value: unknown, limit = 8192): string | undefined {
   return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
+export function extractCodexErrorMessage(error: unknown, limit = 2000): string | undefined {
+  const direct = nonEmptyString(error);
+  if (direct && direct.trim().length > 0) return bounded(direct, limit);
+  const obj = record(error);
+  if (!obj) return undefined;
+  const msg = nonEmptyString(obj.message);
+  return msg && msg.trim().length > 0 ? bounded(msg, limit) : undefined;
+}
+
 function count(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
@@ -269,6 +278,7 @@ export interface CodexTimelineState {
   responseAssistantByTurn: Map<number, Set<string>>;
   responseReasoningByTurn: Map<number, Set<string>>;
   emittedMirrorsByTurn: Map<number, EmittedMirrorEvent[]>;
+  emittedTurnErrors: Set<string>;
 }
 
 export function createCodexTimelineState(namespace: string): CodexTimelineState {
@@ -283,6 +293,7 @@ export function createCodexTimelineState(namespace: string): CodexTimelineState 
     responseAssistantByTurn: new Map(),
     responseReasoningByTurn: new Map(),
     emittedMirrorsByTurn: new Map(),
+    emittedTurnErrors: new Set(),
   };
 }
 
@@ -347,6 +358,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
     if (turnBoundary(rec)) {
       const expiredTurn = state.turnIdx - 1;
       state.turnIdx++;
+      state.emittedTurnErrors.clear();
       if (expiredTurn >= 0) {
         state.responseUserByTurn.delete(expiredTurn);
         state.responseAssistantByTurn.delete(expiredTurn);
@@ -558,6 +570,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
             }
           }
           pendingTools.clear();
+          state.emittedTurnErrors.clear();
           break;
         }
         case "context_compacted": {
@@ -565,8 +578,19 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           break;
         }
         case "error": {
-          const message = bounded(payload.message ?? record(payload.error)?.message, 2000);
-          if (message) emit({ type: "error", id: makeId("error"), message });
+          const message = extractCodexErrorMessage(payload.message) ?? extractCodexErrorMessage(payload.error);
+          if (message) {
+            state.emittedTurnErrors.add(message.trim());
+            emit({ type: "error", id: makeId("error"), message });
+          }
+          break;
+        }
+        case "task_complete": {
+          const message = extractCodexErrorMessage(payload.error);
+          if (message && !state.emittedTurnErrors.has(message.trim())) {
+            emit({ type: "error", id: makeId("error"), message });
+          }
+          state.emittedTurnErrors.clear();
           break;
         }
       }
@@ -627,6 +651,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
   const items: ProviderTimelineItem[] = [];
   const timestamps: Record<string, string> = {};
   const pendingTools = new Map<string, { position: number; name: string; input: unknown }[]>();
+  const emittedTurnErrors = new Set<string>();
 
   const hasNearbyResponse = (map: Map<number, Set<string>>, turn: number, text: string): boolean => {
     const trimmed = text.trim();
@@ -639,7 +664,10 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
 
   let turnIdx = 0;
   for (const rec of records) {
-    if (turnBoundary(rec)) turnIdx++;
+    if (turnBoundary(rec)) {
+      turnIdx++;
+      emittedTurnErrors.clear();
+    }
     const entry = rec.value;
     const timestamp = nonEmptyString(entry.timestamp);
     const ordinal = typeof entry.ordinal === "number" && Number.isSafeInteger(entry.ordinal) ? entry.ordinal : rec.lineIndex;
@@ -829,6 +857,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
             }
           }
           pendingTools.clear();
+          emittedTurnErrors.clear();
           break;
         }
         case "context_compacted": {
@@ -836,12 +865,23 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           break;
         }
         case "error": {
-          const message = bounded(payload.message ?? record(payload.error)?.message, 2000);
-          if (message) emit({ type: "error", id: makeId("error"), message });
+          const message = extractCodexErrorMessage(payload.message) ?? extractCodexErrorMessage(payload.error);
+          if (message) {
+            emittedTurnErrors.add(message.trim());
+            emit({ type: "error", id: makeId("error"), message });
+          }
           break;
         }
-        // `item_completed` mirrors `response_item:message`; `task_started`, `task_complete`,
-        // `turn_aborted`, `token_count`, `thread_settings_applied` affect turn state/metadata only.
+        case "task_complete": {
+          const message = extractCodexErrorMessage(payload.error);
+          if (message && !emittedTurnErrors.has(message.trim())) {
+            emit({ type: "error", id: makeId("error"), message });
+          }
+          emittedTurnErrors.clear();
+          break;
+        }
+        // `item_completed` mirrors `response_item:message`; `task_started`, `task_complete`
+        // (without `error`), `token_count`, `thread_settings_applied` affect turn state/metadata only.
       }
     }
   }

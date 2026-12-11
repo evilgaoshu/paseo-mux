@@ -1,14 +1,21 @@
-import { lstat, readdir } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
 import { LruCache } from "../../lru.js";
 import type { HarnessHostContext } from "../types.js";
 
+const execFileAsync = promisify(execFile);
+const LSOF_PATH = "/usr/sbin/lsof";
+const LSOF_TIMEOUT_MS = 2000;
 const SAFE_CODEX_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
 const YEAR_DIR = /^\d{4}$/;
 const TWO_DIGIT_DIR = /^\d{2}$/;
+const ROLLOUT_TIMESTAMP_ID_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?Z?-(.+)$/;
+const ROLLOUT_UUID_SUFFIX_RE = /^rollout-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const MAX_SCANNED_DIRS = 400;
 /** Bound on remembered `(CODEX_HOME, session id) -> rollout path` hits; one entry per recently resolved session. */
 export const MAX_CACHED_ROLLOUT_PATHS = 256;
@@ -186,4 +193,251 @@ export async function resolveCodexSessionFile(
     return confinedRegularSessionPath(normalized, codexSessionRoots(ctx));
   }
   return findCodexRolloutFile(ref.value, ctx, ctx?.signal);
+}
+
+/**
+ * Extract a validated Codex session ID from a rollout JSONL filename:
+ * - `rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl` (standard Codex naming, preserving hyphenated UUIDs)
+ * - `rollout-*-<uuid>.jsonl` (fallback for non-standard rollout prefixes with a UUID suffix)
+ * - `<id>.jsonl` (flat session ID filename)
+ */
+export function extractCodexSessionIdFromRolloutFilename(filename: string): string | null {
+  if (!filename.endsWith(".jsonl")) return null;
+  const stem = filename.slice(0, -".jsonl".length);
+  if (stem.startsWith("rollout-")) {
+    const tsMatch = ROLLOUT_TIMESTAMP_ID_RE.exec(stem);
+    if (tsMatch?.[1]) {
+      return isSafeCodexSessionId(tsMatch[1]) ? tsMatch[1] : null;
+    }
+    const uuidMatch = ROLLOUT_UUID_SUFFIX_RE.exec(stem);
+    if (uuidMatch?.[1]) {
+      return isSafeCodexSessionId(uuidMatch[1]) ? uuidMatch[1] : null;
+    }
+    return null;
+  }
+  return isSafeCodexSessionId(stem) ? stem : null;
+}
+
+/** Extract open file paths from `lsof -nP -Fn -p <pid>` output (`n<path>` lines). */
+export function parseLsofNameLines(stdout: string): string[] {
+  const paths: string[] = [];
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.length > 1 && line.startsWith("n")) {
+      paths.push(line.slice(1));
+    }
+  }
+  return paths;
+}
+
+async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string[] | null> {
+  const fdDir = join(procRoot, String(pid), "fd");
+  let entries: string[];
+  try {
+    entries = await readdir(fdDir);
+  } catch {
+    return null;
+  }
+  const targets: string[] = [];
+  for (const entry of entries) {
+    try {
+      targets.push(await readlink(join(fdDir, entry)));
+    } catch {
+      continue;
+    }
+  }
+  return targets;
+}
+
+async function listOpenFilesDarwin(pid: number): Promise<string[] | null> {
+  try {
+    const { stdout } = await execFileAsync(LSOF_PATH, ["-nP", "-Fn", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: LSOF_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    return parseLsofNameLines(stdout);
+  } catch {
+    return null;
+  }
+}
+
+interface RootPrefix {
+  readonly prefix: string;
+  readonly baseDir: string;
+}
+
+function withTrailingSep(dir: string): string {
+  return dir.endsWith(sep) ? dir : dir + sep;
+}
+
+async function resolveRealDir(dir: string): Promise<string | null> {
+  const direct = await realpath(dir).catch(() => null);
+  if (direct) return direct;
+  const parent = dirname(dir);
+  if (parent === dir) return null;
+  const realParent = await realpath(parent).catch(() => null);
+  return realParent ? join(realParent, basename(dir)) : null;
+}
+
+async function collectRootPrefixes(bases: readonly string[], subdirs: readonly string[]): Promise<RootPrefix[]> {
+  const seen = new Set<string>();
+  const prefixes: RootPrefix[] = [];
+  const add = (dir: string, baseDir: string) => {
+    const prefix = withTrailingSep(normalize(dir));
+    if (seen.has(prefix)) return;
+    seen.add(prefix);
+    prefixes.push({ prefix, baseDir });
+  };
+
+  for (const base of bases) {
+    const realBase = await resolveRealDir(base);
+    for (const sub of subdirs) {
+      const dir = join(base, sub);
+      add(dir, base);
+      if (realBase && realBase !== base) {
+        add(join(realBase, sub), base);
+      }
+      const realDir = await realpath(dir).catch(() => null);
+      if (realDir) {
+        add(realDir, base);
+      }
+    }
+  }
+  return prefixes;
+}
+
+function codexHomeBases(ctx?: CodexPathContext): string[] {
+  const base = resolve(codexHome(ctx));
+  const home = ctx?.home ?? homedir();
+  const defaultBase = resolve(join(home, ".codex"));
+  return base === defaultBase ? [base] : [base, defaultBase];
+}
+
+interface CodexPidCandidate {
+  readonly baseDir: string;
+  readonly rolloutPaths: string[];
+  lockPath: string | null;
+}
+
+/**
+ * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
+ * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`
+ * - Thread writer lock files under `<codexHome>/thread-writer-locks/<id>.lock`
+ *
+ * Inspects both `$CODEX_HOME` (when set) and default `~/.codex` to stay resilient to daemon/pane env
+ * mismatches. Uses `/proc/<pid>/fd/*` on Linux (or explicit `procRoot`) and `/usr/sbin/lsof -nP -Fn -p <pid>`
+ * on macOS (`darwin`). Silently returns `null` when open-file inspection is unsupported or unreadable.
+ */
+export async function readCodexPidSessionId(
+  pid: number,
+  ctx: CodexPathContext & {
+    procRoot?: string;
+    platform?: NodeJS.Platform;
+    listOpenFiles?: (pid: number) => Promise<string[] | null>;
+  } = {},
+): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+
+  const bases = codexHomeBases(ctx);
+  const [rolloutPrefixes, lockPrefixes] = await Promise.all([
+    collectRootPrefixes(bases, ["sessions", "archived_sessions"]),
+    collectRootPrefixes(bases, ["thread-writer-locks"]),
+  ]);
+
+  const platform = ctx.platform ?? process.platform;
+  const targets = ctx.listOpenFiles
+    ? await ctx.listOpenFiles(pid)
+    : ctx.procRoot
+      ? await listOpenFilesLinux(pid, ctx.procRoot)
+      : platform === "darwin"
+        ? await listOpenFilesDarwin(pid)
+        : await listOpenFilesLinux(pid, "/proc");
+  if (!targets) return null;
+
+  const candidates = new Map<string, CodexPidCandidate>();
+  for (const target of targets) {
+    if (!target || target.endsWith(" (deleted)")) continue;
+    const normTarget = normalize(target);
+
+    const rolloutMatch = rolloutPrefixes.find((entry) => normTarget.startsWith(entry.prefix));
+    if (rolloutMatch) {
+      const rel = normTarget.slice(rolloutMatch.prefix.length);
+      if (!rel) continue;
+      const segments = rel.split(/[\\/]/);
+      const filename =
+        segments.length === 1
+          ? segments[0]
+          : segments.length === 4 &&
+              YEAR_DIR.test(segments[0] ?? "") &&
+              TWO_DIGIT_DIR.test(segments[1] ?? "") &&
+              TWO_DIGIT_DIR.test(segments[2] ?? "")
+            ? segments[3]
+            : null;
+      if (!filename) continue;
+      const id = extractCodexSessionIdFromRolloutFilename(filename);
+      if (!id) continue;
+      const existing = candidates.get(id);
+      if (existing) {
+        if (!existing.rolloutPaths.includes(normTarget)) existing.rolloutPaths.push(normTarget);
+      } else {
+        candidates.set(id, { baseDir: rolloutMatch.baseDir, rolloutPaths: [normTarget], lockPath: null });
+      }
+      continue;
+    }
+
+    const lockMatch = lockPrefixes.find((entry) => normTarget.startsWith(entry.prefix));
+    if (lockMatch) {
+      const rel = normTarget.slice(lockMatch.prefix.length);
+      if (!rel || rel.includes("/") || rel.includes("\\") || !rel.endsWith(".lock")) continue;
+      const id = rel.slice(0, -".lock".length);
+      if (!isSafeCodexSessionId(id)) continue;
+      const existing = candidates.get(id);
+      if (existing) {
+        if (!existing.lockPath) existing.lockPath = normTarget;
+      } else {
+        candidates.set(id, { baseDir: lockMatch.baseDir, rolloutPaths: [], lockPath: normTarget });
+      }
+    }
+  }
+
+  if (candidates.size === 0) return null;
+  if (candidates.size === 1) return candidates.keys().next().value ?? null;
+
+  let bestId: string | null = null;
+  let bestHasRollout = false;
+  let bestMtime = -1;
+  for (const [id, candidate] of candidates) {
+    let hasRollout = candidate.rolloutPaths.length > 0;
+    let mtime = 0;
+
+    if (hasRollout) {
+      for (const rolloutPath of candidate.rolloutPaths) {
+        const statMtime = await lstat(rolloutPath).then((s) => s.mtimeMs).catch(() => 0);
+        if (statMtime > mtime) mtime = statMtime;
+      }
+    } else {
+      const rolloutPath = await scanCodexRolloutFile(candidate.baseDir, id, ctx.signal).catch(() => null);
+      if (rolloutPath) {
+        hasRollout = true;
+        mtime = await lstat(rolloutPath).then((s) => s.mtimeMs).catch(() => 0);
+      }
+    }
+
+    if (mtime <= 0 && candidate.lockPath) {
+      mtime = await lstat(candidate.lockPath).then((s) => s.mtimeMs).catch(() => 0);
+    }
+
+    if (
+      bestId === null ||
+      (hasRollout && !bestHasRollout) ||
+      (hasRollout === bestHasRollout && mtime > bestMtime)
+    ) {
+      bestId = id;
+      bestHasRollout = hasRollout;
+      bestMtime = mtime;
+    }
+  }
+  return bestId;
 }
