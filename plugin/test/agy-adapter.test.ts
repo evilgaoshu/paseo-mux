@@ -380,6 +380,28 @@ describe("agyAdapter contract & process identity", () => {
     await mkdir(join(dataDir, "skills", "symlinked-skill"), { recursive: true });
     await symlink(outsideFile, join(dataDir, "skills", "symlinked-skill", "SKILL.md"));
 
+    // Global Antigravity config skills (~/.gemini/config/skills) + workspace skills (.agents/skills, .agent/skills).
+    await mkdir(join(tempDir, ".gemini", "config", "skills", "global-skill"), { recursive: true });
+    await writeFile(
+      join(tempDir, ".gemini", "config", "skills", "global-skill", "SKILL.md"),
+      "---\nname: global-skill\ndescription: Global config skill\n---\n",
+    );
+    await mkdir(join(tempDir, ".gemini", "config", "skills", "override-skill"), { recursive: true });
+    await writeFile(
+      join(tempDir, ".gemini", "config", "skills", "override-skill", "SKILL.md"),
+      "---\nname: override-skill\ndescription: Global version\n---\n",
+    );
+    await mkdir(join(workspaceDir, ".agents", "skills", "override-skill"), { recursive: true });
+    await writeFile(
+      join(workspaceDir, ".agents", "skills", "override-skill", "SKILL.md"),
+      "---\nname: override-skill\ndescription: Workspace version\n---\n",
+    );
+    await mkdir(join(workspaceDir, ".agent", "skills", "legacy-ws-skill"), { recursive: true });
+    await writeFile(
+      join(workspaceDir, ".agent", "skills", "legacy-ws-skill", "SKILL.md"),
+      "---\nname: legacy-ws-skill\ndescription: Legacy workspace skill\n---\n",
+    );
+
     // Workspace workflow + symlinked workflow (must be ignored).
     await mkdir(join(workspaceDir, ".agent", "workflows"), { recursive: true });
     await writeFile(
@@ -406,10 +428,11 @@ describe("agyAdapter contract & process identity", () => {
     });
     const byName = new Map(commands.map((c) => [c.name, c]));
 
-    // All safe built-ins present without leading `/`.
+    // All safe built-ins present without leading `/`; `swarm` is advertised as an inline-eligible skill.
     for (const builtin of AGY_BUILTIN_COMMANDS) {
       expect(byName.get(builtin.name)).toEqual(builtin);
     }
+    expect(byName.get("swarm")?.kind).toBe("skill");
     expect(commands.filter((c) => c.name === "plan")).toHaveLength(1);
 
     // Workspace workflow discovered as command.
@@ -419,11 +442,26 @@ describe("agyAdapter contract & process identity", () => {
       kind: "command",
     });
 
-    // User and builtin skills discovered as skill; folded description parsed cleanly.
+    // User, global config, workspace, and builtin skills discovered as skill; workspace overrides global.
     expect(byName.get("my-skill")).toEqual({
       name: "my-skill",
       description: "Custom user skill",
       argumentHint: "<target>",
+      kind: "skill",
+    });
+    expect(byName.get("global-skill")).toEqual({
+      name: "global-skill",
+      description: "Global config skill",
+      kind: "skill",
+    });
+    expect(byName.get("override-skill")).toEqual({
+      name: "override-skill",
+      description: "Workspace version",
+      kind: "skill",
+    });
+    expect(byName.get("legacy-ws-skill")).toEqual({
+      name: "legacy-ws-skill",
+      description: "Legacy workspace skill",
       kind: "skill",
     });
     expect(byName.get("run-workflow")).toEqual({
