@@ -1,4 +1,9 @@
-import type { ProviderPermissionRequest, ProviderPermissionResponse, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import type {
+  ProviderPermissionRequest,
+  ProviderPermissionResponse,
+  ProviderSessionConfig,
+  ProviderToolCallDetail,
+} from "@getpaseo/plugin/server/provider";
 import type {
   ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
   PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
@@ -376,6 +381,11 @@ export class ApprovalController {
   private toolRequest(entry: PendingApproval): ProviderPermissionRequest {
     const description = buildToolDescription(entry);
     const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
+    const detail: ProviderToolCallDetail | undefined =
+      entry.detail ??
+      (!input && entry.reason
+        ? { type: "plain_text", label: entry.toolName, text: truncateText(entry.reason, 400) }
+        : undefined);
     const options = entry.options?.length
       ? entry.options.map((opt) => ({
         index: opt.index,
@@ -390,6 +400,7 @@ export class ApprovalController {
       id: entry.id, name: entry.toolName, kind: "tool", title: entry.title || `Allow tool: ${entry.toolName}`,
       ...(description ? { description } : {}),
       ...(input ? { input } : {}),
+      ...(detail ? { detail } : {}),
       actions: [
         { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
         { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },

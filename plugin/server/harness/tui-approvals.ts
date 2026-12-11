@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import {
   AgentInfoSchema,
@@ -10,7 +11,9 @@ import {
 import {
   grantsBeyondOnce,
   inferApprovalHarness,
+  isFooterOrStatusLine,
   parseHarnessApprovalOptions,
+  trustDialogKind,
   type ApprovalHarnessId,
 } from "./approval-options.js";
 import type {
@@ -33,6 +36,19 @@ const MAX_RETAINED_OUTCOMES = 32;
 /** How far above / below the prompt question the dialog identity extends. */
 const MAX_CONTEXT_LINES = 12;
 const BOX_BORDER_RE = /^[\s─━═\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
+const DASHED_DIVIDER_RE = /^[\s╌╍┄┅┈┉]+$/;
+const BOX_TOP_BORDER_RE = /^\s*[╭┌][─━═\-_┬┴┼]+[╮┐]\s*$/;
+const BOX_BOTTOM_BORDER_RE = /^\s*[╰└][─━═\-_┬┴┼]+[╯┘]\s*$/;
+const BOX_INNER_SEPARATOR_RE = /^\s*[├╠][─━═\-_┬┴┼]+[┤╣]\s*$/;
+const HORIZONTAL_RULE_RE = /^\s*[─━═\-_=]{4,}\s*$/;
+const KNOWN_DIALOG_HEADER_RE =
+  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file)$/i;
+const COMMAND_HEADER_RE = /^(?:command|bash command|shell command|run command)$/i;
+const COMMAND_QUESTION_RE =
+  /\b(?:run (?:this|the following) command|allow (?:this )?(?:\S+ )?command|execute (?:this|the following) command)\b[^?\n]*\?/i;
+const FOLLOWUP_QUESTION_RE = /^(?:run|execute|allow|proceed|do you|would you)\b.*\?$/i;
+const REQUESTING_INLINE_TARGET_RE = /requesting permission(?:\s+for)?:\s*(.+)$/i;
+const PATH_LINE_RE = /^\s*(?:~\/|\/|[A-Za-z]:\\)/;
 const PROMPT_TITLE_RE =
   /(?:do you want to [^?\n]+\?|would you like to [^?\n]+\?|allow [^?\n]+\?|requesting permission[^\n]*|(?:do you )?trust [^?\n]+\?|is this a project [^?\n]*trust\?)/i;
 /** Selection cursor drawn in front of the highlighted option by Claude Code (❯), Codex (›) and Antigravity (>). */
@@ -45,8 +61,12 @@ const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s
 export interface ParsedDialog {
   /** Card title: `<label>: <question>` or the generic fallback. */
   title: string;
-  /** Dialog excerpt anchored on the prompt question (context above + options below), shown as the card's reason. */
+  /** Dialog excerpt anchored on the prompt question (context above + options below, without TUI footer/status noise). */
   preview: string;
+  /** Dialog excerpt without raw option lines, used as card `reason` when structured `options` are rendered separately. */
+  contextPreview: string;
+  /** Structured Paseo tool call detail extracted from the dialog, when available. */
+  detail?: ProviderToolCallDetail;
   /** Hash of `preview`; changes on every redraw (spinner, footer). */
   fingerprint: string;
   /**
@@ -139,16 +159,221 @@ function buildLowerPreview(lowerLines: readonly string[], firstOptionIdx: number
   return kept.join("\n");
 }
 
+interface UpperDialogContext {
+  upperLines: string[];
+  upperRawLines: string[];
+  headerAboveDivider: string | null;
+}
+
+function hasMatchingBoxTop(lines: readonly string[], bottomIdx: number): boolean {
+  let depth = 1;
+  for (let j = bottomIdx - 1; j >= 0; j--) {
+    const candidate = lines[j]!;
+    if (BOX_BOTTOM_BORDER_RE.test(candidate)) {
+      depth += 1;
+    } else if (BOX_TOP_BORDER_RE.test(candidate)) {
+      depth -= 1;
+      if (depth === 0) return true;
+    } else if (isBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function collectUpperDialogContext(lines: readonly string[], titleIdx: number): UpperDialogContext {
+  const upperRawLines: string[] = [];
+  let nestedBoxDepth = 0;
+  let headerAboveDivider: string | null = null;
+  for (let i = titleIdx - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!line.trim()) continue;
+    if (isBoundary(line)) {
+      if (BOX_BOTTOM_BORDER_RE.test(line) && hasMatchingBoxTop(lines, i)) {
+        nestedBoxDepth += 1;
+        continue;
+      }
+      if (BOX_TOP_BORDER_RE.test(line) && nestedBoxDepth > 0) {
+        nestedBoxDepth -= 1;
+        continue;
+      }
+      if (nestedBoxDepth > 0) {
+        continue;
+      }
+      if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
+        const candidate = lines[i - 1]!.trim();
+        if (KNOWN_DIALOG_HEADER_RE.test(candidate)) {
+          headerAboveDivider = candidate;
+        }
+      }
+      break;
+    }
+    upperRawLines.unshift(line);
+  }
+  const upperLines = upperRawLines.filter((line) => !DASHED_DIVIDER_RE.test(line));
+  return { upperLines, upperRawLines, headerAboveDivider };
+}
+
+function formatDialogTitle(label: string, questionLine: string, below: readonly string[]): string {
+  const matched = questionLine.match(PROMPT_TITLE_RE)![0].trim();
+  let question = matched;
+  if (question.endsWith(":")) {
+    const target = below.find((line) => !FOLLOWUP_QUESTION_RE.test(line.trim()))?.trim().replace(/\s+/g, " ");
+    if (target) {
+      question = `${question} ${target}`;
+    } else {
+      question = question.replace(/(?:\s+for)?\s*:+\s*$/, "").trim() || matched;
+    }
+  }
+  return `${label}: ${truncateHead(question, 100)}`;
+}
+
+function findOptionStartIdx(
+  lowerLines: readonly string[],
+  firstOptionIdx: number,
+  options: readonly ApprovalOptionDescriptor[],
+): number {
+  if (options.length === 0) return lowerLines.length;
+  let startIdx = firstOptionIdx >= 0 ? firstOptionIdx : lowerLines.length;
+  const optionLabels = new Set(options.map((opt) => opt.label.trim().toLowerCase()));
+  while (startIdx > 1) {
+    const prev = lowerLines[startIdx - 1]!.trim().toLowerCase();
+    if (!optionLabels.has(prev)) break;
+    startIdx -= 1;
+  }
+  return startIdx;
+}
+
+function extractDashedBlock(upperRawLines: readonly string[]): string | null {
+  const dividerIndices: number[] = [];
+  for (let i = 0; i < upperRawLines.length; i++) {
+    if (DASHED_DIVIDER_RE.test(upperRawLines[i]!)) dividerIndices.push(i);
+  }
+  if (dividerIndices.length < 2) return null;
+  const start = dividerIndices[dividerIndices.length - 2]!;
+  const end = dividerIndices[dividerIndices.length - 1]!;
+  const body = upperRawLines
+    .slice(start + 1, end)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+  return body || null;
+}
+
+function extractCommandFromBelow(below: readonly string[]): string | null {
+  const dollarIdx = below.findIndex((line) => /^\s*\$\s+\S/.test(line));
+  if (dollarIdx >= 0) {
+    const cmdLines: string[] = [below[dollarIdx]!.replace(/^\s*\$\s+/, "").trimEnd()];
+    for (let i = dollarIdx + 1; i < below.length; i++) {
+      const line = below[i]!;
+      if (FOLLOWUP_QUESTION_RE.test(line.trim())) break;
+      cmdLines.push(line.trim());
+    }
+    const cmd = cmdLines.join("\n").trim();
+    return cmd || null;
+  }
+  const targetLines: string[] = [];
+  for (const line of below) {
+    const trimmed = line.trim();
+    if (!trimmed || FOLLOWUP_QUESTION_RE.test(trimmed)) break;
+    targetLines.push(trimmed);
+  }
+  return targetLines.length > 0 ? targetLines.join("\n") : null;
+}
+
+function extractDialogDetail(
+  upper: UpperDialogContext,
+  questionLine: string,
+  below: readonly string[],
+  contextPreview: string,
+): ProviderToolCallDetail | undefined {
+  const upperHeader = upper.upperLines[0]?.trim() ?? "";
+  const dialogHeader =
+    (upper.headerAboveDivider && KNOWN_DIALOG_HEADER_RE.test(upper.headerAboveDivider) ? upper.headerAboveDivider : null) ??
+    (KNOWN_DIALOG_HEADER_RE.test(upperHeader) ? upperHeader : null);
+  const isCommandHeader = dialogHeader !== null && COMMAND_HEADER_RE.test(dialogHeader);
+  const isNonCommandHeader = dialogHeader !== null && !isCommandHeader;
+  const recentUpper = upper.upperLines.slice(-3);
+  const isCommandQuestion =
+    !isNonCommandHeader &&
+    (COMMAND_QUESTION_RE.test(questionLine) ||
+      below.some((line) => COMMAND_QUESTION_RE.test(line)) ||
+      recentUpper.some((line) => COMMAND_QUESTION_RE.test(line)));
+
+  if (isCommandHeader || isCommandQuestion) {
+    let command: string | null = null;
+    if (below.length > 0) {
+      command = extractCommandFromBelow(below);
+    }
+    if (!command) {
+      const inlineMatch = questionLine.match(REQUESTING_INLINE_TARGET_RE);
+      if (inlineMatch?.[1]?.trim()) {
+        command = inlineMatch[1].trim();
+      }
+    }
+    if (!command && isCommandHeader) {
+      command = extractDashedBlock(upper.upperRawLines);
+      if (!command) {
+        const bodyLines = (COMMAND_HEADER_RE.test(upperHeader) ? upper.upperLines.slice(1) : upper.upperLines)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !/^reason:/i.test(line));
+        if (bodyLines.length > 0) {
+          command = bodyLines.join("\n");
+        }
+      }
+    }
+    if (command) {
+      return { type: "shell", command: truncateHead(command, MAX_DIALOG_CHARS) };
+    }
+  }
+
+  const trustKind = trustDialogKind(questionLine);
+  if (trustKind !== null) {
+    const pathLine = [...upper.upperLines, ...below].find((line) => PATH_LINE_RE.test(line))?.trim();
+    const text = pathLine || questionLine.trim();
+    return {
+      type: "plain_text",
+      label: trustKind === "workspace" ? "Workspace trust" : "Trust request",
+      text: truncateHead(text, MAX_DIALOG_CHARS),
+    };
+  }
+
+  if (dialogHeader) {
+    const bodyFromBelow = below
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !FOLLOWUP_QUESTION_RE.test(line));
+    const bodyFromUpper = (upperHeader === dialogHeader ? upper.upperLines.slice(1) : upper.upperLines)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const text = (bodyFromBelow.length > 0 ? bodyFromBelow : bodyFromUpper).join("\n") || questionLine.trim();
+    return {
+      type: "plain_text",
+      label: dialogHeader,
+      text: truncateHead(text, MAX_DIALOG_CHARS),
+    };
+  }
+
+  const belowTarget = below
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !FOLLOWUP_QUESTION_RE.test(line))
+    .join("\n");
+  const fallbackText = belowTarget || contextPreview.trim() || questionLine.trim();
+  if (!fallbackText) return undefined;
+  return {
+    type: "plain_text",
+    label: "Approval details",
+    text: truncateHead(fallbackText, MAX_DIALOG_CHARS),
+  };
+}
+
 function buildAnchoredPreview(
-  lines: readonly string[],
-  titleIdx: number,
+  upperDialogLines: readonly string[],
   lowerLines: readonly string[],
   firstOptionIdx: number,
 ): string {
   let upperTotalLen = 0;
-  for (let i = titleIdx - 1; i >= 0 && upperTotalLen < MAX_DIALOG_CHARS; i--) {
-    const line = lines[i]!;
-    if (!line.trim() || BOX_BORDER_RE.test(line)) continue;
+  for (let i = upperDialogLines.length - 1; i >= 0 && upperTotalLen < MAX_DIALOG_CHARS; i--) {
+    const line = upperDialogLines[i]!;
     upperTotalLen += upperTotalLen === 0 ? line.length : line.length + 1;
   }
   const lowerBudget =
@@ -159,9 +384,8 @@ function buildAnchoredPreview(
   let remaining = MAX_DIALOG_CHARS - lowerText.length - 1;
   const upperLines: string[] = [];
   if (remaining > 0) {
-    for (let i = titleIdx - 1; i >= 0; i--) {
-      const line = lines[i]!;
-      if (!line.trim() || BOX_BORDER_RE.test(line)) continue;
+    for (let i = upperDialogLines.length - 1; i >= 0; i--) {
+      const line = upperDialogLines[i]!;
       const cost = upperLines.length === 0 ? line.length : line.length + 1;
       if (cost <= remaining) {
         upperLines.unshift(line);
@@ -194,9 +418,16 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     if (preview.length > MAX_DIALOG_CHARS) {
       preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
     }
+    const detail: ProviderToolCallDetail = {
+      type: "plain_text",
+      label: "Terminal approval",
+      text: preview || `${label} is waiting for approval in the terminal.`,
+    };
     return {
       title: `${label} needs approval`,
       preview,
+      contextPreview: preview,
+      detail,
       fingerprint: hashPreview(preview, label),
       key: null,
       highlighted: null,
@@ -205,13 +436,13 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     };
   }
 
-  const question = lines[titleIdx]!.match(PROMPT_TITLE_RE)![0].trim().slice(0, 100);
   const above: string[] = [];
   for (let i = titleIdx - 1; i >= 0 && above.length < MAX_CONTEXT_LINES; i--) {
     const line = lines[i]!;
     if (isBoundary(line)) break;
     if (line.trim()) above.unshift(line);
   }
+  const upper = collectUpperDialogContext(lines, titleIdx);
   const lowerLines: string[] = [lines[titleIdx]!];
   const below: string[] = [];
   let inOptions = false;
@@ -222,6 +453,10 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       break;
     }
     if (!line.trim()) continue;
+    if (isFooterOrStatusLine(line)) {
+      if (inOptions) break;
+      continue;
+    }
     if (CURSOR_MARKER_RE.test(line) || NUMBERED_OPTION_RE.test(line)) {
       if (!inOptions) firstOptionIdx = lowerLines.length;
       inOptions = true;
@@ -234,12 +469,20 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     questionLine: lines[titleIdx],
   });
   const highlighted = parsedOptions.highlightedOption?.label ?? null;
-  const preview = buildAnchoredPreview(lines, titleIdx, lowerLines, firstOptionIdx);
+  const preview = buildAnchoredPreview(upper.upperLines, lowerLines, firstOptionIdx);
+  const optionStartIdx = findOptionStartIdx(lowerLines, firstOptionIdx, parsedOptions.options);
+  const contextPreview =
+    parsedOptions.options.length > 0
+      ? buildAnchoredPreview(upper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
+      : preview;
+  const detail = extractDialogDetail(upper, lines[titleIdx]!, below, contextPreview);
   const fingerprint = hashPreview(preview, label);
   const key = [...above, lines[titleIdx]!, ...below].map(normalizeKeyLine).filter(Boolean).join("\n");
   return {
-    title: `${label}: ${question}`,
+    title: formatDialogTitle(label, lines[titleIdx]!, below),
     preview,
+    contextPreview,
+    ...(detail ? { detail } : {}),
     fingerprint,
     key,
     highlighted,
@@ -357,13 +600,15 @@ export function createTuiApprovalSupport(
         // Screen preview is best-effort; still show a card while the pane is genuinely blocked.
       }
       const dialog = parseDialog(screenText, options.label, options.harness);
-      // The dialog we just answered may still be on screen until the TUI redraws.
+      const resolvedInEpisode = state.lastResolvedKey !== null || state.lastResolvedFingerprint !== null;
+      // The dialog we just answered may still be on screen or mid-redraw until status leaves `blocked`.
       if (
         (dialog.key !== null && dialog.key === state.lastResolvedKey) ||
-        (dialog.key === null && dialog.fingerprint === state.lastResolvedFingerprint)
+        (dialog.key === null && resolvedInEpisode)
       ) {
         return { ...snapshot(), pending: [] };
       }
+      const nextReason = dialog.options.length > 0 ? dialog.contextPreview : dialog.preview;
       const active = state.active;
       // Paseo never re-renders a card it already shows, so a different decision must get a different id.
       const sameDecision = active !== null && (active.key === null || dialog.key === null || active.key === dialog.key);
@@ -373,13 +618,18 @@ export function createTuiApprovalSupport(
         const nextPending: PendingApproval = {
           ...active.pending,
           title: keepTitle ? active.pending.title : dialog.title,
-          ...(dialog.preview && !keepTitle ? { reason: dialog.preview } : {}),
+          ...(nextReason && !keepTitle ? { reason: nextReason } : {}),
         };
         if (!keepTitle) {
           if (dialog.options.length > 0) {
             nextPending.options = dialog.options;
           } else {
             delete nextPending.options;
+          }
+          if (dialog.detail) {
+            nextPending.detail = dialog.detail;
+          } else {
+            delete nextPending.detail;
           }
         }
         state.active = {
@@ -388,6 +638,8 @@ export function createTuiApprovalSupport(
         };
         return snapshot();
       }
+      state.lastResolvedKey = null;
+      state.lastResolvedFingerprint = null;
       state.active = {
         key: dialog.key,
         pending: {
@@ -395,7 +647,8 @@ export function createTuiApprovalSupport(
           kind: "tool",
           toolName: options.label,
           title: dialog.title,
-          ...(dialog.preview ? { reason: dialog.preview } : {}),
+          ...(nextReason ? { reason: nextReason } : {}),
+          ...(dialog.detail ? { detail: dialog.detail } : {}),
           ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
           createdAt: new Date().toISOString(),
         },

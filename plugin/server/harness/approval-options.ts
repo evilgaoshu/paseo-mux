@@ -65,7 +65,13 @@ export function trustDialogKind(questionLine: string | undefined): "workspace" |
 
 /** Common navigation/footer/status hints drawn below interactive TUI menus. */
 const FOOTER_OR_STATUS_LINE_RE =
-  /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[⠀-⣿]|auto\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
+  /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|ctrl\+[a-z]\s+(?:to\s+)?(?:edit|expand|review|report|cancel|exit|abort)\b|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[⠀-⣿]|(?:auto|plan|manual|normal)\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
+
+/** True when `line` is a TUI navigation footer or status bar row rather than dialog content or an option. */
+export function isFooterOrStatusLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.length > 0 && FOOTER_OR_STATUS_LINE_RE.test(trimmed);
+}
 
 /** Shell/code body markers that cannot be sibling unnumbered options before a cursor. */
 const COMMAND_BODY_LINE_RE = /^(?:\$\s|>\s|```|│|─|#|\/|~\/|\.\.?\/)|(?:&&|\|\||<<)/;
