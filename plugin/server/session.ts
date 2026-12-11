@@ -28,6 +28,7 @@ import { formatQuotaMetrics } from "./quota.js";
 import type { PaseoSessionApi } from "./host.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import { MetadataMirror } from "./metadata-mirror.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 
@@ -596,13 +597,30 @@ export class MuxHarnessSession {
       }
     }
     if (this.isAborted) return;
+    const clearMuxBind = config.providerOptions?.[MUX_BIND_OPTION] !== undefined && config.providerOptions?.[MUX_BIND_OPTION] !== null;
+    let muxBindCleared = false;
     // Only a validated occupant is asked for its live model/thinking state.
     if (this.state.outcome === "active") {
-      await this.config.initialRead();
+      muxBindCleared = await this.config.initialRead(clearMuxBind ? { clearOptions: [MUX_BIND_OPTION] } : undefined);
       if (this.isAborted) return;
     } else {
       // Readonly sessions do not start `live.start()`, so emit any replayed snapshot usage/metrics now.
       this.publishSnapshotTelemetry(this.state.snapshot);
+    }
+    if (clearMuxBind && !muxBindCleared) {
+      // `muxBind` is a one-shot attach directive, never a persistent agent option. Clearing it before
+      // `session.ready` ensures Paseo drops it from stored/effective options so Clear starts a fresh chat.
+      this.emit({
+        type: "session.config",
+        sessionId: this.sessionId,
+        config: {
+          models: [],
+          modes: [],
+          thinkingOptions: [],
+          settings: [],
+          providerOptions: { [MUX_BIND_OPTION]: null },
+        },
+      });
     }
     await this.publishCommands(this.state.binding.cwd || config.cwd);
     if (this.isAborted) return;

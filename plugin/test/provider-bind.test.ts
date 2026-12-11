@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { BoundSessions } from "../server/bound-sessions.js";
-import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
 const config: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
@@ -29,7 +29,16 @@ const liveAgent = (overrides: Record<string, unknown> = {}) => ({ terminal_id: "
   workspace_id: "w1", tab_id: "t1", focused: true, launch_pending: false, interactive_ready: true,
   state_change_seq: 0, completion_seq: null, revision: 0, ...overrides });
 
-async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled?: () => Promise<boolean>; delay?: number; boundSessions?: BoundSessions } = {}) {
+async function rig(options: {
+  agents?: Array<Record<string, unknown>>;
+  isEnabled?: () => Promise<boolean>;
+  delay?: number;
+  boundSessions?: BoundSessions;
+  ignoreDraftControlsProbe?: boolean;
+  config?: FakeConfig;
+  transcriptModel?: string;
+  transcriptThinking?: string | null;
+} = {}) {
   directory = await mkdtemp(join(tmpdir(), "mux-bind-"));
   const socket = join(directory, "herdr.sock");
   const agents = options.agents ?? [liveAgent()];
@@ -58,9 +67,12 @@ async function rig(options: { agents?: Array<Record<string, unknown>>; isEnabled
   await new Promise<void>((resolve) => server?.listen(socket, resolve));
   const transcript = new FakeTranscript();
   transcript.set([{ id: "u1", kind: "user", text: "Hello" }, { id: "a1", kind: "assistant", text: "Hi" }]);
+  if (options.transcriptModel !== undefined) transcript.model = options.transcriptModel;
+  if (options.transcriptThinking !== undefined) transcript.thinkingLevel = options.transcriptThinking;
   const launches: unknown[] = [];
-  const provider = createSocketProvider(makeFakeAdapter(transcript), async () => socket, {
+  const provider = createSocketProvider(makeFakeAdapter(transcript, options.config ? { config: options.config } : undefined), async () => socket, {
     isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
+    ignoreDraftControlsProbe: options.ignoreDraftControlsProbe,
     launch: async (launchConfig) => { launches.push(launchConfig); throw new Error("must not launch"); },
   });
   const connection = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
@@ -191,4 +203,110 @@ it("lets a fresh chat bind an agent whose existing chat is read-only", async () 
   await open("new", "o2");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "o2")).toBe(true));
   expect(events.some((event) => event.type === "request.failed")).toBe(false);
+});
+
+it("clears muxBind from providerOptions via session.config before ready so Paseo Clear does not re-bind the old pane", async () => {
+  const { events, open } = await rig();
+  await open("a", "open");
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
+  const readyAt = events.findIndex((event) => event.type === "session.ready" && event.requestId === "open");
+  const configEvents = events.filter((event) => event.type === "session.config");
+  expect(configEvents).toHaveLength(1);
+  expect(events.indexOf(configEvents[0]!)).toBeLessThan(readyAt);
+  expect(configEvents[0]).toMatchObject({
+    type: "session.config",
+    sessionId: "a",
+    config: { providerOptions: { [MUX_BIND_OPTION]: null } },
+  });
+});
+
+it("preserves model and thinking when clearing muxBind on bind (live config)", async () => {
+  const { events, open } = await rig({ config: new FakeConfig() });
+  await open("a", "open");
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
+  const configEvents = events.filter((event) => event.type === "session.config");
+  expect(configEvents).toHaveLength(1);
+  expect(configEvents[0]).toMatchObject({
+    type: "session.config",
+    sessionId: "a",
+    config: {
+      model: "fake/reasoner",
+      thinkingOption: "medium",
+      providerOptions: { [MUX_BIND_OPTION]: null },
+    },
+  });
+});
+
+it("preserves model and thinking when clearing muxBind on bind (transcript-sourced config)", async () => {
+  const { events, open } = await rig({ transcriptModel: "gemini-4-neon-high", transcriptThinking: "high" });
+  await open("a", "open");
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
+  const configEvents = events.filter((event) => event.type === "session.config");
+  expect(configEvents).toHaveLength(1);
+  expect(configEvents[0]).toMatchObject({
+    type: "session.config",
+    sessionId: "a",
+    config: {
+      model: "gemini-4-neon-high",
+      thinkingOption: "high",
+      providerOptions: { [MUX_BIND_OPTION]: null },
+    },
+  });
+});
+
+it("clears muxBind on readonly binds and when resuming legacy persisted chats that still carry muxBind", async () => {
+  const { connection, events, open } = await rig({ agents: [liveAgent({ agent_session: null })] });
+  await open("ro", "o1");
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "o1")).toBe(true));
+  const opened = events.find((event) => event.type === "session.opened" && event.sessionId === "ro");
+  if (!opened || opened.type !== "session.opened" || !opened.persistence) throw new Error("Missing persistence");
+  expect(events.filter((event) => event.type === "session.config" && event.sessionId === "ro")).toMatchObject([
+    { config: { providerOptions: { [MUX_BIND_OPTION]: null } } },
+  ]);
+
+  await connection.send({ type: "session.close", requestId: "close-ro", sessionId: "ro" });
+  await vi.waitFor(() => expect(events.some((event) => event.type === "request.completed" && event.requestId === "close-ro")).toBe(true));
+
+  await connection.send({
+    type: "session.open",
+    requestId: "resume-legacy",
+    sessionId: "resumed",
+    persistence: opened.persistence,
+    config: bound(),
+    history: "skip",
+  });
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "resume-legacy")).toBe(true));
+  const readyAt = events.findIndex((event) => event.type === "session.ready" && event.requestId === "resume-legacy");
+  const resumedConfigIdx = events.findIndex((event) => event.type === "session.config" && event.sessionId === "resumed");
+  expect(resumedConfigIdx).toBeGreaterThan(-1);
+  expect(resumedConfigIdx).toBeLessThan(readyAt);
+  expect(events[resumedConfigIdx]).toMatchObject({
+    type: "session.config",
+    sessionId: "resumed",
+    config: { providerOptions: { [MUX_BIND_OPTION]: null } },
+  });
+});
+
+it("treats muxBind: null as absent and launches instead of rejecting as malformed", async () => {
+  const { launches, open, failure } = await rig();
+  await open("a", "null-bind", { ...config, providerOptions: { [MUX_BIND_OPTION]: null } });
+  expect(await failure("null-bind")).toBe("must not launch");
+  expect(launches).toHaveLength(1);
+});
+
+it("draft probe guard does not bind a pane and clears inherited muxBind before ready", async () => {
+  const { events, launches, sent, open } = await rig({ ignoreDraftControlsProbe: true });
+  await open("probe", "req-probe", bound());
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "req-probe")).toBe(true));
+  expect(launches).toEqual([]);
+  expect(sent).toEqual([]);
+  const readyAt = events.findIndex((event) => event.type === "session.ready" && event.requestId === "req-probe");
+  const configIdx = events.findIndex((event) => event.type === "session.config" && event.sessionId === "probe");
+  expect(configIdx).toBeGreaterThan(-1);
+  expect(configIdx).toBeLessThan(readyAt);
+  expect(events[configIdx]).toMatchObject({
+    type: "session.config",
+    sessionId: "probe",
+    config: { providerOptions: { [MUX_BIND_OPTION]: null } },
+  });
 });

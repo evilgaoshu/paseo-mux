@@ -80,7 +80,7 @@ export class ConfigController {
   }
 
   /** Map the known selection to Paseo's config state. */
-  private stateOf(selection: Selection): ProviderConfigState {
+  private stateOf(selection: Selection, providerOptions?: Readonly<Record<string, null>>): ProviderConfigState {
     const model = selection.model ? this.models()?.find((candidate) => candidate.id === selection.model) : undefined;
     let thinkingOption: string | undefined;
     if (model) {
@@ -91,16 +91,23 @@ export class ConfigController {
     } else if (selection.model && selection.thinkingLevel !== null) {
       thinkingOption = selection.thinkingLevel;
     }
-    return { ...(selection.model ? { model: selection.model } : {}), ...(thinkingOption !== undefined ? { thinkingOption } : {}),
-      models: [], modes: [], thinkingOptions: [], settings: [] };
+    return {
+      ...(selection.model ? { model: selection.model } : {}),
+      ...(thinkingOption !== undefined ? { thinkingOption } : {}),
+      models: [],
+      modes: [],
+      thinkingOptions: [],
+      settings: [],
+      ...(providerOptions ? { providerOptions } : {}),
+    };
   }
 
   /** Emit `session.config` for the current selection; `force` re-emits an unchanged one. */
-  private publish(force = false): boolean {
+  private publish(force = false, providerOptions?: Readonly<Record<string, null>>): boolean {
     if (!this.selection) return false;
-    const state = this.stateOf(this.selection);
+    const state = this.stateOf(this.selection, providerOptions);
     const key = JSON.stringify([state.model ?? null, state.thinkingOption ?? null]);
-    if (!force && key === this.emittedKey) return false;
+    if (!force && !providerOptions && key === this.emittedKey) return false;
     this.emittedKey = key;
     this.session.emit({ type: "session.config", sessionId: this.session.sessionId, config: state });
     return true;
@@ -129,22 +136,26 @@ export class ConfigController {
   }
 
   /** After a successful open validation: read once and announce the selection. Optional UX, so failures are silent. */
-  async initialRead(): Promise<void> {
+  async initialRead(options?: { clearOptions?: readonly string[] }): Promise<boolean> {
+    const clearPatch = options?.clearOptions?.length
+      ? Object.fromEntries(options.clearOptions.map((key) => [key, null] as const))
+      : undefined;
     if (supportsConfigure(this.adapter) && !this.isBackendFallback()) {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {
         this.adopt(config);
-        this.publish();
+        return this.publish(false, clearPatch);
       }
-      return;
+      return false;
     }
     // Read-only model/thinking reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
     const snapshot = this.session.state.snapshot;
     if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
       const level = snapshot.thinkingLevel === "off" ? null : (snapshot.thinkingLevel ?? null);
       this.selection = { model: snapshot.model ?? null, thinkingLevel: level };
-      if (this.selection.model || this.selection.thinkingLevel) this.publish();
+      if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, clearPatch);
     }
+    return false;
   }
 
   /** Catalog refresh: updates the shared model list only, never this session's selection. */
