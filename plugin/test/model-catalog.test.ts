@@ -1,0 +1,428 @@
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { ModelCache } from "../server/config.js";
+import { stripSessionArgsFromArgv } from "../server/backend/session-ref.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { agyLaunchArgs, parseAgyModelsOutput, readAgyCatalog } from "../server/harness/agy/models.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { buildClaudeCatalog, claudeLaunchArgs, readClaudeCatalog } from "../server/harness/claude/models.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { codexLaunchArgs, parseCodexConfigToml, parseCodexModelsCache, readCodexCatalog } from "../server/harness/codex/models.js";
+import { createMuxProvider } from "../server/provider.js";
+import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { makeFakeAdapter } from "./fake-harness.js";
+
+const BASE_CONFIG: ProviderSessionConfig = {
+  cwd: "/work",
+  env: {},
+  mcpServers: {},
+  settings: {},
+  persist: true,
+};
+
+const tempDirs: string[] = [];
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Antigravity model catalog & launch args", () => {
+  const SAMPLE_AGY_MODELS = [
+    "\r⠋ Fetching available models...\rgemini-4-neon-high\tGemini 4 Neon (High)",
+    "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+    "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+    "gemini-4-neon-low\tGemini 4 Neon (Low)",
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+    "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+    "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+    "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+    "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+  ].join("\n");
+
+  it("groups effort variants into base models with per-model thinking levels and preserves non-effort variants", () => {
+    const parsed = parseAgyModelsOutput(SAMPLE_AGY_MODELS, { configuredModel: "Gemini 4 Neon (XHigh)" });
+    expect(parsed).not.toBeNull();
+    expect(parsed!.model).toBe("gemini-4-neon");
+    expect(parsed!.thinkingLevel).toBe("xhigh");
+    expect(parsed!.models).toEqual([
+      expect.objectContaining({
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        thinkingLevels: ["low", "medium", "high", "xhigh"],
+        allowThinkingOff: false,
+        defaultThinkingLevel: "xhigh",
+        contextWindow: 1_000_000,
+      }),
+      expect.objectContaining({
+        id: "gemini-pro-orchestrator-neon",
+        label: "Orchestrator (Neon)",
+        thinkingLevels: [],
+        allowThinkingOff: false,
+        contextWindow: 1_000_000,
+      }),
+      expect.objectContaining({
+        id: "gemini-pro-orchestrator",
+        label: "Orchestrator (Carbon)",
+        thinkingLevels: [],
+        allowThinkingOff: false,
+        contextWindow: 1_000_000,
+      }),
+      expect.objectContaining({
+        id: "claude-opus-5-5",
+        label: "Claude Opus 5.5",
+        thinkingLevels: ["low", "medium", "high"],
+        allowThinkingOff: false,
+        defaultThinkingLevel: "high",
+        contextWindow: 200_000,
+      }),
+    ]);
+  });
+
+  it("reads settings.json default model and runs `agy models` via readAgyCatalog", async () => {
+    const home = await makeTempDir("agy-models-");
+    const agyDir = join(home, ".gemini", "antigravity-cli");
+    await mkdir(agyDir, { recursive: true });
+    await writeFile(join(agyDir, "settings.json"), JSON.stringify({ model: "claude-opus-5-5-medium" }));
+
+    const config = await readAgyCatalog({
+      host: { home, env: {} },
+      execAgy: async (args) => {
+        expect(args).toEqual(["models"]);
+        return { stdout: SAMPLE_AGY_MODELS, stderr: "" };
+      },
+    });
+    expect(config?.model).toBe("claude-opus-5-5");
+    expect(config?.thinkingLevel).toBe("medium");
+    expect(config?.models.find((m) => m.id === "claude-opus-5-5")?.defaultThinkingLevel).toBe("medium");
+  });
+
+  it("returns null gracefully when `agy models` fails or outputs nothing", async () => {
+    const failed = await readAgyCatalog({
+      execAgy: async () => {
+        throw new Error("not signed in");
+      },
+    });
+    expect(failed).toBeNull();
+    expect(parseAgyModelsOutput("   \n\n")).toBeNull();
+  });
+
+  it("builds safe --model / --effort launch args and wires catalogRefresh on agyAdapter", () => {
+    expect(agyLaunchArgs({ model: "gemini-4-neon", thinkingOption: "xhigh" })).toEqual([
+      "--model",
+      "gemini-4-neon",
+      "--effort",
+      "xhigh",
+    ]);
+    expect(agyLaunchArgs({ model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" })).toEqual(["--effort", "none"]);
+    expect(agyLaunchArgs({ model: "--dangerously-skip-permissions", thinkingOption: "bogus" })).toEqual([]);
+    expect(agyAdapter.catalogRefresh).toBe("on_demand");
+    expect(agyAdapter.launch!.args({ ...BASE_CONFIG, model: "gemini-4-neon", thinkingOption: "high" })).toEqual([
+      "--model",
+      "gemini-4-neon",
+      "--effort",
+      "high",
+    ]);
+  });
+});
+
+describe("Codex model catalog & launch args", () => {
+  it("parses root config.toml keys without picking up profile sections", () => {
+    const toml = [
+      '# root settings',
+      'model = "gpt-6-astra"',
+      'model_reasoning_effort = "high"',
+      "",
+      "[profiles.fast]",
+      'model = "gpt-mini"',
+      'model_reasoning_effort = "low"',
+    ].join("\n");
+    expect(parseCodexConfigToml(toml)).toEqual({ model: "gpt-6-astra", reasoningEffort: "high" });
+  });
+
+  it("parses models_cache.json, respects visibility/priority, and preserves a configured model missing from cache", async () => {
+    const home = await makeTempDir("codex-models-");
+    const codexDir = join(home, ".codex");
+    await mkdir(codexDir, { recursive: true });
+    await writeFile(
+      join(codexDir, "config.toml"),
+      'model = "gpt-6-astra"\nmodel_reasoning_effort = "high"\n',
+    );
+    await writeFile(
+      join(codexDir, "models_cache.json"),
+      JSON.stringify({
+        models: [
+          {
+            slug: "gpt-6.1-terra",
+            display_name: "GPT-6.1 Terra",
+            description: "Visual model",
+            visibility: "list",
+            priority: 2,
+            context_window: 500000,
+            default_reasoning_level: "medium",
+            supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }],
+          },
+          {
+            slug: "gpt-hidden",
+            display_name: "Hidden",
+            visibility: "hide",
+            priority: 0,
+            supported_reasoning_levels: [{ effort: "low" }],
+          },
+          {
+            slug: "gpt-6.2-sol",
+            display_name: "GPT-6.2-Sol",
+            description: "Fast coding model",
+            visibility: "list",
+            priority: 1,
+            context_window: 272000,
+            default_reasoning_level: "low",
+            supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "xhigh" }, { effort: "ultra" }],
+          },
+        ],
+      }),
+    );
+
+    const config = await readCodexCatalog({ host: { home, env: {} } });
+    expect(config).not.toBeNull();
+    expect(config!.model).toBe("gpt-6-astra");
+    expect(config!.thinkingLevel).toBe("high");
+    expect(config!.models.map((m) => m.id)).toEqual(["gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-terra"]);
+    expect(config!.models[1]).toMatchObject({
+      id: "gpt-6.2-sol",
+      label: "GPT-6.2-Sol",
+      description: "Fast coding model",
+      contextWindow: 272000,
+      thinkingLevels: ["low", "medium", "xhigh", "ultra"],
+      defaultThinkingLevel: "low",
+      allowThinkingOff: false,
+    });
+  });
+
+  it("ignores symlinked models_cache.json and returns null when empty", async () => {
+    const home = await makeTempDir("codex-symlink-");
+    const codexDir = join(home, ".codex");
+    await mkdir(codexDir, { recursive: true });
+    const target = join(home, "outside.json");
+    await writeFile(target, JSON.stringify({ models: [{ slug: "gpt-evil", visibility: "list" }] }));
+    await symlink(target, join(codexDir, "models_cache.json"));
+
+    expect(await readCodexCatalog({ host: { home, env: {} } })).toBeNull();
+    expect(parseCodexModelsCache("not json")).toBeNull();
+  });
+
+  it("builds safe --model / -c model_reasoning_effort launch args on codexAdapter", () => {
+    expect(codexLaunchArgs({ model: "gpt-6.2-sol", thinkingOption: "xhigh" })).toEqual([
+      "--model",
+      "gpt-6.2-sol",
+      "-c",
+      "model_reasoning_effort=xhigh",
+    ]);
+    expect(codexLaunchArgs({ model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" })).toEqual([
+      "-c",
+      "model_reasoning_effort=none",
+    ]);
+    expect(codexLaunchArgs({ model: "-evil", thinkingOption: "bad;rm" })).toEqual([]);
+    expect(codexAdapter.launch!.args({ ...BASE_CONFIG, model: "gpt-6.2-sol", thinkingOption: "high" })).toEqual([
+      "--model",
+      "gpt-6.2-sol",
+      "-c",
+      "model_reasoning_effort=high",
+    ]);
+  });
+});
+
+describe("Claude Code model catalog & launch args", () => {
+  it("provides Configured default + standard aliases with effort levels when no custom model is set", () => {
+    const config = buildClaudeCatalog({});
+    expect(config.model).toBe(NATIVE_DEFAULT_MODEL);
+    expect(config.thinkingLevel).toBe("high");
+    expect(config.models.map((m) => m.id)).toEqual([
+      NATIVE_DEFAULT_MODEL,
+      "sonnet",
+      "opus",
+      "haiku",
+      "sonnet[1m]",
+      "opus[1m]",
+      "opusplan",
+    ]);
+    expect(config.models.find((m) => m.id === "haiku")?.thinkingLevels).toEqual(["low", "medium", "high"]);
+    expect(config.models.find((m) => m.id === "opus[1m]")?.contextWindow).toBe(1_000_000);
+  });
+
+  it("reads custom model, effortLevel, and availableModels from ~/.claude/settings.json and env overrides", async () => {
+    const home = await makeTempDir("claude-models-");
+    const claudeDir = join(home, ".claude");
+    await mkdir(claudeDir, { recursive: true });
+    await writeFile(
+      join(claudeDir, "settings.json"),
+      JSON.stringify({
+        model: "auto/minimax-m3.1-flash[1m]",
+        effortLevel: "xhigh",
+      }),
+    );
+
+    const fromSettings = await readClaudeCatalog({ host: { home, env: {} } });
+    expect(fromSettings.model).toBe("auto/minimax-m3.1-flash[1m]");
+    expect(fromSettings.thinkingLevel).toBe("xhigh");
+    expect(fromSettings.models[0]).toMatchObject({
+      id: "auto/minimax-m3.1-flash[1m]",
+      contextWindow: 1_000_000,
+      defaultThinkingLevel: "xhigh",
+      allowThinkingOff: false,
+    });
+
+    const fromEnv = await readClaudeCatalog({
+      host: { home, env: { ANTHROPIC_MODEL: "opus", CLAUDE_CODE_EFFORT_LEVEL: "max" } },
+    });
+    expect(fromEnv.model).toBe("opus");
+    expect(fromEnv.thinkingLevel).toBe("max");
+  });
+
+  it("builds safe --model / --effort launch args including [1m] and slash model IDs", () => {
+    expect(claudeLaunchArgs({ model: "auto/minimax-m3.1-flash[1m]", thinkingOption: "high" })).toEqual([
+      "--model",
+      "auto/minimax-m3.1-flash[1m]",
+      "--effort",
+      "high",
+    ]);
+    expect(claudeLaunchArgs({ model: NATIVE_DEFAULT_MODEL, thinkingOption: "medium" })).toEqual(["--effort", "medium"]);
+    expect(claudeLaunchArgs({ model: "--bad", thinkingOption: "off" })).toEqual([]);
+    expect(claudeAdapter.launch!.args({ ...BASE_CONFIG, model: "opus", thinkingOption: "max" })).toEqual([
+      "--model",
+      "opus",
+      "--effort",
+      "max",
+    ]);
+  });
+});
+
+describe("Provider catalog discovery, ModelCache formatting, and argv stripping", () => {
+  it("formats allowThinkingOff=false models without an Off option and uses custom thinking labels", () => {
+    const cache = new ModelCache();
+    cache.update({
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          thinkingLevels: ["low", "medium", "high", "xhigh"],
+          allowThinkingOff: false,
+          thinkingLevelLabels: { low: "Low", medium: "Medium", high: "High", xhigh: "Extra" },
+          defaultThinkingLevel: "high",
+          contextWindow: 1_000_000,
+        },
+        {
+          id: "gemini-pro-orchestrator",
+          label: "Orchestrator",
+          thinkingLevels: [],
+          allowThinkingOff: false,
+        },
+      ],
+    });
+    expect(cache.catalog()).toEqual({
+      modes: [],
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          contextWindowMaxTokens: 1_000_000,
+          isDefault: true,
+          defaultThinkingOptionId: "high",
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra" },
+          ],
+        },
+        {
+          id: "gemini-pro-orchestrator",
+          label: "Orchestrator",
+        },
+      ],
+    });
+  });
+
+  it("populates provider catalog via adapter.readCatalog without any open session and deduplicates concurrent requests", async () => {
+    let calls = 0;
+    let resolveRead: ((value: ReturnType<typeof buildClaudeCatalog>) => void) | undefined;
+    const adapter = {
+      ...makeFakeAdapter(),
+      catalogRefresh: "on_demand" as const,
+      readCatalog: async () => {
+        calls += 1;
+        return new Promise<ReturnType<typeof buildClaudeCatalog>>((resolve) => {
+          resolveRead = resolve;
+        });
+      },
+    };
+    const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock");
+    expect(provider.catalogRefresh).toBe("on_demand");
+
+    const conn = await provider.connect({ versions: [1], capabilities: ["session.list", "session.persistence", "prompt.message"] });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+
+    await conn.send({ type: "catalog", requestId: "c1" });
+    await conn.send({ type: "catalog", requestId: "c2" });
+    await vi.waitFor(() => expect(calls).toBe(1));
+
+    resolveRead!(buildClaudeCatalog({ configuredModel: "opus", configuredEffort: "high" }));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === "catalog").length).toBe(2),
+    );
+    expect(calls).toBe(1);
+    const cat = events.find((e) => e.type === "catalog" && e.requestId === "c1");
+    expect(cat && cat.type === "catalog" ? cat.catalog.models.find((m) => m.id === "opus") : null).toMatchObject({
+      id: "opus",
+      isDefault: true,
+      defaultThinkingOptionId: "high",
+      thinkingOptions: [
+        { id: "low", label: "Low" },
+        { id: "medium", label: "Medium" },
+        { id: "high", label: "High" },
+        { id: "xhigh", label: "Extra" },
+        { id: "max", label: "Max" },
+      ],
+    });
+    await conn.close();
+  });
+
+  it("strips overridden model/effort args on in-place reset without corrupting codex -c flags", () => {
+    expect(
+      stripSessionArgsFromArgv(
+        "agy",
+        ["agy", "--conversation", "abc", "--model", "gemini-4-neon", "--effort", "low", "--sandbox"],
+        ["--model", "claude-opus-5-5", "--effort", "high"],
+      ),
+    ).toEqual(["--sandbox", "--model", "claude-opus-5-5", "--effort", "high"]);
+
+    expect(
+      stripSessionArgsFromArgv(
+        "claude",
+        ["claude", "--resume", "abc", "--model", "sonnet", "--effort", "low", "--dangerously-skip-permissions"],
+        ["--model", "opus", "--effort", "max"],
+      ),
+    ).toEqual(["--dangerously-skip-permissions", "--model", "opus", "--effort", "max"]);
+
+    expect(
+      stripSessionArgsFromArgv(
+        "codex",
+        ["codex", "--model", "gpt-6-astra", "-c", "model_reasoning_effort=low", "-c", "sandbox_mode=workspace-write"],
+        ["--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"],
+      ),
+    ).toEqual(["-c", "sandbox_mode=workspace-write", "--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"]);
+  });
+});

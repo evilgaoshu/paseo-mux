@@ -178,9 +178,18 @@ export interface HarnessModel {
   /** Exact id Paseo shows and sends back, e.g. `provider/id`. */
   id: string;
   label: string;
-  provider: string;
-  /** Allowed thinking levels; empty for a model without reasoning. `off` is implied for reasoning models. */
+  provider?: string;
+  /** Optional description shown in Paseo's model picker (defaults to `provider` when omitted). */
+  description?: string;
+  /** Allowed thinking levels; empty for a model without reasoning. */
   thinkingLevels: readonly string[];
+  /**
+   * Whether Paseo should prepend an implicit `"off"` option ahead of `thinkingLevels` (defaults to `true`).
+   * Set to `false` when `thinkingLevels` is already the exact allowed set.
+   */
+  allowThinkingOff?: boolean;
+  /** Optional display labels for thinking levels (e.g. `{ xhigh: "Extra" }`). */
+  thinkingLevelLabels?: Readonly<Record<string, string>>;
   defaultThinkingLevel?: string;
   contextWindow?: number;
 }
@@ -444,6 +453,10 @@ export interface HarnessAdapter {
   readConfig?(target: ConfigTarget, signal?: AbortSignal): Promise<HarnessConfig>;
   /** P3.5A: change model and/or thinking level; only while idle; validates exactly, applies nothing on refusal. */
   configure?(target: ConfigTarget, changes: { model?: string; thinkingLevel?: string }, signal?: AbortSignal): Promise<ConfigureResult>;
+  /** Optional: discover available models and defaults without requiring an already-open session. */
+  readCatalog?(ctx?: { cwd?: string; host?: HarnessHostContext; signal?: AbortSignal }): Promise<HarnessConfig | null>;
+  /** Optional Paseo catalog refresh policy (`"on_demand"` recommended when `readCatalog` spawns a CLI / network probe). */
+  readonly catalogRefresh?: "background" | "on_demand";
   /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
   listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
