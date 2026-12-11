@@ -692,7 +692,8 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       {
         name: "unmatched",
         status: { kind: "unmatched" },
-        expectedSnippet: "No online Paseo host named homelab matched",
+        expectedSnippet:
+          'No online Paseo host named homelab matched. If homelab is already connected to Paseo, set that host\'s label to exactly "homelab". Otherwise run this on homelab and connect Paseo to it to open or attach chats here; you can already open its terminal.',
         expectCopyCommand: true,
       },
     ];
@@ -707,6 +708,8 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       expect(bannerText, c.name).toContain(c.expectedSnippet);
       expect(bannerText.includes(PASEO_MUX_INSTALL_COMMAND), c.name).toBe(c.expectCopyCommand);
       if (c.absentSnippet) expect(bannerText, c.name).not.toContain(c.absentSnippet);
+      // A herdr-core pane has an attach command, so every hint still points at the terminal.
+      expect(bannerText, c.name).toMatch(/[Yy]ou can (already|still) open its terminal\./);
 
       const copyBtns = collectElements(banner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command");
       expect(copyBtns.length, c.name).toBe(c.expectCopyCommand ? 1 : 0);
@@ -718,6 +721,112 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       const actionButtons = collectElements(tree, (el) => el.type === Button && el.props?.accessibilityLabel !== "Copy setup command");
       expect(actionButtons.map((b) => [b.props?.label, b.props?.kind]), c.name).toEqual([["Open in terminal", "primary"]]);
     }
+  });
+
+  it("never promises a terminal for remote Rex panes (no attach) and keeps the label hint when unmatched", async () => {
+    const rexItem = (cwd: string | null = "/home/yue/repo/quipu", provider = "mux-pi") =>
+      flatItem(piAgent("rex:homelab/block:b-9", { backend: "rex", attach: null, attachCommand: "", cwd, provider }));
+    const readyTarget: TestRemoteMachineStatus = {
+      kind: "ready",
+      serverId: "srv_homelab",
+      hostLabel: "homelab-box",
+      target: { serverId: "srv_homelab", muxCapable: true, muxProviders: new Set(["mux-pi"]), boundAgents: boundChats([]) },
+    };
+
+    const cases: Array<{ name: string; item: ReturnType<typeof flatItem>; status: TestRemoteMachineStatus; expected: string }> = [
+      {
+        name: "ready, provider not registered",
+        item: rexItem("/repo", "mux-generic"),
+        status: readyTarget,
+        expected: "Paseo host homelab-box does not register mux-generic yet. Update paseo-mux on homelab to attach a chat here.",
+      },
+      {
+        name: "ready, no working folder",
+        item: rexItem(null),
+        status: readyTarget,
+        expected: "Can't attach a chat on Paseo host homelab-box because this pane has no working folder path.",
+      },
+      {
+        name: "loading",
+        item: rexItem(),
+        status: { kind: "loading", serverId: "srv_homelab", hostLabel: "homelab-box" },
+        expected: "Checking Paseo host homelab-box…",
+      },
+      {
+        name: "offline",
+        item: rexItem(),
+        status: { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab-box", connectionStatus: "error" },
+        expected: "Paseo host homelab-box is offline (unreachable). Bring it online in Paseo to open or attach chats here.",
+      },
+      {
+        name: "missing-plugin",
+        item: rexItem(),
+        status: { kind: "missing-plugin", serverId: "srv_homelab", hostLabel: "homelab-box" },
+        expected: "Paseo host homelab-box is online, but paseo-mux is not installed on it yet. Run this on homelab to open or attach chats here.",
+      },
+      {
+        name: "no-backend",
+        item: rexItem(),
+        status: { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab-box", reason: null },
+        expected: "paseo-mux on Paseo host homelab-box has no terminal backend available. Make tmux, herdr-core or Rex reachable there to open or attach chats here.",
+      },
+      {
+        name: "ambiguous",
+        item: rexItem(),
+        status: { kind: "ambiguous" },
+        expected: "Multiple Paseo hosts match homelab, so Mux won't guess which host to use. Give the host a unique name in Paseo or switch to it directly.",
+      },
+      {
+        name: "query-error",
+        item: rexItem(),
+        status: { kind: "query-error", serverId: "srv_homelab", hostLabel: "homelab-box", error: "daemon timeout" },
+        expected: "Couldn't load chats from Paseo host homelab-box (daemon timeout).",
+      },
+      {
+        name: "unmatched",
+        item: rexItem(),
+        status: { kind: "unmatched" },
+        expected:
+          'No online Paseo host named homelab matched. If homelab is already connected to Paseo, set that host\'s label to exactly "homelab". Otherwise run this on homelab and connect Paseo to it to open or attach chats here.',
+      },
+    ];
+
+    for (const c of cases) {
+      const hosts = makeRemoteHosts(new Map([["homelab", c.status]]));
+      const tree = await renderPaneSheet({ item: c.item, remoteHosts: hosts, navigation: nav });
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+      expect(banner, c.name).toBeDefined();
+      const bannerText = textContent(banner);
+      expect(bannerText, c.name).toContain(c.expected);
+      expect(bannerText, c.name).not.toContain("terminal.");
+      expect(bannerText, c.name).not.toContain("open its terminal");
+      expect(collectElements(tree, (el) => el.type === Button && el.props?.label === "Open in terminal"), c.name).toEqual([]);
+    }
+
+    // Legacy client (no remoteHosts): the setup text drops "Here you can open its terminal" for Rex.
+    const legacyTree = await renderPaneSheet({ item: rexItem(), navigation: nav });
+    const legacyBanner = collectElements(legacyTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(textContent(legacyBanner)).toContain(
+      "Attaching a new chat or restarting the agent needs homelab's own Paseo daemon: run this on homelab, then connect Paseo to it.",
+    );
+    expect(textContent(legacyBanner)).not.toContain("open its terminal");
+    expect(textContent(legacyBanner)).not.toContain("Here you can open");
+
+    // A legacy Rex pane with a bound chat keeps the chat half of that sentence.
+    const boundLegacyTree = await renderPaneSheet({
+      item: flatItem(piAgent("rex:homelab/block:b-9", { backend: "rex", attach: null, attachCommand: "", paseoAgentId: "agent-1" })),
+      navigation: nav,
+    });
+    const boundLegacyBanner = collectElements(boundLegacyTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(textContent(boundLegacyBanner)).toContain("Here you can open its chat. Attaching a new chat");
+
+    // The same legacy banner on a herdr-core pane (it has an attach command) still offers both.
+    const hcLegacyTree = await renderPaneSheet({
+      item: flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "", paseoAgentId: "agent-1" })),
+      navigation: nav,
+    });
+    const hcLegacyBanner = collectElements(hcLegacyTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(textContent(hcLegacyBanner)).toContain("Here you can open its terminal and its chat. Attaching a new chat");
   });
 
   it("supports cross-host Rex remote panes (ready, offline, and legacy omitted remoteHosts), and keeps local panes banner-free", async () => {
