@@ -6,6 +6,7 @@ import { MuxChatViewer } from "./client/chat-viewer";
 import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
+import { registerWorkspaceLayout } from "./client/terminal-focus";
 import { ActivityGroupRow } from "./client/activity-group-row";
 import { DecisionRow } from "./client/decision-row";
 import { ACTIVITY_GROUP_KIND, ACTIVITY_GROUP_VERSION, ActivityGroupDataSchema } from "./shared/activity-group";
@@ -66,6 +67,9 @@ export default function contribute(client: PluginClientContext) {
   if (typeof client.addComposerPillItem === "function") {
     cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
     cleanups.push(client.addComposerPillItem({ id: "mux-pending-steers", title: "Queued", Component: MuxPendingSteersPill }));
+  }
+  if (typeof client.workspaceLayout === "function") {
+    cleanups.push(registerWorkspaceLayout((workspaceId) => client.workspaceLayout(workspaceId)));
   }
   return () => {
     for (const cleanup of cleanups) cleanup();

@@ -13,13 +13,13 @@ function fakePaseo(daemon: Record<string, unknown>): PluginPaseoApi & { dispose(
 describe("createMuxTerminal", () => {
   const pane = { label: "proj", paneId: "w9:p1", terminalId: "t-9", cwd: "/repo" };
   it("opens the new pane as a Paseo terminal and never creates a chat", async () => {
-    const create = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({ id: "paseo-term-9" }));
     const open = vi.fn(async () => ({ id: "paseo-ws", terminals: { create } }));
     const createAgent = vi.fn();
     const attach = { command: "/bin/herdr", args: ["terminal", "attach", "t-9"] };
     const createWorkspace = vi.fn(async () => ({ ...pane, attach }));
     const result = await createMuxTerminal({ workspaces: { open }, agents: { create: createAgent } } as never, " /repo ", createWorkspace);
-    expect(result).toEqual({ agentId: null, workspaceId: "paseo-ws", note: null });
+    expect(result).toEqual({ agentId: null, workspaceId: "paseo-ws", terminalId: "paseo-term-9", note: null });
     expect(createWorkspace).toHaveBeenCalledExactlyOnceWith("/repo");
     expect(open).toHaveBeenCalledExactlyOnceWith("/repo");
     expect(create).toHaveBeenCalledExactlyOnceWith({ name: "Terminal: proj", command: "/bin/herdr", args: ["terminal", "attach", "t-9"] });
@@ -53,10 +53,10 @@ describe("createMuxTerminal", () => {
 
 describe("openMuxTerminal", () => {
   it("opens the folder's workspace and runs the attach command in a terminal without a shell", async () => {
-    const create = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({ id: "term-1" }));
     const open = vi.fn(async () => ({ id: "ws-1", terminals: { create } }));
-    const id = await openMuxTerminal({ workspaces: { open } } as never, { cwd: "/repo", attach: { command: "/bin/herdr", args: ["agent", "attach", "x"] }, name: "The backend: x" });
-    expect(id).toBe("ws-1");
+    const opened = await openMuxTerminal({ workspaces: { open } } as never, { cwd: "/repo", attach: { command: "/bin/herdr", args: ["agent", "attach", "x"] }, name: "The backend: x" });
+    expect(opened).toEqual({ workspaceId: "ws-1", terminalId: "term-1" });
     expect(create).toHaveBeenCalledExactlyOnceWith({ name: "The backend: x", command: "/bin/herdr", args: ["agent", "attach", "x"] });
   });
   it("refuses a pane with no attach command or no folder before touching Paseo", async () => {
@@ -66,15 +66,15 @@ describe("openMuxTerminal", () => {
     expect(open).not.toHaveBeenCalled();
   });
   it("opens remote herdr-core panes in the local daemon's home folder instead of the remote cwd", async () => {
-    const create = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({ id: "term-remote-1" }));
     const open = vi.fn(async () => ({ id: "ws-local", terminals: { create } }));
     const resolveHome = vi.fn(async () => "/Users/yue");
-    const id = await openMuxTerminal(
+    const opened = await openMuxTerminal(
       { workspaces: { open } } as never,
       { cwd: "/home/yue/repo/quipu", attach: { command: "/Users/yue/.local/bin/herdr-core", args: ["attach", "homelab/t3"] }, name: "herdr-core: antigravity", terminalId: "hc:homelab/t3" },
       resolveHome,
     );
-    expect(id).toBe("ws-local");
+    expect(opened).toEqual({ workspaceId: "ws-local", terminalId: "term-remote-1" });
     expect(resolveHome).toHaveBeenCalledWith("~");
     expect(open).toHaveBeenCalledWith("/Users/yue");
     expect(create).toHaveBeenCalledWith({
@@ -94,20 +94,20 @@ describe("openMuxTerminal", () => {
 
 describe("openNewPane", () => {
   it("opens a new remote herdr-core pane in the daemon's home folder, even without a folder of its own", async () => {
-    const create = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({ id: "term-home" }));
     const open = vi.fn(async () => ({ id: "ws-home", terminals: { create } }));
     const remote = { terminalId: "hc:homelab/t9", paneId: "p", cwd: "/home/yue/repo" };
     const resolveHome = vi.fn(async () => "/Users/yue");
-    expect(await openNewPane({ workspaces: { open } } as never, remote, null, "repo", resolveHome)).toEqual({ agentId: null, workspaceId: "ws-home", note: null });
+    expect(await openNewPane({ workspaces: { open } } as never, remote, null, "repo", resolveHome)).toEqual({ agentId: null, workspaceId: "ws-home", terminalId: "term-home", note: null });
     expect(open).toHaveBeenCalledExactlyOnceWith("/Users/yue");
     expect(create).toHaveBeenCalledWith({ name: "herdr-core: repo", command: "herdr-core", args: ["attach", "homelab/t9"] });
     await expect(openNewPane({ workspaces: { open } } as never, { ...remote, cwd: null }, null, "repo")).rejects.toThrow(/couldn't open it here: This pane runs on another machine/);
   });
   it("falls back to the workspace folder when the backend reports none for the pane, and opens nothing without any folder", async () => {
-    const create = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({ id: "term-tmux-3" }));
     const open = vi.fn(async () => ({ id: "ws", terminals: { create } }));
     const fresh = { terminalId: "tmux:%3", paneId: "p", cwd: null };
-    expect(await openNewPane({ workspaces: { open } } as never, fresh, "/ws", "api")).toEqual({ agentId: null, workspaceId: "ws", note: null });
+    expect(await openNewPane({ workspaces: { open } } as never, fresh, "/ws", "api")).toEqual({ agentId: null, workspaceId: "ws", terminalId: "term-tmux-3", note: null });
     expect(open).toHaveBeenCalledExactlyOnceWith("/ws");
     expect((await openNewPane({ workspaces: { open } } as never, fresh, null, "api")).note).toMatch(/Opened a new terminal in api/);
   });
