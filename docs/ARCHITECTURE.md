@@ -117,6 +117,10 @@ Everything lives in one `/tmp/pmx-e2e-*` directory (short, for macOS's 104-byte 
 
 `test/real-cli-canary.integration.ts` is an opt-in local / scheduled canary (not run in per-PR CI) that launches real locally installed `claude`, `codex`, `pi`, and `agy` CLIs inside an isolated `/tmp/pmx-canary-*` sandbox with placeholder credentials (zero LLM tokens), verifies Claude workspace-trust Allow (`<= 5s` to input-ready), Codex/Pi/Antigravity cold-start identification & Pi companion socket handshake, and runs `scripts/capture-tui-fixtures.mjs --diff` for upstream TUI drift detection. See [plugin/test/fixtures/tui/README.md](../plugin/test/fixtures/tui/README.md) for prerequisites, isolation details, and drift troubleshooting.
 
+### Frontend end-to-end gate (`npm run test:e2e:frontend`)
+
+`test/frontend-e2e.integration.ts` starts an isolated `paseo daemon run` on an ephemeral TCP port (`127.0.0.1:<port>`) with `PASEO_WEB_UI_ENABLED=true`, installs this plugin (staged without `node_modules`), backs it with isolated `tmux` and `herdr-core`, and drives Paseo's real bundled Web UI (`@getpaseo/server/dist/server/web-ui/`) in headless Playwright Chromium across both `1280×800` desktop and `390×844` mobile viewports. It uses zero LLM tokens (POSIX process stubs, sanitized cold-start catalog fixtures, and Stage 2.1 recorded TUI frames), hard-blocks `:6767` in Playwright, and runs in Linux CI (`e2e-frontend` job in `.github/workflows/ci.yml`, pinned to `@getpaseo/cli@0.20.3` with `PASEO_MUX_E2E_STRICT_VERSION=1` so daemon and frontend never drift). Gating assertions verify DOM state and `boundingBox()` geometry only; review screenshots (Overview, NewSheet, PaneSheet, plugin approval, and native TUI workspace-trust approval card) are uploaded as non-gating artifacts. See [plugin/test/e2e-frontend/README.md](../plugin/test/e2e-frontend/README.md) for prerequisites and environment overrides.
+
 ## Conventions
 
 - Server code imports types only from `@getpaseo/plugin`, never `@getpaseo/client` or `@getpaseo/server`.
