@@ -1,6 +1,8 @@
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "./contracts.js";
 
 const SAFE_HC_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_REX_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
+const SAFE_REX_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /**
  * The remote host/machine a pane or workspace runs on, or null for a local pane or another backend:
@@ -24,21 +26,39 @@ export function remoteHostOf(terminalId: string): string | null {
 }
 
 /**
- * Restore a remote `herdr-core` terminal or pane ID (`hc:<machine>/<addr>`) to its local ID on `<machine>` (`hc:<addr>`).
+ * Restore a remote terminal or pane ID to its local ID on the target machine:
+ * - `herdr-core`: `hc:<machine>/<addr>` -> `hc:<addr>`
+ * - `rex`: `rex:<host>/block:<uuid>` -> `rex:block:<uuid>`
  *
- * `herdr-core` uses the same `hc:<machine>/<addr>` format for both `terminalId` and `paneId`.
- * Returns `null` for Rex (`rex:...`), tmux (`tmux:...`), local `herdr-core` (`hc:<addr>`), workspace/tab IDs, or malformed IDs.
+ * Both backends use the same format for `terminalId` and `paneId`.
+ * Returns `null` for local IDs (`hc:<addr>`, `rex:block:<uuid>`), tmux (`tmux:...`), workspace/tab/session/window IDs,
+ * or malformed IDs.
  */
 export function localTerminalIdOnRemote(id: string): string | null {
-  if (typeof id !== "string" || !id.startsWith("hc:")) return null;
-  const raw = id.slice(3);
-  if (raw.length === 0 || raw.length > 130 || raw.includes("..")) return null;
-  const slash = raw.indexOf("/");
-  if (slash <= 0 || slash === raw.length - 1 || raw.indexOf("/", slash + 1) !== -1) return null;
-  const machine = raw.slice(0, slash);
-  const addr = raw.slice(slash + 1);
-  if (!SAFE_HC_SEGMENT_RE.test(machine) || !SAFE_HC_SEGMENT_RE.test(addr)) return null;
-  return `hc:${addr}`;
+  if (typeof id !== "string") return null;
+  if (id.startsWith("hc:")) {
+    const raw = id.slice(3);
+    if (raw.length === 0 || raw.length > 130 || raw.includes("..")) return null;
+    const slash = raw.indexOf("/");
+    if (slash <= 0 || slash === raw.length - 1 || raw.indexOf("/", slash + 1) !== -1) return null;
+    const machine = raw.slice(0, slash);
+    const addr = raw.slice(slash + 1);
+    if (!SAFE_HC_SEGMENT_RE.test(machine) || !SAFE_HC_SEGMENT_RE.test(addr)) return null;
+    return `hc:${addr}`;
+  }
+  if (id.startsWith("rex:")) {
+    const raw = id.slice(4);
+    const slash = raw.indexOf("/");
+    if (slash <= 0 || slash === raw.length - 1 || raw.indexOf("/", slash + 1) !== -1) return null;
+    const host = raw.slice(0, slash);
+    const rest = raw.slice(slash + 1);
+    if (host.includes("..") || !SAFE_REX_HOST_RE.test(host)) return null;
+    if (!rest.startsWith("block:")) return null;
+    const uuid = rest.slice("block:".length);
+    if (uuid.includes("..") || !SAFE_REX_PART_RE.test(uuid)) return null;
+    return `rex:${rest}`;
+  }
+  return null;
 }
 
 export type RemoteHostConnectionStatus = "idle" | "connecting" | "online" | "offline" | "error";

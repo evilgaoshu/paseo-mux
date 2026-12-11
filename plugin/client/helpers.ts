@@ -388,12 +388,13 @@ export function rowActions(
     return { openAgent: null, openTerminal, restart };
   }
 
-  if (remote && agent.terminalId?.startsWith("hc:") && machine) {
+  if (remote && agent.terminalId && machine) {
+    const prefix = agent.terminalId.startsWith("hc:") ? "hc:" : "rex:";
     const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
     const paneIdValid =
       agent.paneId === undefined ||
-      (!agent.paneId.startsWith("hc:") && remoteHostOf(agent.paneId) === null) ||
-      (remoteHostOf(agent.paneId) === machine && localTerminalIdOnRemote(agent.paneId) !== null);
+      (!agent.paneId.startsWith("hc:") && !agent.paneId.startsWith("rex:") && remoteHostOf(agent.paneId) === null) ||
+      (agent.paneId.startsWith(prefix) && remoteHostOf(agent.paneId) === machine && localTerminalIdOnRemote(agent.paneId) !== null);
 
     let resolvedTarget: (RemoteHostTargetState & { readonly serverId: string }) | null = null;
     if (opts.remoteTarget) {

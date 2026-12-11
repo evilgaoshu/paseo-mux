@@ -966,7 +966,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     expect(textContent(mixedTree)).not.toContain("set up Paseo on homelab");
     expect(collectElements(mixedTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
 
-    // 6. Rex workspace keeps existing setup footnote even when remoteHosts has a ready entry.
+    // 6. Rex workspace follows cross-host status (hides setup footnote when ready, shows offline/unmatched/legacy hints).
     const rexWorkspaces: OverviewWorkspace[] = [
       {
         workspaceId: "rex:homelab/session:s-1",
@@ -979,9 +979,20 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
         tabs: [{ tabId: "rex:homelab/window:w-1", number: 1, label: "w1", focused: true, status: "idle", agents: [piAgent("rex:homelab/block:b-1")] }],
       },
     ];
-    const rexTree = renderSection(rexWorkspaces, readyHosts);
-    expect(textContent(rexTree)).toContain("Remote host · set up Paseo on homelab to attach chats");
-    expect(collectElements(rexTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
+    const rexReadyTree = renderSection(rexWorkspaces, readyHosts);
+    expect(textContent(rexReadyTree)).not.toContain("Remote host");
+    expect(collectElements(rexReadyTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    const rexOfflineTree = renderSection(
+      rexWorkspaces,
+      makeHosts([["homelab", { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab", connectionStatus: "offline" }]]),
+    );
+    expect(textContent(rexOfflineTree)).toContain("Remote host · homelab is offline in Paseo");
+    expect(collectElements(rexOfflineTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toEqual([]);
+
+    const rexLegacyTree = renderSection(rexWorkspaces, null);
+    expect(textContent(rexLegacyTree)).toContain("Remote host · set up Paseo on homelab to attach chats");
+    expect(collectElements(rexLegacyTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
   });
 });
 

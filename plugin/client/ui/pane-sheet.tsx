@@ -47,7 +47,6 @@ function muxProvidersIncludes(providers: ReadonlySet<string> | readonly string[]
 function remotePaneBanner(
   agent: { plain: boolean; provider: string | null; cwd: string | null },
   remoteMachine: string | null,
-  isRemoteHc: boolean,
   canNavigate: boolean,
   hasOpenAgent: boolean,
   remoteHosts: RemoteHostsState | null | undefined,
@@ -56,9 +55,6 @@ function remotePaneBanner(
   if (!remoteMachine) return null;
   const title = `Runs on ${remoteMachine}`;
   const defaultSetupText = `Here you can open its terminal${hasOpenAgent ? " and its chat" : ""}. Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`;
-  if (!isRemoteHc) {
-    return { tone: "accent", title, text: defaultSetupText, showInstallCommand: true };
-  }
   switch (remoteStatus?.kind) {
     case "ready": {
       if (hasOpenAgent || agent.plain || !canNavigate || !agent.provider) {
@@ -182,8 +178,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const toast = useToast();
   const label = agentLabel(agent);
   const remoteMachine = remoteHostOf(agent.terminalId);
-  const isRemoteHc = Boolean(remoteMachine && agent.terminalId.startsWith("hc:"));
-  const remoteStatus = isRemoteHc && remoteMachine ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
+  const remoteStatus = remoteMachine ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
   const actions = rowActions(agent, {
     canNavigate: Boolean(navigation),
     remoteTarget: remoteStatus?.kind === "ready" ? remoteStatus.target : null,
@@ -256,7 +251,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const copyText = useCopyText();
   const installCompanion = useInstallCompanion();
 
-  const remoteBanner = remotePaneBanner(agent, remoteMachine, isRemoteHc, Boolean(navigation), Boolean(actions.openAgent), remoteHosts, remoteStatus);
+  const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), remoteHosts, remoteStatus);
   const piCompanion = isLocalPiAgent(agent) ? companion : null;
   const replacingCompanion = piCompanion?.action === "replace";
   const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;

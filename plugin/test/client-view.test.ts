@@ -477,21 +477,33 @@ describe("remote poll gating", () => {
     expect(remotePollServerIds(resolutions, "gone", true).size).toBe(0);
   });
 
-  it("polls no remote host under a tmux or Rex Backend filter, which hides every remote herdr-core pane", () => {
+  it("polls no remote host under a tmux Backend filter, which has no remote panes", () => {
     for (const hostFilter of ["all", "homelab", "sgcc"]) {
       expect(remotePollServerIds(resolutions, hostFilter, true, "tmux").size).toBe(0);
-      expect(remotePollServerIds(resolutions, hostFilter, true, "rex").size).toBe(0);
     }
-    expect(remotePollServerIds(resolutions, "all", true, "rex")).toBe(remotePollServerIds(new Map(), "all", false));
+    expect(remotePollServerIds(resolutions, "all", true, "tmux")).toBe(remotePollServerIds(new Map(), "all", false));
   });
 
-  it("polls under the all and herdr-core Backend filters exactly as the Host filter alone decides", () => {
+  it("polls under the all, herdr-core, and rex Backend filters as the Host filter decides (and scopes per machine when machineBackends is provided)", () => {
     for (const hostFilter of ["all", LOCAL_HOST, "homelab", "sgcc", "lacc"]) {
       const hostOnly = [...remotePollServerIds(resolutions, hostFilter, true)];
       expect([...remotePollServerIds(resolutions, hostFilter, true, "all")]).toEqual(hostOnly);
       expect([...remotePollServerIds(resolutions, hostFilter, true, "herdr-core")]).toEqual(hostOnly);
+      expect([...remotePollServerIds(resolutions, hostFilter, true, "rex")]).toEqual(hostOnly);
     }
     expect([...remotePollServerIds(resolutions, "all", true, "herdr-core")]).toEqual(["srv_homelab", "srv_sgcc"]);
+    expect([...remotePollServerIds(resolutions, "all", true, "rex")]).toEqual(["srv_homelab", "srv_sgcc"]);
+
+    const machineBackends = new Map<string, ReadonlySet<"herdr-core" | "rex" | "tmux">>([
+      ["homelab", new Set(["herdr-core"])],
+      ["sgcc", new Set(["rex"])],
+    ]);
+    expect([...remotePollServerIds(resolutions, "all", true, "all", machineBackends)]).toEqual(["srv_homelab", "srv_sgcc"]);
+    expect([...remotePollServerIds(resolutions, "all", true, "herdr-core", machineBackends)]).toEqual(["srv_homelab"]);
+    expect([...remotePollServerIds(resolutions, "all", true, "rex", machineBackends)]).toEqual(["srv_sgcc"]);
+    expect(remotePollServerIds(resolutions, "homelab", true, "rex", machineBackends).size).toBe(0);
+    expect(remotePollServerIds(resolutions, "sgcc", true, "herdr-core", machineBackends).size).toBe(0);
+    expect(remotePollServerIds(resolutions, "all", true, "tmux", machineBackends).size).toBe(0);
   });
 
   it("polls nothing while the app is in the background, whatever the filter", () => {
