@@ -16,7 +16,7 @@ import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from ".
 import {
   asRecord,
   asString,
-  extractResumeArgvs,
+  extractResumeRecords,
   mapRexProgramStatus,
   parseJsonSafe,
   parseProcessPayload,
@@ -265,8 +265,15 @@ export class RexInspector {
       readFallback: async () => {
         // Layer 4: Native OSC 7577 `program_resume_records`
         const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
-        for (const argv of extractResumeArgvs(resumeRaw)) {
-          const ref = extractSessionRefFromArgv(agentKind, argv);
+        const probes = this.config.getProbes();
+        for (const rec of extractResumeRecords(resumeRaw)) {
+          if (rec.program) {
+            const recKind = probes.mapAppHint(rec.program);
+            if (recKind && recKind !== agentKind && probes.entries.some((entry) => entry.kind === recKind)) {
+              continue;
+            }
+          }
+          const ref = extractSessionRefFromArgv(agentKind, rec.argv);
           if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
         }
         return null;
