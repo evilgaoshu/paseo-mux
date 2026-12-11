@@ -9,6 +9,7 @@ import {
   type OverviewAgent,
 } from "../../shared/rpc.js";
 import { openMuxTerminal, type ResolveHome } from "../actions.js";
+import { openWorkspaceTerminal } from "../terminal-focus.js";
 import {
   backendLabel,
   backendOf,
@@ -149,9 +150,9 @@ export function useOpenTerminal(navigation: Navigation) {
   return useMutation({
     mutationFn: ({ agent, label, workspaceId }: { agent: OverviewAgent; label: string; workspaceId?: string }) =>
       openMuxTerminal(paseo, { cwd: agent.cwd, attach: agent.attach, name: `${backendLabel(backendOf(agent))}: ${label}`, terminalId: agent.terminalId, workspaceId }, resolveHome),
-    onSuccess: (workspaceId, { agent }) => {
+    onSuccess: ({ workspaceId, terminalId }, { agent }) => {
       markPaneSeen({ terminalId: agent.terminalId });
-      navigation?.openWorkspace({ workspaceId });
+      openWorkspaceTerminal(navigation, workspaceId, terminalId);
     },
   });
 }

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { registerWorkspaceLayout } from "../client/terminal-focus.js";
 import type { LaunchAgentOption } from "../client/helpers.js";
 import type { BackendsHealth, LaunchBackendWire } from "../shared/rpc.js";
 
@@ -438,15 +439,32 @@ describe("NewSheet error toast and re-entry guard", () => {
     expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "ag-1" });
     expect(mockToast.show).not.toHaveBeenCalled();
 
-    // Workspace terminal open while mounted: closes, navigates to workspace, no completion toast.
-    const workspaceCall = submitStart(rendered.tree);
-    const workspaceResult = { agentId: null, workspaceId: "ws-2", note: null };
-    mutationOnSuccess(workspaceResult);
-    workspaceCall.onSuccess!(workspaceResult);
-    expect(onChanged).toHaveBeenCalledTimes(2);
-    expect(onClose).toHaveBeenCalledTimes(2);
-    expect(navigation.openWorkspace).toHaveBeenCalledWith({ workspaceId: "ws-2" });
-    expect(mockToast.show).not.toHaveBeenCalled();
+    // Workspace terminal open while mounted: closes, opens paseo/terminal tab, navigates to workspace, no completion toast.
+    const layoutOpen = vi.fn(() => ({ tabId: "tab-term-2", paneId: "main" }));
+    const unregisterLayout = registerWorkspaceLayout(() => ({
+      workspaceId: "ws-2",
+      open: layoutOpen,
+      focus: vi.fn(),
+      close: vi.fn(),
+      move: vi.fn(),
+      closePane: vi.fn(),
+      explorer: { show: vi.fn(), hide: vi.fn(), toggle: vi.fn() },
+      get: () => ({ panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }),
+      subscribe: () => () => {},
+    }));
+    try {
+      const workspaceCall = submitStart(rendered.tree);
+      const workspaceResult = { agentId: null, workspaceId: "ws-2", terminalId: "term-2", note: null };
+      mutationOnSuccess(workspaceResult);
+      workspaceCall.onSuccess!(workspaceResult);
+      expect(onChanged).toHaveBeenCalledTimes(2);
+      expect(onClose).toHaveBeenCalledTimes(2);
+      expect(layoutOpen).toHaveBeenCalledExactlyOnceWith({ panelId: "paseo/terminal", params: { terminalId: "term-2" } });
+      expect(navigation.openWorkspace).toHaveBeenCalledWith({ workspaceId: "ws-2" });
+      expect(mockToast.show).not.toHaveBeenCalled();
+    } finally {
+      unregisterLayout();
+    }
 
     // Note result while mounted: closes and shows the note toast exactly once (no duplicate from mutation-level onSuccess).
     const noteCall = submitStart(rendered.tree);

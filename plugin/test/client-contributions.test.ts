@@ -64,11 +64,11 @@ describe("client contributions", () => {
     cleanup();
   });
 
-  it("skips addComposerPillItem and addSlashCommand cleanly on older Paseo hosts", async () => {
+  it("skips addComposerPillItem, addSlashCommand, and workspaceLayout cleanly on older Paseo hosts", async () => {
     const methods: string[] = [];
     const client = new Proxy({}, {
       get: (_target, method: string) => {
-        if (method === "addComposerPillItem" || method === "addSlashCommand") return undefined;
+        if (method === "addComposerPillItem" || method === "addSlashCommand" || method === "workspaceLayout") return undefined;
         return () => {
           methods.push(method);
           return () => {};
@@ -80,6 +80,7 @@ describe("client contributions", () => {
     const cleanup = contribute(client as never);
     expect(methods).not.toContain("addComposerPillItem");
     expect(methods).not.toContain("addSlashCommand");
+    expect(methods).not.toContain("workspaceLayout");
     expect(() => cleanup()).not.toThrow();
   });
 
