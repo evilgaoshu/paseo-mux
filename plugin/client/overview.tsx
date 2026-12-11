@@ -3,7 +3,7 @@ import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { FlatList, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { clockSkewMs } from "./time.js";
 import {
   availableBackends,
@@ -29,7 +29,7 @@ import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
-import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitives.js";
+import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, StatusIcon } from "./ui/primitives.js";
 import { SPACE, toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
@@ -288,9 +288,29 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
           </View>
           <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Status">
             <Text style={styles.filterLabel}>Status</Text>
-            {visibleFilters.map(({ id, label }) => (
-              <Chip key={id} label={label} count={counts[id]} selected={filter === id} tone={id === "blocked" ? "warning" : id === "finished" ? "success" : undefined} onPress={() => setFilter(id)} accessibilityRole="tab" styles={styles} theme={theme} />
-            ))}
+            {visibleFilters.map(({ id, label }) => {
+              const selected = filter === id;
+              const iconTone = statusFilterIconTone(id);
+              const iconColor = selected
+                ? toneColor(theme, "accent")
+                : iconTone && iconTone !== "muted"
+                  ? toneColor(theme, iconTone)
+                  : theme.colors.foregroundMuted;
+              return (
+                <Chip
+                  key={id}
+                  label={label}
+                  count={counts[id]}
+                  selected={selected}
+                  tone={id === "blocked" ? "warning" : id === "finished" ? "success" : undefined}
+                  icon={id === "all" ? undefined : <StatusIcon filter={id} color={iconColor} size={12} />}
+                  onPress={() => setFilter(id)}
+                  accessibilityRole="tab"
+                  styles={styles}
+                  theme={theme}
+                />
+              );
+            })}
           </View>
           {multiHost ? (
             <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Host">
@@ -338,18 +358,23 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
                 styles={styles}
                 theme={theme}
               />
-              {backends.map((backend) => (
-                <Chip
-                  key={backend}
-                  label={backendLabel(backend)}
-                  count={perBackendCounts[backend] ?? 0}
-                  selected={activeBackend === backend}
-                  onPress={() => setBackendFilter(backend)}
-                  accessibilityRole="tab"
-                  styles={styles}
-                  theme={theme}
-                />
-              ))}
+              {backends.map((backend) => {
+                const selected = activeBackend === backend;
+                const iconColor = selected ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
+                return (
+                  <Chip
+                    key={backend}
+                    label={backendLabel(backend)}
+                    count={perBackendCounts[backend] ?? 0}
+                    selected={selected}
+                    icon={<BackendIcon backend={backend} color={iconColor} size={12} />}
+                    onPress={() => setBackendFilter(backend)}
+                    accessibilityRole="tab"
+                    styles={styles}
+                    theme={theme}
+                  />
+                );
+              })}
             </View>
           ) : null}
         </View>

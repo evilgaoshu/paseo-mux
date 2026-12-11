@@ -1,9 +1,10 @@
 import { useMemo, type ReactNode } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import type { PluginSvgIcon } from "@getpaseo/plugin";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type { PaneAgentStatus } from "../../shared/rpc.js";
-import { harnessBadgeSpec, statusGlyph, statusTone, type StatusTone } from "../helpers.js";
+import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
+import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusGlyph, statusTone, type StatusFilterId, type StatusTone } from "../helpers.js";
 import { toneColor, type Styles, type Theme } from "./styles.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
@@ -196,6 +197,22 @@ export function StatusGlyph({ status, plain, styles, theme }: { status: PaneAgen
 /** Framed host badge with a Lucide icon (`Server` for remote peers, `Laptop` for this machine). */
 export function HostIcon({ remote, color, size = 12 }: { remote: boolean; color: string; size?: number }) {
   return <Icon name={remote ? "Server" : "Laptop"} size={size} color={color} />;
+}
+
+/** Lucide icon for a Status filter chip (`CircleAlert`, `CircleCheck`, `Play`, `Circle`, `Terminal`). */
+export function StatusIcon({ filter, color, size = 12 }: { filter: StatusFilterId; color: string; size?: number }) {
+  return <Icon name={statusFilterIconName(filter)} size={size} color={color} />;
+}
+
+const BACKEND_ICONS: Record<BackendKind, PluginSvgIcon> = {
+  "herdr-core": { svg: backendIconSvg("herdr-core") },
+  rex: { svg: backendIconSvg("rex") },
+  tmux: { svg: backendIconSvg("tmux") },
+};
+
+/** Monochrome brand SVG icon for a Backend filter chip (`herdr-core`, `rex`, `tmux`). */
+export function BackendIcon({ backend, color, size = 12 }: { backend: BackendKind; color: string; size?: number }) {
+  return <Icon icon={BACKEND_ICONS[backend]} size={size} color={color} />;
 }
 
 export function HostBadge({ host, remote, styles, theme }: { host: string; remote: boolean; styles: Styles; theme: Theme }) {
