@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "agy",
+  "scenario": "trust-prompt-nav-deny",
+  "description": "Interactive workspace trust navigation & Deny sequence: initial (> Yes, I trust this folder) -> Down (> No, exit) -> Up (> Yes, I trust this folder) -> Esc (exits cleanly; host settings.json untouched)",
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.29",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy"
+  ],
+  "capturedAt": "2026-12-11T15:02:57.604Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "2f9049f7741bf8146539e6667689a29f8798856c837f8161b4897b67157ec0dd",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "agy/trust-prompt-nav-deny.00-initial.screen.txt",
+      "screenSha256": "6089f76eb1543bdc946b3ff53519946d6283ac6191a1fd469ab12c99bf16ea11",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-down",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "agy/trust-prompt-nav-deny.01-after-down.screen.txt",
+      "screenSha256": "534a54eb171d806fb5388b0de93072c1a224885328a08a487f01cb8caa7bfc90",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-up",
+      "keys": [
+        "up"
+      ],
+      "tmuxKeys": [
+        "Up"
+      ],
+      "screenFile": "agy/trust-prompt-nav-deny.02-after-up.screen.txt",
+      "screenSha256": "cd8a5c6def7622e8468d18bbf5b254b55dd9ec4fa86daec3bd22a62f0314312c",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "agy/trust-prompt-nav-deny.03-after-esc.screen.txt",
+      "screenSha256": "83d4afd2b1a1da0de938fe518a8217c238211722a29c9a7a018460b5ab765cb4",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": true,
+      "redactions": []
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "pi",
+  "scenario": "trust-prompt-deny",
+  "description": "Interactive project trust Deny sequence: initial (Trust highlighted) -> Esc (idle untrusted prompt)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "1.9.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--no-session",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-mcp",
+    "--no-context-files",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-11T15:02:52.341Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd",
+    "temp_parent"
+  ],
+  "sequenceSha256": "10bfad3be350b53b3147a28344a114b01836c3174cd7135aad3c900b3125bd35",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "pi/trust-prompt-deny.00-initial.screen.txt",
+      "screenSha256": "edb9221972b0369e3d114553d4a9317977e2c4bb7943f9a2542fc806487ba3a5",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd",
+        "temp_parent"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "pi/trust-prompt-deny.01-after-esc.screen.txt",
+      "screenSha256": "e890e1be8d929ecda3c44bb2ffec9ac584a33660151fa8d05d7112a59d311ec0",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

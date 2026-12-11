@@ -476,5 +476,56 @@
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.172.0"
     }
+  ],
+  "sequences": [
+    {
+      "agent": "claude",
+      "scenario": "trust-prompt-allow",
+      "metaFile": "claude/trust-prompt-allow.meta.json",
+      "stepCount": 3,
+      "cliVersion": "2.1.332 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "trust-prompt-deny",
+      "metaFile": "claude/trust-prompt-deny.meta.json",
+      "stepCount": 2,
+      "cliVersion": "2.1.332 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "trust-prompt-allow",
+      "metaFile": "codex/trust-prompt-allow.meta.json",
+      "stepCount": 2,
+      "cliVersion": "codex-cli 0.177.1"
+    },
+    {
+      "agent": "codex",
+      "scenario": "trust-prompt-deny",
+      "metaFile": "codex/trust-prompt-deny.meta.json",
+      "stepCount": 2,
+      "cliVersion": "codex-cli 0.177.1"
+    },
+    {
+      "agent": "pi",
+      "scenario": "trust-prompt-allow",
+      "metaFile": "pi/trust-prompt-allow.meta.json",
+      "stepCount": 2,
+      "cliVersion": "1.9.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "trust-prompt-deny",
+      "metaFile": "pi/trust-prompt-deny.meta.json",
+      "stepCount": 2,
+      "cliVersion": "1.9.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "trust-prompt-nav-deny",
+      "metaFile": "agy/trust-prompt-nav-deny.meta.json",
+      "stepCount": 4,
+      "cliVersion": "1.5.29"
+    }
   ]
 }

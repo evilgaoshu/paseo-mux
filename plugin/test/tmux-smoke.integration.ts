@@ -16,7 +16,14 @@ import {
 } from "../server/backend/protocol.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
+import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { createTmuxClient } from "../server/tmux/client.js";
+import {
+  launchTmuxReplayPane,
+  loadRecordedTuiSequence,
+  sequenceToReplayScript,
+} from "./support/tui-replay.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -399,4 +406,144 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 20_000);
+
+  it("replays recorded interactive trust-prompt sequences inside a real tmux PTY with 150ms redraw windows", async () => {
+    const replayProbes = (kind: "claude" | "codex") =>
+      createAgentProbeTable([
+        {
+          kind,
+          isProcess: (proc) =>
+            proc.foreground_processes.some(
+              (p) =>
+                p.pid === proc.foreground_process_group_id &&
+                [p.name, p.argv0 ?? "", p.cmdline ?? ""].some(
+                  (value) => value.includes("tui-replay-pty.mjs") || /(?:^|\/)node$/.test(value),
+                ),
+            ),
+        },
+      ]);
+
+    // 1. Claude Code recorded trust-prompt-allow: two-step verified Down -> Enter with 150ms redraw windows.
+    const claudeClient = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-replay-claude"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+      probes: replayProbes("claude"),
+    });
+    const claudeSeq = loadRecordedTuiSequence("claude", "trust-prompt-allow");
+    const claudeScript = sequenceToReplayScript(claudeSeq, {
+      1: { redrawDelayMs: 150 },
+      2: {
+        redrawDelayMs: 150,
+        transientScreens: ["Loading workspace...\n⠋ redrawing"],
+      },
+    });
+    const claudeReplay = await launchTmuxReplayPane(claudeClient, claudeScript, {
+      workDir,
+      readyNeedle: "Is this a project you created or one you trust?",
+      label: "replay-claude",
+    });
+    try {
+      const controller = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: claudeReplay.paneId,
+        paneId: () => claudeReplay.paneId,
+        request: claudeClient.request.bind(claudeClient),
+        signal: controller.signal,
+      };
+      const support = createTuiApprovalSupport({ label: "Claude Code", harness: "claude" });
+      const blockedCtx: ApprovalContext = { pane, status: "blocked" };
+
+      const snap1 = await support.snapshotApprovals!(claudeReplay.target, null, controller.signal, blockedCtx);
+      expect(snap1).not.toBe("unsupported");
+      if (snap1 === "unsupported") return;
+      expect(snap1.pending).toHaveLength(1);
+      const pending = snap1.pending[0]!;
+      expect(pending.kind).toBe("tool");
+      if (pending.kind === "tool") {
+        expect(pending.title).toBe("Claude Code: Is this a project you created or one you trust?");
+      }
+
+      // Allow must send Down, wait through the 150ms PTY redraw to verify "Yes, I trust this folder", then send Enter.
+      const resolved = await support.resolveApproval!(
+        claudeReplay.target,
+        pending.id,
+        { type: "allow" },
+        controller.signal,
+        blockedCtx,
+      );
+      expect(resolved).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+
+      // Poll immediately during the 150ms post-Enter redraw window while status is still "blocked": ZERO duplicate popup.
+      const midRedraw = await support.snapshotApprovals!(claudeReplay.target, 1, controller.signal, blockedCtx);
+      expect(midRedraw !== "unsupported" && midRedraw.pending).toEqual([]);
+
+      // Wait for the real tmux PTY to finish rendering the recorded post-trust idle frame.
+      const idleScreen = await waitForOutput(claudeReplay.readVisible, "Claude Code v2.1.332");
+      expect(idleScreen).toContain("manual mode on");
+      expect(idleScreen).not.toContain("Is this a project you created or one you trust?");
+
+      const keyEvents = (await claudeReplay.readKeyLog()).filter((e) => e.type === "key").map((e) => e.key);
+      expect(keyEvents).toEqual(["down", "enter"]);
+    } finally {
+      await claudeReplay.close();
+      claudeClient.dispose();
+    }
+
+    // 2. Codex recorded trust-prompt-allow: single Enter advances past prompt into real idle composer.
+    const codexClient = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-replay-codex"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+      probes: replayProbes("codex"),
+    });
+    const codexSeq = loadRecordedTuiSequence("codex", "trust-prompt-allow");
+    const codexScript = sequenceToReplayScript(codexSeq, {
+      1: { redrawDelayMs: 150 },
+    });
+    const codexReplay = await launchTmuxReplayPane(codexClient, codexScript, {
+      workDir,
+      readyNeedle: "Trust this folder?",
+      label: "replay-codex",
+    });
+    try {
+      const controller = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: codexReplay.paneId,
+        paneId: () => codexReplay.paneId,
+        request: codexClient.request.bind(codexClient),
+        signal: controller.signal,
+      };
+      const support = createTuiApprovalSupport({ label: "Codex", harness: "codex" });
+      const blockedCtx: ApprovalContext = { pane, status: "blocked" };
+
+      const snap = await support.snapshotApprovals!(codexReplay.target, null, controller.signal, blockedCtx);
+      expect(snap).not.toBe("unsupported");
+      if (snap === "unsupported") return;
+      expect(snap.pending).toHaveLength(1);
+      expect(
+        await support.resolveApproval!(codexReplay.target, snap.pending[0]!.id, { type: "allow" }, controller.signal, blockedCtx),
+      ).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Trust and continue", optionScope: "persistent" },
+      });
+
+      // Poll during the 150ms redraw window -> zero duplicate popup.
+      const duringRedraw = await support.snapshotApprovals!(codexReplay.target, 1, controller.signal, blockedCtx);
+      expect(duringRedraw !== "unsupported" && duringRedraw.pending).toEqual([]);
+
+      const idleScreen = await waitForOutput(codexReplay.readVisible, "Ask Codex to do anything");
+      expect(idleScreen).toContain("Ask Codex to do anything");
+      expect(idleScreen).not.toContain("Trust this folder?");
+
+      const keyEvents = (await codexReplay.readKeyLog()).filter((e) => e.type === "key").map((e) => e.key);
+      expect(keyEvents).toEqual(["enter"]);
+    } finally {
+      await codexReplay.close();
+      codexClient.dispose();
+    }
+  }, 25_000);
 });

@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "trust-prompt-allow",
+  "description": "Interactive workspace trust Allow sequence: initial (No, exit highlighted) -> Down (Yes, I trust this folder) -> Enter (idle prompt)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.332 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--bare"
+  ],
+  "capturedAt": "2026-12-11T15:02:35.566Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "1b7b307899add30c1e92eee43c126400aa5556c435953b5e932c95dbf0cc8a39",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/trust-prompt-allow.00-initial.screen.txt",
+      "screenSha256": "5e8b708f82f1178380c018cb8ca50640d590adc27042d8acef75996e4aa8bb08",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-down",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/trust-prompt-allow.01-after-down.screen.txt",
+      "screenSha256": "ee5da8091e9350f5e1d25433475abc0f7d6c5a609cfbd632d7064f03b203de92",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-enter",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/trust-prompt-allow.02-after-enter.screen.txt",
+      "screenSha256": "1534629b31881095836021fd4fee105c53b987eb5e36c1629f7d01e47e097b37",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "trust-prompt-allow",
+  "description": "Interactive workspace trust Allow sequence: initial (Trust and continue highlighted) -> Enter (idle composer)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.1",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-11T15:02:42.388Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "aab4570f31d8e39407822a4424932c74455fc113cdc9607cbea19e442961ce3e",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/trust-prompt-allow.00-initial.screen.txt",
+      "screenSha256": "74c49782667e8ee3c1d8a6e19d17fd6a02bb1d7ec9785c27db15f41ea53cf700",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-enter",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/trust-prompt-allow.01-after-enter.screen.txt",
+      "screenSha256": "795a26443395c9fc7d0a54a8b92e1f19bfb94f2482c9687698ae67a5c7289a63",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}
