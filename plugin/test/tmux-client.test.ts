@@ -241,6 +241,91 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(sent).toEqual([]);
   });
 
+  it("refuses agent.prompt when tmux's live pane_current_command is a shell, even if the process scan is stale (#154)", async () => {
+    const sent: string[][] = [];
+    const inspectCalls: Array<{ pane: string; fresh: boolean }> = [];
+    let paneCommand = "claude";
+    const client = createTmuxClient({
+      promptEnterDelayMs: 0,
+      hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%5`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, paneCommand, `worker`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+        if (args[0] === "send-keys" || args[0] === "set-buffer" || args[0] === "paste-buffer") {
+          sent.push([...args]);
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      // A process table scanned just before Claude exited: the shell's stale tpgid still names the dead agent.
+      inspectProcess: async (seed, options) => {
+        inspectCalls.push({ pane: seed.paneId, fresh: options?.fresh === true });
+        return {
+          pane_id: seed.paneId,
+          shell_pid: 100,
+          foreground_process_group_id: 105,
+          tty: seed.paneTty,
+          foreground_processes: [{ pid: 105, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+        };
+      },
+    });
+
+    await client.request("agent.prompt", { target: "tmux:%5", text: "Fix tests" });
+    expect(sent.map((args) => args.at(-1))).toEqual(["Fix tests", "Enter"]);
+    // The pre-write occupant check asks for a fresh scan; the snapshot lookup before it does not.
+    expect(inspectCalls.some((call) => call.fresh)).toBe(true);
+    expect(inspectCalls.some((call) => !call.fresh)).toBe(true);
+
+    sent.length = 0;
+    paneCommand = "zsh";
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf build" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("inspects with a fresh scan for live pane.process_info and agent.start, and from the shared table for cached reads (#154)", async () => {
+    const inspectCalls: boolean[] = [];
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%5`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/1`, `zsh`, `worker`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed, options) => {
+        inspectCalls.push(options?.fresh === true);
+        return {
+          pane_id: seed.paneId,
+          shell_pid: 100,
+          foreground_process_group_id: 100,
+          tty: seed.paneTty,
+          foreground_processes: [{ pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+        };
+      },
+    });
+
+    await client.request("pane.process_info", { pane_id: "tmux:%5" });
+    expect(inspectCalls).toEqual([true]);
+
+    inspectCalls.length = 0;
+    await client.paneProcessInfo("tmux:%5", {}, true);
+    expect(inspectCalls).toEqual([false]);
+
+    inspectCalls.length = 0;
+    await client.request("agent.start", { kind: "claude", pane_id: "tmux:%5" });
+    expect(inspectCalls).toEqual([true]);
+  });
+
   it("probes only the target pane for agent.get / agent.prompt / agent.rename, never the whole server (#145)", async () => {
     const sent: string[][] = [];
     const captured: string[] = [];

@@ -93,3 +93,80 @@ describe("createTmuxProcessInspector (linux)", () => {
     expect(info.foreground_processes[0]).toMatchObject({ pid: 300, name: "claude" });
   });
 });
+
+describe("fresh inspection for pre-write checks (#154)", () => {
+  it("linux: { fresh: true } never reuses a /proc table scanned before the call", async () => {
+    const env = fakeProc({
+      100: { comm: "zsh", pgrp: 100, tpgid: 105, argv: ["-zsh"] },
+      105: { comm: "claude", pgrp: 105, argv: ["claude"] },
+    });
+    const inspect = createTmuxProcessInspector(env.deps);
+    await inspect(seed("%1", 100));
+    expect(env.counters.readdir).toBe(1);
+    env.tick(100);
+    await inspect(seed("%1", 100));
+    expect(env.counters.readdir).toBe(1);
+    await inspect(seed("%1", 100), { fresh: true });
+    expect(env.counters.readdir).toBe(2);
+  });
+
+  it("darwin: a cached ps table still shows an exited agent; { fresh: true } rescans and sees the shell", async () => {
+    let clock = 5_000;
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    let psCalls = 0;
+    let tableOut = [
+      `  100   100   105 Ss   s000     ${lstart}      zsh -zsh`,
+      `  105   105   105 S+   s000     ${lstart}   claude claude`,
+    ].join("\n");
+    const inspect = createTmuxProcessInspector({
+      platform: "darwin",
+      now: () => clock,
+      execFile: async () => {
+        psCalls += 1;
+        return { stdout: tableOut };
+      },
+    });
+    const darwinSeed: TmuxPaneSeed = { ...seed("%1", 100), paneTty: "/dev/ttys000" };
+    expect((await inspect(darwinSeed)).foreground_process_group_id).toBe(105);
+    expect(psCalls).toBe(1);
+
+    // Claude exits within the TTL: the shell takes the terminal back.
+    clock += 100;
+    tableOut = `  100   100   100 Ss+  s000     ${lstart}      zsh -zsh\n`;
+
+    // Polling may reuse the shared table (and still sees the dead agent)...
+    expect((await inspect(darwinSeed)).foreground_processes[0]?.name).toBe("claude");
+    expect(psCalls).toBe(1);
+
+    // ...but a pre-write check never does.
+    const live = await inspect(darwinSeed, { fresh: true });
+    expect(psCalls).toBe(2);
+    expect(live.foreground_process_group_id).toBe(100);
+    expect(live.foreground_processes[0]?.name).toBe("zsh");
+  });
+
+  it("darwin: { fresh: true } does not join a shared scan that started before the call", async () => {
+    let clock = 5_000;
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    const pending: Array<(out: string) => void> = [];
+    const inspect = createTmuxProcessInspector({
+      platform: "darwin",
+      now: () => clock,
+      execFile: () => new Promise((resolve) => pending.push((stdout) => resolve({ stdout }))),
+    });
+    const darwinSeed: TmuxPaneSeed = { ...seed("%1", 100), paneTty: "/dev/ttys000" };
+    const polled = inspect(darwinSeed);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(pending).toHaveLength(1);
+
+    clock += 10;
+    const live = inspect(darwinSeed, { fresh: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(pending).toHaveLength(2);
+
+    pending[0]!(`  100   100   105 Ss   s000     ${lstart}      zsh -zsh\n  105   105   105 S+   s000     ${lstart}   claude claude\n`);
+    pending[1]!(`  100   100   100 Ss+  s000     ${lstart}      zsh -zsh\n`);
+    expect((await polled).foreground_processes[0]?.name).toBe("claude");
+    expect((await live).foreground_processes[0]?.name).toBe("zsh");
+  });
+});

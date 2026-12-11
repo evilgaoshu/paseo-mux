@@ -47,7 +47,7 @@ import {
   toTmuxWorkspaceId,
 } from "./ids.js";
 import { createTmuxObserver, DEFAULT_TMUX_POLL_MS, type TmuxObserverSnapshot } from "./observer.js";
-import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxPaneSeed } from "./process.js";
+import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxProcessInspector } from "./process.js";
 import { createTmuxExec, isEnoentBinaryError, isNoServerError, rawListSessions, type TmuxExecFn } from "./exec.js";
 import { DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS, TmuxSnapshotStore } from "./snapshot.js";
 import { TmuxPaneProcesses } from "./pane-process.js";
@@ -77,7 +77,7 @@ export interface TmuxClientOptions {
   /** Injectable tmux command runner for deterministic offline tests. */
   execTmux?: TmuxExecFn;
   /** Injectable foreground process inspector for offline tests. */
-  inspectProcess?: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  inspectProcess?: TmuxProcessInspector;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
