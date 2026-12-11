@@ -94,21 +94,23 @@ const NO_SERVER_IDS: ReadonlySet<string> = new Set();
 /**
  * The Paseo hosts whose remote-chat probe (paged `agents.list`) keeps polling: none while the app is in the background,
  * none under the `"local"` Host filter, only the chosen machine's host under a remote one, and every matched online host
- * under `"all"`. Remote panes are only ever remote `herdr-core` panes, so a `tmux` or `rex` Backend filter (which hides
- * them all) polls none either. A host left out keeps its cached probe (same query key) but stops refetching until it is
- * back in scope.
+ * under `"all"`. Only `herdr-core` and `rex` expose remote panes, so a `tmux` Backend filter polls none; when
+ * `machineBackends` is provided, a `"herdr-core"` or `"rex"` Backend filter polls only machines with panes on that
+ * backend. A host left out keeps its cached probe (same query key) but stops refetching until it is back in scope.
  */
 export function remotePollServerIds(
   resolutions: ReadonlyMap<string, RemoteHostResolution>,
   hostFilter: HostFilter,
   foreground: boolean,
   backendFilter: BackendFilter = "all",
+  machineBackends?: ReadonlyMap<string, ReadonlySet<BackendKind>>,
 ): ReadonlySet<string> {
   if (!foreground || hostFilter === LOCAL_HOST) return NO_SERVER_IDS;
-  if (backendFilter !== "all" && backendFilter !== "herdr-core") return NO_SERVER_IDS;
+  if (backendFilter !== "all" && backendFilter !== "herdr-core" && backendFilter !== "rex") return NO_SERVER_IDS;
   const out = new Set<string>();
   for (const [machine, resolved] of resolutions) {
     if (hostFilter !== "all" && machine !== hostFilter) continue;
+    if (backendFilter !== "all" && machineBackends && !machineBackends.get(machine)?.has(backendFilter)) continue;
     if (resolved.status === "matched") out.add(resolved.host.serverId);
   }
   return out.size === 0 ? NO_SERVER_IDS : out;

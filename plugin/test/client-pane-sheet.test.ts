@@ -720,7 +720,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
     }
   });
 
-  it("preserves existing setup banner for Rex remote panes and omitted remoteHosts, and keeps local panes banner-free", async () => {
+  it("supports cross-host Rex remote panes (ready, offline, and legacy omitted remoteHosts), and keeps local panes banner-free", async () => {
     const readyHosts = makeRemoteHosts(
       new Map([
         [
@@ -733,26 +733,54 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
               serverId: "srv_homelab",
               muxCapable: true,
               muxProviders: new Set(["mux-pi"]),
-              boundAgents: boundChats([["hc:t3", "remote-agent-1"]]),
+              boundAgents: boundChats([["hc:t3", "remote-agent-1"], ["rex:block:b-1", "rex-remote-1"]]),
             },
           },
         ],
       ]),
     );
 
-    const rexItem = flatItem(
+    const rexBoundItem = flatItem(
       piAgent("rex:homelab/block:b-1", {
-        attach: { command: "rex", args: ["block", "focus", "block:b-1"] },
+        backend: "rex",
+        attach: null,
         attachCommand: "",
       }),
     );
-    const rexTree = await renderPaneSheet({ item: rexItem, remoteHosts: readyHosts, navigation: nav });
-    const rexBanner = collectElements(rexTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(rexBanner).toBeDefined();
-    expect(textContent(rexBanner)).toContain("needs homelab's own Paseo daemon");
-    expect(textContent(rexBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
-    expect(collectElements(rexTree, (el) => el.type === Button && el.props?.label === "Open in terminal")).toHaveLength(1);
-    expect(collectElements(rexTree, (el) => el.type === Button && el.props?.label === "Open chat")).toEqual([]);
+    const rexBoundTree = await renderPaneSheet({ item: rexBoundItem, remoteHosts: readyHosts, navigation: nav });
+    expect(collectElements(rexBoundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    expect(collectElements(rexBoundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+      ["Open chat", "primary"],
+    ]);
+
+    const rexUnboundItem = flatItem(
+      piAgent("rex:homelab/block:b-2", {
+        backend: "rex",
+        attach: null,
+        attachCommand: "",
+      }),
+    );
+    const rexUnboundTree = await renderPaneSheet({ item: rexUnboundItem, remoteHosts: readyHosts, navigation: nav });
+    expect(collectElements(rexUnboundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    expect(collectElements(rexUnboundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+      ["Attach a chat", "primary"],
+    ]);
+
+    // Offline remote Rex host shows the offline hint without the install command.
+    const offlineHosts = makeRemoteHosts(
+      new Map([["homelab", { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab", connectionStatus: "offline" }]]),
+    );
+    const rexOfflineTree = await renderPaneSheet({ item: rexUnboundItem, remoteHosts: offlineHosts, navigation: nav });
+    const rexOfflineBanner = collectElements(rexOfflineTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(rexOfflineBanner).toBeDefined();
+    expect(textContent(rexOfflineBanner)).toContain("Paseo host homelab is offline");
+    expect(textContent(rexOfflineBanner)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+
+    // Omitted remoteHosts (legacy client) preserves default setup banner for both Rex and herdr-core.
+    const rexWithoutHostsTree = await renderPaneSheet({ item: rexBoundItem, navigation: nav });
+    const rexLegacyBanner = collectElements(rexWithoutHostsTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
+    expect(textContent(rexLegacyBanner)).toContain("needs homelab's own Paseo daemon");
+    expect(textContent(rexLegacyBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
 
     const hcWithoutHostsTree = await renderPaneSheet({
       item: flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "" })),

@@ -15,7 +15,7 @@ function remoteWorkspaceFootnote(
   remoteHosts: RemoteHostsState | null | undefined,
 ): { readonly text: string; readonly showCopySetup: boolean } | null {
   if (remoteMachines.length === 0) return null;
-  if (backend !== "herdr-core" || !remoteHosts?.supported) {
+  if ((backend !== "herdr-core" && backend !== "rex") || !remoteHosts?.supported) {
     const machines = remoteMachines.join(", ");
     return {
       text: isRemote

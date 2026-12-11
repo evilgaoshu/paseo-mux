@@ -695,17 +695,50 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     const hcPressable = collectElements(hcRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(hcPressable.props?.accessibilityHint).toBe("Attaches a chat");
 
-    const rexRemote = makeItem({
+    const rexRemoteUnbound = makeItem({
+      backend: "rex",
       terminalId: "rex:homelab/block:b-1",
       paneId: "rex:homelab/block:b-1",
       paseoAgentId: null,
       cwd: "/home/yue/repo/quipu",
+      attach: null,
     });
-    const rexRender = await renderPaneRow({ item: rexRemote, remoteHosts, compact: false });
+    const rexRender = await renderPaneRow({ item: rexRemoteUnbound, remoteHosts, compact: false });
     const rexButtons = collectElements(rexRender.tree, (el) => el.type === RowButton);
-    expect(rexButtons.map((b) => b.props?.label)).toEqual(["Open terminal"]);
+    expect(rexButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Attach chat", true]]);
     const rexPressable = collectElements(rexRender.metaTree, (el) => el.type === "Pressable")[0]!;
-    expect(rexPressable.props?.accessibilityHint).toBe("Opens the terminal");
+    expect(rexPressable.props?.accessibilityHint).toBe("Attaches a chat");
+
+    const rexBoundHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: boundChats([["rex:block:b-1", "rex-remote-chat"]]),
+            },
+          },
+        ],
+      ]),
+    );
+    const rexBoundRender = await renderPaneRow({ item: rexRemoteUnbound, remoteHosts: rexBoundHosts, compact: false });
+    const rexBoundButtons = collectElements(rexBoundRender.tree, (el) => el.type === RowButton);
+    expect(rexBoundButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Open chat", true]]);
+    const rexBoundPressable = collectElements(rexBoundRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(rexBoundPressable.props?.accessibilityHint).toBe("Opens its chat");
+
+    // Offline Rex host degrades cleanly (no chat button, no terminal attach for Rex).
+    const rexOfflineHosts = makeRemoteHosts(
+      new Map([["homelab", { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab", connectionStatus: "offline" }]]),
+    );
+    const rexOfflineRender = await renderPaneRow({ item: rexRemoteUnbound, remoteHosts: rexOfflineHosts, compact: false });
+    expect(collectElements(rexOfflineRender.tree, (el) => el.type === RowButton)).toEqual([]);
   });
 
   it("disables the row tap and shows Checking <host>… while the remote host loads, instead of falling back to Open terminal (#109)", async () => {

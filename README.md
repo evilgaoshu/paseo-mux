@@ -1,49 +1,229 @@
+<div align="center">
+
+<img src="plugin/assets/icon.png" alt="paseo-mux icon" width="84" height="84" />
+
 # paseo-mux
 
-A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting, from desktop or phone, with Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi) and other agents that keep running in **herdr-core**, **[Rex](https://superlogical.ai/rex)** or **tmux** panes.
+**Full Agent Chats + Live Terminals for your multiplexer panes — on desktop and phone.**
 
-| Provider | Timeline | Input & Stop | Extras |
+A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting with and controlling Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi), generic agents, and plain terminals running in **herdr-core**, **[Rex](https://superlogical.ai/rex)**, or **tmux** panes.
+
+**English** · [简体中文](README.zh-CN.md)
+
+[![Backends](https://img.shields.io/badge/Backends-tmux%20%C2%B7%20herdr--core%20%C2%B7%20Rex-20744A?style=flat-square)](#supported-agents--backends)
+[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20agy%20%C2%B7%20Pi%20%C2%B7%20More-4CC38A?style=flat-square)](#supported-agents--backends)
+[![Modes](https://img.shields.io/badge/Modes-Chat%20%2B%20Terminal-2F664B?style=flat-square)](#why-paseo-mux)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.19.0-3B4A44?style=flat-square)](https://paseo.sh)
+[![CI](https://img.shields.io/github/actions/workflow/status/evilgaoshu/paseo-mux/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/evilgaoshu/paseo-mux/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-MIT-3B4A44?style=flat-square)](LICENSE)
+
+[Why paseo-mux](#why-paseo-mux) · [Showcase](#showcase) · [Providers](#supported-agents--backends) · [Mux vs. Built-in](#mux-or-paseos-built-in-agents) · [Safety](#safety-by-design) · [Install](#install) · [Architecture](#architecture)
+
+</div>
+
+<br />
+
+![paseo-mux hero banner: Terminal panes bridged to Paseo Chat and Live Terminal on desktop and phone](docs/images/hero-banner.svg)
+
+> [!NOTE]
+> **Local-only · Zero background vendor API calls.** `paseo-mux` runs all detected backends together by default (`Backend mode: Auto`), never starts or stops a backend, and makes no network requests of its own.
+
+---
+
+## Why paseo-mux?
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### 1. Three Backends, One View
+**`tmux` · `herdr-core` · `Rex`**
+
+Runs all three simultaneously (`Auto` mode) with deterministic cross-backend deduplication (`herdr-core > Rex > tmux`). Lists both **local** panes and **remote `herdr-core` hosts** with cross-host chat attach — including sessions started over SSH or scripts.
+
+</td>
+<td width="33%" valign="top">
+
+### 2. All Major CLI Agents
+**`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / Others`**
+
+Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quota telemetry, `[Allow]`/`[Deny]` terminal approvals, Pi live model & thinking controls), while **Generic (Mux)** covers OpenCode, OMP, and any other terminal agent.
+
+</td>
+<td width="33%" valign="top">
+
+### 3. Both `Chat` & `Terminal`
+**Full Paseo Chat + Live Terminal**
+
+Not limited to terminal mirroring or chat-only wrappers: every agent pane opens as a **rich Paseo Chat** (history, images/files, mid-turn Steer, Stop, approvals) **and** as a **live Terminal** (plus plain shells/editors/builds) on desktop & phone — driving the exact same process.
+
+</td>
+</tr>
+</table>
+
+---
+
+## Showcase
+
+All screenshots below are live captures from Paseo running `paseo-mux`.
+
+### 1. Mux Overview — Every Agent & Terminal in One Dashboard
+
+Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to **both** its full Paseo **Chat** (`Open chat` / `Attach chat`) and its live **Terminal** (`Open terminal`), while plain shells open directly as Paseo terminals.
+
+![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Open chat + Open terminal actions](docs/images/showcase-desktop-mux.png)
+
+### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
+
+Click **Open chat** / **Attach chat** to open a running multiplexer agent as a full Paseo chat with its conversation history, tool calls, file links, `[Allow]`/`[Deny]` approval cards, images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry.
+
+![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
+
+### 3. Live Terminal — Same Process, Zero Context Switch
+
+Click **Open terminal** (or switch to the sibling terminal tab) to interact directly with the **exact same live tmux / herdr-core / Rex pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched.
+
+![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical reply in Claude Code TUI](docs/images/showcase-desktop-terminal.png)
+
+### 4. On the Go — Mobile Overview & Attached Chat
+
+Watch running panes, respond to blocked approvals, and chat with your desktop or remote-host agents straight from your phone — with unread **Finished** badges synced across devices.
+
+![Real Paseo Mobile screenshots showing the compact Mux Overview and attached Claude Code chat side by side](docs/images/showcase-mobile.png)
+
+---
+
+## Chat & Terminal Capabilities
+
+| Workflow | What you can do in Paseo |
+|---|---|
+| **Full Agent Chats** | Attach to running agents (loading prior conversation history) or launch fresh ones via **+ New**. Stream full transcripts with tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer `[Allow]`/`[Deny]` approval cards, inspect context & quota telemetry, and switch Pi models/thinking live. |
+| **Live Terminals** | Open any agent pane (`Open terminal`) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. |
+| **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view, filter by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), **Host** (`local` + remote `herdr-core` machines with cross-host chat attach), and **Backend**. |
+| **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
+
+---
+
+## Supported Agents & Backends
+
+| Provider | Timeline Source | Chat Input & Stop | Extras |
 |---|---|---|---|
-| **Claude Code / Codex / Antigravity (Mux)** | Local JSONL transcript | Prompts, images and steers via the pane; `Esc` stops | Context & quota telemetry, `[Allow]`/`[Deny]` cards for terminal approvals |
-| **Pi (Mux)** | Pi session file | Pi input companion (backend fallback) | Live model / thinking controls |
-| **Generic (Mux)** | Screen samples | Pane input | — |
+| **Claude Code (Mux)** | Local JSONL transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, `[Allow]`/`[Deny]` approval cards |
+| **Codex (Mux)** | Local rollout JSONL | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, `[Allow]`/`[Deny]` approval cards |
+| **Antigravity (Mux)** | Local `agy` transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Manual quota refresh, `/` commands, `[Allow]`/`[Deny]` approval cards |
+| **Pi (Mux)** | Pi session file | Pi input companion UDS (backend fallback) | Live model & thinking-level controls, companion abort |
+| **Generic (Mux)** | Visible screen samples | Pane input; `Esc` stops | Works with other terminal agents |
 
-All backends run at once by default (`Backend mode: Auto`); a process seen by two of them is listed once. The plugin never starts or stops a backend, and makes no background calls to vendor APIs.
+**Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts) · **[Rex](https://superlogical.ai/rex)** (connect-only CLI + NDJSON stream) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks).
 
-## Mux or Paseo's built-in agents?
+---
 
-Paseo can run Claude Code, Codex, Antigravity, Pi and others itself: the daemon starts the agent as its own subprocess and the chat is the only way in. Mux is for the other way of working: the agent runs as its normal terminal app in a pane you own, and Paseo attaches to it.
+## Mux or Paseo's Built-in Agents?
 
-| | Paseo built-in agent | Through Mux |
+Paseo can run Claude Code, Codex, Antigravity, Pi and others as daemon-managed subprocesses (chat only). **Mux** is for the terminal-native workflow: the agent stays in a pane you own, while Paseo gives you **both** full Chat and live Terminal access to that exact process.
+
+![Comparison between Paseo built-in agents and Mux Chat + Terminal workflow](docs/images/workflow-comparison.svg)
+
+<details>
+<summary><strong>Detailed feature-by-feature comparison</strong></summary>
+
+| | Paseo Built-in Agent | Through Mux |
 |---|---|---|
-| Who starts the agent | The Paseo daemon, when you start a chat | You, in a herdr-core, Rex or tmux pane (or **+ New** on the Mux screen) |
-| Use it from a terminal too | No, it lives only in Paseo | Yes: the terminal and Paseo drive the same process, so you can switch at any time |
-| Agents started elsewhere | Not visible | Listed and attachable, from SSH, scripts or an old tmux session, with the earlier conversation loaded |
-| Timeline | Streamed from the agent | Read from the agent's own transcript, tool calls included (Generic agents: screen samples) |
-| Sending and Stop | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: through its companion) |
-| Approvals | Paseo's permission prompts | The terminal's own dialog as an `[Allow]`/`[Deny]` card; Allow confirms one time only |
-| Model, mode, thinking | Picked in Paseo, saved in agent profiles | Set in the terminal (Pi: live model and thinking controls) |
-| Overview | Paseo's workspaces | The **Mux** screen: every pane across backends, who needs you, search and filters |
-| Caveats | | Leftover terminal drafts are caught before sending on tmux and Rex (on herdr-core, `terminal.read` strips ANSI colors so single-line drafts can't be distinguished from placeholder hints and are not blocked — multi-line drafts, bash mode and open menus are still caught), and tmux verifies pasted text before pressing Enter; typing mid-send can still interleave on herdr-core/Rex; images, files and text only |
+| **Who starts the agent** | Paseo daemon, when you start a chat | You, in a `herdr-core`, Rex or `tmux` pane (or **+ New** on the Mux screen) |
+| **Use from terminal too** | No, lives only in Paseo | Yes — terminal, Paseo Terminal, and Paseo Chat all drive the same process |
+| **Agents started elsewhere** | Not visible | Listed and attachable (SSH, scripts, existing tmux sessions) with prior history loaded |
+| **Timeline** | Streamed from the agent | Read from the agent's own transcript, tool calls included (Generic: screen samples) |
+| **Sending & Stop** | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: via input companion) |
+| **Approvals** | Paseo permission prompts | Terminal's own dialog as an `[Allow]`/`[Deny]` card (one-time confirm only) |
+| **Model, mode, thinking** | Picked in Paseo profiles | Set in the terminal (Pi: live model and thinking controls in Paseo) |
+| **Overview** | Paseo workspaces | **Mux** screen: every pane across backends & hosts, who needs you, search and filters |
 
-Use the built-in agents when the work starts and stays in Paseo. Use Mux when you live in a terminal multiplexer and want to watch, answer and steer those same agents from your desktop or phone.
+</details>
+
+Use **built-in agents** when work starts and stays in Paseo. Use **Mux** when you live in a terminal multiplexer and want full Chat + Terminal control over those same agents from desktop or phone.
+
+---
+
+## Safety by Design
+
+Typing into live terminals requires strict guardrails. `paseo-mux` verifies process identity, terminal state, and delivery at every step:
+
+![Four-stage safety pipeline: Identity Check, Pre-Send Guards, Verified Delivery, and Safe Approvals](docs/images/safety-pipeline.svg)
+
+> [!IMPORTANT]
+> **Known backend caveats:** Leftover terminal drafts are caught before sending on `tmux` and `Rex` (using ANSI color attributes to distinguish dim placeholders from real drafts), and `tmux` verifies pasted text against the screen hash before pressing Enter. On `herdr-core`, `terminal.read` strips ANSI colors, so single-line drafts cannot be distinguished from placeholder hints and are not blocked (multi-line drafts, bash mode, and open menus are still caught). Typing in the terminal mid-send can still interleave on `herdr-core`/`Rex`. Attachments support images, files, and text only.
+
+---
 
 ## Install
 
-Requires Paseo ≥ 0.19.0 with **Settings → Plugins → Enable plugins** on, Node on the daemon host, and at least one of `herdr-core`, `rex` or `tmux`. Plugins run unsandboxed as your user.
+**Prerequisites:** [Paseo](https://paseo.sh) `>= 0.19.0` with **Settings → Plugins → Enable plugins** turned on, Node (`^22.13.0 || >=24.3.0`) on the daemon host, and at least one of `herdr-core`, `rex`, or `tmux`. *(Plugins run unsandboxed as your user.)*
+
+### 1. Install the plugin
 
 ```bash
 paseo plugin install git:evilgaoshu/paseo-mux:plugin
-node plugin/scripts/install-tmux-hooks.mjs --optional   # optional: exact transcript binding per pane
 ```
 
-Then disable Paseo's own usage polling, which reads agent OAuth credentials, in `~/.paseo/config.json`: `{ "daemon": { "usage": { "enabled": false } } }` (the plugin warns until you do). Open **Mux** in the sidebar. If you use Pi, choose **Install companion** there (or in **Settings → Plugins → Mux**) so Pi agents can take input; the plugin never installs it by itself.
+### 2. Disable Paseo's built-in usage polling
 
-Update with `paseo plugin update paseo-mux`. To remove every hook, cache and companion the plugin installed, run `node plugin/scripts/uninstall-hooks.mjs`; `paseo plugin remove paseo-mux` does the same while the plugin is enabled.
+Paseo's own daemon usage polling reads agent OAuth credentials; disable it in `~/.paseo/config.json` (the Mux screen warns until you do):
+
+```json
+{
+  "daemon": {
+    "usage": {
+      "enabled": false
+    }
+  }
+}
+```
+
+### 3. Optional extras
+
+- **Exact transcript binding per pane (recommended for multi-agent folders):**
+  ```bash
+  node plugin/scripts/install-tmux-hooks.mjs --optional
+  ```
+- **Using Pi?** Open **Mux** in the sidebar (or **Settings → Plugins → Mux**) and click **Install companion** so Pi agents can receive chat input. The plugin never installs it automatically.
+
+<details>
+<summary><strong>Update & Uninstall</strong></summary>
+
+```bash
+# Update to the latest version
+paseo plugin update paseo-mux
+
+# Remove plugin + all hooks, caches, and Pi companion it installed
+paseo plugin remove paseo-mux
+# Or clean up hooks/caches standalone:
+node plugin/scripts/uninstall-hooks.mjs
+```
+
+</details>
+
+---
+
+## Architecture
+
+![paseo-mux layered architecture: Paseo Client, Server Core, Composite PaneBackend, and Backends](docs/images/architecture-diagram.svg)
+
+- **Neutral core (`plugin/server/`)** — Agent-agnostic binding validation, `TurnTracker`, idempotent prompt delivery, TUI approval parsing, and single-flight snapshot caching.
+- **Harness adapters (`plugin/server/harness/`)** — Isolated adapters for `claude`, `codex`, `agy`, `pi`, and `generic`.
+- **Composite backend (`plugin/server/backend/`)** — Runs `herdr-core`, `Rex`, and `tmux` together with deterministic deduplication and prefix routing (`hc:`, `rex:`, `tmux:`).
+
+---
 
 ## Docs
 
-[USAGE](docs/USAGE.md) · [TROUBLESHOOTING](docs/TROUBLESHOOTING.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · Bugs: [open an issue](https://github.com/evilgaoshu/paseo-mux/issues) with `paseo plugin logs paseo-mux`.
+| Guide | What's inside |
+|---|---|
+| **[USAGE.md](docs/USAGE.md)** | Mux screen walkthrough, chatting, terminals, read-only freeze reasons, settings, and `agent.metadata.mux` contract |
+| **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Fixes for specific notices, connection issues, and companion setup |
+| **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Contributor map, module seams, turn lifecycle, and delivery failure codes |
+| **[Issues](https://github.com/evilgaoshu/paseo-mux/issues)** | Report bugs — include output from `paseo plugin logs paseo-mux` |
+
+---
 
 ## Develop
 
@@ -51,17 +231,24 @@ Update with `paseo plugin update paseo-mux`. To remove every hook, cache and com
 cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
 ```
 
-Real-backend smoke tests and golden fixture maintenance (from `plugin/`):
+> After modifying `plugin/harness-extension/pi.ts`, run `npm run sync:companion-source`.
+
+<details>
+<summary><strong>Real-backend smoke tests & golden fixture scripts</strong></summary>
+
+Run from `plugin/`:
 
 ```bash
 npm run test:tmux-smoke                                # real tmux integration smoke
-npm run test:herdr-core-smoke                          # real herdr-core integration smoke (skips if herdr-core not on PATH)
-npm run test:e2e:daemon                                # isolated paseo daemon + real tmux end-to-end gate (skips if paseo/tmux not on PATH)
-node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures on a host with Rex
-node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real agent TUI fixtures in isolated tmux
+npm run test:herdr-core-smoke                          # real herdr-core smoke (skips if not on PATH)
+npm run test:e2e:daemon                                # isolated paseo daemon + real tmux e2e gate (skips if paseo/tmux not on PATH)
+node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures
+node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real TUI fixtures in isolated tmux
 ```
 
-After changing `harness-extension/pi.ts`, run `npm run sync:companion-source`.
+</details>
+
+---
 
 ## Credits
 
