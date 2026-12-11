@@ -487,21 +487,22 @@ describe("HerdrCoreClient snapshot TTL cache, single-flight, cached process_info
     expect((await client.agentList()).agents.find((a) => a.pane_id === "hc:t1")?.title).toBe("Claude v1");
     expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(1);
 
-    // Targeted validation agentList(opts, terminalId) bypasses cache.
+    // Targeted validation agentList(opts, terminalId) bypasses cache via terminal.get (0 extra terminal.list).
     expect((await client.agentList({}, "hc:t1")).agents.find((a) => a.pane_id === "hc:t1")?.title).toBe("Claude v2");
-    expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(2);
+    expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(1);
+    expect(calls.filter((c) => c.method === "terminal.get")).toHaveLength(2);
 
     // Mutation invalidates cache immediately even within TTL.
     title = "Claude v3";
     await client.paneSendKeys("hc:t1", ["enter"]);
     expect((await client.agentList()).agents.find((a) => a.pane_id === "hc:t1")?.title).toBe("Claude v3");
-    expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(3);
+    expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(2);
 
     // Expiry triggers fresh snapshot.
     title = "Claude v4";
     clock += DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS;
     expect((await client.agentList()).agents.find((a) => a.pane_id === "hc:t1")?.title).toBe("Claude v4");
-    expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(4);
+    expect(calls.filter((c) => c.method === "terminal.list")).toHaveLength(3);
   });
 
   it("does not cache herdr-core snapshot failures and retries cleanly", async () => {
