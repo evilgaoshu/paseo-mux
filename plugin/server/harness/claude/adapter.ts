@@ -241,6 +241,7 @@ export const claudeAdapter: ClaudeAdapter = {
   id: "claude",
   label: "Claude Code",
   settingKey: "enableClaude",
+  icon: "assets/claude-mux.svg",
   nativeKinds: ["claude"],
   appHints: ["claude-code"],
   readPidSessionId: (pid, ctx) => readClaudePidSessionId(pid, ctx),
