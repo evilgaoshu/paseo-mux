@@ -1,5 +1,6 @@
+import { lstat } from "node:fs/promises";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
-import { confinedRegularSessionPath } from "../../activity.js";
+import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
@@ -75,9 +76,19 @@ export async function resolveCodexTranscript(
   if (ref.kind === "path") {
     const normalized = normalizeCodexPath(ref.value);
     if (!normalized) return null;
-    const confined = await confinedRegularSessionPath(normalized, codexSessionRoots(ctx));
-    if (!confined) return null;
-    return { path: confined, nativeSessionKey: normalized, pathContext: ctx };
+    const roots = codexSessionRoots(ctx);
+    const confined = await confinedRegularSessionPath(normalized, roots);
+    if (confined) {
+      return { path: confined, nativeSessionKey: normalized, pathContext: ctx };
+    }
+    const isMissing = await lstat(normalized).then(
+      () => false,
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+    if (isMissing && (await ancestorConfinedToRoots(normalized, roots))) {
+      return { path: normalized, nativeSessionKey: normalized, pathContext: ctx };
+    }
+    return null;
   }
   if (!isSafeCodexSessionId(ref.value)) return null;
   const existing = await findCodexRolloutFile(ref.value, ctx, ctx.signal);
@@ -146,6 +157,7 @@ export const codexAdapter: CodexAdapter = {
     kind: "codex",
     args: () => [],
   },
+  inProcessResetCommand: "/new",
   cliVersion: { command: "codex", args: ["--version"] },
   resumeArgs,
   listCommands: listCodexCommands,

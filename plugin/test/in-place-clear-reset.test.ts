@@ -1,0 +1,1177 @@
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { BackendError } from "../server/backend/types.js";
+import { OpenSessions } from "../server/bound-sessions.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
+import { resetAgentInPane, stripSessionArgsFromArgv } from "../server/reset.js";
+import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
+import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { createSocketProvider } from "./support/socket-backend.js";
+
+const tempDirs: string[] = [];
+const fakeBackends: FakeBackend[] = [];
+const openConnections: ProviderConnection[] = [];
+async function makeTempDir(): Promise<string> {
+  const raw = await mkdtemp(join(tmpdir(), "pmx-clear-reset-"));
+  const resolved = await realpath(raw);
+  tempDirs.push(resolved);
+  return resolved;
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const conn of openConnections.splice(0)) await conn.close();
+  for (const backend of fakeBackends.splice(0)) await backend.close();
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+const BASE_CONFIG: ProviderSessionConfig = {
+  cwd: "/repo",
+  env: { PASEO_AGENT_ID: "agent-2" },
+  mcpServers: {},
+  settings: {},
+  persist: true,
+};
+
+describe("stripSessionArgsFromArgv", () => {
+  it("strips session/resume/continue flags while preserving custom user flags across claude, codex, pi, and agy", () => {
+    expect(
+      stripSessionArgsFromArgv("claude", [
+        "claude",
+        "--dangerously-skip-permissions",
+        "--resume",
+        "11111111-2222-3333-4444-555555555555",
+        "--mcp-config",
+        "/etc/mcp.json",
+        "--continue",
+      ]),
+    ).toEqual(["--dangerously-skip-permissions", "--mcp-config", "/etc/mcp.json"]);
+
+    expect(
+      stripSessionArgsFromArgv("claude", ["claude", "--session-id=old-id", "-r", "old-2", "--verbose"]),
+    ).toEqual(["--verbose"]);
+
+    expect(
+      stripSessionArgsFromArgv("codex", ["codex", "--full-auto", "resume", "thread-123"]),
+    ).toEqual(["--full-auto"]);
+
+    expect(
+      stripSessionArgsFromArgv("codex", [
+        "node",
+        "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+        "--full-auto",
+        "resume",
+        "--last",
+      ]),
+    ).toEqual(["--full-auto"]);
+
+    expect(
+      stripSessionArgsFromArgv(
+        "pi",
+        ["pi", "--no-tools", "--session", "/tmp/old.jsonl", "--model", "anthropic/old", "-c"],
+        ["--model", "anthropic/new", "--thinking", "high"],
+      ),
+    ).toEqual(["--no-tools", "--model", "anthropic/new", "--thinking", "high"]);
+
+    expect(
+      stripSessionArgsFromArgv("agy", ["agy", "--conversation", "conv-old-1", "--some-flag"]),
+    ).toEqual(["--some-flag"]);
+  });
+});
+
+describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart fallback", () => {
+  it("resets Claude Code in-process via /clear without SIGTERM when sessionRef switches cleanly", async () => {
+    const signals: number[] = [];
+    const prompts: Array<Record<string, unknown>> = [];
+    let sessionId = "claude-old-1111";
+    let clock = 0;
+
+    const adapter = {
+      ...claudeAdapter,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+    };
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [
+            {
+              pane_id: "hc:t1",
+              terminal_id: "hc:t1",
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              focused: true,
+              agent_status: "idle",
+              cwd: "/repo",
+              foreground_cwd: "/repo",
+              revision: 1,
+            },
+          ],
+        };
+      }
+      if (method === "agent.list") {
+        return {
+          type: "agent_list",
+          agents: [
+            {
+              terminal_id: "hc:t1",
+              name: "paseo-claude",
+              agent: "claude",
+              agent_status: "idle",
+              agent_session: { source: "herdr-core:claude-pid", agent: "claude", kind: "id", value: sessionId },
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              pane_id: "hc:t1",
+              focused: true,
+              interactive_ready: true,
+              cwd: "/repo",
+              revision: 1,
+            },
+          ],
+        };
+      }
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:t1",
+            shell_pid: 100,
+            foreground_process_group_id: 200,
+            foreground_processes: [{ pid: 200, name: "claude", argv0: "claude", argv: ["claude"] }],
+          },
+        };
+      }
+      if (method === "pane.process_identity") {
+        return {
+          type: "pane_process_identity",
+          supported: true,
+          remote: false,
+          host: null,
+          pid: 200,
+          instanceId: "200@start",
+          tty: "/dev/ttys001",
+        };
+      }
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:t1", text: "❯ \n" } };
+      }
+      if (method === "agent.prompt") {
+        prompts.push(params ?? {});
+        if (params?.text === "/clear") {
+          sessionId = "claude-new-2222";
+        }
+        return {
+          type: "agent_prompted",
+          agent: {
+            terminal_id: "hc:t1",
+            name: "paseo-claude",
+            agent: "claude",
+            agent_status: "idle",
+            agent_session: { source: "herdr-core:claude-pid", agent: "claude", kind: "id", value: sessionId },
+            workspace_id: "hc:ws:repo",
+            tab_id: "hc:tab:repo:main",
+            pane_id: "hc:t1",
+            focused: true,
+            interactive_ready: true,
+            revision: 2,
+          },
+        };
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+
+    const result = await resetAgentInPane(
+      {
+        request,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        signal: (pid) => signals.push(pid),
+        checkDirectory: async () => {},
+      },
+      adapter,
+      BASE_CONFIG,
+      { terminalId: "hc:t1", paneId: "hc:t1" },
+      new AbortController().signal,
+    );
+
+    expect(signals).toEqual([]);
+    expect(prompts).toEqual([{ target: "hc:t1", text: "/clear" }]);
+    expect(result).toEqual({
+      agentName: "paseo-claude",
+      terminalId: "hc:t1",
+      paneId: "hc:t1",
+      tabId: "hc:tab:repo:main",
+      workspaceId: "hc:ws:repo",
+      createdWorkspace: false,
+      cwd: "/repo",
+      sessionRef: { kind: "id", value: "claude-new-2222" },
+    });
+  });
+
+  it("resets Pi in-process via /new and syncs live model/thinking via companion configure without SIGTERM", async () => {
+    const signals: number[] = [];
+    const prompts: Array<Record<string, unknown>> = [];
+    const configured: Array<{ model?: string; thinkingLevel?: string }> = [];
+    let sessionPath = "/sessions/pi-old.jsonl";
+    let clock = 0;
+
+    const adapter = {
+      ...realPiAdapter,
+      checkResetInput: async () => null,
+      inputReachable: async () => "companion" as const,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `pi-inst-${pid}` }),
+      configure: async (_target: unknown, changes: { model?: string; thinkingLevel?: string }) => {
+        configured.push(changes);
+        return { type: "configured" as const, config: { model: changes.model ?? null, thinkingLevel: changes.thinkingLevel ?? null, models: [] } };
+      },
+    };
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "hc:p1", terminal_id: "hc:p1", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") {
+        return {
+          type: "agent_list",
+          agents: [{ terminal_id: "hc:p1", name: "pi-main", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: sessionPath }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p1", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "pane.process_info") {
+        return { type: "pane_process_info", process_info: { pane_id: "hc:p1", shell_pid: 10, foreground_process_group_id: 210, foreground_processes: [{ pid: 210, name: "node", argv0: "pi", argv: ["pi"] }] } };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 210, instanceId: "210@1", tty: null };
+      }
+      if (method === "agent.prompt") {
+        prompts.push(params ?? {});
+        if (params?.text === "/new") sessionPath = "/sessions/pi-new.jsonl";
+        return {
+          type: "agent_prompted",
+          agent: { terminal_id: "hc:p1", name: "pi-main", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: sessionPath }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p1", focused: true, interactive_ready: true, revision: 2 },
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const result = await resetAgentInPane(
+      {
+        request,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        signal: (pid) => signals.push(pid),
+        checkDirectory: async () => {},
+      },
+      adapter,
+      { ...BASE_CONFIG, model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
+      { terminalId: "hc:p1", paneId: "hc:p1" },
+      new AbortController().signal,
+    );
+
+    expect(signals).toEqual([]);
+    expect(prompts).toEqual([{ target: "hc:p1", text: "/new" }]);
+    expect(configured).toEqual([{ model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" }]);
+    expect(result?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
+  });
+
+  it("falls back to Stage 2 in-pane restart when in-process /new does not switch sessionRef (e.g. Codex without hooks)", async () => {
+    const signals: number[] = [];
+    const starts: Array<Record<string, unknown>> = [];
+    const prompts: Array<Record<string, unknown>> = [];
+    let phase: "old" | "shell" | "restarted" = "old";
+    let clock = 0;
+
+    const adapter = {
+      ...codexAdapter,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+    };
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [
+            {
+              pane_id: "tmux:%5",
+              terminal_id: "tmux:%5",
+              workspace_id: "tmux:ws:$0",
+              tab_id: "tmux:tab:@1",
+              focused: true,
+              agent_status: "idle",
+              cwd: "/repo",
+              foreground_cwd: "/repo",
+              revision: 1,
+            },
+          ],
+        };
+      }
+      if (method === "agent.list" || method === "agent.get") {
+        const agents =
+          phase === "shell"
+            ? []
+            : [
+                {
+                  terminal_id: "tmux:%5",
+                  name: "codex-main",
+                  agent: "codex",
+                  agent_status: "idle",
+                  // Old phase keeps returning stale `old-thread` even after `/new`; restarted phase starts lazy-null.
+                  agent_session:
+                    phase === "old"
+                      ? { source: "tmux:codex", agent: "codex", kind: "id", value: "old-thread" }
+                      : null,
+                  workspace_id: "tmux:ws:$0",
+                  tab_id: "tmux:tab:@1",
+                  pane_id: "tmux:%5",
+                  focused: true,
+                  interactive_ready: true,
+                  cwd: "/repo",
+                  revision: phase === "old" ? 1 : 2,
+                },
+              ];
+        if (method === "agent.get") {
+          if (!agents[0]) throw new BackendError("agent_not_found", "not found");
+          return { type: "agent_info", agent: agents[0] };
+        }
+        return { type: "agent_list", agents };
+      }
+      if (method === "pane.process_info") {
+        const proc =
+          phase === "old"
+            ? {
+                pane_id: "tmux:%5",
+                shell_pid: 50,
+                foreground_process_group_id: 500,
+                foreground_processes: [{ pid: 500, name: "codex", argv0: "codex", argv: ["codex", "--full-auto"] }],
+              }
+            : phase === "shell"
+              ? {
+                  pane_id: "tmux:%5",
+                  shell_pid: 50,
+                  foreground_process_group_id: 50,
+                  foreground_processes: [{ pid: 50, name: "zsh", argv0: "-zsh", argv: ["-zsh"] }],
+                }
+              : {
+                  pane_id: "tmux:%5",
+                  shell_pid: 50,
+                  foreground_process_group_id: 600,
+                  foreground_processes: [{ pid: 600, name: "codex", argv0: "codex", argv: ["codex", "--full-auto"] }],
+                };
+        return { type: "pane_process_info", process_info: proc };
+      }
+      if (method === "pane.process_identity") {
+        const pid = phase === "old" ? 500 : phase === "shell" ? 50 : 600;
+        return {
+          type: "pane_process_identity",
+          supported: true,
+          remote: false,
+          host: null,
+          pid,
+          instanceId: `${pid}@t`,
+          tty: "/dev/ttys005",
+        };
+      }
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "tmux:%5", text: "› \n" } };
+      }
+      if (method === "agent.prompt") {
+        prompts.push(params ?? {});
+        return {
+          type: "agent_prompted",
+          agent: {
+            terminal_id: "tmux:%5",
+            name: "codex-main",
+            agent: "codex",
+            agent_status: "idle",
+            agent_session: { source: "tmux:codex", agent: "codex", kind: "id", value: "old-thread" },
+            workspace_id: "tmux:ws:$0",
+            tab_id: "tmux:tab:@1",
+            pane_id: "tmux:%5",
+            focused: true,
+            interactive_ready: true,
+            revision: 1,
+          },
+        };
+      }
+      if (method === "agent.start") {
+        starts.push(params ?? {});
+        phase = "restarted";
+        return {
+          type: "agent_started",
+          agent: {
+            terminal_id: "tmux:%5",
+            name: String(params?.name ?? "codex-main"),
+            agent: null,
+            agent_status: "unknown",
+            agent_session: null,
+            workspace_id: "tmux:ws:$0",
+            tab_id: "tmux:tab:@1",
+            pane_id: "tmux:%5",
+            focused: true,
+            launch_pending: true,
+            interactive_ready: false,
+            revision: 2,
+          },
+        };
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+
+    const result = await resetAgentInPane(
+      {
+        request,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        signal: (pid) => {
+          signals.push(pid);
+          phase = "shell";
+        },
+        checkDirectory: async () => {},
+        inProcessTimeoutMs: 450,
+      },
+      adapter,
+      BASE_CONFIG,
+      { terminalId: "tmux:%5", paneId: "tmux:%5" },
+      new AbortController().signal,
+    );
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatchObject({ target: "tmux:%5", text: "/new", expected_pid: 500 });
+    expect(signals).toEqual([500]);
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({
+      name: "codex-main",
+      kind: "codex",
+      pane_id: "tmux:%5",
+      args: ["--full-auto"],
+    });
+    expect(result).toEqual({
+      agentName: "codex-main",
+      terminalId: "tmux:%5",
+      paneId: "tmux:%5",
+      tabId: "tmux:tab:@1",
+      workspaceId: "tmux:ws:$0",
+      createdWorkspace: false,
+      cwd: "/repo",
+      sessionRef: null,
+    });
+  });
+
+  it("skips Stage 1 and strips --resume flags for argv-pinned processes and for Antigravity (agy)", async () => {
+    for (const scenario of [
+      {
+        label: "argv-pinned claude",
+        adapter: { ...claudeAdapter, inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}` }) },
+        kind: "claude",
+        oldArgv: ["claude", "--dangerously-skip-permissions", "--resume", "old-sess-id"],
+        expectedStartArgs: ["--dangerously-skip-permissions"],
+        newRef: { source: "herdr-core:claude-pid", agent: "claude", kind: "id" as const, value: "fresh-sess-id" },
+      },
+      {
+        label: "agy (no inProcessResetCommand)",
+        adapter: { ...agyAdapter, inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}` }) },
+        kind: "agy",
+        oldArgv: ["agy", "--conversation", "old-conv-id"],
+        expectedStartArgs: [],
+        newRef: null,
+      },
+    ]) {
+      const signals: number[] = [];
+      const starts: Array<Record<string, unknown>> = [];
+      const prompts: Array<Record<string, unknown>> = [];
+      let phase: "old" | "shell" | "new" = "old";
+      let clock = 0;
+
+      const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [
+              {
+                pane_id: "hc:t2",
+                terminal_id: "hc:t2",
+                workspace_id: "hc:ws:repo",
+                tab_id: "hc:tab:repo:main",
+                focused: false,
+                agent_status: "idle",
+                cwd: "/repo",
+                revision: 1,
+              },
+            ],
+          };
+        }
+        if (method === "agent.list" || method === "agent.get") {
+          const agents =
+            phase === "shell"
+              ? []
+              : [
+                  {
+                    terminal_id: "hc:t2",
+                    name: "paseo-1",
+                    agent: scenario.kind,
+                    agent_status: "idle",
+                    agent_session:
+                      phase === "old"
+                        ? { source: `hc:${scenario.kind}`, agent: scenario.kind, kind: "id", value: "old-id-1234" }
+                        : scenario.newRef,
+                    workspace_id: "hc:ws:repo",
+                    tab_id: "hc:tab:repo:main",
+                    pane_id: "hc:t2",
+                    focused: false,
+                    interactive_ready: true,
+                    cwd: "/repo",
+                    revision: 1,
+                  },
+                ];
+          if (method === "agent.get") {
+            if (!agents[0]) throw new BackendError("agent_not_found", "gone");
+            return { type: "agent_info", agent: agents[0] };
+          }
+          return { type: "agent_list", agents };
+        }
+        if (method === "pane.process_info") {
+          const pid = phase === "old" ? 300 : phase === "shell" ? 30 : 301;
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "hc:t2",
+              shell_pid: 30,
+              foreground_process_group_id: pid,
+              foreground_processes: [
+                phase === "shell"
+                  ? { pid: 30, name: "zsh", argv0: "-zsh", argv: ["-zsh"] }
+                  : { pid, name: scenario.kind, argv0: scenario.kind, argv: scenario.oldArgv },
+              ],
+            },
+          };
+        }
+        if (method === "pane.process_identity") {
+          const pid = phase === "old" ? 300 : phase === "shell" ? 30 : 301;
+          return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId: `${pid}@x`, tty: null };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "hc:t2", text: "" } };
+        }
+        if (method === "agent.prompt") {
+          prompts.push(params ?? {});
+          throw new Error("must not send in-process prompt");
+        }
+        if (method === "agent.start") {
+          starts.push(params ?? {});
+          phase = "new";
+          return {
+            type: "agent_started",
+            agent: {
+              terminal_id: "hc:t2",
+              name: "paseo-1",
+              agent: null,
+              agent_status: "unknown",
+              agent_session: null,
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              pane_id: "hc:t2",
+              focused: false,
+              launch_pending: true,
+              interactive_ready: false,
+              revision: 2,
+            },
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const res = await resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          signal: (pid) => {
+            signals.push(pid);
+            phase = "shell";
+          },
+          checkDirectory: async () => {},
+        },
+        scenario.adapter,
+        BASE_CONFIG,
+        { terminalId: "hc:t2" },
+        new AbortController().signal,
+      );
+
+      expect(prompts, scenario.label).toEqual([]);
+      expect(signals, scenario.label).toEqual([300]);
+      expect(starts[0], scenario.label).toMatchObject({
+        pane_id: "hc:t2",
+        kind: scenario.kind,
+        args: scenario.expectedStartArgs,
+      });
+      expect(res?.terminalId, scenario.label).toBe("hc:t2");
+    }
+  });
+
+  it("refuses without typing or sending SIGTERM when the terminal holds an unsent draft or active turn", async () => {
+    const signals: number[] = [];
+    const writes: string[] = [];
+    let clock = 0;
+    let status: "idle" | "working" = "idle";
+
+    const draftScreen = [
+      "────────────────────────────────────────",
+      "❯\u00a0\x1b[39munsent user draft in terminal\x1b[0m",
+      "────────────────────────────────────────",
+    ].join("\n");
+
+    const request = mockBackendRequest(async (method: string) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "tmux:%8", terminal_id: "tmux:%8", workspace_id: "tmux:ws:$0", tab_id: "tmux:tab:@1", focused: true, agent_status: status, cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") {
+        return {
+          type: "agent_list",
+          agents: [{ terminal_id: "tmux:%8", name: "c1", agent: "claude", agent_status: status, agent_session: { source: "tmux:claude-pid", agent: "claude", kind: "id", value: "s1" }, workspace_id: "tmux:ws:$0", tab_id: "tmux:tab:@1", pane_id: "tmux:%8", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "pane.process_info") {
+        return { type: "pane_process_info", process_info: { pane_id: "tmux:%8", shell_pid: 80, foreground_process_group_id: 800, foreground_processes: [{ pid: 800, name: "claude", argv0: "claude", argv: ["claude"] }] } };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 800, instanceId: "800@1", tty: null };
+      }
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "tmux:%8", text: draftScreen } };
+      }
+      if (method === "agent.prompt" || method === "pane.send_text" || method === "agent.start") {
+        writes.push(method);
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const run = () =>
+      resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          signal: (pid) => signals.push(pid),
+          checkDirectory: async () => {},
+        },
+        claudeAdapter,
+        BASE_CONFIG,
+        { terminalId: "tmux:%8", paneId: "tmux:%8" },
+        new AbortController().signal,
+      );
+
+    await expect(run()).rejects.toThrow(/draft|unsent|terminal/i);
+    expect(signals).toEqual([]);
+    expect(writes).toEqual([]);
+
+    status = "working";
+    await expect(run()).rejects.toThrow(/working in the terminal/i);
+    expect(signals).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  it("launches directly in an already-exited idle shell pane and returns null for closed, moved-cwd, or foreign-occupied panes", async () => {
+    let clock = 0;
+    let mode: "shell" | "closed" | "moved-cwd" | "vim" = "shell";
+    const starts: Array<Record<string, unknown>> = [];
+    let started = false;
+
+    const adapter = {
+      ...realPiAdapter,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `pi-${pid}` }),
+    };
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        if (mode === "closed") return { type: "pane_list", panes: [] };
+        return {
+          type: "pane_list",
+          panes: [
+            {
+              pane_id: "hc:t9",
+              terminal_id: "hc:t9",
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              focused: false,
+              agent_status: "idle",
+              cwd: mode === "moved-cwd" ? "/other-repo" : "/repo",
+              revision: 1,
+            },
+          ],
+        };
+      }
+      if (method === "agent.list" || method === "agent.get") {
+        if (!started) {
+          if (method === "agent.get") throw new BackendError("agent_not_found", "none");
+          return { type: "agent_list", agents: [] };
+        }
+        const agent = {
+          terminal_id: "hc:t9",
+          name: "paseo-shell",
+          agent: "pi",
+          agent_status: "idle",
+          agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: "/tmp/s.jsonl" },
+          workspace_id: "hc:ws:repo",
+          tab_id: "hc:tab:repo:main",
+          pane_id: "hc:t9",
+          focused: false,
+          interactive_ready: true,
+          cwd: "/repo",
+          revision: 2,
+        };
+        return method === "agent.get" ? { type: "agent_info", agent } : { type: "agent_list", agents: [agent] };
+      }
+      if (method === "pane.process_info") {
+        if (mode === "vim") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "hc:t9",
+              shell_pid: 90,
+              foreground_process_group_id: 950,
+              foreground_processes: [{ pid: 950, name: "vim", argv0: "vim", argv: ["vim", "README.md"] }],
+            },
+          };
+        }
+        const pid = started ? 960 : 90;
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:t9",
+            shell_pid: 90,
+            foreground_process_group_id: pid,
+            foreground_processes: [
+              started
+                ? { pid: 960, name: "node", argv0: "pi", argv: ["pi"] }
+                : { pid: 90, name: "zsh", argv0: "-zsh", argv: ["-zsh"] },
+            ],
+          },
+        };
+      }
+      if (method === "pane.process_identity") {
+        const pid = mode === "vim" ? 950 : started ? 960 : 90;
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId: `${pid}@x`, tty: null };
+      }
+      if (method === "agent.start") {
+        starts.push(params ?? {});
+        started = true;
+        return {
+          type: "agent_started",
+          agent: {
+            terminal_id: "hc:t9",
+            name: "paseo-shell",
+            agent: null,
+            agent_status: "unknown",
+            agent_session: null,
+            workspace_id: "hc:ws:repo",
+            tab_id: "hc:tab:repo:main",
+            pane_id: "hc:t9",
+            focused: false,
+            launch_pending: true,
+            interactive_ready: false,
+            revision: 2,
+          },
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const run = () =>
+      resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          makeName: () => "paseo-shell",
+          checkDirectory: async () => {},
+        },
+        adapter,
+        BASE_CONFIG,
+        { terminalId: "hc:t9" },
+        new AbortController().signal,
+      );
+
+    mode = "closed";
+    expect(await run()).toBeNull();
+    mode = "moved-cwd";
+    expect(await run()).toBeNull();
+    mode = "vim";
+    expect(await run()).toBeNull();
+    expect(starts).toEqual([]);
+
+    mode = "shell";
+    const launched = await run();
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({ pane_id: "hc:t9", kind: "pi" });
+    expect(launched?.terminalId).toBe("hc:t9");
+  });
+});
+
+describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs + New", () => {
+  async function setupProviderRig(options: {
+    archived?: Set<string>;
+    paseoArchivedAt?: (agentId: string) => string | null;
+  } = {}) {
+    const oldTranscript = new FakeTranscript();
+    oldTranscript.set([{ id: "u1", kind: "user", text: "Old message" }, { id: "a1", kind: "assistant", text: "Old reply" }]);
+    const newTranscript = new FakeTranscript();
+    let activeSessionId = "sess-old";
+
+    const oldAdapter = makeFakeAdapter(oldTranscript, { launch: { kind: "fake", args: () => [] } });
+    const newAdapter = makeFakeAdapter(newTranscript, { launch: { kind: "fake", args: () => [] } });
+    const adapter = {
+      ...oldAdapter,
+      resolveTranscript: async (ref: { kind: "path" | "id"; value: string } | null) => {
+        if (!ref) return null;
+        return ref.value.includes("sess-new")
+          ? { path: "/sessions/sess-new.jsonl", nativeSessionKey: "sess-new" }
+          : { path: "/sessions/sess-old.jsonl", nativeSessionKey: "sess-old" };
+      },
+      openTranscript: (locator: { path: string; nativeSessionKey: string }) =>
+        locator.nativeSessionKey === "sess-new" ? newAdapter.openTranscript(locator) : oldAdapter.openTranscript(locator),
+    };
+
+    const openSessions = new OpenSessions();
+    const resets: Array<{ terminalId: string; agentId?: string }> = [];
+    const launches: ProviderSessionConfig[] = [];
+
+    const backend = await FakeBackend.create();
+    fakeBackends.push(backend);
+    backend.handle("agent.list", (req, stream) => {
+      const result = {
+        type: "agent_list",
+        agents: [
+          {
+            terminal_id: "tmux:%1",
+            name: "agent-one",
+            agent: "fake",
+            agent_status: "idle",
+            agent_session: { source: "tmux:fake", agent: "fake", kind: "path", value: `/sessions/${activeSessionId}.jsonl` },
+            workspace_id: "tmux:ws:$0",
+            tab_id: "tmux:tab:@0",
+            pane_id: "tmux:%1",
+            focused: true,
+            interactive_ready: true,
+            cwd: "/repo",
+            revision: 1,
+          },
+          {
+            terminal_id: "tmux:%2",
+            name: "agent-two",
+            agent: "fake",
+            agent_status: "idle",
+            agent_session: { source: "tmux:fake", agent: "fake", kind: "path", value: "/sessions/sess-new.jsonl" },
+            workspace_id: "tmux:ws:$0",
+            tab_id: "tmux:tab:@1",
+            pane_id: "tmux:%2",
+            focused: false,
+            interactive_ready: true,
+            cwd: "/repo",
+            revision: 1,
+          },
+        ],
+      };
+      stream.end(`${JSON.stringify({ id: req.id, result })}\n`);
+    });
+    backend.handle("pane.process_info", (req, stream) => {
+      const paneId = String(req.params.pane_id ?? "tmux:%1");
+      const result = {
+        type: "pane_process_info",
+        process_info: {
+          pane_id: paneId,
+          foreground_process_group_id: paneId === "tmux:%2" ? 43 : 42,
+          foreground_processes: [{ pid: paneId === "tmux:%2" ? 43 : 42, name: "fake" }],
+        },
+      };
+      stream.end(`${JSON.stringify({ id: req.id, result })}\n`);
+    });
+
+    const provider = createSocketProvider(adapter, async () => backend.socketPath, {
+      ignoreDraftControlsProbe: true,
+      openSessions,
+      isAgentArchived: (id) => options.archived?.has(id) ?? false,
+      ...(options.paseoArchivedAt
+        ? {
+            getPaseo: () => ({
+              agents: {
+                ref: (id: string) => ({
+                  respondToPermission: async () => {},
+                  refresh: async () => ({ agent: { id, archivedAt: options.paseoArchivedAt!(id) } }),
+                }),
+              },
+            }),
+          }
+        : {}),
+      resetInPane: async (cfg, origin) => {
+        resets.push({ terminalId: origin.terminalId, agentId: cfg.env?.PASEO_AGENT_ID });
+        activeSessionId = "sess-new";
+        return {
+          agentName: "agent-one",
+          terminalId: origin.terminalId,
+          paneId: origin.paneId ?? origin.terminalId,
+          tabId: "tmux:tab:@0",
+          workspaceId: "tmux:ws:$0",
+          createdWorkspace: false,
+          cwd: cfg.cwd,
+          sessionRef: { kind: "path", value: "/sessions/sess-new.jsonl" },
+        };
+      },
+      launch: async (cfg) => {
+        launches.push(cfg);
+        return {
+          agentName: "agent-two",
+          terminalId: "tmux:%2",
+          paneId: "tmux:%2",
+          tabId: "tmux:tab:@1",
+          workspaceId: "tmux:ws:$0",
+          createdWorkspace: false,
+          cwd: cfg.cwd,
+          sessionRef: { kind: "path", value: "/sessions/sess-new.jsonl" },
+        };
+      },
+    });
+
+    const connection = await provider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    openConnections.push(connection);
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+
+    return { connection, events, resets, launches };
+  }
+
+  it("publishes muxOrigin on bind, preserves it across draft probes, and resets the original pane in-place after /clear", async () => {
+    const archived = new Set<string>();
+    const { connection, events, resets, launches } = await setupProviderRig({ archived });
+
+    // 1. Bind existing pane `tmux:%1` as Paseo agent `paseo-1`.
+    await connection.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "s1",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-1" },
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1" } },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-1")).toBe(true),
+    );
+
+    const s1Config = events.find((e) => e.type === "session.config" && e.sessionId === "s1");
+    expect(s1Config).toMatchObject({
+      type: "session.config",
+      config: {
+        providerOptions: {
+          [MUX_BIND_OPTION]: null,
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-1" },
+        },
+      },
+    });
+    const inheritedOrigin = (
+      s1Config as Extract<ProviderEvent, { type: "session.config" }>
+    ).config.providerOptions?.[MUX_ORIGIN_OPTION];
+
+    // 2. User types `/clear` or `/new` in Paseo: Paseo opens a draft (running listDraftControls probe without PASEO_AGENT_ID)
+    //    and archives `paseo-1` (closing `s1`).
+    await connection.send({
+      type: "session.open",
+      requestId: "draft-probe",
+      sessionId: "probe-1",
+      config: {
+        ...BASE_CONFIG,
+        env: {},
+        providerOptions: { [MUX_ORIGIN_OPTION]: inheritedOrigin },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "draft-probe")).toBe(true),
+    );
+    // The probe must NOT clear `muxOrigin` and must NOT trigger reset or launch.
+    expect(events.some((e) => e.type === "session.config" && e.sessionId === "probe-1")).toBe(false);
+    expect(resets).toEqual([]);
+    expect(launches).toEqual([]);
+
+    archived.add("paseo-1");
+    await connection.send({ type: "session.close", requestId: "close-1", sessionId: "s1" });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-1")).toBe(true),
+    );
+
+    // 3. User sends first message in the cleared draft (`paseo-2`): reuses `tmux:%1` in place instead of launching a new pane!
+    await connection.send({
+      type: "session.open",
+      requestId: "open-2",
+      sessionId: "s2",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-2" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: inheritedOrigin },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-2")).toBe(true),
+    );
+
+    expect(resets).toEqual([{ terminalId: "tmux:%1", agentId: "paseo-2" }]);
+    expect(launches).toEqual([]);
+    // Old history ("Old message") must NOT be replayed into `s2`.
+    expect(events.filter((e) => e.type === "timeline.item" && e.sessionId === "s2")).toEqual([]);
+    // `s2` publishes its own updated `muxOrigin` (`agentId: "paseo-2"`) so a subsequent `/clear` chains cleanly.
+    expect(events.find((e) => e.type === "session.config" && e.sessionId === "s2")).toMatchObject({
+      config: {
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-2" },
+        },
+      },
+    });
+
+    await connection.close();
+  });
+
+  it("does NOT reset the original pane on live Fork or cold unarchived Fork (launches a separate pane instead)", async () => {
+    const { connection, events, resets, launches } = await setupProviderRig({
+      paseoArchivedAt: () => null,
+    });
+
+    // Open `paseo-1` on `tmux:%1`.
+    await connection.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "s1",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-1" },
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1" } },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-1")).toBe(true),
+    );
+
+    const origin = { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-1" };
+
+    // Live Fork: `s1` is still open while `paseo-fork-live` opens with inherited `muxOrigin`.
+    await connection.send({
+      type: "session.open",
+      requestId: "fork-live",
+      sessionId: "s-fork-1",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-fork-live" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: origin },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "fork-live")).toBe(true),
+    );
+    expect(resets).toEqual([]);
+    expect(launches).toHaveLength(1);
+    expect(events.find((e) => e.type === "session.config" && e.sessionId === "s-fork-1")).toMatchObject({
+      config: {
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%2", paneId: "tmux:%2", agentId: "paseo-fork-live" },
+        },
+      },
+    });
+
+    // Cold Fork: `s1` and `s-fork-1` closed (daemon restart simulation), but `paseo-1` is NOT archived (`archivedAt: null`).
+    await connection.send({ type: "session.close", requestId: "c1", sessionId: "s1" });
+    await connection.send({ type: "session.close", requestId: "c2", sessionId: "s-fork-1" });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "request.completed" && e.requestId === "c2")).toBe(true),
+    );
+
+    await connection.send({
+      type: "session.open",
+      requestId: "fork-cold",
+      sessionId: "s-fork-2",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-fork-cold" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: origin },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "fork-cold")).toBe(true),
+    );
+    expect(resets).toEqual([]);
+    expect(launches).toHaveLength(2);
+
+    await connection.close();
+  });
+});
+
+describe("pre-Turn-1 missing path transcript locators after /clear or /new", () => {
+  it("allows not-yet-written confined .jsonl path refs for Claude and Codex while still rejecting symlinks and outside roots", async () => {
+    const root = await makeTempDir();
+    const claudeDir = join(root, ".claude", "projects", "-repo");
+    const codexDir = join(root, ".codex", "sessions", "2026", "12", "11");
+    await mkdir(claudeDir, { recursive: true });
+    await mkdir(codexDir, { recursive: true });
+
+    const missingClaude = join(claudeDir, "fresh-after-clear.jsonl");
+    const missingCodex = join(codexDir, "rollout-fresh-after-new.jsonl");
+
+    expect(
+      await claudeAdapter.resolveTranscript({ kind: "path", value: missingClaude }, { cwd: "/repo", home: root, env: {} }),
+    ).toMatchObject({ path: missingClaude, nativeSessionKey: missingClaude, resolved: false });
+
+    expect(
+      await codexAdapter.resolveTranscript({ kind: "path", value: missingCodex }, { cwd: "/repo", home: root, env: {} }),
+    ).toMatchObject({ path: missingCodex, nativeSessionKey: missingCodex });
+
+    // Symlinked escape directories with missing leaf files must still be rejected.
+    const outside = join(root, "outside");
+    await mkdir(outside, { recursive: true });
+    await symlink(outside, join(root, ".claude", "projects", "escape-link"));
+    await symlink(outside, join(root, ".codex", "sessions", "escape-link"));
+
+    expect(
+      await claudeAdapter.resolveTranscript(
+        { kind: "path", value: join(root, ".claude", "projects", "escape-link", "missing.jsonl") },
+        { cwd: "/repo", home: root, env: {} },
+      ),
+    ).toBeNull();
+    expect(
+      await codexAdapter.resolveTranscript(
+        { kind: "path", value: join(root, ".codex", "sessions", "escape-link", "missing.jsonl") },
+        { cwd: "/repo", home: root, env: {} },
+      ),
+    ).toBeNull();
+  });
+});

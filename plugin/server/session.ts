@@ -1,6 +1,6 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import { homedir } from "node:os";
-import type { ProviderCommand, ProviderConfigChanges, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
+import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import {
@@ -28,7 +28,7 @@ import { formatQuotaMetrics } from "./quota.js";
 import type { PaseoSessionApi } from "./host.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
-import { MUX_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
 import { MetadataMirror } from "./metadata-mirror.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 
@@ -604,29 +604,35 @@ export class MuxHarnessSession {
     }
     if (this.isAborted) return;
     const clearMuxBind = config.providerOptions?.[MUX_BIND_OPTION] !== undefined && config.providerOptions?.[MUX_BIND_OPTION] !== null;
-    let muxBindCleared = false;
+    const rawOrigin = config.providerOptions?.[MUX_ORIGIN_OPTION];
+    const hasForeignIncomingOrigin =
+      rawOrigin !== undefined &&
+      rawOrigin !== null &&
+      (!this.paseoAgentId ||
+        typeof rawOrigin !== "object" ||
+        (rawOrigin as { agentId?: unknown }).agentId !== this.paseoAgentId);
+    const originValue = this.originOptionValue();
+    const optionsPatch: Record<string, NonNullable<ProviderConfigState["providerOptions"]>[string]> = {};
+    if (clearMuxBind) optionsPatch[MUX_BIND_OPTION] = null;
+    if (originValue !== null) {
+      optionsPatch[MUX_ORIGIN_OPTION] = originValue;
+    } else if (hasForeignIncomingOrigin) {
+      optionsPatch[MUX_ORIGIN_OPTION] = null;
+    }
+    const hasOptionsPatch = Object.keys(optionsPatch).length > 0;
+    let optionsPublished = false;
     // Only a validated occupant is asked for its live model/thinking state.
     if (this.state.outcome === "active") {
-      muxBindCleared = await this.config.initialRead(clearMuxBind ? { clearOptions: [MUX_BIND_OPTION] } : undefined);
+      optionsPublished = await this.config.initialRead(hasOptionsPatch ? { providerOptions: optionsPatch } : undefined);
       if (this.isAborted) return;
     } else {
       // Readonly sessions do not start `live.start()`, so emit any replayed snapshot usage/metrics now.
       this.publishSnapshotTelemetry(this.state.snapshot);
     }
-    if (clearMuxBind && !muxBindCleared) {
-      // `muxBind` is a one-shot attach directive, never a persistent agent option. Clearing it before
-      // `session.ready` ensures Paseo drops it from stored/effective options so Clear starts a fresh chat.
-      this.emit({
-        type: "session.config",
-        sessionId: this.sessionId,
-        config: {
-          models: [],
-          modes: [],
-          thinkingOptions: [],
-          settings: [],
-          providerOptions: { [MUX_BIND_OPTION]: null },
-        },
-      });
+    if (hasOptionsPatch && !optionsPublished) {
+      // `muxBind` is a one-shot attach directive (cleared before `session.ready`), while `muxOrigin` records the
+      // validated pane + Paseo agent id so Paseo's `/clear` and `/new` draft can reset the original pane in place.
+      this.config.publishProviderOptions(optionsPatch);
     }
     await this.publishCommands(this.state.binding.cwd || config.cwd);
     if (this.isAborted) return;
@@ -957,10 +963,34 @@ export class MuxHarnessSession {
     this.state.process = process;
     this.state.status = agent.agent_status;
     if (!previous || moved || adoptedRef) this.persist();
-    if (moved) this.live.paneChanged();
+    if (moved) {
+      this.live.paneChanged();
+      if (this.state.connected) {
+        const nextOrigin = this.originOptionValue();
+        if (nextOrigin) this.config.publishProviderOptions({ [MUX_ORIGIN_OPTION]: nextOrigin });
+      }
+    }
     this.committed = agent;
     this.syncAgentMetadata();
     return agent;
+  }
+
+  private originOptionValue(): { terminalId: string; paneId?: string; agentId: string } | null {
+    const { terminalId } = this.state.binding;
+    if (
+      !this.paseoAgentId ||
+      !this.adapter.launch ||
+      this.state.outcome !== "active" ||
+      !terminalId ||
+      remoteHostOf(terminalId) !== null
+    ) {
+      return null;
+    }
+    return {
+      terminalId,
+      ...(this.state.paneId ? { paneId: this.state.paneId } : {}),
+      agentId: this.paseoAgentId,
+    };
   }
 
   freeze(title: string, description: string): void {
