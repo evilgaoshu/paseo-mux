@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -30,7 +30,8 @@ afterEach(async () => {
 });
 
 async function sandbox(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "mux-unreadable-"));
+  // Resolve the temp root: macOS `/var` is a symlink to `/private/var`, and a symlinked ancestor makes a transcript "unsafe".
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "mux-unreadable-"));
   dirs.push(dir);
   return dir;
 }
