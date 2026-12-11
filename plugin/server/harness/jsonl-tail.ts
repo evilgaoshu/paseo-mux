@@ -1,6 +1,6 @@
 import { createHash, type Hash } from "node:crypto";
 import { FileTail, type FileTailSnapshot } from "../file-tail.js";
-import type { TranscriptReader, TranscriptSnapshot } from "./types.js";
+import type { TranscriptReader, TranscriptSnapshot, TranscriptUnreadableReason } from "./types.js";
 
 /** Maximum lines read from a single JSONL transcript before treating it as unknown. */
 export const DEFAULT_MAX_JSONL_LINES = 50_000;
@@ -93,7 +93,11 @@ interface ChainDigestState {
 
 const revisions = new WeakMap<TranscriptSnapshot, DefaultRevision>();
 
-function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): TranscriptSnapshot {
+function emptySnapshot(
+  turnState: "idle" | "unknown",
+  updatedAt?: string,
+  unreadable?: TranscriptUnreadableReason,
+): TranscriptSnapshot {
   return {
     items: [],
     timestamps: {},
@@ -101,6 +105,7 @@ function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): Trans
     chainIds: [],
     turnState,
     ...(updatedAt ? { updatedAt } : {}),
+    ...(unreadable ? { unreadable } : {}),
     extendsPrevious: (previous) => previous.chainIds.length === 0,
   };
 }
@@ -243,7 +248,9 @@ export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOpt
         return cached.snapshot;
       }
       resetIncremental();
-      const unknown = emptySnapshot("unknown", read.updatedAt);
+      // Too large (bytes, line length or line count) or unsafe to follow: say so, so the session never reads the empty
+      // snapshot as a branched conversation.
+      const unknown = emptySnapshot("unknown", read.updatedAt, read.unusable ?? "oversized");
       cached = { path: resolvedPath, read, snapshot: unknown };
       return unknown;
     }
