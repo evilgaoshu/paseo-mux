@@ -147,6 +147,7 @@ export const codexAdapter: CodexAdapter = {
   id: "codex",
   label: "Codex",
   settingKey: "enableCodex",
+  icon: "assets/codex-mux.svg",
   nativeKinds: ["codex"],
   readPidSessionId: (pid, ctx) => readCodexPidSessionId(pid, ctx),
   pidSessionStrategy: "fg-first",

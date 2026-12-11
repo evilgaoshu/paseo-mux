@@ -130,7 +130,7 @@ export function createMuxProvider(
   };
   const resolver = hooks.resolver ?? createResolver([adapter]);
   // The model list is install-wide, so it outlives connections.
-  const modelCache = new ModelCache();
+  const modelCache = new ModelCache({ canLaunch: Boolean(adapter.launch) });
   const consumedOrigins = new Set<string>();
   const rememberConsumedOrigin = (agentId: string): void => {
     if (!consumedOrigins.has(agentId) && consumedOrigins.size >= MAX_CONSUMED_ORIGINS) {
@@ -142,7 +142,9 @@ export function createMuxProvider(
   return {
     id: `mux-${adapter.id}`,
     label: `${adapter.label} (Mux)`,
-    description: `Chat with an existing ${adapter.label} agent in herdr-core, Rex, or tmux`,
+    description: adapter.launch
+      ? `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex, or tmux)`
+      : "Attach an existing terminal agent pane in herdr-core, Rex, or tmux",
     ...(adapter.icon ? { icon: adapter.icon } : {}),
     ...(adapter.catalogRefresh ? { catalogRefresh: adapter.catalogRefresh } : {}),
     async status() {

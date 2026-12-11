@@ -166,6 +166,7 @@ export const agyAdapter: AgyAdapter = {
   id: "agy",
   label: "Antigravity",
   settingKey: "enableAgy",
+  icon: "assets/agy-mux.svg",
   nativeKinds: ["agy"],
   appHints: ["antigravity", "antigravity-cli"],
   readPidSessionId: (pid, ctx) => readAgyPidSessionId(pid, ctx),
