@@ -1,0 +1,8 @@
+export default {
+  test: {
+    include: ["test/daemon-e2e.integration.ts"],
+    // One daemon, one sandbox: the cases run in order against shared state.
+    sequence: { concurrent: false },
+    fileParallelism: false,
+  },
+};

@@ -1,0 +1,360 @@
+/**
+ * End-to-end gate (issue #143, stage a): a real, isolated `paseo daemon` builds and loads this plugin directory and a
+ * real tmux server backs it. Covers what Vitest over TypeScript sources cannot: the daemon's server/client bundling,
+ * its loader, the `mux.*` wire contracts and plugin reload. Uses no LLM and touches neither `~/.paseo` nor the user's
+ * tmux server: every path the daemon or plugin could resolve (PASEO_HOME, HOME, XDG_*, TMUX_TMPDIR, herdr-core socket,
+ * agent config dirs) points into one `/tmp/pmx-e2e-*` directory that teardown removes.
+ *
+ * Skips when `paseo` or `tmux` is missing, unless `PASEO_MUX_E2E_REQUIRED=1` (CI), which turns a skip into a failure.
+ */
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { runInThisContext } from "node:vm";
+import { createHostClient } from "@getpaseo/client/node";
+import type { PluginRpcContract } from "@getpaseo/plugin";
+import type { z, ZodType } from "zod";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DECISION_ROW_KIND } from "../shared/decision.js";
+import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { harnesses } from "../server/harness/registry.js";
+
+const execFileAsync = promisify(execFile);
+
+type DaemonClient = ReturnType<typeof createHostClient>;
+
+const PLUGIN_ID = "paseo-mux";
+const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const BROKEN_FIXTURE_DIR = join(PLUGIN_DIR, "test", "fixtures", "e2e-broken-plugin");
+const SETTINGS_ID = "mux-connection";
+
+function hasBinary(bin: string, args: string[]): boolean {
+  const res = spawnSync(bin, args, { stdio: "ignore", timeout: 10_000 });
+  return res.error === undefined && res.status === 0;
+}
+
+const hasPaseo = hasBinary("paseo", ["--version"]);
+const hasTmux = hasBinary("tmux", ["-V"]);
+const required = process.env.PASEO_MUX_E2E_REQUIRED === "1";
+const runnable = hasPaseo && hasTmux;
+
+if (!runnable && required) {
+  throw new Error(`PASEO_MUX_E2E_REQUIRED=1 but ${hasPaseo ? "" : "paseo "}${hasTmux ? "" : "tmux "}is missing from PATH`);
+}
+
+/** Env prefixes and names that could point the daemon or plugin at the user's real state; all are dropped. */
+const LEAKY_ENV_PREFIXES = ["PASEO_", "HC_", "HERDR_", "REX_", "TMUX"];
+const LEAKY_ENV_NAMES = [
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "PI_CODING_AGENT_DIR",
+  "ANTIGRAVITY_CLI_CONFIG_DIR",
+  "ANTIGRAVITY_AGENTAPI_EXE",
+  "AGY_DATA_DIR",
+];
+
+function sandboxEnv(root: string, paseoHome: string, socket: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (LEAKY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) || LEAKY_ENV_NAMES.includes(key)) continue;
+    // Vitest marks its workers; the daemon and plugin are not under test in-process.
+    if (key === "VITEST" || key.startsWith("VITEST_") || key === "NODE_ENV") continue;
+    env[key] = value;
+  }
+  return {
+    ...env,
+    PASEO_HOME: paseoHome,
+    PASEO_LISTEN: socket,
+    PASEO_RELAY_ENABLED: "false",
+    HOME: join(root, "home"),
+    XDG_RUNTIME_DIR: join(root, "xdg", "run"),
+    XDG_STATE_HOME: join(root, "xdg", "state"),
+    XDG_CONFIG_HOME: join(root, "xdg", "config"),
+    XDG_DATA_HOME: join(root, "xdg", "data"),
+    XDG_CACHE_HOME: join(root, "xdg", "cache"),
+    // tmux puts its socket at $TMUX_TMPDIR/tmux-<uid>/default; the root is short so it stays under macOS's 104-byte cap.
+    TMUX_TMPDIR: root,
+    HC_SOCKET: join(root, "xdg", "run", "herdr-core", "e2e.sock"),
+  };
+}
+
+async function waitFor<T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = 30_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const value = await probe();
+      if (value !== undefined) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for ${label}${lastError ? `: ${String(lastError)}` : ""}`);
+}
+
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A callable, indexable stand-in for host-only modules (react-native, the plugin client UI kit, react-query). */
+function hostStub(path: string): unknown {
+  const fn = () => hostStub(`${path}()`);
+  return new Proxy(fn, {
+    get(_target, key) {
+      if (key === Symbol.toPrimitive) return () => path;
+      if (key === "then") return undefined;
+      if (key === "__esModule") return true;
+      if (key === Symbol.iterator) return function* () {};
+      return hostStub(`${path}.${String(key)}`);
+    },
+    construct: () => hostStub(`${path} new`) as object,
+  });
+}
+
+interface ClientContribution {
+  method: string;
+  id?: string;
+  kind?: string;
+  componentType?: string;
+}
+
+/**
+ * Evaluate a daemon-built client bundle the way the app's loader does: a `(require) => module.exports` factory whose
+ * default export receives the plugin client context. Host-only modules are stubbed; React, Zod and the shared SDK are
+ * real. Returns every `add*` contribution; the loader requires each `Component` to be a plain function.
+ */
+function evaluateClientBundle(bundle: string): { contributions: ClientContribution[]; dispose: unknown } {
+  const nodeRequire = createRequire(join(PLUGIN_DIR, "package.json"));
+  const real = new Set(["react", "react/jsx-runtime", "zod", "@getpaseo/plugin"]);
+  const bundleRequire = (name: string) => (real.has(name) ? nodeRequire(name) : hostStub(name));
+  const factory: unknown = runInThisContext(bundle, { filename: "paseo-mux.client-bundle.js" });
+  if (typeof factory !== "function") throw new Error("Client bundle is not a factory function");
+  const exports = factory(bundleRequire) as { default?: unknown } | null;
+  if (typeof exports?.default !== "function") throw new Error("Client bundle must default export a function");
+
+  const contributions: ClientContribution[] = [];
+  const pending = () => new Promise(() => {});
+  const paseo = (): unknown => new Proxy(() => {}, { get: (_t, key) => (key === "then" ? undefined : paseo()), apply: () => pending() });
+  const base: Record<string, unknown> = { rpc: pending, paseo: paseo(), openScreen: () => {} };
+  const client = new Proxy(base, {
+    get(target, key) {
+      if (typeof key === "string" && key in target) return target[key];
+      if (typeof key !== "string" || !key.startsWith("add")) return undefined;
+      return (arg: { id?: string; kind?: string; Component?: unknown } | undefined) => {
+        contributions.push({ method: key, id: arg?.id, kind: arg?.kind, componentType: arg && "Component" in arg ? typeof arg.Component : undefined });
+        return () => {};
+      };
+    },
+  });
+  const dispose = (exports.default as (ctx: unknown) => unknown)(client);
+  return { contributions, dispose };
+}
+
+describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon)", () => {
+  let root: string;
+  let paseoHome: string;
+  let socket: string;
+  let workDir: string;
+  let env: NodeJS.ProcessEnv;
+  let daemon: ChildProcess | undefined;
+  let daemonLog: string;
+  let client: DaemonClient;
+
+  const invoke = (method: string, input: unknown) => client.invokePluginRpc(PLUGIN_ID, method, input);
+  /** Validates both directions against the shared contract, as the plugin's client does: a wire drift fails here. */
+  const call = async <I extends ZodType, O extends ZodType>(contract: PluginRpcContract<I, O>, input: z.input<I>): Promise<z.output<O>> =>
+    contract.output.parse(await invoke(contract.name, contract.input.parse(input))) as z.output<O>;
+  const tmux = (args: string[]) => execFileAsync("tmux", args, { env, timeout: 10_000 });
+
+  beforeAll(async () => {
+    root = await realpath(await mkdtemp("/tmp/pmx-e2e-"));
+    paseoHome = join(root, "paseo");
+    socket = join(root, "d.sock");
+    workDir = join(root, "work");
+    daemonLog = join(root, "daemon.out");
+    for (const dir of [paseoHome, workDir, join(root, "home"), join(root, "xdg", "run"), join(root, "xdg", "state"), join(root, "xdg", "config"), join(root, "xdg", "data"), join(root, "xdg", "cache")]) {
+      await mkdir(dir, { recursive: true });
+    }
+    // Plugins are off by default; usage polling would read agent OAuth tokens (none exist in the sandbox HOME anyway).
+    await writeFile(
+      join(paseoHome, "config.json"),
+      `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
+    );
+    env = sandboxEnv(root, paseoHome, socket);
+
+    const out = openSync(daemonLog, "a");
+    // Own process group so teardown can signal the supervisor, its worker, the terminal worker and plugin processes at once.
+    daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], { env, cwd: workDir, stdio: ["ignore", out, out], detached: true });
+    closeSync(out);
+    let exited: string | null = null;
+    daemon.once("exit", (code, signal) => {
+      exited = `code=${code} signal=${signal}`;
+    });
+    await waitFor("daemon socket", () => {
+      if (exited) throw new Error(`paseo daemon exited early (${exited})`);
+      return existsSync(socket) ? true : undefined;
+    }, 60_000).catch(async (error) => {
+      throw new Error(`${(error as Error).message}\n${await readFile(daemonLog, "utf8").catch(() => "")}`);
+    });
+
+    client = createHostClient(`unix://${socket}`, { clientId: "paseo-mux-e2e", clientType: "cli" });
+    await waitFor("daemon connection", async () => {
+      await client.connect();
+      return true;
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    const problems: string[] = [];
+    await client?.close().catch(() => {});
+    const pgid = daemon?.pid;
+    if (pgid && groupAlive(pgid)) {
+      process.kill(-pgid, "SIGTERM");
+      const deadline = Date.now() + 15_000;
+      while (groupAlive(pgid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+      if (groupAlive(pgid)) {
+        problems.push("paseo daemon ignored SIGTERM for 15s");
+        process.kill(-pgid, "SIGKILL");
+        await new Promise((r) => setTimeout(r, 500));
+        if (groupAlive(pgid)) problems.push("paseo daemon process group survived SIGKILL");
+      }
+    }
+    // tmux daemonizes out of the daemon's process group: stop the sandbox server explicitly.
+    if (env) await tmux(["kill-server"]).catch(() => {});
+    if (root) {
+      await rm(root, { recursive: true, force: true });
+      if (existsSync(root)) problems.push(`sandbox ${root} was not removed`);
+    }
+    if (problems.length) throw new Error(problems.join("; "));
+  }, 60_000);
+
+  it("installs the plugin directory, which the daemon builds and starts", async () => {
+    const installed = await client.installDirectoryPlugin(PLUGIN_DIR);
+    expect(installed).toMatchObject({ id: PLUGIN_ID, enabled: true, status: "running" });
+    expect(installed.error ?? null).toBeNull();
+
+    const listed = (await client.listPlugins()).find((plugin) => plugin.id === PLUGIN_ID);
+    expect(listed).toMatchObject({ status: "running", enabled: true });
+    expect(listed?.error ?? null).toBeNull();
+  }, 120_000);
+
+  it("serves a client bundle the app loader can evaluate, with plain-function components", async () => {
+    const entry = (await client.getPluginCatalog()).find((plugin) => plugin.id === PLUGIN_ID);
+    expect(entry).toBeDefined();
+    const bundle = entry!.clientBundle;
+    expect(bundle.length).toBeGreaterThan(1000);
+    expect(entry!.clientBundleHash).toBe(createHash("sha256").update(bundle).digest("hex"));
+
+    const { contributions, dispose } = evaluateClientBundle(bundle);
+    expect(typeof dispose).toBe("function");
+    (dispose as () => void)();
+
+    const ids = contributions.map((c) => `${c.method}:${c.id ?? c.kind}`);
+    expect(ids).toEqual(expect.arrayContaining([
+      "addSidebarHeaderItem:mux-agents",
+      "addScreen:mux-overview",
+      "addSettingsScreen:mux",
+      "addCommandCenterItem:open-mux",
+      `addTimelineRenderer:${DECISION_ROW_KIND}`,
+    ]));
+    // Paseo's loader rejects `React.memo`/`forwardRef` exotic objects: every Component must be a plain function.
+    const withComponent = contributions.filter((c) => c.componentType !== undefined);
+    expect(withComponent.length).toBeGreaterThanOrEqual(4);
+    expect(withComponent.filter((c) => c.componentType !== "function")).toEqual([]);
+  }, 60_000);
+
+  it("registers one mux-* provider per harness adapter", async () => {
+    const expected = harnesses.map((adapter) => `mux-${adapter.id}`).sort();
+    expect(expected).toEqual(expect.arrayContaining(["mux-agy", "mux-claude", "mux-codex", "mux-generic", "mux-pi"]));
+    const providers = await waitFor("mux providers", async () => {
+      const snapshot = await client.getProvidersSnapshot();
+      const ids = snapshot.entries.map((entry) => String(entry.provider)).filter((id) => id.startsWith("mux-")).sort();
+      return expected.every((id) => ids.includes(id)) ? ids : undefined;
+    });
+    expect(providers).toEqual(expected);
+  }, 60_000);
+
+  it("pins the tmux backend through plugin settings and sees only the sandbox", async () => {
+    const read = (await invoke(`settings.${SETTINGS_ID}.read`, {})) as { revision: string; values: Record<string, unknown> };
+    const saved = (await invoke(`settings.${SETTINGS_ID}.write`, { revision: read.revision, values: { ...read.values, backendMode: "tmux" } })) as { status: string };
+    expect(saved.status).toBe("saved");
+
+    const overview = await call(muxOverviewRpc, {});
+    expect(overview.backends?.mode).toBe("tmux");
+    expect(overview.backends?.tmux).toMatchObject({ enabled: true, available: true, sessions: 0 });
+    expect(overview.connection.status).toBe("connected");
+    // A fresh tmux server and a sandbox HOME: nothing of the user's leaks in.
+    expect(overview.workspaces).toEqual([]);
+    expect(overview.companion?.path?.startsWith(join(root, "home"))).toBe(true);
+    expect(overview.paseoUsageGuard?.configPath).toBe(join(paseoHome, "config.json"));
+  }, 60_000);
+
+  it("creates a workspace and a tab on real tmux and lists them in the overview", async () => {
+    const workspace = await call(muxWorkspaceCreateRpc, { cwd: workDir, label: "e2e" });
+    expect(workspace).toMatchObject({ label: "e2e", cwd: workDir });
+    expect(workspace.workspaceId).toMatch(/^tmux:/);
+    expect(workspace.terminalId).toMatch(/^tmux:%\d+$/);
+
+    const pane = await call(muxPaneCreateRpc, { workspaceId: workspace.workspaceId });
+    expect(pane.workspaceId).toBe(workspace.workspaceId);
+    expect(pane.terminalId).toMatch(/^tmux:%\d+$/);
+    expect(pane.terminalId).not.toBe(workspace.terminalId);
+
+    // The panes exist on the sandbox tmux server itself.
+    const { stdout } = await tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
+    const tmuxPanes = stdout.trim().split("\n");
+    expect(tmuxPanes).toEqual(expect.arrayContaining([workspace.terminalId!.slice("tmux:".length), pane.terminalId.slice("tmux:".length)]));
+
+    const overview = await call(muxOverviewRpc, {});
+    expect(overview.workspaces).toHaveLength(1);
+    const listed = overview.workspaces[0]!;
+    expect(listed).toMatchObject({ backend: "tmux", workspaceId: workspace.workspaceId, label: "e2e", cwd: workDir });
+    const terminals = listed.tabs.flatMap((tab) => tab.agents.map((agent) => agent.terminalId));
+    expect(terminals).toEqual(expect.arrayContaining([workspace.terminalId, pane.terminalId]));
+    // Plain shells are listed but never mistaken for agents.
+    for (const agent of listed.tabs.flatMap((tab) => tab.agents)) {
+      expect(agent).toMatchObject({ plain: true, kind: null, provider: null, finishedUnseen: false });
+    }
+  }, 60_000);
+
+  it("reloads the plugin and keeps its settings and the live tmux layout", async () => {
+    const before = await call(muxOverviewRpc, {});
+    const reloaded = await client.reloadPlugin(PLUGIN_ID);
+    expect(reloaded).toMatchObject({ id: PLUGIN_ID, status: "running" });
+    expect(reloaded.error ?? null).toBeNull();
+
+    const after = await waitFor("overview after reload", async () => {
+      const overview = await call(muxOverviewRpc, {});
+      return overview.workspaces.length === before.workspaces.length ? overview : undefined;
+    });
+    expect(after.backends?.mode).toBe("tmux");
+    const ids = (o: typeof after) => o.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents.map((a) => a.terminalId))).sort();
+    expect(ids(after)).toEqual(ids(before));
+  }, 120_000);
+
+  it("rejects a plugin whose server bundle does not default export a function", async () => {
+    await expect(client.installDirectoryPlugin(BROKEN_FIXTURE_DIR)).rejects.toThrow(/default export a function/);
+    // The broken fixture never disturbs the plugin under test.
+    const listed = (await client.listPlugins()).find((plugin) => plugin.id === PLUGIN_ID);
+    expect(listed?.status).toBe("running");
+  }, 120_000);
+
+  it("logged no uncaught errors or schema failures", async () => {
+    const logs = await client.getPluginLogs(PLUGIN_ID);
+    expect(logs.some((entry) => entry.message.includes("Plugin ready"))).toBe(true);
+    const bad = logs.filter((entry) =>
+      entry.stream === "stderr" || /uncaught|unhandled|ZodError|TypeError|ReferenceError|SyntaxError|Plugin failed/i.test(entry.message));
+    expect(bad).toEqual([]);
+  }, 30_000);
+});

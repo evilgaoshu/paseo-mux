@@ -103,6 +103,29 @@ jobs:
       - run: npm ci
       - run: npm run test:herdr-core-smoke
 
+  e2e-daemon:
+    name: Isolated paseo daemon + real tmux e2e (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugin
+    env:
+      PASEO_MUX_E2E_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
+      - name: Install Paseo CLI
+        run: npm install -g @getpaseo/cli@0.20.3 && paseo --version
+      - run: npm ci
+      - run: npm run test:e2e:daemon
+
   audit:
     name: Dependency audit (advisory)
     runs-on: ubuntu-latest
