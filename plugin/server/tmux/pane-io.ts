@@ -1,5 +1,5 @@
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneProcessInfo, PaneReadResult } from "../backend/protocol.js";
+import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
@@ -8,10 +8,10 @@ import {
   sanitizeBracketedText,
   stripAnsi,
 } from "../backend/shell-quote.js";
-import { isShellForeground } from "../shell.js";
+import { isShellForeground, isShellProcess } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
-import type { TmuxPaneSeed } from "./process.js";
+import type { TmuxProcessInspector } from "./process.js";
 import { isNoServerError, safeRawListPanes, type TmuxExecFn } from "./exec.js";
 import type { TmuxLayout } from "./layout.js";
 import type { TmuxPaneProcesses } from "./pane-process.js";
@@ -75,7 +75,7 @@ export interface TmuxPaneIoDeps {
   snapshots: TmuxSnapshotStore;
   layout: TmuxLayout;
   processes: TmuxPaneProcesses;
-  inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  inspectProcess: TmuxProcessInspector;
   getProbes: () => AgentProbeTable;
   promptEnterDelayMs: number;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -88,7 +88,7 @@ export class TmuxPaneIo {
   private readonly snapshots: TmuxSnapshotStore;
   private readonly layout: TmuxLayout;
   private readonly processes: TmuxPaneProcesses;
-  private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  private readonly inspectProcess: TmuxProcessInspector;
   private readonly getProbes: () => AgentProbeTable;
   private readonly promptEnterDelayMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -236,13 +236,16 @@ export class TmuxPaneIo {
     const pane = rawPanes.find((p) => p.id === rawPane);
     if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
 
-    const proc = await this.inspectProcess({
-      paneId: toTmuxPaneId(pane.id),
-      panePid: pane.pid,
-      paneTty: pane.tty,
-      paneCurrentCommand: pane.command,
-      paneCurrentPath: pane.cwd,
-    });
+    const proc = await this.inspectProcess(
+      {
+        paneId: toTmuxPaneId(pane.id),
+        panePid: pane.pid,
+        paneTty: pane.tty,
+        paneCurrentCommand: pane.command,
+        paneCurrentPath: pane.cwd,
+      },
+      { fresh: true },
+    );
     const probes = this.getProbes();
     if (detectTmuxAgentKind(proc, probes) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
       throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
@@ -330,7 +333,12 @@ export class TmuxPaneIo {
 
     // Re-verify foreground occupant right before writing so we never type a prompt into a shell.
     const probes = this.getProbes();
-    const proc = await this.processes.getProcessInfo(agent.pane_id, options);
+    const { proc, paneCurrentCommand } = await this.processes.getLiveProcess(agent.pane_id, options);
+    // tmux reads `pane_current_command` from the tty's foreground group at this very moment: a shell there means the
+    // agent has exited, whatever the process scan says.
+    if (isShellProcess({ name: paneCurrentCommand })) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
     const liveKind = detectTmuxAgentKind(proc, probes);
     if (!liveKind || liveKind !== agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
