@@ -66,14 +66,14 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Why the split path refused to write: `process_changed` when the foreground process is no longer `target.pid`. */
+/** Why the tmux pre-write occupant check refused to write: `process_changed` when the foreground process is no longer `target.pid`. */
 type OccupantCheckFailure = { readonly code: "process_changed" | "unavailable"; readonly message: string };
 
 /**
- * Re-verifies the bound occupant immediately before the split path writes text, as the backend `agent.prompt` does
- * before typing: the pane must still host a ready (not `launch_pending`), unblocked agent of `nativeKind`, and its
- * foreground process group must still be `target.pid` (live `pane.process_info`). Reads only; never writes. Any
- * failure to verify counts as unsafe.
+ * Re-verifies the bound occupant immediately before writing text on tmux (both the split path and the
+ * `agent.prompt` fallback used for steer / unrecognised boxes): the pane must still host a ready (not
+ * `launch_pending`), unblocked agent of `nativeKind`, and its foreground process group must still be
+ * `target.pid` (live `pane.process_info`). Reads only; never writes. Any failure to verify counts as unsafe.
  */
 async function verifyOccupantBeforeWrite(
   request: BackendRequestFn,
@@ -134,16 +134,19 @@ async function verifyOccupantBeforeWrite(
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
- * (c) Split paste -> verify -> guarded Enter (tmux backend for non-steer prompts when the input box was
- *     recognised): re-verifies the occupant right before writing (`agent.get` not blocked / `launch_pending` and
- *     still `nativeKind`, live `pane.process_info` still `target.pid`; refusing with `rejected`, or
- *     `written_not_submitted` when images were already pasted), writes text without Enter, settles,
- *     re-reads and verifies the input box holds the exact text (with strict attachment-only prefixes when
- *     images were pasted) and no completion popup or bash mode opened, then submits Enter via
- *     `pane.guarded_send_keys` pinned to the post-paste screen hash and foreground PID (marking the prompt
- *     submitted on `ok`). Refusals return `written_not_submitted` without pressing Enter. tmux steer, a tmux
- *     box that was not recognised, herdr-core (atomic `terminal.send`) and Rex (its own `agent.prompt`
- *     paste-delay-Enter path) use (a) and (b), then `agent.prompt`, whose Enter is not verified.
+ * (c) Pre-write occupant check (all tmux writes, before either the split path or the `agent.prompt`
+ *     fallback): re-verifies `agent.get` (not blocked / `launch_pending` and still `nativeKind`) and
+ *     live `pane.process_info` (foreground process group still `target.pid`), refusing without writing
+ *     (`rejected`, or `written_not_submitted` when images were already pasted).
+ * (d) Split paste -> verify -> guarded Enter (tmux backend for non-steer prompts when the input box was
+ *     recognised): writes text without Enter, settles, re-reads and verifies the input box holds the
+ *     exact text (with strict attachment-only prefixes when images were pasted) and no completion popup
+ *     or bash mode opened, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste
+ *     screen hash and foreground PID (marking the prompt submitted on `ok`). Refusals return
+ *     `written_not_submitted` without pressing Enter. tmux steer and a tmux box that was not recognised
+ *     still run (a), (b), and (c), then `agent.prompt`; herdr-core (atomic `terminal.send`) and Rex
+ *     (its own `agent.prompt` paste-delay-Enter path) use (a) and (b), then `agent.prompt`, whose Enter
+ *     is not verified.
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
@@ -190,7 +193,7 @@ export function createTuiPromptSupport(
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
       // so full-screen-hash `pane.guarded_send_keys` causes false `screen_changed` refusals; route tmux
-      // steer through (a) + (c) + `agent.prompt({ allowWorking: true })` instead.
+      // steer through (a) + (b) + (c) + `agent.prompt({ allowWorking: true })` instead.
       const usesSplitVerify = isTmux && !isSteer;
 
       if (ctx.signal.aborted) {
@@ -202,8 +205,9 @@ export function createTuiPromptSupport(
       let shouldRunSplitVerify = false;
 
       if (hasAttachments) {
-        // Images were already pasted after `checkPromptInput` ran. On non-tmux (or tmux steer), do not
-        // re-reject and strand the pasted images — delegate directly to `agent.prompt`.
+        // Images were already pasted after `checkPromptInput` ran. On non-tmux (or tmux steer), skip the
+        // pre-send draft check so we do not re-reject and strand the pasted images (tmux still runs the
+        // pre-write occupant check below before delegating to `agent.prompt`).
         if (usesSplitVerify) {
           const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
           if (ctx.signal.aborted) {
@@ -265,8 +269,8 @@ export function createTuiPromptSupport(
           (preParsed.kind === "empty" || (preParsed.kind === "unknown" && preParsed.boxRecognised === true));
       }
 
-      // (b) Split paste -> verify -> guarded Enter on tmux.
-      if (shouldRunSplitVerify) {
+      // (c) Pre-write occupant check on tmux (both split path and `agent.prompt` fallback for steer / unrecognised box).
+      if (isTmux) {
         if (ctx.signal.aborted) {
           return hasAttachments
             ? { type: "written_not_submitted", message: formatWrittenNotSubmitted("unavailable", "delivery aborted") }
@@ -288,6 +292,10 @@ export function createTuiPromptSupport(
               }
             : { type: "rejected", message: `${occupantFailure.message}; input was not sent` };
         }
+      }
+
+      // (d) Split paste -> verify -> guarded Enter on tmux.
+      if (shouldRunSplitVerify) {
         try {
           await ctx.request(
             "pane.send_text",

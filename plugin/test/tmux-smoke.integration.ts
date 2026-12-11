@@ -363,8 +363,37 @@ describe("TmuxClient real tmux integration smoke", () => {
       });
       expect(okResult).toEqual({ type: "accepted" });
 
-      const submittedLog = await waitForOutput(() => readFile(logPath, "utf8"), "hello from smoke");
-      expect(submittedLog.trim().split("\n")).toEqual(["/cost", "hello from smoke"]);
+      await waitForOutput(() => readFile(logPath, "utf8"), "hello from smoke");
+      await waitForOutput(readVisible, "Review uncommitted changes for edge cases");
+
+      // 6. Tmux steer fallback (`agent.prompt`) rejects a stale foreground PID without writing, then accepts the live PID.
+      const wrongPidSteer = await claudeAdapter.submitPrompt(
+        { ...target, pid: fgPid + 1 },
+        "wrong pid steer",
+        {
+          delivery: "steer",
+          signal,
+          request,
+          promptSettleMs: 150,
+        },
+      );
+      expect(wrongPidSteer).toEqual({
+        type: "rejected",
+        message: "The foreground process in the terminal changed; input was not sent",
+      });
+      expect(await readVisible()).not.toContain("wrong pid steer");
+      expect(await readFile(logPath, "utf8")).not.toContain("wrong pid steer");
+
+      const okSteer = await claudeAdapter.submitPrompt(target, "steer from smoke", {
+        delivery: "steer",
+        signal,
+        request,
+        promptSettleMs: 150,
+      });
+      expect(okSteer).toEqual({ type: "accepted" });
+
+      const submittedLog = await waitForOutput(() => readFile(logPath, "utf8"), "steer from smoke");
+      expect(submittedLog.trim().split("\n")).toEqual(["/cost", "hello from smoke", "steer from smoke"]);
     } finally {
       await client.closeWorkspace(workspaceId).catch(() => undefined);
       client.dispose();
