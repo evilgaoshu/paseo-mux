@@ -5,7 +5,7 @@ import * as reactQuery from "@tanstack/react-query";
 import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
 import { MUX_METADATA_KEY } from "../../shared/contracts.js";
 import { agentActivityMs, summarizeRemoteMuxProviders, unwrapAgentEntry, type RemoteMuxProviderSummary, type RemoteProviderEntry } from "../../shared/remote.js";
-import type { OverviewWorkspace } from "../../shared/rpc.js";
+import type { BackendKind, OverviewWorkspace } from "../../shared/rpc.js";
 import { remotePollServerIds, type BackendFilter, type HostFilter } from "../view.js";
 import {
   errorMessage,
@@ -102,6 +102,7 @@ const REMOTE_HOST_PAGE_LIMIT = 200;
 const REMOTE_HOST_MAX_PAGES = 50;
 
 const EMPTY_STRINGS: readonly string[] = [];
+const EMPTY_MACHINE_BACKENDS: ReadonlyMap<string, ReadonlySet<BackendKind>> = new Map();
 const EMPTY_HOSTS: readonly RemoteHostSummary[] = [];
 const EMPTY_BY_MACHINE: ReadonlyMap<string, RemoteMachineStatus> = new Map();
 const EMPTY_QUERY_RESULTS: readonly UseQueryResult<RemoteHostProbeData>[] = [];
@@ -308,18 +309,48 @@ const remoteHostRefetchInterval = (query: OverviewRefetchQuery): number | false 
   return interval === false ? false : Math.max(interval, REMOTE_HOST_REFETCH_MS);
 };
 
-function collectRemoteHcMachines(workspaces: readonly OverviewWorkspace[]): string[] {
-  const seen = new Set<string>();
+interface CollectedRemoteMachines {
+  readonly machines: readonly string[];
+  readonly backendsByMachine: ReadonlyMap<string, ReadonlySet<BackendKind>>;
+}
+
+function collectRemoteMachines(workspaces: readonly OverviewWorkspace[]): CollectedRemoteMachines {
+  const machines: string[] = [];
+  const backendsByMachine = new Map<string, Set<BackendKind>>();
   for (const workspace of workspaces) {
     for (const tab of workspace.tabs) {
       for (const agent of tab.agents) {
-        if (!agent.terminalId.startsWith("hc:")) continue;
         const machine = remoteHostOf(agent.terminalId);
-        if (machine) seen.add(machine);
+        if (!machine) continue;
+        let backends = backendsByMachine.get(machine);
+        if (!backends) {
+          backends = new Set();
+          backendsByMachine.set(machine, backends);
+          machines.push(machine);
+        }
+        const backend: BackendKind | null = agent.terminalId.startsWith("hc:")
+          ? "herdr-core"
+          : agent.terminalId.startsWith("rex:")
+            ? "rex"
+            : null;
+        if (backend) backends.add(backend);
       }
     }
   }
-  return [...seen];
+  return { machines, backendsByMachine };
+}
+
+function sameMachineBackends(
+  a: ReadonlyMap<string, ReadonlySet<BackendKind>>,
+  b: ReadonlyMap<string, ReadonlySet<BackendKind>>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [machine, backendsA] of a) {
+    const backendsB = b.get(machine);
+    if (!backendsB || !sameStringIterableSet(backendsA, backendsB)) return false;
+  }
+  return true;
 }
 
 /**
@@ -493,11 +524,11 @@ function stabilizeByMachine(
 }
 
 /**
- * Resolves remote `herdr-core` machines appearing in `workspaces` against configured Paseo hosts (`useHosts`) and probes
- * each online matched host (`getPaseoClient(serverId)`) in an isolated TanStack Query so one host's failure never blocks
- * local panes or other remote hosts. Degrades cleanly (`supported: false`) on older Paseo clients without multi-host APIs.
- * Only hosts in `hostFilter`'s scope poll, none under a `backendFilter` that hides remote panes (`tmux`, `rex`), and only
- * in the foreground (see {@link remotePollServerIds}).
+ * Resolves remote `herdr-core` and `Rex` machines appearing in `workspaces` against configured Paseo hosts (`useHosts`)
+ * and probes each online matched host (`getPaseoClient(serverId)`) in an isolated TanStack Query so one host's failure
+ * never blocks local panes or other remote hosts. Degrades cleanly (`supported: false`) on older Paseo clients without
+ * multi-host APIs. Only hosts in `hostFilter` and `backendFilter`'s scope poll, none under `"tmux"`, and only in the
+ * foreground (see {@link remotePollServerIds}).
  */
 export function useRemoteHosts(
   workspaces: readonly OverviewWorkspace[],
@@ -516,7 +547,10 @@ export function useRemoteHosts(
     ReadonlyMap<string, ReadonlyMap<string, OptimisticBindEntry>>
   >(() => new Map());
   const latestProbeRef = useRef<Map<string, MissingPluginMark>>(new Map());
-  const prevMachinesRef = useRef<readonly string[]>(EMPTY_STRINGS);
+  const prevCollectedRef = useRef<CollectedRemoteMachines>({
+    machines: EMPTY_STRINGS,
+    backendsByMachine: EMPTY_MACHINE_BACKENDS,
+  });
   const prevMatchedServerIdsRef = useRef<readonly string[]>(EMPTY_STRINGS);
   const prevResolutionsRef = useRef<{
     readonly byMachine: ReadonlyMap<string, RemoteHostResolution>;
@@ -524,14 +558,18 @@ export function useRemoteHosts(
   }>({ byMachine: new Map(), matchedServerIds: EMPTY_STRINGS });
   const prevByMachineRef = useRef<ReadonlyMap<string, RemoteMachineStatus>>(EMPTY_BY_MACHINE);
 
-  const machines = useMemo(() => {
-    const next = collectRemoteHcMachines(workspaces);
-    if (sameStringArray(prevMachinesRef.current, next)) {
-      return prevMachinesRef.current;
+  const collected = useMemo(() => {
+    const next = collectRemoteMachines(workspaces);
+    if (
+      sameStringArray(prevCollectedRef.current.machines, next.machines) &&
+      sameMachineBackends(prevCollectedRef.current.backendsByMachine, next.backendsByMachine)
+    ) {
+      return prevCollectedRef.current;
     }
-    prevMachinesRef.current = next;
+    prevCollectedRef.current = next;
     return next;
   }, [workspaces]);
+  const { machines, backendsByMachine } = collected;
 
   const resolutions = useMemo(() => {
     const byMachine = new Map<string, RemoteHostResolution>();
@@ -572,8 +610,8 @@ export function useRemoteHosts(
   }, [supported, machines, hosts, normalizedCurrentServerId]);
 
   const pollServerIds = useMemo(
-    () => remotePollServerIds(resolutions.byMachine, hostFilter, foreground, backendFilter),
-    [resolutions.byMachine, hostFilter, foreground, backendFilter],
+    () => remotePollServerIds(resolutions.byMachine, hostFilter, foreground, backendFilter, backendsByMachine),
+    [resolutions.byMachine, hostFilter, foreground, backendFilter, backendsByMachine],
   );
   const queries = useMemo(
     () => resolutions.matchedServerIds.map((serverId) => remoteHostQueryOptions(serverId, pollServerIds.has(serverId))),
