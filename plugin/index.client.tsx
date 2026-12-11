@@ -5,7 +5,9 @@ import { MuxSidebarItem } from "./client/sidebar";
 import { MuxChatViewer } from "./client/chat-viewer";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
+import { ActivityGroupRow } from "./client/activity-group-row";
 import { DecisionRow } from "./client/decision-row";
+import { ACTIVITY_GROUP_KIND, ACTIVITY_GROUP_VERSION, ActivityGroupDataSchema } from "./shared/activity-group";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
 import { muxQuotaRefreshRpc } from "./shared/rpc";
 
@@ -29,6 +31,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     registerMuxHome(client),
     client.addTimelineRenderer({ kind: DECISION_ROW_KIND, version: DECISION_ROW_VERSION, schema: DecisionRowSchema, Component: DecisionRow }),
+    client.addTimelineRenderer({ kind: ACTIVITY_GROUP_KIND, version: ACTIVITY_GROUP_VERSION, schema: ActivityGroupDataSchema, Component: ActivityGroupRow }),
     client.addCommandCenterItem({
       id: "mux-settings",
       title: "Mux settings",
