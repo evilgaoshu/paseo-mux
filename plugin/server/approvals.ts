@@ -119,7 +119,12 @@ function truncateMiddle(text: string, maxChars: number): string {
 export function formatApprovalOptions(options: readonly ApprovalOptionDescriptor[]): string {
   if (options.length === 0) return "";
   const highlighted = options.filter((opt) => opt.highlighted);
-  const confirmable = highlighted.length === 1 && (highlighted[0].scope === "once" || highlighted[0].workspaceTrust === true);
+  const workspaceTrustOptions = options.filter((opt) => opt.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly);
+  const confirmable =
+    highlighted.length === 1 &&
+    (highlighted[0].scope === "once" ||
+      highlighted[0].workspaceTrust === true ||
+      (highlighted[0].scope === "deny" && workspaceTrustOptions.length === 1));
   const header = "Options on terminal (read-only):";
   const hint = confirmable
     ? ""
