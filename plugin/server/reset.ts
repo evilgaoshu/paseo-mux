@@ -1,0 +1,650 @@
+import { randomBytes } from "node:crypto";
+import { realpath as defaultRealpath, stat } from "node:fs/promises";
+import { isAbsolute, normalize, sep } from "node:path";
+import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { remoteHostOf } from "../shared/remote.js";
+import { supportsApprovals } from "./approvals.js";
+import { sleep as defaultSleep } from "./backend/async.js";
+import { attachHint, readHint } from "./backend/attach.js";
+import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } from "./backend/pane-backend.js";
+import {
+  AgentInfoResultSchema,
+  AgentListResultSchema,
+  AgentStartedResultSchema,
+  PaneListResultSchema,
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+  type AgentInfo,
+  type AgentSessionRef,
+  type PaneInfo,
+  type PaneProcessIdentityResult,
+  type PaneProcessInfo,
+} from "./backend/protocol.js";
+import { extractSessionRefFromArgv, stripSessionArgsFromArgv } from "./backend/session-ref.js";
+import { BackendError } from "./backend/types.js";
+
+export { stripSessionArgsFromArgv };
+import { sameRef, sessionRefOf } from "./binding.js";
+import type { HarnessAdapter, PromptDeliveryContext } from "./harness/types.js";
+import { LaunchError, type LaunchResult } from "./launch.js";
+import { isShellForeground } from "./shell.js";
+import { supportsConfigure } from "./config.js";
+
+export interface ResetOrigin {
+  readonly terminalId: string;
+  readonly paneId?: string;
+}
+
+export interface ResetInPaneDeps {
+  request: BackendRequestFn;
+  /** Default: `process.kill`. */
+  signal?(pid: number, sig: NodeJS.Signals): void;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  makeName?: () => string;
+  checkDirectory?: (path: string) => Promise<void>;
+  realpath?: (path: string) => Promise<string>;
+  /** Override Stage-1 in-process session-switch wait window (default 2500ms). */
+  inProcessTimeoutMs?: number;
+  /** Override pre-reset idle-settle grace window after Paseo's archive interrupt (default 1500ms). */
+  idleSettleMs?: number;
+}
+
+const START_TIMEOUT_MS = 30_000;
+const DEADLINE_SLACK_MS = 1_000;
+const EXIT_TIMEOUT_MS = 5_000;
+const BUSY_WINDOW_MS = 3_000;
+const IN_PROCESS_RESET_TIMEOUT_MS = 2_500;
+const IDLE_SETTLE_MS = 1_500;
+const POLL_MS = 150;
+const GHOST_MS = 1_500;
+const UNREACHABLE_MS = 5_000;
+const MAX_NAMES = 3;
+const PANE_TAIL_LINES = 5;
+
+async function defaultCheckDirectory(path: string): Promise<void> {
+  if (!(await stat(path)).isDirectory()) throw new Error(`${path} is not a directory`);
+}
+
+function normalizePath(path: string): string {
+  const normalized = normalize(path);
+  return normalized.length > 1 && normalized.endsWith(sep) ? normalized.slice(0, -1) : normalized;
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof BackendError && error.code === "agent_not_found";
+}
+
+function isIdleShell(proc: PaneProcessInfo): boolean {
+  if (proc.shell_pid != null && proc.foreground_process_group_id != null) {
+    return proc.foreground_process_group_id === proc.shell_pid;
+  }
+  return isShellForeground(proc);
+}
+
+/**
+ * Reset or relaunch a coding agent in-place inside `origin.terminalId` when Paseo's `/clear` or `/new`
+ * archived the previous chat and opened a fresh replacement session:
+ *
+ * 1. Returns `null` (leaving the pane untouched so the caller falls back to `launchAgent` in a new tab/workspace)
+ *    when the origin pane is remote, closed, moved to a different working directory than `config.cwd`, or now
+ *    occupied by a foreign non-shell process.
+ * 2. Tries **in-process native reset** (`adapter.inProcessResetCommand`, `/clear` or `/new`) first when the
+ *    running agent is idle, passes terminal draft/dialog guards, has a non-null non-argv-pinned `agent_session`,
+ *    and switches to a verified new `agent_session` within `inProcessTimeoutMs`.
+ * 3. Falls back to **in-pane restart** (`SIGTERM` -> wait for idle shell -> `agent.start` in the same `pane_id`,
+ *    preserving non-session CLI flags) when in-process reset is unsupported, skipped, or does not switch `agent_session`.
+ */
+export async function resetAgentInPane(
+  deps: ResetInPaneDeps,
+  adapter: HarnessAdapter,
+  config: ProviderSessionConfig,
+  origin: ResetOrigin,
+  signal: AbortSignal,
+): Promise<LaunchResult | null> {
+  const launch = adapter.launch;
+  if (!launch) return null;
+  if (remoteHostOf(origin.terminalId) !== null || (origin.paneId && remoteHostOf(origin.paneId) !== null)) {
+    return null;
+  }
+
+  const kind = launch.kind;
+  const now = deps.now ?? Date.now;
+  const sleepFn = deps.sleep ?? defaultSleep;
+  const kill = deps.signal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+  const makeName = deps.makeName ?? (() => `paseo-${randomBytes(3).toString("hex")}`);
+  const checkDirectory = deps.checkDirectory ?? defaultCheckDirectory;
+  const realpath = deps.realpath ?? defaultRealpath;
+  const inProcessTimeoutMs = deps.inProcessTimeoutMs ?? IN_PROCESS_RESET_TIMEOUT_MS;
+  const idleSettleMs = deps.idleSettleMs ?? IDLE_SETTLE_MS;
+  const cwd = config.cwd;
+
+  if (!isAbsolute(cwd)) throw new LaunchError(`Working directory must be an absolute path: ${cwd}`, "invalid_cwd");
+  try {
+    await checkDirectory(cwd);
+  } catch (error) {
+    throw new LaunchError(`Working directory does not exist or is not a directory: ${cwd} (${describe(error)})`, "invalid_cwd");
+  }
+
+  const wanted = normalizePath(cwd);
+  let wantedReal: Promise<string | null> | undefined;
+  const realOf = async (p: string): Promise<string | null> => {
+    try {
+      return await realpath(p);
+    } catch {
+      return null;
+    }
+  };
+  const sameDirectory = async (reported: string): Promise<boolean> => {
+    if (normalizePath(reported) === wanted) return true;
+    wantedReal ??= realOf(cwd);
+    const real = await realOf(reported);
+    return real !== null && real === (await wantedReal);
+  };
+
+  const call = <M extends BackendMethod>(method: M, params?: BackendParams[M]): Promise<BackendResults[M]> =>
+    deps.request(method, params, { signal });
+  const sleep = async (ms: number): Promise<void> => {
+    try {
+      await sleepFn(ms, signal);
+    } catch {
+      // Followed by signal.aborted checks.
+    }
+  };
+
+  // Locate the origin pane via `pane.list` (falling back to `agent.list` on minimal test backends without `pane.list`).
+  let pane: Pick<PaneInfo, "pane_id" | "terminal_id" | "workspace_id" | "tab_id" | "cwd" | "foreground_cwd"> | undefined;
+  try {
+    const panes = PaneListResultSchema.parse(await call("pane.list")).panes;
+    pane = panes.find((candidate) => candidate.terminal_id === origin.terminalId);
+  } catch (error) {
+    if (signal.aborted) throw new LaunchError("Launch aborted", "aborted");
+    if (!(error instanceof BackendError && error.code === "unknown_method")) {
+      return null;
+    }
+  }
+
+  const listTargetedAgents = async (): Promise<AgentInfo[]> =>
+    AgentListResultSchema.parse(await call("agent.list", { terminal_id: origin.terminalId })).agents;
+
+  let liveAgent = (await listTargetedAgents().catch(() => [])).find(
+    (candidate) => candidate.terminal_id === origin.terminalId,
+  );
+  if (signal.aborted) throw new LaunchError("Launch aborted", "aborted");
+
+  if (!pane && liveAgent) {
+    pane = {
+      pane_id: liveAgent.pane_id,
+      terminal_id: liveAgent.terminal_id,
+      workspace_id: liveAgent.workspace_id,
+      tab_id: liveAgent.tab_id,
+      cwd: liveAgent.cwd ?? null,
+      foreground_cwd: liveAgent.foreground_cwd ?? null,
+    };
+  }
+  if (!pane) return null;
+  if (remoteHostOf(pane.terminal_id) !== null || remoteHostOf(pane.pane_id) !== null) return null;
+
+  const reportedCwd = pane.cwd ?? pane.foreground_cwd ?? liveAgent?.cwd ?? liveAgent?.foreground_cwd ?? null;
+  if (reportedCwd !== null && !(await sameDirectory(reportedCwd))) {
+    return null;
+  }
+
+  const target = {
+    workspaceId: pane.workspace_id,
+    tabId: pane.tab_id,
+    paneId: pane.pane_id,
+    terminalId: pane.terminal_id,
+  };
+  let agentName: string | undefined = liveAgent?.name ?? undefined;
+  const resources = () => ({ ...target, ...(agentName ? { agentName } : {}) });
+  const where = (code?: LaunchError["code"]): string => {
+    const base = `workspace ${target.workspaceId}, tab ${target.tabId}, pane ${target.paneId}`;
+    const read = readHint(target.paneId);
+    const attach = attachHint(target.paneId);
+    if (code === "exited" || code === "unreachable") return read ? `${base}; inspect the pane with: ${read}` : base;
+    return attach ? `${base}; attach with: ${attach}` : base;
+  };
+  const fail = (code: LaunchError["code"], message: string): LaunchError => {
+    const place = where(code);
+    return new LaunchError(place ? `${message} (${place})` : message, code, resources());
+  };
+  const abortedError = (): LaunchError => fail("aborted", "Launch aborted");
+
+  const foreground = async (): Promise<PaneProcessInfo> =>
+    PaneProcessInfoResultSchema.parse(await call("pane.process_info", { pane_id: target.paneId })).process_info;
+
+  let before: PaneProcessInfo;
+  try {
+    before = await foreground();
+  } catch {
+    if (signal.aborted) throw abortedError();
+    return null;
+  }
+  if (before.pane_id !== target.paneId) return null;
+
+  // Remote safety check via process_identity contract before inspecting local PIDs or sending local signals.
+  let identityCheck: PaneProcessIdentityResult | null = null;
+  try {
+    const raw = await call("pane.process_identity", { pane_id: target.paneId });
+    const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+    if (parsed.success) identityCheck = parsed.data;
+  } catch (error) {
+    if (signal.aborted) throw abortedError();
+    if (!(error instanceof BackendError && error.code === "unknown_method")) throw error;
+  }
+  if (identityCheck && (identityCheck.remote || identityCheck.host !== null)) {
+    return null;
+  }
+
+  let previousPid: number | null = null;
+  let oldRef: AgentSessionRef | null = liveAgent ? sessionRefOf(liveAgent) : null;
+  let leaderArgv: readonly string[] | null | undefined;
+
+  if (adapter.isOccupant(before) && before.foreground_process_group_id) {
+    // Allow a brief grace window if Paseo's archive interrupt (`Esc` / `abort`) is still settling the agent to idle.
+    const settleDeadline = now() + idleSettleMs;
+    while (
+      (!liveAgent || (liveAgent.agent_status !== "idle" && liveAgent.agent_status !== "done")) &&
+      now() < settleDeadline
+    ) {
+      await sleep(POLL_MS);
+      if (signal.aborted) throw abortedError();
+      before = await foreground();
+      liveAgent = (await listTargetedAgents()).find((candidate) => candidate.terminal_id === origin.terminalId);
+      if (!adapter.isOccupant(before)) break;
+    }
+
+    if (adapter.isOccupant(before) && before.foreground_process_group_id) {
+      const pid = before.foreground_process_group_id;
+      if (identityCheck && identityCheck.pid !== null && identityCheck.pid !== pid) {
+        throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before reset; nothing was changed`);
+      }
+      if (liveAgent && liveAgent.agent && liveAgent.agent !== kind) {
+        return null;
+      }
+      if (!liveAgent || (liveAgent.agent_status !== "idle" && liveAgent.agent_status !== "done")) {
+        const status = liveAgent?.agent_status ?? "busy";
+        throw fail(
+          "not_ready",
+          `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session`,
+        );
+      }
+
+      previousPid = pid;
+      oldRef = sessionRefOf(liveAgent);
+      agentName = liveAgent.name ?? undefined;
+      const leader = before.foreground_processes.find((p) => p.pid === pid) ?? before.foreground_processes[0];
+      leaderArgv = leader?.argv;
+
+      // Pre-reset terminal draft/mode/dialog guard: never clobber or SIGTERM over an unsent terminal draft.
+      const checkInput =
+        adapter.checkResetInput?.bind(adapter) ??
+        (adapter.checkPromptInput
+          ? (t: Parameters<NonNullable<HarnessAdapter["checkPromptInput"]>>[0], c: PromptDeliveryContext) =>
+              adapter.checkPromptInput!(t, adapter.inProcessResetCommand ?? "/clear", c)
+          : null);
+      const promptCtx: PromptDeliveryContext = {
+        clientMessageId: `mux-reset:${randomBytes(6).toString("hex")}`,
+        delivery: "auto",
+        signal,
+        request: deps.request,
+      };
+      const resetTarget = {
+        pid,
+        ref: oldRef,
+        instanceId: `reset:${pid}`,
+        paneId: target.paneId,
+        terminalId: target.terminalId,
+        agentKind: kind,
+        pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
+      };
+
+      if (checkInput) {
+        const preCheck = await checkInput(resetTarget, promptCtx);
+        if (signal.aborted) throw abortedError();
+        if (preCheck) {
+          throw fail("not_ready", preCheck.message);
+        }
+      }
+
+      // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
+      const resetCmd = adapter.inProcessResetCommand;
+      const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
+      const configLaunchArgs = launch.args(config);
+      let canApplyConfigInProcess = configLaunchArgs.length === 0;
+      if (!canApplyConfigInProcess && supportsConfigure(adapter) && typeof adapter.inputReachable === "function") {
+        const mode = await adapter.inputReachable(pid, { paneId: target.paneId, terminalId: target.terminalId }).catch(() => null);
+        canApplyConfigInProcess = mode === "companion" || mode === true;
+      }
+
+      if (resetCmd && oldRef !== null && !hasArgvPinnedSession && canApplyConfigInProcess) {
+        const submitReset = adapter.submitInProcessReset
+          ? () => adapter.submitInProcessReset!(resetTarget, promptCtx)
+          : () => adapter.submitPrompt({ ...resetTarget, ref: null }, resetCmd, promptCtx);
+
+        const delivery = await submitReset().catch(() => ({ type: "rejected" as const, message: "reset delivery failed" }));
+        if (signal.aborted) throw abortedError();
+
+        if (delivery.type === "accepted" || delivery.type === "uncertain") {
+          const resetDeadline = now() + inProcessTimeoutMs;
+          while (now() < resetDeadline) {
+            await sleep(POLL_MS);
+            if (signal.aborted) throw abortedError();
+            const updated = (await listTargetedAgents().catch(() => [])).find(
+              (candidate) => candidate.terminal_id === origin.terminalId,
+            );
+            const newRef = updated ? sessionRefOf(updated) : null;
+            if (
+              updated &&
+              updated.agent === kind &&
+              updated.interactive_ready &&
+              (updated.agent_status === "idle" || updated.agent_status === "done") &&
+              newRef !== null &&
+              !sameRef(newRef, oldRef)
+            ) {
+              const after = await foreground().catch(() => null);
+              if (!after || after.pane_id !== target.paneId || after.foreground_process_group_id !== pid || !adapter.isOccupant(after)) {
+                break;
+              }
+              const inspected = await adapter
+                .inspectInput(
+                  {
+                    pid,
+                    ref: newRef,
+                    pane: { paneId: updated.pane_id, terminalId: updated.terminal_id, process: after },
+                  },
+                  signal,
+                )
+                .catch(() => null);
+              if (!inspected || inspected.pid !== pid) continue;
+
+              // Best-effort live model/thinking sync when the draft specified a selection on a configurable adapter.
+              if (
+                supportsConfigure(adapter) &&
+                !inspected.instanceId.startsWith("backend:") &&
+                (config.model !== undefined || config.thinkingOption !== undefined)
+              ) {
+                await adapter
+                  .configure!(
+                    { pid, ref: newRef, instanceId: inspected.instanceId },
+                    {
+                      ...(config.model !== undefined ? { model: config.model } : {}),
+                      ...(config.thinkingOption !== undefined ? { thinkingLevel: config.thinkingOption } : {}),
+                    },
+                    signal,
+                  )
+                  .catch(() => undefined);
+              }
+
+              let finalName = updated.name ?? agentName;
+              if (!finalName) {
+                finalName = makeName();
+                await call("agent.rename", { target: updated.pane_id, name: finalName }).catch(() => undefined);
+              }
+              return {
+                agentName: finalName,
+                terminalId: updated.terminal_id,
+                paneId: updated.pane_id,
+                tabId: updated.tab_id,
+                workspaceId: updated.workspace_id,
+                createdWorkspace: false,
+                cwd,
+                sessionRef: newRef,
+              };
+            }
+          }
+        }
+      }
+
+      // Stage 2 Step A: Stop the existing occupant so the pane returns to its shell for a clean launch.
+      const preKill = await foreground();
+      if (signal.aborted) throw abortedError();
+      if (adapter.isOccupant(preKill)) {
+        if (preKill.foreground_process_group_id !== pid) {
+          throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before restart; nothing was changed`);
+        }
+        kill(pid, "SIGTERM");
+        for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
+          await sleep(POLL_MS);
+          if (signal.aborted) throw abortedError();
+          const current = await foreground();
+          if (!adapter.isOccupant(current)) {
+            before = current;
+            break;
+          }
+          if (now() >= exitDeadline) {
+            throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+          }
+        }
+      } else {
+        before = preKill;
+      }
+    }
+  }
+
+  // If the pane is not at an idle shell (e.g. occupied by `vim` or another foreign process), leave it untouched
+  // when we never touched it (`previousPid === null`), or fail closed if our own stop left a non-shell foreground.
+  if (!isIdleShell(before) || adapter.isOccupant(before)) {
+    if (previousPid === null) return null;
+    throw fail("not_ready", `Pane ${target.paneId} is not at an idle shell prompt after stopping ${adapter.label}`);
+  }
+
+  // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
+  const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(config));
+  let name = agentName ?? makeName();
+  let namesUsed = 1;
+  let startOk = false;
+  let startedAt = now();
+  const paneReadyAt = now();
+  let transportDownSince: number | null = null;
+  const noteReply = (): void => {
+    transportDownSince = null;
+  };
+  const noteTransportFailure = (error: unknown): void => {
+    const at = now();
+    transportDownSince ??= at;
+    if (at - transportDownSince >= UNREACHABLE_MS) {
+      throw fail(
+        "unreachable",
+        `The terminal backend became unreachable during launch (no reply for ${Math.round((at - transportDownSince) / 1000)}s: ${describe(error)})`,
+      );
+    }
+  };
+  const paneTail = async (): Promise<string> => {
+    try {
+      const reply = PaneReadResultSchema.parse(
+        await deps.request("pane.read", { pane_id: target.paneId, source: "recent", lines: 40, strip_ansi: true }),
+      );
+      const lines = reply.read.text
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => line.trim() !== "");
+      return lines.slice(-PANE_TAIL_LINES).join("\n");
+    } catch {
+      return "";
+    }
+  };
+  const exitedError = async (reason: string): Promise<LaunchError> => {
+    const tail = await paneTail();
+    return fail("exited", tail ? `${reason}. Last pane output:\n${tail}\n` : reason);
+  };
+
+  for (;;) {
+    agentName = name;
+    startedAt = now();
+    try {
+      AgentStartedResultSchema.parse(
+        await call("agent.start", {
+          name,
+          kind,
+          pane_id: target.paneId,
+          args: launchArgs,
+          timeout_ms: START_TIMEOUT_MS,
+        }),
+      );
+      startOk = true;
+      break;
+    } catch (error) {
+      if (signal.aborted) throw abortedError();
+      if (!(error instanceof BackendError)) {
+        noteTransportFailure(error);
+        break;
+      }
+      if (error.code === "agent_pane_busy" && now() - paneReadyAt < BUSY_WINDOW_MS) {
+        await sleep(POLL_MS);
+        if (signal.aborted) throw abortedError();
+        continue;
+      }
+      if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
+        name = makeName();
+        namesUsed += 1;
+        continue;
+      }
+      throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
+    }
+  }
+
+  const deadline = startedAt + START_TIMEOUT_MS + DEADLINE_SLACK_MS;
+  let registered = startOk;
+  let agentEverSet = false;
+  let ghostSince: number | null = null;
+  const allowBlocked = supportsApprovals(adapter);
+
+  const getAgent = async (key: string): Promise<AgentInfo | null> => {
+    let reply: unknown;
+    try {
+      reply = await call("agent.get", { target: key });
+    } catch (error) {
+      if (signal.aborted) throw abortedError();
+      if (!(error instanceof BackendError)) noteTransportFailure(error);
+      else noteReply();
+      if (isNotFound(error)) return null;
+      throw error;
+    }
+    noteReply();
+    return AgentInfoResultSchema.parse(reply).agent;
+  };
+
+  const freshReady = async (info: AgentInfo): Promise<LaunchResult | null> => {
+    if (info.agent !== kind) return null;
+    const isBlockedAllowed = info.agent_status === "blocked" && allowBlocked;
+    const isIdleReady = info.interactive_ready && (info.agent_status === "idle" || info.agent_status === "done");
+    if (!isIdleReady && !isBlockedAllowed) return null;
+
+    const reportedRef = sessionRefOf(info);
+    // Reject stale pre-exit session refs if the backend hasn't refreshed away from `oldRef` yet.
+    if (oldRef !== null && reportedRef !== null && sameRef(reportedRef, oldRef)) return null;
+    if (reportedRef === null && adapter.binding === "native-ref" && adapter.sessionRefTiming !== "lazy") return null;
+
+    const after = await foreground().catch(() => null);
+    if (!after || after.pane_id !== target.paneId) return null;
+    const nextPid = after.foreground_process_group_id;
+    if (!nextPid || (previousPid !== null && nextPid === previousPid) || !adapter.isOccupant(after)) return null;
+
+    return {
+      agentName: name,
+      terminalId: target.terminalId,
+      paneId: target.paneId,
+      tabId: target.tabId,
+      workspaceId: target.workspaceId,
+      createdWorkspace: false,
+      cwd,
+      sessionRef: reportedRef,
+    };
+  };
+
+  for (;;) {
+    if (signal.aborted) throw abortedError();
+    const tick = now();
+    let byName: AgentInfo | null | undefined;
+    try {
+      byName = await getAgent(name);
+    } catch (error) {
+      if (error instanceof LaunchError) throw error;
+      byName = undefined;
+    }
+
+    if (byName) {
+      registered = true;
+      if (byName.terminal_id !== target.terminalId || (byName.name != null && byName.name !== name)) {
+        throw fail("not_ready", `Agent ${name} no longer matches the target terminal`);
+      }
+      if (byName.agent) agentEverSet = true;
+      if (byName.agent && byName.agent !== kind) {
+        throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
+      }
+      if (byName.agent_status === "blocked" && !allowBlocked) {
+        throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
+      }
+      const ready = await freshReady(byName);
+      if (ready) return ready;
+
+      if (byName.launch_pending && !byName.agent && !agentEverSet) {
+        let idle = false;
+        try {
+          const info = await foreground();
+          idle = isIdleShell(info) && !adapter.isOccupant(info);
+        } catch {
+          if (signal.aborted) throw abortedError();
+        }
+        if (!idle) ghostSince = null;
+        else {
+          ghostSince ??= tick;
+          if (now() - ghostSince >= GHOST_MS) {
+            throw await exitedError(`${kind} exited right after starting`);
+          }
+        }
+      } else {
+        ghostSince = null;
+      }
+    } else if (byName === null) {
+      let byPane: AgentInfo | null | undefined;
+      try {
+        byPane = await getAgent(target.paneId);
+      } catch (error) {
+        if (error instanceof LaunchError) throw error;
+        byPane = undefined;
+      }
+      if (byPane === null && registered) {
+        throw await exitedError(`${kind} exited before it became ready`);
+      }
+      if (byPane) {
+        if (byPane.terminal_id !== target.terminalId || (byPane.name != null && byPane.name !== name)) {
+          throw fail("not_ready", "The pane now hosts a different agent than the one launched");
+        }
+        if (byPane.agent && byPane.agent !== kind) {
+          throw fail("not_ready", `The terminal backend detected agent "${byPane.agent}" in the pane instead of "${kind}"`);
+        }
+        if (byPane.agent === kind) {
+          try {
+            await call("agent.rename", { target: target.paneId, name });
+          } catch (error) {
+            if (signal.aborted) throw abortedError();
+            throw fail("timeout", `${kind} is running but the terminal backend would not re-attach the name ${name}: ${describe(error)}`);
+          }
+          registered = true;
+          agentEverSet = true;
+          if (byPane.agent_status === "blocked" && !allowBlocked) {
+            throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
+          }
+          const ready = await freshReady(byPane);
+          if (ready) return ready;
+        }
+      }
+    }
+
+    if (now() >= deadline) {
+      throw fail(
+        "timeout",
+        `Agent ${name} was not ready within ${Math.round((START_TIMEOUT_MS + DEADLINE_SLACK_MS) / 1000)}s; ${kind} may still be starting`,
+      );
+    }
+    await sleep(POLL_MS);
+  }
+}

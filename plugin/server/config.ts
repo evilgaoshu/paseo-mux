@@ -80,19 +80,19 @@ export class ConfigController {
   }
 
   /** Map the known selection to Paseo's config state. */
-  private stateOf(selection: Selection, providerOptions?: Readonly<Record<string, null>>): ProviderConfigState {
-    const model = selection.model ? this.models()?.find((candidate) => candidate.id === selection.model) : undefined;
+  private stateOf(selection: Selection | null, providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>): ProviderConfigState {
+    const model = selection?.model ? this.models()?.find((candidate) => candidate.id === selection.model) : undefined;
     let thinkingOption: string | undefined;
-    if (model) {
+    if (selection && model) {
       if (model.thinkingLevels.length) {
         const level = selection.thinkingLevel;
         thinkingOption = level !== null && model.thinkingLevels.includes(level) ? level : "off";
       }
-    } else if (selection.model && selection.thinkingLevel !== null) {
+    } else if (selection?.model && selection.thinkingLevel !== null) {
       thinkingOption = selection.thinkingLevel;
     }
     return {
-      ...(selection.model ? { model: selection.model } : {}),
+      ...(selection?.model ? { model: selection.model } : {}),
       ...(thinkingOption !== undefined ? { thinkingOption } : {}),
       models: [],
       modes: [],
@@ -103,7 +103,7 @@ export class ConfigController {
   }
 
   /** Emit `session.config` for the current selection; `force` re-emits an unchanged one. */
-  private publish(force = false, providerOptions?: Readonly<Record<string, null>>): boolean {
+  private publish(force = false, providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>): boolean {
     if (!this.selection) return false;
     const state = this.stateOf(this.selection, providerOptions);
     const key = JSON.stringify([state.model ?? null, state.thinkingOption ?? null]);
@@ -111,6 +111,16 @@ export class ConfigController {
     this.emittedKey = key;
     this.session.emit({ type: "session.config", sessionId: this.session.sessionId, config: state });
     return true;
+  }
+
+  /** Emit a `session.config` update carrying `providerOptions`, preserving any known model/thinking selection. */
+  publishProviderOptions(providerOptions: NonNullable<ProviderConfigState["providerOptions"]>): void {
+    if (this.publish(false, providerOptions)) return;
+    this.session.emit({
+      type: "session.config",
+      sessionId: this.session.sessionId,
+      config: this.stateOf(null, providerOptions),
+    });
   }
 
   /** Read live config through the adapter. Returns null (never throws) when unavailable. */
@@ -136,15 +146,22 @@ export class ConfigController {
   }
 
   /** After a successful open validation: read once and announce the selection. Optional UX, so failures are silent. */
-  async initialRead(options?: { clearOptions?: readonly string[] }): Promise<boolean> {
+  async initialRead(options?: {
+    clearOptions?: readonly string[];
+    providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>;
+  }): Promise<boolean> {
     const clearPatch = options?.clearOptions?.length
       ? Object.fromEntries(options.clearOptions.map((key) => [key, null] as const))
       : undefined;
+    const mergedPatch =
+      clearPatch || options?.providerOptions
+        ? { ...clearPatch, ...options?.providerOptions }
+        : undefined;
     if (supportsConfigure(this.adapter) && !this.isBackendFallback()) {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {
         this.adopt(config);
-        return this.publish(false, clearPatch);
+        return this.publish(false, mergedPatch);
       }
       return false;
     }
@@ -153,7 +170,7 @@ export class ConfigController {
     if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
       const level = snapshot.thinkingLevel === "off" ? null : (snapshot.thinkingLevel ?? null);
       this.selection = { model: snapshot.model ?? null, thinkingLevel: level };
-      if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, clearPatch);
+      if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, mergedPatch);
     }
     return false;
   }

@@ -146,16 +146,22 @@ export default function contribute(server: PluginServerContext) {
   // open before a capture keep their `agent.metadata.mux` write pending and retry (see metadata-mirror.ts).
   const host = new PaseoHost();
   const capture = async (_event: unknown, context: { paseo: PaseoSessionApi }) => { host.capture(context.paseo); };
+  const captureArchive = async (event: { agent?: { id?: string } }, context: { paseo: PaseoSessionApi }) => {
+    host.capture(context.paseo);
+    if (typeof event?.agent?.id === "string" && event.agent.id) host.noteArchived(event.agent.id);
+  };
   const lifecycle = server as Partial<Pick<PluginServerContext, "addHook" | "on">>;
   if (typeof lifecycle.addHook === "function") {
     for (const name of ["agent.permission.before", "agent.turn.before", "agent.create.after"] as const) {
       lifecycle.addHook(name, capture);
     }
+    lifecycle.addHook("agent.archive.after", captureArchive);
   } else if (typeof lifecycle.on === "function") {
     // Legacy fallback for hosts without addHook (Paseo < 0.15).
     for (const name of ["agent.permission_requested", "agent.turn_started", "agent.created"] as const) {
       lifecycle.on(name, capture);
     }
+    lifecycle.on("agent.archived", captureArchive);
   }
   for (const adapter of harnesses) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
@@ -167,6 +173,7 @@ export default function contribute(server: PluginServerContext) {
       openSessions,
       finishedUnseen,
       getPaseo: () => host.get(),
+      isAgentArchived: (agentId) => host.isArchived(agentId),
     }));
   }
   const rpcServer: Pick<PluginServerContext, "handle"> = {

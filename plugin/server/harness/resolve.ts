@@ -12,6 +12,7 @@ export interface AdapterResolver {
   /** Adapter for new work on a pane of the backend `agent` kind `kind`: a specific match first, then the single fallback. */
   select(kind: string | null | undefined): HarnessAdapter | null;
   byId(id: string): HarnessAdapter | undefined;
+  readonly all?: readonly HarnessAdapter[];
 }
 
 export function createResolver(adapters: readonly HarnessAdapter[]): AdapterResolver {
@@ -37,6 +38,7 @@ export function createResolver(adapters: readonly HarnessAdapter[]): AdapterReso
   }
   const [fallback] = fallbacks;
   return {
+    all: [...byId.values()],
     select(kind) {
       return (kind == null ? undefined : byKind.get(kind)) ?? fallback ?? null;
     },

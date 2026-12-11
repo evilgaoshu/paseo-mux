@@ -358,6 +358,28 @@ export interface HarnessAdapter {
   readonly muxIntegration: string | null;
   /** Launch description; absent = import/bind only. */
   readonly launch?: LaunchSpec;
+  /**
+   * Optional: native TUI slash command (`/clear` or `/new`) that resets the conversation to a fresh
+   * session inside the running process without restarting it. Used on Paseo `/clear` / `/new` when
+   * the active session reference can be verified to switch in place; falls back to in-pane restart.
+   */
+  readonly inProcessResetCommand?: "/clear" | "/new";
+  /**
+   * Optional pre-reset terminal draft/dialog check run before in-place reset or in-pane `SIGTERM`
+   * relaunch so unsent terminal text is never destroyed. Defaults to `checkPromptInput` when absent.
+   */
+  checkResetInput?(
+    target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+    ctx: PromptDeliveryContext,
+  ): Promise<{ type: "rejected"; message: string } | null>;
+  /**
+   * Optional custom delivery for `inProcessResetCommand` when the adapter's normal `submitPrompt`
+   * bypasses TUI slash-command dispatch (e.g. Pi's companion `sendUserMessage`). Defaults to `submitPrompt`.
+   */
+  submitInProcessReset?(
+    target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+    ctx: PromptDeliveryContext,
+  ): Promise<PromptDelivery>;
   /** Optional: allowlisted CLI version probe surfaced in `mux.diagnostics`. */
   readonly cliVersion?: CliVersionProbeSpec;
   /** How sessions bind to their agent: a native session ref, or the pane itself. */
