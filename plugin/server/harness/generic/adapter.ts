@@ -23,6 +23,7 @@ const isNotAgent = (process: { name: string; argv0?: string | null }): boolean =
 export const genericAdapter: HarnessAdapter = {
   id: "generic",
   label: "Generic",
+  icon: "assets/generic-mux.svg",
   nativeKinds: "any",
   muxIntegration: null,
   binding: "pane",
