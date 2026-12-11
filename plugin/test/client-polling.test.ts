@@ -169,6 +169,7 @@ vi.mock("../client/row.js", () => ({
 const PaneRowMock = () => null;
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow: PaneRowMock }));
 vi.mock("../client/ui/primitives.js", () => ({
+  BackendIcon: () => null,
   Badge: () => null,
   HostBadge: () => null,
   IconButton: () => null,

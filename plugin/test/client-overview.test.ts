@@ -127,13 +127,14 @@ const StatusIcon = () => null;
 const PaneRow = () => null;
 const WorkspaceSection = () => null;
 const PaneSheet = () => null;
+const ClosePaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
 
 vi.mock("../client/ui/primitives.js", () => ({ BackendIcon, Badge, Banner, Button, Chip, HostBadge, HostIcon, IconButton, RowButton, StatusIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
-vi.mock("../client/ui/pane-sheet.js", () => ({ PaneSheet }));
+vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
 
@@ -1148,8 +1149,9 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(props.ListEmptyComponent).toBeNull();
 
     // The sheets stay outside the list, so they are mounted wherever it is scrolled.
-    expect(collectElements(flatListContent(props), (el) => el.type === PaneSheet || el.type === NewSheet || el.type === BackendsSheet)).toEqual([]);
+    expect(collectElements(flatListContent(props), (el) => el.type === PaneSheet || el.type === ClosePaneSheet || el.type === NewSheet || el.type === BackendsSheet)).toEqual([]);
     expect(collectElements(tree, (el) => el.type === PaneSheet)).toHaveLength(1);
+    expect(collectElements(tree, (el) => el.type === ClosePaneSheet)).toHaveLength(1);
   });
 
   it("keeps the loading, no-workspaces and nothing-matches states as the list's empty component", async () => {
@@ -1203,7 +1205,7 @@ describe("MuxOverviewScreen virtualized list", () => {
     ]);
   });
 
-  it("opens PaneSheet directly in close confirmation when WorkspaceSection invokes onClosePane, and normal mode on onMore", async () => {
+  it("opens ClosePaneSheet (not PaneSheet) when WorkspaceSection invokes onClosePane, and PaneSheet on onMore", async () => {
     const data = {
       connection,
       piEnabled: true,
@@ -1217,14 +1219,66 @@ describe("MuxOverviewScreen virtualized list", () => {
 
     (section.props!.onClosePane as (item: unknown) => void)(flatItem);
     const closeConfirmTree = await renderOverview(data);
-    const closeSheet = collectElements(closeConfirmTree, (el) => el.type === PaneSheet)[0]!;
+    const closeSheet = collectElements(closeConfirmTree, (el) => el.type === ClosePaneSheet)[0]!;
+    const paneSheetDuringClose = collectElements(closeConfirmTree, (el) => el.type === PaneSheet)[0]!;
     expect(closeSheet.props?.item).toEqual(flatItem);
-    expect(closeSheet.props?.initialConfirmClose).toBe(true);
+    expect(paneSheetDuringClose.props?.item).toBeNull();
 
     (section.props!.onMore as (item: unknown) => void)(flatItem);
     const normalTree = await renderOverview(data);
     const normalSheet = collectElements(normalTree, (el) => el.type === PaneSheet)[0]!;
+    const closeSheetDuringMore = collectElements(normalTree, (el) => el.type === ClosePaneSheet)[0]!;
     expect(normalSheet.props?.item).toEqual(flatItem);
-    expect(normalSheet.props?.initialConfirmClose).toBe(false);
+    expect(closeSheetDuringMore.props?.item).toBeNull();
+  });
+
+  it("renders WorkspaceSection header backend badge with matching BackendIcon", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const actualMod = (await vi.importActual(wsModPath)) as {
+      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
+    };
+    const RealWorkspaceSection = actualMod.WorkspaceSection;
+    const styles = new Proxy({}, { get: () => ({}) });
+
+    const cases: Array<{ backend: "herdr-core" | "rex" | "tmux"; workspaceId: string; terminalId: string; label: string }> = [
+      { backend: "herdr-core", workspaceId: "hc:ws:1", terminalId: "hc:t1", label: "herdr-core" },
+      { backend: "rex", workspaceId: "rex:ws:1", terminalId: "rex:t1", label: "Rex" },
+      { backend: "tmux", workspaceId: "tmux:ws:1", terminalId: "tmux:%1", label: "tmux" },
+    ];
+    for (const c of cases) {
+      const ws: OverviewWorkspace[] = [
+        {
+          workspaceId: c.workspaceId,
+          number: 1,
+          label: "Repo",
+          focused: true,
+          cwd: "/repo",
+          status: "idle",
+          backend: c.backend,
+          tabs: [{ tabId: "tab-1", number: 1, label: "tab", focused: true, status: "idle", agents: [piAgent(c.terminalId, { backend: c.backend })] }],
+        },
+      ];
+      const section = paneSections(ws, "all", "", "all", "all")[0]!;
+      const rendered = RealWorkspaceSection.type({
+        section,
+        skewMs: 0,
+        multiHost: false,
+        canEnablePiInput: false,
+        compact: false,
+        theme,
+        styles,
+        navigation: {},
+        onChanged: vi.fn(),
+        onMore: vi.fn(),
+        onNew: vi.fn(),
+        onShowTerminals: vi.fn(),
+      });
+      const badge = collectElements(rendered, (el) => el.type === Badge && el.props?.label === c.label)[0];
+      expect(badge).toBeDefined();
+      expect(badge!.props?.size).toBe("xs");
+      const icon = badge!.props?.icon as ElementNode | undefined;
+      expect(icon?.type).toBe(BackendIcon);
+      expect(icon?.props).toEqual({ backend: c.backend, color: theme.colors.foregroundMuted, size: 11 });
+    }
   });
 });

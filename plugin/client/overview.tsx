@@ -28,13 +28,14 @@ import {
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
-import { PaneSheet } from "./ui/pane-sheet.js";
+import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
 import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, StatusIcon } from "./ui/primitives.js";
 import { SPACE, toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
-  | { kind: "pane"; item: FlatAgent; initialConfirmClose?: boolean }
+  | { kind: "pane"; item: FlatAgent }
+  | { kind: "close"; item: FlatAgent }
   | { kind: "new"; workspaceId: string | null }
   | { kind: "backends" };
 
@@ -71,7 +72,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
-  const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item, initialConfirmClose: true }), []);
+  const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "close", item }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
   const showTerminals = useCallback(() => setFilter("terminals"), []);
 
@@ -127,6 +128,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
 
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
+  const closeSheetItem = sheet?.kind === "close" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const status = backendSummary(data?.connection, data?.backends, {
     error: query.error,
     lastUpdatedAt: query.dataUpdatedAt,
@@ -422,7 +424,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
       />
       <PaneSheet
         item={sheetItem}
-        initialConfirmClose={sheet?.kind === "pane" ? Boolean(sheet.initialConfirmClose) : false}
         onClose={closeSheet}
         skewMs={skew}
         companion={companion}
@@ -430,6 +431,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
         theme={theme}
         styles={styles}
         navigation={navigation}
+        onChanged={refresh}
+      />
+      <ClosePaneSheet
+        item={closeSheetItem}
+        onClose={closeSheet}
+        styles={styles}
         onChanged={refresh}
       />
       <NewSheet

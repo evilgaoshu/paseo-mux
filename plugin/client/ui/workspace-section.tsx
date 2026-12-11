@@ -5,7 +5,7 @@ import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } fro
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
-import { Badge, HostBadge, IconButton, RowButton } from "./primitives.js";
+import { BackendIcon, Badge, HostBadge, IconButton, RowButton } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
 function remoteWorkspaceFootnote(
@@ -158,7 +158,15 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
             </>
           ) : null}
           <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{name}</Text>
-          {backend ? <Badge label={backendLabel(backend)} size="xs" styles={styles} style={{ flexShrink: 0 }} /> : null}
+          {backend ? (
+            <Badge
+              label={backendLabel(backend)}
+              size="xs"
+              icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={11} />}
+              styles={styles}
+              style={{ flexShrink: 0 }}
+            />
+          ) : null}
         </View>
         {navigation ? <IconButton glyph="+" label={`New in ${name}`} onPress={handleNew} styles={styles} /> : null}
       </View>
