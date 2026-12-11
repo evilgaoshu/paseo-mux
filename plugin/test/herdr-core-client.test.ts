@@ -413,6 +413,11 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       code: "agent_blocked",
     });
     expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(beforeBlockedCalls);
+    // expected_pid is a tmux-only guarantee: refused here rather than silently ignored.
+    await expect(
+      client.request("agent.prompt", { target: "hc:t6", text: "Nope", expected_pid: 123 }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(beforeBlockedCalls);
 
     // 3. agent.start prepends --no-daemon for codex
     const started = AgentStartedResultSchema.parse(
