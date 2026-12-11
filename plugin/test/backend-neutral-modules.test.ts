@@ -31,7 +31,7 @@ import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { detectTmuxAgentKind } from "../server/tmux/detect.js";
 import { resolveHcSessionRef } from "../server/herdr-core/session-resolve.js";
-import { HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
+import { HOOK_PID_ANCESTRY_MARKER, HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 
 function makeProc(overrides: Partial<PaneProcessInfo> = {}): PaneProcessInfo {
   return {
@@ -222,8 +222,11 @@ describe("shared neutral backend modules (#25 F)", () => {
       const fakeHome = join(dir, "home");
       await mkdir(join(fakeHome, ".claude", "hooks"), { recursive: true });
       await mkdir(join(fakeHome, ".pi", "agent", "extensions"), { recursive: true });
-      await writeFile(join(fakeHome, ".claude", "hooks", HOOK_SCRIPT_NAME), `# ${TMUX_HOOK_MARKER}\n`);
-      await writeFile(join(fakeHome, ".pi", "agent", "extensions", PI_HOOK_EXT_NAME), `// ${TMUX_HOOK_MARKER}\n`);
+      await writeFile(join(fakeHome, ".claude", "hooks", HOOK_SCRIPT_NAME), `# ${TMUX_HOOK_MARKER}\n# ${HOOK_PID_ANCESTRY_MARKER}\n`);
+      await writeFile(
+        join(fakeHome, ".pi", "agent", "extensions", PI_HOOK_EXT_NAME),
+        `// ${TMUX_HOOK_MARKER}\n// ${HOOK_PID_ANCESTRY_MARKER}\n`,
+      );
 
       const hcList = await listHookIntegrations("herdr-core", { home: fakeHome, env: {} });
       expect(hcList.map((i) => i.label)).toEqual([

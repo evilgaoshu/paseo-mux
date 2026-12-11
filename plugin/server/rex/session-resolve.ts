@@ -257,7 +257,7 @@ export class RexInspector {
       agentKind,
       argvSourcePrefix: "rex",
       isLocal: !block.host,
-      readHook: () => readRexSessionHook(block.id, agentKind, this.config.hookOpts),
+      readHook: (livePids) => readRexSessionHook(block.id, agentKind, this.config.hookOpts, livePids),
       foregroundArgv: fgProc?.argv,
       proc,
       pidContext: { home: this.config.hookOpts.home, env: this.config.hookOpts.env },

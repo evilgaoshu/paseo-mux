@@ -5,6 +5,7 @@ import {
   listHookIntegrations,
   readHookSessionRecord,
   resolveHookStateDir,
+  sanitizeStrictHookValue,
   writeHookSessionRecord,
 } from "../backend/hook-store.js";
 import type { AgentSessionInfo, IntegrationInfo } from "../backend/protocol.js";
@@ -52,6 +53,7 @@ export function tmuxSessionFilePath(rawPaneId: string, opts: TmuxHookStoreOption
 export async function readTmuxSessionHook(
   rawPaneId: string,
   opts: TmuxHookStoreOptions = {},
+  livePids?: ReadonlySet<number> | null,
 ): Promise<AgentSessionInfo | null> {
   const parsedPane = parseTmuxPaneId(rawPaneId);
   if (!parsedPane) return null;
@@ -62,6 +64,8 @@ export async function readTmuxSessionHook(
     idField: "paneId",
     expectedId: parsedPane,
     sourcePrefix: "tmux",
+    validateValue: sanitizeStrictHookValue,
+    livePids,
   });
 }
 

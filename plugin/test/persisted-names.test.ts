@@ -10,6 +10,7 @@ const read = (rel: string) => readFile(new URL(rel, import.meta.url), "utf8");
 describe("persisted on-disk names", () => {
   it("installer scripts export the same names the plugin reads and uninstalls", () => {
     expect(tmuxHooks.TMUX_HOOK_MARKER).toBe(names.TMUX_HOOK_MARKER);
+    expect(tmuxHooks.HOOK_PID_ANCESTRY_MARKER).toBe(names.HOOK_PID_ANCESTRY_MARKER);
     expect(tmuxHooks.HOOK_SCRIPT_NAME).toBe(names.HOOK_SCRIPT_NAME);
     expect(tmuxHooks.CLAUDE_STATUSLINE_MARKER).toBe(names.CLAUDE_STATUSLINE_MARKER);
     expect(tmuxHooks.CLAUDE_STATUSLINE_SCRIPT_NAME).toBe(names.CLAUDE_STATUSLINE_SCRIPT_NAME);

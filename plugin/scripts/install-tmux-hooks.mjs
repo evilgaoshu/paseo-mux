@@ -22,6 +22,8 @@ import {
 } from "../server/uninstall-cleanup-core.mjs";
 
 export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
+/** Marks hooks whose records carry `ancestors`; the plugin reports hooks without it as outdated. */
+export const HOOK_PID_ANCESTRY_MARKER = "paseo-mux hook records pid ancestry";
 export { HOOK_SCRIPT_NAME, CLAUDE_STATUSLINE_SCRIPT_NAME };
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
@@ -134,6 +136,7 @@ export function buildShellHookScript({ agent, idFields, pathFields = [], emitEmp
   const pathList = JSON.stringify(pathFields);
   return `#!/bin/sh
 # ${TMUX_HOOK_MARKER} (${agent})
+# ${HOOK_PID_ANCESTRY_MARKER}
 # Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
 set -eu
 
@@ -198,6 +201,40 @@ if not value:
     raise SystemExit(0)
 
 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+# Parent pid chain of this hook (its shell, any shell the agent ran it through, the agent, ...). The plugin accepts
+# the record only while one of these is still the pane foreground job, so a record left by an exited agent is ignored.
+def parent_chain():
+    chain = []
+    table = None
+    pid = os.getppid()
+    while pid > 1 and pid not in chain and len(chain) < 32:
+        chain.append(pid)
+        ppid = None
+        try:
+            with open(f"/proc/{pid}/stat", "r") as fh:
+                stat = fh.read()
+            ppid = int(stat[stat.rindex(")") + 1:].split()[1])
+        except Exception:
+            if table is None:
+                table = {}
+                try:
+                    import subprocess
+                    ps = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
+                    out = subprocess.run([ps, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=2).stdout
+                    for line in out.splitlines():
+                        cols = line.split()
+                        if len(cols) == 2 and cols[0].isdigit() and cols[1].isdigit():
+                            table[int(cols[0])] = int(cols[1])
+                except Exception:
+                    pass
+            ppid = table.get(pid)
+        if ppid is None:
+            break
+        pid = ppid
+    return chain
+
+ancestors = parent_chain()
 xdg = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
 
 def write_record(state_dir, filename, record):
@@ -224,6 +261,7 @@ if valid_tmux:
         "kind": kind,
         "value": value,
         "pid": os.getppid(),
+        "ancestors": ancestors,
         "updatedAt": now_iso,
     })
 
@@ -237,6 +275,7 @@ if valid_hc:
         "kind": kind,
         "value": value,
         "pid": os.getppid(),
+        "ancestors": ancestors,
         "updatedAt": now_iso,
     })
 
@@ -250,6 +289,7 @@ if valid_rex:
         "kind": kind,
         "value": value,
         "pid": os.getppid(),
+        "ancestors": ancestors,
         "updatedAt": now_iso,
     })
 ' "$PANE_ID" "$HC_ID" "$REX_ID" ${JSON.stringify(agent)} '${idList}' '${pathList}' 2>/dev/null || true
@@ -261,6 +301,7 @@ noop
 /** Build the Pi TypeScript extension hook guarded by `HERDR_ENV !== "1"` and `TMUX_PANE`. */
 export function buildPiTmuxExtension() {
   return `// ${TMUX_HOOK_MARKER} (pi)
+// ${HOOK_PID_ANCESTRY_MARKER}
 // Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
 // @ts-nocheck
 import fs from "node:fs";
@@ -297,20 +338,22 @@ function reportPiSession(ctx) {
   const value = kind === "path" ? sessionFile : sessionId;
   if (typeof value !== "string" || !value) return;
   const updatedAt = new Date().toISOString();
+  // Pi itself (and its parent, for a wrapper that leads the job): the plugin ignores the record once neither is in the foreground.
+  const ancestors = [process.pid, process.ppid].filter((pid) => Number.isSafeInteger(pid) && pid > 1);
   try {
     if (validTmux) {
       writeAtomicJson(resolveStateDir("PASEO_MUX_TMUX_STATE_DIR", "tmux-sessions"), \`pane-\${paneId.slice(1)}.json\`, {
-        paneId, agent: "pi", kind, value, pid: process.pid, updatedAt,
+        paneId, agent: "pi", kind, value, pid: process.pid, ancestors, updatedAt,
       });
     }
     if (validHc) {
       writeAtomicJson(resolveStateDir("PASEO_MUX_HC_STATE_DIR", "hc-sessions"), \`addr-\${hcId.replace(/\\//g, "__")}.json\`, {
-        address: hcId, agent: "pi", kind, value, pid: process.pid, updatedAt,
+        address: hcId, agent: "pi", kind, value, pid: process.pid, ancestors, updatedAt,
       });
     }
     if (validRex) {
       writeAtomicJson(resolveStateDir("PASEO_MUX_REX_STATE_DIR", "rex-sessions"), \`block-\${rexId.slice("block:".length)}.json\`, {
-        blockId: rexId, agent: "pi", kind, value, pid: process.pid, updatedAt,
+        blockId: rexId, agent: "pi", kind, value, pid: process.pid, ancestors, updatedAt,
       });
     }
   } catch {
