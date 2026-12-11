@@ -19,6 +19,22 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `
 | `agy` | `1.5.27` | `trust-prompt` | `blocked` | Workspace trust (`> Yes, I trust this folder`, `No, exit`) | Fresh untrusted temp cwd (never confirmed; host config untouched) |
 | `agy` | `1.5.27` | `login-prompt` | `blocked` | Login menu (`> 1. Google OAuth`, `2. Use a Google Cloud project`) | Isolated `HOME` |
 
+## Captured Interactive Frame Sequences (Safe Mode — No LLM Calls)
+
+Captured with `node plugin/scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,agy --scenarios trust-prompt-allow,trust-prompt-deny,trust-prompt-nav-deny` on `darwin` using `tmux 3.8a` at `120x40`. Each sequence records `initial frame → plugin key sequence → subsequent settled frame(s)` alongside a `.meta.json` containing per-step `keys`, `tmuxKeys`, `screenSha256`, `sequenceSha256`, CLI version, and tmux version, and is verified by `--diff` drift detection.
+
+| Agent | CLI Version | Sequence | Steps (Keys → Outcome) | Isolation |
+| --- | --- | --- | --- | --- |
+| `claude` | `2.1.332 (Claude Code)` | `trust-prompt-allow` | `initial` (`❯ No, exit`) → `["down"]` (`❯ Yes, I trust this folder`) → `["enter"]` (idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
+| `claude` | `2.1.332 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
+| `codex` | `codex-cli 0.177.1` | `trust-prompt-allow` | `initial` (`› 1. Trust and continue`) → `["enter"]` (idle composer) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
+| `codex` | `codex-cli 0.177.1` | `trust-prompt-deny` | `initial` (`› 1. Trust and continue`) → `["esc"]` (Agent Command Center) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
+| `pi` | `1.9.0` | `trust-prompt-allow` | `initial` (`→ Trust`) → `["enter"]` (idle prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |
+| `pi` | `1.9.0` | `trust-prompt-deny` | `initial` (`→ Trust`) → `["esc"]` (idle untrusted prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |
+| `agy` | `1.5.29` | `trust-prompt-nav-deny` | `initial` (`> Yes, I trust this folder`) → `["down"]` (`> No, exit`) → `["up"]` (`> Yes, I trust this folder`) → `["esc"]` (clean exit, `paneDead: true`) | Fresh untrusted temp cwd (Allow never pressed; host `settings.json` untouched) |
+
+> **Note on `agy` workspace-trust Allow in safe mode:** Verified empirically on `agy 1.5.29`: (1) when launched with an isolated `HOME` (zero host auth), `agy` halts on `Select login method` before reaching the workspace trust prompt; (2) when launched with host auth, confirming `Yes, I trust this folder` with `Enter` persists the temporary workspace path into host `~/.gemini/antigravity-cli/settings.json`. Therefore safe-mode capture records `agy/trust-prompt-nav-deny` (cursor navigation + Esc exit without mutating `settings.json`), while PTY replay tests compose real captured `agy/trust-prompt-nav-deny` frames with real captured `agy/idle-ansi.screen.txt` for Allow transition coverage.
+
 ## Captured ANSI Prompt-Guard Fixtures (`capture-pane -e -p`, Safe Mode — No LLM Calls)
 
 Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40` against real `agy 1.5.28` using session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` (never saved to host `settings.json`, and Enter is never sent so no LLM calls occur). Claude Code and Codex prompt-box screens are in the next section.
