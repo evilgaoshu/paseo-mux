@@ -51,6 +51,8 @@ export interface ProviderHooks {
   isAgentArchived?: (agentId: string) => boolean;
   /** Plugin `enable<Harness>` toggle: false means no new discovery or launch; already-open sessions keep working. */
   isEnabled?: () => Promise<boolean>;
+  /** Plugin `compactTimeline` toggle: true (default) collapses consecutive thinking/tool calls into compact plugin rows. */
+  isCompactTimelineEnabled?: () => Promise<boolean>;
   /** Tests: shorten the fallback wait before a bound session re-sends its history. */
   bindHistoryDelayMs?: number;
   /** Shared with the management RPCs so `mux.chat.ready` can flush a bound chat's history. */
@@ -181,6 +183,7 @@ export function createMuxProvider(
       const sessionDeps = async (): Promise<SessionDeps & { socketPath: string }> => {
         const socketPath = await getSocketPath();
         const backend = await client();
+        const compactTimeline = hooks.isCompactTimelineEnabled ? await hooks.isCompactTimelineEnabled() : true;
         const request: SessionDeps["request"] = (method, params, options) => backend.request(method, params, options);
         return {
           socketPath,
@@ -193,6 +196,7 @@ export function createMuxProvider(
           emit,
           modelCache,
           negotiatedCapabilities: capabilities,
+          compactTimeline,
           ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
           ...(hooks.finishedUnseen ? { finishedUnseen: hooks.finishedUnseen } : {}),
           ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),

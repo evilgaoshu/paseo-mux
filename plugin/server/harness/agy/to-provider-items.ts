@@ -15,6 +15,13 @@ const TEXT_LIMIT = 32_768;
 const OUTPUT_LIMIT = 8_192;
 const ERROR_LIMIT = 2_000;
 const PATH_LIMIT = 2_048;
+const TOOL_SUMMARY_LIMIT = 160;
+
+function mapAgyToolMetadata(call: AgyToolCall): Record<string, string> | undefined {
+  if (call.name !== "run_command") return undefined;
+  const toolSummary = bounded(call.args.toolSummary, TOOL_SUMMARY_LIMIT);
+  return toolSummary ? { toolSummary } : undefined;
+}
 
 function bounded(value: unknown, limit = OUTPUT_LIMIT): string | undefined {
   const text = asNonEmptyString(value);
@@ -234,12 +241,15 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         entry.toolCalls.forEach((call, idx) => {
           const itemId = id("tool", idx);
           const position = items.length;
-          pendingQueue.push({ position, itemId, call }, call.id);          emit({
+          const metadata = mapAgyToolMetadata(call);
+          pendingQueue.push({ position, itemId, call }, call.id);
+          emit({
             type: "tool_call",
             id: itemId,
             callId: itemId,
             name: bounded(call.name, 256) ?? "tool",
             detail: mapAgyToolDetail(call.name, call.args),
+            ...(metadata ? { metadata } : {}),
             status: "running",
             error: null,
           });
@@ -257,12 +267,14 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;
 
         if (pending) {
+          const metadata = mapAgyToolMetadata(pending.call);
           const base = {
             type: "tool_call" as const,
             id: pending.itemId,
             callId: pending.itemId,
             name: bounded(pending.call.name, 256) ?? "tool",
             detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content),
+            ...(metadata ? { metadata } : {}),
           };
           const updated: ToolItem = isFailed
             ? { ...base, status: "failed", error: errorText }
@@ -302,12 +314,14 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         const tracked = backgroundTasks.get(entry.taskId);
         if (!tracked) break;
         backgroundTasks.delete(entry.taskId);
+        const metadata = mapAgyToolMetadata(tracked.call);
         const base = {
           type: "tool_call" as const,
           id: tracked.itemId,
           callId: tracked.itemId,
           name: bounded(tracked.call.name, 256) ?? "tool",
           detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output),
+          ...(metadata ? { metadata } : {}),
         };
         const updated: ToolItem =
           entry.outcome === "failed"

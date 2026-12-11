@@ -185,6 +185,7 @@ beforeEach(() => {
       enableCodex: true,
       enableAgy: true,
       enablePi: true,
+      compactTimeline: true,
     },
     save: vi.fn(async () => true),
     reload: vi.fn(),
@@ -401,5 +402,29 @@ describe("MuxSettings defaultLaunchBackend (Issue #163)", () => {
     const tree = await renderSettings();
     const select = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Default launch backend")[0];
     expect(select?.props?.disabled).toBe(true);
+  });
+});
+
+describe("MuxSettings Timeline compactTimeline toggle", () => {
+  it("renders Timeline section switch wired to compactTimeline and saves updates", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    const tree = await renderSettings();
+    const section = collectElements(tree, (el) => el.type === "SettingsSection" && el.props?.title === "Timeline")[0];
+    expect(section).toBeDefined();
+    const toggle = collectElements(
+      section,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Compact tool & thinking activity",
+    )[0];
+    expect(toggle).toBeDefined();
+    expect(toggle!.props?.value).toBe(true);
+    expect(toggle!.props?.disabled).toBe(false);
+
+    await (toggle!.props!.onValueChange as (next: boolean) => Promise<void>)(false);
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ compactTimeline: false }),
+      1,
+    );
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "target"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
   });
 });
