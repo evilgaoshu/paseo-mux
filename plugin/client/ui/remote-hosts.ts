@@ -1,5 +1,4 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import type { PaseoApi } from "@getpaseo/client";
 import * as pluginClient from "@getpaseo/plugin/client";
 import * as reactQuery from "@tanstack/react-query";
 import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
@@ -29,6 +28,9 @@ import {
   useAppForeground,
   type OverviewRefetchQuery,
 } from "./base-hooks.js";
+
+// Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules (#152).
+type PaseoApi = ReturnType<typeof pluginClient.getPaseoClient>;
 
 const { useQueryClient } = reactQuery;
 
