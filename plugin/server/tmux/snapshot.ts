@@ -177,8 +177,8 @@ export class TmuxSnapshotStore {
         agentKind: detectedKind,
         argvSourcePrefix: "tmux",
         isLocal: true,
-        readHook: async () => {
-          const hookSession = await readTmuxSessionHook(raw.id, this.hookStore);
+        readHook: async (livePids) => {
+          const hookSession = await readTmuxSessionHook(raw.id, this.hookStore, livePids);
           return hookSession && hookSession.agent === detectedKind ? hookSession : null;
         },
         foregroundArgv: leaderProc?.argv,

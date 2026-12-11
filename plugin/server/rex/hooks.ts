@@ -59,6 +59,7 @@ export async function readRexSessionHook(
   blockId: string,
   expectedAgent?: string | null,
   opts: RexHookStoreOptions = {},
+  livePids?: ReadonlySet<number> | null,
 ): Promise<AgentSessionInfo | null> {
   const nativeBlock = normalizeBlockId(blockId);
   if (!nativeBlock) return null;
@@ -71,6 +72,7 @@ export async function readRexSessionHook(
     sourcePrefix: "rex",
     expectedAgent,
     validateValue: sanitizeStrictHookValue,
+    livePids,
   });
 }
 
