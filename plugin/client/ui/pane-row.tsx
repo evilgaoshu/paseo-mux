@@ -135,7 +135,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const toast = useToast();
   const label = agentLabel(agent);
   const remoteMachine = remoteHostOf(agent.terminalId);
-  const remoteStatus = remoteMachine && agent.terminalId.startsWith("hc:") ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
+  const remoteStatus = remoteMachine ? remoteHosts?.byMachine.get(remoteMachine) : undefined;
   const { link, open } = useOpenAgent(navigation, onChanged, remoteHosts);
   // Also true while the pane's sheet (or anything else) is attaching a chat to it, so the row shows that open too.
   const openInFlight = useOpenAgentInFlight(agent.terminalId);
