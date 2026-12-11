@@ -174,6 +174,14 @@ export class TmuxPaneIo {
     if (bracketed) {
       const safeText = sanitizeBracketedText(text);
       if (!safeText) return { type: "ok" };
+      // Paste markers and NUL are stripped above; any other non-whitespace C0/DEL byte would reach the TUI raw
+      // when it has not enabled bracketed-paste mode, so refuse it like the literal path below.
+      if (DISALLOWED_CONTROL_CHAR_RE.test(safeText)) {
+        throw new BackendError(
+          "invalid_params",
+          "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
+        );
+      }
       const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
       await this.execTmux(["set-buffer", "-b", bufName, "--", safeText], { signal: options.signal });
       try {
