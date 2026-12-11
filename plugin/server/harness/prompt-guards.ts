@@ -1,4 +1,4 @@
-import { stripAnsi } from "../backend/shell-quote.js";
+import { findDisallowedControlChar, stripAnsi } from "../backend/shell-quote.js";
 
 export type GuardedPromptHarnessId = "claude" | "codex" | "agy";
 
@@ -46,13 +46,17 @@ export interface VerifyPastedInputOptions {
 
 export type LexicalHazard =
   | { kind: "trailing_mention"; token: string }
-  | { kind: "leading_bang"; token: "!" };
+  | { kind: "leading_bang"; token: "!" }
+  | { kind: "control_char"; codePoint: number };
 
 export type WrittenNotSubmittedReason =
   | PastedInputFailureReason
   | "screen_changed"
   | "process_changed"
   | "unavailable";
+
+/** Describes what actually landed in the terminal input box before delivery stopped. */
+export type WrittenNotSubmittedSubject = "text" | "images" | "images_and_text";
 
 // ---------------------------------------------------------------------------
 // Shared structural & normalization patterns
@@ -144,10 +148,10 @@ function isClaudeFilePlusRow(line: string): boolean {
 const TRAILING_MENTION_RE = /(?:^|[\s([{"'])(@[\p{L}\p{M}\p{N}._/-]*)$/u;
 
 /** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`) and Codex (`[Pasted Content 1234 chars]`). */
-const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+\d+ lines?)?\]$/;
-const CLAUDE_TRAILING_PASTED_BADGE_RE = /^(.*?)(\[Pasted text #\d+(?: \+\d+ lines?)?\])$/;
-const CODEX_PASTED_BADGE_RE = /^\[Pasted Content \d+ chars?\]$/i;
-const CODEX_TRAILING_PASTED_BADGE_RE = /^(.*?)(\[Pasted Content \d+ chars?\])$/i;
+const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
+const CLAUDE_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
+const CODEX_PASTED_BADGE_RE = /^\[Pasted Content (\d+) chars?\]$/i;
+const CODEX_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted Content (\d+) chars?\]$/i;
 const LONG_PASTE_COLLAPSE_MIN_CHARS = 200;
 
 /** Recognised TUI image attachment chip tokens allowed in leading prefixes when `allowLeadingAttachments` is true. */
@@ -175,6 +179,12 @@ const CODEX_MODEL_FOOTER_RE =
   /^\s*(?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex(?:-[a-z0-9._-]+)?)(?:\s*·|\s+\S|\s*$)/i;
 
 const AGY_PROMPT_LINE_RE = /^\s*(>(?!>)|❯|›|!)(.*)$/;
+/**
+ * Exact idle placeholder strings observed in real Antigravity (`agy 1.5.28`) captures across permission modes.
+ * Kept strictly scoped to these observed strings so unknown unstyled text still fails closed as `unknown`.
+ */
+const AGY_PLACEHOLDER_RE =
+  /^(?:Auto mode: edits & safe commands auto-approved|Plan mode: research & plan only|Accept-edits mode: file edits auto-approved) \(shift\+tab to cycle\)$/;
 const AGY_EXPLICIT_FOOTER_RE =
   /(?:\?\s*for\s+shortcuts\b|\bshift\+tab\b|\bctrl\+[a-z]\b|\bcontext\b.*\b\d+%|\b\d+%\s*(?:context\s+)?left\b|\bauto\s*·|\bplanning\s*·|\bfast\s*·|\besc\s+to\s+(?:exit|interrupt)\b)/i;
 const AGY_STATUS_BAR_RE = /^\s*(?:gemini[\s-]?[0-9a-z._-]*\b.*|\S.*(?:·|\b\d+%|\$\d+\.\d+).*)$/i;
@@ -1255,9 +1265,12 @@ function parseAgyInputBox(screen: NormalizedScreen, options: ParseInputBoxOption
     return { kind: "bash_mode", text: prompt.nonDimText };
   }
 
-  // No hardcoded Agy placeholder list: rely on ANSI dim/gray styling when available, and return
-  // `unknown` for unstyled single-line text so we never misclassify an uncaptured placeholder as a draft.
-  const classified = classifyPromptText(prompt, screen.hasAnsiSgr, () => false, options);
+  const classified = classifyPromptText(
+    prompt,
+    screen.hasAnsiSgr,
+    (text) => AGY_PLACEHOLDER_RE.test(text),
+    options,
+  );
   const effectiveText =
     classified.kind === "draft" ? classified.text : classified.kind === "unknown" ? prompt.text : "";
 
@@ -1412,6 +1425,48 @@ function matchWrappedSegments(
   return { matched: false };
 }
 
+function claudeBadgeMatchesExtraLines(countGroup: string | undefined, expectedExtraLines: number): boolean {
+  if (countGroup === undefined) return expectedExtraLines === 0;
+  const badgeExtraLines = Number.parseInt(countGroup, 10);
+  return badgeExtraLines > 0 && badgeExtraLines === expectedExtraLines;
+}
+
+function matchesClaudePasteBadge(
+  trimmedActual: string,
+  expectedExtraLines: number,
+  options?: VerifyPastedInputOptions,
+): boolean {
+  const exact = trimmedActual.match(CLAUDE_PASTED_BADGE_RE);
+  if (exact) {
+    return claudeBadgeMatchesExtraLines(exact[1], expectedExtraLines);
+  }
+  if (options?.allowLeadingAttachments === true) {
+    const trailing = trimmedActual.match(CLAUDE_TRAILING_PASTED_BADGE_RE);
+    if (trailing && isOnlyAttachmentPrefix(trailing[1]!, options.expectedAttachmentPaths)) {
+      return claudeBadgeMatchesExtraLines(trailing[2], expectedExtraLines);
+    }
+  }
+  return false;
+}
+
+function matchesCodexPasteBadge(
+  trimmedActual: string,
+  expectedChars: number,
+  options?: VerifyPastedInputOptions,
+): boolean {
+  const exact = trimmedActual.match(CODEX_PASTED_BADGE_RE);
+  if (exact) {
+    return Number.parseInt(exact[1]!, 10) === expectedChars;
+  }
+  if (options?.allowLeadingAttachments === true) {
+    const trailing = trimmedActual.match(CODEX_TRAILING_PASTED_BADGE_RE);
+    if (trailing && isOnlyAttachmentPrefix(trailing[1]!, options.expectedAttachmentPaths)) {
+      return Number.parseInt(trailing[2]!, 10) === expectedChars;
+    }
+  }
+  return false;
+}
+
 function matchesExpectedBoxText(
   harness: GuardedPromptHarnessId,
   boxText: string,
@@ -1419,27 +1474,20 @@ function matchesExpectedBoxText(
   options?: VerifyPastedInputOptions,
 ): boolean {
   const allowLeading = options?.allowLeadingAttachments === true;
-  const isLongOrMultiline = /\r|\n/.test(expectedText) || expectedText.length >= LONG_PASTE_COLLAPSE_MIN_CHARS;
+  const normalizedExpected = expectedText.replace(/\r\n?/g, "\n");
+  const expectedExtraLines = normalizedExpected.split("\n").length - 1;
+  const expectedChars = Array.from(normalizedExpected).length;
+  const isLongOrMultiline = expectedExtraLines > 0 || expectedChars >= LONG_PASTE_COLLAPSE_MIN_CHARS;
   const trimmedActual = boxText.trim();
 
-  // Handle collapsed paste badges emitted by Claude Code and Codex for multi-line or long pastes.
+  // Handle collapsed paste badges emitted by Claude Code (`+M lines`) and Codex (`N chars`) for
+  // multi-line or long pastes, verifying the reported count matches what we actually pasted.
   if (isLongOrMultiline) {
-    if (harness === "claude") {
-      if (CLAUDE_PASTED_BADGE_RE.test(trimmedActual)) return true;
-      if (allowLeading) {
-        const badgeMatch = trimmedActual.match(CLAUDE_TRAILING_PASTED_BADGE_RE);
-        if (badgeMatch && isOnlyAttachmentPrefix(badgeMatch[1]!, options?.expectedAttachmentPaths)) {
-          return true;
-        }
-      }
-    } else if (harness === "codex") {
-      if (CODEX_PASTED_BADGE_RE.test(trimmedActual)) return true;
-      if (allowLeading) {
-        const badgeMatch = trimmedActual.match(CODEX_TRAILING_PASTED_BADGE_RE);
-        if (badgeMatch && isOnlyAttachmentPrefix(badgeMatch[1]!, options?.expectedAttachmentPaths)) {
-          return true;
-        }
-      }
+    if (harness === "claude" && matchesClaudePasteBadge(trimmedActual, expectedExtraLines, options)) {
+      return true;
+    }
+    if (harness === "codex" && matchesCodexPasteBadge(trimmedActual, expectedChars, options)) {
+      return true;
     }
   }
 
@@ -1491,6 +1539,11 @@ export function verifyPastedInput(
 }
 
 export function checkLexicalPromptHazard(_harness: GuardedPromptHarnessId, text: string): LexicalHazard | null {
+  const controlChar = findDisallowedControlChar(text);
+  if (controlChar !== null) {
+    return { kind: "control_char", codePoint: controlChar };
+  }
+
   const trimmed = text.trim();
   if (!trimmed) return null;
 
@@ -1540,26 +1593,47 @@ export function formatLexicalRejection(harnessLabel: string, hazard: LexicalHaza
       return `Prompt ends with "${hazard.token}", which can open ${harnessLabel}'s completion menu and swallow Enter; rephrase or send it directly in the terminal.`;
     case "leading_bang":
       return `Prompt starts with "!", which switches ${harnessLabel} into bash/shell mode; rephrase or send it directly in the terminal.`;
+    case "control_char": {
+      const hex = `0x${hazard.codePoint.toString(16).toUpperCase().padStart(2, "0")}`;
+      return `Prompt contains a control character (${hex}), which cannot be safely sent to ${harnessLabel}; remove it or send it directly in the terminal.`;
+    }
   }
 }
 
-export function formatWrittenNotSubmitted(reason: WrittenNotSubmittedReason, detail?: string): string {
+export function formatWrittenNotSubmitted(
+  reason: WrittenNotSubmittedReason,
+  detail?: string,
+  subject: WrittenNotSubmittedSubject = "text",
+): string {
+  const prefix =
+    subject === "images"
+      ? "Attached images are sitting in the terminal input, unsent"
+      : subject === "images_and_text"
+        ? "Attached images and prompt text are sitting in the terminal input, unsent"
+        : "Prompt text is sitting in the terminal input, unsent";
+  const pronoun = subject === "text" ? "it" : "them";
+  const trimmedDetail = detail?.trim().replace(/\.+$/, "");
+
   switch (reason) {
     case "completion_menu":
-      return "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.";
+      return `${prefix} — a completion menu opened after pasting. Submit or clear ${pronoun} in the terminal.`;
     case "bash_mode":
-      return "Prompt text is sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear it in the terminal.";
+      return `${prefix} — the terminal switched to shell/bash mode after pasting. Submit or clear ${pronoun} in the terminal.`;
     case "mismatch":
-      return "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.";
+      return `${prefix} — the input box did not match the pasted text. Submit or clear ${pronoun} in the terminal.`;
     case "unrecognised":
-      return "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear it in the terminal.";
+      return `${prefix} — Paseo could not verify the input box after pasting. Submit or clear ${pronoun} in the terminal.`;
     case "screen_changed":
-      return "Prompt text is sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear it in the terminal.";
+      return subject === "images"
+        ? `${prefix} — the terminal screen changed before the follow-up prompt could be sent. Submit or clear ${pronoun} in the terminal.`
+        : `${prefix} — the terminal screen changed before Enter could be sent. Submit or clear ${pronoun} in the terminal.`;
     case "process_changed":
-      return "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.";
-    case "unavailable": {
-      const trimmedDetail = detail?.trim();
-      return `Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter${trimmedDetail ? `: ${trimmedDetail}` : ""}. Submit or clear it in the terminal.`;
-    }
+      return subject === "images"
+        ? `${prefix} — the foreground process changed before the follow-up prompt could be sent. Submit or clear ${pronoun} in the terminal.`
+        : `${prefix} — the foreground process changed before Enter could be sent. Submit or clear ${pronoun} in the terminal.`;
+    case "unavailable":
+      return subject === "images"
+        ? `${prefix} — the follow-up prompt could not be sent${trimmedDetail ? `: ${trimmedDetail}` : ""}. Submit or clear ${pronoun} in the terminal.`
+        : `${prefix} — Paseo could not verify the terminal before pressing Enter${trimmedDetail ? `: ${trimmedDetail}` : ""}. Submit or clear ${pronoun} in the terminal.`;
   }
 }

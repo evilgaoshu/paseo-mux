@@ -832,8 +832,31 @@ describe("parseInputBox (agy)", () => {
       parseInputBox("agy", ansiBoxed(["> \x1b[2mAsk anything or type / for commands\x1b[0m"], ["  Auto · Gemini 2.5 Pro"])),
     ).toEqual({ kind: "empty" });
 
-    // Without ANSI attributes, unrecognised single-line text returns `unknown` with boxRecognised: true.
+    // Without ANSI attributes, exact real observed agy 1.5.28 placeholders parse as empty.
+    const observedAgyPlaceholders = [
+      "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+      "Plan mode: research & plan only (shift+tab to cycle)",
+      "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    ];
+    for (const placeholder of observedAgyPlaceholders) {
+      expect(
+        parseInputBox("agy", claudeRuled([`> ${placeholder}`], ["? for shortcuts   auto · Gemini 4 Neon · high"])),
+        placeholder,
+      ).toEqual({ kind: "empty" });
+      expect(
+        parseInputBox("agy", boxed([`> ${placeholder}`], ["  ? for shortcuts · Gemini 4 Neon"])),
+        placeholder,
+      ).toEqual({ kind: "empty" });
+    }
+
+    // Without ANSI attributes, unrecognised single-line text (including partial/guessed strings) still fails closed as `unknown`.
     expect(parseInputBox("agy", boxed(["> Ask anything..."], ["  ? for shortcuts · Gemini 2.5 Pro · Auto"]))).toEqual({
+      kind: "unknown",
+      boxRecognised: true,
+    });
+    expect(
+      parseInputBox("agy", boxed(["> Auto mode: edits & safe commands auto-approved"], ["  ? for shortcuts"])),
+    ).toEqual({
       kind: "unknown",
       boxRecognised: true,
     });
@@ -1043,29 +1066,103 @@ describe("verifyPastedInput", () => {
       "  ? for shortcuts   90% context left",
     ].join("\n");
     expect(verifyPastedInput("codex", codexMultiPara, "Para 1\n\nPara 2")).toEqual({ ok: true });
+
+    // Bracketed-pasted tabs expand to spaces in the TUI input box and verify cleanly.
+    expect(verifyPastedInput("claude", claudeRuled(["❯ col1    col2"]), "col1\tcol2")).toEqual({ ok: true });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ if (ok) {", "      return 1;", "  }"]),
+        "if (ok) {\n\treturn 1;\n}",
+      ),
+    ).toEqual({ ok: true });
   });
 
-  it("accepts Claude Code & Codex collapsed paste badges and long (>20-line) prompts", () => {
-    const badgeScreen = claudeRuled(["❯ [Pasted text #1 +12 lines]"]);
-    expect(verifyPastedInput("claude", badgeScreen, "line 1\nline 2\nline 3")).toEqual({ ok: true });
-    expect(verifyPastedInput("claude", badgeScreen, "single line text")).toEqual({
+  it("verifies Claude Code & Codex collapsed paste badge counts (matching & mismatching) and long (>20-line) prompts", () => {
+    // Claude `+M lines` equals the number of additional lines beyond the first (`lineCount - 1`).
+    const badgeTwoExtraLines = claudeRuled(["❯ [Pasted text #1 +2 lines]"]);
+    expect(verifyPastedInput("claude", badgeTwoExtraLines, "line 1\nline 2\nline 3")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", badgeTwoExtraLines, "line 1\r\nline 2\r\nline 3")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", badgeTwoExtraLines, "line 1\rline 2\rline 3")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", badgeTwoExtraLines, "single line text")).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
-    const singleLineBadge = claudeRuled(["❯ [Pasted text #2 +1 line]"]);
-    expect(verifyPastedInput("claude", singleLineBadge, "a\nb")).toEqual({ ok: true });
+    // Mismatched Claude `+M lines` count must fail verification so Enter is withheld.
+    const badgeTwelveExtraLines = claudeRuled(["❯ [Pasted text #1 +12 lines]"]);
+    expect(verifyPastedInput("claude", badgeTwelveExtraLines, "line 1\nline 2\nline 3")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(
+      verifyPastedInput(
+        "claude",
+        badgeTwelveExtraLines,
+        Array.from({ length: 13 }, (_, i) => `line ${i + 1}`).join("\n"),
+      ),
+    ).toEqual({ ok: true });
 
-    // Codex collapses >1000-char pastes into `[Pasted Content N chars]`.
+    const singleExtraLineBadge = claudeRuled(["❯ [Pasted text #2 +1 line]"]);
+    expect(verifyPastedInput("claude", singleExtraLineBadge, "a\nb")).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", singleExtraLineBadge, "a\nb\nc")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // Claude single-line long paste (>=200 chars, 0 newlines) emits `[Pasted text #1]` with no `+M lines`.
+    const longSingleLineClaude = "a".repeat(250);
+    const noExtraLinesBadge = claudeRuled(["❯ [Pasted text #1]"]);
+    expect(verifyPastedInput("claude", noExtraLinesBadge, longSingleLineClaude)).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", noExtraLinesBadge, "a\nb")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(verifyPastedInput("claude", singleExtraLineBadge, longSingleLineClaude)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(verifyPastedInput("claude", claudeRuled(["❯ [Pasted text #1 +0 lines]"]), longSingleLineClaude)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // Codex collapses pastes into `[Pasted Content N chars]` using normalized LF Unicode char count.
     const longSingleLine = "x".repeat(1234);
-    const codexCollapsed = [
-      RULE,
-      "› [Pasted Content 1234 chars]",
-      RULE,
-      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
-    ].join("\n");
-    expect(verifyPastedInput("codex", codexCollapsed, longSingleLine)).toEqual({ ok: true });
-    expect(verifyPastedInput("codex", codexCollapsed, "short text")).toEqual({ ok: false, reason: "mismatch" });
+    const codexCollapsed = (count: number) =>
+      [
+        RULE,
+        `› [Pasted Content ${count} chars]`,
+        RULE,
+        "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+      ].join("\n");
+    expect(verifyPastedInput("codex", codexCollapsed(1234), longSingleLine)).toEqual({ ok: true });
+    expect(verifyPastedInput("codex", codexCollapsed(1233), longSingleLine)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(verifyPastedInput("codex", codexCollapsed(1235), longSingleLine)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(verifyPastedInput("codex", codexCollapsed(1234), "short text")).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // CRLF normalizes to LF when counting Codex chars (and astral-plane Unicode counts code points, matching Rust chars().count()).
+    const crlfPrompt = `line 1\r\nline 2\r\n${"z".repeat(200)}`;
+    expect(verifyPastedInput("codex", codexCollapsed(214), crlfPrompt)).toEqual({ ok: true });
+    expect(verifyPastedInput("codex", codexCollapsed(216), crlfPrompt)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    const emojiPrompt = "🚀".repeat(250);
+    expect(verifyPastedInput("codex", codexCollapsed(250), emojiPrompt)).toEqual({ ok: true });
+    expect(verifyPastedInput("codex", codexCollapsed(500), emojiPrompt)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
 
     // Tall prompt (>20 lines inside the input box) must still be recognised and verified.
     const thirtyLines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
@@ -1209,15 +1306,38 @@ describe("verifyPastedInput", () => {
       verifyPastedInput("claude", withImageAndLeftoverDraft, "describe this error", { allowLeadingAttachments: true }),
     ).toEqual({ ok: false, reason: "mismatch" });
 
-    const withLeftoverDraftBeforeBadge = claudeRuled(["❯ leftover draft [Pasted text #1 +4 lines]"]);
+    const withLeftoverDraftBeforeBadge = claudeRuled(["❯ leftover draft [Pasted text #1 +1 line]"]);
     expect(
       verifyPastedInput("claude", withLeftoverDraftBeforeBadge, "line 1\nline 2", { allowLeadingAttachments: true }),
     ).toEqual({ ok: false, reason: "mismatch" });
 
-    const withImageAndPastedBadge = claudeRuled(["❯ [Image #1] [Pasted text #1 +4 lines]"]);
+    const withImageAndPastedBadge = claudeRuled(["❯ [Image #1] [Pasted text #1 +1 line]"]);
     expect(
       verifyPastedInput("claude", withImageAndPastedBadge, "line 1\nline 2", { allowLeadingAttachments: true }),
     ).toEqual({ ok: true });
+
+    // Leading attachment chip + mismatched badge count must still fail verification.
+    const withImageAndWrongClaudeBadge = claudeRuled(["❯ [Image #1] [Pasted text #1 +4 lines]"]);
+    expect(
+      verifyPastedInput("claude", withImageAndWrongClaudeBadge, "line 1\nline 2", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Wrapped attachment chip on its own line above a matching paste badge.
+    const withWrappedImageAndBadge = claudeRuled(["❯ [Image #1]", "  [Pasted text #1 +1 line]"]);
+    expect(
+      verifyPastedInput("claude", withWrappedImageAndBadge, "line 1\nline 2", { allowLeadingAttachments: true }),
+    ).toEqual({ ok: true });
+
+    // Codex leading attachment chip + matching vs mismatching char count badge.
+    const codexLongText = "y".repeat(300);
+    const codexImageBadgeOk = [RULE, "› [Image #1] [Pasted Content 300 chars]", RULE, "  ? for shortcuts"].join("\n");
+    const codexImageBadgeWrong = [RULE, "› [Image #1] [Pasted Content 299 chars]", RULE, "  ? for shortcuts"].join("\n");
+    expect(
+      verifyPastedInput("codex", codexImageBadgeOk, codexLongText, { allowLeadingAttachments: true }),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput("codex", codexImageBadgeWrong, codexLongText, { allowLeadingAttachments: true }),
+    ).toEqual({ ok: false, reason: "mismatch" });
 
     // Soft-wrapped CJK text after leading attachment chip.
     const withImageAndWrappedCjk = claudeRuled([
@@ -1336,6 +1456,21 @@ describe("checkLexicalPromptHazard", () => {
       expect(checkLexicalPromptHazard(harness, "!")).toEqual({ kind: "leading_bang", token: "!" });
     }
   });
+
+  it("flags non-whitespace C0 and DEL control characters while allowing CR, LF, and Tab", () => {
+    for (const harness of ["claude", "codex", "agy"] as const) {
+      expect(checkLexicalPromptHazard(harness, "hello\x00world")).toEqual({ kind: "control_char", codePoint: 0x00 });
+      expect(checkLexicalPromptHazard(harness, "abort\x03now")).toEqual({ kind: "control_char", codePoint: 0x03 });
+      expect(checkLexicalPromptHazard(harness, "back\x08space")).toEqual({ kind: "control_char", codePoint: 0x08 });
+      // VT (\x0b) and FF (\x0c) trim to "" in JS String.prototype.trim(), so they must still be caught.
+      expect(checkLexicalPromptHazard(harness, "\x0b")).toEqual({ kind: "control_char", codePoint: 0x0b });
+      expect(checkLexicalPromptHazard(harness, "\x0c")).toEqual({ kind: "control_char", codePoint: 0x0c });
+      expect(checkLexicalPromptHazard(harness, "esc\x1b[31mred")).toEqual({ kind: "control_char", codePoint: 0x1b });
+      expect(checkLexicalPromptHazard(harness, "del\x7fchar")).toEqual({ kind: "control_char", codePoint: 0x7f });
+      // Whitespace C0 characters (\t, \n, \r) are legitimate in prompts.
+      expect(checkLexicalPromptHazard(harness, "col1\tcol2\r\nline 2")).toBeNull();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1381,9 +1516,19 @@ describe("prompt guard message formatters", () => {
     ).toBe(
       'Prompt starts with "!", which switches Codex into bash/shell mode; rephrase or send it directly in the terminal.',
     );
+    expect(
+      formatLexicalRejection("Claude Code", { kind: "control_char", codePoint: 0x03 }),
+    ).toBe(
+      "Prompt contains a control character (0x03), which cannot be safely sent to Claude Code; remove it or send it directly in the terminal.",
+    );
+    expect(
+      formatLexicalRejection("Antigravity", { kind: "control_char", codePoint: 0x1b }),
+    ).toBe(
+      "Prompt contains a control character (0x1B), which cannot be safely sent to Antigravity; remove it or send it directly in the terminal.",
+    );
   });
 
-  it("formatWrittenNotSubmitted returns exact verbatim strings for all reasons", () => {
+  it("formatWrittenNotSubmitted returns exact verbatim strings for text, images-only, and images-and-text subjects", () => {
     expect(formatWrittenNotSubmitted("completion_menu")).toBe(
       "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
     );
@@ -1410,6 +1555,49 @@ describe("prompt guard message formatters", () => {
     );
     expect(formatWrittenNotSubmitted("unavailable", "socket closed")).toBe(
       "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: socket closed. Submit or clear it in the terminal.",
+    );
+
+    // Only images were pasted (failure occurred before writing follow-up prompt text).
+    expect(formatWrittenNotSubmitted("completion_menu", undefined, "images")).toBe(
+      "Attached images are sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("bash_mode", undefined, "images")).toBe(
+      "Attached images are sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("screen_changed", undefined, "images")).toBe(
+      "Attached images are sitting in the terminal input, unsent — the terminal screen changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("process_changed", undefined, "images")).toBe(
+      "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unavailable", undefined, "images")).toBe(
+      "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unavailable", "delivery aborted.", "images")).toBe(
+      "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: delivery aborted. Submit or clear them in the terminal.",
+    );
+
+    // Both images and follow-up prompt text were pasted (failure occurred after follow-up text was written).
+    expect(formatWrittenNotSubmitted("completion_menu", undefined, "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("bash_mode", undefined, "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("mismatch", undefined, "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unrecognised", undefined, "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("screen_changed", undefined, "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("process_changed", undefined, "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear them in the terminal.",
+    );
+    expect(formatWrittenNotSubmitted("unavailable", "delivery aborted", "images_and_text")).toBe(
+      "Attached images and prompt text are sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: delivery aborted. Submit or clear them in the terminal.",
     );
   });
 });

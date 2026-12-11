@@ -193,6 +193,24 @@ describe("TmuxClient (mocked tmux runner)", () => {
     ]);
     expect(sent.find((args) => args[0] === "set-buffer")?.at(-1)).toBe("Fix tests\nthen run lint");
 
+    // 1c. Prompt containing Tab (\t) -> bracketed paste (never triggers raw Tab completion/mode switch via send-keys -l)
+    sent.length = 0;
+    await client.request("agent.prompt", { target: "tmux:%5", text: "col1\tcol2" });
+    expect(sent.filter((args) => args[0] !== "set-buffer")).toEqual([
+      ["paste-buffer", "-p", "-d", "-b", expect.stringMatching(/^p4h-/), "-t", "%5"],
+      ["send-keys", "-t", "%5", "Enter"],
+    ]);
+    expect(sent.find((args) => args[0] === "set-buffer")?.at(-1)).toBe("col1\tcol2");
+
+    // 1d. Prompt containing non-whitespace C0/DEL control chars -> rejected before writing anything
+    sent.length = 0;
+    for (const badText of ["abort\x03now", "esc\x1b[31m", "nul\x00byte", "del\x7f"]) {
+      await expect(client.request("agent.prompt", { target: "tmux:%5", text: badText })).rejects.toMatchObject({
+        code: "invalid_params",
+      });
+    }
+    expect(sent).toEqual([]);
+
     // 2. Working agent with allowWorking: true -> delivers steering text + Enter
     sent.length = 0;
     screen = "Thinking...\nWorking on tests\n";
@@ -426,6 +444,15 @@ describe("TmuxClient (mocked tmux runner)", () => {
     ).rejects.toThrow("paste failed");
     const errBufName = calls[3]?.[2];
     expect(calls[5]).toEqual(["delete-buffer", "-b", errBufName]);
+
+    // 4. Non-bracketed pane.send_text rejects non-whitespace C0/DEL control chars before writing
+    const beforeCtrlCalls = calls.length;
+    for (const badText of ["bad\x03ctrl", "bad\x1besc", "bad\x00nul", "bad\x7fdel"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "tmux:%2", text: badText }),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+    }
+    expect(calls.length).toBe(beforeCtrlCalls);
   });
 
   it("falls back to native ~/.claude/sessions/<fgPid>.json when tmux hook file is absent for Claude Code", async () => {

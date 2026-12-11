@@ -937,7 +937,11 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
         throw new Error(`unexpected call: ${method}`);
       }),
     });
-    expect(errRes.type).toBe("written_not_submitted");
+    expect(errRes).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: pane disappeared. Submit or clear them in the terminal.",
+    });
 
     // Leftover draft prefix before follow-up text MUST fail with written_not_submitted (Point 2).
     let readCount = 0;
@@ -966,7 +970,11 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
         throw new Error(`Enter must not be sent: ${method}`);
       }),
     });
-    expect(leftoverRes.type).toBe("written_not_submitted");
+    expect(leftoverRes).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Attached images and prompt text are sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear them in the terminal.",
+    });
 
     // Fallback to agent.prompt after images were already pasted must convert backend rejection into written_not_submitted.
     const fallbackRejectedRes = await claudeAdapter.submitPrompt(
@@ -984,10 +992,11 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
         }),
       },
     );
-    expect(fallbackRejectedRes.type).toBe("written_not_submitted");
-    if (fallbackRejectedRes.type === "written_not_submitted") {
-      expect(fallbackRejectedRes.message).toContain("agent hc:t1 is blocked");
-    }
+    expect(fallbackRejectedRes).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: agent hc:t1 is blocked. Submit or clear them in the terminal.",
+    });
   });
 
   it("runs tmux split post-paste verify on unstyled (NO_COLOR) recognised boxes to catch drafts while allowing placeholders", async () => {
@@ -1431,10 +1440,16 @@ describe("regression tests for review P1/P2 fixes", () => {
     }
   });
 
-  it("P1 #3: on tmux with hasPastedAttachments, returns written_not_submitted if post-image screen shows completion_menu or bash_mode", async () => {
-    for (const [screen, expectedFragment] of [
-      [CLAUDE_COMPLETION_SCREEN, "completion menu"],
-      [CLAUDE_BASH_SCREEN, "shell/bash mode"],
+  it("P1 #3: on tmux with hasPastedAttachments, returns written_not_submitted (images-only wording) if post-image screen shows completion_menu or bash_mode", async () => {
+    for (const [screen, expectedMessage] of [
+      [
+        CLAUDE_COMPLETION_SCREEN,
+        "Attached images are sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear them in the terminal.",
+      ],
+      [
+        CLAUDE_BASH_SCREEN,
+        "Attached images are sitting in the terminal input, unsent — the terminal switched to shell/bash mode after pasting. Submit or clear them in the terminal.",
+      ],
     ] as const) {
       const calls: string[] = [];
       const res = await claudeAdapter.submitPrompt(makeTarget(), "follow up", {
@@ -1447,8 +1462,7 @@ describe("regression tests for review P1/P2 fixes", () => {
           throw new Error(`must not write: ${method}`);
         }),
       });
-      expect(res.type).toBe("written_not_submitted");
-      if (res.type === "written_not_submitted") expect(res.message).toContain(expectedFragment);
+      expect(res).toEqual({ type: "written_not_submitted", message: expectedMessage });
       expect(calls).toEqual(["pane.read"]);
     }
   });
@@ -1621,16 +1635,16 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
     expect(calls).not.toContain("pane.send_text");
   });
 
-  it("returns written_not_submitted (never rejected) when the check fails after images were pasted", async () => {
+  it("returns written_not_submitted (never rejected) with images-only wording when the check fails after images were pasted", async () => {
     const cases: Array<[{ agent?: Partial<AgentInfo>; pid?: number }, string, string[]]> = [
       [
         { pid: 9999 },
-        "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+        "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
         ["pane.read", "agent.get", "pane.process_info"],
       ],
       [
         { agent: { agent_status: "blocked" } },
-        "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: Claude Code is waiting for approval in the terminal. Submit or clear it in the terminal.",
+        "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: Claude Code is waiting for approval in the terminal. Submit or clear them in the terminal.",
         ["pane.read", "agent.get"],
       ],
     ];
@@ -1806,22 +1820,22 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
         const cases: Array<[{ agent?: Partial<AgentInfo>; pid?: number }, string, string[]]> = [
           [
             { pid: 9999 },
-            "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+            "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
             [...prefix, "agent.get", "pane.process_info"],
           ],
           [
             { agent: { agent_status: "blocked" } },
-            "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: Claude Code is waiting for approval in the terminal. Submit or clear it in the terminal.",
+            "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: Claude Code is waiting for approval in the terminal. Submit or clear them in the terminal.",
             [...prefix, "agent.get"],
           ],
           [
             { agent: { launch_pending: true } },
-            "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: Claude Code is not ready for input yet. Submit or clear it in the terminal.",
+            "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: Claude Code is not ready for input yet. Submit or clear them in the terminal.",
             [...prefix, "agent.get"],
           ],
           [
             { agent: { agent: "codex" } },
-            "Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal.",
+            "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
             [...prefix, "agent.get"],
           ],
         ];
@@ -1875,7 +1889,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
             expect(result).toEqual({
               type: "written_not_submitted",
               message:
-                "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: delivery aborted. Submit or clear it in the terminal.",
+                "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: delivery aborted. Submit or clear them in the terminal.",
             });
           } else {
             expect(result).toEqual({
@@ -2084,7 +2098,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     expect(steerRes).toEqual({
       type: "written_not_submitted",
       message:
-        "Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: agent tmux:%1 is blocked. Submit or clear it in the terminal.",
+        "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: agent tmux:%1 is blocked. Submit or clear them in the terminal.",
     });
     expect(steerCalls).toEqual([
       { method: "agent.get", params: { target: "tmux:%1" } },
@@ -2260,5 +2274,217 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const badge = await run(badgeScreen);
     expect(badge.result).toEqual({ type: "accepted" });
     expect(badge.calls.filter((c) => c.method === "pane.guarded_send_keys")).toHaveLength(1);
+
+    // Mismatched badge line count (+58 instead of +59) MUST withhold Enter (`written_not_submitted`).
+    const wrongBadge = await run(claudeScreenWith("❯ [Pasted text #1 +58 lines]"));
+    expect(wrongBadge.result).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
+    });
+    expect(wrongBadge.calls.some((c) => c.method === "pane.guarded_send_keys")).toBe(false);
+  });
+
+  it("withholds Enter when a Codex paste badge char count mismatches the pasted prompt", async () => {
+    const promptText = "x".repeat(1234);
+    const wrongCodexBadge = [
+      "────────────────────────────────────────────────",
+      "› [Pasted Content 999 chars]",
+      "────────────────────────────────────────────────",
+      "  ? for shortcuts · 95% context left",
+    ].join("\n");
+    let readCount = 0;
+    const calls: string[] = [];
+
+    const result = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), promptText, {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        const occupant = occupantReply(method, { agent: { agent: "codex" } });
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CODEX_EMPTY_SCREEN : wrongCodexBadge },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
+    });
+    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+  });
+
+  it("uses bracketed paste for prompts containing Tab (\\t) on tmux and verifies expanded spaces cleanly", async () => {
+    const promptText = "col1\tcol2";
+    const postScreen = claudeScreenWith("❯ col1    col2");
+    let readCount = 0;
+    const sendTextCalls: Array<Record<string, unknown> | undefined> = [];
+
+    const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+          };
+        }
+        if (method === "pane.send_text") {
+          sendTextCalls.push(params);
+          return { type: "ok" };
+        }
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        throw new Error(`unexpected method: ${method}`);
+      }),
+    });
+
+    expect(result).toEqual({ type: "accepted" });
+    expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true }]);
+  });
+
+  it("rejects non-whitespace C0/DEL control characters before writing on all paths and uses images-only wording when images are already pasted", async () => {
+    for (const [paneId, delivery] of [
+      ["tmux:%1", undefined],
+      ["tmux:%1", "steer"],
+      ["hc:t1", undefined],
+      ["rex:p1", undefined],
+    ] as const) {
+      for (const [text, hex] of [
+        ["cancel\x03now", "0x03"],
+        ["esc\x1b[31mred", "0x1B"],
+        ["null\x00byte", "0x00"],
+        ["\x0c", "0x0C"],
+        ["del\x7f", "0x7F"],
+      ] as const) {
+        const calls: string[] = [];
+        const res = await claudeAdapter.submitPrompt(makeTarget({ paneId, terminalId: paneId }), text, {
+          ...(delivery ? { delivery } : {}),
+          signal: new AbortController().signal,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method) => {
+            calls.push(method);
+            throw new Error(`must not make RPC calls for control char input: ${method}`);
+          }),
+        });
+        expect(res).toEqual({
+          type: "rejected",
+          message: `Prompt contains a control character (${hex}), which cannot be safely sent to Claude Code; remove it or send it directly in the terminal.`,
+        });
+        expect(calls).toEqual([]);
+      }
+    }
+
+    // checkPromptInput rejects control chars before pasting any image attachment.
+    const preCalls: string[] = [];
+    const preRes = await claudeAdapter.checkPromptInput!(makeTarget(), "bad\x03caption", {
+      signal: new AbortController().signal,
+      request: mockBackendRequest(async (method) => {
+        preCalls.push(method);
+        throw new Error(`must not call ${method}`);
+      }),
+    });
+    expect(preRes).toEqual({
+      type: "rejected",
+      message:
+        "Prompt contains a control character (0x03), which cannot be safely sent to Claude Code; remove it or send it directly in the terminal.",
+    });
+    expect(preCalls).toEqual([]);
+
+    // If images were already pasted, a control-char follow-up writes nothing and reports images-only written_not_submitted.
+    for (const delivery of [undefined, "steer"] as const) {
+      const calls: string[] = [];
+      const res = await claudeAdapter.submitPrompt(makeTarget(), "bad\x1btext", {
+        ...(delivery ? { delivery } : {}),
+        signal: new AbortController().signal,
+        hasPastedAttachments: true,
+        expectedAttachmentPaths: ["/tmp/img.png"],
+        request: mockBackendRequest(async (method) => {
+          calls.push(method);
+          throw new Error(`must not write: ${method}`);
+        }),
+      });
+      expect(res).toEqual({
+        type: "written_not_submitted",
+        message:
+          "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: Prompt contains a control character (0x1B), which cannot be safely sent to Claude Code; remove it or send it directly in the terminal. Submit or clear them in the terminal.",
+      });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it("uses images-and-text wording when guarded Enter is rejected or uncertain after both images and follow-up text were pasted", async () => {
+    let readCount = 0;
+    const screenChangedRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: {
+              pane_id: "tmux:%1",
+              text: readCount === 1 ? claudeScreenWith("❯ [Image #1]") : claudeScreenWith("❯ [Image #1] describe image"),
+            },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") {
+          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "screen changed" };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(screenChangedRes).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Attached images and prompt text are sitting in the terminal input, unsent — the terminal screen changed before Enter could be sent. Submit or clear them in the terminal.",
+    });
+
+    let readCount2 = 0;
+    const uncertainRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
+      signal: new AbortController().signal,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount2 += 1;
+          return {
+            type: "pane_read",
+            read: {
+              pane_id: "tmux:%1",
+              text: readCount2 === 1 ? claudeScreenWith("❯ [Image #1]") : claudeScreenWith("❯ [Image #1] describe image"),
+            },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") throw new Error("socket closed");
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(uncertainRes).toEqual({
+      type: "uncertain",
+      message: "Images and prompt text were pasted but submitting Enter could not be confirmed: socket closed",
+    });
   });
 });
