@@ -114,6 +114,7 @@ vi.mock("../client/ui/styles.js", () => ({
   useStyles: () => new Proxy({}, { get: () => ({}) }),
 }));
 
+const BackendIcon = () => null;
 const Badge = () => null;
 const Banner = () => null;
 const Button = () => null;
@@ -122,13 +123,14 @@ const HostBadge = () => null;
 const HostIcon = () => null;
 const IconButton = () => null;
 const RowButton = () => null;
+const StatusIcon = () => null;
 const PaneRow = () => null;
 const WorkspaceSection = () => null;
 const PaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ Badge, Banner, Button, Chip, HostBadge, HostIcon, IconButton, RowButton }));
+vi.mock("../client/ui/primitives.js", () => ({ BackendIcon, Badge, Banner, Button, Chip, HostBadge, HostIcon, IconButton, RowButton, StatusIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ PaneSheet }));
@@ -367,8 +369,123 @@ describe("MuxOverviewScreen banners", () => {
       expect(chip.props?.shape).toBeUndefined();
       const icon = chip.props?.icon as ElementNode | undefined;
       if (icon && !chip.props?.selected) {
-        expect(icon.props?.color).toBe(theme.colors.foregroundMuted);
+        const expectedColor = icon.type === StatusIcon && icon.props?.filter === "working" ? "accent" : theme.colors.foregroundMuted;
+        expect(icon.props?.color).toBe(expectedColor);
       }
+    }
+  });
+
+  it("renders 12pt Status, Host, and Backend filter chip icons with semantic Status coloring and iconless All chips", async () => {
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      backends: {
+        herdrCore: { enabled: true, available: true, terminals: 3 },
+        rex: { enabled: true, available: true, sessions: 1 },
+        tmux: { enabled: true, available: true, sessions: 1 },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: [
+        ...workspaceWith([
+          piAgent("hc:t1", { status: "blocked" }),
+          piAgent("hc:t2", { status: "idle", finishedUnseen: true }),
+          piAgent("hc:homelab/t3", { status: "working" }),
+          piAgent("hc:t4", { status: "idle" }),
+          piAgent("hc:t5", { plain: true, kind: null, harness: null, provider: null, program: "zsh", isShell: true }),
+        ]),
+        {
+          workspaceId: "rex:ws:2",
+          number: 2,
+          label: "rex-ws",
+          focused: false,
+          cwd: "/repo-rex",
+          status: "idle",
+          backend: "rex" as const,
+          tabs: [{ tabId: "rex:tab:1", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("rex:r1", { status: "idle", backend: "rex" })] }],
+        },
+        {
+          workspaceId: "tmux:ws:3",
+          number: 3,
+          label: "tmux-ws",
+          focused: false,
+          cwd: "/repo-tmux",
+          status: "idle",
+          backend: "tmux" as const,
+          tabs: [{ tabId: "tmux:tab:1", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("tmux:%1", { status: "idle", backend: "tmux" })] }],
+        },
+      ],
+    };
+
+    const rowChips = (tree: unknown, label: "Status" | "Host" | "Backend") => {
+      const row = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === label)[0];
+      expect(row).toBeDefined();
+      return collectElements(row, (el) => el.type === Chip);
+    };
+
+    const initial = await renderOverview(data);
+
+    // Status row: All is iconless; all 5 statuses use 12pt StatusIcon with semantic unselected colors.
+    const statusChips = rowChips(initial, "Status");
+    expect(statusChips.map((c) => c.props?.label)).toEqual(["All", "Needs you", "Finished", "Working", "Idle", "Terminals"]);
+    expect(statusChips[0]!.props?.icon).toBeUndefined();
+    const expectedUnselectedStatus = [
+      ["Needs you", "blocked", "warning"],
+      ["Finished", "finished", "success"],
+      ["Working", "working", "accent"],
+      ["Idle", "idle", theme.colors.foregroundMuted],
+      ["Terminals", "terminals", theme.colors.foregroundMuted],
+    ] as const;
+    for (const [label, filter, color] of expectedUnselectedStatus) {
+      const chip = statusChips.find((c) => c.props?.label === label)!;
+      const icon = chip.props?.icon as ElementNode | undefined;
+      expect(icon?.type).toBe(StatusIcon);
+      expect(icon?.props).toEqual({ filter, color, size: 12 });
+    }
+
+    // Selecting each Status chip switches its icon color to accent while leaving All iconless.
+    for (const [label, filter] of expectedUnselectedStatus) {
+      const target = rowChips(initial, "Status").find((c) => c.props?.label === label)!;
+      (target.props!.onPress as () => void)();
+      const next = await renderOverview(data);
+      const selectedChip = rowChips(next, "Status").find((c) => c.props?.label === label)!;
+      expect(selectedChip.props?.selected).toBe(true);
+      expect((selectedChip.props?.icon as ElementNode | undefined)?.props).toEqual({ filter, color: "accent", size: 12 });
+    }
+    // Reset status filter back to All.
+    (rowChips(initial, "Status")[0]!.props!.onPress as () => void)();
+    const afterReset = await renderOverview(data);
+
+    // Host row: All is iconless; local and remote keep untouched 12pt HostIcon.
+    const hostChips = rowChips(afterReset, "Host");
+    expect(hostChips[0]!.props?.label).toBe("All");
+    expect(hostChips[0]!.props?.icon).toBeUndefined();
+    expect((hostChips[1]!.props?.icon as ElementNode | undefined)?.type).toBe(HostIcon);
+    expect((hostChips[1]!.props?.icon as ElementNode | undefined)?.props).toEqual({ remote: false, color: theme.colors.foregroundMuted, size: 12 });
+    expect((hostChips[2]!.props?.icon as ElementNode | undefined)?.type).toBe(HostIcon);
+    expect((hostChips[2]!.props?.icon as ElementNode | undefined)?.props).toEqual({ remote: true, color: theme.colors.foregroundMuted, size: 12 });
+
+    // Backend row: All is iconless; all 3 backends use 12pt BackendIcon (muted unselected, accent selected).
+    const backendChips = rowChips(afterReset, "Backend");
+    expect(backendChips.map((c) => c.props?.label)).toEqual(["All", "herdr-core", "Rex", "tmux"]);
+    expect(backendChips[0]!.props?.icon).toBeUndefined();
+    const expectedBackends = [
+      ["herdr-core", "herdr-core"],
+      ["Rex", "rex"],
+      ["tmux", "tmux"],
+    ] as const;
+    for (const [label, backend] of expectedBackends) {
+      const chip = backendChips.find((c) => c.props?.label === label)!;
+      const icon = chip.props?.icon as ElementNode | undefined;
+      expect(icon?.type).toBe(BackendIcon);
+      expect(icon?.props).toEqual({ backend, color: theme.colors.foregroundMuted, size: 12 });
+    }
+    for (const [label, backend] of expectedBackends) {
+      const chip = rowChips(afterReset, "Backend").find((c) => c.props?.label === label)!;
+      (chip.props!.onPress as () => void)();
+      const next = await renderOverview(data);
+      const selectedChip = rowChips(next, "Backend").find((c) => c.props?.label === label)!;
+      expect(selectedChip.props?.selected).toBe(true);
+      expect((selectedChip.props?.icon as ElementNode | undefined)?.props).toEqual({ backend, color: "accent", size: 12 });
     }
   });
 

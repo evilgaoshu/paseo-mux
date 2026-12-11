@@ -1,3 +1,4 @@
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThemeColors } from "../client/ui/theme-colors.js";
 
@@ -65,9 +66,12 @@ async function loadStyles() {
 async function loadPrimitives() {
   const primitivesPath = "../client/ui/primitives.js";
   return (await import(primitivesPath)) as {
+    BackendIcon: (props: Record<string, unknown>) => ElementNode;
     Badge: (props: Record<string, unknown>) => ElementNode;
     Chip: (props: Record<string, unknown>) => ElementNode;
+    HostIcon: (props: Record<string, unknown>) => ElementNode;
     IconButton: (props: Record<string, unknown>) => ElementNode;
+    StatusIcon: (props: Record<string, unknown>) => ElementNode;
   };
 }
 
@@ -227,5 +231,46 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     // Hidden-terminal footnote button meets 44pt minimum touch height.
     expect(compactStyles.footnoteButton).toMatchObject({ minHeight: HIT, justifyContent: "center" });
     expect(wideStyles.footnoteButton).toMatchObject({ minHeight: HIT, justifyContent: "center" });
+  });
+
+  it("renders StatusIcon with 12pt Lucide icons and BackendIcon with valid 12pt Paseo inline SVGs", async () => {
+    const { BackendIcon, HostIcon, StatusIcon } = await loadPrimitives();
+
+    expect(HostIcon({ remote: false, color: "#aaa" })).toMatchObject({
+      type: "Icon",
+      props: { name: "Laptop", size: 12, color: "#aaa" },
+    });
+    expect(HostIcon({ remote: true, color: "#09f" })).toMatchObject({
+      type: "Icon",
+      props: { name: "Server", size: 12, color: "#09f" },
+    });
+
+    const statusCases = [
+      ["blocked", "CircleAlert", "#c09664"],
+      ["finished", "CircleCheck", "#6cb17b"],
+      ["working", "Play", "#20744A"],
+      ["idle", "Circle", "#A1A5A4"],
+      ["terminals", "Terminal", "#A1A5A4"],
+    ] as const;
+    for (const [filter, name, color] of statusCases) {
+      const el = StatusIcon({ filter, color });
+      expect(el.type).toBe("Icon");
+      expect(el.props).toEqual({ name, size: 12, color });
+    }
+
+    const seenSvgs = new Set<string>();
+    for (const backend of ["herdr-core", "rex", "tmux"] as const) {
+      const el = BackendIcon({ backend, color: "#A1A5A4" });
+      expect(el.type).toBe("Icon");
+      expect(el.props?.size).toBe(12);
+      expect(el.props?.color).toBe("#A1A5A4");
+      expect(el.props?.name).toBeUndefined();
+      const icon = el.props?.icon as { svg: string } | undefined;
+      expect(typeof icon?.svg).toBe("string");
+      expect(findSvgIconProblem(icon!.svg)).toBeNull();
+      expect(icon!.svg).toContain('fill="currentColor"');
+      seenSvgs.add(icon!.svg);
+    }
+    expect(seenSvgs.size).toBe(3);
   });
 });
