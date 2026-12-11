@@ -56,6 +56,7 @@ Real-backend smoke tests and golden fixture maintenance (from `plugin/`):
 ```bash
 npm run test:tmux-smoke                                # real tmux integration smoke
 npm run test:herdr-core-smoke                          # real herdr-core integration smoke (skips if herdr-core not on PATH)
+npm run test:e2e:daemon                                # isolated paseo daemon + real tmux end-to-end gate (skips if paseo/tmux not on PATH)
 node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures on a host with Rex
 node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real agent TUI fixtures in isolated tmux
 ```
