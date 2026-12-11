@@ -12,6 +12,27 @@ import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import type { ApprovalContext, ConfigTarget, Decision, PaneObservation } from "../server/harness/types.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { stripAnsi } from "../server/backend/shell-quote.js";
+import {
+  createDeterministicTuiReplayDriver,
+  loadRecordedTuiSequence,
+  loadStaticTuiFixture,
+  sequenceToReplayScript,
+} from "./support/tui-replay.js";
+
+const CLAUDE_APPROVAL_BASH = loadStaticTuiFixture("claude", "approval-bash").screen;
+const CLAUDE_APPROVAL_WRITE = loadStaticTuiFixture("claude", "approval-write").screen;
+const CLAUDE_IDLE = loadStaticTuiFixture("claude", "idle").screen;
+const CODEX_APPROVAL_COMMAND = loadStaticTuiFixture("codex", "approval-command").screen;
+const CODEX_TRUST_PROMPT = loadStaticTuiFixture("codex", "trust-prompt").screen;
+const PI_TRUST_PROMPT = loadStaticTuiFixture("pi", "trust-prompt").screen;
+const AGY_TRUST_PROMPT = loadStaticTuiFixture("agy", "trust-prompt").screen;
+const AGY_IDLE_PLAIN = stripAnsi(loadStaticTuiFixture("agy", "idle-ansi").screen);
+const CLAUDE_TRUST_ALLOW_SEQ = loadRecordedTuiSequence("claude", "trust-prompt-allow");
+const CLAUDE_TRUST_DENY_SEQ = loadRecordedTuiSequence("claude", "trust-prompt-deny");
+const CODEX_TRUST_ALLOW_SEQ = loadRecordedTuiSequence("codex", "trust-prompt-allow");
+const PI_TRUST_ALLOW_SEQ = loadRecordedTuiSequence("pi", "trust-prompt-allow");
+const AGY_TRUST_NAV_DENY_SEQ = loadRecordedTuiSequence("agy", "trust-prompt-nav-deny");
 
 function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
   return {
@@ -50,126 +71,89 @@ describe("createTuiApprovalSupport", () => {
   });
 
   it("reads visible blocked dialog, re-verifies live blocked + PID before Allow (enter) / Deny (esc), and blocks stale clicks", async () => {
-    const sentKeys: Array<{ pane_id: string; keys: string[] }> = [];
-    let liveStatus: AgentStatus = "blocked";
-    let livePid = 537866;
-    let screenText = [
-      "────────────────────────────",
-      "Bash command",
-      "  git status",
-      "Do you want to proceed?",
-      "❯ 1. Yes",
-      "  2. No",
-      "Esc to cancel · Enter to confirm",
-    ].join("\n");
+    const driver = createDeterministicTuiReplayDriver(
+      {
+        agent: "claude",
+        label: "Claude Code",
+        steps: [{ label: "initial", screen: CLAUDE_APPROVAL_BASH, status: "blocked" }],
+      },
+      { pid: 537866, terminalId: "hc:t6", paneId: "hc:t6" },
+    );
 
-    const request = vi.fn(async (method: string, params: Record<string, unknown> = {}) => {
-      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t6", text: screenText } };
-      if (method === "agent.get") return { type: "agent_info", agent: makeAgent({ agent_status: liveStatus }) };
-      if (method === "pane.process_info") {
-        return {
-          type: "pane_process_info",
-          process_info: { pane_id: "hc:t6", foreground_process_group_id: livePid, tty: "/dev/pts/5", foreground_processes: [{ pid: livePid, name: "claude" }] },
-        };
-      }
-      if (method === "pane.guarded_send_keys") {
-        if (typeof params.expected_pid === "number" && params.expected_pid !== livePid) {
-          return { type: "rejected", mode: "best-effort", code: "process_changed", message: "PID changed" };
-        }
-        if (params.expected_screen_hash !== hashGuardedScreen(screenText)) {
-          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
-        }
-        sentKeys.push({ pane_id: String(params.pane_id), keys: params.keys as string[] });
-        return { type: "ok", mode: "best-effort" };
-      }
-      return {};
-    });
-
-    const controller = new AbortController();
-    const pane: PaneObservation = {
-      terminalId: "hc:t6",
-      paneId: () => "hc:t6",
-      request: mockBackendRequest(request),
-      signal: controller.signal,
-    };
-    const target: ConfigTarget = {
-      pid: 537866,
-      ref: { kind: "id", value: "s-1" },
-      instanceId: "537866@1234",
-    };
-    const ctx = (): ApprovalContext => ({ pane, status: liveStatus });
-    const support = createTuiApprovalSupport({ label: "Claude Code" });
-
-    // 1. Blocked screen -> returns PendingApproval with parsed title & preview
-    const snap1 = await support.snapshotApprovals!(target, null, controller.signal, ctx());
-    expect(snap1).not.toBe("unsupported");
-    if (snap1 === "unsupported") return;
+    // 1. Blocked screen (real captured Claude Bash approval) -> returns PendingApproval with parsed title & detail
+    const snap1 = await driver.snap(null);
     expect(snap1.pending).toHaveLength(1);
     const pending1 = snap1.pending[0]!;
     expect(pending1).toMatchObject({
       kind: "tool",
       toolName: "Claude Code",
       title: "Claude Code: Do you want to proceed?",
+      detail: { type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" },
     });
     expect(pending1.kind).toBe("tool");
-    if (pending1.kind === "tool") expect(pending1.reason).toContain("git status");
+    if (pending1.kind === "tool") expect(pending1.reason).toContain("touch PASEO_TUI_FIXTURE.txt");
 
     // 2. Allow -> verifies live blocked + PID match, sends ["enter"]
-    const allowRes = await support.resolveApproval!(target, pending1.id, { type: "allow" }, controller.signal, ctx());
+    const allowRes = await driver.resolve(pending1.id, "allow");
     expect(allowRes).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { id: pending1.id, outcome: "approved", source: "paseo" } });
-    expect(sentKeys).toEqual([{ pane_id: "hc:t6", keys: ["enter"] }]);
+    expect(driver.sentKeys).toEqual([["enter"]]);
 
     // 3. Immediate poll before TUI redraws does NOT re-emit the exact same already-resolved dialog
-    const snapGrace = await support.snapshotApprovals!(target, 1, controller.signal, ctx());
-    expect(snapGrace !== "unsupported" && snapGrace.pending).toEqual([]);
+    const snapGrace = await driver.snap(1);
+    expect(snapGrace.pending).toEqual([]);
 
-    // 4. New sequential permission dialog -> fresh pending id -> Deny sends ["esc"]
-    screenText = "Allow command?\n  npm test\n❯ 1. Yes\n  2. No";
-    const snap2 = await support.snapshotApprovals!(target, 1, controller.signal, ctx());
-    expect(snap2 !== "unsupported" && snap2.pending).toHaveLength(1);
-    const pending2 = snap2 !== "unsupported" ? snap2.pending[0]! : null;
-    expect(pending2!.id).not.toBe(pending1.id);
-    const denyRes = await support.resolveApproval!(target, pending2!.id, { type: "deny" }, controller.signal, ctx());
-    expect(denyRes).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { id: pending2!.id, outcome: "denied", source: "paseo" } });
-    expect(sentKeys).toEqual([
-      { pane_id: "hc:t6", keys: ["enter"] },
-      { pane_id: "hc:t6", keys: ["esc"] },
-    ]);
+    // 4. New sequential permission dialog (real captured Claude Write approval) -> fresh pending id -> Deny sends ["esc"]
+    driver.setScreen(CLAUDE_APPROVAL_WRITE);
+    const snap2 = await driver.snap(1);
+    expect(snap2.pending).toHaveLength(1);
+    const pending2 = snap2.pending[0]!;
+    expect(pending2.id).not.toBe(pending1.id);
+    const denyRes = await driver.resolve(pending2.id, "deny");
+    expect(denyRes).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { id: pending2.id, outcome: "denied", source: "paseo" } });
+    expect(driver.sentKeys).toEqual([["enter"], ["esc"]]);
 
     // 5. Stale click when pane already transitioned to idle -> returns already_resolved, sends ZERO keys
-    screenText = "Do you want to proceed?\n  rm -rf /tmp/x";
-    const snap3 = await support.snapshotApprovals!(target, 2, controller.signal, ctx());
-    const pending3 = snap3 !== "unsupported" ? snap3.pending[0]! : null;
+    driver.setScreen(CLAUDE_APPROVAL_BASH.replace("touch PASEO_TUI_FIXTURE.txt", "rm -rf /tmp/x"));
+    const snap3 = await driver.snap(2);
+    const pending3 = snap3.pending[0]!;
     expect(pending3).not.toBeNull();
-    liveStatus = "idle";
-    const staleRes = await support.resolveApproval!(target, pending3!.id, { type: "allow" }, controller.signal, { pane, status: "blocked" });
+    driver.setStatus("idle");
+    const staleRes = await driver.support.resolveApproval!(
+      driver.target,
+      pending3.id,
+      { type: "allow" },
+      driver.signal,
+      { pane: driver.pane, status: "blocked" },
+    );
     expect(staleRes).toMatchObject({ type: "rejected", code: "already_resolved" });
-    expect(sentKeys).toHaveLength(2);
+    expect(driver.sentKeys).toHaveLength(2);
 
     // 6. PID mismatch -> returns identity_mismatch, sends ZERO keys
-    liveStatus = "blocked";
-    screenText = "Do you want to proceed?\n  echo hi";
-    const snap4 = await support.snapshotApprovals!(target, 2, controller.signal, ctx());
-    const pending4 = snap4 !== "unsupported" ? snap4.pending[0]! : null;
-    livePid = 999999;
-    const pidRes = await support.resolveApproval!(target, pending4!.id, { type: "allow" }, controller.signal, ctx());
+    driver.setStatus("blocked");
+    driver.setScreen(CLAUDE_APPROVAL_BASH.replace("touch PASEO_TUI_FIXTURE.txt", "echo hi"));
+    const snap4 = await driver.snap(2);
+    const pending4 = snap4.pending[0]!;
+    driver.setPid(999999);
+    const pidRes = await driver.resolve(pending4.id, "allow");
     expect(pidRes).toMatchObject({ type: "rejected", code: "identity_mismatch" });
-    expect(sentKeys).toHaveLength(2);
+    expect(driver.sentKeys).toHaveLength(2);
   });
 
-  it("keeps pending.id stable across redraws (loading frame -> trust dialog -> status bar / spinner changes) so zero bogus 'Decided in the terminal' cards are emitted", async () => {
+  it("keeps pending.id stable across redraws (loading frame -> real trust dialog -> async status bar / spinner changes) so zero bogus 'Decided in the terminal' cards are emitted", async () => {
+    const agyInitial = AGY_TRUST_NAV_DENY_SEQ.steps[0]!.screen;
+    const agyWithFooter = AGY_TRUST_NAV_DENY_SEQ.steps[2]!.screen;
     const frames = [
       // Frame 1: initial draw before prompt text finishes rendering (fallback title)
-      "Accessing workspace:\n/home/alice",
-      // Frame 2: trust prompt appears
-      "Accessing workspace:\n/home/alice\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit",
-      // Frame 3: footer / model status bar renders on next tick
-      "Accessing workspace:\n/home/alice\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm\n  auto · Gemini 4 Neon · high",
-      // Frame 4: minor spinner / padding change
-      "Accessing workspace:\n/home/alice\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm\n  ⠋ auto · Gemini 4 Neon · high",
+      "Accessing workspace:\n/tmp/pmx-workspace",
+      // Frame 2: real captured trust prompt before async model footer paints
+      agyInitial,
+      // Frame 3: real captured trust prompt after async model status footer renders
+      agyWithFooter,
+      // Frame 4: minor spinner / padding redraw on the status footer
+      agyWithFooter.replace("Gemini 4 Neon · high", "⠋ auto · Gemini 4 Neon · high"),
     ];
     let frameIndex = 0;
-    const support = createTuiApprovalSupport({ label: "Antigravity" });
+    const support = createTuiApprovalSupport({ label: "Antigravity", harness: "agy" });
     const controller = new AbortController();
     const pane: PaneObservation = {
       terminalId: "hc:t11",
@@ -201,6 +185,213 @@ describe("createTuiApprovalSupport", () => {
     }
     expect(new Set(ids).size).toBe(1);
     expect(lastTitle).toBe("Antigravity: Do you trust the contents of this project?");
+  });
+
+  describe("interactive PTY replay scenarios (recorded fixtures)", () => {
+    it("strips historical terminal logs, raw option rows, and TUI footers from real Claude and Codex approval cards (PR #172)", async () => {
+      // Real Claude Bash approval fixture includes startup banner, prior user prompt, and tool summary above the divider.
+      const claudeDriver = createDeterministicTuiReplayDriver({
+        agent: "claude",
+        label: "Claude Code",
+        steps: [{ label: "approval-bash", screen: CLAUDE_APPROVAL_BASH, status: "blocked" }],
+      });
+      const claudeSnap = await claudeDriver.snap();
+      expect(claudeSnap.pending).toHaveLength(1);
+      const claudeCard = claudeSnap.pending[0]!;
+      expect(claudeCard.kind).toBe("tool");
+      if (claudeCard.kind === "tool") {
+        expect(claudeCard.title).toBe("Claude Code: Do you want to proceed?");
+        expect(claudeCard.detail).toEqual({ type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" });
+        for (const leaked of [
+          "Claude Code v2.1.341",
+          "Haiku 5.5",
+          "Use the Bash tool to run",
+          "Creating empty file PASEO_TUI_FIXTURE.txt",
+          "❯ 1. Yes",
+          "tab to amend",
+        ]) {
+          expect(claudeCard.reason, `Claude card leaked "${leaked}"`).not.toContain(leaked);
+        }
+      }
+
+      // Real Claude Write approval fixture also stops at the divider above `Create file`, excluding prior banner & footer.
+      const claudeWriteDriver = createDeterministicTuiReplayDriver({
+        agent: "claude",
+        label: "Claude Code",
+        steps: [{ label: "approval-write", screen: CLAUDE_APPROVAL_WRITE, status: "blocked" }],
+      });
+      const claudeWriteSnap = await claudeWriteDriver.snap();
+      expect(claudeWriteSnap.pending).toHaveLength(1);
+      const claudeWriteCard = claudeWriteSnap.pending[0]!;
+      expect(claudeWriteCard.kind).toBe("tool");
+      if (claudeWriteCard.kind === "tool") {
+        expect(claudeWriteCard.title).toBe("Claude Code: Do you want to create fixture.txt?");
+        expect(claudeWriteCard.detail).toEqual({ type: "plain_text", label: "Create file", text: "fixture.txt\n1 hi" });
+        for (const leaked of ["Claude Code v2.1.341", "Haiku 5.5", "❯ 1. Yes", "tab to amend"]) {
+          expect(claudeWriteCard.reason, `Claude Write card leaked "${leaked}"`).not.toContain(leaked);
+        }
+      }
+
+      // Real Codex command approval fixture stops at the release-notes box border and strips raw options & footer noise.
+      const codexDriver = createDeterministicTuiReplayDriver({
+        agent: "codex",
+        label: "Codex",
+        steps: [{ label: "approval-command", screen: CODEX_APPROVAL_COMMAND, status: "blocked" }],
+      });
+      const codexSnap = await codexDriver.snap();
+      expect(codexSnap.pending).toHaveLength(1);
+      const codexCard = codexSnap.pending[0]!;
+      expect(codexCard.kind).toBe("tool");
+      if (codexCard.kind === "tool") {
+        expect(codexCard.detail).toEqual({ type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" });
+        for (const leaked of ["See full release notes", "› 1. Yes, proceed (y)", "Press enter to confirm"]) {
+          expect(codexCard.reason, `Codex card leaked "${leaked}"`).not.toContain(leaked);
+        }
+      }
+    });
+
+    it("advances past real Claude, Codex, Pi, and Antigravity workspace-trust prompts with verified two-step navigation and 150ms redraw windows (PR #181)", async () => {
+      // 1. Real recorded Claude trust-prompt-allow sequence with 150ms redraw delay on Down AND 150ms on Enter.
+      const claudeDriver = createDeterministicTuiReplayDriver(
+        sequenceToReplayScript(CLAUDE_TRUST_ALLOW_SEQ, {
+          1: { redrawDelayMs: 150 },
+          2: { redrawDelayMs: 150, statusDelayMs: 150 },
+        }),
+      );
+      const claudeSnap = await claudeDriver.snap();
+      expect(claudeSnap.pending).toHaveLength(1);
+      const claudeRes = await claudeDriver.resolve(claudeSnap.pending[0]!.id, "allow");
+      expect(claudeRes).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(claudeDriver.sentKeys).toEqual([["down"], ["enter"]]);
+      // Still within the 150ms post-Enter redraw window: advance 150ms to reach the real idle screen.
+      claudeDriver.advanceMs(150);
+      expect(claudeDriver.stepIndex).toBe(2);
+      expect(claudeDriver.currentScreen).toBe(CLAUDE_TRUST_ALLOW_SEQ.steps[2]!.screen);
+      // Advance through the remaining statusDelayMs to leave blocked cleanly.
+      claudeDriver.advanceMs(150);
+      expect(claudeDriver.currentStatus).toBe("idle");
+
+      // 2. Fail-closed: if the terminal drops Down on real Claude trust-prompt, Allow MUST NOT press Enter.
+      const claudeDropped = createDeterministicTuiReplayDriver(
+        sequenceToReplayScript(CLAUDE_TRUST_ALLOW_SEQ, {
+          1: { dropKeyCount: 1 },
+        }),
+      );
+      const droppedSnap = await claudeDropped.snap();
+      expect(await claudeDropped.resolve(droppedSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(claudeDropped.sentKeys).toEqual([["down"]]);
+      expect(claudeDropped.stepIndex).toBe(0);
+
+      // 3. Real Antigravity recorded frames starting on `> No, exit` -> Up (`> Yes, I trust this folder`) -> Enter (real idle).
+      const agyDriver = createDeterministicTuiReplayDriver({
+        agent: "agy",
+        label: "Antigravity",
+        steps: [
+          { label: "cursor-on-no", screen: AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen, status: "blocked" },
+          {
+            label: "after-up",
+            expectKeys: ["up"],
+            redrawDelayMs: 150,
+            screen: AGY_TRUST_NAV_DENY_SEQ.steps[2]!.screen,
+            status: "blocked",
+          },
+          {
+            label: "after-enter",
+            expectKeys: ["enter"],
+            redrawDelayMs: 150,
+            screen: AGY_IDLE_PLAIN,
+            status: "idle",
+          },
+        ],
+      });
+      const agySnap = await agyDriver.snap();
+      expect(agySnap.pending).toHaveLength(1);
+      expect(await agyDriver.resolve(agySnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(agyDriver.sentKeys).toEqual([["up"], ["enter"]]);
+      agyDriver.advanceMs(150);
+      expect(agyDriver.stepIndex).toBe(2);
+      expect(agyDriver.currentStatus).toBe("idle");
+
+      // 4. Real recorded Codex and Pi trust-prompt-allow sequences advance cleanly on single Enter.
+      for (const [seq, expectedLabel] of [
+        [CODEX_TRUST_ALLOW_SEQ, "Trust and continue"],
+        [PI_TRUST_ALLOW_SEQ, "Trust"],
+      ] as const) {
+        const driver = createDeterministicTuiReplayDriver(sequenceToReplayScript(seq, { 1: { redrawDelayMs: 150 } }));
+        const snap = await driver.snap();
+        expect(snap.pending, seq.meta.agent).toHaveLength(1);
+        expect(await driver.resolve(snap.pending[0]!.id, "allow"), seq.meta.agent).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "approved", optionLabel: expectedLabel, optionScope: "persistent" },
+        });
+        expect(driver.sentKeys, seq.meta.agent).toEqual([["enter"]]);
+        driver.advanceMs(150);
+        expect(driver.stepIndex, seq.meta.agent).toBe(1);
+        expect(driver.currentStatus, seq.meta.agent).toBe("idle");
+      }
+    });
+
+    it("emits ZERO duplicate or fallback approval popups during a 150ms post-approval redraw window (PR #172)", async () => {
+      const driver = createDeterministicTuiReplayDriver({
+        agent: "claude",
+        label: "Claude Code",
+        steps: [
+          { label: "approval-bash", screen: CLAUDE_APPROVAL_BASH, status: "blocked" },
+          {
+            label: "after-enter",
+            expectKeys: ["enter"],
+            redrawDelayMs: 150,
+            transientScreens: [
+              "Running touch PASEO_TUI_FIXTURE.txt…\n⠋ working",
+              "  ⎿  (No output)",
+            ],
+            screen: CLAUDE_IDLE,
+            status: "idle",
+            statusDelayMs: 150,
+          },
+        ],
+      });
+
+      const initial = await driver.snap();
+      expect(initial.pending).toHaveLength(1);
+      const cardId = initial.pending[0]!.id;
+
+      expect(await driver.resolve(cardId, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { id: cardId, outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+
+      // Poll repeatedly across the 150ms redraw window + 150ms status lag while backend status is still "blocked".
+      for (const stepMs of [0, 50, 50, 50, 75, 75]) {
+        if (stepMs > 0) driver.advanceMs(stepMs);
+        const poll = await driver.snap(1);
+        expect(poll.pending, `duplicate popup at t=${driver.nowMs}ms`).toEqual([]);
+      }
+      expect(driver.currentStatus).toBe("idle");
+      expect(driver.currentScreen).toBe(CLAUDE_IDLE);
+    });
+
+    it("replays recorded Deny (Esc) sequence on Claude trust-prompt without pressing Enter", async () => {
+      const driver = createDeterministicTuiReplayDriver(sequenceToReplayScript(CLAUDE_TRUST_DENY_SEQ));
+      const snap = await driver.snap();
+      expect(snap.pending).toHaveLength(1);
+      expect(await driver.resolve(snap.pending[0]!.id, "deny")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied", optionLabel: "No, exit", optionScope: "deny" },
+      });
+      expect(driver.sentKeys).toEqual([["esc"]]);
+      expect(driver.stepIndex).toBe(1);
+      expect(driver.currentScreen).toContain("didn't start because this folder isn't");
+    });
   });
 
   describe("review regressions", () => {
@@ -424,15 +615,7 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("still permits Allow on Antigravity bare '>' unnumbered options when uniquely highlighted", async () => {
-      const screen = [
-        "Accessing workspace:",
-        "/home/alice",
-        "Do you trust the contents of this project?",
-        "> Yes, I trust this folder",
-        "  No, exit",
-        "  ↑/↓ Navigate · enter Confirm",
-      ].join("\n");
-      const h = harness(screen, { label: "Antigravity", harness: "agy" });
+      const h = harness(AGY_TRUST_PROMPT, { label: "Antigravity", harness: "agy" });
       const [card] = await h.snap();
       expect(await h.resolve(card!.id, "allow")).toMatchObject({
         type: "resolved",
@@ -461,36 +644,18 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("populates structured PendingApproval.options on snapshot for Claude, Codex, and Antigravity", async () => {
-      const claude = harness(
-        dialog("npm test", [
-          "❯ 1. Yes",
-          "  2. Yes, allow all edits during this session (shift+tab)",
-          "  3. Yes, and don't ask again for npm",
-          "  4. No",
-        ]),
-        { label: "Claude Code", harness: "claude" },
-      );
+      const claude = harness(CLAUDE_APPROVAL_WRITE, { label: "Claude Code", harness: "claude" });
       const [claudeCard] = await claude.snap();
       expect(claudeCard?.kind).toBe("tool");
       if (claudeCard?.kind === "tool") {
         expect(claudeCard.options?.map((o) => [o.index, o.scope, o.highlighted, o.readOnly])).toEqual([
           [1, "once", true, false],
           [2, "session", false, true],
-          [3, "persistent", false, true],
-          [4, "deny", false, false],
+          [3, "deny", false, false],
         ]);
       }
 
-      const codex = harness(
-        [
-          "Would you like to run the following command?",
-          "  $ cargo test",
-          "› 1. Yes, proceed (y)",
-          "  2. Yes, and don't ask again for `cargo test`",
-          "  3. No, and tell Codex what to do differently (esc)",
-        ].join("\n"),
-        { label: "Codex", harness: "codex" },
-      );
+      const codex = harness(CODEX_APPROVAL_COMMAND, { label: "Codex", harness: "codex" });
       const [codexCard] = await codex.snap();
       expect(codexCard?.kind).toBe("tool");
       if (codexCard?.kind === "tool") {
@@ -501,15 +666,7 @@ describe("createTuiApprovalSupport", () => {
         ]);
       }
 
-      const agy = harness(
-        [
-          "Do you trust the contents of this project?",
-          "> Yes, I trust this folder",
-          "  No, exit",
-          "  ↑/↓ Navigate · enter Confirm",
-        ].join("\n"),
-        { label: "Antigravity", harness: "agy" },
-      );
+      const agy = harness(AGY_TRUST_PROMPT, { label: "Antigravity", harness: "agy" });
       const [agyCard] = await agy.snap();
       expect(agyCard?.kind).toBe("tool");
       if (agyCard?.kind === "tool") {
@@ -555,19 +712,12 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("confirms the workspace-trust answer only on a workspace-trust dialog, and records it as persistent", async () => {
-      const trustScreen = [
-        "Accessing workspace:",
-        "/home/alice/project",
-        "Do you trust the files in this folder?",
-        "❯ 1. Yes, I trust this folder",
-        "  2. No, exit",
-      ].join("\n");
-      const h = harness(trustScreen, { label: "Claude Code", harness: "claude" });
+      const h = harness(CODEX_TRUST_PROMPT, { label: "Codex", harness: "codex" });
       const [card] = await h.snap();
       expect(card?.kind === "tool" && card.options?.[0]).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false });
       expect(await h.resolve(card!.id, "allow")).toMatchObject({
         type: "resolved",
-        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+        outcome: { outcome: "approved", optionLabel: "Trust and continue", optionScope: "persistent" },
       });
       expect(h.sentKeys).toEqual([["enter"]]);
 
@@ -584,18 +734,8 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("navigates and verifies workspace-trust selection when cursor starts on Deny, and fails closed on non-trust or unexpected cursor movement", async () => {
-      const claudeTrustNoFirst = [
-        "Accessing workspace:",
-        "/home/alice/project",
-        "Quick safety check: Is this a project you created or one you trust?",
-        "❯ No, exit",
-        "  Yes, I trust this folder",
-        "Enter to confirm · Esc to cancel",
-      ].join("\n");
-      const claudeTrustYesHighlighted = claudeTrustNoFirst.replace(
-        "❯ No, exit\n  Yes, I trust this folder",
-        "  No, exit\n❯ Yes, I trust this folder",
-      );
+      const claudeTrustNoFirst = CLAUDE_TRUST_ALLOW_SEQ.steps[0]!.screen;
+      const claudeTrustYesHighlighted = CLAUDE_TRUST_ALLOW_SEQ.steps[1]!.screen;
 
       // Delayed redraw after Down: first post-nav read still shows No, exit; second shows Yes, I trust this folder.
       let postNavReads = 0;
@@ -619,24 +759,15 @@ describe("createTuiApprovalSupport", () => {
       });
       expect(delayed.sentKeys).toEqual([["down"], ["enter"]]);
 
-      // Upward navigation when Yes is above No, exit (e.g. Antigravity with cursor on No, exit).
-      const agyTrustNoHighlighted = [
-        "Accessing workspace:",
-        "/home/alice/project",
-        "Do you trust the contents of this project?",
-        "  Yes, I trust this folder",
-        "> No, exit",
-        "  ↑/↓ Navigate · enter Confirm",
-      ].join("\n");
+      // Upward navigation when Yes is above No, exit (real captured Antigravity frames).
+      const agyTrustNoHighlighted = AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen;
+      const agyTrustYesHighlighted = AGY_TRUST_NAV_DENY_SEQ.steps[2]!.screen;
       const agyMovedUp = harness(agyTrustNoHighlighted, {
         label: "Antigravity",
         harness: "agy",
         onKeys: (keys, state) => {
           if (keys[0] === "up") {
-            state.screen = agyTrustNoHighlighted.replace(
-              "  Yes, I trust this folder\n> No, exit",
-              "> Yes, I trust this folder\n  No, exit",
-            );
+            state.screen = agyTrustYesHighlighted;
           }
         },
       });
@@ -652,7 +783,7 @@ describe("createTuiApprovalSupport", () => {
         label: "Claude Code",
         harness: "claude",
         onKeys: (keys, state) => {
-          if (keys[0] === "down") state.screen = dialog("rm -rf /tmp/demo", ["❯ 1. Yes", "  2. No"]);
+          if (keys[0] === "down") state.screen = CLAUDE_APPROVAL_BASH;
         },
       });
       const [swappedCard] = await swapped.snap();
@@ -662,25 +793,20 @@ describe("createTuiApprovalSupport", () => {
       });
       expect(swapped.sentKeys).toEqual([["down"]]);
 
-      // Unexpected landing option (e.g. Pi parent-folder persistent option) -> fail closed without Enter.
-      const piTrustDoNotTrust = [
-        "Trust project folder?",
-        "/tmp/pmx-workspace",
-        "  Trust",
-        "  Trust parent folder (/tmp)",
-        "→ Do not trust",
-      ].join("\n");
+      // Unexpected landing option (real Pi trust prompt moved to parent-folder persistent option) -> fail closed without Enter.
+      const piTrustDoNotTrust = PI_TRUST_PROMPT.replace(" → Trust\n", "   Trust\n").replace(
+        "   Do not trust\n",
+        " → Do not trust\n",
+      );
+      const piTrustParent = PI_TRUST_PROMPT.replace(" → Trust\n", "   Trust\n").replace(
+        "   Trust parent folder (/tmp)\n",
+        " → Trust parent folder (/tmp)\n",
+      );
       const piWrongLanding = harness(piTrustDoNotTrust, {
         label: "Pi",
         harness: "pi",
         onKeys: (_keys, state) => {
-          state.screen = [
-            "Trust project folder?",
-            "/tmp/pmx-workspace",
-            "  Trust",
-            "→ Trust parent folder (/tmp)",
-            "  Do not trust",
-          ].join("\n");
+          state.screen = piTrustParent;
         },
       });
       const [piWrongCard] = await piWrongLanding.snap();
@@ -688,19 +814,10 @@ describe("createTuiApprovalSupport", () => {
         type: "rejected",
         code: "unsafe_selection",
       });
-      expect(piWrongLanding.sentKeys).toEqual([["up", "up"]]);
+      expect(piWrongLanding.sentKeys).toEqual([["up", "up", "up"]]);
 
       // Cursor intentionally on a wider trust option (Trust parent folder) -> refuse immediately with zero keys.
-      const piParentHighlighted = harness(
-        [
-          "Trust project folder?",
-          "/tmp/pmx-workspace",
-          "  Trust",
-          "→ Trust parent folder (/tmp)",
-          "  Do not trust",
-        ].join("\n"),
-        { label: "Pi", harness: "pi" },
-      );
+      const piParentHighlighted = harness(piTrustParent, { label: "Pi", harness: "pi" });
       const [piParentCard] = await piParentHighlighted.snap();
       expect(await piParentHighlighted.resolve(piParentCard!.id, "allow")).toMatchObject({
         type: "rejected",
@@ -772,15 +889,7 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("records optionLabel and optionScope on DecisionRecord for allow and deny, and preserves deny feedback as note without sending raw text", async () => {
-      const allowHarness = harness(
-        [
-          "Would you like to run the following command?",
-          "  $ cargo test",
-          "› 1. Yes, proceed (y)",
-          "  2. No, and tell Codex what to do differently (esc)",
-        ].join("\n"),
-        { label: "Codex", harness: "codex" },
-      );
+      const allowHarness = harness(CODEX_APPROVAL_COMMAND, { label: "Codex", harness: "codex" });
       const [allowCard] = await allowHarness.snap();
       const allowRes = await allowHarness.resolve(allowCard!.id, "allow");
       expect(allowRes).toMatchObject({
@@ -794,10 +903,7 @@ describe("createTuiApprovalSupport", () => {
       });
       expect(allowHarness.sentKeys).toEqual([["enter"]]);
 
-      const denyHarness = harness(
-        dialog("rm -rf dist", ["❯ 1. Yes", "  2. No, cancel this command"]),
-        { label: "Claude Code", harness: "claude" },
-      );
+      const denyHarness = harness(CLAUDE_APPROVAL_BASH, { label: "Claude Code", harness: "claude" });
       const [denyCard] = await denyHarness.snap();
       const denyRes = await denyHarness.resolve(denyCard!.id, {
         type: "deny",
@@ -808,7 +914,7 @@ describe("createTuiApprovalSupport", () => {
         outcome: {
           outcome: "denied",
           source: "paseo",
-          optionLabel: "No, cancel this command",
+          optionLabel: "No",
           optionScope: "deny",
           note: "Deny feedback (not sent to terminal): Please keep dist/ intact",
         },
@@ -1050,17 +1156,7 @@ describe("createTuiApprovalSupport", () => {
       });
 
       it("keeps Antigravity bare '>' detection working when only one cursor line exists", () => {
-        const parsed = parseDialog(
-          [
-            "Accessing workspace:",
-            "/home/alice",
-            "Do you trust the contents of this project?",
-            "> Yes, I trust this folder",
-            "  No, exit",
-            "  ↑/↓ Navigate · enter Confirm",
-          ].join("\n"),
-          "Antigravity",
-        );
+        const parsed = parseDialog(AGY_TRUST_PROMPT, "Antigravity");
         expect(parsed.highlighted).toBe("Yes, I trust this folder");
       });
 
@@ -1396,31 +1492,9 @@ describe("createTuiApprovalSupport", () => {
         expect(mcpAllowDialog.detail?.type).toBe("plain_text");
 
         // Unnumbered menu with cursor on option 2 still excludes option 1 from contextPreview AND key
-        // (so moving the cursor never mutates dialog identity or triggers spurious card withdrawals).
-        const trustCursorFirst = parseDialog(
-          [
-            "Accessing workspace:",
-            "/tmp/pmx-workspace",
-            "Do you trust the contents of this project?",
-            "> Yes, I trust this folder",
-            "  No, exit",
-            "  ↑/↓ Navigate · enter Confirm",
-          ].join("\n"),
-          "Antigravity",
-          "agy",
-        );
-        const trustCursorSecond = parseDialog(
-          [
-            "Accessing workspace:",
-            "/tmp/pmx-workspace",
-            "Do you trust the contents of this project?",
-            "  Yes, I trust this folder",
-            "> No, exit",
-            "  ↑/↓ Navigate · enter Confirm",
-          ].join("\n"),
-          "Antigravity",
-          "agy",
-        );
+        // (verified on real captured Antigravity trust-prompt frames before and after Down).
+        const trustCursorFirst = parseDialog(AGY_TRUST_NAV_DENY_SEQ.steps[0]!.screen, "Antigravity", "agy");
+        const trustCursorSecond = parseDialog(AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen, "Antigravity", "agy");
         expect(trustCursorSecond.contextPreview).not.toContain("Yes, I trust this folder");
         expect(trustCursorSecond.contextPreview).not.toContain("No, exit");
         expect(trustCursorSecond.key).toBe(trustCursorFirst.key);

@@ -5,9 +5,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   buildScenarioSpecs,
+  buildSequenceSpecs,
   DEFAULT_COLS,
   DEFAULT_ROWS,
   diffFixtureScreens,
+  diffFixtureSequences,
+  mapPluginKeyToTmux,
   normalizeScreenForDiff,
   parseArgs,
   redactScreenText,
@@ -23,6 +26,12 @@ import { createTuiApprovalSupport, parseDialog } from "../server/harness/tui-app
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { detectTmuxScreenStatus } from "../server/tmux/detect.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import {
+  createDeterministicTuiReplayDriver,
+  loadRecordedTuiSequence,
+  sequenceToReplayScript,
+  type LoadedRecordedSequence,
+} from "./support/tui-replay.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 
@@ -62,6 +71,13 @@ interface FixtureManifest {
     expectedDialog: boolean;
     cliVersion: string;
   }>;
+  sequences?: Array<{
+    agent: ApprovalHarnessId;
+    scenario: string;
+    metaFile: string;
+    stepCount: number;
+    cliVersion: string;
+  }>;
 }
 
 interface LoadedFixture {
@@ -77,7 +93,11 @@ const HARNESS_LABELS: Record<ApprovalHarnessId, string> = {
   agy: "Antigravity",
 };
 
-function loadFixtures(): { manifest: FixtureManifest; items: LoadedFixture[] } {
+function loadFixtures(): {
+  manifest: FixtureManifest;
+  items: LoadedFixture[];
+  sequences: LoadedRecordedSequence[];
+} {
   const manifestPath = path.join(FIXTURES_DIR, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as FixtureManifest;
   const items: LoadedFixture[] = manifest.fixtures.map((entry) => {
@@ -85,7 +105,10 @@ function loadFixtures(): { manifest: FixtureManifest; items: LoadedFixture[] } {
     const screen = fs.readFileSync(path.join(FIXTURES_DIR, entry.screenFile), "utf8");
     return { meta, screen, screenFile: entry.screenFile };
   });
-  return { manifest, items };
+  const sequences: LoadedRecordedSequence[] = (manifest.sequences ?? []).map((entry) =>
+    loadRecordedTuiSequence(entry.agent, entry.scenario),
+  );
+  return { manifest, items, sequences };
 }
 
 function makeApprovalHarness(
@@ -163,7 +186,7 @@ function makeApprovalHarness(
 }
 
 describe("real captured TUI screen fixtures", () => {
-  const { manifest, items } = loadFixtures();
+  const { manifest, items, sequences } = loadFixtures();
 
   it("checks in genuine provenance-backed fixtures for claude, codex, pi, and agy with clean redaction", () => {
     expect(manifest.schemaVersion).toBe(1);
@@ -683,6 +706,143 @@ describe("real captured TUI screen fixtures", () => {
     ].join("\n");
     expect(detectTmuxScreenStatus("claude", claudePicker)).not.toBe("blocked");
   });
+
+  describe("real captured interactive frame sequences", () => {
+    it("checks in genuine provenance-backed interactive sequences for claude, codex, pi, and agy with clean redaction", () => {
+      expect(sequences.length).toBeGreaterThanOrEqual(7);
+      const agentsCovered = new Set(sequences.map((seq) => seq.meta.agent));
+      expect([...agentsCovered].sort()).toEqual(["agy", "claude", "codex", "pi"]);
+
+      for (const { meta, steps } of sequences) {
+        const seqId = `${meta.agent}/${meta.scenario}`;
+        expect(meta.schemaVersion, seqId).toBe(1);
+        expect(meta.kind, seqId).toBe("sequence");
+        expect(meta.captureMode, seqId).toBe("safe");
+        expect(meta.cliVersion.trim().length, seqId).toBeGreaterThan(0);
+        expect(meta.tmuxVersion, seqId).toMatch(/^tmux\s+/i);
+        expect(steps.length, seqId).toBeGreaterThanOrEqual(2);
+
+        const expectedSequenceSha = createHash("sha256")
+          .update(
+            JSON.stringify(steps.map((s) => ({ label: s.label, keys: s.keys, screenSha256: s.screenSha256 }))),
+          )
+          .digest("hex");
+        expect(meta.sequenceSha256, seqId).toBe(expectedSequenceSha);
+
+        for (const arg of meta.argv) {
+          expect(arg, `${seqId} argv leaked home path`).not.toMatch(
+            /\/(?:Users|home)\/(?!fixture-user\b)[A-Za-z0-9._-]+/,
+          );
+          expect(arg, `${seqId} argv leaked temp cwd`).not.toMatch(/\/tmp\/pmx-(?:cwd|cfg|tui)-/);
+        }
+
+        for (const [idx, step] of steps.entries()) {
+          const stepId = `${seqId}[${idx}:${step.label}]`;
+          expect(step.index, stepId).toBe(idx);
+          if (idx === 0) {
+            expect(step.keys, stepId).toBeNull();
+            expect(step.tmuxKeys, stepId).toBeNull();
+            expect(step.paneDead, stepId).toBe(false);
+          } else {
+            expect(Array.isArray(step.keys) && step.keys.length > 0, stepId).toBe(true);
+            expect(step.tmuxKeys, stepId).toEqual(step.keys!.map(mapPluginKeyToTmux));
+          }
+
+          const actualSha = createHash("sha256").update(step.screen).digest("hex");
+          expect(step.screenSha256, stepId).toBe(actualSha);
+
+          // Privacy & hygiene checks on BOTH raw and ANSI-stripped frames.
+          for (const variant of [step.screen, stripAnsi(step.screen)]) {
+            expect(variant, `${stepId} leaked /Users/`).not.toMatch(/\/Users\/[A-Za-z0-9._-]+/);
+            expect(variant, `${stepId} leaked /home/<user>`).not.toMatch(
+              /\/home\/(?!fixture-user\b)[A-Za-z0-9._-]+/,
+            );
+            expect(variant, `${stepId} leaked /private/tmp/`).not.toMatch(/\/private\/tmp\//);
+            expect(variant, `${stepId} leaked unredacted temp path`).not.toMatch(
+              /\/tmp\/pmx-(?!workspace\b|config\b)[A-Za-z0-9._-]+/,
+            );
+            expect(variant, `${stepId} leaked real email`).not.toMatch(
+              /\b[A-Za-z0-9._%+-]+@(?!example\.test\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
+            );
+            expect(variant, `${stepId} leaked API key`).not.toMatch(
+              /\b(?:sk-ant-[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9._-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,})\b/,
+            );
+            expect(variant, `${stepId} leaked bearer token`).not.toMatch(
+              /\bBearer\s+(?!<REDACTED_TOKEN>)[A-Za-z0-9._~+/-]{8,}/i,
+            );
+          }
+
+          if (!step.paneDead) {
+            const visible = meta.captureArgs.includes("-e") ? stripAnsi(step.screen) : step.screen;
+            expect(detectTmuxScreenStatus(meta.agent, visible), `${stepId} (${meta.cliVersion})`).toBe(
+              step.expectedStatus,
+            );
+          }
+        }
+      }
+    });
+
+    it("replays recorded trust-prompt Allow and Deny sequences for claude, codex, pi, and agy", async () => {
+      // Claude two-step Allow: initial (No, exit) -> Down (Yes, I trust this folder) -> Enter (idle)
+      const claudeAllow = createDeterministicTuiReplayDriver(
+        sequenceToReplayScript(loadRecordedTuiSequence("claude", "trust-prompt-allow")),
+      );
+      const claudeSnap = await claudeAllow.snap();
+      expect(claudeSnap.pending).toHaveLength(1);
+      expect(await claudeAllow.resolve(claudeSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(claudeAllow.sentKeys).toEqual([["down"], ["enter"]]);
+      expect(claudeAllow.stepIndex).toBe(2);
+      expect(claudeAllow.currentStatus).toBe("idle");
+
+      // Codex & Pi single-step Allow: initial -> Enter (idle)
+      for (const [agent, expectedLabel] of [
+        ["codex", "Trust and continue"],
+        ["pi", "Trust"],
+      ] as const) {
+        const driver = createDeterministicTuiReplayDriver(
+          sequenceToReplayScript(loadRecordedTuiSequence(agent, "trust-prompt-allow")),
+        );
+        const snap = await driver.snap();
+        expect(snap.pending, agent).toHaveLength(1);
+        expect(await driver.resolve(snap.pending[0]!.id, "allow"), agent).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "approved", optionLabel: expectedLabel, optionScope: "persistent" },
+        });
+        expect(driver.sentKeys, agent).toEqual([["enter"]]);
+        expect(driver.stepIndex, agent).toBe(1);
+        expect(driver.currentStatus, agent).toBe("idle");
+      }
+
+      // Deny sequences for claude, codex, pi
+      for (const agent of ["claude", "codex", "pi"] as const) {
+        const driver = createDeterministicTuiReplayDriver(
+          sequenceToReplayScript(loadRecordedTuiSequence(agent, "trust-prompt-deny")),
+        );
+        const snap = await driver.snap();
+        expect(snap.pending, agent).toHaveLength(1);
+        expect(await driver.resolve(snap.pending[0]!.id, "deny"), agent).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "denied", optionScope: "deny" },
+        });
+        expect(driver.sentKeys, agent).toEqual([["esc"]]);
+        expect(driver.stepIndex, agent).toBe(1);
+      }
+
+      // Antigravity nav-deny: initial (> Yes) -> Down (> No) -> Up (> Yes) keeps dialog key stable
+      const agyNavSeq = loadRecordedTuiSequence("agy", "trust-prompt-nav-deny");
+      const parsedInitial = parseDialog(agyNavSeq.steps[0]!.screen, "Antigravity", "agy");
+      const parsedAfterDown = parseDialog(agyNavSeq.steps[1]!.screen, "Antigravity", "agy");
+      const parsedAfterUp = parseDialog(agyNavSeq.steps[2]!.screen, "Antigravity", "agy");
+      expect(parsedInitial.highlighted).toBe("Yes, I trust this folder");
+      expect(parsedAfterDown.highlighted).toBe("No, exit");
+      expect(parsedAfterUp.highlighted).toBe("Yes, I trust this folder");
+      expect(parsedAfterDown.key).toBe(parsedInitial.key);
+      expect(parsedAfterUp.key).toBe(parsedInitial.key);
+    });
+  });
 });
 
 describe("capture-tui-fixtures script helpers", () => {
@@ -847,5 +1007,58 @@ describe("capture-tui-fixtures script helpers", () => {
     expect(drifted.diffText).toContain("+++ actual/agy/trust-prompt.screen.txt");
     expect(drifted.diffText).toContain("-Do you trust this folder?");
     expect(drifted.diffText).toContain("+Trust workspace?");
+  });
+
+  it("builds safe interactive sequence specs, maps plugin keys to tmux keys, and diffs sequence drift", () => {
+    const seqSpecs = buildSequenceSpecs(["claude", "codex", "pi", "agy"], false);
+    expect(seqSpecs.every((spec) => spec.captureMode === "safe")).toBe(true);
+    expect(seqSpecs.map((spec) => `${spec.agent}/${spec.scenario}`)).toEqual(
+      expect.arrayContaining([
+        "claude/trust-prompt-allow",
+        "claude/trust-prompt-deny",
+        "codex/trust-prompt-allow",
+        "codex/trust-prompt-deny",
+        "pi/trust-prompt-allow",
+        "pi/trust-prompt-deny",
+        "agy/trust-prompt-nav-deny",
+      ]),
+    );
+
+    expect(mapPluginKeyToTmux("down")).toBe("Down");
+    expect(mapPluginKeyToTmux("up")).toBe("Up");
+    expect(mapPluginKeyToTmux("enter")).toBe("Enter");
+    expect(mapPluginKeyToTmux("esc")).toBe("Escape");
+    expect(mapPluginKeyToTmux("shift+tab")).toBe("BTab");
+
+    const seqA = [
+      { label: "initial", keys: null, screen: "Claude Code v2.1.332\n❯ No, exit\n  Yes, I trust this folder\n" },
+      { label: "after-down", keys: ["down"], screen: "Claude Code v2.1.332\n  No, exit\n❯ Yes, I trust this folder\n" },
+    ];
+    const seqSameNorm = [
+      { label: "initial", keys: null, screen: "Claude Code v2.2.0\n❯ No, exit\n  Yes, I trust this folder\n" },
+      { label: "after-down", keys: ["down"], screen: "Claude Code v2.2.0\n  No, exit\n❯ Yes, I trust this folder\n" },
+    ];
+    expect(diffFixtureSequences(seqA, seqSameNorm, { label: "claude/trust-prompt-allow" })).toEqual({
+      normalizedIdentical: true,
+      changedSteps: 0,
+      diffText: "",
+    });
+
+    const seqScreenDrifted = [
+      seqA[0]!,
+      { label: "after-down", keys: ["down"], screen: "Claude Code v2.1.332\n  No, exit\n❯ Yes, allow workspace\n" },
+    ];
+    const screenDrift = diffFixtureSequences(seqA, seqScreenDrifted, { label: "claude/trust-prompt-allow" });
+    expect(screenDrift.normalizedIdentical).toBe(false);
+    expect(screenDrift.changedSteps).toBe(1);
+    expect(screenDrift.diffText).toContain("-❯ Yes, I trust this folder");
+    expect(screenDrift.diffText).toContain("+❯ Yes, allow workspace");
+
+    const seqKeyDrifted = [seqA[0]!, { ...seqA[1]!, keys: ["up"] }];
+    const keyDrift = diffFixtureSequences(seqA, seqKeyDrifted, { label: "claude/trust-prompt-allow" });
+    expect(keyDrift.normalizedIdentical).toBe(false);
+    expect(keyDrift.changedSteps).toBe(1);
+    expect(keyDrift.diffText).toContain('-\["down"\]'.replace(/\\/g, ""));
+    expect(keyDrift.diffText).toContain('+\["up"\]'.replace(/\\/g, ""));
   });
 });
