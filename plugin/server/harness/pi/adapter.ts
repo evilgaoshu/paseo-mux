@@ -8,7 +8,16 @@ import { classifyPromptDelivery } from "../../prompt.js";
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import { StatWatch, type StatPollResult, type StatWatchOptions } from "../../stat-watch.js";
-import type { HarnessAdapter, InputMode, PaneObservation, PromptDelivery, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
+import type {
+  HarnessAdapter,
+  InputMode,
+  PaneObservation,
+  PromptDelivery,
+  TranscriptLocator,
+  TranscriptReader,
+  TranscriptSnapshot,
+  TranscriptUnreadableReason,
+} from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
@@ -72,11 +81,28 @@ function isRacy(mtimeIso: string): boolean {
   return !Number.isFinite(mtime) || Date.now() - mtime < RACY_REVISION_MS;
 }
 
-function emptySnapshot(turnState: "idle" | "unknown", updatedAt?: string): PiTranscriptSnapshot {
+function emptySnapshot(
+  turnState: "idle" | "unknown",
+  updatedAt?: string,
+  unreadable?: TranscriptUnreadableReason,
+): PiTranscriptSnapshot {
   return {
     items: [], timestamps: {}, chainHead: null, chainIds: [], turnState, updatedAt,
+    ...(unreadable ? { unreadable } : {}),
     extendsPrevious: (previous) => previous.chainIds.length === 0,
   };
+}
+
+/** A chunk read that failed because the file is past the reader's caps (not a transient or corrupt read). */
+function oversizedStatus(status: PiChunkReadResult["status"]): TranscriptUnreadableReason | undefined {
+  return status === "too_many_lines" || status === "header_too_large" ? "oversized" : undefined;
+}
+
+/** Why an existing transcript could not be opened: unsafe path, past the byte cap, or (undefined) a transient failure. */
+async function unopenableReason(path: string, state: "present" | "unsafe"): Promise<TranscriptUnreadableReason | undefined> {
+  if (state === "unsafe") return "unsafe";
+  const stat = await lstat(path).catch(() => undefined);
+  return stat?.isFile() && stat.size > MAX_PI_TRANSCRIPT_BYTES ? "oversized" : undefined;
 }
 
 const EMPTY_IDLE_SNAPSHOT = emptySnapshot("idle");
@@ -97,6 +123,8 @@ interface PiIncrementalReadState {
   lineDigests: Map<number, string>;
   title: string | undefined;
   invalid: boolean;
+  /** Set with `invalid` when the file grew past the entry cap, so every later poll reports it as oversized. */
+  invalidReason?: TranscriptUnreadableReason;
   branchCache?: {
     branchIds: string[];
     timeline: PiTimelineState;
@@ -298,8 +326,10 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       // An unusable file that still exists (oversized, symlinked ancestor) keeps the poll's own stat key; marking it
       // "missing" would make every poll tick look like a change and re-notify forever.
       if (state === "missing") observedStatKey = "missing";
+      if (state === "missing") return EMPTY_IDLE_SNAPSHOT;
+      const reason = await unopenableReason(path, state);
       signal?.throwIfAborted();
-      return state === "missing" ? EMPTY_IDLE_SNAPSHOT : emptySnapshot("unknown");
+      return emptySnapshot("unknown", undefined, reason);
     }
     const { file, size, identity, updatedAt, revision: fileRevision } = opened;
     observedStatKey = fileRevision;
@@ -339,7 +369,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
           if (closed) throw new Error("Pi transcript reader is closed");
           if (headerMatches && tailMatches) {
             if (readState.invalid) {
-              return emptySnapshot("unknown", updatedAt);
+              return emptySnapshot("unknown", updatedAt, readState.invalidReason);
             }
             const appended = await readPiChunks(
               file,
@@ -358,7 +388,8 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
             }
             if (appended.status === "too_many_lines") {
               readState.invalid = true;
-              return emptySnapshot("unknown", updatedAt);
+              readState.invalidReason = "oversized";
+              return emptySnapshot("unknown", updatedAt, "oversized");
             }
             if (appended.status !== "ok") {
               readState = undefined;
@@ -410,7 +441,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
           }
           if (full.status !== "ok" || !full.headerBytes || full.headerLine === undefined) {
             readState = undefined;
-            return emptySnapshot("unknown", updatedAt);
+            return emptySnapshot("unknown", updatedAt, oversizedStatus(full.status));
           }
           const header = parsePiHeader(full.headerLine);
           if (!header || (locator.expectedSessionId && header.id !== locator.expectedSessionId)) {

@@ -1,5 +1,6 @@
 import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
+import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
 import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
@@ -572,6 +573,12 @@ export class LiveSession {
       return;
     }
     if (previous && !snapshot.extendsPrevious(previous)) {
+      if (snapshot.unreadable) {
+        // An oversized or unsafe file reads as an empty snapshot: that is not a branch, so name the real reason.
+        const notice = unreadableTranscriptNotice(snapshot.unreadable, session.adapter.label);
+        session.freeze(notice.title, notice.description);
+        return;
+      }
       session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.");
       return;
     }

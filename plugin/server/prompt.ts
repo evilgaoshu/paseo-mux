@@ -6,6 +6,7 @@ export type { PromptErrorCode } from "./harness/types.js";
 import { sleep } from "./backend/async.js";
 import { findDisallowedControlChar } from "./backend/shell-quote.js";
 import { formatLexicalRejection } from "./harness/prompt-guards.js";
+import { unreadableTranscriptPromptError } from "./harness/transcript-unreadable.js";
 import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
@@ -423,6 +424,10 @@ export class PromptController {
         return;
       }
       const snapshot = state.snapshot;
+      // An unreadable transcript cannot confirm delivery or turn state; say why instead of "unknown turn".
+      if (session.adapter.turnEvidence === "transcript" && snapshot?.unreadable) {
+        return fail(unreadableTranscriptPromptError(snapshot.unreadable, session.adapter.label));
+      }
       const baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
