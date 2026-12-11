@@ -49,8 +49,10 @@ function resetHooks(): void {
 }
 
 const mockToast = { show: vi.fn(), error: vi.fn() };
+const mockCloseRpc = vi.fn(async (_input?: Record<string, unknown>) => ({ closed: true as const, archived: [] as string[], archiveFailures: [] as Array<{ id: string; error: string }> }));
 let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
 let mockRestartMutation: { isPending: boolean; error: unknown; mutate: ReturnType<typeof vi.fn> };
+let mockCloseMutation: { isPending: boolean; error: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockArchiveMutation: { isPending: boolean; error: unknown; mutate: ReturnType<typeof vi.fn> };
 let capturedMutations: Array<Record<string, unknown>> = [];
 let mockIsMutatingImpl: (filters?: Record<string, unknown>) => number;
@@ -84,13 +86,14 @@ vi.mock("react", async () => {
 });
 
 vi.mock("react-native", () => ({
+  Pressable: "Pressable",
   Text: "Text",
   View: "View",
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
   usePaseo: () => ({ agents: { ref: () => ({ archive: vi.fn(async () => {}) }) } }),
-  useRpc: () => vi.fn(async () => ({})),
+  useRpc: (rpc?: { name?: string }) => (rpc?.name === "mux.pane.close" ? mockCloseRpc : vi.fn(async () => ({}))),
 }));
 
 const ModalContent = ({ children }: { children?: unknown }) => children;
@@ -106,6 +109,9 @@ vi.mock("@tanstack/react-query", () => ({
     capturedMutations.push(options);
     if (Array.isArray(options.mutationKey) && options.mutationKey[1] === "restart") {
       return mockRestartMutation;
+    }
+    if (Array.isArray(options.mutationKey) && options.mutationKey[1] === "close") {
+      return mockCloseMutation;
     }
     return mockArchiveMutation;
   },
@@ -226,9 +232,12 @@ const styles = new Proxy({}, { get: () => ({}) });
 
 async function renderPaneSheet(props: {
   item: ReturnType<typeof flatItem> | null;
+  initialConfirmClose?: boolean;
   companion?: ReturnType<typeof companionNotice>;
   remoteHosts?: TestRemoteHostsState | null;
   navigation?: Record<string, unknown>;
+  onChanged?: ReturnType<typeof vi.fn>;
+  onClose?: ReturnType<typeof vi.fn>;
 }) {
   stateCursor = 0;
   effectCursor = 0;
@@ -242,6 +251,7 @@ async function renderPaneSheet(props: {
   const tree = expandSheet(
     PaneSheet({
       item: props.item,
+      initialConfirmClose: props.initialConfirmClose ?? false,
       companion: props.companion ?? null,
       ...("remoteHosts" in props ? { remoteHosts: props.remoteHosts } : {}),
       skewMs: 0,
@@ -249,8 +259,8 @@ async function renderPaneSheet(props: {
       theme,
       styles,
       navigation: props.navigation,
-      onChanged: vi.fn(),
-      onClose: vi.fn(),
+      onChanged: props.onChanged ?? vi.fn(),
+      onClose: props.onClose ?? vi.fn(),
     }),
   );
   for (const idx of pendingEffects) effectSlots[idx]!.effect();
@@ -262,6 +272,7 @@ beforeEach(() => {
   resetHooks();
   mockInstallCompanion = { isPending: false, mutate: vi.fn() };
   mockRestartMutation = { isPending: false, error: null, mutate: vi.fn() };
+  mockCloseMutation = { isPending: false, error: null, mutate: vi.fn() };
   mockArchiveMutation = { isPending: false, error: null, mutate: vi.fn() };
   mockOpenAgent.link.isPending = false;
   mockOpenAgent.link.error = null;
@@ -909,6 +920,159 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       "Attach a chat",
       "Open in terminal",
       "Restart agent",
+      "Close pane",
     ]);
+  });
+});
+
+describe("PaneSheet close pane confirmation, archive toggle, and mutation guards", () => {
+  it("shows Close pane for local panes, opens confirmation on click, hides toggle when unlinked, and passes archiveChat: false", async () => {
+    const item = flatItem(piAgent("hc:pane-10", { paneId: "hc:p-10", title: "Dev shell", paseoAgentId: null, duplicateChatIds: [] }));
+    const initialTree = await renderPaneSheet({ item });
+
+    const closeTrigger = collectElements(initialTree, (el) => el.type === Button && el.props?.label === "Close pane")[0];
+    expect(closeTrigger?.props).toMatchObject({ kind: "outline", disabled: false });
+
+    // First click only reveals the danger confirmation banner (never closes immediately).
+    (closeTrigger!.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+
+    const confirmTree = await renderPaneSheet({ item });
+    expect(collectElements(confirmTree, (el) => el.type === Button && el.props?.label === "Close pane")).toEqual([]);
+    const banner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Dev shell?")[0];
+    expect(banner).toBeDefined();
+    expect(textContent(banner)).toContain("terminates the terminal process");
+    // No linked chats -> no archive checkbox.
+    expect(collectElements(banner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")).toEqual([]);
+
+    const buttons = collectElements(banner!.props?.action, (el) => el.type === Button);
+    const confirmBtn = buttons.find((b) => b.props?.label === "Close");
+    const cancelBtn = buttons.find((b) => b.props?.label === "Cancel");
+    expect(confirmBtn?.props).toMatchObject({ kind: "destructive", disabled: false });
+    expect(cancelBtn?.props).toMatchObject({ kind: "outline", disabled: false });
+
+    // Confirm invokes closePane.mutate(false), and mutationFn calls mux.pane.close with archiveChat: false.
+    (confirmBtn!.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).toHaveBeenCalledOnce();
+    expect(mockCloseMutation.mutate).toHaveBeenCalledWith(false);
+
+    const closeOptions = capturedMutations.find(
+      (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[0] === "mux" && opts.mutationKey[1] === "close",
+    );
+    expect(closeOptions?.mutationKey).toEqual(["mux", "close", "hc:pane-10"]);
+    await (closeOptions!.mutationFn as (shouldArchive: boolean) => Promise<unknown>)(false);
+    expect(mockCloseRpc).toHaveBeenCalledWith({ terminalId: "hc:pane-10", paneId: "hc:p-10", archiveChat: false });
+
+    // Cancel closes the confirmation banner without mutating.
+    mockCloseMutation.mutate.mockClear();
+    (cancelBtn!.props!.onPress as () => void)();
+    const afterCancelTree = await renderPaneSheet({ item });
+    expect(collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === "Close Dev shell?")).toEqual([]);
+    expect(collectElements(afterCancelTree, (el) => el.type === Button && el.props?.label === "Close pane")).toHaveLength(1);
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+  });
+
+  it("opens directly in close confirmation when initialConfirmClose is true, defaults archive toggle ON for linked chats, and supports toggling off", async () => {
+    const linkedItem = flatItem(
+      piAgent("hc:pane-11", { paneId: "hc:p-11", title: "API worker", paseoAgentId: "chat-1", duplicateChatIds: ["chat-old"] }),
+    );
+    const directTree = await renderPaneSheet({ item: linkedItem, initialConfirmClose: true });
+
+    const banner = collectElements(directTree, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close API worker?")[0];
+    expect(banner).toBeDefined();
+    const checkbox = collectElements(banner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
+    expect(checkbox).toBeDefined();
+    expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
+    expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chats");
+
+    // Default ON -> confirm passes archiveChat: true.
+    const confirmOn = collectElements(banner!.props?.action, (el) => el.type === Button && el.props?.label === "Close")[0]!;
+    (confirmOn.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).toHaveBeenCalledWith(true);
+
+    // Toggle OFF -> confirm passes archiveChat: false.
+    mockCloseMutation.mutate.mockClear();
+    (checkbox!.props!.onPress as () => void)();
+    const toggledTree = await renderPaneSheet({ item: linkedItem, initialConfirmClose: true });
+    const toggledBanner = collectElements(toggledTree, (el) => el.type === Banner && el.props?.title === "Close API worker?")[0]!;
+    const toggledCheckbox = collectElements(toggledBanner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
+    expect(toggledCheckbox.props?.accessibilityState).toEqual({ checked: false, disabled: false });
+
+    const confirmOff = collectElements(toggledBanner.props?.action, (el) => el.type === Button && el.props?.label === "Close")[0]!;
+    (confirmOff.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).toHaveBeenCalledWith(false);
+
+    const closeOptions = capturedMutations.find(
+      (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[1] === "close",
+    )!;
+    await (closeOptions.mutationFn as (shouldArchive: boolean) => Promise<unknown>)(true);
+    expect(mockCloseRpc).toHaveBeenCalledWith({ terminalId: "hc:pane-11", paneId: "hc:p-11", archiveChat: true });
+
+    // Remote panes never show Close pane or close confirmation even if initialConfirmClose is true.
+    resetHooks();
+    const remoteItem = flatItem(piAgent("hc:homelab/t9", { paneId: "hc:homelab/t9", title: "Remote" }));
+    const remoteTree = await renderPaneSheet({ item: remoteItem, initialConfirmClose: true });
+    expect(collectElements(remoteTree, (el) => el.type === Button && el.props?.label === "Close pane")).toEqual([]);
+    expect(collectElements(remoteTree, (el) => el.type === Banner && el.props?.title === "Close Remote?")).toEqual([]);
+  });
+
+  it("shows archive toggle for duplicateChatIds-only panes with singular label when only 1 linked chat exists", async () => {
+    const dupOnly = flatItem(piAgent("hc:pane-12", { paneId: "hc:p-12", paseoAgentId: null, duplicateChatIds: ["dup-1"] }));
+    const tree = await renderPaneSheet({ item: dupOnly, initialConfirmClose: true });
+    const checkbox = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
+    expect(checkbox).toBeDefined();
+    expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
+    expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chat");
+  });
+
+  it("guards against duplicate concurrent closes via useIsMutating and reports success, partial archive failure, and error toasts", async () => {
+    const item = flatItem(piAgent("hc:pane-99", { paneId: "hc:p-99" }));
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+
+    mockIsMutatingImpl = (filters) => {
+      const key = filters?.mutationKey;
+      return Array.isArray(key) && key[0] === "mux" && key[1] === "close" && key[2] === "hc:pane-99" ? 1 : 0;
+    };
+
+    const reopenedTree = await renderPaneSheet({ item, onChanged, onClose });
+    expect(mockIsMutatingSpy).toHaveBeenCalledWith({ mutationKey: ["mux", "close", "hc:pane-99"] });
+    const closingTrigger = collectElements(reopenedTree, (el) => el.type === Button && el.props?.label === "Closing…")[0];
+    expect(closingTrigger?.props?.disabled).toBe(true);
+    (closingTrigger!.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+
+    // While confirmation banner is open and closing is pending, Close shows Closing… and is disabled.
+    resetHooks();
+    const pendingConfirmTree = await renderPaneSheet({ item, initialConfirmClose: true, onChanged, onClose });
+    const confirmBanner = collectElements(pendingConfirmTree, (el) => el.type === Banner && el.props?.tone === "danger")[0]!;
+    const confirmClosingBtn = collectElements(confirmBanner.props?.action, (el) => el.type === Button && el.props?.label === "Closing…")[0];
+    expect(confirmClosingBtn?.props).toMatchObject({ kind: "destructive", disabled: true });
+    (confirmClosingBtn!.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+
+    // Success without failures -> onChanged, onClose, success toast.
+    const closeOptions = capturedMutations.find(
+      (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[1] === "close",
+    )!;
+    (closeOptions.onSuccess as (res: unknown) => void)({ closed: true, archived: ["c1"], archiveFailures: [] });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mockToast.show).toHaveBeenCalledWith("Pane closed", { variant: "success" });
+
+    // Partial archive failure -> warning toast naming the first failure.
+    mockToast.show.mockClear();
+    (closeOptions.onSuccess as (res: unknown) => void)({
+      closed: true,
+      archived: ["c1"],
+      archiveFailures: [{ id: "c2", error: "chat locked" }],
+    });
+    expect(onChanged).toHaveBeenCalledTimes(2);
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(mockToast.show).toHaveBeenCalledWith("Pane closed, but couldn't archive 1 of 2 linked chats: chat locked", { variant: "warning" });
+
+    // Error -> toast.error with errorMessage.
+    (closeOptions.onError as (err: unknown) => void)(new Error("backend refused kill"));
+    expect(mockToast.error).toHaveBeenCalledWith("backend refused kill");
   });
 });
