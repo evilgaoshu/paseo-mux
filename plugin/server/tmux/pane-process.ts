@@ -2,13 +2,13 @@ import { buildLocalProcessIdentity, type LocalProcessIdentityReader } from "../b
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { PaneProcessIdentityResult, PaneProcessInfo, PaneProcessInfoResult } from "../backend/protocol.js";
 import { parseTmuxPaneId, toTmuxPaneId } from "./ids.js";
-import type { TmuxPaneSeed } from "./process.js";
+import type { TmuxProcessInspector } from "./process.js";
 import { safeRawListPanes, type TmuxExecFn } from "./exec.js";
 import type { TmuxSnapshotStore } from "./snapshot.js";
 
 export interface TmuxPaneProcessesDeps {
   execTmux: TmuxExecFn;
-  inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  inspectProcess: TmuxProcessInspector;
   readProcessInstanceId?: LocalProcessIdentityReader;
   snapshots: TmuxSnapshotStore;
 }
@@ -16,7 +16,7 @@ export interface TmuxPaneProcessesDeps {
 /** A pane's foreground process and local process identity: live by default, or from the snapshot cache on request. */
 export class TmuxPaneProcesses {
   private readonly execTmux: TmuxExecFn;
-  private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
+  private readonly inspectProcess: TmuxProcessInspector;
   private readonly readProcessInstanceId?: LocalProcessIdentityReader;
   private readonly snapshots: TmuxSnapshotStore;
 
@@ -27,23 +27,37 @@ export class TmuxPaneProcesses {
     this.snapshots = deps.snapshots;
   }
 
+  /**
+   * The pane's live foreground process: a fresh `list-panes` and a process scan that starts after this call, never the
+   * shared table of a recent poll. Pre-write checks rely on that: a table even 500 ms old can still show an agent that
+   * has exited back to its shell, with the shell's stale `tpgid` pointing at it.
+   */
   async getProcessInfo(paneId: string, options: RequestOptions = {}): Promise<PaneProcessInfo> {
+    return (await this.getLiveProcess(paneId, options)).proc;
+  }
+
+  /** {@link getProcessInfo} plus tmux's own live `pane_current_command`, for callers that cross-check the two. */
+  async getLiveProcess(paneId: string, options: RequestOptions = {}): Promise<{ proc: PaneProcessInfo; paneCurrentCommand: string }> {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const match = rawPanes.find((p) => p.id === rawPane);
     if (!match) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
-    return this.inspectProcess({
-      paneId: toTmuxPaneId(match.id),
-      panePid: match.pid,
-      paneTty: match.tty,
-      paneCurrentCommand: match.command,
-      paneCurrentPath: match.cwd,
-    });
+    const proc = await this.inspectProcess(
+      {
+        paneId: toTmuxPaneId(match.id),
+        panePid: match.pid,
+        paneTty: match.tty,
+        paneCurrentCommand: match.command,
+        paneCurrentPath: match.cwd,
+      },
+      { fresh: true },
+    );
+    return { proc, paneCurrentCommand: match.command };
   }
 
   /**
-   * Live by default so validation, restart, and launch checks never see stale PIDs.
+   * Live by default (see {@link getProcessInfo}) so validation, restart, and launch checks never see stale PIDs.
    * With `cached = true` (overview reads and cross-backend dedup), serves from the recent
    * `snapshotState()` cache (or coalesced snapshot) without spawning extra `list-panes` / process probes.
    */

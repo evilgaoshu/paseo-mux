@@ -33,6 +33,19 @@ export interface TmuxPaneSeed {
   paneCurrentPath: string;
 }
 
+/** Per-call inspection options. */
+export interface TmuxInspectOptions {
+  /**
+   * Never reuse a process table scanned before this call. Write paths (prompt delivery, keystroke guards, launch and
+   * restart checks) set it: a table up to {@link PROC_TABLE_TTL_MS} old can still show an agent that has since exited,
+   * leaving its shell, whose stale `tpgid` would then make the shell look like the agent. Polling leaves it unset.
+   */
+  fresh?: boolean;
+}
+
+/** Inspect a pane's foreground process group; `fresh` forces a scan that starts after the call (see {@link TmuxInspectOptions}). */
+export type TmuxProcessInspector = (seed: TmuxPaneSeed, options?: TmuxInspectOptions) => Promise<PaneProcessInfo>;
+
 export interface ProcessInspectDeps {
   platform: NodeJS.Platform;
   readdir: (path: string) => Promise<string[]>;
@@ -98,6 +111,13 @@ interface ProcTable {
   at: number;
 }
 
+interface ProcTableGetOptions {
+  /** Bypass the cached table (an in-flight scan is still joined unless `startedAfter` excludes it). */
+  fresh?: boolean;
+  /** Join neither a cached table nor an in-flight scan that started at or before this time (`deps.now()` clock). */
+  startedAfter?: number;
+}
+
 /** Read every `/proc/<pid>/stat` once, with bounded parallelism, into a pgrp index. */
 async function scanProcTable(deps: ProcessInspectDeps): Promise<ProcTable | null> {
   let entries: string[];
@@ -139,33 +159,58 @@ async function scanProcTable(deps: ProcessInspectDeps): Promise<ProcTable | null
 /** Shares one in-flight / recent `/proc` scan between all callers. */
 class ProcTableCache {
   private table: ProcTable | null = null;
-  private inflight: Promise<ProcTable | null> | null = null;
+  private tableStartedAt = -Infinity;
+  private latestCompletedSeq = 0;
+  private nextSeq = 0;
+  private inflight: { seq: number; startedAt: number; promise: Promise<ProcTable | null> } | null = null;
 
   constructor(private readonly deps: ProcessInspectDeps) {}
 
-  /** A table at most `PROC_TABLE_TTL_MS` old, or a fresh scan when `fresh` (joining one already in flight). */
-  get(options: { fresh?: boolean } = {}): Promise<ProcTable | null> {
-    if (!options.fresh && this.table && this.deps.now() - this.table.at <= PROC_TABLE_TTL_MS) {
+  /**
+   * A table at most `PROC_TABLE_TTL_MS` old, or a fresh scan when `fresh` (joining one already in flight) or
+   * `startedAfter` (joining only a scan that started strictly after it) requires one.
+   */
+  get(options: ProcTableGetOptions = {}): Promise<ProcTable | null> {
+    const { fresh = false, startedAfter } = options;
+    if (
+      !fresh &&
+      this.table &&
+      this.deps.now() - this.table.at <= PROC_TABLE_TTL_MS &&
+      (startedAfter === undefined || this.tableStartedAt > startedAfter)
+    ) {
       return Promise.resolve(this.table);
     }
-    if (!this.inflight) {
-      this.inflight = scanProcTable(this.deps).then(
-        (table) => {
-          this.table = table;
-          this.inflight = null;
-          return table;
-        },
-        () => {
-          this.inflight = null;
-          return null;
-        },
-      );
+    if (this.inflight && (startedAfter === undefined || this.inflight.startedAt > startedAfter)) {
+      return this.inflight.promise;
     }
-    return this.inflight;
+    const seq = ++this.nextSeq;
+    const startedAt = this.deps.now();
+    const promise = scanProcTable(this.deps).then(
+      (table) => {
+        if (seq > this.latestCompletedSeq) {
+          this.latestCompletedSeq = seq;
+          this.table = table;
+          this.tableStartedAt = startedAt;
+        }
+        if (this.inflight?.seq === seq) this.inflight = null;
+        return table;
+      },
+      () => {
+        if (this.inflight?.seq === seq) this.inflight = null;
+        return null;
+      },
+    );
+    this.inflight = { seq, startedAt, promise };
+    return promise;
   }
 }
 
-async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps, cache: ProcTableCache): Promise<PaneProcessInfo | null> {
+async function inspectLinux(
+  seed: TmuxPaneSeed,
+  deps: ProcessInspectDeps,
+  cache: ProcTableCache,
+  fresh: boolean,
+): Promise<PaneProcessInfo | null> {
   if (!Number.isSafeInteger(seed.panePid) || seed.panePid <= 0) return null;
   let shellStatRaw: string;
   try {
@@ -180,7 +225,8 @@ async function inspectLinux(seed: TmuxPaneSeed, deps: ProcessInspectDeps, cache:
   const fgPgid = shellStat.tpgid > 0 ? shellStat.tpgid : shellStat.pgrp;
   if (fgPgid <= 0) return null;
 
-  let table = await cache.get();
+  // A fresh read must not reuse a scan that started before the call, even one still in flight.
+  let table = await cache.get(fresh ? { startedAfter: deps.now() } : {});
   if (table && !table.byPgrp.has(fgPgid)) {
     // The group may have started after the cached scan: rescan once before concluding anything.
     table = await cache.get({ fresh: true });
@@ -258,8 +304,11 @@ function lookupFromPsTable(seed: TmuxPaneSeed, table: PsTable): PaneProcessInfo 
 async function inspectViaSharedPs(
   seed: TmuxPaneSeed,
   cache: PsTableCacheLike,
+  freshAfter: number | null,
 ): Promise<PaneProcessInfo | null> {
-  const first = await cache.get();
+  // `freshAfter`: the caller must not see a table (cached or in flight) that started before its call. A stale table
+  // still lists an agent that has since exited and its shell's old `tpgid`, so the shell would pass for the agent.
+  const first = await cache.get(freshAfter !== null ? { fresh: true, startedAfter: freshAfter } : {});
   if (!first.table) return null;
   // A cached table without this pane's shell predates the pane, so its tty index may describe a closed pane:
   // macOS reuses pty names at once (`ttys000`), and the table is shared by every client. Rescan instead.
@@ -339,10 +388,9 @@ async function inspectViaPs(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
  * on macOS/BSD all panes share one `/bin/ps -axww` scan per {@link PROC_TABLE_TTL_MS}, falling back
  * to per-tty `/bin/ps -t <tty>` only when the shared scan fails or misses the pane.
  * Falls back to tmux's reported `pane_pid` + `pane_current_command` if process inspection is unavailable.
+ * Pass `{ fresh: true }` on write paths: the shared table is then never one scanned before the call.
  */
-export function createTmuxProcessInspector(
-  overrides: Partial<ProcessInspectDeps> = {},
-): (seed: TmuxPaneSeed) => Promise<PaneProcessInfo> {
+export function createTmuxProcessInspector(overrides: Partial<ProcessInspectDeps> = {}): TmuxProcessInspector {
   const deps: ProcessInspectDeps = { ...defaultDeps, ...overrides };
   const procCache = new ProcTableCache(deps);
   const psCache: PsTableCacheLike =
@@ -350,11 +398,12 @@ export function createTmuxProcessInspector(
     (overrides.execFile !== undefined || overrides.now !== undefined
       ? new PsTableCache({ execFile: deps.execFile, now: deps.now })
       : sharedPsTableCache);
-  return async (seed) => {
+  return async (seed, options = {}) => {
+    const fresh = options.fresh === true;
     const detected =
       deps.platform === "linux"
-        ? (await inspectLinux(seed, deps, procCache)) ?? (await inspectViaPs(seed, deps))
-        : (await inspectViaSharedPs(seed, psCache)) ?? (await inspectViaPs(seed, deps));
+        ? (await inspectLinux(seed, deps, procCache, fresh)) ?? (await inspectViaPs(seed, deps))
+        : (await inspectViaSharedPs(seed, psCache, fresh ? deps.now() : null)) ?? (await inspectViaPs(seed, deps));
     if (detected && detected.foreground_processes.length > 0) return detected;
     return fallbackProcessInfo(seed);
   };
