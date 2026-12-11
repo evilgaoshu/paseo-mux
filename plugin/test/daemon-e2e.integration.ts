@@ -10,9 +10,9 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runInThisContext } from "node:vm";
@@ -240,7 +240,11 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
   }, 60_000);
 
   it("installs the plugin directory, which the daemon builds and starts", async () => {
-    const installed = await client.installDirectoryPlugin(PLUGIN_DIR);
+    // A `git:` install builds a bare checkout with no node_modules/ anywhere above it; the repo's plugin/ has dev
+    // dependencies installed, which would let the daemon's compiler resolve imports a real install cannot (#152).
+    const staged = join(root, "plugin-src");
+    await cp(PLUGIN_DIR, staged, { recursive: true, filter: (src) => basename(src) !== "node_modules" });
+    const installed = await client.installDirectoryPlugin(staged);
     expect(installed).toMatchObject({ id: PLUGIN_ID, enabled: true, status: "running" });
     expect(installed.error ?? null).toBeNull();
 
