@@ -683,6 +683,57 @@ describe("parseInputBox (codex)", () => {
     ).toEqual({ kind: "bash_mode", text: "npm test" });
   });
 
+  it("reads the Codex 0.172 status line (`⚠ N warnings · f2 to view`, `Shell mode · …`) as a footer", () => {
+    // Once text is typed, this line replaces `? for shortcuts`; before, the composer above it parsed as `unknown`
+    // and the prompt fell back to the unverified `agent.prompt` path.
+    const footer = (status: string) => ["", "  GPT-6.2-Sol default · /tmp/pmx-workspace", `${" ".repeat(60)}${status}`];
+    expect(parseInputBox("codex", ["› fix the failing parser test", ...footer("⚠ 2 warnings · f2 to view")].join("\n"), { allowUnstyledSingleLineDraft: true })).toEqual({
+      kind: "draft",
+      text: "fix the failing parser test",
+    });
+    expect(parseInputBox("codex", ["! ls -la", ...footer("Shell mode · ⚠ 1 warning · f2 to view")].join("\n"))).toEqual({
+      kind: "bash_mode",
+      text: "ls -la",
+    });
+    expect(parseInputBox("codex", ["!", ...footer("Shell mode")].join("\n"))).toEqual({ kind: "bash_mode", text: "" });
+    // Only the whole line counts: draft text that merely mentions warnings is not a footer.
+    expect(
+      parseInputBox("codex", ["› explain", "  why we see ⚠ 2 warnings · f2 to view here"].join("\n")),
+    ).toEqual({ kind: "unknown" });
+  });
+
+  it("finds a Codex 0.172 popup one blank line above the unframed composer", () => {
+    const footer = ["", "  GPT-6.2-Sol default · /tmp/pmx-workspace"];
+    const popup = ["› /model  choose what model and reasoning effort to use", ""];
+    const slash = [...popup, "› /mo", ...footer].join("\n");
+    expect(parseInputBox("codex", slash)).toEqual({
+      kind: "completion_menu",
+      text: "/mo",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/model"],
+    });
+    expect(verifyPastedInput("codex", slash, "/mo")).toEqual({ ok: false, reason: "completion_menu" });
+    expect(verifyPastedInput("codex", [...popup, "› /model", ...footer].join("\n"), "/model")).toEqual({ ok: true });
+
+    const mention = [
+      "› src                        ./        Dir",
+      "  app.ts                     src/      File",
+      "",
+      "  enter/tab insert · esc close · ↑/↓ select · ←/→ filter",
+      "",
+      "› look at @src",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", mention)).toEqual({ kind: "completion_menu", text: "look at @src", menuKind: "mention" });
+
+    // An empty composer still needs a real multi-row popup: the previous user message above the gap is not one.
+    const transcript = ["› /status", "", "• Here is the status.", "", "› Ask Codex to do anything", ...footer].join("\n");
+    expect(parseInputBox("codex", transcript)).toEqual({ kind: "empty" });
+    // Only ONE blank line is skipped.
+    const twoBlank = ["› /model  choose what model", "", "", "› /model", ...footer].join("\n");
+    expect(verifyPastedInput("codex", twoBlank, "/model")).toEqual({ ok: true });
+  });
+
   it("detects Codex completion popups (above and below: slash commands, @ files, second › cursor, bordered)", () => {
     const slashIndented = [
       "› /mo",
