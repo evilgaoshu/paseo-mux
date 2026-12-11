@@ -21,7 +21,7 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `
 
 ## Captured ANSI Prompt-Guard Fixtures (`capture-pane -e -p`, Safe Mode — No LLM Calls)
 
-Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40` against real `agy 1.5.28` using session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` (never saved to host `settings.json`, and Enter is never sent so no LLM calls occur). Claude Code and Codex ANSI prompt-guard fixtures are intentionally left for a separate follow-up.
+Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40` against real `agy 1.5.28` using session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` (never saved to host `settings.json`, and Enter is never sent so no LLM calls occur). Claude Code and Codex prompt-box screens are in the next section.
 
 | Agent | CLI Version | Scenario | Expected Status | `parseInputBox` / `verifyPastedInput` |
 | --- | --- | --- | --- | --- |
@@ -34,6 +34,29 @@ Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40`
 | `agy` | `1.5.28` | `slash-cmd-args-ansi` | `idle` | `draft` (`/compact keep summary`, popup & hint row dismissed) / `verifyPastedInput` passes |
 | `agy` | `1.5.28` | `slash-cmd-args-popup-ansi` | `idle` | `completion_menu` (`slash`, `/model gemini`, live model picker + hint row open) / `verifyPastedInput` blocks (`completion_menu`) |
 | `agy` | `1.5.28` | `bash-mode-ansi` | `idle` | `bash_mode` (`git status`, bold-blue `!` + `activated bash mode · esc to cancel`) / `verifyPastedInput` blocks (`bash_mode`) |
+
+## Claude Code and Codex Prompt-Box Screens (`capture-pane -e -p`, Safe Mode — No LLM Calls)
+
+Captured with `node plugin/scripts/capture-tui-fixtures.mjs --agents claude,codex --scenarios <all input-* scenarios>` on `linux` using `tmux 3.5a`. Each agent ran in a fresh isolated tmux server, in a throwaway `git init` temp folder with a few dummy files (so `@` has candidates), with an isolated config dir (`CLAUDE_CONFIG_DIR` pre-trusting the folder / `CODEX_HOME` with the folder `trust_level = "trusted"` and the update check off) and a **placeholder API key**. Text was typed with `send-keys -l` or pasted with `paste-buffer -p` (exactly how the tmux backend writes prompts), and **Enter was never pressed**; the tmux server was killed after the capture. `plugin/test/prompt-guards-fixtures.test.ts` runs the parser over every one of them: `parseInputBox` on the ANSI screen (the pre-check), and `verifyPastedInput` on the ANSI-stripped screen (the post-paste check).
+
+| Scenario | Input | Claude Code `2.1.345` | Codex `codex-cli 0.172.0` |
+| --- | --- | --- | --- |
+| `input-placeholder` | nothing | dim `Try "…"` placeholder → `empty` | dim `Ask Codex to do anything` → `empty` |
+| `input-placeholder-narrow60` / `-narrow80` | nothing, 60 / 80 cols | `◐ medium · /effort` sits **above** the box now, so no lone `/effort` footer line appears below it → `empty` | — |
+| `input-draft` | `fix the failing parser test` | `draft` | `draft` |
+| `input-draft-wrapped` | 168-char line wrapping in the box | `draft` (2 rows) | `draft` (2 rows) |
+| `input-draft-multiline` | 3-line bracketed paste | shown inline → `draft` | shown inline → `draft` |
+| `input-mention-popup` | `look at @src` | `+ src/…` rows above the box → `completion_menu` (mention) | popup one blank line above the composer, `› src … Dir` cursor row + `enter/tab insert · esc close` hint → `completion_menu` (mention) |
+| `input-slash-popup` (+ `-narrow`, 70 cols) | `/` | `❯ /add-dir` highlighted → `completion_menu` (slash) | `› /model` highlighted → `completion_menu` (slash) |
+| `input-slash-filtered` (+ `-narrow`, 70 cols) | `/eff` (Claude), `/mo` (Codex) | `❯ /effort` highlighted → post-paste refuses `/eff` | `› /model` highlighted → post-paste refuses `/mo` |
+| `input-bash-empty` | `!` | `!` glyph, dim placeholder stays → `bash_mode` (empty) | `!` glyph, `Shell mode · …` footer → `bash_mode` (empty) |
+| `input-bash-draft` | `!` then `ls -la` | `bash_mode` | `bash_mode` |
+| `input-cmd-hint` | `/model ` | dim inline `[model]` hint + model list above the box → `draft`; post-paste `mismatch` | no hint, no popup → `draft` |
+| `input-paste-badge` | 40-line bracketed paste (3310 chars) | `[Pasted text #1 +39 lines]` | `[Pasted Content 3310 chars]` |
+| `input-cmd-args` / `-settle` | `/model sonnet` (settled / 120 ms later) | hint and model list already gone → post-paste `ok` | — |
+| `input-mention-trailing` / `-settle` | `please review @src/app` (settled / 120 ms later) | `+ src/app.ts` row already shown → post-paste `completion_menu` | — |
+
+`-settle` scenarios are captured `120 ms` after the write, the delay the tmux split path waits before its post-paste re-read (`tui-prompt.ts`). Placeholder suggestions are picked at random by Claude Code, so they differ between fixtures. Claude Code `2.1.345` shows the placeholder even with `--bare`, so no Claude fixture has a box without one; `claude/idle.screen.txt` (`2.1.332 --bare`, plain text) still does. Codex has no argument-hint row.
 
 ## Captured Fixtures (Opt-In `--include-prompts` — Live LLM Calls)
 
@@ -57,7 +80,6 @@ These states are not captured yet. Triggering them needs authenticated live LLM 
 
 - **Mid-turn `working` screens** (live streaming / Braille spinner / `esc to interrupt` footers during real model generation).
 - **Remaining tool-approval option sets** (Codex command approval with `don't ask again`, Antigravity `Requesting permission for:` / `tab Amend` dialogs, Pi inline `[y/n]` prompts).
-- **Claude Code and Codex ANSI (`capture-pane -e`) prompt-guard fixtures** (idle/placeholder, draft, `@` popup, `/` popup, bash mode, `/cmd args` — intentionally deferred from the `agy`-only capture).
 
 To capture opt-in interactive LLM-backed screens locally when you have valid auth and explicitly want to spend tokens:
 

@@ -187,6 +187,294 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-placeholder",
+      "screenFile": "claude/input-placeholder.screen.txt",
+      "metaFile": "claude/input-placeholder.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-draft",
+      "screenFile": "claude/input-draft.screen.txt",
+      "metaFile": "claude/input-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-draft-wrapped",
+      "screenFile": "claude/input-draft-wrapped.screen.txt",
+      "metaFile": "claude/input-draft-wrapped.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-draft-multiline",
+      "screenFile": "claude/input-draft-multiline.screen.txt",
+      "metaFile": "claude/input-draft-multiline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-mention-popup",
+      "screenFile": "claude/input-mention-popup.screen.txt",
+      "metaFile": "claude/input-mention-popup.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-slash-popup",
+      "screenFile": "claude/input-slash-popup.screen.txt",
+      "metaFile": "claude/input-slash-popup.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-slash-filtered",
+      "screenFile": "claude/input-slash-filtered.screen.txt",
+      "metaFile": "claude/input-slash-filtered.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-slash-popup-narrow",
+      "screenFile": "claude/input-slash-popup-narrow.screen.txt",
+      "metaFile": "claude/input-slash-popup-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-slash-filtered-narrow",
+      "screenFile": "claude/input-slash-filtered-narrow.screen.txt",
+      "metaFile": "claude/input-slash-filtered-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-bash-empty",
+      "screenFile": "claude/input-bash-empty.screen.txt",
+      "metaFile": "claude/input-bash-empty.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-bash-draft",
+      "screenFile": "claude/input-bash-draft.screen.txt",
+      "metaFile": "claude/input-bash-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-cmd-hint",
+      "screenFile": "claude/input-cmd-hint.screen.txt",
+      "metaFile": "claude/input-cmd-hint.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-paste-badge",
+      "screenFile": "claude/input-paste-badge.screen.txt",
+      "metaFile": "claude/input-paste-badge.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-placeholder-narrow60",
+      "screenFile": "claude/input-placeholder-narrow60.screen.txt",
+      "metaFile": "claude/input-placeholder-narrow60.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-placeholder-narrow80",
+      "screenFile": "claude/input-placeholder-narrow80.screen.txt",
+      "metaFile": "claude/input-placeholder-narrow80.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-cmd-args",
+      "screenFile": "claude/input-cmd-args.screen.txt",
+      "metaFile": "claude/input-cmd-args.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-cmd-args-settle",
+      "screenFile": "claude/input-cmd-args-settle.screen.txt",
+      "metaFile": "claude/input-cmd-args-settle.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-mention-trailing",
+      "screenFile": "claude/input-mention-trailing.screen.txt",
+      "metaFile": "claude/input-mention-trailing.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-mention-trailing-settle",
+      "screenFile": "claude/input-mention-trailing-settle.screen.txt",
+      "metaFile": "claude/input-mention-trailing-settle.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-placeholder",
+      "screenFile": "codex/input-placeholder.screen.txt",
+      "metaFile": "codex/input-placeholder.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-draft",
+      "screenFile": "codex/input-draft.screen.txt",
+      "metaFile": "codex/input-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-draft-wrapped",
+      "screenFile": "codex/input-draft-wrapped.screen.txt",
+      "metaFile": "codex/input-draft-wrapped.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-draft-multiline",
+      "screenFile": "codex/input-draft-multiline.screen.txt",
+      "metaFile": "codex/input-draft-multiline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-mention-popup",
+      "screenFile": "codex/input-mention-popup.screen.txt",
+      "metaFile": "codex/input-mention-popup.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-slash-popup",
+      "screenFile": "codex/input-slash-popup.screen.txt",
+      "metaFile": "codex/input-slash-popup.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-slash-filtered",
+      "screenFile": "codex/input-slash-filtered.screen.txt",
+      "metaFile": "codex/input-slash-filtered.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-slash-popup-narrow",
+      "screenFile": "codex/input-slash-popup-narrow.screen.txt",
+      "metaFile": "codex/input-slash-popup-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-slash-filtered-narrow",
+      "screenFile": "codex/input-slash-filtered-narrow.screen.txt",
+      "metaFile": "codex/input-slash-filtered-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-bash-empty",
+      "screenFile": "codex/input-bash-empty.screen.txt",
+      "metaFile": "codex/input-bash-empty.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-bash-draft",
+      "screenFile": "codex/input-bash-draft.screen.txt",
+      "metaFile": "codex/input-bash-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-cmd-hint",
+      "screenFile": "codex/input-cmd-hint.screen.txt",
+      "metaFile": "codex/input-cmd-hint.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-paste-badge",
+      "screenFile": "codex/input-paste-badge.screen.txt",
+      "metaFile": "codex/input-paste-badge.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.172.0"
     }
   ]
 }

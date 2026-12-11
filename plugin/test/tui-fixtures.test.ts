@@ -200,8 +200,10 @@ describe("real captured TUI screen fixtures", () => {
   });
 
   it("classifies every checked-in real fixture accurately with detectTmuxScreenStatus", () => {
+    // The tmux snapshot reads `capture-pane -p`, so ANSI (`-e`) fixtures are classified on their visible text.
     for (const { meta, screen, screenFile } of items) {
-      expect(detectTmuxScreenStatus(meta.agent, screen), `${screenFile} (${meta.cliVersion})`).toBe(meta.expectedStatus);
+      const visible = meta.captureArgs.includes("-e") ? stripAnsi(screen) : screen;
+      expect(detectTmuxScreenStatus(meta.agent, visible), `${screenFile} (${meta.cliVersion})`).toBe(meta.expectedStatus);
     }
   });
 
