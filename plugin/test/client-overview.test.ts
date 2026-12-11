@@ -1085,4 +1085,29 @@ describe("MuxOverviewScreen virtualized list", () => {
       expect.objectContaining({ id: "hc:ws:2", backend: "tmux" }),
     ]);
   });
+
+  it("opens PaneSheet directly in close confirmation when WorkspaceSection invokes onClosePane, and normal mode on onMore", async () => {
+    const data = {
+      connection,
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:t1", { title: "Local worker" })]),
+    };
+    const tree = await renderOverview(data);
+    const section = collectElements(tree, (el) => el.type === WorkspaceSection)[0]!;
+    const flatItem = (section.props!.section as { items: unknown[] }).items[0];
+    expect(typeof section.props?.onClosePane).toBe("function");
+
+    (section.props!.onClosePane as (item: unknown) => void)(flatItem);
+    const closeConfirmTree = await renderOverview(data);
+    const closeSheet = collectElements(closeConfirmTree, (el) => el.type === PaneSheet)[0]!;
+    expect(closeSheet.props?.item).toEqual(flatItem);
+    expect(closeSheet.props?.initialConfirmClose).toBe(true);
+
+    (section.props!.onMore as (item: unknown) => void)(flatItem);
+    const normalTree = await renderOverview(data);
+    const normalSheet = collectElements(normalTree, (el) => el.type === PaneSheet)[0]!;
+    expect(normalSheet.props?.item).toEqual(flatItem);
+    expect(normalSheet.props?.initialConfirmClose).toBe(false);
+  });
 });

@@ -438,15 +438,23 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       await client.request("workspace.create", { cwd: "/repo", label: "My Project" }),
     );
     expect(createdWs.workspace.workspace_id).toBe("hc:ws:my-project");
+    expect(createdWs.tab.tab_id).toMatch(/^hc:tab:my-project:tb[0-9a-f]{32}$/);
     const wsRunCall = fake.calls.filter((c) => c.method === "terminal.run").at(-1);
-    expect(wsRunCall?.params.labels).toEqual({ "herdr.space": "my-project", "herdr.tab": "main" });
+    expect(wsRunCall?.params.labels).toEqual({
+      "herdr.space": "my-project",
+      "herdr.tab": expect.stringMatching(/^tb[0-9a-f]{32}$/),
+    });
 
     const createdTab = TabCreatedResultSchema.parse(
       await client.request("tab.create", { workspace_id: "hc:ws:my-project", cwd: "/repo", label: "Build" }),
     );
-    expect(createdTab.tab.tab_id).toBe("hc:tab:my-project:build");
+    expect(createdTab.tab.tab_id).toMatch(/^hc:tab:my-project:tb[0-9a-f]{32}$/);
+    expect(createdTab.tab.tab_id).not.toBe(createdWs.tab.tab_id);
     const tabRunCall = fake.calls.filter((c) => c.method === "terminal.run").at(-1);
-    expect(tabRunCall?.params.labels).toEqual({ "herdr.space": "my-project", "herdr.tab": "build" });
+    expect(tabRunCall?.params.labels).toEqual({
+      "herdr.space": "my-project",
+      "herdr.tab": expect.stringMatching(/^tb[0-9a-f]{32}$/),
+    });
 
     const renamed = AgentInfoResultSchema.parse(
       await client.request("agent.rename", { target: "hc:t6", name: "reviewer" }),
@@ -1269,6 +1277,93 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(subDir, { recursive: true, force: true });
+    }
+  });
+
+  it("generates unique herdr.tab IDs for consecutive createTab and createWorkspace calls", async () => {
+    let seq = 1;
+    fake.on("terminal.run", (p) => ({
+      address: `t${seq++}`,
+      pid: 1000 + seq,
+      cwd: p.cwd ?? "/repo",
+      state: "live",
+      turn: 0,
+      labels: p.labels ?? {},
+      status: null,
+      foreground: { pid: 1000 + seq, name: "zsh", argv: ["-zsh"], cwd: p.cwd ?? "/repo" },
+    }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    try {
+      const tab1 = TabCreatedResultSchema.parse(
+        await client.createTab({ workspaceId: "hc:ws:repo", cwd: "/repo", label: "paseo" }),
+      );
+      const tab2 = TabCreatedResultSchema.parse(
+        await client.createTab({ workspaceId: "hc:ws:repo", cwd: "/repo", label: "paseo" }),
+      );
+      expect(tab1.tab.tab_id).toMatch(/^hc:tab:repo:tb[0-9a-f]{32}$/);
+      expect(tab2.tab.tab_id).toMatch(/^hc:tab:repo:tb[0-9a-f]{32}$/);
+      expect(tab1.tab.tab_id).not.toBe(tab2.tab.tab_id);
+
+      const ws1 = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: "/repo", label: "repo" }));
+      const ws2 = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: "/repo", label: "repo" }));
+      expect(ws1.tab.tab_id).toMatch(/^hc:tab:repo:tb[0-9a-f]{32}$/);
+      expect(ws2.tab.tab_id).toMatch(/^hc:tab:repo:tb[0-9a-f]{32}$/);
+      expect(ws1.tab.tab_id).not.toBe(ws2.tab.tab_id);
+
+      const runLabels = fake.calls
+        .filter((c) => c.method === "terminal.run")
+        .map((c) => (c.params.labels as Record<string, string>)["herdr.tab"]);
+      expect(runLabels).toHaveLength(4);
+      expect(new Set(runLabels).size).toBe(4);
+      for (const tabLabel of runLabels) {
+        expect(tabLabel).toMatch(/^tb[0-9a-f]{32}$/);
+      }
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("closes individual panes via terminal.kill, invalidates snapshots, and reports closePane capability", async () => {
+    let alive = true;
+    fake
+      .on("terminal.list", () => ({
+        terminals: alive
+          ? [
+              {
+                address: "t6",
+                pid: 200,
+                cwd: "/repo",
+                state: "live",
+                turn: 1,
+                labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+                status: null,
+                foreground: { pid: 200, name: "zsh", argv: ["-zsh"], cwd: "/repo" },
+              },
+            ]
+          : [],
+      }))
+      .on("terminal.kill", () => {
+        alive = false;
+        return { ok: true };
+      });
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 60_000 });
+    try {
+      expect(client.capabilities("hc:t6").closePane).toBe(true);
+      expect((await client.listPanes()).panes).toHaveLength(1);
+
+      const res = await client.request("pane.close", { pane_id: "hc:t6" });
+      expect(res).toEqual({ type: "ok" });
+      expect(fake.calls.find((c) => c.method === "terminal.kill")?.params).toEqual({ terminal: "t6" });
+
+      // Snapshot cache was invalidated, so the next listPanes re-fetches and sees the closed pane gone.
+      expect((await client.listPanes()).panes).toHaveLength(0);
+
+      await expect(client.closePane("hc:../bad")).rejects.toMatchObject({ code: "pane_not_found" });
+      await expect(client.closePane("hc:ws:sp1")).rejects.toMatchObject({ code: "pane_not_found" });
+    } finally {
+      client.dispose();
     }
   });
 });

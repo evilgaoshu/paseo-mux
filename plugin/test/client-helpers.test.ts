@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, paneCloseToast, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels, tones, and text-selector glyphs for statuses", () => {
@@ -164,6 +164,18 @@ describe("agentLabel", () => {
     expect(archiveDuplicatesLabel(1)).toBe("Archive 1 duplicate chat");
     expect(archiveDuplicatesLabel(3)).toBe("Archive 3 duplicate chats");
   });
+  it("formats paneCloseToast as success when all archives succeed or none ran, and warning on partial/full archive failure", () => {
+    expect(paneCloseToast({ archived: [], archiveFailures: [] })).toEqual({ message: "Pane closed", variant: "success" });
+    expect(paneCloseToast({ archived: ["c1"], archiveFailures: [] })).toEqual({ message: "Pane closed", variant: "success" });
+    expect(paneCloseToast({ archived: ["c1"], archiveFailures: [{ error: "chat busy" }] })).toEqual({
+      message: "Pane closed, but couldn't archive 1 of 2 linked chats: chat busy",
+      variant: "warning",
+    });
+    expect(paneCloseToast({ archived: [], archiveFailures: [{ error: "permission denied" }] })).toEqual({
+      message: "Pane closed, but couldn't archive 1 of 1 linked chat: permission denied",
+      variant: "warning",
+    });
+  });
   it("says nothing about the companion when it is current, when Pi is off, or when the daemon sent no state", () => {
     expect(companionNotice({ state: "current", path: "/e/paseo-mux-pi-input.ts" }, true, true)).toBeNull();
     expect(companionNotice({ state: "outdated", path: "/e/paseo-mux-pi-input.ts" }, false, true)).toBeNull();
@@ -230,27 +242,27 @@ const plainPane = (extra: object = {}, id = "sh1", where: Partial<Pick<FlatAgent
 describe("rowActions", () => {
   const go = { canNavigate: true };
   it("gives an agent with a chat Open existing agent, and one without a chat Open agent (bind), plus Open in terminal", () => {
-    expect(rowActions(flat({ paseoAgentId: "chat" }).agent, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false });
-    expect(rowActions(flat().agent, go)).toMatchObject({ openAgent: "bind" });
+    expect(rowActions(flat({ paseoAgentId: "chat" }).agent, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: true });
+    expect(rowActions(flat().agent, go)).toMatchObject({ openAgent: "bind", closePane: true });
   });
   it("gives a plain terminal Open existing terminal and no chat button", () => {
-    expect(rowActions(plainPane({ program: "vim", isShell: false }).agent, go)).toEqual({ openAgent: null, openTerminal: true, restart: false });
+    expect(rowActions(plainPane({ program: "vim", isShell: false }).agent, go)).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
   });
   it("offers nothing that needs navigation without it, nor a terminal without an attach command, and shows restart when possible", () => {
-    expect(rowActions(flat({ paseoAgentId: "c" }).agent, { ...go, canNavigate: false })).toMatchObject({ openAgent: null, openTerminal: false });
+    expect(rowActions(flat({ paseoAgentId: "c" }).agent, { ...go, canNavigate: false })).toMatchObject({ openAgent: null, openTerminal: false, closePane: true });
     expect(rowActions(flat({ attach: null }).agent, go).openTerminal).toBe(false);
     expect(rowActions(flat({ canRestart: true }).agent, go).restart).toBe(true);
   });
-  it("disables chat and restart for remote herdr-core panes while keeping terminal attach available", () => {
+  it("disables chat, restart, and closePane for remote herdr-core panes while keeping terminal attach available", () => {
     expect(remoteHostOf("hc:homelab/t3")).toBe("homelab");
     expect(remoteHostOf("hc:t1n")).toBeNull();
     expect(remoteHostOf("tmux:%1")).toBeNull();
     const remote = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", canRestart: true }).agent;
-    expect(rowActions(remote, go)).toEqual({ openAgent: null, openTerminal: true, restart: false });
+    expect(rowActions(remote, go)).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
     expect(primaryRowAction(rowActions(remote, go))).toBe("openTerminal");
     // A remote pane that already has a chat still opens it: nothing needs binding on this machine.
     const bound = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", paseoAgentId: "chat" }).agent;
-    expect(rowActions(bound, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false });
+    expect(rowActions(bound, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: false });
     expect(primaryRowAction(rowActions(bound, go))).toBe("openAgent");
   });
 });

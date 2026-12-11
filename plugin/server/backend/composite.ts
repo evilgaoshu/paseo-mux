@@ -290,9 +290,9 @@ const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
   atomic: 2,
 };
 
-function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
+function defaultCapabilitiesForSlot(_slot: BackendSlot): BackendCapabilities {
   return {
-    closePane: slot === "rex",
+    closePane: true,
     processIdentity: { local: true, remote: false },
     guardedWrite: "best-effort",
   };

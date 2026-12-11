@@ -1150,4 +1150,55 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(afterFastTurn.agents[0]?.agent_status).toBe("idle");
     expect(afterFastTurn.agents[0]?.completion_seq).toBeGreaterThan(seqBefore);
   });
+
+  it("closes individual panes via kill-pane, invalidates snapshots, validates IDs, and reports closePane capability", async () => {
+    const calls: string[][] = [];
+    let alive = true;
+    let noServer = false;
+    const client = createTmuxClient({
+      snapshotCacheTtlMs: 60_000,
+      hookStore: { stateDir: join(dir, "close-pane-hooks"), home: dir, env: {} },
+      execTmux: async (args) => {
+        calls.push([...args]);
+        if (noServer) {
+          throw Object.assign(new Error("no server running"), { stderr: "no server running on /tmp/tmux/default" });
+        }
+        if (args[0] === "list-panes") {
+          return {
+            stdout: alive
+              ? [`%7`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/7`, `zsh`, `zsh`].join(SEP) + "\n"
+              : "",
+            stderr: "",
+          };
+        }
+        if (args[0] === "kill-pane") {
+          alive = false;
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 100,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cwd: "/repo" }],
+      }),
+    });
+
+    expect(client.capabilities("tmux:%7").closePane).toBe(true);
+    expect((await client.listPanes()).panes).toHaveLength(1);
+
+    const res = await client.request("pane.close", { pane_id: "tmux:%7" });
+    expect(res).toEqual({ type: "ok" });
+    expect(calls.find((c) => c[0] === "kill-pane")).toEqual(["kill-pane", "-t", "%7"]);
+
+    // Snapshot cache was invalidated, so listPanes re-fetches and sees the closed pane gone.
+    expect((await client.listPanes()).panes).toHaveLength(0);
+
+    await expect(client.closePane("tmux:bad-id")).rejects.toMatchObject({ code: "invalid_params" });
+
+    noServer = true;
+    await expect(client.closePane("tmux:%7")).rejects.toMatchObject({ code: "not_found" });
+  });
 });

@@ -9,7 +9,8 @@ import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
-import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCreateRpc, muxCompanionRpc, muxTargetRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc, muxPaneCreateRpc, muxCompanionRpc, muxTargetRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { FakeBackend } from "./fake-backend.js";
 
 let fake: FakeBackend;
@@ -634,4 +635,131 @@ it("a failed status check reads as unknown, and a failed install surfaces its er
   });
   expect(await call(muxCompanionRpc, { action: "status" })).toEqual({ state: "unknown" });
   await expect(call(muxCompanionRpc, { action: "install" })).rejects.toThrow("Pi isn't set up yet");
+});
+
+describe("mux.pane.close", () => {
+  const replyCloseOk = () => fake.reply("pane.close", { type: "ok" });
+
+  it("rejects remote panes cleanly without touching the backend", async () => {
+    replyCloseOk();
+    const { call } = setup();
+    await expect(
+      call(muxPaneCloseRpc, { terminalId: "hc:box/t1", paneId: "hc:box/t1", archiveChat: true }),
+    ).rejects.toThrow(/remote host box/i);
+    await expect(
+      call(muxPaneCloseRpc, { terminalId: "t-local", paneId: "rex:dev@host/block:b1" }),
+    ).rejects.toThrow(/remote host dev@host/i);
+    expect(fake.requestsFor("pane.close")).toHaveLength(0);
+  });
+
+  it("closes the pane, clears finishedUnseen, and skips chat archival when archiveChat is false or omitted", async () => {
+    replyCloseOk();
+    const finishedUnseen = new FinishedUnseenStore();
+    finishedUnseen.markTurnCompleted("t-p1", null);
+    expect(finishedUnseen.isUnseen("t-p1", null)).toBe(true);
+
+    const listSpy = vi.fn(async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }));
+    const { call } = setup({ finishedUnseen });
+
+    const res1 = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "t-p1", paneId: "p1", archiveChat: false }, { agents: { list: listSpy } }),
+    );
+    expect(res1).toEqual({ closed: true, archived: [], archiveFailures: [] });
+    expect(fake.requestsFor("pane.close").at(-1)?.params).toEqual({ pane_id: "p1" });
+    expect(finishedUnseen.isUnseen("t-p1", null)).toBe(false);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    // Omitted archiveChat also defaults to not archiving.
+    const res2 = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "t-p1", paneId: "p1" }, { agents: { list: listSpy } }),
+    );
+    expect(res2).toEqual({ closed: true, archived: [], archiveFailures: [] });
+    expect(listSpy).not.toHaveBeenCalled();
+  });
+
+  it("archives unarchived mux-* chats bound to terminalId when archiveChat is true", async () => {
+    replyCloseOk();
+    const finishedUnseen = new FinishedUnseenStore();
+    finishedUnseen.markTurnCompleted("t-p1", null);
+    const archivedIds: string[] = [];
+    const paseo = {
+      agents: {
+        ...list([
+          paseoAgent("chat-1", "mux-pi", "t-p1"),
+          paseoAgent("chat-2", "mux-pi", "t-p1"),
+          paseoAgent("chat-archived", "mux-pi", "t-p1", { archivedAt: "2026-01-01T00:00:00Z" }),
+          paseoAgent("chat-other", "mux-pi", "t-p2"),
+          paseoAgent("chat-foreign", "claude", "t-p1"),
+        ]).agents,
+        ref: (id: string) => ({
+          archive: async () => { archivedIds.push(id); },
+        }),
+      },
+    };
+    const { call } = setup({ finishedUnseen });
+
+    const res = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "t-p1", paneId: "p1", archiveChat: true }, paseo),
+    );
+    expect(res).toEqual({ closed: true, archived: ["chat-1", "chat-2"], archiveFailures: [] });
+    expect(archivedIds).toEqual(["chat-1", "chat-2"]);
+    expect(finishedUnseen.isUnseen("t-p1", null)).toBe(false);
+  });
+
+  it("reports partial archive failures and chat listing failure after the pane is already closed", async () => {
+    replyCloseOk();
+    const { call } = setup();
+
+    // Partial archive failure (one succeeds, one rejects)
+    const partialPaseo = {
+      agents: {
+        ...list([
+          paseoAgent("chat-ok", "mux-pi", "t-p1"),
+          paseoAgent("chat-fail", "mux-pi", "t-p1"),
+        ]).agents,
+        ref: (id: string) => ({
+          archive: async () => {
+            if (id === "chat-fail") throw new Error("disk full");
+          },
+        }),
+      },
+    };
+    const partial = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "t-p1", paneId: "p1", archiveChat: true }, partialPaseo),
+    );
+    expect(partial).toEqual({
+      closed: true,
+      archived: ["chat-ok"],
+      archiveFailures: [{ id: "chat-fail", error: "disk full" }],
+    });
+
+    // Listing failure after pane.close already succeeded: still returns closed: true with failure recorded.
+    const brokenListPaseo = {
+      agents: {
+        list: async () => { throw new Error("paseo list unavailable"); },
+      },
+    };
+    const listFailed = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "t-p1", paneId: "p1", archiveChat: true }, brokenListPaseo),
+    );
+    expect(listFailed.closed).toBe(true);
+    expect(listFailed.archived).toEqual([]);
+    expect(listFailed.archiveFailures).toEqual([
+      { id: "t-p1", error: expect.stringContaining("paseo list unavailable") },
+    ]);
+  });
+
+  it("propagates backend close failure without clearing finishedUnseen or archiving chats", async () => {
+    fake.replyError("pane.close", "pane_not_found", "pane already gone");
+    const finishedUnseen = new FinishedUnseenStore();
+    finishedUnseen.markTurnCompleted("t-p1", null);
+    const listSpy = vi.fn();
+    const { call } = setup({ finishedUnseen });
+
+    await expect(
+      call(muxPaneCloseRpc, { terminalId: "t-p1", paneId: "p1", archiveChat: true }, { agents: { list: listSpy } }),
+    ).rejects.toThrow("pane already gone");
+    expect(finishedUnseen.isUnseen("t-p1", null)).toBe(true);
+    expect(listSpy).not.toHaveBeenCalled();
+  });
 });

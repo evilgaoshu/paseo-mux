@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mapAgentExecutable, posixQuote, stripAnsi } from "../backend/shell-quote.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
@@ -34,6 +35,11 @@ export function toLiteralTerminalText(text: string): string {
   return text.replace(/\r\n|\n/g, "\r").replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/g, "");
 }
 
+/** Generate a unique Herdr tab ID matching `RAW_HC_HASH_RE` (`tb` + 32 hex chars). */
+function generateHcTabId(): string {
+  return `tb${randomBytes(16).toString("hex")}`;
+}
+
 export class HerdrCoreAgents {
   private readonly config: HerdrCoreConfig;
   private readonly rpc: HerdrCoreRpc;
@@ -57,7 +63,7 @@ export class HerdrCoreAgents {
       .replace(/[^a-z0-9._-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 40) || `paseo-${Date.now().toString(36)}`;
-    const tabId = DEFAULT_TAB_ID;
+    const tabId = generateHcTabId();
     const term = (await this.rpc.rpcCall(
       "terminal.run",
       {
@@ -111,13 +117,7 @@ export class HerdrCoreAgents {
   ): Promise<TabCreatedResult> {
     const spaceId = params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : DEFAULT_SPACE_ID;
     if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
-    const tabRawId =
-      (params.label ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9._-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 32) || `tab-${Date.now().toString(36)}`;
+    const tabRawId = generateHcTabId();
 
     const term = (await this.rpc.rpcCall(
       "terminal.run",
@@ -165,6 +165,15 @@ export class HerdrCoreAgents {
       );
       this.addresses.prune(term.address);
     }
+    this.snapshots.invalidate();
+    return { type: "ok" };
+  }
+
+  async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    const addr = parseHcPaneId(paneId);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    await this.rpc.rpcCall("terminal.kill", { terminal: addr }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+    this.addresses.prune(addr);
     this.snapshots.invalidate();
     return { type: "ok" };
   }

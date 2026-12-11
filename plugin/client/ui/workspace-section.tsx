@@ -120,7 +120,7 @@ function remoteWorkspaceFootnote(
  * One backend workspace: its host badge (when multiple hosts or remote), name, backend tag, its panes as rows, and "+"
  * to start something new in it. A workspace with panes on another machine says so in its header and footer.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onNew, onShowTerminals }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onShowTerminals }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
@@ -132,6 +132,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   navigation: Navigation;
   onChanged(): void;
   onMore(item: FlatAgent): void;
+  onClosePane?(item: FlatAgent): void;
   onNew(workspaceId: string): void;
   onShowTerminals(): void;
 }) {
@@ -183,6 +184,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
             navigation={navigation}
             onChanged={onChanged}
             onMore={onMore}
+            onClosePane={onClosePane}
           />
         ))}
         {hiddenTerminals > 0 ? (

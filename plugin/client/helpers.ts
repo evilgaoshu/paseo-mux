@@ -318,6 +318,8 @@ export interface RowActions {
   openTerminal: boolean;
   /** Restart the agent in place; never offered for a remote `herdr-core` pane (its process is on the other machine). */
   restart: boolean;
+  /** Close the terminal pane on the local backend; never offered for remote panes (this daemon only closes local panes). */
+  closePane: boolean;
   /** Target Paseo host `serverId` when `openAgent` targets a matched remote `herdr-core` host; omitted otherwise. */
   serverId?: string;
   /** Bound Paseo chat `agentId` on `serverId` when `openAgent === "open"` targets a remote host (`null` when `"bind"`); omitted otherwise. */
@@ -383,9 +385,10 @@ export function rowActions(
   const hasCwd = Boolean(agent.cwd);
   const openTerminal = Boolean(canNavigate && agent.attach && (hasCwd || remote));
   const restart = remote ? false : agent.canRestart;
+  const closePane = !remote;
 
   if (!canNavigate) {
-    return { openAgent: null, openTerminal, restart };
+    return { openAgent: null, openTerminal, restart, closePane };
   }
 
   if (remote && agent.terminalId && machine) {
@@ -417,28 +420,30 @@ export function rowActions(
           openAgent: "open",
           openTerminal,
           restart,
+          closePane,
           serverId: resolvedTarget.serverId,
           remoteAgentId,
         };
       }
       if (agent.paseoAgentId) {
-        return { openAgent: "open", openTerminal, restart };
+        return { openAgent: "open", openTerminal, restart, closePane };
       }
       if (!agent.plain && agent.provider && hasCwd && targetSupportsProvider(resolvedTarget, agent.provider)) {
         return {
           openAgent: "bind",
           openTerminal,
           restart,
+          closePane,
           serverId: resolvedTarget.serverId,
           remoteAgentId: null,
         };
       }
-      return { openAgent: null, openTerminal, restart };
+      return { openAgent: null, openTerminal, restart, closePane };
     }
 
     // Still probing the target host: a chat may be bound there, so don't let a tap fall through to the terminal yet.
     if (localTerminalId && paneIdValid && !resolvedTarget && opts.remoteLoading && !agent.paseoAgentId) {
-      return { openAgent: null, openTerminal, restart, remoteLoading: true };
+      return { openAgent: null, openTerminal, restart, closePane, remoteLoading: true };
     }
   }
 
@@ -446,6 +451,7 @@ export function rowActions(
     openAgent: agent.paseoAgentId ? "open" : !remote && !agent.plain && agent.provider && hasCwd ? "bind" : null,
     openTerminal,
     restart,
+    closePane,
   };
 }
 
@@ -560,6 +566,25 @@ export function archiveFailureMessage(total: number, failures: readonly { error:
 /** Button text for archiving `count` duplicate chats. */
 export function archiveDuplicatesLabel(count: number): string {
   return `Archive ${count} duplicate ${count === 1 ? "chat" : "chats"}`;
+}
+
+/**
+ * Toast text and variant after `mux.pane.close` succeeds. Surfaces a warning with the first error when
+ * any linked chat failed to archive, while confirming the pane itself closed.
+ */
+export function paneCloseToast(result: {
+  archived: readonly string[];
+  archiveFailures: readonly { error: string }[];
+}): { message: string; variant: "success" | "warning" } {
+  const failed = result.archiveFailures.length;
+  if (failed > 0) {
+    const total = result.archived.length + failed;
+    return {
+      message: `Pane closed, but couldn't archive ${failed} of ${total} linked ${total === 1 ? "chat" : "chats"}: ${result.archiveFailures[0]!.error}`,
+      variant: "warning",
+    };
+  }
+  return { message: "Pane closed", variant: "success" };
 }
 
 export type CompanionAction = "install" | "replace";

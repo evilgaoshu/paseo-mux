@@ -1,6 +1,6 @@
 import { basename, isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxAgentRestartRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type FolderSuggestion } from "../shared/rpc.js";
+import { muxAgentRestartRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxPaneCloseRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type FolderSuggestion } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -164,5 +164,45 @@ export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle"
       cwd: created.root_pane.cwd ?? created.root_pane.foreground_cwd ?? null,
       attach: await attach.terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id }),
     };
+  });
+}
+
+export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, finishedUnseen } = ctx;
+  server.handle(muxPaneCloseRpc, async ({ terminalId, paneId, archiveChat }, { paseo }) => {
+    const remoteHost = remoteHostOf(terminalId) ?? remoteHostOf(paneId);
+    if (remoteHost) {
+      throw new Error(`Panes on remote host ${remoteHost} can't be closed from this Paseo daemon.`);
+    }
+    const { backendMode } = await deps.readSettings();
+    const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+    await active.req("pane.close", { pane_id: paneId });
+    finishedUnseen.clearTerminal(terminalId);
+
+    const archived: string[] = [];
+    const archiveFailures: Array<{ id: string; error: string }> = [];
+    if (archiveChat === true) {
+      let chats: MuxChat[];
+      try {
+        chats = await muxChats(paseo, deps.harnesses);
+      } catch (error) {
+        archiveFailures.push({ id: terminalId, error: `Paseo's chat list is unavailable (${errorMessage(error)})` });
+        return { closed: true as const, archived, archiveFailures };
+      }
+      const ids = [...new Set(chats.filter((chat) => chat.terminalId === terminalId).map((chat) => chat.agentId))];
+      if (ids.length > 0) {
+        // `async` turns a synchronous throw from ref()/archive() into that id's failure instead of rejecting the whole call.
+        const results = await Promise.allSettled(ids.map(async (id) => paseo.agents.ref(id).archive()));
+        for (let i = 0; i < ids.length; i++) {
+          const res = results[i]!;
+          if (res.status === "fulfilled") {
+            archived.push(ids[i]!);
+          } else {
+            archiveFailures.push({ id: ids[i]!, error: errorMessage(res.reason) });
+          }
+        }
+      }
+    }
+    return { closed: true as const, archived, archiveFailures };
   });
 }
