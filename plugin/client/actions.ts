@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { errorMessage, remoteHostOf, needsHomeExpansion, validateFolder } from "./helpers.js";
-import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import type { OverviewAgent } from "../shared/rpc.js";
+import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import type { LaunchBackendWire, OverviewAgent } from "../shared/rpc.js";
 
 /** A command a Paseo terminal runs without a shell. */
 export interface AttachSpec { command: string; args: string[] }
@@ -157,6 +157,10 @@ export async function launchMuxAgent(
     title?: string;
     /** Asks the daemon for the absolute form of a `~` path (the client can't know the daemon's home). */
     resolve?: (folder: string) => Promise<string | null>;
+    /** Existing backend workspace id to open the new agent tab in directly (skips cwd reverse lookup). */
+    workspaceId?: string;
+    /** Target backend for launching in a new folder (`"auto"` overrides `defaultLaunchBackend` with automatic priority). */
+    backend?: LaunchBackendWire;
   } = {},
 ): Promise<NewAgentResult> {
   const invalid = validateFolder(folder);
@@ -169,10 +173,14 @@ export async function launchMuxAgent(
   }
   const baseName = cwd.split(/[\\/]+/).filter(Boolean).at(-1) ?? cwd;
   const workspace = await paseo.workspaces.open(cwd);
+  const providerOptions: Record<string, unknown> = {};
+  if (options.workspaceId) providerOptions[MUX_WORKSPACE_OPTION] = options.workspaceId;
+  else if (options.backend) providerOptions[MUX_BACKEND_OPTION] = options.backend;
   const chat = await workspace.agents.create({
     title: options.title?.trim() || baseName,
     config: {
       provider: `${provider}/${NATIVE_DEFAULT_MODEL}`,
+      ...(Object.keys(providerOptions).length > 0 ? { options: providerOptions } : {}),
     },
   });
   return { agentId: chat.id, note: null };

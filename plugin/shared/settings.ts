@@ -10,6 +10,9 @@ export type HarnessSettingKey = (typeof HARNESS_SETTING_KEYS)[number];
 export const BACKEND_MODES = ["auto", "herdr-core", "tmux", "rex"] as const;
 export type BackendMode = (typeof BACKEND_MODES)[number];
 
+export const LAUNCH_BACKENDS = ["auto", "herdr-core", "rex", "tmux"] as const;
+export type LaunchBackend = (typeof LAUNCH_BACKENDS)[number];
+
 export const muxSettings = defineSettings({
   id: "mux-connection",
   scope: "host",
@@ -17,6 +20,8 @@ export const muxSettings = defineSettings({
   schema: z.object({
     /** Which terminal backend(s) to use: `auto` runs herdr-core + tmux + Rex simultaneously; single values restrict to one. */
     backendMode: z.enum(BACKEND_MODES).default("auto"),
+    /** Default target backend for new panes/workspaces when `backendMode === "auto"`. Ignored under single-backend modes. */
+    defaultLaunchBackend: z.enum(LAUNCH_BACKENDS).default("auto"),
     /** Optional explicit Unix socket path for `herdr-core` (`hc`); empty uses `HC_SOCKET`, `${XDG_RUNTIME_DIR}/herdr-core/<session>.sock`, or `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<session>/<session>.sock`. */
     herdrCoreSocketPath: z.string().default(""),
     /** Optional explicit path to the `rex` binary; empty uses `PATH`. */

@@ -23,6 +23,9 @@ export type BackendKind = z.infer<typeof backendKindSchema>;
 export const backendModeSchema = z.enum(["auto", "herdr-core", "tmux", "rex"]);
 export type BackendModeWire = z.infer<typeof backendModeSchema>;
 
+export const launchBackendSchema = z.enum(["auto", "herdr-core", "rex", "tmux"]);
+export type LaunchBackendWire = z.infer<typeof launchBackendSchema>;
+
 export const backendsHealthSchema = z.object({
   mode: backendModeSchema,
   herdrCore: z.object({
@@ -48,6 +51,19 @@ export const backendsHealthSchema = z.object({
   }).optional(),
 });
 export type BackendsHealth = z.infer<typeof backendsHealthSchema>;
+
+/**
+ * Currently enabled and healthy backends eligible as launch targets, in canonical priority order
+ * (`herdr-core` > `rex` > `tmux`).
+ */
+export function availableLaunchBackends(backends: BackendsHealth | undefined): BackendKind[] {
+  if (!backends) return [];
+  const out: BackendKind[] = [];
+  if (backends.herdrCore?.enabled && backends.herdrCore.available) out.push("herdr-core");
+  if (backends.rex?.enabled && backends.rex.available) out.push("rex");
+  if (backends.tmux.enabled && backends.tmux.available) out.push("tmux");
+  return out;
+}
 
 export const connectionSchema = z.discriminatedUnion("status", [
   z.object({
@@ -206,6 +222,7 @@ export const muxTargetRpc = defineRpc({
     piEnabled: z.boolean(),
     enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
     backendMode: backendModeSchema.optional(),
+    defaultLaunchBackend: launchBackendSchema.optional(),
   }),
 });
 
@@ -238,6 +255,8 @@ export const muxOverviewRpc = defineRpc({
     paseoUsageGuard: paseoUsageGuardSchema.optional(),
     /** Per-backend health (herdr-core, Rex, tmux) under the configured `backendMode`. */
     backends: backendsHealthSchema.optional(),
+    /** Configured default target backend for new panes/workspaces (effective only when `backendMode === "auto"`). */
+    defaultLaunchBackend: launchBackendSchema.optional(),
     /** ISO, the daemon's clock when it built this answer; the client corrects its own clock skew with it. */
     serverNow: z.string().optional(),
     /** How often the plugin samples the backend for state changes; state times are only accurate to about this. */
@@ -374,6 +393,8 @@ export const muxWorkspaceCreateRpc = defineRpc({
   input: z.object({
     cwd: z.string().trim().min(1, "Enter a folder path"),
     label: z.string().trim().max(80).optional(),
+    /** Target backend (`"auto"` uses priority order; a specific backend fails cleanly without fallback). */
+    backend: launchBackendSchema.optional(),
   }),
   output: z.object({
     workspaceId: z.string(),
