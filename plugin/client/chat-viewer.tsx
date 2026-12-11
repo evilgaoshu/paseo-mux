@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Platform } from "react-native";
 import { useAgent, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
 import { muxPaneSeenRpc } from "../shared/rpc.js";
 import { useAppForeground } from "./ui/hooks.js";
@@ -49,50 +50,83 @@ export function isWindowFocused(doc: FocusDocument | undefined = getFocusDocumen
 }
 
 /**
+ * The document whose focus and input decide attention: only on web (desktop browser / Electron) with
+ * `document.hasFocus()`. React Native (Hermes) can carry a `window`/`document` polyfill with `addEventListener` that
+ * never delivers DOM input events, so treating it as a window would idle a mobile chat out after
+ * {@link CHAT_VIEWER_IDLE_MS} and release its lease while the user is reading it.
+ */
+function getAttentionDocument(): FocusDocument | undefined {
+  if (Platform?.OS !== "web") return undefined;
+  const doc = getFocusDocument();
+  return typeof doc?.hasFocus === "function" ? doc : undefined;
+}
+
+/**
  * Whether someone is attending the desktop/web window: it has focus (embedded frames included) and got input within
- * {@link CHAT_VIEWER_IDLE_MS}. Always true on platforms without window events (React Native), where
- * `useAppForeground()` and the OS screen lock cover the same ground.
+ * {@link CHAT_VIEWER_IDLE_MS}. Always true off web (React Native), where `useAppForeground()` and the OS screen lock
+ * cover the same ground.
+ *
+ * The {@link CHAT_VIEWER_ATTENTION_CHECK_MS} check only runs while the window is attended: once it is blurred or idle
+ * nothing needs polling, and `focus` or any input re-checks at once and restarts it.
  */
 function useWindowAttended(): boolean {
-  const [attended, setAttended] = useState(() => isWindowFocused());
+  const [attended, setAttended] = useState(() => {
+    const doc = getAttentionDocument();
+    return doc ? isWindowFocused(doc) : true;
+  });
   useEffect(() => {
+    const doc = getAttentionDocument();
+    if (!doc) return;
     const win = getFocusWindow();
-    const doc = getFocusDocument();
-    if (!win?.addEventListener && typeof doc?.hasFocus !== "function") return;
     let focused = isWindowFocused(doc);
     let idle = false;
     let lastInputAt = Date.now();
-    const publish = () => setAttended(focused && !idle);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    // Publish, then run the periodic check exactly while attended: `timer !== null` <=> `focused && !idle`.
+    const update = () => {
+      const isAttended = focused && !idle;
+      setAttended(isAttended);
+      if (isAttended && timer === null) {
+        timer = setInterval(recheck, CHAT_VIEWER_ATTENTION_CHECK_MS);
+      } else if (!isAttended && timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const recheck = () => {
+      focused = isWindowFocused(doc);
+      idle = Date.now() - lastInputAt >= CHAT_VIEWER_IDLE_MS;
+      update();
+    };
     const onFocus = () => {
       focused = true;
       idle = false;
       lastInputAt = Date.now();
-      publish();
+      update();
     };
     // Focus moving into an embedded frame (a plugin HTML frame or Mermaid diagram in the chat, a desktop browser tab)
     // blurs the window too, while the document keeps focus: ask the document instead of assuming the app was left.
     const onBlur = () => {
       focused = isWindowFocused(doc);
-      publish();
+      update();
     };
+    // Hot path (pointermove): while the check runs the window is attended and the timestamp is all that changes.
+    // Otherwise the window was blurred or idle: input ends idleness, and asking the document catches focus that came
+    // back without a `focus` event on this window (the user clicked straight into an embedded frame).
     const onInput = () => {
       lastInputAt = Date.now();
-      if (!idle) return;
-      idle = false;
-      publish();
-    };
-    const recheck = () => {
+      if (timer !== null) return;
       focused = isWindowFocused(doc);
-      idle = Date.now() - lastInputAt >= CHAT_VIEWER_IDLE_MS;
-      publish();
+      idle = false;
+      update();
     };
-    publish();
+    update();
     win?.addEventListener?.("focus", onFocus);
     win?.addEventListener?.("blur", onBlur);
     for (const type of ACTIVITY_EVENTS) win?.addEventListener?.(type, onInput, ACTIVITY_LISTENER_OPTIONS);
-    const timer = setInterval(recheck, CHAT_VIEWER_ATTENTION_CHECK_MS);
     return () => {
-      clearInterval(timer);
+      if (timer !== null) clearInterval(timer);
+      timer = null;
       win?.removeEventListener?.("focus", onFocus);
       win?.removeEventListener?.("blur", onBlur);
       for (const type of ACTIVITY_EVENTS) win?.removeEventListener?.(type, onInput, ACTIVITY_LISTENER_OPTIONS);
