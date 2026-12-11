@@ -88,7 +88,12 @@ function loadFixtures(): { manifest: FixtureManifest; items: LoadedFixture[] } {
   return { manifest, items };
 }
 
-function makeApprovalHarness(screen: string, agent: ApprovalHarnessId) {
+function makeApprovalHarness(
+  initialScreen: string,
+  agent: ApprovalHarnessId,
+  opts: { onKeys?: (keys: readonly string[], currentScreen: string) => string } = {},
+) {
+  let screen = initialScreen;
   const pid = 5150;
   const sentKeys: string[][] = [];
   const controller = new AbortController();
@@ -138,7 +143,9 @@ function makeApprovalHarness(screen: string, agent: ApprovalHarnessId) {
         if (params.expected_screen_hash !== hashGuardedScreen(screen)) {
           return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
         }
-        sentKeys.push(params.keys as string[]);
+        const keys = params.keys as string[];
+        sentKeys.push(keys);
+        if (opts.onKeys) screen = opts.onKeys(keys, screen);
         return { type: "ok", mode: "best-effort" };
       }
       return {};
@@ -147,7 +154,11 @@ function makeApprovalHarness(screen: string, agent: ApprovalHarnessId) {
   };
   const target: ConfigTarget = { pid, ref: { kind: "id", value: "s-fixture" }, instanceId: `${pid}@1` };
   const ctx: ApprovalContext = { pane, status: "blocked" };
-  const support = createTuiApprovalSupport({ label: HARNESS_LABELS[agent], harness: agent });
+  const support = createTuiApprovalSupport({
+    label: HARNESS_LABELS[agent],
+    harness: agent,
+    sleep: async () => {},
+  });
   return { support, target, ctx, signal: controller.signal, sentKeys };
 }
 
@@ -207,7 +218,7 @@ describe("real captured TUI screen fixtures", () => {
     }
   });
 
-  it("parses real Claude Code 2.1.332 trust-prompt (unnumbered, default cursor on No, exit) safely", async () => {
+  it("parses real Claude Code 2.1.332 trust-prompt (unnumbered, default cursor on No, exit) and confirms via verified Down then Enter", async () => {
     const fixture = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === "trust-prompt");
     expect(fixture).toBeDefined();
     const parsed = parseDialog(fixture!.screen, "Claude Code", "claude");
@@ -223,22 +234,37 @@ describe("real captured TUI screen fixtures", () => {
         scope: "persistent",
         workspaceTrust: true,
         label: "Yes, I trust this folder",
-        keySequence: null,
+        keySequence: ["down", "enter"],
         highlighted: false,
         readOnly: false,
       },
     ]);
 
-    // Because Claude defaults the cursor to "No, exit", Allow MUST fail closed without sending Enter.
-    const h = makeApprovalHarness(fixture!.screen, "claude");
-    const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+    // Happy path: Allow navigates Down, verifies the cursor moved to "Yes, I trust this folder", and only then sends Enter.
+    const moved = makeApprovalHarness(fixture!.screen, "claude", {
+      onKeys: (keys, current) =>
+        keys.length === 1 && keys[0] === "down"
+          ? current.replace(" ❯ No, exit\n   Yes, I trust this folder", "   No, exit\n ❯ Yes, I trust this folder")
+          : current,
+    });
+    const snap = await moved.support.snapshotApprovals!(moved.target, null, moved.signal, moved.ctx);
     expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
     const pending = snap !== "unsupported" ? snap.pending[0]! : null;
-    expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+    expect(await moved.support.resolveApproval!(moved.target, pending!.id, { type: "allow" }, moved.signal, moved.ctx)).toMatchObject({
+      type: "resolved",
+      outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+    });
+    expect(moved.sentKeys).toEqual([["down"], ["enter"]]);
+
+    // Fail-closed path: if the terminal drops Down and stays on "No, exit", Allow MUST NOT send Enter.
+    const stuck = makeApprovalHarness(fixture!.screen, "claude");
+    const stuckSnap = await stuck.support.snapshotApprovals!(stuck.target, null, stuck.signal, stuck.ctx);
+    const stuckPending = stuckSnap !== "unsupported" ? stuckSnap.pending[0]! : null;
+    expect(await stuck.support.resolveApproval!(stuck.target, stuckPending!.id, { type: "allow" }, stuck.signal, stuck.ctx)).toMatchObject({
       type: "rejected",
       code: "unsafe_selection",
     });
-    expect(h.sentKeys).toEqual([]);
+    expect(stuck.sentKeys).toEqual([["down"]]);
   });
 
   it("parses real Codex 0.174.0 trust-prompt (Trust and continue / Back to Agent Command Center)", async () => {
