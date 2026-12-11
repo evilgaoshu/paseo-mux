@@ -90,11 +90,63 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  * }} RedactContext
  *
  * @typedef {{
+ *   label: string;
+ *   keys: string[];
+ *   expectedStatus: "idle" | "working" | "blocked";
+ *   expectedDialog: boolean;
+ *   expectPaneDead?: boolean;
+ *   waitFor?: RegExp;
+ *   waitNotMatch?: RegExp;
+ *   waitTimeoutMs?: number;
+ *   settleMs?: number;
+ * }} SequenceActionSpec
+ *
+ * @typedef {{
+ *   agent: AgentId;
+ *   scenario: string;
+ *   description: string;
+ *   captureMode: "safe" | "prompts";
+ *   captureAnsi?: boolean;
+ *   isolatedConfig: boolean;
+ *   gitInit?: boolean;
+ *   cols?: number;
+ *   rows?: number;
+ *   argv: string[];
+ *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
+ *   extraEnv?: (ctx: { cwd: string; configDir: string }) => Record<string, string>;
+ *   secrets?: () => string[];
+ *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
+ *   initialExpectedStatus: "idle" | "working" | "blocked";
+ *   initialExpectedDialog: boolean;
+ *   initialWaitFor?: RegExp;
+ *   actions: SequenceActionSpec[];
+ * }} SequenceSpec
+ *
+ * @typedef {{
+ *   index: number;
+ *   label: string;
+ *   keys: string[] | null;
+ *   tmuxKeys: string[] | null;
+ *   screenFile: string;
+ *   screenSha256: string;
+ *   expectedStatus: "idle" | "working" | "blocked";
+ *   expectedDialog: boolean;
+ *   paneDead: boolean;
+ *   redactions: string[];
+ * }} CapturedSequenceStepMeta
+ *
+ * @typedef {{
  *   identical: boolean;
  *   normalizedIdentical: boolean;
  *   changedLines: number;
  *   diffText: string;
  * }} ScreenDiffResult
+ *
+ * @typedef {{
+ *   normalizedIdentical: boolean;
+ *   changedSteps: number;
+ *   diffText: string;
+ * }} SequenceDiffResult
  */
 
 const USAGE = `Usage: node scripts/capture-tui-fixtures.mjs [options]
@@ -413,6 +465,7 @@ export function redactScreenText(text, ctx = {}) {
 export function normalizeScreenForDiff(text) {
   return trimCapturedScreen(text)
     .replace(/^\n+/, "")
+    .replace(/^Pane is dead \(status (\d+), [^)]+\)$/gm, "Pane is dead (status $1, <DATE>)")
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TIMESTAMP>")
     .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<TIME>")
@@ -423,6 +476,7 @@ export function normalizeScreenForDiff(text) {
     .replace(/^❯[\s\u00a0]*(?:Try "[^"]*")?$/gm, "❯ <PROMPT>")
     .replace(/^(\s*⏸ [^\n]*?)\s+◐ [^\n]*$/gm, "$1")
     .replace(/^\s+◐ [^\n]*$/gm, "")
+    .replace(/^\s{20,}(?:(?:auto|plan|accept-edits)\s*·\s*)?Gemini [^\n]*$/gm, "")
     .replace(/(?:^[ \u2800-\u28FF]*[\u2801-\u28FF][ \u2800-\u28FF]*\n){4,}/gm, "<SPLASH_ART>\n")
     .replace(
       /^  To get started, describe a task or try one of these commands:\n\n(?:  \/[a-z]+ - [^\n]+\n)+/gm,
@@ -512,6 +566,105 @@ export function diffFixtureScreens(expectedText, actualText, opts = {}) {
     normalizedIdentical: false,
     changedLines,
     diffText: [...header, ...body].join("\n"),
+  };
+}
+
+/**
+ * Translate a canonical plugin key token (matching `server/tmux/pane-io.ts`) to a tmux `send-keys` key name.
+ * @param {string} key
+ * @returns {string}
+ */
+export function mapPluginKeyToTmux(key) {
+  const trimmed = key.trim();
+  const lower = trimmed.toLowerCase();
+  switch (lower) {
+    case "esc":
+    case "escape":
+      return "Escape";
+    case "enter":
+    case "return":
+      return "Enter";
+    case "tab":
+      return "Tab";
+    case "shift+tab":
+      return "BTab";
+    case "space":
+      return "Space";
+    case "backspace":
+      return "BSpace";
+    case "delete":
+    case "del":
+      return "DC";
+    case "up":
+      return "Up";
+    case "down":
+      return "Down";
+    case "left":
+      return "Left";
+    case "right":
+      return "Right";
+    case "home":
+      return "Home";
+    case "end":
+      return "End";
+    case "pageup":
+    case "pgup":
+      return "PPage";
+    case "pagedown":
+    case "pgdn":
+      return "NPage";
+    case "minus":
+      return "-";
+    case "plus":
+      return "+";
+    default:
+      return trimmed;
+  }
+}
+
+/**
+ * Diff two recorded interactive frame sequences step-by-step (keys + normalized screen per step).
+ * @param {ReadonlyArray<{ label: string; keys: readonly string[] | null; screen: string }>} expectedSteps
+ * @param {ReadonlyArray<{ label: string; keys: readonly string[] | null; screen: string }>} actualSteps
+ * @param {{ label?: string }} [opts]
+ * @returns {SequenceDiffResult}
+ */
+export function diffFixtureSequences(expectedSteps, actualSteps, opts = {}) {
+  const baseLabel = opts.label ?? "sequence";
+  /** @type {string[]} */
+  const diffs = [];
+  let changedSteps = 0;
+  const maxLen = Math.max(expectedSteps.length, actualSteps.length);
+  for (let i = 0; i < maxLen; i++) {
+    const exp = expectedSteps[i];
+    const act = actualSteps[i];
+    const stepLabel = `${baseLabel}[${i}:${act?.label ?? exp?.label ?? "step"}]`;
+    if (!exp || !act) {
+      changedSteps += 1;
+      diffs.push(
+        `--- expected/${stepLabel}\n+++ actual/${stepLabel}\n${exp ? `-step ${exp.label} present` : "+step missing in expected"}\n${act ? `+step ${act.label} present` : "-step missing in actual"}`,
+      );
+      continue;
+    }
+    const expKeys = JSON.stringify(exp.keys);
+    const actKeys = JSON.stringify(act.keys);
+    const screenDiff = diffFixtureScreens(exp.screen, act.screen, { label: stepLabel });
+    if (expKeys !== actKeys || !screenDiff.normalizedIdentical) {
+      changedSteps += 1;
+      const parts = [];
+      if (expKeys !== actKeys) {
+        parts.push(`--- expected/${stepLabel} keys\n+++ actual/${stepLabel} keys\n-${expKeys}\n+${actKeys}`);
+      }
+      if (!screenDiff.normalizedIdentical) {
+        parts.push(screenDiff.diffText);
+      }
+      diffs.push(parts.join("\n"));
+    }
+  }
+  return {
+    normalizedIdentical: changedSteps === 0,
+    changedSteps,
+    diffText: diffs.join("\n\n"),
   };
 }
 
@@ -1460,6 +1613,266 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
 }
 
 /**
+ * Build the deterministic list of interactive frame-sequence capture specs for the requested agents.
+ * Each sequence captures an initial settled screen, sends canonical plugin key sequences (mapped via
+ * `mapPluginKeyToTmux` just like `server/tmux/pane-io.ts`), and captures each subsequent settled screen.
+ *
+ * Safe mode spends ZERO LLM tokens and never mutates host CLI settings:
+ * - `claude`, `codex`, `pi` run in fully isolated config dirs with placeholder API keys so both Allow and Deny
+ *   workspace-trust transitions are captured end-to-end.
+ * - `agy` stops at `Select login method` when `HOME` is isolated and persists `trustedWorkspaces` into host
+ *   `~/.gemini/antigravity-cli/settings.json` if Allow is confirmed, so safe mode captures `trust-prompt-nav-deny`
+ *   (Down -> Up -> Esc) without mutating host settings.
+ *
+ * @param {readonly AgentId[]} agents
+ * @param {boolean} [includePrompts]
+ * @returns {SequenceSpec[]}
+ */
+export function buildSequenceSpecs(agents, includePrompts = false) {
+  void includePrompts;
+  const placeholderAnthropicKey = "sk-ant-api03-fixture-placeholder-00000000000000000000";
+  const placeholderOpenAiKey = "sk-fixture-placeholder-not-real-00000000000000000000";
+  /** @type {SequenceSpec[]} */
+  const specs = [];
+
+  for (const agent of agents) {
+    if (agent === "claude") {
+      /** @param {string} scenario @param {string} description @param {SequenceActionSpec[]} actions */
+      const claudeTrustSeq = (scenario, description, actions) => ({
+        agent: /** @type {const} */ ("claude"),
+        scenario,
+        description,
+        captureMode: /** @type {const} */ ("safe"),
+        isolatedConfig: true,
+        argv: ["claude", "--bare"],
+        extraEnv: (/** @type {{ cwd: string; configDir: string }} */ { configDir }) => ({
+          CLAUDE_CONFIG_DIR: configDir,
+          ANTHROPIC_API_KEY: placeholderAnthropicKey,
+        }),
+        setup: async (/** @type {{ cwd: string; configDir: string }} */ { configDir }) => {
+          await fsp.writeFile(
+            path.join(configDir, ".claude.json"),
+            JSON.stringify({
+              hasCompletedOnboarding: true,
+              customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+            }),
+          );
+        },
+        initialExpectedStatus: /** @type {const} */ ("blocked"),
+        initialExpectedDialog: true,
+        initialWaitFor: /Is this a project you created or one you trust\?/i,
+        actions,
+      });
+
+      specs.push(
+        claudeTrustSeq(
+          "trust-prompt-allow",
+          "Interactive workspace trust Allow sequence: initial (No, exit highlighted) -> Down (Yes, I trust this folder) -> Enter (idle prompt)",
+          [
+            {
+              label: "after-down",
+              keys: ["down"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /❯\s+Yes, I trust this folder/,
+              settleMs: 600,
+            },
+            {
+              label: "after-enter",
+              keys: ["enter"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Is this a project you created or one you trust\?/i,
+              waitFor: /^❯/m,
+              settleMs: 1200,
+            },
+          ],
+        ),
+        claudeTrustSeq(
+          "trust-prompt-deny",
+          "Interactive workspace trust Deny sequence: initial (No, exit highlighted) -> Esc (exits untrusted folder)",
+          [
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              expectPaneDead: true,
+              waitFor: /didn't start because this folder isn't/i,
+              settleMs: 600,
+            },
+          ],
+        ),
+      );
+    } else if (agent === "codex") {
+      /** @param {string} scenario @param {string} description @param {SequenceActionSpec[]} actions */
+      const codexTrustSeq = (scenario, description, actions) => ({
+        agent: /** @type {const} */ ("codex"),
+        scenario,
+        description,
+        captureMode: /** @type {const} */ ("safe"),
+        isolatedConfig: true,
+        gitInit: true,
+        argv: ["codex", "-c", 'approval_policy="on-request"'],
+        extraEnv: (/** @type {{ cwd: string; configDir: string }} */ { configDir }) => ({
+          CODEX_HOME: configDir,
+          OPENAI_API_KEY: placeholderOpenAiKey,
+        }),
+        setup: async (/** @type {{ cwd: string; configDir: string }} */ { configDir }) => {
+          await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
+        },
+        initialExpectedStatus: /** @type {const} */ ("blocked"),
+        initialExpectedDialog: true,
+        initialWaitFor: /Trust this folder\?/i,
+        actions,
+      });
+
+      specs.push(
+        codexTrustSeq(
+          "trust-prompt-allow",
+          "Interactive workspace trust Allow sequence: initial (Trust and continue highlighted) -> Enter (idle composer)",
+          [
+            {
+              label: "after-enter",
+              keys: ["enter"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Trust this folder\?/i,
+              waitFor: /OpenAI Codex/,
+              settleMs: 1200,
+            },
+          ],
+        ),
+        codexTrustSeq(
+          "trust-prompt-deny",
+          "Interactive workspace trust Deny sequence: initial (Trust and continue highlighted) -> Esc (Agent Command Center)",
+          [
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Trust this folder\?/i,
+              waitFor: /Command Center/i,
+              settleMs: 1000,
+            },
+          ],
+        ),
+      );
+    } else if (agent === "pi") {
+      /** @param {string} scenario @param {string} description @param {SequenceActionSpec[]} actions */
+      const piTrustSeq = (scenario, description, actions) => ({
+        agent: /** @type {const} */ ("pi"),
+        scenario,
+        description,
+        captureMode: /** @type {const} */ ("safe"),
+        isolatedConfig: true,
+        argv: [
+          "pi",
+          "--no-session",
+          "--no-extensions",
+          "--no-skills",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-mcp",
+          "--no-context-files",
+          "--agent-dir",
+          "__CONFIG_DIR__",
+        ],
+        setup: async (/** @type {{ cwd: string; configDir: string }} */ { cwd, configDir }) => {
+          const binDir = path.join(configDir, "bin");
+          await fsp.mkdir(binDir, { recursive: true });
+          for (const tool of ["fd", "rg"]) {
+            const toolPath = path.join(binDir, tool);
+            await fsp.writeFile(toolPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+          }
+          await fsp.mkdir(path.join(cwd, ".pi"), { recursive: true });
+          await fsp.writeFile(path.join(cwd, ".pi", "settings.json"), JSON.stringify({ quietStartup: false }));
+        },
+        initialExpectedStatus: /** @type {const} */ ("blocked"),
+        initialExpectedDialog: true,
+        initialWaitFor: /Trust project folder\?/i,
+        actions,
+      });
+
+      specs.push(
+        piTrustSeq(
+          "trust-prompt-allow",
+          "Interactive project trust Allow sequence: initial (Trust highlighted) -> Enter (idle prompt)",
+          [
+            {
+              label: "after-enter",
+              keys: ["enter"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Trust project folder\?/i,
+              waitFor: /escape interrupt/i,
+              settleMs: 1200,
+            },
+          ],
+        ),
+        piTrustSeq(
+          "trust-prompt-deny",
+          "Interactive project trust Deny sequence: initial (Trust highlighted) -> Esc (idle untrusted prompt)",
+          [
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Trust project folder\?/i,
+              waitFor: /This project is not trusted/i,
+              settleMs: 1000,
+            },
+          ],
+        ),
+      );
+    } else if (agent === "agy") {
+      specs.push({
+        agent: "agy",
+        scenario: "trust-prompt-nav-deny",
+        description:
+          "Interactive workspace trust navigation & Deny sequence: initial (> Yes, I trust this folder) -> Down (> No, exit) -> Up (> Yes, I trust this folder) -> Esc (exits cleanly; host settings.json untouched)",
+        captureMode: "safe",
+        isolatedConfig: false,
+        argv: ["agy"],
+        initialExpectedStatus: "blocked",
+        initialExpectedDialog: true,
+        initialWaitFor: /Do you trust the contents of this project\?/i,
+        actions: [
+          {
+            label: "after-down",
+            keys: ["down"],
+            expectedStatus: "blocked",
+            expectedDialog: true,
+            waitFor: /^>\s*No, exit/m,
+            settleMs: 600,
+          },
+          {
+            label: "after-up",
+            keys: ["up"],
+            expectedStatus: "blocked",
+            expectedDialog: true,
+            waitFor: /^>\s*Yes, I trust this folder/m,
+            settleMs: 600,
+          },
+          {
+            label: "after-esc",
+            keys: ["esc"],
+            expectedStatus: "idle",
+            expectedDialog: false,
+            expectPaneDead: true,
+            settleMs: 600,
+          },
+        ],
+      });
+    }
+  }
+
+  return specs;
+}
+
+/**
  * Query a binary's `--version` (or `-V`) string safely, closing stdin immediately so CLIs like `agy` never hang.
  * @param {string} bin
  * @param {string[]} [args]
@@ -1706,6 +2119,233 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
 }
 
 /**
+ * Capture a multi-step interactive frame sequence in a dedicated isolated temporary tmux server.
+ * Records the initial settled frame, then executes each action's canonical plugin key sequence and captures
+ * each subsequent settled frame with full redaction and provenance metadata.
+ *
+ * @param {SequenceSpec} spec
+ * @param {{ cols: number; rows: number; timeoutMs: number; tmuxBin: string; ansi?: boolean }} opts
+ * @returns {Promise<{
+ *   steps: Array<{
+ *     index: number;
+ *     label: string;
+ *     keys: string[] | null;
+ *     tmuxKeys: string[] | null;
+ *     screenText: string;
+ *     redactions: string[];
+ *     expectedStatus: "idle" | "working" | "blocked";
+ *     expectedDialog: boolean;
+ *     paneDead: boolean;
+ *   }>;
+ *   redactions: string[];
+ *   captureArgs: string[];
+ *   resolvedArgv: string[];
+ * }>}
+ */
+async function captureSequenceInIsolatedTmux(spec, opts) {
+  const tmuxTmpDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-tui-"));
+  const cwd = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cwd-"));
+  const configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
+
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete env[key];
+  }
+  Object.assign(env, {
+    TMUX_TMPDIR: tmuxTmpDir,
+    TERM: "xterm-256color",
+    ...(spec.extraEnv ? spec.extraEnv({ cwd, configDir }) : {}),
+  });
+
+  const sessionName = "pmxcap";
+  const targetPane = `${sessionName}:0.0`;
+  const useAnsi = Boolean(opts.ansi || spec.captureAnsi);
+  const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
+  const resolvedArgv = spec.argv.map((arg) => arg.replaceAll("__CONFIG_DIR__", configDir).replaceAll("__CWD__", cwd));
+
+  /** @param {string[]} args */
+  const runTmux = (args) =>
+    execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
+      env,
+      encoding: "utf8",
+      timeout: Math.max(opts.timeoutMs, 5000),
+      maxBuffer: 4 * 1024 * 1024,
+    });
+
+  const capturePane = async () => {
+    const { stdout } = await runTmux(captureArgs);
+    return stdout;
+  };
+
+  const isPaneDead = async () => {
+    const { stdout } = await runTmux(["display-message", "-p", "-t", targetPane, "#{pane_dead}"]);
+    return stdout.trim() === "1";
+  };
+
+  /** @param {number} ms */
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /**
+   * Poll until the screen satisfies `predicate`, then settle for `settleMs` and capture the settled screen.
+   * @param {(plain: string, dead: boolean) => boolean} predicate
+   * @param {number} timeoutMs
+   * @param {number} settleMs
+   * @returns {Promise<{ screen: string; dead: boolean } | null>}
+   */
+  const waitUntil = async (predicate, timeoutMs, settleMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await sleep(150);
+      const raw = await capturePane();
+      const dead = await isPaneDead();
+      if (!predicate(stripAnsiEscapes(raw), dead)) continue;
+      if (settleMs > 0) await sleep(settleMs);
+      const settled = await capturePane();
+      const settledDead = await isPaneDead();
+      if (predicate(stripAnsiEscapes(settled), settledDead)) {
+        return { screen: settled, dead: settledDead };
+      }
+    }
+    return null;
+  };
+
+  try {
+    if (spec.gitInit) {
+      await execFileAsync("git", ["init", "-q"], { cwd, env, timeout: 5000 });
+    }
+    if (spec.setup) {
+      await spec.setup({ cwd, configDir });
+    }
+
+    await runTmux([
+      "start-server",
+      ";",
+      "set-option",
+      "-g",
+      "remain-on-exit",
+      "on",
+      ";",
+      "new-session",
+      "-d",
+      "-s",
+      sessionName,
+      "-x",
+      String(spec.cols ?? opts.cols),
+      "-y",
+      String(spec.rows ?? opts.rows),
+      "-c",
+      cwd,
+      "--",
+      ...resolvedArgv,
+    ]);
+
+    const userInfo = os.userInfo();
+    /** @param {string} text */
+    const redact = (text) =>
+      redactScreenText(text, {
+        cwd,
+        cwdParent: path.dirname(cwd),
+        configDir,
+        home: os.homedir(),
+        username: userInfo.username,
+        hostname: os.hostname(),
+        extraSecrets: spec.secrets ? spec.secrets() : [],
+      });
+
+    const initialResult = await waitUntil(
+      (plain) => (spec.initialWaitFor ? spec.initialWaitFor.test(plain) : plain.trim().length > 0),
+      opts.timeoutMs,
+      1000,
+    );
+    if (!initialResult) {
+      const last = stripAnsiEscapes(redact(await capturePane().catch(() => "")).text);
+      throw new Error(
+        `${spec.agent}/${spec.scenario}: initial screen never appeared; last (redacted) screen:\n${last}`,
+      );
+    }
+
+    /** @type {Array<{ index: number; label: string; keys: string[] | null; tmuxKeys: string[] | null; screenText: string; redactions: string[]; expectedStatus: "idle" | "working" | "blocked"; expectedDialog: boolean; paneDead: boolean }>} */
+    const steps = [];
+    /** @type {Set<string>} */
+    const allRedactions = new Set();
+
+    const initialRedacted = redact(initialResult.screen);
+    for (const r of initialRedacted.redactions) allRedactions.add(r);
+    steps.push({
+      index: 0,
+      label: "initial",
+      keys: null,
+      tmuxKeys: null,
+      screenText: initialRedacted.text,
+      redactions: initialRedacted.redactions,
+      expectedStatus: spec.initialExpectedStatus,
+      expectedDialog: spec.initialExpectedDialog,
+      paneDead: initialResult.dead,
+    });
+
+    for (let i = 0; i < spec.actions.length; i++) {
+      const action = spec.actions[i];
+      const tmuxKeys = action.keys.map(mapPluginKeyToTmux);
+      await runTmux(["send-keys", "-t", targetPane, "--", ...tmuxKeys]);
+
+      const nextResult = await waitUntil(
+        (plain, dead) => {
+          if (action.expectPaneDead && !dead) return false;
+          if (action.waitNotMatch && action.waitNotMatch.test(plain)) return false;
+          if (action.waitFor && !action.waitFor.test(plain)) return false;
+          return true;
+        },
+        action.waitTimeoutMs ?? opts.timeoutMs,
+        action.settleMs ?? 800,
+      );
+      if (!nextResult) {
+        const last = stripAnsiEscapes(redact(await capturePane().catch(() => "")).text);
+        throw new Error(
+          `${spec.agent}/${spec.scenario} step ${i + 1} (${action.label}): expected screen never appeared after keys ${JSON.stringify(action.keys)}; last (redacted) screen:\n${last}`,
+        );
+      }
+
+      const redacted = redact(nextResult.screen);
+      for (const r of redacted.redactions) allRedactions.add(r);
+      steps.push({
+        index: i + 1,
+        label: action.label,
+        keys: [...action.keys],
+        tmuxKeys,
+        screenText: redacted.text,
+        redactions: redacted.redactions,
+        expectedStatus: action.expectedStatus,
+        expectedDialog: action.expectedDialog,
+        paneDead: nextResult.dead,
+      });
+    }
+
+    const sanitizedArgv = resolvedArgv.map((arg) =>
+      arg.replaceAll(configDir, "<CONFIG_DIR>").replaceAll(cwd, "<CWD>"),
+    );
+
+    return {
+      steps,
+      redactions: [...allRedactions].sort(),
+      captureArgs: useAnsi ? ["capture-pane", "-e", "-p"] : ["capture-pane", "-p"],
+      resolvedArgv: sanitizedArgv,
+    };
+  } finally {
+    await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 150));
+    if (spec.teardown) {
+      await spec.teardown({ cwd, configDir }).catch((error) => {
+        console.error(`[teardown] ${spec.agent}/${spec.scenario}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
+    await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
  * Run capture into `targetDir` and return the captured manifest.
  * @param {CaptureCliOptions} opts
  * @param {string} targetDir
@@ -1722,20 +2362,26 @@ async function runCaptureToDir(opts, targetDir) {
     cliVersions[agent] = await probeVersion(agent, ["--version"]);
   }
 
-  const allSpecs = buildScenarioSpecs(opts.agents, opts.includePrompts);
+  const allStaticSpecs = buildScenarioSpecs(opts.agents, opts.includePrompts);
+  const allSequenceSpecs = buildSequenceSpecs(opts.agents, opts.includePrompts);
   const wanted = opts.scenarios;
   if (wanted) {
-    const unknown = wanted.filter((name) => !allSpecs.some((spec) => spec.scenario === name));
+    const unknown = wanted.filter(
+      (name) => !allStaticSpecs.some((spec) => spec.scenario === name) && !allSequenceSpecs.some((spec) => spec.scenario === name),
+    );
     if (unknown.length > 0) {
-      const available = [...new Set(allSpecs.map((spec) => spec.scenario))].join(", ");
+      const available = [...new Set([...allStaticSpecs, ...allSequenceSpecs].map((spec) => spec.scenario))].join(", ");
       throw new Error(
         `Unknown scenario(s) for the selected agents: ${unknown.join(", ")} (available: ${available}; prompt scenarios need --include-prompts)`,
       );
     }
   }
-  const specs = wanted ? allSpecs.filter((spec) => wanted.includes(spec.scenario)) : allSpecs;
+  const specs = wanted ? allStaticSpecs.filter((spec) => wanted.includes(spec.scenario)) : allStaticSpecs;
+  const sequenceSpecs = wanted ? allSequenceSpecs.filter((spec) => wanted.includes(spec.scenario)) : allSequenceSpecs;
   /** @type {Array<{ agent: AgentId; scenario: string; screenFile: string; metaFile: string; expectedStatus: string; expectedDialog: boolean; cliVersion: string | null }>} */
   const entries = [];
+  /** @type {Array<{ agent: AgentId; scenario: string; metaFile: string; stepCount: number; cliVersion: string | null }>} */
+  const sequenceEntries = [];
 
   await fsp.mkdir(targetDir, { recursive: true });
 
@@ -1798,7 +2444,85 @@ async function runCaptureToDir(opts, targetDir) {
     console.log(`[captured] ${spec.agent}/${spec.scenario} (${cliVersion}, ${captured.screenText.split("\n").length} lines)`);
   }
 
-  /** @type {{ schemaVersion: number; tmuxVersion: string; geometry: { cols: number; rows: number }; includePrompts: boolean; capturedAt: string; fixtures: typeof entries }} */
+  for (const spec of sequenceSpecs) {
+    const cliVersion = cliVersions[spec.agent];
+    if (!cliVersion) {
+      console.error(`[skip] ${spec.agent}/${spec.scenario} (sequence): binary "${spec.agent}" not found on PATH`);
+      continue;
+    }
+    const captured = await captureSequenceInIsolatedTmux(spec, {
+      cols: opts.cols,
+      rows: opts.rows,
+      timeoutMs: opts.timeoutMs,
+      tmuxBin: opts.tmuxBin,
+      ansi: opts.ansi,
+    });
+
+    const agentDir = path.join(targetDir, spec.agent);
+    await fsp.mkdir(agentDir, { recursive: true });
+    const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
+    /** @type {CapturedSequenceStepMeta[]} */
+    const stepMetas = [];
+
+    for (const step of captured.steps) {
+      if (!step.screenText.trim() && !step.paneDead) {
+        throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} step ${step.index} (${step.label})`);
+      }
+      const padded = String(step.index).padStart(2, "0");
+      const safeLabel = step.label.replace(/[^a-z0-9_-]/gi, "-");
+      const screenFile = `${spec.agent}/${spec.scenario}.${padded}-${safeLabel}.screen.txt`;
+      const screenSha256 = createHash("sha256").update(step.screenText).digest("hex");
+      await fsp.writeFile(path.join(targetDir, screenFile), step.screenText, "utf8");
+      stepMetas.push({
+        index: step.index,
+        label: step.label,
+        keys: step.keys,
+        tmuxKeys: step.tmuxKeys,
+        screenFile,
+        screenSha256,
+        expectedStatus: step.expectedStatus,
+        expectedDialog: step.expectedDialog,
+        paneDead: step.paneDead,
+        redactions: step.redactions,
+      });
+    }
+
+    const sequenceSha256 = createHash("sha256")
+      .update(JSON.stringify(stepMetas.map((s) => ({ label: s.label, keys: s.keys, screenSha256: s.screenSha256 }))))
+      .digest("hex");
+
+    const meta = {
+      schemaVersion: 1,
+      kind: "sequence",
+      agent: spec.agent,
+      scenario: spec.scenario,
+      description: spec.description,
+      captureMode: spec.captureMode,
+      isolatedConfig: spec.isolatedConfig,
+      cliVersion,
+      tmuxVersion,
+      geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
+      captureArgs: captured.captureArgs,
+      argv: captured.resolvedArgv,
+      capturedAt: new Date().toISOString(),
+      platform: process.platform,
+      redactions: captured.redactions,
+      sequenceSha256,
+      steps: stepMetas,
+    };
+
+    await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+    sequenceEntries.push({
+      agent: spec.agent,
+      scenario: spec.scenario,
+      metaFile,
+      stepCount: stepMetas.length,
+      cliVersion,
+    });
+    console.log(`[captured-sequence] ${spec.agent}/${spec.scenario} (${cliVersion}, ${stepMetas.length} frames)`);
+  }
+
+  /** @type {{ schemaVersion: number; tmuxVersion: string; geometry: { cols: number; rows: number }; includePrompts: boolean; capturedAt: string; fixtures: typeof entries; sequences: typeof sequenceEntries }} */
   let manifest = {
     schemaVersion: 1,
     tmuxVersion,
@@ -1806,6 +2530,7 @@ async function runCaptureToDir(opts, targetDir) {
     includePrompts: opts.includePrompts,
     capturedAt: new Date().toISOString(),
     fixtures: entries,
+    sequences: sequenceEntries,
   };
   const manifestPath = path.join(targetDir, "manifest.json");
   if (wanted && fs.existsSync(manifestPath)) {
@@ -1814,23 +2539,33 @@ async function runCaptureToDir(opts, targetDir) {
     const existing = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
     /** @param {{ agent: string; scenario: string }} entry */
     const keyOf = (entry) => `${entry.agent}/${entry.scenario}`;
-    const fresh = new Map(entries.map((entry) => [keyOf(entry), entry]));
-    /** @type {typeof entries} */
-    const merged = [];
-    for (const entry of existing.fixtures ?? []) {
-      const replacement = fresh.get(keyOf(entry));
-      merged.push(replacement ?? entry);
-      fresh.delete(keyOf(entry));
-    }
-    merged.push(...fresh.values());
+    /**
+     * @template {{ agent: string; scenario: string }} T
+     * @param {T[] | undefined} prev
+     * @param {T[]} next
+     * @returns {T[]}
+     */
+    const mergeByKey = (prev, next) => {
+      const fresh = new Map(next.map((entry) => [keyOf(entry), entry]));
+      /** @type {T[]} */
+      const merged = [];
+      for (const entry of prev ?? []) {
+        const replacement = fresh.get(keyOf(entry));
+        merged.push(replacement ?? entry);
+        fresh.delete(keyOf(entry));
+      }
+      merged.push(...fresh.values());
+      return merged;
+    };
     manifest = {
       ...existing,
       includePrompts: Boolean(existing.includePrompts) || opts.includePrompts,
-      fixtures: merged,
+      fixtures: mergeByKey(existing.fixtures, entries),
+      sequences: mergeByKey(existing.sequences, sequenceEntries),
     };
   }
   await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  return { ...manifest, fixtures: entries };
+  return { ...manifest, fixtures: entries, sequences: sequenceEntries };
 }
 
 /**
@@ -1882,11 +2617,46 @@ export async function main(argv) {
         console.log(`[ok] ${entry.screenFile} matches checked-in fixture`);
       }
     }
+
+    for (const seq of freshManifest.sequences) {
+      const checkedInMetaPath = path.join(opts.outDir, seq.metaFile);
+      const freshMetaPath = path.join(tmpOut, seq.metaFile);
+      if (!fs.existsSync(checkedInMetaPath)) {
+        console.error(`[missing] checked-in sequence not found: ${seq.metaFile}`);
+        driftCount += 1;
+        continue;
+      }
+      const checkedInMeta = JSON.parse(await fsp.readFile(checkedInMetaPath, "utf8"));
+      const freshMeta = JSON.parse(await fsp.readFile(freshMetaPath, "utf8"));
+      /** @param {string} rootDir @param {{ steps?: CapturedSequenceStepMeta[] }} meta */
+      const loadSteps = async (rootDir, meta) => {
+        /** @type {Array<{ label: string; keys: string[] | null; screen: string }>} */
+        const out = [];
+        for (const step of meta.steps ?? []) {
+          const screenPath = path.join(rootDir, step.screenFile);
+          const screen = fs.existsSync(screenPath) ? await fsp.readFile(screenPath, "utf8") : "";
+          out.push({ label: step.label, keys: step.keys, screen });
+        }
+        return out;
+      };
+      const expectedSteps = await loadSteps(opts.outDir, checkedInMeta);
+      const actualSteps = await loadSteps(tmpOut, freshMeta);
+      const diff = diffFixtureSequences(expectedSteps, actualSteps, { label: `${seq.agent}/${seq.scenario}` });
+      if (!diff.normalizedIdentical) {
+        console.error(`[drift] ${seq.agent}/${seq.scenario} (${diff.changedSteps} step(s) changed):`);
+        console.error(diff.diffText);
+        driftCount += 1;
+      } else {
+        console.log(`[ok] ${seq.agent}/${seq.scenario} (${actualSteps.length} frames) matches checked-in sequence`);
+      }
+    }
+
+    const totalCount = freshManifest.fixtures.length + freshManifest.sequences.length;
     if (driftCount > 0) {
       console.error(`\nTUI fixture drift detected in ${driftCount} scenario(s).`);
       return 1;
     }
-    console.log(`\nAll ${freshManifest.fixtures.length} TUI fixture(s) match checked-in screens.`);
+    console.log(`\nAll ${totalCount} TUI fixture(s) match checked-in screens.`);
     return 0;
   } finally {
     await fsp.rm(tmpOut, { recursive: true, force: true }).catch(() => undefined);

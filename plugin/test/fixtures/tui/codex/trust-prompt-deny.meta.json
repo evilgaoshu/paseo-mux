@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "trust-prompt-deny",
+  "description": "Interactive workspace trust Deny sequence: initial (Trust and continue highlighted) -> Esc (Agent Command Center)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.1",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-11T15:02:46.689Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "5ad90221330a95f9536a47cfcfe5ff4508bdde0ddd1b8b69ed643a46b8ddc0b8",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/trust-prompt-deny.00-initial.screen.txt",
+      "screenSha256": "74c49782667e8ee3c1d8a6e19d17fd6a02bb1d7ec9785c27db15f41ea53cf700",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "codex/trust-prompt-deny.01-after-esc.screen.txt",
+      "screenSha256": "a44a696fd1c7f09ccda1c0dd759ceaa798348db0c85cf005093d22b458db7bc4",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}
