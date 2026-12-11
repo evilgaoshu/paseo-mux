@@ -74,13 +74,17 @@ type OccupantCheckFailure = { readonly code: "process_changed" | "unavailable"; 
  * Re-verifies the bound occupant immediately before writing text on tmux (both the split path and the
  * `agent.prompt` fallback used for steer / unrecognised boxes): the pane must still host a ready (not
  * `launch_pending`), unblocked agent of `nativeKind`, and its foreground process group must still be
- * `target.pid` (live `pane.process_info`). Reads only; never writes. Any failure to verify counts as unsafe.
+ * `target.pid`. Reads only; never writes. Any failure to verify counts as unsafe.
+ *
+ * With `checkProcess` the PID is read here (live `pane.process_info`); the `agent.prompt` fallback skips that read and
+ * passes `expected_pid` instead, so tmux checks the PID inside the same call that writes.
  */
 async function verifyOccupantBeforeWrite(
   request: BackendRequestFn,
   target: InputTarget & { paneId: string },
   options: Pick<TuiPromptOptions, "label" | "nativeKind">,
   signal: AbortSignal,
+  checkProcess: boolean,
 ): Promise<OccupantCheckFailure | null> {
   let rawAgent: unknown;
   try {
@@ -105,6 +109,7 @@ async function verifyOccupantBeforeWrite(
   if (agent.agent_status === "blocked") {
     return { code: "unavailable", message: `${options.label} is waiting for approval in the terminal` };
   }
+  if (!checkProcess) return null;
 
   let rawProcess: unknown;
   try {
@@ -123,6 +128,13 @@ async function verifyOccupantBeforeWrite(
     return { code: "process_changed", message: "The foreground process in the terminal changed" };
   }
   return null;
+}
+
+/** A failed occupant check: nothing of the text was written (`written_not_submitted` when images already were). */
+function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean): PromptDelivery {
+  return hasAttachments
+    ? { type: "written_not_submitted", message: formatWrittenNotSubmitted(failure.code, failure.message, "images") }
+    : { type: "rejected", message: `${failure.message}; input was not sent` };
 }
 
 /**
@@ -201,7 +213,7 @@ export function createTuiPromptSupport(
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
       // so full-screen-hash `pane.guarded_send_keys` causes false `screen_changed` refusals; route tmux
-      // steer through (a) + (b) + (c) + `agent.prompt({ allowWorking: true })` instead.
+      // steer through (a) + (b) + `agent.prompt({ allowWorking: true, expected_pid })` instead.
       const usesSplitVerify = isTmux && !isSteer;
 
       if (ctx.signal.aborted) {
@@ -305,7 +317,7 @@ export function createTuiPromptSupport(
         }
         // Nothing of the text is written yet: a pane whose occupant changed, or that is blocked or still launching,
         // is refused here (`rejected`; `written_not_submitted` when images were already pasted).
-        const occupantFailure = await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal);
+        const occupantFailure = await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal, shouldRunSplitVerify);
         if (ctx.signal.aborted) {
           return hasAttachments
             ? {
@@ -314,14 +326,7 @@ export function createTuiPromptSupport(
               }
             : { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
         }
-        if (occupantFailure) {
-          return hasAttachments
-            ? {
-                type: "written_not_submitted",
-                message: formatWrittenNotSubmitted(occupantFailure.code, occupantFailure.message, "images"),
-              }
-            : { type: "rejected", message: `${occupantFailure.message}; input was not sent` };
-        }
+        if (occupantFailure) return refuseOccupant(occupantFailure, hasAttachments);
       }
 
       // (d) Split paste -> verify -> guarded Enter on tmux.
@@ -443,7 +448,12 @@ export function createTuiPromptSupport(
           classifyPromptDelivery(
             await ctx.request(
               "agent.prompt",
-              { target: target.paneId, text, ...(isSteer ? { allowWorking: true } : {}) },
+              {
+                target: target.paneId,
+                text,
+                ...(isSteer ? { allowWorking: true } : {}),
+                ...(isTmux ? { expected_pid: target.pid } : {}),
+              },
               { signal: ctx.signal },
             ),
             undefined,
@@ -451,6 +461,10 @@ export function createTuiPromptSupport(
           ),
         );
       } catch (error) {
+        // tmux refused `expected_pid` before writing anything: same outcome as the occupant check above.
+        if (isTmux && error instanceof BackendError && error.code === "process_changed") {
+          return refuseOccupant({ code: "process_changed", message: error.message }, hasAttachments);
+        }
         return wrapFallbackDelivery(classifyPromptDelivery(undefined, error, expectation));
       }
     },

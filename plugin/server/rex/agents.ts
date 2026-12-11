@@ -478,6 +478,10 @@ export class RexAgents {
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
+    // Refuse rather than ignore: a caller passing `expected_pid` relies on it being verified before the write.
+    if (params.expectedPid !== undefined) {
+      throw new BackendError("invalid_params", "Rex agent.prompt does not support expected_pid");
+    }
     const { agent } = await this.agentGet(params.target, options);
     if (!agent.agent) {
       throw new BackendError("agent_not_found", `No active coding agent in Rex pane: ${params.target}`);

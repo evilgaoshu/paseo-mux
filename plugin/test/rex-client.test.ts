@@ -369,6 +369,10 @@ describe("RexClient (mocked execRex runner)", () => {
     await expect(client.request("agent.prompt", { target: "rex:block:b-agy", text: "Wait" })).rejects.toMatchObject({
       code: "agent_not_ready",
     });
+    // expected_pid is a tmux-only guarantee: refused here rather than silently ignored.
+    await expect(
+      client.request("agent.prompt", { target: "rex:block:b-claude", text: "Check tests", expected_pid: 123 }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
     const steered = AgentPromptedResultSchema.parse(
       await client.request("agent.prompt", { target: "rex:block:b-agy", text: "Steer now", allowWorking: true }),
     );

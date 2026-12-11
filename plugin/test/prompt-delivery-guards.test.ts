@@ -154,10 +154,18 @@ function makeTarget(overrides: Partial<{
  * idle, ready Claude Code agent in `tmux:%1` whose foreground process group is `makeTarget()`'s pid. Returns undefined
  * for every other method.
  */
+/**
+ * Replies for the tmux occupant check (`agent.get`, `pane.process_info`). With `params`, also emulates tmux
+ * `agent.prompt`'s `expected_pid` check: throws `process_changed` (nothing written) when the live PID differs.
+ */
 function occupantReply(
   method: string,
   overrides: { agent?: Partial<AgentInfo>; pid?: number } = {},
+  params?: Record<string, unknown>,
 ): unknown {
+  if (method === "agent.prompt" && typeof params?.expected_pid === "number" && params.expected_pid !== (overrides.pid ?? 4242)) {
+    throw new BackendError("process_changed", "The foreground process in the terminal changed");
+  }
   if (method === "agent.get") {
     return { type: "agent_info", agent: makeAgent({ agent: "claude", ...overrides.agent }) };
   }
@@ -665,7 +673,7 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
       });
       expect(cmdRes).toEqual({ type: "accepted" });
       expect(cmdCalls).toEqual(
-        isTmux ? ["pane.read", "agent.get", "pane.process_info", "agent.prompt"] : ["pane.read", "agent.prompt"],
+        isTmux ? ["pane.read", "agent.get", "agent.prompt"] : ["pane.read", "agent.prompt"],
       );
 
       // Email -> allowed
@@ -1424,12 +1432,13 @@ describe("regression tests for review P1/P2 fixes", () => {
       });
       expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
       const fallbackPromptIdx = calls.findIndex((c) => c.method === "agent.prompt");
-      expect(calls.slice(fallbackPromptIdx - 2, fallbackPromptIdx).map((c) => c.method)).toEqual([
-        "agent.get",
-        "pane.process_info",
-      ]);
+      // Occupant check (agent.get) right before agent.prompt, which re-verifies the PID itself via expected_pid.
+      expect(calls[fallbackPromptIdx - 1]?.method).toBe("agent.get");
       expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
-        { method: "agent.prompt", params: { target: "tmux:%7", text: "describe this screenshot" } },
+        {
+          method: "agent.prompt",
+          params: { target: "tmux:%7", text: "describe this screenshot", expected_pid: expect.any(Number) },
+        },
       ]);
       expect(calls.some((c) => c.method === "pane.guarded_send_keys")).toBe(false);
       expect(
@@ -1467,7 +1476,7 @@ describe("regression tests for review P1/P2 fixes", () => {
     }
   });
 
-  it("P1 #5: tmux delivery='steer' runs (a) + (c) and delegates to agent.prompt({ allowWorking: true }) instead of full-screen-hash guarded Enter", async () => {
+  it("P1 #5: tmux delivery='steer' runs (a) + (c) and delegates to agent.prompt({ allowWorking: true, expected_pid }) instead of full-screen-hash guarded Enter", async () => {
     const target = makeTarget({ paneId: "tmux:%1", terminalId: "tmux:%1" });
 
     // 1. Draft still rejected on steer.
@@ -1527,8 +1536,7 @@ describe("regression tests for review P1/P2 fixes", () => {
     expect(calls).toEqual([
       { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: false } },
       { method: "agent.get", params: { target: "tmux:%1" } },
-      { method: "pane.process_info", params: { pane_id: "tmux:%1" } },
-      { method: "agent.prompt", params: { target: "tmux:%1", text: "focus on unit tests", allowWorking: true } },
+      { method: "agent.prompt", params: { target: "tmux:%1", text: "focus on unit tests", allowWorking: true, expected_pid: 4242 } },
     ]);
   });
 
@@ -1738,7 +1746,6 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
   for (const mode of FALLBACK_MODES) {
     describe(mode.label, () => {
       const failureCases: Array<[string, { agent?: Partial<AgentInfo>; pid?: number }, string]> = [
-        ["the foreground process changed", { pid: 9999 }, "The foreground process in the terminal changed"],
         ["the agent is blocked on approval", { agent: { agent_status: "blocked" } }, "Claude Code is waiting for approval in the terminal"],
         ["the agent is still launching", { agent: { launch_pending: true } }, "Claude Code is not ready for input yet"],
         ["no agent is detected", { agent: { agent: null } }, "Claude Code is not ready for input yet"],
@@ -1768,6 +1775,29 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
         expect(calls).not.toContain("pane.guarded_send_keys");
       });
 
+      it("verifies the PID inside agent.prompt (expected_pid) and rejects when the foreground process changed", async () => {
+        const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+        const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
+          ...(mode.delivery ? { delivery: mode.delivery } : {}),
+          signal: new AbortController().signal,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method, params) => {
+            calls.push({ method, params });
+            const occupant = occupantReply(method, { pid: 9999, agent: mode.baseAgent }, params);
+            if (occupant !== undefined) return occupant;
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: mode.preScreen } };
+            throw new Error(`must not write: ${method}`);
+          }),
+        });
+
+        expect(result).toEqual({ type: "rejected", message: "The foreground process in the terminal changed; input was not sent" });
+        // One live read of the pane's process (inside agent.prompt), not a separate pane.process_info first.
+        expect(calls.map((c) => c.method)).not.toContain("pane.process_info");
+        expect(calls.find((c) => c.method === "agent.prompt")?.params).toMatchObject({ target: "tmux:%1", expected_pid: 4242 });
+        expect(calls.map((c) => c.method)).not.toContain("pane.send_text");
+        expect(calls.map((c) => c.method)).not.toContain("pane.guarded_send_keys");
+      });
+
       it.each([
         [
           "agent.get fails",
@@ -1781,19 +1811,6 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
           "agent.get replies unexpectedly",
           (method: string): unknown => (method === "agent.get" ? { type: "ok" } : occupantReply(method, { agent: mode.baseAgent })),
           "Could not verify Claude Code in the terminal before writing: unexpected agent.get reply; input was not sent",
-        ],
-        [
-          "pane.process_info fails",
-          (method: string): unknown => {
-            if (method === "pane.process_info") throw new Error("ps failed");
-            return occupantReply(method, { agent: mode.baseAgent });
-          },
-          "Could not verify the terminal process before writing: ps failed; input was not sent",
-        ],
-        [
-          "pane.process_info replies unexpectedly",
-          (method: string): unknown => (method === "pane.process_info" ? { type: "ok" } : occupantReply(method, { agent: mode.baseAgent })),
-          "Could not verify the terminal process before writing: unexpected pane.process_info reply; input was not sent",
         ],
       ] as const)("rejects without writing when %s", async (_reason, occupant, expectedMessage) => {
         const calls: string[] = [];
@@ -1815,13 +1832,14 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
         expect(calls).not.toContain("pane.send_text");
       });
 
-      it("returns written_not_submitted (never rejected) without calling agent.prompt when check fails after images were pasted", async () => {
+      it("returns written_not_submitted (never rejected) without writing when check fails after images were pasted", async () => {
         const prefix = mode.delivery === "steer" ? [] : ["pane.read"];
         const cases: Array<[{ agent?: Partial<AgentInfo>; pid?: number }, string, string[]]> = [
           [
             { pid: 9999 },
             "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
-            [...prefix, "agent.get", "pane.process_info"],
+            // agent.prompt refuses the mismatched expected_pid before writing anything.
+            [...prefix, "agent.get", "agent.prompt"],
           ],
           [
             { agent: { agent_status: "blocked" } },
@@ -1848,12 +1866,13 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
             promptSettleMs: 0,
             hasPastedAttachments: true,
             expectedAttachmentPaths: ["/tmp/img.png"],
-            request: mockBackendRequest(async (method) => {
+            request: mockBackendRequest(async (method, params) => {
               calls.push(method);
-              const occupant = occupantReply(method, {
-                ...overrides,
-                agent: { ...mode.baseAgent, ...overrides.agent },
-              });
+              const occupant = occupantReply(
+                method,
+                { ...overrides, agent: { ...mode.baseAgent, ...overrides.agent } },
+                params,
+              );
               if (occupant !== undefined) return occupant;
               if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: mode.preScreen } };
               throw new Error(`must not write: ${method}`);
@@ -1949,7 +1968,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
       }),
     });
     expect(accepted).toEqual({ type: "accepted" });
-    expect(okCalls).toEqual(["pane.read", "agent.get", "pane.process_info", "agent.prompt"]);
+    expect(okCalls).toEqual(["pane.read", "agent.get", "agent.prompt"]);
   });
 
   it("does not run tmux occupant checks on non-tmux steer (herdr-core)", async () => {
@@ -2102,8 +2121,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     });
     expect(steerCalls).toEqual([
       { method: "agent.get", params: { target: "tmux:%1" } },
-      { method: "pane.process_info", params: { pane_id: "tmux:%1" } },
-      { method: "agent.prompt", params: { target: "tmux:%1", text: "describe image", allowWorking: true } },
+      { method: "agent.prompt", params: { target: "tmux:%1", text: "describe image", allowWorking: true, expected_pid: 4242 } },
     ]);
 
     // tmux auto with an unrecognised input box runs the live occupant check, then falls back to agent.prompt as well.
@@ -2126,7 +2144,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     });
     expect(unknownRes.type).toBe("written_not_submitted");
     if (unknownRes.type === "written_not_submitted") expect(unknownRes.message).toContain("agent tmux:%1 is blocked");
-    expect(unknownCalls).toEqual(["pane.read", "agent.get", "pane.process_info", "agent.prompt"]);
+    expect(unknownCalls).toEqual(["pane.read", "agent.get", "agent.prompt"]);
 
     // An uncertain fallback outcome is never downgraded, and without attachments a rejection stays a rejection.
     const uncertainRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {

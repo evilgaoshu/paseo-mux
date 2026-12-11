@@ -56,6 +56,8 @@ export interface AgentPromptParams {
   target: string;
   text: string;
   wait?: AgentPromptWaitOptions;
+  /** Expected foreground process group PID of the target pane, re-verified live before writing (tmux only). */
+  expectedPid?: number;
 }
 
 /**

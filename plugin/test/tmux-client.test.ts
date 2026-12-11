@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BackendError } from "../server/backend/types.js";
 import {
+  AgentInfoResultSchema,
   AgentListResultSchema,
   AgentPromptedResultSchema,
   IntegrationListResultSchema,
@@ -238,6 +239,91 @@ describe("TmuxClient (mocked tmux runner)", () => {
     isAgent = false;
     await expect(client.request("agent.prompt", { target: "tmux:%5", text: "rm -rf /" })).rejects.toBeInstanceOf(BackendError);
     expect(sent).toEqual([]);
+  });
+
+  it("probes only the target pane for agent.get / agent.prompt / agent.rename, never the whole server (#145)", async () => {
+    const sent: string[][] = [];
+    const captured: string[] = [];
+    const inspected: string[] = [];
+    // Ten Claude panes; only %5 is the target.
+    const paneIds = Array.from({ length: 10 }, (_, i) => `%${i + 1}`);
+    const client = createTmuxClient({
+      promptEnterDelayMs: 0,
+      hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: paneIds
+              .map((id, i) => [id, `$0`, `dev`, `@0`, `main`, `${i}`, `0`, `/repo`, `${100 + i}`, `/dev/pts/${i}`, `claude`, i === 4 ? `worker` : `w${i}`].join(SEP))
+              .join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          captured.push(args[args.indexOf("-t") + 1]!);
+          return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+        }
+        if (args[0] === "send-keys" || args[0] === "set-buffer" || args[0] === "paste-buffer" || args[0] === "select-pane") {
+          sent.push([...args]);
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => {
+        inspected.push(seed.paneId);
+        const pid = 1000 + Number(seed.paneId.slice("tmux:%".length));
+        return {
+          pane_id: seed.paneId,
+          shell_pid: seed.panePid,
+          foreground_process_group_id: pid,
+          tty: seed.paneTty,
+          foreground_processes: [{ pid, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+        };
+      },
+    });
+    const reset = () => {
+      sent.length = 0;
+      captured.length = 0;
+      inspected.length = 0;
+    };
+
+    // agent.get by pane id and by name: one list-panes, then only the target pane is inspected and captured.
+    for (const target of ["tmux:%5", "%5", "worker"]) {
+      reset();
+      const got = AgentInfoResultSchema.parse(await client.request("agent.get", { target }));
+      expect(got.agent).toMatchObject({ pane_id: "tmux:%5", agent: "claude", name: "worker" });
+      expect(new Set(inspected)).toEqual(new Set(["tmux:%5"]));
+      expect(new Set(captured)).toEqual(new Set(["%5"]));
+    }
+    reset();
+    await expect(client.request("agent.get", { target: "tmux:%99" })).rejects.toMatchObject({ code: "agent_not_found" });
+    await expect(client.request("agent.get", { target: "nobody" })).rejects.toMatchObject({ code: "agent_not_found" });
+    expect(captured).toEqual([]);
+
+    // agent.prompt: same, and the live re-checks before writing stay on the target pane too.
+    reset();
+    await client.request("agent.prompt", { target: "tmux:%5", text: "Fix tests" });
+    expect(new Set(inspected)).toEqual(new Set(["tmux:%5"]));
+    expect(new Set(captured)).toEqual(new Set(["%5"]));
+    expect(sent).toEqual([
+      ["send-keys", "-l", "-t", "%5", "--", "Fix tests"],
+      ["send-keys", "-t", "%5", "Enter"],
+    ]);
+
+    // expected_pid: a matching foreground process group writes; a different one is refused before anything is sent.
+    reset();
+    await client.request("agent.prompt", { target: "tmux:%5", text: "Go on", allowWorking: true, expected_pid: 1005 });
+    expect(sent).toHaveLength(2);
+    reset();
+    await expect(
+      client.request("agent.prompt", { target: "tmux:%5", text: "Go on", allowWorking: true, expected_pid: 4242 }),
+    ).rejects.toMatchObject({ code: "process_changed", message: "The foreground process in the terminal changed" });
+    expect(sent).toEqual([]);
+
+    // agent.rename resolves the same way.
+    reset();
+    await client.request("agent.rename", { target: "tmux:%5", name: "builder" });
+    expect(new Set(captured)).toEqual(new Set(["%5"]));
+    expect(sent).toEqual([["select-pane", "-t", "%5", "-T", "builder"]]);
   });
 
   it("supports workspace/tab creation, startAgent with safe quoting, readPane, and send_keys mapping", async () => {
