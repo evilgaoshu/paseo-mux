@@ -647,6 +647,23 @@ it("displays read-only options and scopes in approval card description and metad
   expect(onceHighlighted).toContain("▸ 1. Yes [Allow once]");
   expect(onceHighlighted).not.toContain("Select non-once options in the terminal");
 
+  // When a workspace-trust dialog defaults to Deny (Claude Code 2.1.x), mobile Allow can navigate to the trust option,
+  // so omit the terminal-only warning line.
+  const trustDenyHighlighted = formatApprovalOptions([
+    { index: 1, scope: "deny", label: "No, exit", keySequence: ["enter"], highlighted: true, readOnly: false },
+    { index: 2, scope: "persistent", workspaceTrust: true, label: "Yes, I trust this folder", keySequence: ["down", "enter"], highlighted: false, readOnly: false },
+  ]);
+  expect(trustDenyHighlighted).toContain("▸ 1. No, exit [Deny]");
+  expect(trustDenyHighlighted).toContain("  2. Yes, I trust this folder [Trust folder · persistent]");
+  expect(trustDenyHighlighted).not.toContain("Select non-once options in the terminal");
+
+  // On a regular tool dialog where Deny is highlighted, keep the terminal-only warning line.
+  const toolDenyHighlighted = formatApprovalOptions([
+    { index: 1, scope: "once", label: "Yes", keySequence: ["1"], highlighted: false, readOnly: false },
+    { index: 2, scope: "deny", label: "No", keySequence: ["enter"], highlighted: true, readOnly: false },
+  ]);
+  expect(toolDenyHighlighted).toContain('Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.');
+
   const rig = await setup();
   rig.approvals.add(tool("t-opts", { reason: "x".repeat(2500), options }));
   await block(rig);

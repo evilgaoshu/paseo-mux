@@ -205,17 +205,30 @@ describe("createTuiApprovalSupport", () => {
 
   describe("review regressions", () => {
     const PID = 4242;
-    function harness(initial: string, opts: { label?: string; harness?: ApprovalHarnessId } = {}) {
+    function harness(
+      initial: string,
+      opts: {
+        label?: string;
+        harness?: ApprovalHarnessId;
+        onKeys?: (keys: readonly string[], state: { screen: string; status: AgentStatus }) => void;
+        onRead?: (readCount: number, state: { screen: string; status: AgentStatus }) => void;
+      } = {},
+    ) {
       const sentKeys: string[][] = [];
       const rawCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
       const state = { screen: initial, status: "blocked" as AgentStatus };
+      let readCount = 0;
       const controller = new AbortController();
       const pane: PaneObservation = {
         terminalId: "hc:t9",
         paneId: () => "hc:t9",
         request: mockBackendRequest(async (method: string, params: Record<string, unknown> = {}) => {
           rawCalls.push({ method, params });
-          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
+          if (method === "pane.read") {
+            readCount += 1;
+            opts.onRead?.(readCount, state);
+            return { type: "pane_read", read: { pane_id: "hc:t9", text: state.screen } };
+          }
           if (method === "agent.get") return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t9", pane_id: "hc:t9", agent_status: state.status }) };
           if (method === "pane.process_info") {
             return { type: "pane_process_info", process_info: { pane_id: "hc:t9", foreground_process_group_id: PID, tty: "/dev/pts/9", foreground_processes: [{ pid: PID, name: "claude" }] } };
@@ -224,7 +237,9 @@ describe("createTuiApprovalSupport", () => {
             if (params.expected_screen_hash !== hashGuardedScreen(state.screen)) {
               return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
             }
-            sentKeys.push(params.keys as string[]);
+            const keys = params.keys as string[];
+            sentKeys.push(keys);
+            opts.onKeys?.(keys, state);
             return { type: "ok", mode: "best-effort" };
           }
           return {};
@@ -235,6 +250,7 @@ describe("createTuiApprovalSupport", () => {
       const support = createTuiApprovalSupport({
         label: opts.label ?? "Claude Code",
         ...(opts.harness ? { harness: opts.harness } : {}),
+        sleep: async () => {},
       });
       const ctx = (): ApprovalContext => ({ pane, status: state.status });
       const snap = async () => {
@@ -565,6 +581,144 @@ describe("createTuiApprovalSupport", () => {
         expect(await other.resolve(otherCard!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
         expect(other.sentKeys).toEqual([]);
       }
+    });
+
+    it("navigates and verifies workspace-trust selection when cursor starts on Deny, and fails closed on non-trust or unexpected cursor movement", async () => {
+      const claudeTrustNoFirst = [
+        "Accessing workspace:",
+        "/home/alice/project",
+        "Quick safety check: Is this a project you created or one you trust?",
+        "❯ No, exit",
+        "  Yes, I trust this folder",
+        "Enter to confirm · Esc to cancel",
+      ].join("\n");
+      const claudeTrustYesHighlighted = claudeTrustNoFirst.replace(
+        "❯ No, exit\n  Yes, I trust this folder",
+        "  No, exit\n❯ Yes, I trust this folder",
+      );
+
+      // Delayed redraw after Down: first post-nav read still shows No, exit; second shows Yes, I trust this folder.
+      let postNavReads = 0;
+      const delayed = harness(claudeTrustNoFirst, {
+        label: "Claude Code",
+        harness: "claude",
+        onKeys: (keys) => {
+          if (keys[0] === "down") postNavReads = 0;
+        },
+        onRead: (_n, state) => {
+          if (delayed.sentKeys.length === 1) {
+            postNavReads += 1;
+            if (postNavReads >= 2) state.screen = claudeTrustYesHighlighted;
+          }
+        },
+      });
+      const [delayedCard] = await delayed.snap();
+      expect(await delayed.resolve(delayedCard!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(delayed.sentKeys).toEqual([["down"], ["enter"]]);
+
+      // Upward navigation when Yes is above No, exit (e.g. Antigravity with cursor on No, exit).
+      const agyTrustNoHighlighted = [
+        "Accessing workspace:",
+        "/home/alice/project",
+        "Do you trust the contents of this project?",
+        "  Yes, I trust this folder",
+        "> No, exit",
+        "  ↑/↓ Navigate · enter Confirm",
+      ].join("\n");
+      const agyMovedUp = harness(agyTrustNoHighlighted, {
+        label: "Antigravity",
+        harness: "agy",
+        onKeys: (keys, state) => {
+          if (keys[0] === "up") {
+            state.screen = agyTrustNoHighlighted.replace(
+              "  Yes, I trust this folder\n> No, exit",
+              "> Yes, I trust this folder\n  No, exit",
+            );
+          }
+        },
+      });
+      const [agyCard] = await agyMovedUp.snap();
+      expect(await agyMovedUp.resolve(agyCard!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(agyMovedUp.sentKeys).toEqual([["up"], ["enter"]]);
+
+      // Dialog replaced after Down -> abort with dialog_changed without pressing Enter.
+      const swapped = harness(claudeTrustNoFirst, {
+        label: "Claude Code",
+        harness: "claude",
+        onKeys: (keys, state) => {
+          if (keys[0] === "down") state.screen = dialog("rm -rf /tmp/demo", ["❯ 1. Yes", "  2. No"]);
+        },
+      });
+      const [swappedCard] = await swapped.snap();
+      expect(await swapped.resolve(swappedCard!.id, "allow")).toMatchObject({
+        type: "rejected",
+        code: "dialog_changed",
+      });
+      expect(swapped.sentKeys).toEqual([["down"]]);
+
+      // Unexpected landing option (e.g. Pi parent-folder persistent option) -> fail closed without Enter.
+      const piTrustDoNotTrust = [
+        "Trust project folder?",
+        "/tmp/pmx-workspace",
+        "  Trust",
+        "  Trust parent folder (/tmp)",
+        "→ Do not trust",
+      ].join("\n");
+      const piWrongLanding = harness(piTrustDoNotTrust, {
+        label: "Pi",
+        harness: "pi",
+        onKeys: (_keys, state) => {
+          state.screen = [
+            "Trust project folder?",
+            "/tmp/pmx-workspace",
+            "  Trust",
+            "→ Trust parent folder (/tmp)",
+            "  Do not trust",
+          ].join("\n");
+        },
+      });
+      const [piWrongCard] = await piWrongLanding.snap();
+      expect(await piWrongLanding.resolve(piWrongCard!.id, "allow")).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(piWrongLanding.sentKeys).toEqual([["up", "up"]]);
+
+      // Cursor intentionally on a wider trust option (Trust parent folder) -> refuse immediately with zero keys.
+      const piParentHighlighted = harness(
+        [
+          "Trust project folder?",
+          "/tmp/pmx-workspace",
+          "  Trust",
+          "→ Trust parent folder (/tmp)",
+          "  Do not trust",
+        ].join("\n"),
+        { label: "Pi", harness: "pi" },
+      );
+      const [piParentCard] = await piParentHighlighted.snap();
+      expect(await piParentHighlighted.resolve(piParentCard!.id, "allow")).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(piParentHighlighted.sentKeys).toEqual([]);
+
+      // Normal tool approval with No highlighted -> NEVER navigate, refuse with zero keys.
+      const toolDenyHighlighted = harness(dialog("npm test", ["  1. Yes", "❯ 2. No"]), {
+        label: "Claude Code",
+        harness: "claude",
+      });
+      const [toolDenyCard] = await toolDenyHighlighted.snap();
+      expect(await toolDenyHighlighted.resolve(toolDenyCard!.id, "allow")).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(toolDenyHighlighted.sentKeys).toEqual([]);
     });
 
     it("permits Allow on real one-time labels that carry extra words (plan approval, Codex 'just this once')", async () => {
@@ -1241,7 +1395,20 @@ describe("createTuiApprovalSupport", () => {
         expect(mcpAllowDialog.title).toBe("Antigravity: Allow this tool call?");
         expect(mcpAllowDialog.detail?.type).toBe("plain_text");
 
-        // Unnumbered menu with cursor on option 2 still excludes option 1 from contextPreview.
+        // Unnumbered menu with cursor on option 2 still excludes option 1 from contextPreview AND key
+        // (so moving the cursor never mutates dialog identity or triggers spurious card withdrawals).
+        const trustCursorFirst = parseDialog(
+          [
+            "Accessing workspace:",
+            "/tmp/pmx-workspace",
+            "Do you trust the contents of this project?",
+            "> Yes, I trust this folder",
+            "  No, exit",
+            "  ↑/↓ Navigate · enter Confirm",
+          ].join("\n"),
+          "Antigravity",
+          "agy",
+        );
         const trustCursorSecond = parseDialog(
           [
             "Accessing workspace:",
@@ -1256,6 +1423,7 @@ describe("createTuiApprovalSupport", () => {
         );
         expect(trustCursorSecond.contextPreview).not.toContain("Yes, I trust this folder");
         expect(trustCursorSecond.contextPreview).not.toContain("No, exit");
+        expect(trustCursorSecond.key).toBe(trustCursorFirst.key);
         expect(trustCursorSecond.detail).toEqual({
           type: "plain_text",
           label: "Workspace trust",

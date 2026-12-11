@@ -392,7 +392,7 @@ export function parseClaudeApprovalOptions(
   if (raw.length === 0 && entries.some(({ line }) => CLAUDE_CURSOR_RE.test(line))) {
     raw = collectUnnumberedSiblingCandidates(entries, CLAUDE_CURSOR_RE, classify);
   }
-  const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "digit", arrows: false });
+  const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "digit", arrows: true });
   return finish("claude", options, ambiguousCursor);
 }
 

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { sleep as defaultSleep } from "../backend/async.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import {
   AgentInfoSchema,
@@ -33,6 +34,8 @@ const MAX_DIALOG_LINES = 15;
 const MAX_DIALOG_CHARS = 1200;
 const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETAINED_OUTCOMES = 32;
+/** Poll intervals while verifying that arrow navigation moved the cursor to the workspace-trust option. */
+const WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS = [80, 120, 200, 300] as const;
 /** How far above / below the prompt question the dialog identity extends. */
 const MAX_CONTEXT_LINES = 12;
 const BOX_BORDER_RE = /^[\s─━═\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
@@ -471,15 +474,19 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   const highlighted = parsedOptions.highlightedOption?.label ?? null;
   const preview = buildAnchoredPreview(upper.upperLines, lowerLines, firstOptionIdx);
   const optionStartIdx = findOptionStartIdx(lowerLines, firstOptionIdx, parsedOptions.options);
+  const effectiveBelow =
+    parsedOptions.options.length > 0
+      ? lowerLines.slice(1, optionStartIdx).slice(0, MAX_CONTEXT_LINES)
+      : below;
   const contextPreview =
     parsedOptions.options.length > 0
       ? buildAnchoredPreview(upper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
       : preview;
-  const detail = extractDialogDetail(upper, lines[titleIdx]!, below, contextPreview);
+  const detail = extractDialogDetail(upper, lines[titleIdx]!, effectiveBelow, contextPreview);
   const fingerprint = hashPreview(preview, label);
-  const key = [...above, lines[titleIdx]!, ...below].map(normalizeKeyLine).filter(Boolean).join("\n");
+  const key = [...above, lines[titleIdx]!, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
   return {
-    title: formatDialogTitle(label, lines[titleIdx]!, below),
+    title: formatDialogTitle(label, lines[titleIdx]!, effectiveBelow),
     preview,
     contextPreview,
     ...(detail ? { detail } : {}),
@@ -498,6 +505,30 @@ export function isOneTimeAllowOption(option: string | null): boolean {
   return ONE_TIME_ALLOW_RE.test(text) && !grantsBeyondOnce(text);
 }
 
+function isWorkspaceTrustOption(opt: ApprovalOptionDescriptor | null | undefined): boolean {
+  return opt?.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly;
+}
+
+/**
+ * When a workspace-trust dialog defaults the cursor to a deny option (e.g. Claude Code 2.1.x puts `❯ No, exit`
+ * above `Yes, I trust this folder`), Allow may move the cursor to the single exact workspace-trust option,
+ * verify on screen that it became highlighted, and only then confirm with Enter.
+ */
+function findNavigableWorkspaceTrustTarget(
+  options: readonly ApprovalOptionDescriptor[],
+  selected: ApprovalOptionDescriptor,
+): { target: ApprovalOptionDescriptor; navKeys: string[] } | null {
+  if (selected.scope !== "deny") return null;
+  const trustOptions = options.filter((opt) => isWorkspaceTrustOption(opt));
+  if (trustOptions.length !== 1) return null;
+  const target = trustOptions[0]!;
+  const fromIdx = options.indexOf(selected);
+  const toIdx = options.indexOf(target);
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return null;
+  const key = toIdx > fromIdx ? "down" : "up";
+  return { target, navKeys: Array<string>(Math.abs(toIdx - fromIdx)).fill(key) };
+}
+
 export interface TuiApprovalOptions {
   /** Human-readable harness label shown as the permission card's tool name/title prefix. */
   readonly label: string;
@@ -507,6 +538,8 @@ export interface TuiApprovalOptions {
   readonly approveKeys?: readonly string[];
   /** Key(s) sent via `pane.guarded_send_keys` when the user clicks Deny. Defaults to `["esc"]`. */
   readonly denyKeys?: readonly string[];
+  /** Optional sleep override for tests; defaults to `backend/async.js` sleep. */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 interface ActiveTuiApproval {
@@ -551,6 +584,7 @@ export function createTuiApprovalSupport(
 ): Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval"> {
   const approveKeys = [...(options.approveKeys ?? ["enter"])];
   const denyKeys = [...(options.denyKeys ?? ["esc"])];
+  const sleep = options.sleep ?? defaultSleep;
   const sessions = new Map<string, SessionApprovalState>();
 
   const stateFor = (target: ConfigTarget, ctx: ApprovalContext): SessionApprovalState => {
@@ -749,7 +783,84 @@ export function createTuiApprovalSupport(
         };
       }
 
-      // Live pre-write safety check #4: Allow presses Enter, so the cursor must be on a one-time "yes".
+      const sendGuardedKeys = async (
+        keysToSend: readonly string[],
+        screenSnapshot: string,
+      ): Promise<{ ok: true; result: Extract<GuardedSendKeysResult, { type: "ok" }> } | { ok: false; response: ResolveResult }> => {
+        const expectedScreenHash = hashGuardedScreen(screenSnapshot);
+        let writeResult: GuardedSendKeysResult;
+        try {
+          const raw = await ctx.pane.request(
+            "pane.guarded_send_keys",
+            {
+              pane_id: paneId,
+              keys: keysToSend,
+              expected_screen_hash: expectedScreenHash,
+              expected_pid: target.pid,
+              screen: { source: "visible", strip_ansi: true },
+            },
+            { signal },
+          );
+          const parsed = GuardedSendKeysResultSchema.safeParse(raw);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              response: {
+                type: "uncertain",
+                message: "Unexpected pane.guarded_send_keys reply.",
+              },
+            };
+          }
+          writeResult = parsed.data;
+        } catch (error) {
+          return {
+            ok: false,
+            response: {
+              type: "uncertain",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+        if (writeResult.type === "rejected") {
+          if (writeResult.code === "screen_changed") {
+            state.active = null;
+            return {
+              ok: false,
+              response: {
+                type: "rejected",
+                code: "dialog_changed",
+                mode: writeResult.mode,
+                message: "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.",
+              },
+            };
+          }
+          if (writeResult.code === "process_changed") {
+            state.active = null;
+            return {
+              ok: false,
+              response: {
+                type: "rejected",
+                code: "identity_mismatch",
+                mode: writeResult.mode,
+                message: writeResult.message || "The foreground process in the terminal changed.",
+              },
+            };
+          }
+          return {
+            ok: false,
+            response: {
+              type: "rejected",
+              code: "unavailable",
+              mode: writeResult.mode,
+              message: writeResult.message || "Could not verify the terminal before sending key.",
+            },
+          };
+        }
+        return { ok: true, result: writeResult };
+      };
+
+      // Live pre-write safety check #4: Allow presses Enter, so the cursor must sit on a one-time "yes"
+      // or a workspace-trust answer (when a workspace-trust dialog defaults to Deny, move to it and verify first).
       if (decision.type === "allow") {
         const selected = live.highlightedOption;
         if (!selected) {
@@ -761,7 +872,7 @@ export function createTuiApprovalSupport(
         }
         // The one persistent answer mobile may confirm: "yes" on a workspace-trust dialog (an agent launched from
         // Paseo can be stuck on it at startup). The card labels it persistent; the label must be the exact trust answer.
-        const workspaceTrust = selected.workspaceTrust === true && selected.scope === "persistent" && !selected.readOnly;
+        const workspaceTrust = isWorkspaceTrustOption(selected);
         if (!workspaceTrust && (selected.scope === "session" || selected.scope === "persistent")) {
           return {
             type: "rejected",
@@ -769,70 +880,88 @@ export function createTuiApprovalSupport(
             message: `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a one-time allow; decide in the terminal.`,
           };
         }
-        if (!workspaceTrust && (selected.scope !== "once" || selected.readOnly || !isOneTimeAllowOption(selected.label))) {
+        const navTarget = !workspaceTrust ? findNavigableWorkspaceTrustTarget(live.options, selected) : null;
+        if (!workspaceTrust && !navTarget && (selected.scope !== "once" || selected.readOnly || !isOneTimeAllowOption(selected.label))) {
           return {
             type: "rejected",
             code: "unsafe_selection",
             message: `The terminal has "${selected.label.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`,
           };
         }
+        if (navTarget) {
+          // Two-step verified navigation: send only the arrow key(s) first, re-read the screen to prove the
+          // cursor actually landed on the workspace-trust option, and only then confirm with Enter.
+          // Never combine arrow + Enter in one write (e.g. Claude Code can drop early Down keys on render,
+          // which would confirm "No, exit" and terminate the session).
+          const navWrite = await sendGuardedKeys(navTarget.navKeys, liveScreenText);
+          if (!navWrite.ok) return navWrite.response;
+
+          let settled = false;
+          for (const delayMs of WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS) {
+            try {
+              await sleep(delayMs, signal);
+            } catch {
+              return {
+                type: "rejected",
+                code: "unavailable",
+                message: "Approval was cancelled before confirming.",
+              };
+            }
+            if (signal?.aborted) {
+              return {
+                type: "rejected",
+                code: "unavailable",
+                message: "Approval was cancelled before confirming.",
+              };
+            }
+            let nextScreenText: string;
+            try {
+              nextScreenText = await readVisibleScreen(ctx, paneId, signal);
+            } catch (error) {
+              return {
+                type: "rejected",
+                code: "unavailable",
+                message: `Could not verify terminal selection after moving cursor: ${error instanceof Error ? error.message : String(error)}`,
+              };
+            }
+            const nextLive = parseDialog(nextScreenText, options.label, options.harness);
+            if (nextLive.key !== active.key) {
+              state.active = null;
+              return {
+                type: "rejected",
+                code: "dialog_changed",
+                message: "The terminal now shows a different request; review the new card or decide in the terminal.",
+              };
+            }
+            const nextSelected = nextLive.highlightedOption;
+            if (nextSelected && isWorkspaceTrustOption(nextSelected) && nextSelected.label === navTarget.target.label) {
+              liveScreenText = nextScreenText;
+              live = nextLive;
+              settled = true;
+              break;
+            }
+            if (nextSelected && nextSelected.label !== selected.label) {
+              return {
+                type: "rejected",
+                code: "unsafe_selection",
+                message: `The terminal moved to "${nextSelected.label.slice(0, 80)}" instead of "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
+              };
+            }
+          }
+          if (!settled) {
+            return {
+              type: "rejected",
+              code: "unsafe_selection",
+              message: `Could not move the terminal selection to "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
+            };
+          }
+        }
       }
 
       const keys = decision.type === "allow" ? approveKeys : denyKeys;
-      const expectedScreenHash = hashGuardedScreen(liveScreenText);
-      let writeResult: GuardedSendKeysResult;
-      try {
-        const raw = await ctx.pane.request(
-          "pane.guarded_send_keys",
-          {
-            pane_id: paneId,
-            keys,
-            expected_screen_hash: expectedScreenHash,
-            expected_pid: target.pid,
-            screen: { source: "visible", strip_ansi: true },
-          },
-          { signal },
-        );
-        const parsed = GuardedSendKeysResultSchema.safeParse(raw);
-        if (!parsed.success) {
-          return {
-            type: "uncertain",
-            message: "Unexpected pane.guarded_send_keys reply.",
-          };
-        }
-        writeResult = parsed.data;
-      } catch (error) {
-        return {
-          type: "uncertain",
-          message: error instanceof Error ? error.message : String(error),
-        };
-      }
-      if (writeResult.type === "rejected") {
-        if (writeResult.code === "screen_changed") {
-          state.active = null;
-          return {
-            type: "rejected",
-            code: "dialog_changed",
-            mode: writeResult.mode,
-            message: "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.",
-          };
-        }
-        if (writeResult.code === "process_changed") {
-          state.active = null;
-          return {
-            type: "rejected",
-            code: "identity_mismatch",
-            mode: writeResult.mode,
-            message: writeResult.message || "The foreground process in the terminal changed.",
-          };
-        }
-        return {
-          type: "rejected",
-          code: "unavailable",
-          mode: writeResult.mode,
-          message: writeResult.message || "Could not verify the terminal before sending key.",
-        };
-      }
+      const write = await sendGuardedKeys(keys, liveScreenText);
+      if (!write.ok) return write.response;
+      const writeResult = write.result;
 
       let optionLabel: string | undefined;
       let optionScope: ApprovalOptionScope | undefined;
