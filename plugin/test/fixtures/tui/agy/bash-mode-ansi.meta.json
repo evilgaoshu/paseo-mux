@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "bash-mode-ansi",
+  "description": "Shell/bash mode activated by leading `!` (`! git status`) with bold-blue `!` prompt glyph and bash-mode footer (capture-pane -e; never submitted)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.28",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-11T00:13:58.936Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "cc93d09009d0fe8e71b5089ac59743d9ef526ecc719a31f476f1aaf0da2877b9"
+}

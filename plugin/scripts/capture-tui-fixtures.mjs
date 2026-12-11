@@ -31,6 +31,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   scenarios: string[] | null;
  *   outDir: string;
  *   diff: boolean;
+ *   ansi: boolean;
  *   includePrompts: boolean;
  *   cols: number;
  *   rows: number;
@@ -46,6 +47,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   expectedStatus: "idle" | "working" | "blocked";
  *   expectedDialog: boolean;
  *   captureMode: "safe" | "prompts";
+ *   captureAnsi?: boolean;
  *   isolatedConfig: boolean;
  *   gitInit?: boolean;
  *   argv: string[];
@@ -89,6 +91,7 @@ Options:
                        other checked-in manifest entries are kept
   --out <dir>          Output directory (default: plugin/test/fixtures/tui)
   --diff               Re-capture into a temp dir and diff against checked-in fixtures
+  --ansi               Preserve ANSI escape sequences (tmux capture-pane -e -p) for all scenarios
   --include-prompts    Opt-in: run interactive LLM-backed working/approval captures (default: off)
   --cols <n>           Terminal columns (default: ${DEFAULT_COLS})
   --rows <n>           Terminal rows (default: ${DEFAULT_ROWS})
@@ -110,6 +113,7 @@ export function parseArgs(argv, defaults = {}) {
   let scenarios = null;
   let outDir = defaults.outDir ?? DEFAULT_OUT_DIR;
   let diff = false;
+  let ansi = false;
   let includePrompts = false;
   let cols = DEFAULT_COLS;
   let rows = DEFAULT_ROWS;
@@ -123,6 +127,8 @@ export function parseArgs(argv, defaults = {}) {
       help = true;
     } else if (arg === "--diff") {
       diff = true;
+    } else if (arg === "--ansi") {
+      ansi = true;
     } else if (arg === "--include-prompts") {
       includePrompts = true;
     } else if (arg === "--agents") {
@@ -176,7 +182,7 @@ export function parseArgs(argv, defaults = {}) {
     }
   }
 
-  return { agents, scenarios, outDir, diff, includePrompts, cols, rows, timeoutMs, tmuxBin, help };
+  return { agents, scenarios, outDir, diff, ansi, includePrompts, cols, rows, timeoutMs, tmuxBin, help };
 }
 
 /**
@@ -201,6 +207,94 @@ export function trimCapturedScreen(text) {
   return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
+const ANSI_ESCAPE_TOKEN_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g;
+
+/**
+ * Strip ANSI CSI/OSC/2-byte escape sequences from captured terminal output.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripAnsiEscapes(text) {
+  return text.replace(ANSI_ESCAPE_TOKEN_RE, "");
+}
+
+/**
+ * Index each visible character in an ANSI-escaped string to its `[rawStart, rawEnd)` offset in `raw`.
+ * @param {string} raw
+ * @returns {{ plain: string; rawStarts: number[]; rawEnds: number[] }}
+ */
+function indexVisibleChars(raw) {
+  let plain = "";
+  /** @type {number[]} */
+  const rawStarts = [];
+  /** @type {number[]} */
+  const rawEnds = [];
+  const escRe = new RegExp(ANSI_ESCAPE_TOKEN_RE.source, "g");
+  let pos = 0;
+  for (const match of raw.matchAll(escRe)) {
+    const start = match.index ?? 0;
+    for (let i = pos; i < start; i++) {
+      plain += raw[i];
+      rawStarts.push(i);
+      rawEnds.push(i + 1);
+    }
+    pos = start + match[0].length;
+  }
+  for (let i = pos; i < raw.length; i++) {
+    plain += raw[i];
+    rawStarts.push(i);
+    rawEnds.push(i + 1);
+  }
+  return { plain, rawStarts, rawEnds };
+}
+
+/**
+ * Apply a literal replacement for regex matches against visible (ANSI-stripped) text while preserving
+ * ANSI escape sequences surrounding and inside each replaced span. This prevents `\b` word-boundary
+ * collisions with SGR final bytes (e.g. `\x1b[90muser@host`) and catches sensitive tokens split across
+ * escape sequences.
+ * @param {string} raw
+ * @param {RegExp} pattern
+ * @param {string} replacement
+ * @returns {string}
+ */
+function replaceAcrossAnsi(raw, pattern, replacement) {
+  if (!raw.includes("\x1b")) {
+    return raw.replace(pattern, replacement);
+  }
+  const { plain, rawStarts, rawEnds } = indexVisibleChars(raw);
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const globalRe = new RegExp(pattern.source, flags);
+  /** @type {Array<{ start: number; end: number }>} */
+  const matches = [];
+  let match = globalRe.exec(plain);
+  while (match !== null) {
+    if (match[0].length > 0) {
+      matches.push({ start: match.index, end: match.index + match[0].length });
+    } else {
+      globalRe.lastIndex += 1;
+    }
+    match = globalRe.exec(plain);
+  }
+  if (matches.length === 0) return raw;
+
+  const escExtractRe = new RegExp(ANSI_ESCAPE_TOKEN_RE.source, "g");
+  let out = "";
+  let cursor = 0;
+  for (const m of matches) {
+    const rawStart = rawStarts[m.start];
+    const rawEnd = rawEnds[m.end - 1];
+    if (rawStart === undefined || rawEnd === undefined || rawStart < cursor) continue;
+    out += raw.slice(cursor, rawStart);
+    const replacedSlice = raw.slice(rawStart, rawEnd);
+    const innerEscapes = (replacedSlice.match(escExtractRe) ?? []).join("");
+    out += `${replacement}${innerEscapes}`;
+    cursor = rawEnd;
+  }
+  out += raw.slice(cursor);
+  return out;
+}
+
 /**
  * Redact personal paths, usernames, hostnames, emails, API keys, and temp directories from captured TUI text.
  * Keeps realistic placeholder paths (e.g. `/tmp/pmx-workspace`) so TUI detectors and parsers see realistic shapes.
@@ -220,7 +314,7 @@ export function redactScreenText(text, ctx = {}) {
    * @param {string} label
    */
   const apply = (pattern, replacement, label) => {
-    const next = out.replace(pattern, replacement);
+    const next = replaceAcrossAnsi(out, pattern, replacement);
     if (next !== out) {
       redactions.add(label);
       out = next;
@@ -817,6 +911,212 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           HOME: configDir,
         }),
       });
+
+      /**
+       * Wait for an authenticated `agy` session (using session-only `--settings` workspace trust, never saved)
+       * to finish rendering its settled idle composer, then dismiss any startup notice banner with Esc.
+       * @param {{
+       *   sendKeys: (keys: string[]) => Promise<void>;
+       *   capture: () => Promise<string>;
+       * }} ctx
+       * @returns {Promise<string | null>}
+       */
+      const waitForAgyIdle = async ({ sendKeys, capture }) => {
+        const deadline = Date.now() + 20_000;
+        let ready = false;
+        let loginHits = 0;
+        while (Date.now() < deadline) {
+          const plain = stripAnsiEscapes(await capture());
+          if (/select login method/i.test(plain) && !/signing in/i.test(plain)) {
+            loginHits += 1;
+            if (loginHits >= 4) return null;
+          } else {
+            loginHits = 0;
+          }
+          if (plain.includes("Antigravity CLI") && /\b(?:auto|plan|accept-edits)\s*·/i.test(plain)) {
+            ready = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (!ready) return null;
+        await new Promise((r) => setTimeout(r, 400));
+        const beforeEsc = stripAnsiEscapes(await capture());
+        if (beforeEsc.includes("esc to dismiss")) {
+          await sendKeys(["Escape"]);
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        return capture();
+      };
+
+      /**
+       * Poll the pane until `predicate(plain)` matches, then pause briefly and return the ANSI frame.
+       * @param {() => Promise<string>} capture
+       * @param {(plain: string) => boolean} predicate
+       * @param {number} [timeoutMs]
+       * @returns {Promise<string | null>}
+       */
+      const waitForAgyPlain = async (capture, predicate, timeoutMs = 5000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const raw = await capture();
+          if (predicate(stripAnsiEscapes(raw))) {
+            await new Promise((r) => setTimeout(r, 300));
+            return capture();
+          }
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        return null;
+      };
+
+      /**
+       * Safe interactive `agy` ANSI scenario (never submits Enter / never sends paid LLM prompts; trusts the
+       * temp cwd only for this process via session-only `--settings`, leaving host `settings.json` untouched).
+       * @param {string} scenario
+       * @param {string} description
+       * @param {{
+       *   setup?: ScenarioSpec["setup"];
+       *   interact: NonNullable<ScenarioSpec["interact"]>;
+       * }} config
+       * @returns {ScenarioSpec}
+       */
+      const agyAnsiScenario = (scenario, description, config) => ({
+        agent: "agy",
+        scenario,
+        description,
+        expectedStatus: "idle",
+        expectedDialog: false,
+        captureMode: "safe",
+        captureAnsi: true,
+        isolatedConfig: false,
+        argv: ["agy", "--settings", '{"trustedWorkspaces":["__CWD__"]}'],
+        ...(config.setup ? { setup: config.setup } : {}),
+        interact: config.interact,
+      });
+
+      specs.push(
+        agyAnsiScenario(
+          "idle-ansi",
+          "Settled idle composer in Auto mode showing the real SGR 90 gray mode placeholder (capture-pane -e; session-only --settings)",
+          {
+            interact: async ({ sendKeys, capture }) => waitForAgyIdle({ sendKeys, capture }),
+          },
+        ),
+        agyAnsiScenario(
+          "idle-empty-ansi",
+          "Settled idle composer with empty prompt (no placeholder) after typing and backspacing (capture-pane -e; session-only --settings)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("a");
+              await new Promise((r) => setTimeout(r, 300));
+              await sendKeys(["BSpace"]);
+              return waitForAgyPlain(capture, (plain) => /^>\s*$/m.test(plain));
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "draft-ansi",
+          "Single-line user draft text in default foreground color (capture-pane -e; never submitted)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("explain how reconnect backoff works");
+              return waitForAgyPlain(capture, (plain) => plain.includes("> explain how reconnect backoff works"));
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "mention-popup-ansi",
+          "Open @ file/context mention completion popup below the composer with workspace file candidates (capture-pane -e; never submitted)",
+          {
+            setup: async ({ cwd }) => {
+              await fsp.writeFile(path.join(cwd, "README.md"), "# Demo\n");
+              await fsp.writeFile(path.join(cwd, "package.json"), '{"name":"demo"}\n');
+              await fsp.mkdir(path.join(cwd, "src"), { recursive: true });
+              await fsp.writeFile(path.join(cwd, "src", "index.ts"), "export const x = 1;\n");
+            },
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("inspect @");
+              return waitForAgyPlain(
+                capture,
+                (plain) => plain.includes("README.md") && plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "slash-popup-ansi",
+          "Open / slash command completion popup for partial prefix `/co` highlighting `/config` (capture-pane -e; never submitted)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/co");
+              return waitForAgyPlain(
+                capture,
+                (plain) => plain.includes("> /config") && plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "slash-bare-ansi",
+          "Exact bare slash command `/compact` with the completion popup highlighting `/compact` (capture-pane -e; never submitted)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/compact");
+              return waitForAgyPlain(
+                capture,
+                (plain) => plain.includes("> /compact  ") && plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "slash-cmd-args-ansi",
+          "Slash command with free-form arguments (`/compact keep summary`): completion popup and hint row dismiss cleanly (capture-pane -e; never submitted)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/compact keep summary");
+              return waitForAgyPlain(
+                capture,
+                (plain) => plain.includes("> /compact keep summary") && !plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "slash-cmd-args-popup-ansi",
+          "Slash command with argument completion (`/model gemini`): live argument picker and hint row remain open (capture-pane -e; never submitted)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/model gemini");
+              return waitForAgyPlain(
+                capture,
+                (plain) => plain.includes("> /model gemini") && plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "bash-mode-ansi",
+          "Shell/bash mode activated by leading `!` (`! git status`) with bold-blue `!` prompt glyph and bash-mode footer (capture-pane -e; never submitted)",
+          {
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("!git status");
+              return waitForAgyPlain(
+                capture,
+                (plain) => plain.includes("! git status") && plain.includes("activated bash mode"),
+              );
+            },
+          },
+        ),
+      );
       if (includePrompts) {
         specs.push({
           agent: "agy",
@@ -899,7 +1199,7 @@ async function probeVersion(bin, args = ["--version"]) {
  * Always kills the temporary tmux server and cleans up all temporary directories in `finally`.
  *
  * @param {ScenarioSpec} spec
- * @param {{ cols: number; rows: number; timeoutMs: number; tmuxBin: string }} opts
+ * @param {{ cols: number; rows: number; timeoutMs: number; tmuxBin: string; ansi?: boolean }} opts
  * @returns {Promise<{
  *   screenText: string;
  *   redactions: string[];
@@ -928,8 +1228,9 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
 
   const sessionName = "pmxcap";
   const targetPane = `${sessionName}:0.0`;
-  const captureArgs = ["capture-pane", "-p", "-t", targetPane];
-  const resolvedArgv = spec.argv.map((arg) => arg.replace("__CONFIG_DIR__", configDir).replace("__CWD__", cwd));
+  const useAnsi = Boolean(opts.ansi || spec.captureAnsi);
+  const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
+  const resolvedArgv = spec.argv.map((arg) => arg.replaceAll("__CONFIG_DIR__", configDir).replaceAll("__CWD__", cwd));
 
   /**
    * `-f /dev/null`: the isolated server never reads the user's tmux.conf (e.g. `base-index 1` would move the pane).
@@ -1043,14 +1344,14 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     const redacted = redact(rawScreen);
 
     const sanitizedArgv = resolvedArgv.map((arg) =>
-      arg === configDir ? "<CONFIG_DIR>" : arg === cwd ? "<CWD>" : arg,
+      arg.replaceAll(configDir, "<CONFIG_DIR>").replaceAll(cwd, "<CWD>"),
     );
 
     return {
       screenText: redacted.text,
       redactions: redacted.redactions,
       paneDead,
-      captureArgs: ["capture-pane", "-p"],
+      captureArgs: useAnsi ? ["capture-pane", "-e", "-p"] : ["capture-pane", "-p"],
       resolvedArgv: sanitizedArgv,
     };
   } finally {
@@ -1113,6 +1414,7 @@ async function runCaptureToDir(opts, targetDir) {
       rows: opts.rows,
       timeoutMs: opts.timeoutMs,
       tmuxBin: opts.tmuxBin,
+      ansi: opts.ansi,
     });
     if (!captured.screenText.trim()) {
       throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} (paneDead=${captured.paneDead})`);
