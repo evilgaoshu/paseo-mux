@@ -1,5 +1,6 @@
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, paneCloseToast, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, backendIconSvg, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, paneCloseToast, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusFilterIconName, statusFilterIconTone, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels, tones, and text-selector glyphs for statuses", () => {
@@ -7,6 +8,30 @@ describe("client helpers", () => {
     expect(statusTone("working")).toBe("accent");
     expect(statusTone("unknown")).toBe("muted");
     expect(statusGlyph("working")).toBe("▶\uFE0E");
+  });
+  it("maps status filter chips to Lucide icon names and semantic tones (keeping All iconless)", () => {
+    expect(statusFilterIconName("all")).toBeNull();
+    expect(statusFilterIconName("blocked")).toBe("CircleAlert");
+    expect(statusFilterIconName("finished")).toBe("CircleCheck");
+    expect(statusFilterIconName("working")).toBe("Play");
+    expect(statusFilterIconName("idle")).toBe("Circle");
+    expect(statusFilterIconName("terminals")).toBe("Terminal");
+
+    expect(statusFilterIconTone("all")).toBeNull();
+    expect(statusFilterIconTone("blocked")).toBe("warning");
+    expect(statusFilterIconTone("finished")).toBe("success");
+    expect(statusFilterIconTone("working")).toBe("accent");
+    expect(statusFilterIconTone("idle")).toBe("muted");
+    expect(statusFilterIconTone("terminals")).toBe("muted");
+  });
+  it("provides valid monochrome Paseo inline SVGs for every backend chip", () => {
+    const backends = ["herdr-core", "rex", "tmux"] as const;
+    const svgs = backends.map((backend) => backendIconSvg(backend));
+    for (const svg of svgs) {
+      expect(findSvgIconProblem(svg)).toBeNull();
+      expect(svg).toContain('fill="currentColor"');
+    }
+    expect(new Set(svgs).size).toBe(backends.length);
   });
   it("resolves harness badge specs and skips plain terminals", () => {
     expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: "mux-generic" })).toBeNull();

@@ -18,7 +18,7 @@ import {
   type RemoteSessionRef,
 } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, CompanionStatus, Diagnostics, InputMode, OverviewAgent, PaneAgentStatus, PaseoUsageGuard } from "../shared/rpc.js";
-import type { FlatAgent } from "./view.js";
+import type { FlatAgent, PaneFilter } from "./view.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 
 /** Pure helpers for the Mux client UI (no React, no React Native). */
@@ -224,6 +224,42 @@ export function statusTone(status: PaneAgentStatus): StatusTone {
       return "success";
     case "idle":
     case "unknown":
+      return "muted";
+  }
+}
+
+export type StatusFilterId = Exclude<PaneFilter, "all">;
+
+const STATUS_FILTER_ICONS: Record<StatusFilterId, string> = {
+  blocked: "CircleAlert",
+  finished: "CircleCheck",
+  working: "Play",
+  idle: "Circle",
+  terminals: "Terminal",
+};
+
+/** Lucide icon name for a Status filter chip, or null for `all` (kept iconless). */
+export function statusFilterIconName(filter: StatusFilterId): string;
+export function statusFilterIconName(filter: PaneFilter): string | null;
+export function statusFilterIconName(filter: PaneFilter): string | null {
+  return filter === "all" ? null : STATUS_FILTER_ICONS[filter];
+}
+
+/** Semantic tone for an unselected Status filter chip's icon (`muted` for idle and terminals). */
+export function statusFilterIconTone(filter: StatusFilterId): StatusTone;
+export function statusFilterIconTone(filter: PaneFilter): StatusTone | null;
+export function statusFilterIconTone(filter: PaneFilter): StatusTone | null {
+  switch (filter) {
+    case "all":
+      return null;
+    case "blocked":
+      return statusTone("blocked");
+    case "finished":
+      return statusTone("done");
+    case "working":
+      return statusTone("working");
+    case "idle":
+    case "terminals":
       return "muted";
   }
 }
@@ -647,6 +683,23 @@ export function backendLabel(backend: BackendKind | null): string {
   if (backend === "herdr-core") return "herdr-core";
   if (backend === "rex") return "Rex";
   return "tmux";
+}
+
+const BACKEND_ICON_SVGS: Record<BackendKind, string> = {
+  // Official Herdr ram silhouette (https://herdr.dev/live/icons/ram.svg, Apache-2.0).
+  "herdr-core":
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="150 140 874 884"><path d="M2794 3710 c-129 -33 -299 -135 -359 -214 -21 -28 -26 -42 -21 -63 9 -38 154 -178 199 -192 32 -11 41 -9 104 23 171 86 354 70 475 -43 150 -138 150 -379 0 -511 -107 -95 -278 -94 -386 2 l-46 40 -11 -29 c-16 -40 -14 -122 4 -164 60 -144 264 -222 452 -174 360 92 559 494 430 868 -36 103 -81 173 -175 267 -71 72 -100 93 -180 132 -52 26 -127 54 -167 62 -96 21 -230 20 -319 -4z M2183 3695 c-116 -32 -221 -108 -273 -199 -17 -28 -30 -54 -30 -58 0 -4 20 1 45 12 66 28 220 68 294 76 64 7 65 7 137 83 40 41 71 77 69 79 -2 2 -21 8 -42 13 -55 12 -140 10 -200 -6z M2212 3388 c-159 -22 -390 -122 -559 -241 -299 -210 -585 -600 -609 -828 -12 -118 40 -251 125 -318 96 -76 178 -98 426 -116 110 -8 224 -21 254 -29 125 -34 230 -115 272 -211 11 -24 24 -81 30 -127 20 -170 65 -271 166 -374 34 -35 63 -65 63 -67 0 -1 -10 -27 -22 -57 -29 -76 -37 -259 -14 -350 42 -170 158 -318 311 -397 44 -23 98 -46 120 -52 22 -6 45 -14 51 -18 5 -5 15 -48 22 -96 6 -48 14 -92 17 -97 4 -6 415 -10 1131 -10 l1124 0 0 1584 0 1585 -55 -19 c-84 -29 -143 -68 -232 -154 l-83 -78 -54 49 c-111 102 -233 151 -391 160 -113 6 -199 -10 -298 -54 l-60 -27 -26 34 c-37 51 -120 134 -127 128 -3 -4 0 -34 7 -67 17 -89 7 -268 -21 -356 -103 -328 -377 -545 -688 -545 -161 0 -273 41 -373 137 -37 35 -66 75 -85 116 -79 173 -8 407 124 407 44 0 68 -14 117 -66 74 -78 167 -82 238 -9 60 62 72 147 33 231 -42 90 -120 130 -238 122 -50 -4 -85 -14 -131 -37 -89 -45 -122 -52 -176 -40 -92 20 -262 163 -302 253 -11 25 -21 45 -22 45 -1 -1 -30 -6 -65 -11z m-256 -505 c115 -88 129 -102 132 -131 2 -18 -2 -40 -9 -49 -7 -8 -69 -55 -138 -105 -103 -73 -130 -88 -151 -83 -35 8 -51 34 -48 74 3 31 12 42 83 92 44 31 80 61 82 66 1 4 -30 31 -69 58 -39 28 -77 56 -85 63 -18 19 -16 72 4 94 32 35 63 23 199 -79z m528 -88 c23 -24 28 -52 14 -82 l-13 -28 -141 -3 c-130 -2 -142 -1 -158 17 -23 26 -24 66 -1 91 16 18 32 20 151 20 105 0 136 -3 148 -15z" transform="translate(-80 967) scale(.22 -.22)" fill="currentColor"/></svg>',
+  // Monochrome Rexie silhouette.
+  rex:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" d="M11.6 4.7C16.2 3.8 21.3 6.2 21.6 10.6C21.8 13.7 19.3 15.6 15.6 15.9L11.2 16.5L15.4 17.8C14.1 20.4 11.4 21.8 8.7 21.1C6.8 20.6 5.6 19.2 5.3 17.6C4.4 17.5 3.8 16.7 4.2 15.9L4.7 14.9C3.3 14.4 2.7 13.0 3.7 11.9L4.5 11.0C3.3 10.1 3.3 8.4 4.7 7.8L6.1 7.2C5.6 5.8 6.7 4.3 8.1 4.8L8.9 5.1C9.2 3.4 10.9 2.9 11.6 4.7ZM9.8 11.0C8.8 11.0 8.1 12.1 8.2 13.4C8.3 14.6 9.2 15.5 10.2 15.4C11.2 15.3 11.9 14.2 11.8 13.0C11.7 11.8 10.8 10.9 9.8 11.0Z"/></svg>',
+  // Official Simple Icons tmux mark.
+  tmux:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M24 2.251V10.5H12.45V0h9.3A2.251 2.251 0 0 1 24 2.251zM12.45 11.4H24v10.5h-.008A2.25 2.25 0 0 1 21.75 24H2.25a2.247 2.247 0 0 1-2.242-2.1H0V2.251A2.251 2.251 0 0 1 2.25 0h9.3v21.6h.9V11.4zm11.242 10.5H.308a1.948 1.948 0 0 0 1.942 1.8h19.5a1.95 1.95 0 0 0 1.942-1.8z"/></svg>',
+};
+
+/** Monochrome inline SVG markup (`fill="currentColor"`) for a Backend filter chip icon. */
+export function backendIconSvg(backend: BackendKind): string {
+  return BACKEND_ICON_SVGS[backend];
 }
 
 export function describeBackends(backends: BackendsHealth | undefined): string[] {
