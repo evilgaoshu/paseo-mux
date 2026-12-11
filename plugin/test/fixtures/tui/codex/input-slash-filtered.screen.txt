@@ -1,0 +1,39 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m/tmp/pmx-workspace[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[1;7m› /model  [0;7mchoose what model and reasoning effort to use[1m
+[0m
+[1m›[0m /mo
+
+  [38;2;246;226;183mGPT-6.2-Sol default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m

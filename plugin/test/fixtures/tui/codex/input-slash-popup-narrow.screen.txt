@@ -1,0 +1,39 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m/tmp/pmx-workspace[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[1;7m› /model         [0;7mchoose what model and reasoning effort to use[1m
+[0m  /fast          [2m2x speed, increased usage[0m
+  /presets       [2mrun or save reusable prompts and slash commands[0m
+  /daybreak      [2mManage broader access for cybersecurity work[0m
+  /ide           [2minclude current selection, open files, and other[0m
+                 [2mcontext from your IDE[0m
+  /permissions   [2mchoose what Codex is allowed to do[0m
+  /keymap        [2mremap TUI shortcuts[0m
+  /vim           [2mtoggle Vim mode for the composer[0m
+
+[1m›[0m /
+
+  [38;2;246;226;183mGPT-6.2-Sol default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m
