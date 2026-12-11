@@ -1,11 +1,19 @@
-import { HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, STATE_DIR_NAME, TMUX_HOOK_MARKER } from "../../shared/persisted-names.js";
+import {
+  HOOK_PID_ANCESTRY_MARKER,
+  HOOK_SCRIPT_NAME,
+  PI_HOOK_EXT_NAME,
+  STATE_DIR_NAME,
+  TMUX_HOOK_MARKER,
+} from "../../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
 import { access, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { AgentSessionInfo, IntegrationInfo } from "./protocol.js";
+import type { AgentSessionInfo, IntegrationInfo, PaneProcessInfo } from "./protocol.js";
 
 export const MAX_HOOK_FILE_BYTES = 64 * 1024;
+/** Upper bound on a record's `ancestors` list; a hook writes a short parent chain, never more. */
+const MAX_HOOK_ANCESTORS = 64;
 export const DEFAULT_HOOK_AGENTS: ReadonlySet<string> = new Set(["claude", "codex", "agy", "pi"]);
 
 export interface HookStoreHostOptions {
@@ -75,6 +83,56 @@ export interface ReadHookSessionOptions {
   allowedAgents?: ReadonlySet<string>;
   /** Value validator/normalizer (defaults to rejecting empty / >4096 / NUL values). */
   validateValue?: (kind: "id" | "path", raw: string) => string | null;
+  /**
+   * Pids of the pane's live foreground job (see {@link liveForegroundPids}). When given, a record carrying `ancestors`
+   * is accepted only if one of them is in this set, i.e. the hook ran under the job now in the foreground. A record
+   * from a process that has since exited (the pane reused by a new agent of the same kind) is ignored, so the
+   * argv / pid layers decide until the new process writes its own record.
+   */
+  livePids?: ReadonlySet<number> | null;
+}
+
+/**
+ * Pids identifying the pane's current foreground job: the process group id and every member of the group. The job
+ * leader is an ancestor of every process the agent spawns (hooks included), whatever intermediate shells run them.
+ * `null` when the pane reports none.
+ */
+export function liveForegroundPids(
+  proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes"> | null | undefined,
+): ReadonlySet<number> | null {
+  if (!proc) return null;
+  const pids = new Set<number>();
+  const add = (pid: number | null | undefined) => {
+    if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1) pids.add(pid);
+  };
+  add(proc.foreground_process_group_id);
+  for (const member of proc.foreground_processes) add(member.pid);
+  return pids.size > 0 ? pids : null;
+}
+
+/**
+ * Parse a record's `ancestors` (the writing hook's parent chain). `undefined` when absent (hooks installed before
+ * the field existed), `null` when present but malformed.
+ */
+function parseHookAncestors(raw: unknown): number[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_HOOK_ANCESTORS) return null;
+  for (const pid of raw) {
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  }
+  return raw as number[];
+}
+
+/**
+ * Whether a record may describe the pane's current foreground job.
+ * - No `ancestors` (hooks installed before the field existed; their `pid` names the hook's own short-lived shell, so
+ *   it proves nothing): accepted as before. `listHookIntegrations` reports such installs as outdated.
+ * - No live pids from the caller: nothing to compare against, accepted.
+ * - Otherwise one ancestor must be a live foreground pid.
+ */
+function hookRecordMatchesLiveJob(ancestors: number[] | undefined, livePids: ReadonlySet<number> | null | undefined): boolean {
+  if (ancestors === undefined || !livePids || livePids.size === 0) return true;
+  return ancestors.some((pid) => livePids.has(pid));
 }
 
 function defaultValidateHookValue(_kind: "id" | "path", raw: string): string | null {
@@ -85,7 +143,7 @@ function defaultValidateHookValue(_kind: "id" | "path", raw: string): string | n
 /**
  * Safely read and validate a per-pane/per-block session hook JSON file.
  * Strictly rejects symlinks (`lstat().isFile()`), oversized files (>64 KiB), mismatched IDs/agents,
- * and invalid session values; never throws.
+ * invalid session values and records written under another foreground job (`livePids`); never throws.
  */
 export async function readHookSessionRecord(opts: ReadHookSessionOptions): Promise<AgentSessionInfo | null> {
   const allowedAgents = opts.allowedAgents ?? DEFAULT_HOOK_AGENTS;
@@ -101,6 +159,9 @@ export async function readHookSessionRecord(opts: ReadHookSessionOptions): Promi
     if (opts.expectedAgent && rec.agent !== opts.expectedAgent) return null;
     if (rec.kind !== "id" && rec.kind !== "path") return null;
     if (typeof rec.value !== "string") return null;
+    const ancestors = parseHookAncestors(rec.ancestors);
+    if (ancestors === null) return null;
+    if (!hookRecordMatchesLiveJob(ancestors, opts.livePids)) return null;
     const value = validateValue(rec.kind, rec.value);
     if (!value) return null;
     return {
@@ -151,14 +212,16 @@ export async function clearHookSessionRecord(filePath: string | null): Promise<v
   await rm(filePath, { force: true }).catch(() => undefined);
 }
 
-async function hasMarkerFile(path: string): Promise<boolean> {
+/** Our hook at `path`: missing, current, or an older install that does not record its `ancestors`. */
+async function hookFileState(path: string): Promise<IntegrationInfo["state"]> {
   try {
     const stat = await lstat(path);
-    if (!stat.isFile() || stat.size > MAX_HOOK_FILE_BYTES) return false;
+    if (!stat.isFile() || stat.size > MAX_HOOK_FILE_BYTES) return "not_installed";
     const text = await readFile(path, "utf8");
-    return text.includes(TMUX_HOOK_MARKER);
+    if (!text.includes(TMUX_HOOK_MARKER)) return "not_installed";
+    return text.includes(HOOK_PID_ANCESTRY_MARKER) ? "current" : "outdated";
   } catch {
-    return false;
+    return "not_installed";
   }
 }
 
@@ -225,13 +288,13 @@ export async function listHookIntegrations(
 
   const results: IntegrationInfo[] = [];
   for (const spec of specs) {
-    const [available, installed] = await Promise.all([dirExists(spec.dir), hasMarkerFile(spec.hookFile)]);
+    const [available, state] = await Promise.all([dirExists(spec.dir), hookFileState(spec.hookFile)]);
     results.push({
       target: spec.target,
       label: spec.label,
       command: spec.command,
       available,
-      state: installed ? "current" : "not_installed",
+      state,
     });
   }
   return results;

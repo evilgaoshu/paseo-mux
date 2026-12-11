@@ -77,6 +77,7 @@ export async function readHcSessionHook(
   address: string,
   expectedAgent: string,
   opts: HcSessionResolveOptions = {},
+  livePids?: ReadonlySet<number> | null,
 ): Promise<AgentSessionInfo | null> {
   const parsedAddr = parseHcPaneId(address);
   if (!parsedAddr || !DEFAULT_HOOK_AGENTS.has(expectedAgent)) return null;
@@ -89,6 +90,7 @@ export async function readHcSessionHook(
     sourcePrefix: "hc",
     expectedAgent,
     validateValue: (kind, raw) => (kind === "path" ? sanitizeSessionPath(raw) : sanitizeSessionId(raw)),
+    livePids,
   });
 }
 
@@ -242,7 +244,7 @@ export async function resolveHcSessionRef(
     argvSourcePrefix: "hc",
     pidSourcePrefix: "herdr-core",
     isLocal,
-    readHook: () => readHcSessionHook(input.address, input.agentKind, opts),
+    readHook: (livePids) => readHcSessionHook(input.address, input.agentKind, opts, livePids),
     foregroundArgv: input.foregroundArgv,
     pid: input.foregroundPid,
     pidContext: { home: opts.home, env: opts.env, procRoot: opts.procRoot },

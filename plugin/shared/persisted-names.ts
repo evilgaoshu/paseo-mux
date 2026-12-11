@@ -14,6 +14,11 @@ export const STATE_DIR_NAME = "paseo-mux";
 /** Persisted store of background panes that finished a turn while unseen, under `STATE_DIR_NAME`. */
 export const FINISHED_UNSEEN_STATE_FILE = "finished-unseen.json";
 export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
+/**
+ * Present in session hooks that record `ancestors` (the writing hook's parent pid chain), which lets the plugin
+ * ignore a record left by an agent process that has since exited. Hooks without it are reported as outdated.
+ */
+export const HOOK_PID_ANCESTRY_MARKER = "paseo-mux hook records pid ancestry";
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
 export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";

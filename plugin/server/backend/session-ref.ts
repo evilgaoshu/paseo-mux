@@ -1,5 +1,6 @@
 import { isAbsolute, normalize } from "node:path";
 import { getDefaultAgentProbes, type AgentPidSessionContext, type AgentProbeTable } from "./agent-probes.js";
+import { liveForegroundPids } from "./hook-store.js";
 import type { AgentSessionInfo, AgentSessionRef, PaneProcessInfo } from "./protocol.js";
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,255}$/;
@@ -98,8 +99,11 @@ export interface LayeredSessionRefOptions {
   pidSourcePrefix?: string;
   /** True when the pane runs on the local host (enables Layer 1 hook + Layer 3 PID probes). */
   isLocal: boolean;
-  /** Layer 1 (local only): hook reader callback. */
-  readHook?: () => Promise<AgentSessionInfo | null>;
+  /**
+   * Layer 1 (local only): hook reader callback. Receives the pids of the pane's live foreground job (from `proc`, else
+   * `pid`), which the reader passes on as `livePids` so a record left by an exited process is ignored.
+   */
+  readHook?: (livePids: ReadonlySet<number> | null) => Promise<AgentSessionInfo | null>;
   /** Layer 2: foreground argv inspected for resume/session flags. */
   foregroundArgv?: readonly string[] | null;
   /** Layer 3 (local only): explicit foreground PID (takes precedence over `proc` PID strategy). */
@@ -125,7 +129,10 @@ export interface LayeredSessionRefOptions {
  */
 export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): Promise<AgentSessionInfo | null> {
   if (opts.isLocal && opts.readHook) {
-    const fromHook = await opts.readHook();
+    const livePids =
+      liveForegroundPids(opts.proc) ??
+      (typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? new Set([opts.pid]) : null);
+    const fromHook = await opts.readHook(livePids);
     if (fromHook) return fromHook;
   }
 
