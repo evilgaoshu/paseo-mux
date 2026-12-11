@@ -1,4 +1,5 @@
 import { lstat, open, readdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import type { HarnessCommand, HarnessHostContext } from "../types.js";
 import { agyDataDir } from "./paths.js";
@@ -12,7 +13,7 @@ const SAFE_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 export const AGY_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
   { name: "plan", description: "Create a step-by-step plan before execution", kind: "command" },
   { name: "compact", description: "Compact or summarize conversation context", kind: "command" },
-  { name: "swarm", description: "Launch or coordinate a multi-agent swarm", kind: "command" },
+  { name: "swarm", description: "Launch or coordinate a multi-agent swarm", kind: "skill" },
   { name: "goal", description: "Run a thorough long-running goal until completion", kind: "command" },
   { name: "grill-me", description: "Align on a plan via interactive design questions", kind: "command" },
   { name: "boost", description: "Boost reasoning effort for the current task", kind: "command" },
@@ -225,14 +226,25 @@ export async function listAgyCommands(ctx: {
   cwd: string;
   host?: HarnessHostContext;
 }): Promise<HarnessCommand[]> {
+  const home = ctx.host?.home ?? homedir();
   const dataDir = agyDataDir(ctx.host);
-  const workflowsDir =
+  const safeWorkspace =
     ctx.cwd && isAbsolute(ctx.cwd) && !ctx.cwd.split(/[\\/]/).includes("..")
-      ? join(ctx.cwd, ".agent", "workflows")
+      ? ctx.cwd
       : null;
 
-  const [workflows, userSkills, builtinSkills] = await Promise.all([
-    workflowsDir ? scanWorkflowsDir(workflowsDir) : Promise.resolve([]),
+  const [
+    workflows,
+    workspaceAgentsSkills,
+    workspaceAgentSkills,
+    configSkills,
+    dataSkills,
+    builtinSkills,
+  ] = await Promise.all([
+    safeWorkspace ? scanWorkflowsDir(join(safeWorkspace, ".agent", "workflows")) : Promise.resolve([]),
+    safeWorkspace ? scanSkillsDir(join(safeWorkspace, ".agents", "skills")) : Promise.resolve([]),
+    safeWorkspace ? scanSkillsDir(join(safeWorkspace, ".agent", "skills")) : Promise.resolve([]),
+    scanSkillsDir(join(home, ".gemini", "config", "skills")),
     scanSkillsDir(join(dataDir, "skills")),
     scanSkillsDir(join(dataDir, "builtin", "skills")),
   ]);
@@ -248,7 +260,10 @@ export async function listAgyCommands(ctx: {
 
   for (const cmd of AGY_BUILTIN_COMMANDS) add(cmd);
   for (const cmd of workflows) add(cmd);
-  for (const cmd of userSkills) add(cmd);
+  for (const cmd of workspaceAgentsSkills) add(cmd);
+  for (const cmd of workspaceAgentSkills) add(cmd);
+  for (const cmd of configSkills) add(cmd);
+  for (const cmd of dataSkills) add(cmd);
   for (const cmd of builtinSkills) add(cmd);
   return result;
 }
