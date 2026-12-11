@@ -29,21 +29,23 @@ const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
   /^(?:claude-quota|agy-quota|finished-unseen)\.json\.\d+\.[0-9a-f]+\.tmp$/,
 ]);
 
+// Session-file temp names: `<file>.<pid>.tmp` (Pi hook script), `<file>.<pid>-<hex>.tmp` (server
+// `hookSessionTempPath` in `server/backend/hook-store.ts`), and `<file>.<pid>.<hex>.tmp` (accepted before; kept).
 const TMUX_SESSION_PATTERNS = Object.freeze([
   /^pane-\d+\.json$/,
-  /^pane-\d+\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
+  /^pane-\d+\.json\.\d+(?:[.-][0-9a-f]+)?\.tmp$/,
   /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
 ]);
 
 const HC_SESSION_PATTERNS = Object.freeze([
   /^addr-[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?\.json$/,
-  /^addr-[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
+  /^addr-[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?\.json\.\d+(?:[.-][0-9a-f]+)?\.tmp$/,
   /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
 ]);
 
 const REX_SESSION_PATTERNS = Object.freeze([
   /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/,
-  /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json\.\d+(?:\.[0-9a-f]+)?\.tmp$/,
+  /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json\.\d+(?:[.-][0-9a-f]+)?\.tmp$/,
   /^\.rec-[A-Za-z0-9._-]+\.tmp$/,
   // Orphaned atomic-write temp files from the server's Rex hook writer (`server/rex/hooks.ts`).
   /^\.rex-\d+-[0-9a-f]+\.tmp$/,
