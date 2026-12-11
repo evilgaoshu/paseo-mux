@@ -75,7 +75,7 @@ describe("session.metrics quota throttle", () => {
     await flush();
     // First publish: base rows at once, then the first passive read adds the quota rows.
     expect(h.metrics()).toHaveLength(2);
-    expect(value(h.metrics()[1]!, "5h Quota")).toBeDefined();
+    expect(value(h.metrics()[1]!, "5h limit")).toBeDefined();
     expect(h.readQuota).toHaveBeenCalledTimes(1);
 
     // Streaming: each new context size is one event that already carries the last quota rows; no disk read.
@@ -85,7 +85,7 @@ describe("session.metrics quota throttle", () => {
       await flush();
     }
     expect(h.metrics()).toHaveLength(7);
-    expect(h.metrics().slice(2).every((rows) => value(rows, "5h Quota") !== undefined)).toBe(true);
+    expect(h.metrics().slice(2).every((rows) => value(rows, "5h limit") !== undefined)).toBe(true);
     expect(h.readQuota).toHaveBeenCalledTimes(1);
 
     // Same snapshot again: nothing changed, nothing emitted.
@@ -100,7 +100,7 @@ describe("session.metrics quota throttle", () => {
     await flush();
     expect(h.readQuota).toHaveBeenCalledTimes(2);
     expect(h.metrics()).toHaveLength(9);
-    expect(value(h.metrics()[8]!, "5h Quota")).toContain("55% left");
+    expect(value(h.metrics()[8]!, "5h limit")).toContain("55% left");
     expect(value(h.metrics()[8]!, "Context")).toBe(value(h.metrics()[7]!, "Context"));
   });
 
@@ -115,7 +115,7 @@ describe("session.metrics quota throttle", () => {
     await flush();
     const last = h.metrics().at(-1)!;
     expect(value(last, "Context")).toContain("20.0k");
-    expect(value(last, "5h Quota")).toContain("30% left");
+    expect(value(last, "5h limit")).toContain("30% left");
   });
 
   it("reads at once on a manual refresh and falls back to the hint when the read fails", async () => {
@@ -132,7 +132,7 @@ describe("session.metrics quota throttle", () => {
     h.session.refreshQuotaMetrics();
     await flush();
     expect(h.readQuota).toHaveBeenCalledTimes(2);
-    expect(value(h.metrics().at(-1)!, "5h Quota")).toBeUndefined();
+    expect(value(h.metrics().at(-1)!, "5h limit")).toBeUndefined();
   });
 
   it("never applies a read that lands after the session closed", async () => {

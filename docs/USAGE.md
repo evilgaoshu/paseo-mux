@@ -10,7 +10,7 @@ Each chat belongs to one Mux provider. The provider is picked by the agent the b
 |---|---|---|---|---|
 | **Claude Code (Mux)** | `claude` | Claude's JSONL transcript | Typed into the pane; `Esc` stops | Context and quota telemetry, `/` commands, images, steer, `[Allow]`/`[Deny]` cards |
 | **Codex (Mux)** | `codex` | Codex rollout file | Typed into the pane; `Esc` stops | Same as Claude Code |
-| **Antigravity (Mux)** | `agy` | agy transcript | Typed into the pane; `Esc` stops | Same; quota shows in Context Window (refresh via Backends or Command Center) |
+| **Antigravity (Mux)** | `agy` | agy transcript | Typed into the pane; `Esc` stops | Same; quota shows in Context Window (refresh via `/refresh-quota` or Command Center) |
 | **Pi (Mux)** | `pi` | Pi session file | Pi input companion | Live model and thinking-level controls |
 | **Generic (Mux)** | anything else | Screen samples | Typed into the pane; `Esc` stops | — |
 
@@ -20,7 +20,7 @@ Every agent keeps running in its herdr-core, Rex or tmux pane. Paseo and the ter
 
 Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any Mux chat's composer. It refreshes every 4 seconds.
 
-- **Header**: refresh, **+ New**, and a one-line backend status (which backends answered, how many are down). Tap the status for details and, with Antigravity enabled, a manual quota refresh.
+- **Header**: refresh, **+ New**, and a one-line backend status (which backends answered, how many are down). Tap the status for details.
 - **Needs you**: when an agent is blocked on a dialog or approval, a call-out names it; **Show** filters to those agents.
 - **Finished (green dot)**: when a background agent finishes a turn while you are not viewing its pane or chat, a green dot appears on its row and it counts under **Finished**. Opening the pane or its chat clears the dot (stored on the daemon so desktop and phone stay in sync); turns that finish while you are already viewing the chat are not marked unseen. On desktop, viewing requires the Paseo window to be focused (switching apps or locking releases it, and so do 5 minutes without keyboard, pointer or touch input in the focused window; any input takes it back). On the phone there is no idle timeout: an open chat counts as viewed while Paseo is in the foreground and the screen is unlocked.
 - **Search and filters**: search matches names, workspace/tab/pane, program and folder. The chips (All, Needs you, Finished, Working, Idle, Terminals) show counts; empty ones are hidden.

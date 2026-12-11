@@ -9,7 +9,7 @@ import type { HarnessHostContext, QuotaGroup, QuotaSnapshot, QuotaWindow } from 
 export interface QuotaMetricRow {
   label: string;
   value: string;
-  tone?: "default" | "warning" | "danger";
+  tone?: "default" | "ok" | "warning" | "danger";
 }
 
 const MAX_QUOTA_FILE_BYTES = 128 * 1024;
@@ -233,24 +233,25 @@ function formatResetIn(resetsAtMs: number, nowMs: number): string {
   return `${minutes}m`;
 }
 
-function quotaTone(usedPercent: number): "default" | "warning" | "danger" {
+function quotaTone(usedPercent: number): "ok" | "warning" | "danger" {
   if (usedPercent >= 90) return "danger";
   if (usedPercent >= 75) return "warning";
-  return "default";
+  return "ok";
 }
 
 function formatWindowValue(window: QuotaWindow, nowMs: number, includeLabel: boolean): string {
   const parts = [`${remainingPercent(window.usedPercent)}% left`];
   if (window.resetsAt !== undefined && window.resetsAt > nowMs) {
-    parts.push(`resets in ${formatResetIn(window.resetsAt, nowMs)}`);
+    parts.push(`Resets in ${formatResetIn(window.resetsAt, nowMs)}`);
   }
   if (includeLabel && window.label) parts.push(window.label);
   return parts.join(" · ");
 }
 
 /**
- * Format 5h & weekly quota windows into clean `SessionMetric` rows for Paseo's Context Window popover.
- * Drops expired windows (`resetsAt <= nowMs`) and preserves all model groups when multiple are reported.
+ * Format weekly & 5h quota windows into `SessionMetric` rows for Paseo's Context Window popover.
+ * Drops expired windows (`resetsAt <= nowMs`), preserves all model groups when multiple are reported,
+ * and uses `ok` / `warning` / `danger` tones to reflect remaining headroom.
  */
 export function formatQuotaMetrics(quota: QuotaSnapshot | null | undefined, nowMs = Date.now()): QuotaMetricRow[] {
   const pruned = pruneExpiredQuota(quota ?? null, nowMs);
@@ -261,14 +262,14 @@ export function formatQuotaMetrics(quota: QuotaSnapshot | null | undefined, nowM
     for (const group of pruned.groups) {
       if (group.weekly) {
         rows.push({
-          label: `${group.label} Weekly`,
+          label: `${group.label} · Weekly`,
           value: formatWindowValue(group.weekly, nowMs, false),
           tone: quotaTone(group.weekly.usedPercent),
         });
       }
       if (group.fiveHour) {
         rows.push({
-          label: `${group.label} 5h`,
+          label: `${group.label} · 5h`,
           value: formatWindowValue(group.fiveHour, nowMs, false),
           tone: quotaTone(group.fiveHour.usedPercent),
         });
@@ -277,20 +278,20 @@ export function formatQuotaMetrics(quota: QuotaSnapshot | null | undefined, nowM
     return rows;
   }
 
-  const fiveHour = pruned.fiveHour ?? pruned.groups?.[0]?.fiveHour;
   const weekly = pruned.weekly ?? pruned.groups?.[0]?.weekly;
-  if (fiveHour) {
-    rows.push({
-      label: "5h Quota",
-      value: formatWindowValue(fiveHour, nowMs, true),
-      tone: quotaTone(fiveHour.usedPercent),
-    });
-  }
+  const fiveHour = pruned.fiveHour ?? pruned.groups?.[0]?.fiveHour;
   if (weekly) {
     rows.push({
-      label: "Weekly Quota",
+      label: "Weekly limit",
       value: formatWindowValue(weekly, nowMs, true),
       tone: quotaTone(weekly.usedPercent),
+    });
+  }
+  if (fiveHour) {
+    rows.push({
+      label: "5h limit",
+      value: formatWindowValue(fiveHour, nowMs, true),
+      tone: quotaTone(fiveHour.usedPercent),
     });
   }
   return rows;

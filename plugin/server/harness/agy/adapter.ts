@@ -237,7 +237,7 @@ export const agyAdapter: AgyAdapter = {
   refreshQuota: (ctx) => refreshAgyQuotaManual({ host: ctx?.host, nowMs: ctx?.nowMs, signal: ctx?.signal }),
   quotaRefreshCooldownMs: 60_000,
   legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
-  quotaEmptyHint: "Refresh in Mux → Backends",
+  quotaEmptyHint: "Run /refresh-quota",
   ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy" }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
