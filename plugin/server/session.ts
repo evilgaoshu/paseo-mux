@@ -586,7 +586,13 @@ export class MuxHarnessSession {
       if (titleRow) this.emit(titleRow);
       // A lazy-ref adapter may legitimately have no `agent_session` until turn 1: stay active and wait for it.
       if (!(this.lazySessionRef && this.state.binding.sessionRef === null)) {
-        this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
+        const missingRef = this.adapter.binding === "native-ref" && this.state.binding.sessionRef === null;
+        this.freeze(
+          "History unavailable",
+          missingRef
+            ? "The terminal backend did not report a native session reference for this agent; the conversation is read-only. Install or reload the agent's session hook, then open a new chat from the Mux screen."
+            : "This agent has no readable native history; the conversation is read-only.",
+        );
       }
     }
     if (history === "replay") this.approvals.replay();
@@ -811,7 +817,10 @@ export class MuxHarnessSession {
     }
     if (nativeRef && !binding.sessionRef && !this.lazySessionRef) {
       if (stale()) return this.committed;
-      this.freeze("History unavailable", "This agent has no readable native history; the conversation is read-only.");
+      this.freeze(
+        "History unavailable",
+        "The terminal backend did not report a native session reference for this agent; the conversation is read-only. Install or reload the agent's session hook, then open a new chat from the Mux screen.",
+      );
       return null;
     }
     const remoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);

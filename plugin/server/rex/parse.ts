@@ -218,13 +218,30 @@ function extractProgramStatusRecord(obj: Record<string, unknown>): RexProgramSta
   };
 }
 
-export function extractResumeArgvs(raw: unknown): string[][] {
-  const out: string[][] = [];
+export interface RexResumeRecord {
+  argv: string[];
+  program: string | null;
+  chosen: boolean;
+  trusted: boolean | null;
+}
+
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string");
+}
+
+function trustedRank(trusted: boolean | null): number {
+  if (trusted === true) return 2;
+  if (trusted === null) return 1;
+  return 0;
+}
+
+export function extractResumeRecords(raw: unknown): RexResumeRecord[] {
+  const out: RexResumeRecord[] = [];
   const visit = (node: unknown) => {
     if (!node) return;
     if (Array.isArray(node)) {
-      if (node.length > 0 && node.every((item) => typeof item === "string")) {
-        out.push(node as string[]);
+      if (isNonEmptyStringArray(node)) {
+        out.push({ argv: node, program: null, chosen: false, trusted: null });
       } else {
         for (const item of node) visit(item);
       }
@@ -232,8 +249,18 @@ export function extractResumeArgvs(raw: unknown): string[][] {
     }
     const rec = asRecord(node);
     if (!rec) return;
-    if (Array.isArray(rec.argv) && rec.argv.every((item) => typeof item === "string")) {
-      out.push(rec.argv as string[]);
+    const argv = isNonEmptyStringArray(rec.command)
+      ? rec.command
+      : isNonEmptyStringArray(rec.argv)
+        ? rec.argv
+        : null;
+    if (argv) {
+      out.push({
+        argv,
+        program: asString(rec.program)?.trim() || null,
+        chosen: rec.chosen === true,
+        trusted: typeof rec.trusted === "boolean" ? rec.trusted : null,
+      });
     }
     if (rec.record) visit(rec.record);
     if (rec.records) visit(rec.records);
@@ -242,7 +269,16 @@ export function extractResumeArgvs(raw: unknown): string[][] {
     }
   };
   visit(raw);
-  return out;
+  // Stable sort: prioritize Rex's `chosen: true` record, then `trusted: true` > unspecified > `trusted: false`.
+  return out.sort((a, b) => {
+    const chosenDiff = (b.chosen ? 1 : 0) - (a.chosen ? 1 : 0);
+    if (chosenDiff !== 0) return chosenDiff;
+    return trustedRank(b.trusted) - trustedRank(a.trusted);
+  });
+}
+
+export function extractResumeArgvs(raw: unknown): string[][] {
+  return extractResumeRecords(raw).map((r) => r.argv);
 }
 
 export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: string | null): PaneProcessInfo {

@@ -21,9 +21,19 @@ export interface PiPathContext {
 
 export type PiSessionRef = AgentSessionRef & { source?: string; agent?: string };
 
-/** A ref a backend reported for a Pi pane it detected itself (`hc:pi`, `rex:pi`, `tmux:pi`). */
+const OFFICIAL_PI_REF_SOURCES: ReadonlySet<string> = new Set([
+  "hc:pi",
+  "rex:pi",
+  "rex:resume:pi",
+  "tmux:pi",
+  "herdr-core:pi-pid",
+  "rex:pi-pid",
+  "tmux:pi-pid",
+]);
+
+/** A ref a backend reported for a Pi pane it detected itself (hook, argv, PID probe, or Rex OSC 7577 resume record). */
 export function isOfficialPiRef(ref: PiSessionRef): boolean {
-  return ref.agent === "pi" && (ref.source === "hc:pi" || ref.source === "rex:pi" || ref.source === "tmux:pi");
+  return ref.agent === "pi" && ref.source !== undefined && OFFICIAL_PI_REF_SOURCES.has(ref.source);
 }
 
 function option(argv: readonly string[] | undefined, name: string): string | undefined {
