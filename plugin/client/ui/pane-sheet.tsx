@@ -11,6 +11,7 @@ import {
   archiveFailureMessage,
   backendLabel,
   backendOf,
+  compactHomePath,
   duplicateArchiveSkippedMessage,
   duplicateChatsToArchive,
   errorMessage,
@@ -393,8 +394,11 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const installCompanion = useInstallCompanion();
 
   const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), actions.openTerminal, remoteHosts, remoteStatus);
-  const piCompanion = isLocalPiAgent(agent) ? companion : null;
+  const localPi = isLocalPiAgent(agent);
+  const piCompanion = localPi ? companion : null;
+  const companionTarget = useMemo(() => ({ terminalId: agent.terminalId, paneId: agent.paneId }), [agent.terminalId, agent.paneId]);
   const replacingCompanion = piCompanion?.action === "replace";
+  const updatingCompanion = piCompanion?.state === "outdated";
   const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
   useEffect(() => {
     if (!replacingCompanion) setConfirmReplaceCompanion(false);
@@ -410,6 +414,34 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   ].filter(Boolean).join(" · ");
   const openChatLabel = opening ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
   const canRestart = actions.restart && ((!readOnly && !degraded) || idle);
+  const companionPath = compactHomePath(piCompanion?.path);
+  const companionTitle = !piCompanion
+    ? null
+    : replacingCompanion
+      ? "Companion path occupied"
+      : updatingCompanion
+        ? "Pi companion outdated"
+        : piCompanion.state === "unknown"
+          ? "Couldn't check Pi companion"
+          : degraded
+            ? "Fallback input"
+            : readOnly
+              ? "Read-only"
+              : "Pi companion not installed";
+  const companionText = !piCompanion
+    ? null
+    : replacingCompanion
+      ? `Another file exists${companionPath ? ` at ${companionPath}` : ""}. Inspect before replacing.`
+      : updatingCompanion
+        ? `Update Pi companion${companionPath ? ` (${companionPath})` : ""} & reload`
+        : piCompanion.state === "unknown"
+          ? "See Settings → Plugins → Mux for help."
+          : `Install Pi companion${companionPath ? ` (${companionPath})` : ""} for draft guard & model switch`;
+  const companionButtonLabel = replacingCompanion
+    ? (installCompanion.isPending ? "Replacing…" : "Replace")
+    : updatingCompanion
+      ? (installCompanion.isPending ? "Updating…" : "Update")
+      : (installCompanion.isPending ? "Installing…" : "Install");
 
   return (
     <>
@@ -427,73 +459,6 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
         </Banner>
       ) : null}
 
-      {piCompanion ? (
-        <Banner
-          tone="warning"
-          title={piCompanion.title}
-          styles={styles}
-          theme={theme}
-          action={piCompanion.action && piCompanion.actionLabel && !confirmingReplaceCompanion ? (
-            <Button
-              kind={replacingCompanion ? "destructive" : "primary"}
-              label={installCompanion.isPending ? (replacingCompanion ? "Replacing…" : "Installing…") : piCompanion.actionLabel}
-              disabled={busy}
-              onPress={replacingCompanion ? () => setConfirmReplaceCompanion(true) : () => installCompanion.mutate(piCompanion.action!)}
-              styles={styles}
-            />
-          ) : undefined}
-        >
-          {piCompanion.text}
-        </Banner>
-      ) : null}
-      {confirmingReplaceCompanion ? (
-        <Banner
-          tone="danger"
-          title="Replace existing file?"
-          styles={styles}
-          theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={installCompanion.isPending ? "Replacing…" : "Replace"}
-                disabled={busy}
-                onPress={() => {
-                  if (busy) return;
-                  installCompanion.mutate("replace", { onSuccess: () => setConfirmReplaceCompanion(false) });
-                }}
-                styles={styles}
-              />
-              <Button
-                kind="outline"
-                label="Cancel"
-                disabled={installCompanion.isPending}
-                onPress={() => setConfirmReplaceCompanion(false)}
-                styles={styles}
-              />
-            </>
-          )}
-        >
-          {"This overwrites the existing file in Pi's extensions folder with this plugin's input companion. Any custom contents in that file will be lost."}
-        </Banner>
-      ) : null}
-      {degraded ? (
-        <Banner tone="warning" title="Degraded input (backend fallback)" styles={styles} theme={theme}>
-          {actions.restart
-            ? (idle
-              ? "Pi's input companion is not active for this process, so Paseo is falling back to raw backend input without terminal draft/dialog guards or live model switching. Unsent text typed in Pi's terminal could be combined with prompts from Paseo. Run /reload in Pi or restart it to enable the companion."
-              : "Pi's input companion is not active for this process, so Paseo is falling back to raw backend input without terminal draft/dialog guards or live model switching. Unsent text typed in Pi's terminal could be combined with prompts from Paseo. Run /reload in Pi or restart once it's idle.")
-            : "Pi's input companion is not active for this process, so Paseo is falling back to raw backend input without terminal draft/dialog guards or live model switching. Unsent text typed in Pi's terminal could be combined with prompts from Paseo."}
-        </Banner>
-      ) : null}
-      {readOnly ? (
-        <Banner tone="warning" title="Read-only" styles={styles} theme={theme}>
-          {actions.restart ? (idle ? "Paseo can't verify live input for this agent. Restart it to enable input." : "Paseo can't verify live input for this agent. Restart becomes available once it's idle.") : "Paseo can't verify live input for this agent."}
-        </Banner>
-      ) : null}
-      {!agent.plain && !agent.provider ? <Text style={styles.muted}>No Mux provider handles this agent kind; you can still open its terminal.</Text> : null}
-      {duplicates.length > 0 ? <Text style={styles.muted}>More than one chat is attached to this agent. The newest one opens from the list.</Text> : null}
-
       <View style={styles.actions}>
         {actions.openAgent ? <Button kind="primary" label={openChatLabel} disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
         {actions.openTerminal ? (
@@ -501,7 +466,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
         ) : null}
         {canRestart && !confirmRestart ? (
           <Button
-            label={restarting ? "Restarting…" : readOnly ? "Restart to enable input" : degraded ? "Restart to enable companion" : "Restart agent"}
+            label={restarting ? "Restarting…" : !piCompanion && readOnly ? "Restart to enable input" : !piCompanion && degraded ? "Restart to enable companion" : "Restart agent"}
             disabled={busy}
             onPress={() => {
               if (restarting) return;
@@ -588,6 +553,97 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
           ) : null}
         </Banner>
       ) : null}
+
+      {piCompanion ? (
+        <View style={styles.noticeRow}>
+          <View style={styles.noticeRowBody}>
+            <Text style={styles.noticeRowTitle}>{companionTitle}</Text>
+            <Text style={styles.noticeRowText} selectable>{companionText}</Text>
+          </View>
+          {piCompanion.action && !confirmingReplaceCompanion ? (
+            <Button
+              kind={replacingCompanion ? "destructive" : "secondary"}
+              label={companionButtonLabel}
+              accessibilityLabel={piCompanion.actionLabel ?? companionButtonLabel}
+              disabled={busy}
+              onPress={
+                replacingCompanion
+                  ? () => setConfirmReplaceCompanion(true)
+                  : () => installCompanion.mutate({ action: piCompanion.action!, target: companionTarget })
+              }
+              styles={styles}
+            />
+          ) : null}
+        </View>
+      ) : degraded ? (
+        <View style={styles.noticeRow}>
+          <View style={styles.noticeRowBody}>
+            <Text style={styles.noticeRowTitle}>Fallback input</Text>
+            <Text style={styles.noticeRowText} selectable>
+              {localPi
+                ? (idle
+                  ? "Companion not active for this process — reload to enable draft guard & model switch"
+                  : "Companion not active yet — run /reload in Pi or wait until idle")
+                : "Remote Pi uses backend input (no draft guard or live model switching)"}
+            </Text>
+          </View>
+          {localPi && idle ? (
+            <Button
+              kind="secondary"
+              label={installCompanion.isPending ? "Reloading…" : "Reload"}
+              accessibilityLabel="Reload Pi to enable companion"
+              disabled={busy}
+              onPress={() => installCompanion.mutate({ action: "reload", target: companionTarget })}
+              styles={styles}
+            />
+          ) : null}
+        </View>
+      ) : readOnly ? (
+        <View style={styles.noticeRow}>
+          <View style={styles.noticeRowBody}>
+            <Text style={styles.noticeRowTitle}>Read-only</Text>
+            <Text style={styles.noticeRowText} selectable>
+              {actions.restart
+                ? (idle ? "Paseo can't verify live input for this agent. Restart to enable input." : "Paseo can't verify live input. Restart becomes available once idle.")
+                : "Paseo can't verify live input for this agent."}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
+      {confirmingReplaceCompanion ? (
+        <Banner
+          tone="danger"
+          title="Replace existing file?"
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button
+                kind="destructive"
+                label={installCompanion.isPending ? "Replacing…" : "Replace"}
+                disabled={busy}
+                onPress={() => {
+                  if (busy) return;
+                  installCompanion.mutate({ action: "replace", target: companionTarget }, { onSuccess: () => setConfirmReplaceCompanion(false) });
+                }}
+                styles={styles}
+              />
+              <Button
+                kind="outline"
+                label="Cancel"
+                disabled={installCompanion.isPending}
+                onPress={() => setConfirmReplaceCompanion(false)}
+                styles={styles}
+              />
+            </>
+          )}
+        >
+          {"This overwrites the existing file in Pi's extensions folder with this plugin's input companion. Any custom contents in that file will be lost."}
+        </Banner>
+      ) : null}
+      {!agent.plain && !agent.provider ? <Text style={styles.muted}>No Mux provider handles this agent kind; you can still open its terminal.</Text> : null}
+      {duplicates.length > 0 ? <Text style={styles.muted}>More than one chat is attached to this agent. The newest one opens from the list.</Text> : null}
 
       <ErrorText error={terminal.error ? errorMessage(terminal.error) : null} styles={styles} />
 

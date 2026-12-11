@@ -453,6 +453,14 @@ export interface HarnessAdapter {
   companionStatus?(ctx?: HarnessHostContext): Promise<CompanionInstallStatus>;
   /** Writes the input companion. Only ever called for an explicit user action; `replace` overwrites a file that isn't ours. */
   installCompanion?(ctx: HarnessHostContext | undefined, options: { replace: boolean }): Promise<CompanionInstallStatus>;
+  /**
+   * Optional: safely triggers an in-place companion reload in a running local idle pane (e.g. after installing or
+   * updating the companion) without restarting the process. Never throws on normal refusal; returns a structured verdict.
+   */
+  reloadCompanion?(
+    target: { terminalId: string; paneId: string; pid: number; ref: AgentSessionRef | null },
+    ctx: { request: BackendRequestFn; signal: AbortSignal },
+  ): Promise<{ status: "reloaded" | "skipped" | "failed"; reason?: string }>;
   /** P3.5A: live model/thinking state and the install-wide model list. */
   readConfig?(target: ConfigTarget, signal?: AbortSignal): Promise<HarnessConfig>;
   /** P3.5A: change model and/or thinking level; only while idle; validates exactly, applies nothing on refusal. */
