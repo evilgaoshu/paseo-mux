@@ -395,6 +395,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         initialWorkspaceId={sheet?.kind === "new" ? sheet.workspaceId : null}
         workspaces={workspaceList}
         launchAgents={launchAgents}
+        backends={data?.backends}
+        defaultLaunchBackend={data?.defaultLaunchBackend}
         onClose={closeSheet}
         theme={theme}
         styles={styles}

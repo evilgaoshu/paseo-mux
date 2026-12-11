@@ -28,7 +28,7 @@ import {
   type PingResult,
 } from "./protocol.js";
 import type { BackendMode } from "../../shared/settings.js";
-import type { BackendsHealth } from "../../shared/rpc.js";
+import type { BackendKind, BackendsHealth } from "../../shared/rpc.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import { mergeSubscriptions } from "./observer.js";
 
@@ -70,6 +70,19 @@ export function isRexBackendId(value: unknown): value is string {
 /** True when a workspace, tab, pane, or terminal identifier belongs to the `tmux` backend. */
 export function isTmuxBackendId(value: unknown): value is string {
   return typeof value === "string" && value.startsWith(TMUX_ID_PREFIX);
+}
+
+/** Return the owning backend kind for a prefixed workspace/tab/pane/terminal ID, or null if unprefixed. */
+export function backendKindOfBackendId(value: unknown): BackendKind | null {
+  if (isHerdrCoreBackendId(value)) return "herdr-core";
+  if (isRexBackendId(value)) return "rex";
+  if (isTmuxBackendId(value)) return "tmux";
+  return null;
+}
+
+/** Type guard for a {@link CompositeBackendClient} (exposes cached `checkHealth()` and `mode`). */
+export function isCompositeBackendClient(client: PaneBackendClient): client is CompositeBackendClient {
+  return typeof (client as Partial<CompositeBackendClient>).checkHealth === "function";
 }
 
 /** Normalize 2-segment versions (e.g. `tmux` `"3.4"` -> `"3.4.0"`) so `parseVersion` accepts them cleanly. */
@@ -565,7 +578,18 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     reqOptions?: RequestOptions,
   ): Promise<BackendResults[M]> {
     if (method === "ping") return (await ping(reqOptions)) as BackendResults[M];
-    const ids = targetIdsOf(params as Record<string, unknown> | undefined);
+    const rawParams = params as Record<string, unknown> | undefined;
+    if (rawParams && "backend" in rawParams && rawParams.backend !== undefined) {
+      const targetBackend = rawParams.backend;
+      if (targetBackend !== "herdr-core" && targetBackend !== "rex" && targetBackend !== "tmux") {
+        throw new Error(`Unknown terminal backend: ${String(targetBackend)}`);
+      }
+      if (method === "workspace.create" || method === "pane.list") {
+        const { backend: _stripped, ...rest } = rawParams;
+        return requireBackend(targetBackend).request(method, rest as BackendParams[M], reqOptions);
+      }
+    }
+    const ids = targetIdsOf(rawParams);
     if (method === "agent.list" && ids.length > 0) {
       const owner: BackendSlot | null = ids.some(isHerdrCoreBackendId) ? "herdr-core"
         : ids.some(isRexBackendId) ? "rex"

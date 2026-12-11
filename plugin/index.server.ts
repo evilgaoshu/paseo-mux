@@ -91,6 +91,7 @@ export default function contribute(server: PluginServerContext) {
     return {
       piEnabled: values.enablePi,
       backendMode: values.backendMode,
+      defaultLaunchBackend: values.defaultLaunchBackend,
       herdrCoreSocketPath: values.herdrCoreSocketPath,
       rexBin: values.rexBin,
       enabled: (adapterId: string) => harnessEnabled(values, adapterId),
@@ -167,6 +168,10 @@ export default function contribute(server: PluginServerContext) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,
       ignoreDraftControlsProbe: true,
+      readLaunchSettings: async () => {
+        const { backendMode, defaultLaunchBackend } = await readSettings();
+        return { backendMode, defaultLaunchBackend };
+      },
       isEnabled: async () => harnessEnabled(await readSettings(), adapter.id),
       resolver,
       boundSessions,

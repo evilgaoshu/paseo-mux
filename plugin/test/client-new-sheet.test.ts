@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaunchAgentOption } from "../client/helpers.js";
+import type { BackendsHealth, LaunchBackendWire } from "../shared/rpc.js";
 
 interface EffectSlot {
   deps: readonly unknown[] | undefined;
@@ -50,6 +51,11 @@ let mockCreateMutation: { isPending: boolean; error: unknown; mutate: ReturnType
 let capturedMutations: Array<Record<string, unknown>> = [];
 let mockIsMutatingImpl: (filters?: Record<string, unknown>) => number;
 const mockIsMutatingSpy = vi.fn((filters?: Record<string, unknown>) => mockIsMutatingImpl(filters));
+let mockCreateAgent: ReturnType<typeof vi.fn<(input: unknown) => Promise<{ id: string }>>>;
+let mockCreateTerminal: ReturnType<typeof vi.fn<(input: unknown) => Promise<Record<string, unknown>>>>;
+let mockOpenWorkspace: ReturnType<typeof vi.fn<(cwd: string) => Promise<unknown>>>;
+let mockCreateWorkspaceRpc: ReturnType<typeof vi.fn<(input: { cwd: string; label?: string; backend?: string }) => Promise<unknown>>>;
+let mockCreatePaneRpc: ReturnType<typeof vi.fn<(input: { workspaceId: string }) => Promise<unknown>>>;
 
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
@@ -94,8 +100,16 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  usePaseo: () => ({}),
-  useRpc: () => vi.fn(async () => ({})),
+  usePaseo: () => ({
+    workspaces: {
+      open: (cwd: string) => mockOpenWorkspace(cwd),
+    },
+  }),
+  useRpc: (rpc: { name?: string }) => {
+    if (rpc?.name === "mux.workspace.create") return (input: { cwd: string; label?: string; backend?: string }) => mockCreateWorkspaceRpc(input);
+    if (rpc?.name === "mux.pane.create") return (input: { workspaceId: string }) => mockCreatePaneRpc(input);
+    return vi.fn(async () => ({}));
+  },
 }));
 
 const ModalContent = ({ children }: { children?: unknown }) => children;
@@ -217,6 +231,8 @@ async function renderNewSheet(overrides: {
   initialWorkspaceId?: string | null;
   workspaces?: typeof defaultWorkspaces;
   launchAgents?: readonly LaunchAgentOption[];
+  backends?: BackendsHealth;
+  defaultLaunchBackend?: LaunchBackendWire;
   navigation?: { openAgent: ReturnType<typeof vi.fn>; openWorkspace: ReturnType<typeof vi.fn> };
   onChanged?: ReturnType<typeof vi.fn>;
   onClose?: ReturnType<typeof vi.fn>;
@@ -238,6 +254,8 @@ async function renderNewSheet(overrides: {
       initialWorkspaceId: overrides.initialWorkspaceId !== undefined ? overrides.initialWorkspaceId : "hc:ws:1",
       workspaces: overrides.workspaces ?? defaultWorkspaces,
       launchAgents: overrides.launchAgents ?? defaultLaunchAgents,
+      ...("backends" in overrides ? { backends: overrides.backends } : {}),
+      ...("defaultLaunchBackend" in overrides ? { defaultLaunchBackend: overrides.defaultLaunchBackend } : {}),
       onClose,
       theme,
       styles,
@@ -288,6 +306,29 @@ beforeEach(() => {
   resetHooks();
   mockCreateMutation = { isPending: false, error: null, mutate: vi.fn() };
   mockIsMutatingImpl = () => 0;
+  mockCreateAgent = vi.fn(async () => ({ id: "ag-created" }));
+  mockCreateTerminal = vi.fn(async () => ({}));
+  mockOpenWorkspace = vi.fn(async () => ({
+    id: "paseo-ws-1",
+    agents: { create: mockCreateAgent },
+    terminals: { create: mockCreateTerminal },
+  }));
+  mockCreateWorkspaceRpc = vi.fn(async (input: { cwd: string; label?: string }) => ({
+    workspaceId: "tmux:ws:new",
+    label: input.label ?? "repo",
+    cwd: input.cwd,
+    paneId: "tmux:%1",
+    terminalId: "tmux:%1",
+    attach: { command: "tmux", args: ["attach-session", "-t", "new"] },
+  }));
+  mockCreatePaneRpc = vi.fn(async () => ({
+    workspaceId: "hc:ws:1",
+    tabId: "hc:tab:2",
+    paneId: "hc:p2",
+    terminalId: "hc:t2",
+    cwd: "/repo",
+    attach: { command: "herdr-core", args: ["attach", "t2"] },
+  }));
 });
 
 describe("NewSheet error toast and re-entry guard", () => {
@@ -577,5 +618,219 @@ describe("NewSheet error toast and re-entry guard", () => {
     expect(onClose).toHaveBeenCalledOnce();
     expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "ag-strict" });
     expect(mockToast.show).not.toHaveBeenCalled();
+  });
+});
+
+function multiBackends(overrides: Partial<BackendsHealth> = {}): BackendsHealth {
+  return {
+    mode: "auto",
+    herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, error: null },
+    rex: { enabled: true, available: false, version: null, sessions: 0, error: "not running" },
+    tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    ...overrides,
+  };
+}
+
+describe("NewSheet workspace passthrough and launch backend selector (Issue #163)", () => {
+  it("passes workspaceId via muxWorkspaceId (without muxBackend) when launching an agent in an existing workspace, and hides Backend chips", async () => {
+    const sheet = await renderNewSheet({
+      initialWorkspaceId: "hc:ws:1",
+      backends: multiBackends(),
+      defaultLaunchBackend: "tmux",
+    });
+
+    // Backend selector is hidden for existing workspaces even when >= 2 backends are available.
+    expect(collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+
+    const result = await (sheet.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(result).toEqual({ agentId: "ag-created", note: null });
+    expect(mockCreateAgent).toHaveBeenCalledOnce();
+    expect(mockCreateAgent).toHaveBeenCalledWith({
+      title: "main",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxWorkspaceId: "hc:ws:1" },
+      },
+    });
+  });
+
+  it("hides Backend chips and omits backend param for single-backend or non-auto modes", async () => {
+    const singleAvailable = multiBackends({
+      tmux: { enabled: true, available: false, version: null, sessions: 0, error: "missing" },
+    });
+    const nonAuto = multiBackends({ mode: "herdr-core" });
+
+    for (const backends of [undefined, singleAvailable, nonAuto]) {
+      resetHooks();
+      const instance = createHookInstance();
+      const initial = await renderNewSheet({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
+      expect(collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+
+      const folderField = collectElements(initial.tree, (el) => el.type === FolderField)[0]!;
+      (folderField.props!.onChangeText as (v: string) => void)("/repo/new");
+      const ready = await renderNewSheet({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
+
+      mockCreateAgent.mockClear();
+      await (ready.mutationOptions!.mutationFn as () => Promise<unknown>)();
+      expect(mockCreateAgent).toHaveBeenCalledWith({
+        title: "new",
+        config: { provider: "mux-claude/native-default" },
+      });
+
+      // Switch to Terminal and verify backend is also omitted from mux.workspace.create.
+      const termChip = collectElements(ready.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+      (termChip.props!.onPress as () => void)();
+      const termReady = await renderNewSheet({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
+      mockCreateWorkspaceRpc.mockClear();
+      await (termReady.mutationOptions!.mutationFn as () => Promise<unknown>)();
+      expect(mockCreateWorkspaceRpc).toHaveBeenCalledWith({ cwd: "/repo/new" });
+    }
+  });
+
+  it("shows Backend chips for New folder when backendMode is auto and >= 2 backends are available, defaults to defaultLaunchBackend, and applies selection to both Agent and Terminal", async () => {
+    const backends = multiBackends(); // herdr-core + tmux available, rex unavailable
+    const instance = createHookInstance();
+    const initial = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "tmux",
+    });
+
+    const backendSections = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend");
+    expect(backendSections).toHaveLength(1);
+    const backendChips = collectElements(backendSections[0], (el) => el.type === Chip);
+    expect(backendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
+      ["Auto", false],
+      ["herdr-core", false],
+      ["tmux", true],
+    ]);
+
+    // Type a folder and launch Agent with default ("tmux").
+    const folderField = collectElements(initial.tree, (el) => el.type === FolderField)[0]!;
+    (folderField.props!.onChangeText as (v: string) => void)("/repo/app");
+    const withFolder = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "tmux",
+    });
+    await (withFolder.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "app",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxBackend: "tmux" },
+      },
+    });
+
+    // Explicitly pick "Auto" (overriding defaultLaunchBackend="tmux") and launch Agent.
+    const autoChip = collectElements(
+      collectElements(withFolder.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip && el.props?.label === "Auto",
+    )[0]!;
+    (autoChip.props!.onPress as () => void)();
+    const withAuto = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "tmux",
+    });
+    await (withAuto.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "app",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxBackend: "auto" },
+      },
+    });
+
+    // Pick "herdr-core" and switch to Terminal: passes backend to mux.workspace.create.
+    const hcChip = collectElements(
+      collectElements(withAuto.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip && el.props?.label === "herdr-core",
+    )[0]!;
+    (hcChip.props!.onPress as () => void)();
+    const termChip = collectElements(withAuto.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+    (termChip.props!.onPress as () => void)();
+    const withTerminal = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "tmux",
+    });
+    await (withTerminal.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateWorkspaceRpc).toHaveBeenLastCalledWith({ cwd: "/repo/app", backend: "herdr-core" });
+  });
+
+  it("keeps an unavailable defaultLaunchBackend selected (no silent fallback to Auto), lets the user override it, and propagates explicit backend errors cleanly", async () => {
+    const backends = multiBackends(); // rex is unavailable, herdr-core + tmux are available
+    const instance = createHookInstance();
+    const initial = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "rex",
+    });
+
+    const backendSection = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0]!;
+    const backendChips = collectElements(backendSection, (el) => el.type === Chip);
+    expect(backendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
+      ["Auto", false],
+      ["herdr-core", false],
+      ["tmux", false],
+      ["Rex (unavailable)", true],
+    ]);
+
+    // Submitting without changing chips passes defaultLaunchBackend ("rex") so the server fails cleanly without fallback.
+    const folderField = collectElements(initial.tree, (el) => el.type === FolderField)[0]!;
+    (folderField.props!.onChangeText as (v: string) => void)("/repo/fail");
+    const withFolder = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "rex",
+    });
+    mockCreateAgent.mockRejectedValueOnce(new Error("Rex backend is unavailable"));
+    await expect((withFolder.mutationOptions!.mutationFn as () => Promise<unknown>)()).rejects.toThrow("Rex backend is unavailable");
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "fail",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxBackend: "rex" },
+      },
+    });
+
+    // User can explicitly override to tmux, then re-select Rex (unavailable), and Terminal errors propagate cleanly too.
+    const tmuxChip = backendChips.find((c) => c.props?.label === "tmux")!;
+    (tmuxChip.props!.onPress as () => void)();
+    const termChip = collectElements(withFolder.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+    (termChip.props!.onPress as () => void)();
+    const withTmux = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "rex",
+    });
+    mockCreateWorkspaceRpc.mockRejectedValueOnce(new Error("tmux backend is unavailable"));
+    await expect((withTmux.mutationOptions!.mutationFn as () => Promise<unknown>)()).rejects.toThrow("tmux backend is unavailable");
+    expect(mockCreateWorkspaceRpc).toHaveBeenLastCalledWith({ cwd: "/repo/fail", backend: "tmux" });
+
+    const rexChip = collectElements(
+      collectElements(withTmux.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip && el.props?.label === "Rex (unavailable)",
+    )[0]!;
+    (rexChip.props!.onPress as () => void)();
+    const backToRex = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      backends,
+      defaultLaunchBackend: "rex",
+    });
+    const backToRexChips = collectElements(
+      collectElements(backToRex.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip,
+    );
+    expect(backToRexChips.find((c) => c.props?.label === "Rex (unavailable)")?.props?.selected).toBe(true);
   });
 });

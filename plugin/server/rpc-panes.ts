@@ -1,6 +1,7 @@
 import { basename, isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxAgentRestartRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type FolderSuggestion } from "../shared/rpc.js";
+import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
@@ -123,12 +124,23 @@ export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handl
 
 export function registerWorkspaceCreateRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const { deps, check, home, attach } = ctx;
-  server.handle(muxWorkspaceCreateRpc, async ({ cwd, label }) => {
+  server.handle(muxWorkspaceCreateRpc, async ({ cwd, label, backend }) => {
     const real = await check(expandHome(cwd.trim(), home()));
-    const { backendMode } = await deps.readSettings();
+    const { backendMode, defaultLaunchBackend } = await deps.readSettings();
+    const effectiveMode: BackendMode = backendMode ?? "auto";
+    const effectiveBackend: LaunchBackend =
+      backend ?? (effectiveMode === "auto" ? (defaultLaunchBackend ?? "auto") : "auto");
+    const targetBackend = effectiveBackend === "auto" ? undefined : effectiveBackend;
     const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
     const name = label || basename(real) || real;
-    const created = WorkspaceCreatedResultSchema.parse(await active.req("workspace.create", { cwd: real, label: name, focus: false }));
+    const created = WorkspaceCreatedResultSchema.parse(
+      await active.req("workspace.create", {
+        cwd: real,
+        label: name,
+        focus: false,
+        ...(targetBackend ? { backend: targetBackend } : {}),
+      }),
+    );
     return {
       workspaceId: created.workspace.workspace_id, label: name, cwd: real,
       paneId: created.root_pane.pane_id, terminalId: created.root_pane.terminal_id,

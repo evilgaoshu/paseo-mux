@@ -3,10 +3,10 @@ import { Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
-import { muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../../shared/rpc.js";
+import { availableLaunchBackends, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { FolderField } from "../folder-field.js";
-import { agentBlockedReason, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
+import { agentBlockedReason, backendLabel, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
 import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
@@ -25,11 +25,13 @@ export const NEW_SHEET_CREATE_MUTATION_KEY = ["mux", "new-sheet", "create"] as c
  * folder, which gets a new workspace). An agent starts in a new pane and its chat opens; a terminal opens as a Paseo
  * terminal. Opened from the header (no workspace picked) or a workspace's "+" (that workspace picked).
  */
-export function NewSheet({ open, initialWorkspaceId, workspaces, launchAgents, onClose, theme, styles, navigation, onChanged }: {
+export function NewSheet({ open, initialWorkspaceId, workspaces, launchAgents, backends, defaultLaunchBackend, onClose, theme, styles, navigation, onChanged }: {
   open: boolean;
   initialWorkspaceId: string | null;
   workspaces: readonly Workspace[];
   launchAgents: readonly LaunchAgentOption[];
+  backends?: BackendsHealth;
+  defaultLaunchBackend?: LaunchBackendWire;
   onClose(): void;
   theme: Theme;
   styles: Styles;
@@ -45,6 +47,8 @@ export function NewSheet({ open, initialWorkspaceId, workspaces, launchAgents, o
             initialWorkspaceId={initialWorkspaceId}
             workspaces={workspaces}
             launchAgents={launchAgents}
+            backends={backends}
+            defaultLaunchBackend={defaultLaunchBackend}
             onClose={onClose}
             theme={theme}
             styles={styles}
@@ -57,10 +61,12 @@ export function NewSheet({ open, initialWorkspaceId, workspaces, launchAgents, o
   );
 }
 
-function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, theme, styles, navigation, onChanged }: {
+function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, defaultLaunchBackend, onClose, theme, styles, navigation, onChanged }: {
   initialWorkspaceId: string | null;
   workspaces: readonly Workspace[];
   launchAgents: readonly LaunchAgentOption[];
+  backends?: BackendsHealth;
+  defaultLaunchBackend?: LaunchBackendWire;
   onClose(): void;
   theme: Theme;
   styles: Styles;
@@ -77,6 +83,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
   const [where, setWhere] = useState<Where>(() => (initial ? { kind: "workspace", id: initial.id } : { kind: "folder" }));
   const [folder, setFolder] = useState("");
   const [name, setName] = useState("");
+  const [chosenBackend, setChosenBackend] = useState<LaunchBackendWire | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const submittedCompletionRef = useRef<string | null>(null);
@@ -93,6 +100,27 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
 
   const agent = launchAgents.find((option) => option.provider === what) ?? null;
   const workspace = where.kind === "workspace" ? workspaces.find((candidate) => candidate.id === where.id) ?? null : null;
+  const launchBackends = useMemo(
+    () => (backends?.mode === "auto" ? availableLaunchBackends(backends) : []),
+    [backends],
+  );
+  const defaultBackend: LaunchBackendWire = defaultLaunchBackend ?? "auto";
+  const unavailableDefault = defaultBackend !== "auto" && !launchBackends.includes(defaultBackend) ? defaultBackend : null;
+  const backendChoices = useMemo<readonly { value: LaunchBackendWire; label: string }[]>(() => {
+    const choices: Array<{ value: LaunchBackendWire; label: string }> = [
+      { value: "auto", label: "Auto" },
+      ...launchBackends.map((backend) => ({ value: backend, label: backendLabel(backend) })),
+    ];
+    if (unavailableDefault) {
+      choices.push({ value: unavailableDefault, label: `${backendLabel(unavailableDefault)} (unavailable)` });
+    }
+    return choices;
+  }, [launchBackends, unavailableDefault]);
+  const activeBackend: LaunchBackendWire =
+    chosenBackend !== null && backendChoices.some((choice) => choice.value === chosenBackend)
+      ? chosenBackend
+      : defaultBackend;
+  const showBackendSelector = where.kind === "folder" && launchBackends.length >= 2;
   // An agent needs a local folder to start in: a remote workspace, or one reported without a folder, only takes a terminal.
   const blockedReason = agent ? agentBlockedReason(workspace) : null;
   const agentBlocked = blockedReason !== null;
@@ -107,12 +135,28 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
     mutationFn: async (): Promise<NewAgentResult> => {
       const title = name.trim() || undefined;
       if (workspace) {
-        if (agent) return launchMuxAgent(paseo, workspace.cwd!, agent.provider, { title: title ?? workspaceText(workspace) });
+        if (agent) {
+          return launchMuxAgent(paseo, workspace.cwd!, agent.provider, {
+            title: title ?? workspaceText(workspace),
+            workspaceId: workspace.id,
+          });
+        }
         return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace), resolveHome);
       }
-      if (agent) return launchMuxAgent(paseo, folder, agent.provider, { resolve: resolveHome, ...(title ? { title } : {}) });
+      const targetBackend = showBackendSelector ? activeBackend : undefined;
+      if (agent) {
+        return launchMuxAgent(paseo, folder, agent.provider, {
+          resolve: resolveHome,
+          ...(title ? { title } : {}),
+          ...(targetBackend ? { backend: targetBackend } : {}),
+        });
+      }
       return createMuxTerminal(paseo, folder, async (cwd) => {
-        const created = await createWorkspace({ cwd, ...(title ? { label: title } : {}) });
+        const created = await createWorkspace({
+          cwd,
+          ...(title ? { label: title } : {}),
+          ...(targetBackend ? { backend: targetBackend } : {}),
+        });
         if (!created.paneId || !created.terminalId) throw new Error("This Paseo daemon runs an older Mux plugin; update it to open a terminal in a folder.");
         return { label: created.label, paneId: created.paneId, terminalId: created.terminalId, cwd: created.cwd, attach: created.attach ?? null };
       }, resolveHome);
@@ -212,6 +256,24 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, onClose, t
           </View>
         ) : null}
       </SheetSection>
+
+      {showBackendSelector ? (
+        <SheetSection label="Backend" styles={styles}>
+          <View style={styles.wrap}>
+            {backendChoices.map((choice) => (
+              <Chip
+                key={choice.value}
+                label={choice.label}
+                selected={activeBackend === choice.value}
+                disabled={starting}
+                onPress={() => setChosenBackend(choice.value)}
+                styles={styles}
+                theme={theme}
+              />
+            ))}
+          </View>
+        </SheetSection>
+      ) : null}
 
       <SheetSection label="Name (optional)" styles={styles}>
         <TextInput

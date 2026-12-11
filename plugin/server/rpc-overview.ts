@@ -17,9 +17,14 @@ import { errorMessage } from "./rpc-support.js";
 
 export function registerTargetRpc(server: Pick<PluginServerContext, "handle">, { deps, enabledMap }: ManagementContext): void {
   server.handle(muxTargetRpc, async () => {
-    const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
+    const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
-    return { piEnabled, enabledHarnesses: enabledMap(enabled), ...(backendMode ? { backendMode } : {}) };
+    return {
+      piEnabled,
+      enabledHarnesses: enabledMap(enabled),
+      ...(backendMode ? { backendMode } : {}),
+      ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}),
+    };
   });
 }
 
@@ -32,7 +37,7 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
 
   server.handle(muxOverviewRpc, async ({ noAutoStart }, { paseo }) => {
     await finishedUnseen.load();
-    const { piEnabled, backendMode, enabled: enabledFor } = await deps.readSettings();
+    const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor } = await deps.readSettings();
     if (!noAutoStart) await statePoll.ensure();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const [chatResult, backendResult] = await Promise.allSettled([
@@ -50,7 +55,8 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
     const enabledHarnesses = enabledMap(enabled);
     const unavailable = (error: unknown, backends?: BackendsHealth) => ({
       piEnabled, enabledHarnesses, connection: { status: "unavailable" as const, error: errorMessage(error) },
-      companion, companions, paseoUsageGuard, ...(backends ? { backends } : {}), workspaces: [], chatError,
+      companion, companions, paseoUsageGuard, ...(backends ? { backends } : {}),
+      ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}), workspaces: [], chatError,
     });
     if (backendResult.status === "rejected") {
       const err = backendResult.reason as Error & { backends?: BackendsHealth };
@@ -256,7 +262,7 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
           tabs: overviewTabs,
         };
       });
-      return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
+      return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
     } catch (error) {
       return unavailable(error, active.backends);
     }

@@ -1,7 +1,7 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { CliVersions, CompanionStatus, PaseoUsageGuard } from "../shared/rpc.js";
-import type { BackendMode } from "../shared/settings.js";
+import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
@@ -24,7 +24,7 @@ export interface ManagementDeps {
    * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
    * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
    */
-  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; rexBin?: string; enabled?(adapterId: string): boolean }>;
+  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; rexBin?: string; enabled?(adapterId: string): boolean }>;
   /**
    * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
    * throws when it is unreachable. Production leaves it out and supplies the clients below.
