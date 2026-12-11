@@ -8,6 +8,7 @@ import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
 import { FinishedUnseenStore } from "./server/finished-unseen.js";
+import { PendingSteerStore } from "./server/pending-steers.js";
 import { pluginStateBase } from "./server/quota.js";
 import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./server/backend/composite.js";
 import { createHerdrCoreClient, hcAttachArgs, type HerdrCoreClient } from "./server/herdr-core/client.js";
@@ -140,6 +141,7 @@ export default function contribute(server: PluginServerContext) {
     finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
   );
   if (finishedUnseenFilePath) void finishedUnseen.load();
+  const pendingSteers = new PendingSteerStore();
   // Paseo gives every hook and RPC handler the plugin's one PaseoApi, which stays valid until the plugin stops.
   // Provider code has no other way to reach it, so capture it from whichever fires first: our own cards fire
   // permission hooks, any agent's turn or creation fires the others, and the Mux screen calls our RPCs. Only
@@ -149,7 +151,10 @@ export default function contribute(server: PluginServerContext) {
   const capture = async (_event: unknown, context: { paseo: PaseoSessionApi }) => { host.capture(context.paseo); };
   const captureArchive = async (event: { agent?: { id?: string } }, context: { paseo: PaseoSessionApi }) => {
     host.capture(context.paseo);
-    if (typeof event?.agent?.id === "string" && event.agent.id) host.noteArchived(event.agent.id);
+    if (typeof event?.agent?.id === "string" && event.agent.id) {
+      host.noteArchived(event.agent.id);
+      pendingSteers.clear(event.agent.id);
+    }
   };
   const lifecycle = server as Partial<Pick<PluginServerContext, "addHook" | "on">>;
   if (typeof lifecycle.addHook === "function") {
@@ -178,6 +183,7 @@ export default function contribute(server: PluginServerContext) {
       boundSessions,
       openSessions,
       finishedUnseen,
+      pendingSteers,
       getPaseo: () => host.get(),
       isAgentArchived: (agentId) => host.isArchived(agentId),
     }));
@@ -202,6 +208,7 @@ export default function contribute(server: PluginServerContext) {
     boundSessions,
     openSessions,
     finishedUnseen,
+    pendingSteers,
     resolver,
   });
   return () => {

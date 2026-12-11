@@ -441,6 +441,8 @@ export interface HarnessAdapter {
   readonly promptWhileWorking: "reject";
   /** True when the harness accepts mid-turn steering (`delivery: "steer"`) while actively working (never while blocked or in a shell). */
   readonly supportsSteer?: boolean;
+  /** Optional terminal shortcut hint shown while mid-turn steers are queued (e.g. Option+Up in terminal). */
+  readonly steerEditHint?: string;
   /** How saved image paths are delivered to this harness's TUI (`"text"` default). */
   readonly imagePasteMode?: ImagePasteMode;
   isOccupant(proc: PaneProcessInfo): boolean;

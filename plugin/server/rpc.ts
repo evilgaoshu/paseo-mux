@@ -4,6 +4,8 @@ import type { HarnessHostContext } from "./harness/types.js";
 import { createResolver } from "./harness/resolve.js";
 import { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import { FinishedUnseenStore } from "./finished-unseen.js";
+import { PendingSteerStore } from "./pending-steers.js";
+import { muxPendingSteersRpc, muxPendingSteersSub, type PendingSteersSnapshot } from "../shared/pending-steers.js";
 import { createAttachCommands } from "./rpc-attach.js";
 import { createActiveBackendResolver } from "./rpc-backend.js";
 import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
@@ -41,6 +43,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const transcripts = deps.transcripts ?? new TranscriptSummaryCache();
   const stamper = new StateStamper();
   const finishedUnseen = deps.finishedUnseen ?? new FinishedUnseenStore({ now });
+  const pendingSteers = deps.pendingSteers ?? new PendingSteerStore();
+  const activeSteerSubscriptions = new Set<() => void>();
   const agentIdToTerminalId = new Map<string, string>();
   const terminalIdToAgentId = new Map<string, string>();
   const hostContext = (): HarnessHostContext => ({ home: home(), env: deps.env ?? process.env });
@@ -58,6 +62,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     enabledMap,
     stamper,
     finishedUnseen,
+    pendingSteers,
     agentIdToTerminalId,
     terminalIdToAgentId,
     backend,
@@ -83,9 +88,44 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerCompanionRpc(server, ctx);
   registerQuotaRefreshRpcs(server, ctx);
 
+  server.handle(muxPendingSteersRpc, async ({ agentId }) => ctx.pendingSteers.get(agentId));
+  server.handle(muxPendingSteersSub, ({ agentId }, context) => {
+    if (stopped || context.signal.aborted) return;
+    let closed = false;
+    let liveUpdateQueued = false;
+    let chain = Promise.resolve();
+    const enqueue = (snapshot: PendingSteersSnapshot) => {
+      chain = chain
+        .then(() => {
+          if (closed || stopped || context.signal.aborted) return;
+          return context.push(snapshot);
+        })
+        .catch(() => {});
+    };
+    const unsubscribe = ctx.pendingSteers.subscribe(agentId, (snapshot) => {
+      liveUpdateQueued = true;
+      enqueue(snapshot);
+    });
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      activeSteerSubscriptions.delete(cleanup);
+      unsubscribe();
+    };
+    activeSteerSubscriptions.add(cleanup);
+    context.signal.addEventListener("abort", cleanup, { once: true });
+    // Push the initial snapshot on the next microtask so the handler returns (acknowledging the subscription) first.
+    queueMicrotask(() => {
+      if (closed || stopped || context.signal.aborted || liveUpdateQueued) return;
+      enqueue(ctx.pendingSteers.get(agentId));
+    });
+  });
+
   /** Stops the state-change loop (plugin shutdown). */
   return () => {
     stopped = true;
+    for (const cleanup of [...activeSteerSubscriptions]) cleanup();
+    activeSteerSubscriptions.clear();
     ctx.statePoll.stop();
     backend.reset();
     ctx.reconnects.clear();

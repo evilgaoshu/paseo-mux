@@ -9,6 +9,7 @@ import type { AdapterResolver } from "./harness/resolve.js";
 import type { PaneBackendClient } from "./backend/composite.js";
 import type { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { PendingSteerStore } from "./pending-steers.js";
 import type { ActiveBackendResolver } from "./rpc-backend.js";
 import type { AttachCommands } from "./rpc-attach.js";
 import type { StatePoller } from "./rpc-state-poll.js";
@@ -61,6 +62,8 @@ export interface ManagementDeps {
   openSessions?: OpenSessions;
   /** Shared finished-unseen state store; defaults to a fresh in-memory store. */
   finishedUnseen?: FinishedUnseenStore;
+  /** Shared live pending-steer state store; defaults to a fresh in-memory store. */
+  pendingSteers?: PendingSteerStore;
   /** Environment the CLI would resolve its socket with; defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
   /**
@@ -114,6 +117,7 @@ export interface ManagementContext {
   enabledMap: (enabled: (adapterId: string) => boolean) => Record<string, boolean>;
   stamper: StateStamper;
   finishedUnseen: FinishedUnseenStore;
+  pendingSteers: PendingSteerStore;
   /** Chat agent id -> its bound terminal, refreshed by each overview with a chat list and by `mux.pane.seen` lookups. */
   agentIdToTerminalId: Map<string, string>;
   /** Terminal -> the agent id of the chat the last overview reconciled as its owner. */

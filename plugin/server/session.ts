@@ -20,7 +20,8 @@ import { emptyTimelineState, seedTimeline, type TimelineRow, type TimelineState 
 import { compactTimelineSnapshot } from "./compact-timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
-import { LiveSession } from "./live-session.js";
+import { LiveSession, PENDING_STEER_IDLE_EXPIRE_MS } from "./live-session.js";
+export { PENDING_STEER_IDLE_EXPIRE_MS };
 import type { LaunchResult } from "./launch.js";
 import { attachHint, connectivityTargetLabel, fillAttachPlaceholder } from "./backend/attach.js";
 import { ConfigController, supportsConfigure, type ModelCache } from "./config.js";
@@ -31,7 +32,9 @@ import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
 import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import { MetadataMirror } from "./metadata-mirror.js";
+import { formatPendingSteerWireText } from "../shared/pending-steers.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { PendingSteerStore } from "./pending-steers.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -59,6 +62,10 @@ export interface SessionDeps {
   getPaseo?: () => PaseoSessionApi | null;
   /** Shared finished-unseen state store (cleared on create/bind/prompt/turn-start; updated on turn completion). */
   finishedUnseen?: FinishedUnseenStore;
+  /** Shared live pending-steer state store keyed by Paseo `agentId`. */
+  pendingSteers?: PendingSteerStore;
+  /** Tests: override idle grace window before expiring unmatched pending steers (default {@link PENDING_STEER_IDLE_EXPIRE_MS}). */
+  pendingSteerIdleExpireMs?: number;
   /** Tests: shorten the transcript-mode idle-settle safety valve (default 3000ms). */
   transcriptIdleSettleMs?: number;
   /** Tests: first retry delay of a failed or deferred `agent.metadata.mux` write (default 1000ms, doubling). */
@@ -94,6 +101,19 @@ export const BIND_HISTORY_FALLBACK_MS = 5000;
  */
 export const PASSIVE_QUOTA_READ_INTERVAL_MS = 15_000;
 
+export interface PendingSteer {
+  /** Stable wire item id (`clientMessageId`, or a generated UUID if blank). */
+  id: string;
+  clientMessageId: string;
+  /** Full untruncated label used for exact transcript echo correlation. */
+  text: string;
+  previousUserIds: Set<string>;
+  /** ISO-8601 timestamp recorded when the steer was accepted. */
+  queuedAt: string;
+  /** Epoch ms when the session was first observed idle/done with no active turn while still unmatched. */
+  idleSince: number | null;
+}
+
 /** Placeholder binding for a session whose agent is still being launched. */
 export function pendingBinding(adapter: HarnessAdapter, cwd: string): Binding {
   return { harness: adapter.id, terminalId: "", agentName: null, sessionRef: null, cwd, submittedMessages: {} };
@@ -116,7 +136,7 @@ export interface SessionState {
   admitting: boolean;
   pending: { clientMessageId: string; text: string; previousUserIds: Set<string> } | null;
   /** Accepted mid-turn steers awaiting transcript echo correlation to prevent duplicate user bubbles. */
-  pendingSteers: Array<{ clientMessageId: string; text: string; previousUserIds: Set<string> }>;
+  pendingSteers: PendingSteer[];
   turnBaselineEndId: string | null;
   /** The backend reported `working`/`blocked` while the current Paseo turn was open. */
   workingSeen: boolean;
@@ -383,8 +403,44 @@ export class MuxHarnessSession {
     }
   }
 
-  private now(): number {
+  now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  /** Publish the current pending steer queue for this session's `paseoAgentId` to the shared store. */
+  publishPendingSteers(): void {
+    const store = this.deps.pendingSteers;
+    const agentId = this.paseoAgentId;
+    if (!store || !agentId) return;
+    if (this.state.pendingSteers.length === 0) {
+      store.clear(agentId, this);
+      return;
+    }
+    store.set(
+      agentId,
+      {
+        agentId,
+        harness: this.adapter.id,
+        harnessLabel: this.adapter.label,
+        items: this.state.pendingSteers.map((steer) => ({
+          id: steer.id,
+          text: formatPendingSteerWireText(steer.text),
+          queuedAt: steer.queuedAt,
+        })),
+        terminalEditHint: this.adapter.steerEditHint ?? null,
+      },
+      this,
+    );
+  }
+
+  /** Clear this session's pending steers and publish an empty snapshot. */
+  clearPendingSteers(force = false): void {
+    this.state.pendingSteers = [];
+    const store = this.deps.pendingSteers;
+    const agentId = this.paseoAgentId;
+    if (!store || !agentId) return;
+    if (force) store.clear(agentId);
+    else store.clear(agentId, this);
   }
 
   private fallbackQuotaRows(): SessionMetric[] {
@@ -540,6 +596,8 @@ export class MuxHarnessSession {
     let live: TimelineRow[] = [];
     this.approvals.begin(config);
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
+    if (this.state.pendingSteers.length === 0) this.clearPendingSteers(true);
+    else this.publishPendingSteers();
     const paneBound = this.adapter.binding === "pane";
     // An import replays a binding no occupant was ever validated for (discovery builds it that way), and is not
     // this session's own launch. Read before validation, which records the occupant; `importTitled` guards later
@@ -766,7 +824,7 @@ export class MuxHarnessSession {
     this.state.reader?.close();
     this.state.reader = null;
     this.state.pending = null;
-    this.state.pendingSteers = [];
+    this.clearPendingSteers();
     this.state.tracker.close();
   }
 
@@ -1013,7 +1071,7 @@ export class MuxHarnessSession {
     this.state.generation++;
     this.state.tracker.bindingLost(description, this.prompts.pendingBindingLoss(description));
     this.state.pending = null;
-    this.state.pendingSteers = [];
+    this.clearPendingSteers();
     this.live.stop();
     this.state.reader?.close();
     this.state.reader = null;
