@@ -325,15 +325,15 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       now,
     );
     expect(normal).toHaveLength(2);
-    expect(normal[0]).toEqual({ label: "5h Quota", value: "72% left · resets in 2h", tone: "default" });
-    expect(normal[1]).toEqual({ label: "Weekly Quota", value: "22% left · resets in 3d 5h", tone: "warning" });
+    expect(normal[0]).toEqual({ label: "Weekly limit", value: "22% left · Resets in 3d 5h", tone: "warning" });
+    expect(normal[1]).toEqual({ label: "5h limit", value: "72% left · Resets in 2h", tone: "ok" });
 
     const critical = formatQuotaMetrics(
       { fiveHour: { usedPercent: 92, resetsAt: now + 45 * 60_000 }, weekly: { usedPercent: 50, resetsAt: now - 1000 } },
       now,
     );
     expect(critical).toHaveLength(1);
-    expect(critical[0]).toEqual({ label: "5h Quota", value: "8% left · resets in 45m", tone: "danger" });
+    expect(critical[0]).toEqual({ label: "5h limit", value: "8% left · Resets in 45m", tone: "danger" });
   });
 
   it("reads Claude quota cache symlink-safely and drops expired windows", async () => {
@@ -584,8 +584,8 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       await vi.waitFor(() => {
         const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
         const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string; tone?: string }> } | undefined;
-        expect(last?.metrics.some((m) => m.label === "5h Quota")).toBe(true);
-        expect(last?.metrics.some((m) => m.label === "Weekly Quota" && m.tone === "warning")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "5h limit" && m.tone === "ok")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Weekly limit" && m.tone === "warning")).toBe(true);
         expect(last?.metrics.some((m) => m.label === "Model")).toBe(true);
         expect(last?.metrics.some((m) => m.label === "Context")).toBe(true);
       });
@@ -600,7 +600,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     const adapter = {
       ...makeFakeAdapter(),
       readQuota: async () => currentQuota,
-      quotaEmptyHint: "Refresh in Mux → Backends",
+      quotaEmptyHint: "Run /refresh-quota",
     };
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession(
@@ -640,10 +640,10 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       await vi.waitFor(() => {
         const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
         const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string }> } | undefined;
-        expect(last?.metrics).toContainEqual({ label: "Quota", value: "Refresh in Mux → Backends" });
+        expect(last?.metrics).toContainEqual({ label: "Quota", value: "Run /refresh-quota" });
       });
 
-      // 2. After manual refresh -> refreshQuotaMetrics() immediately pushes 5h & Weekly Quota rows
+      // 2. After manual refresh -> refreshQuotaMetrics() immediately pushes Weekly & 5h limit rows
       currentQuota = {
         fiveHour: { usedPercent: 22, resetsAt: now + 3600_000 },
         weekly: { usedPercent: 45, resetsAt: now + 86400_000 },
@@ -653,8 +653,8 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       await vi.waitFor(() => {
         const metricsEvents = events.filter((e) => (e as { type: string }).type === "session.metrics");
         const last = metricsEvents.at(-1) as unknown as { metrics: Array<{ label: string; value: string }> } | undefined;
-        expect(last?.metrics.some((m) => m.label === "5h Quota")).toBe(true);
-        expect(last?.metrics.some((m) => m.label === "Weekly Quota")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "Weekly limit")).toBe(true);
+        expect(last?.metrics.some((m) => m.label === "5h limit")).toBe(true);
         expect(last?.metrics.some((m) => m.label === "Quota")).toBe(false);
       });
     } finally {
@@ -740,10 +740,10 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     });
     const rows = formatQuotaMetrics(parsed, now);
     expect(rows).toEqual([
-      { label: "Gemini Weekly", value: "93% left · resets in 1d 21h", tone: "default" },
-      { label: "Gemini 5h", value: "77% left", tone: "default" },
-      { label: "Claude & GPT Weekly", value: "100% left", tone: "default" },
-      { label: "Claude & GPT 5h", value: "100% left", tone: "default" },
+      { label: "Gemini · Weekly", value: "93% left · Resets in 1d 21h", tone: "ok" },
+      { label: "Gemini · 5h", value: "77% left", tone: "ok" },
+      { label: "Claude & GPT · Weekly", value: "100% left", tone: "ok" },
+      { label: "Claude & GPT · 5h", value: "100% left", tone: "ok" },
     ]);
 
     // Multi-group cache round-trip and expiry pruning
@@ -801,8 +801,12 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       ] } },
     }), now);
     expect(parsed.groups?.map((group) => group.label)).toEqual(["Gemini", "Other", "Claude & GPT"]);
-    expect(formatQuotaMetrics(parsed, now).map((row) => row.label)).toContain("Other 5h");
-    expect(formatQuotaMetrics(parsed, now).find((row) => row.label === "Other 5h")?.value).toBe("5% left");
+    expect(formatQuotaMetrics(parsed, now).map((row) => row.label)).toContain("Other · 5h");
+    expect(formatQuotaMetrics(parsed, now).find((row) => row.label === "Other · 5h")).toEqual({
+      label: "Other · 5h",
+      value: "5% left",
+      tone: "danger",
+    });
   });
 
   it("resolveAgyBinary finds ~/.local/bin/agy fallback and buildAgyUsageEnv strips nested parent-agent ANTIGRAVITY_* env vars", async () => {
@@ -856,7 +860,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       readQuota: async () => null,
       refreshQuota: refreshAgyQuota,
       legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
-      quotaEmptyHint: "Refresh in Mux → Backends",
+      quotaEmptyHint: "Run /refresh-quota",
     };
     const passiveAdapter = {
       ...makeFakeAdapter(),
@@ -969,10 +973,10 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       };
       expect(lastOkMetrics.metrics).toEqual(
         expect.arrayContaining([
-          { label: "Gemini Weekly", value: "92% left · resets in 5d 9h", tone: "default" },
-          { label: "Gemini 5h", value: "88% left · resets in 1h", tone: "default" },
-          { label: "Claude & GPT Weekly", value: "0% left · resets in 18h 4m", tone: "danger" },
-          { label: "Claude & GPT 5h", value: "100% left", tone: "default" },
+          { label: "Gemini · Weekly", value: "92% left · Resets in 5d 9h", tone: "ok" },
+          { label: "Gemini · 5h", value: "88% left · Resets in 1h", tone: "ok" },
+          { label: "Claude & GPT · Weekly", value: "0% left · Resets in 18h 4m", tone: "danger" },
+          { label: "Claude & GPT · 5h", value: "100% left", tone: "ok" },
         ]),
       );
       expect(lastOkMetrics.metrics.some((m) => m.label === "Quota")).toBe(false);
@@ -984,7 +988,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
       const afterCooldownMetrics = agyEvents.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
         metrics: Array<{ label: string; value: string }>;
       };
-      expect(afterCooldownMetrics.metrics.some((m) => m.label === "Gemini Weekly")).toBe(true);
+      expect(afterCooldownMetrics.metrics.some((m) => m.label === "Gemini · Weekly")).toBe(true);
       expect(afterCooldownMetrics.metrics.some((m) => m.label === "Quota")).toBe(false);
     } finally {
       errSpy.mockRestore();

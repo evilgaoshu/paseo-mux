@@ -7,6 +7,7 @@ import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
 import { DecisionRow } from "./client/decision-row";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
+import { muxQuotaRefreshRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -42,10 +43,22 @@ export default function contribute(client: PluginClientContext) {
       icon: "Gauge",
       keywords: ["mux", "quota", "usage", "antigravity", "agy", "limit", "refresh"],
       context: "global",
-      // Opens the Backends sheet, which runs the refresh and shows its result or error (the command center has no toast).
-      onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID, params: { sheet: "backends", refreshQuota: String(Date.now()) } }),
+      onSelect: async ({ rpc }) => {
+        await rpc(muxQuotaRefreshRpc, { adapterId: "agy" });
+      },
     }),
   ];
+  if (typeof client.addSlashCommand === "function") {
+    cleanups.push(client.addSlashCommand({
+      name: "refresh-quota",
+      description: "Refresh Antigravity quota",
+      argumentHint: "",
+      context: "agent",
+      onSubmit: async ({ rpc }) => {
+        await rpc(muxQuotaRefreshRpc, { adapterId: "agy" });
+      },
+    }));
+  }
   if (typeof client.addComposerPillItem === "function") {
     cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
   }

@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { muxQuotaRefreshRpc } from "../shared/rpc.js";
 
 // The screens pull in react-native, which can't load under Node; only the contribution ids matter here.
 vi.mock("../client/overview", () => ({ MuxOverviewScreen: () => null }));
@@ -19,11 +20,19 @@ describe("client contributions", () => {
   it("uses only ids and timeline renderer kinds that Paseo's loader accepts, and wires the quota refresh command", async () => {
     const ids: string[] = [];
     const pillItems: Array<{ id?: string; title?: string; Component?: unknown }> = [];
-    const commands: Array<{ id?: string; onSelect?: (ctx: { openScreen: (input: { screenId: string; params?: Record<string, string> }) => void }) => Promise<void> | void }> = [];
+    const commands: Array<{ id?: string; onSelect?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
+    const slashCommands: Array<{ name?: string; context?: string; onSubmit?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown>; args: string }) => Promise<void> | void }> = [];
     const client = new Proxy({}, {
-      get: (_target, method: string) => (contribution: { id?: string; kind?: string; title?: string; Component?: unknown; onSelect?: (ctx: never) => Promise<void> | void }) => {
-        ids.push(method === "addTimelineRenderer" ? contribution.kind ?? "" : contribution.id ?? "");
+      get: (_target, method: string) => (contribution: { id?: string; kind?: string; name?: string; title?: string; context?: string; Component?: unknown; onSelect?: (ctx: never) => Promise<void> | void; onSubmit?: (ctx: never) => Promise<void> | void }) => {
+        ids.push(
+          method === "addTimelineRenderer"
+            ? contribution.kind ?? ""
+            : method === "addSlashCommand"
+              ? contribution.name ?? ""
+              : contribution.id ?? "",
+        );
         if (method === "addCommandCenterItem") commands.push(contribution as (typeof commands)[number]);
+        if (method === "addSlashCommand") slashCommands.push(contribution as (typeof slashCommands)[number]);
         if (method === "addComposerPillItem") pillItems.push(contribution);
         return () => {};
       },
@@ -38,20 +47,23 @@ describe("client contributions", () => {
 
     const quotaCommand = commands.find((cmd) => cmd.id === "mux-refresh-agy-quota");
     expect(quotaCommand).toBeDefined();
-    const openScreen = vi.fn();
-    await quotaCommand!.onSelect!({ openScreen });
-    expect(openScreen).toHaveBeenCalledExactlyOnceWith({
-      screenId: "mux-overview",
-      params: { sheet: "backends", refreshQuota: expect.any(String) },
-    });
+    const rpc = vi.fn(async () => ({}));
+    await quotaCommand!.onSelect!({ rpc });
+    expect(rpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
+
+    const slashQuota = slashCommands.find((cmd) => cmd.name === "refresh-quota");
+    expect(slashQuota).toMatchObject({ name: "refresh-quota", context: "agent" });
+    const slashRpc = vi.fn(async () => ({}));
+    await slashQuota!.onSubmit!({ rpc: slashRpc, args: "" });
+    expect(slashRpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
     cleanup();
   });
 
-  it("skips addComposerPillItem cleanly on older Paseo hosts (< 0.20)", async () => {
+  it("skips addComposerPillItem and addSlashCommand cleanly on older Paseo hosts", async () => {
     const methods: string[] = [];
     const client = new Proxy({}, {
       get: (_target, method: string) => {
-        if (method === "addComposerPillItem") return undefined;
+        if (method === "addComposerPillItem" || method === "addSlashCommand") return undefined;
         return () => {
           methods.push(method);
           return () => {};
@@ -62,6 +74,7 @@ describe("client contributions", () => {
     const { default: contribute } = await import(entry) as { default: (client: never) => () => void };
     const cleanup = contribute(client as never);
     expect(methods).not.toContain("addComposerPillItem");
+    expect(methods).not.toContain("addSlashCommand");
     expect(() => cleanup()).not.toThrow();
   });
 
