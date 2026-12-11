@@ -588,28 +588,6 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
   }
 }
 
-/**
- * Warning banner shown on the Mux overview when one or more agents are running in degraded backend
- * fallback mode (without an active Pi input companion, so terminal drafts are not protected).
- */
-export function degradedInputNotice(
-  items: readonly FlatAgent[],
-  companion?: CompanionStatus,
-): { title: string; text: string } | null {
-  // Remote agents are left out: the local companion and its remedies (install, /reload) can't reach them.
-  const degraded = items.filter(({ agent }) => !agent.plain && agent.inputMode === "degraded" && !remoteHostOf(agent.terminalId));
-  if (degraded.length === 0) return null;
-  const names = degraded.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (degraded.length > 3 ? ", …" : "");
-  const countLabel = degraded.length === 1 ? "1 Pi agent is using degraded input" : `${degraded.length} Pi agents are using degraded input`;
-  const nextStep = companion?.state === "current"
-    ? "Run /reload in Pi (or restart it from ⋯) so the installed companion activates."
-    : "Install or update the Pi input companion (from ⋯ or Settings → Plugins → Mux), then run /reload in Pi (or restart it from ⋯).";
-  return {
-    title: countLabel,
-    text: `${names}: backend fallback is active without the Pi input companion, so terminal draft/dialog protection and live model switching are disabled. ${nextStep}`,
-  };
-}
-
 /** A Pi agent on this machine: the only kind the local Pi input companion can serve. */
 export function isLocalPiAgent(agent: { terminalId: string; provider?: string | null; kind?: string | null }): boolean {
   return !remoteHostOf(agent.terminalId) && (agent.provider === "mux-pi" || agent.kind === "pi");

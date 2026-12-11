@@ -135,6 +135,13 @@ export function mapAgyToolDetail(
 
 const USER_REQUEST_TAG = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g;
 const STRIPPED_USER_ENVELOPE = /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/g;
+const BACKGROUND_TASK_ID_RE = /^Tool is running as a background task with task id:\s*(\S+)/m;
+
+function extractBackgroundTaskId(content: string | undefined): string | undefined {
+  if (!content) return undefined;
+  const match = BACKGROUND_TASK_ID_RE.exec(content);
+  return match?.[1]?.trim() || undefined;
+}
 
 /**
  * Strip Antigravity's internal `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, and `<USER_SETTINGS_CHANGE>`
@@ -162,6 +169,7 @@ export interface AgyTimelineState {
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   readonly pendingQueue: PendingAgyToolQueue<PendingAgyTool>;
+  readonly backgroundTasks: Map<string, PendingAgyTool>;
 }
 
 export function createAgyTimelineState(namespace: string): AgyTimelineState {
@@ -170,11 +178,12 @@ export function createAgyTimelineState(namespace: string): AgyTimelineState {
     items: [],
     timestamps: {},
     pendingQueue: new PendingAgyToolQueue<PendingAgyTool>(),
+    backgroundTasks: new Map<string, PendingAgyTool>(),
   };
 }
 
 export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEntry[]): void {
-  const { namespace, items, timestamps, pendingQueue } = state;
+  const { namespace, items, timestamps, pendingQueue, backgroundTasks } = state;
   for (const entry of entries) {
     const id = (kind: string, index?: number) =>
       index === undefined
@@ -261,9 +270,14 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
               ? { ...base, status: "running", error: null }
               : { ...base, status: "completed", error: null };
           items[pending.position] = updated;
+          if (isRunning) {
+            const taskId = extractBackgroundTaskId(entry.content);
+            if (taskId) backgroundTasks.set(taskId, pending);
+          }
         } else {
           // Orphan GENERIC result (e.g. truncated head): preserve defensively without crashing.
           const itemId = id("tool-result");
+          const position = items.length;
           const base = {
             type: "tool_call" as const,
             id: itemId,
@@ -277,7 +291,35 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
               ? { ...base, status: "running", error: null }
               : { ...base, status: "completed", error: null };
           emit(item);
+          if (isRunning) {
+            const taskId = extractBackgroundTaskId(entry.content);
+            if (taskId) backgroundTasks.set(taskId, { position, itemId, call: { name: "tool", args: {} } });
+          }
         }
+        break;
+      }
+      case "BACKGROUND_TASK_RESULT": {
+        const tracked = backgroundTasks.get(entry.taskId);
+        if (!tracked) break;
+        backgroundTasks.delete(entry.taskId);
+        const base = {
+          type: "tool_call" as const,
+          id: tracked.itemId,
+          callId: tracked.itemId,
+          name: bounded(tracked.call.name, 256) ?? "tool",
+          detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output),
+        };
+        const updated: ToolItem =
+          entry.outcome === "failed"
+            ? {
+                ...base,
+                status: "failed",
+                error: bounded(entry.error ?? entry.output, ERROR_LIMIT) ?? "Tool failed.",
+              }
+            : entry.outcome === "canceled"
+              ? { ...base, status: "canceled", error: null }
+              : { ...base, status: "completed", error: null };
+        items[tracked.position] = updated;
         break;
       }
       case "ERROR_MESSAGE": {
