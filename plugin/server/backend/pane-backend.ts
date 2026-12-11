@@ -72,7 +72,11 @@ export interface BackendParams {
     /** Accepted for wire compatibility; current backends report readiness through status, not this timeout. */
     timeout_ms?: number;
   };
-  "agent.prompt": { target: string; text: string; allowWorking?: boolean };
+  /**
+   * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group is this PID.
+   * Only tmux verifies it; other backends reject the request (`invalid_params`) rather than ignore it.
+   */
+  "agent.prompt": { target: string; text: string; allowWorking?: boolean; expected_pid?: number };
 }
 
 export type BackendMethod = keyof BackendParams;
@@ -315,6 +319,9 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             target: String(raw.target ?? ""),
             text: String(raw.text ?? ""),
             ...(raw.allowWorking === true ? { allowWorking: true } : {}),
+            ...(typeof raw.expected_pid === "number" && Number.isFinite(raw.expected_pid)
+              ? { expectedPid: raw.expected_pid }
+              : {}),
           },
           options,
         );
