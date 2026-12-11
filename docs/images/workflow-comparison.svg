@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="350" viewBox="0 0 1200 350">
+  <defs>
+    <linearGradient id="cbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111413"/>
+      <stop offset="100%" stop-color="#171C1A"/>
+    </linearGradient>
+    <linearGradient id="cmux" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#192420"/>
+      <stop offset="100%" stop-color="#161C1A"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="350" rx="20" fill="url(#cbg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="348.5" rx="19.5" fill="none" stroke="#2B3130" stroke-width="1.5"/>
+
+  <!-- Left Card: Paseo Built-in -->
+  <g transform="translate(32, 30)">
+    <rect width="544" height="290" rx="14" fill="#1E2120" stroke="#2B3130" stroke-width="1.2"/>
+    <text x="24" y="34" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8">PASEO BUILT-IN AGENTS</text>
+    <text x="24" y="57" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Daemon-owned subprocess (Chat only)</text>
+
+    <rect x="24" y="84" width="150" height="68" rx="10" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="99" y="113" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Paseo UI</text>
+    <text x="99" y="132" text-anchor="middle" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Desktop / Phone</text>
+
+    <line x1="174" y1="118" x2="218" y2="118" stroke="#6E7472" stroke-width="2"/>
+    <polygon points="218,113 228,118 218,123" fill="#6E7472"/>
+
+    <rect x="228" y="84" width="128" height="68" rx="10" fill="#181B1A" stroke="#38403E" stroke-width="1"/>
+    <text x="292" y="113" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Paseo Daemon</text>
+    <text x="292" y="132" text-anchor="middle" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Spawns agent</text>
+
+    <line x1="356" y1="118" x2="394" y2="118" stroke="#6E7472" stroke-width="2"/>
+    <polygon points="394,113 404,118 394,123" fill="#6E7472"/>
+
+    <rect x="404" y="84" width="116" height="68" rx="10" fill="#131615" stroke="#2B3130" stroke-width="1"/>
+    <text x="462" y="113" text-anchor="middle" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Agent API</text>
+    <text x="462" y="132" text-anchor="middle" fill="#6E7472" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">No terminal</text>
+
+    <text x="24" y="192" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">• Best when work starts and stays inside Paseo</text>
+    <text x="24" y="218" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">• Model &amp; profile configured directly in Paseo</text>
+    <text x="24" y="244" fill="#6E7472" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">• Cannot attach to existing tmux / SSH / Rex panes</text>
+  </g>
+
+  <!-- Right Card: Through Mux -->
+  <g transform="translate(604, 30)">
+    <rect width="564" height="290" rx="14" fill="url(#cmux)" stroke="#2F664B" stroke-width="1.5"/>
+    <rect x="412" y="18" width="130" height="22" rx="11" fill="#1B3328" stroke="#2F664B" stroke-width="1"/>
+    <text x="477" y="32.5" text-anchor="middle" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">CHAT + TERMINAL</text>
+    <text x="24" y="34" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8">THROUGH PASEO-MUX</text>
+    <text x="24" y="57" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Terminal-native pane you own</text>
+
+    <!-- Top track: Your Terminal -> Live Agent Pane -->
+    <rect x="24" y="80" width="154" height="44" rx="9" fill="#181B1A" stroke="#355947" stroke-width="1.1"/>
+    <circle cx="40" cy="102" r="4" fill="#6CB17B"/>
+    <text x="52" y="106" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Your Terminal</text>
+
+    <path d="M 178 102 L 378 102" fill="none" stroke="#6CB17B" stroke-width="2"/>
+    <polygon points="376,97 386,102 376,107" fill="#6CB17B"/>
+    <text x="282" y="95" text-anchor="middle" fill="#6CB17B" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="9.5">direct TTY</text>
+
+    <!-- Bottom track: Paseo Chat & Terminal -> Mux -> Live Agent Pane -->
+    <rect x="24" y="134" width="154" height="44" rx="9" fill="#1E2120" stroke="#38403E" stroke-width="1.1"/>
+    <circle cx="40" cy="156" r="4" fill="#4CC38A"/>
+    <text x="52" y="153" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Paseo Chat &amp; Term</text>
+    <text x="52" y="169" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">Desktop &amp; Phone</text>
+
+    <line x1="178" y1="156" x2="220" y2="156" stroke="#4CC38A" stroke-width="2"/>
+    <polygon points="218,151 228,156 218,161" fill="#4CC38A"/>
+
+    <rect x="228" y="130" width="112" height="52" rx="10" fill="#1B3328" stroke="#377A59" stroke-width="1.3"/>
+    <text x="284" y="153" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="800">Mux</text>
+    <text x="284" y="170" text-anchor="middle" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">safe bridge</text>
+
+    <line x1="340" y1="156" x2="378" y2="156" stroke="#4CC38A" stroke-width="2"/>
+    <polygon points="376,151 386,156 376,161" fill="#4CC38A"/>
+
+    <!-- Shared Pane -->
+    <rect x="386" y="84" width="154" height="90" rx="10" fill="#181B1A" stroke="#376950" stroke-width="1.2"/>
+    <text x="463" y="108" text-anchor="middle" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Live Agent Pane</text>
+    <text x="463" y="127" text-anchor="middle" fill="#4CC38A" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">herdr-core / Rex / tmux</text>
+    <text x="463" y="147" text-anchor="middle" fill="#6CB17B" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10">JSONL transcript</text>
+    <text x="463" y="163" text-anchor="middle" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">Same PID &amp; history</text>
+
+    <text x="24" y="206" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">• Open as a full Paseo Chat OR live Terminal — switch anytime</text>
+    <text x="24" y="232" fill="#A1A5A4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">• Attach to agents started over SSH, scripts, or old tmux sessions</text>
+    <text x="24" y="258" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">• Unified dashboard across local &amp; remote hosts + native approvals</text>
+  </g>
+</svg>
