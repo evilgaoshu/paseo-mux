@@ -321,7 +321,9 @@ export class PromptController {
     if (state.outcome !== "active") {
       return fail(session.adapter.binding === "pane"
           ? "This pane conversation is read-only. Open the current agent from the Mux screen to continue in a new chat."
-          : "This conversation is read-only; import the current native session separately to continue");
+          : state.binding.sessionRef === null
+            ? "This conversation is read-only because no native session reference was reported for this agent. Install or reload the agent's session hook, then open a new chat from the Mux screen."
+            : "This conversation is read-only; import the current native session separately to continue");
     }
     if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled");
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
