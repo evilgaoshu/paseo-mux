@@ -11,12 +11,14 @@ import {
   normalizeScreenForDiff,
   parseArgs,
   redactScreenText,
+  stripAnsiEscapes,
   trimCapturedScreen,
 } from "../scripts/capture-tui-fixtures.mjs";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import { stripAnsi } from "../server/backend/shell-quote.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
-import { parseInputBox } from "../server/harness/prompt-guards.js";
+import { parseInputBox, verifyPastedInput } from "../server/harness/prompt-guards.js";
 import { createTuiApprovalSupport, parseDialog } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { detectTmuxScreenStatus } from "../server/tmux/detect.js";
@@ -172,15 +174,28 @@ describe("real captured TUI screen fixtures", () => {
       const actualSha = createHash("sha256").update(screen).digest("hex");
       expect(meta.screenSha256, screenFile).toBe(actualSha);
 
-      // Privacy & hygiene checks: no personal home directories, emails, or real API keys.
-      expect(screen, `${screenFile} leaked /Users/`).not.toMatch(/\/Users\/[A-Za-z0-9._-]+/);
-      expect(screen, `${screenFile} leaked /private/tmp/`).not.toMatch(/\/private\/tmp\//);
-      expect(screen, `${screenFile} leaked real email`).not.toMatch(
-        /\b[A-Za-z0-9._%+-]+@(?!example\.test\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
-      );
-      expect(screen, `${screenFile} leaked API key`).not.toMatch(
-        /\b(?:sk-ant-[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9._-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,})\b/,
-      );
+      // Privacy & hygiene checks on BOTH raw and ANSI-stripped screens (catches tokens split across escape codes).
+      for (const variant of [screen, stripAnsi(screen)]) {
+        expect(variant, `${screenFile} leaked /Users/`).not.toMatch(/\/Users\/[A-Za-z0-9._-]+/);
+        expect(variant, `${screenFile} leaked /home/<user>`).not.toMatch(/\/home\/(?!fixture-user\b)[A-Za-z0-9._-]+/);
+        expect(variant, `${screenFile} leaked /private/tmp/`).not.toMatch(/\/private\/tmp\//);
+        expect(variant, `${screenFile} leaked unredacted temp path`).not.toMatch(
+          /\/tmp\/pmx-(?!workspace\b|config\b)[A-Za-z0-9._-]+/,
+        );
+        expect(variant, `${screenFile} leaked real email`).not.toMatch(
+          /\b[A-Za-z0-9._%+-]+@(?!example\.test\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
+        );
+        expect(variant, `${screenFile} leaked API key`).not.toMatch(
+          /\b(?:sk-ant-[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9._-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,})\b/,
+        );
+        expect(variant, `${screenFile} leaked bearer token`).not.toMatch(
+          /\bBearer\s+(?!<REDACTED_TOKEN>)[A-Za-z0-9._~+/-]{8,}/i,
+        );
+      }
+      for (const arg of meta.argv) {
+        expect(arg, `${screenFile} argv leaked home path`).not.toMatch(/\/(?:Users|home)\/(?!fixture-user\b)[A-Za-z0-9._-]+/);
+        expect(arg, `${screenFile} argv leaked temp cwd`).not.toMatch(/\/tmp\/pmx-(?:cwd|cfg|tui)-/);
+      }
     }
   });
 
@@ -481,6 +496,104 @@ describe("real captured TUI screen fixtures", () => {
     });
   });
 
+  describe("real captured Antigravity (agy) ANSI prompt-guard fixtures (capture-pane -e)", () => {
+    const findAgyAnsi = (scenario: string): LoadedFixture => {
+      const fixture = items.find((item) => item.meta.agent === "agy" && item.meta.scenario === scenario);
+      expect(fixture, `agy/${scenario}`).toBeDefined();
+      expect(fixture!.meta.captureArgs, `agy/${scenario}`).toContain("-e");
+      expect(fixture!.meta.captureMode, `agy/${scenario}`).toBe("safe");
+      expect(fixture!.meta.expectedStatus, `agy/${scenario}`).toBe("idle");
+      expect(fixture!.meta.expectedDialog, `agy/${scenario}`).toBe(false);
+      expect(fixture!.screen, `agy/${scenario} should contain ANSI SGR codes`).toMatch(/\x1b\[[0-9;]*m/);
+      return fixture!;
+    };
+
+    it("classifies real agy idle Auto-mode SGR 90 placeholder as empty with ANSI and unknown without ANSI", () => {
+      const { screen } = findAgyAnsi("idle-ansi");
+      expect(screen).toContain("\x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m");
+      expect(parseInputBox("agy", screen)).toEqual({ kind: "empty" });
+      expect(parseInputBox("agy", stripAnsi(screen))).toEqual({ kind: "unknown", boxRecognised: true });
+    });
+
+    it("classifies real agy empty idle composer as empty both with and without ANSI", () => {
+      const { screen } = findAgyAnsi("idle-empty-ansi");
+      expect(parseInputBox("agy", screen)).toEqual({ kind: "empty" });
+      expect(parseInputBox("agy", stripAnsi(screen))).toEqual({ kind: "empty" });
+    });
+
+    it("extracts and verifies a real agy single-line draft in default foreground styling", () => {
+      const { screen } = findAgyAnsi("draft-ansi");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "draft",
+        text: "explain how reconnect backoff works",
+      });
+      expect(verifyPastedInput("agy", screen, "explain how reconnect backoff works")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", screen, "unrelated prompt")).toEqual({ ok: false, reason: "mismatch" });
+    });
+
+    it("detects real agy @ mention completion popup and blocks submission", () => {
+      const { screen } = findAgyAnsi("mention-popup-ansi");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "completion_menu",
+        menuKind: "mention",
+        text: "inspect @",
+      });
+      expect(verifyPastedInput("agy", screen, "inspect @")).toEqual({ ok: false, reason: "completion_menu" });
+    });
+
+    it("detects real agy partial slash popup (/co -> /config) and refuses ambiguous Enter", () => {
+      const { screen } = findAgyAnsi("slash-popup-ansi");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: "/co",
+        highlightedSlashCommands: ["/config"],
+      });
+      expect(verifyPastedInput("agy", screen, "/co")).toEqual({ ok: false, reason: "completion_menu" });
+    });
+
+    it("allows exact highlighted bare slash command (/compact) while popup is open", () => {
+      const { screen } = findAgyAnsi("slash-bare-ansi");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: "/compact",
+        highlightedSlashCommands: ["/compact"],
+      });
+      expect(verifyPastedInput("agy", screen, "/compact")).toEqual({ ok: true });
+    });
+
+    it("dismisses popup and hint row for free-form /cmd args (/compact keep summary) so submission passes", () => {
+      const { screen } = findAgyAnsi("slash-cmd-args-ansi");
+      expect(stripAnsi(screen)).not.toContain("↑/↓ Navigate");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "draft",
+        text: "/compact keep summary",
+      });
+      expect(verifyPastedInput("agy", screen, "/compact keep summary")).toEqual({ ok: true });
+    });
+
+    it("keeps argument-completion /cmd args (/model gemini) in completion_menu so Enter is withheld", () => {
+      const { screen } = findAgyAnsi("slash-cmd-args-popup-ansi");
+      expect(stripAnsi(screen)).toContain("↑/↓ Navigate");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: "/model gemini",
+      });
+      expect(verifyPastedInput("agy", screen, "/model gemini")).toEqual({ ok: false, reason: "completion_menu" });
+    });
+
+    it("detects real agy bash mode (! git status) and blocks submission", () => {
+      const { screen } = findAgyAnsi("bash-mode-ansi");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "bash_mode",
+        text: "git status",
+      });
+      expect(verifyPastedInput("agy", screen, "git status")).toEqual({ ok: false, reason: "bash_mode" });
+    });
+  });
+
   it("does not misclassify Codex Braille-art startup banners as working spinners while keeping single-glyph spinners working", () => {
     const codexBrailleBannerIdle = [
       "  >_ OpenAI Codex (v0.174.0)",
@@ -530,16 +643,18 @@ describe("capture-tui-fixtures script helpers", () => {
     expect(parseArgs([])).toMatchObject({
       agents: ["claude", "codex", "pi", "agy"],
       diff: false,
+      ansi: false,
       includePrompts: false,
       cols: DEFAULT_COLS,
       rows: DEFAULT_ROWS,
       help: false,
     });
     expect(
-      parseArgs(["--agents", "claude,pi,claude", "--diff", "--include-prompts", "--cols", "100", "--rows", "32", "--out", "/tmp/out"]),
+      parseArgs(["--agents", "claude,pi,claude", "--diff", "--ansi", "--include-prompts", "--cols", "100", "--rows", "32", "--out", "/tmp/out"]),
     ).toMatchObject({
       agents: ["claude", "pi"],
       diff: true,
+      ansi: true,
       includePrompts: true,
       cols: 100,
       rows: 32,
@@ -560,6 +675,20 @@ describe("capture-tui-fixtures script helpers", () => {
     const safeSpecs = buildScenarioSpecs(["claude", "codex", "pi", "agy"], false);
     expect(safeSpecs.every((spec) => spec.captureMode === "safe")).toBe(true);
     expect(safeSpecs.length).toBeGreaterThanOrEqual(8);
+    const agyAnsiScenarios = safeSpecs.filter((spec) => spec.agent === "agy" && spec.captureAnsi === true);
+    expect(agyAnsiScenarios.map((spec) => spec.scenario)).toEqual(
+      expect.arrayContaining([
+        "idle-ansi",
+        "idle-empty-ansi",
+        "draft-ansi",
+        "mention-popup-ansi",
+        "slash-popup-ansi",
+        "slash-bare-ansi",
+        "slash-cmd-args-ansi",
+        "slash-cmd-args-popup-ansi",
+        "bash-mode-ansi",
+      ]),
+    );
 
     const withPrompts = buildScenarioSpecs(["claude", "codex", "pi", "agy"], true);
     expect(withPrompts.some((spec) => spec.captureMode === "prompts")).toBe(true);
@@ -616,6 +745,33 @@ describe("capture-tui-fixtures script helpers", () => {
     expect(redactions).toEqual(
       expect.arrayContaining(["api_key", "bearer_token", "email", "home_dir", "hostname", "temp_cwd", "username"]),
     );
+  });
+
+  it("redacts emails, usernames, home paths, and secrets adjacent to or split across ANSI escape codes", () => {
+    const raw = [
+      "\x1b[90malice@corp.example.com\x1b[39m",
+      "User: \x1b[90malice\x1b[39m on \x1b[90malice-mbp.local\x1b[39m",
+      "Path: \x1b[90m/home/\x1b[1malice\x1b[39m/repo",
+      "Key: \x1b[32msk-ant-\x1b[1mapi03-secretvalue1234567890\x1b[0m",
+    ].join("\n");
+
+    const { text, redactions } = redactScreenText(raw, {
+      home: "/home/alice",
+      username: "alice",
+      hostname: "alice-mbp.local",
+    });
+
+    // SGR prefix before the email stays intact (does not corrupt `\x1b[90m` into `\x1b[`).
+    expect(text).toContain("\x1b[90muser@example.test\x1b[39m");
+    expect(text).toContain("User: \x1b[90mfixture-user\x1b[39m on \x1b[90mfixture-host\x1b[39m");
+    const plain = stripAnsiEscapes(text);
+    expect(plain).toContain("Path: /home/fixture-user/repo");
+    expect(plain).toContain("Key: <REDACTED_KEY>");
+    expect(plain).not.toContain("alice");
+    expect(plain).not.toContain("secretvalue");
+    expect(text).not.toContain("alice");
+    expect(text).not.toContain("secretvalue");
+    expect(redactions).toEqual(expect.arrayContaining(["api_key", "email", "home_dir", "hostname", "username"]));
   });
 
   it("normalizes volatile paths, timestamps, UUIDs, and versions for stable --diff comparisons", () => {

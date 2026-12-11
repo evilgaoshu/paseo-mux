@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "slash-cmd-args-ansi",
+  "description": "Slash command with free-form arguments (`/compact keep summary`): completion popup and hint row dismiss cleanly (capture-pane -e; never submitted)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.28",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-11T00:13:45.206Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "c6165a2aa5569e30ee82e7bde990129101f9b1ed41faeb73eab1424a975c2ef3"
+}

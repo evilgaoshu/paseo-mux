@@ -1,6 +1,6 @@
 # Real Agent TUI Screen Fixtures
 
-This directory holds **genuine captured terminal screens** from real local agent CLIs running inside an isolated temporary `tmux` server (`120x40`, `tmux capture-pane -p`, matching `plugin/server/tmux/client.ts`).
+This directory holds **genuine captured terminal screens** from real local agent CLIs running inside an isolated temporary `tmux` server (`120x40`, `tmux capture-pane -p` or `tmux capture-pane -e -p` for ANSI prompt-guard fixtures, matching `plugin/server/tmux/pane-io.ts`).
 
 **No screen in this directory is hand-written or fabricated.** Every `.screen.txt` file is paired with a `.meta.json` provenance record containing the exact CLI `--version`, `tmux -V`, terminal geometry, capture argv, redaction list, and SHA-256 digest.
 
@@ -18,6 +18,22 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `
 | `pi` | `1.8.0` | `idle` | `idle` | — | Isolated `--agent-dir` + `--no-session` |
 | `agy` | `1.5.27` | `trust-prompt` | `blocked` | Workspace trust (`> Yes, I trust this folder`, `No, exit`) | Fresh untrusted temp cwd (never confirmed; host config untouched) |
 | `agy` | `1.5.27` | `login-prompt` | `blocked` | Login menu (`> 1. Google OAuth`, `2. Use a Google Cloud project`) | Isolated `HOME` |
+
+## Captured ANSI Prompt-Guard Fixtures (`capture-pane -e -p`, Safe Mode — No LLM Calls)
+
+Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40` against real `agy 1.5.28` using session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` (never saved to host `settings.json`, and Enter is never sent so no LLM calls occur). Claude Code and Codex ANSI prompt-guard fixtures are intentionally left for a separate follow-up.
+
+| Agent | CLI Version | Scenario | Expected Status | `parseInputBox` / `verifyPastedInput` |
+| --- | --- | --- | --- | --- |
+| `agy` | `1.5.28` | `idle-ansi` | `idle` | `empty` (real SGR `90` Auto-mode placeholder: `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`) |
+| `agy` | `1.5.28` | `idle-empty-ansi` | `idle` | `empty` (empty composer `>` after typing and backspacing) |
+| `agy` | `1.5.28` | `draft-ansi` | `idle` | `draft` (`explain how reconnect backoff works`) / `verifyPastedInput` passes |
+| `agy` | `1.5.28` | `mention-popup-ansi` | `idle` | `completion_menu` (`mention`, `inspect @`) / `verifyPastedInput` blocks (`completion_menu`) |
+| `agy` | `1.5.28` | `slash-popup-ansi` | `idle` | `completion_menu` (`slash`, `/co`, highlighted `["/config"]`) / `verifyPastedInput` blocks ambiguous prefix |
+| `agy` | `1.5.28` | `slash-bare-ansi` | `idle` | `completion_menu` (`slash`, `/compact`, highlighted `["/compact"]`) / `verifyPastedInput` allows exact bare match |
+| `agy` | `1.5.28` | `slash-cmd-args-ansi` | `idle` | `draft` (`/compact keep summary`, popup & hint row dismissed) / `verifyPastedInput` passes |
+| `agy` | `1.5.28` | `slash-cmd-args-popup-ansi` | `idle` | `completion_menu` (`slash`, `/model gemini`, live model picker + hint row open) / `verifyPastedInput` blocks (`completion_menu`) |
+| `agy` | `1.5.28` | `bash-mode-ansi` | `idle` | `bash_mode` (`git status`, bold-blue `!` + `activated bash mode · esc to cancel`) / `verifyPastedInput` blocks (`bash_mode`) |
 
 ## Captured Fixtures (Opt-In `--include-prompts` — Live LLM Calls)
 
@@ -41,7 +57,7 @@ These states are not captured yet. Triggering them needs authenticated live LLM 
 
 - **Mid-turn `working` screens** (live streaming / Braille spinner / `esc to interrupt` footers during real model generation).
 - **Remaining tool-approval option sets** (Codex command approval with `don't ask again`, Antigravity `Requesting permission for:` / `tab Amend` dialogs, Pi inline `[y/n]` prompts).
-- **Authenticated `agy` `idle` screen** (requires an authenticated `agy` profile with an already-trusted workspace).
+- **Claude Code and Codex ANSI (`capture-pane -e`) prompt-guard fixtures** (idle/placeholder, draft, `@` popup, `/` popup, bash mode, `/cmd args` — intentionally deferred from the `agy`-only capture).
 
 To capture opt-in interactive LLM-backed screens locally when you have valid auth and explicitly want to spend tokens:
 
@@ -69,4 +85,4 @@ npm run test -- test/tui-fixtures.test.ts
 
 ## Privacy & Redaction
 
-`plugin/scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures contain no personal paths, emails, or secret patterns.
+`plugin/scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture — evaluating redactions over visible text mapped back onto raw ANSI output so tokens adjacent to or split across escape sequences are scrubbed without corrupting SGR codes. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures (both raw and ANSI-stripped) contain no personal paths, emails, or secret patterns.

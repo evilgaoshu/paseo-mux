@@ -106,6 +106,87 @@
       "expectedStatus": "blocked",
       "expectedDialog": true,
       "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "idle-ansi",
+      "screenFile": "agy/idle-ansi.screen.txt",
+      "metaFile": "agy/idle-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "idle-empty-ansi",
+      "screenFile": "agy/idle-empty-ansi.screen.txt",
+      "metaFile": "agy/idle-empty-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "draft-ansi",
+      "screenFile": "agy/draft-ansi.screen.txt",
+      "metaFile": "agy/draft-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mention-popup-ansi",
+      "screenFile": "agy/mention-popup-ansi.screen.txt",
+      "metaFile": "agy/mention-popup-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-popup-ansi",
+      "screenFile": "agy/slash-popup-ansi.screen.txt",
+      "metaFile": "agy/slash-popup-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-bare-ansi",
+      "screenFile": "agy/slash-bare-ansi.screen.txt",
+      "metaFile": "agy/slash-bare-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-ansi",
+      "screenFile": "agy/slash-cmd-args-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-popup-ansi",
+      "screenFile": "agy/slash-cmd-args-popup-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-popup-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
+    },
+    {
+      "agent": "agy",
+      "scenario": "bash-mode-ansi",
+      "screenFile": "agy/bash-mode-ansi.screen.txt",
+      "metaFile": "agy/bash-mode-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.28"
     }
   ]
 }

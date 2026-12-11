@@ -112,7 +112,11 @@ export function detectTmuxScreenStatus(
   }
 
   // 2. Working (active spinner or cancel/interrupt footer)
-  if (ESC_CANCEL_FOOTER_RE.test(bottom2)) {
+  // Antigravity also prints `esc to cancel` in idle composer modes (bash mode and open slash menus).
+  const isAgyComposerEscHint =
+    kind === "agy" &&
+    (bottom2.includes("activated bash mode") || (bottom2.includes("navigate") && bottom2.includes("tab complete")));
+  if (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint) {
     return "working";
   }
   if (bottom12Lines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
