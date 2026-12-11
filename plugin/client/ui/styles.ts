@@ -214,6 +214,33 @@ export function useStyles(theme: Theme, compact: boolean) {
         padding: SPACE.md,
         gap: SPACE.xs,
       },
+      noticeRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: SPACE.md,
+        backgroundColor: c.surface1,
+        borderColor: c.border,
+        borderWidth: 1,
+        borderRadius: RADIUS.md,
+        paddingHorizontal: SPACE.md,
+        paddingVertical: SPACE.sm,
+      },
+      noticeRowBody: {
+        flex: 1,
+        minWidth: 0,
+        gap: 2,
+      },
+      noticeRowTitle: {
+        color: c.foreground,
+        fontSize: 13,
+        fontWeight: "600" as const,
+      },
+      noticeRowText: {
+        color: c.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 16,
+      },
       checkboxRow: {
         flexDirection: "row" as const,
         alignItems: "center" as const,

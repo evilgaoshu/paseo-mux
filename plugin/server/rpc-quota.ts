@@ -1,18 +1,76 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxCompanionRpc, muxQuotaRefreshRpc, legacyQuotaRefreshRpcs, type CompanionStatus } from "../shared/rpc.js";
+import { muxCompanionRpc, muxQuotaRefreshRpc, legacyQuotaRefreshRpcs, type CompanionReloadResult, type CompanionStatus, type MuxCompanionResult } from "../shared/rpc.js";
+import { remoteHostOf } from "../shared/remote.js";
+import { PaneProcessInfoResultSchema } from "./backend/protocol.js";
+import { listPaneTargets } from "./backend/targets.js";
+import { sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, QuotaSnapshot } from "./harness/types.js";
 import type { ManagementContext } from "./rpc-context.js";
 import { errorMessage } from "./rpc-support.js";
 
-export function registerCompanionRpc(server: Pick<PluginServerContext, "handle">, { deps, hostContext }: ManagementContext): void {
-  server.handle(muxCompanionRpc, async ({ action }) => {
+const RELOAD_TIMEOUT_MS = 8_000;
+
+async function reloadCompanionTarget(
+  { deps, backend }: Pick<ManagementContext, "deps" | "backend">,
+  adapter: HarnessAdapter,
+  target: { terminalId: string; paneId: string },
+): Promise<CompanionReloadResult> {
+  if (remoteHostOf(target.terminalId) ?? remoteHostOf(target.paneId)) {
+    return { status: "skipped", reason: "Remote panes cannot be reloaded locally." };
+  }
+  if (!adapter.reloadCompanion) {
+    return { status: "skipped", reason: "This agent does not support automatic companion reload." };
+  }
+  try {
+    const { backendMode } = await deps.readSettings();
+    const active = await backend.resolve(backendMode, { recheckUnavailable: true });
+    const agents = await listPaneTargets(active.req);
+    const agent = agents.find((candidate) => candidate.terminal_id === target.terminalId)
+      ?? agents.find((candidate) => candidate.pane_id === target.paneId);
+    if (!agent) {
+      return { status: "skipped", reason: "The agent is no longer running." };
+    }
+    if (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) {
+      return { status: "skipped", reason: "Remote panes cannot be reloaded locally." };
+    }
+    if (!agent.agent || !adapter.nativeKinds.includes(agent.agent)) {
+      return { status: "skipped", reason: "The pane is no longer running a matching agent." };
+    }
+    if (agent.agent_status !== "idle" && agent.agent_status !== "done") {
+      return {
+        status: "skipped",
+        reason: agent.agent_status === "blocked" ? "Agent needs attention in its terminal." : "Agent is currently working.",
+      };
+    }
+    const rawProc = await active.req("pane.process_info", { pane_id: agent.pane_id });
+    const proc = PaneProcessInfoResultSchema.parse(rawProc).process_info;
+    const pid = proc.foreground_process_group_id;
+    if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || !adapter.isOccupant(proc)) {
+      return { status: "skipped", reason: "Could not verify the running agent process." };
+    }
+    return await adapter.reloadCompanion(
+      { terminalId: agent.terminal_id, paneId: agent.pane_id, pid, ref: sessionRefOf(agent) },
+      { request: active.req, signal: AbortSignal.timeout(RELOAD_TIMEOUT_MS) },
+    );
+  } catch (error) {
+    return { status: "failed", reason: errorMessage(error) };
+  }
+}
+
+export function registerCompanionRpc(server: Pick<PluginServerContext, "handle">, { deps, hostContext, backend }: ManagementContext): void {
+  server.handle(muxCompanionRpc, async ({ action, target }) => {
     const adapter = deps.harnesses.find((candidate) => candidate.companionStatus && candidate.installCompanion);
     if (!adapter) throw new Error("No enabled agent uses an input companion.");
     const ctx = hostContext();
-    const status = action === "status"
+    const status = action === "status" || action === "reload"
       ? await adapter.companionStatus!(ctx).catch((): CompanionStatus => ({ state: "unknown" }))
       : await adapter.installCompanion!(ctx, { replace: action === "replace" });
-    return status.path === undefined ? { state: status.state } : { state: status.state, path: status.path };
+    const base: MuxCompanionResult = status.path === undefined ? { state: status.state } : { state: status.state, path: status.path };
+    if (action === "status" || !target || status.state !== "current") {
+      return base;
+    }
+    const reload = await reloadCompanionTarget({ deps, backend }, adapter, target);
+    return { ...base, reload };
   });
 }
 

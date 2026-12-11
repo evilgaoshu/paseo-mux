@@ -624,7 +624,20 @@ export function paneCloseToast(result: {
 }
 
 export type CompanionAction = "install" | "replace";
-export interface CompanionNotice { title: string; text: string; action: CompanionAction | null; actionLabel: string | null }
+export interface CompanionNotice {
+  state?: CompanionStatus["state"];
+  path?: string;
+  title: string;
+  text: string;
+  action: CompanionAction | null;
+  actionLabel: string | null;
+}
+
+/** Shortens `/Users/<name>/…` or `/home/<name>/…` to `~/…` for compact UI hints. */
+export function compactHomePath(fullPath: string | undefined): string | null {
+  if (!fullPath) return null;
+  return fullPath.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+}
 
 /**
  * What the screen says about the Pi input companion, and the one button that fixes it. Nothing installs the companion
@@ -635,17 +648,18 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
   if (!companion || !piEnabled || companion.state === "current") return null;
   const where = companion.path ? ` at ${companion.path}` : "";
   const after = "Afterwards, run /reload in Pi agents (or restart them from ⋯).";
+  const meta = { state: companion.state, ...(companion.path ? { path: companion.path } : {}) };
   switch (companion.state) {
     case "missing":
       return hasPiAgents
-        ? { title: "Pi input companion not installed", text: `Without the Pi input companion, Pi panes fall back to degraded backend input (no terminal draft/dialog protection or live model switching) or stay read-only. Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
+        ? { ...meta, title: "Pi input companion not installed", text: `Without the Pi input companion, Pi panes fall back to degraded backend input (no terminal draft/dialog protection or live model switching) or stay read-only. Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
         : null;
     case "outdated":
-      return { title: "The Pi input companion is outdated", text: `Update replaces the file${where} with this plugin's version. ${after}`, action: "install", actionLabel: "Update companion" };
+      return { ...meta, title: "The Pi input companion is outdated", text: `Update replaces the file${where} with this plugin's version. ${after}`, action: "install", actionLabel: "Update companion" };
     case "foreign":
-      return { title: "Another file is in the companion's place", text: `A file that isn't this plugin's companion is${where}. Inspect it first: Replace overwrites it. ${after}`, action: "replace", actionLabel: "Replace file" };
+      return { ...meta, title: "Another file is in the companion's place", text: `A file that isn't this plugin's companion is${where}. Inspect it first: Replace overwrites it. ${after}`, action: "replace", actionLabel: "Replace file" };
     case "unknown":
-      return { title: "Couldn't check the Pi input companion", text: "See Troubleshooting for help.", action: null, actionLabel: null };
+      return { ...meta, title: "Couldn't check the Pi input companion", text: "See Troubleshooting for help.", action: null, actionLabel: null };
   }
 }
 

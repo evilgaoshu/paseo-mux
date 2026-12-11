@@ -609,7 +609,7 @@ it("the server always sends the companion state in the overview", async () => {
   expect(muxOverviewRpc.output.parse(await call(muxOverviewRpc, {}, list([]))).companion).toBeDefined();
 });
 
-const withCompanion = (companion: Pick<typeof piAdapter, "companionStatus" | "installCompanion">) => ({ ...piAdapter, ...companion });
+const withCompanion = (companion: Pick<typeof piAdapter, "companionStatus" | "installCompanion"> & Partial<Pick<typeof piAdapter, "reloadCompanion">>) => ({ ...piAdapter, ...companion });
 
 it("the companion RPC only reads status unless asked to install, and passes replace through", async () => {
   const calls: boolean[] = [];
@@ -635,6 +635,76 @@ it("a failed status check reads as unknown, and a failed install surfaces its er
   });
   expect(await call(muxCompanionRpc, { action: "status" })).toEqual({ state: "unknown" });
   await expect(call(muxCompanionRpc, { action: "install" })).rejects.toThrow("Pi isn't set up yet");
+});
+
+it("mux.companion auto-reloads an idle local target pane on install/reload and skips safely when busy or remote", async () => {
+  const reloadCalls: Array<{ terminalId: string; paneId: string; pid: number }> = [];
+  const installCalls: boolean[] = [];
+  const { call } = setup({
+    harnesses: [withCompanion({
+      companionStatus: async () => ({ state: "current", path: "/p/ext/paseo-mux-pi-input.ts" }),
+      installCompanion: async (_ctx, { replace }) => {
+        installCalls.push(replace);
+        return { state: "current", path: "/p/ext/paseo-mux-pi-input.ts" };
+      },
+      reloadCompanion: async (target) => {
+        reloadCalls.push({ terminalId: target.terminalId, paneId: target.paneId, pid: target.pid });
+        return { status: "reloaded" };
+      },
+    })],
+  });
+
+  // Idle local target -> installs AND reloads.
+  fake.reply("agent.list", {
+    type: "agent_list",
+    agents: [{ ...agent("p1", "tab-1", "pi", null), agent_status: "idle" }],
+  });
+  fake.reply("pane.process_info", {
+    type: "pane_process_info",
+    process_info: {
+      pane_id: "p1",
+      tty: "/dev/ttys001",
+      shell_pid: 100,
+      foreground_process_group_id: 4242,
+      foreground_processes: [{ pid: 4242, name: "pi" }],
+    },
+  });
+  expect(await call(muxCompanionRpc, { action: "install", target: { terminalId: "t-p1", paneId: "p1" } })).toEqual({
+    state: "current",
+    path: "/p/ext/paseo-mux-pi-input.ts",
+    reload: { status: "reloaded" },
+  });
+  expect(installCalls).toEqual([false]);
+  expect(reloadCalls).toEqual([{ terminalId: "t-p1", paneId: "p1", pid: 4242 }]);
+
+  // Explicit reload action does not call installCompanion again.
+  expect(await call(muxCompanionRpc, { action: "reload", target: { terminalId: "t-p1", paneId: "p1" } })).toEqual({
+    state: "current",
+    path: "/p/ext/paseo-mux-pi-input.ts",
+    reload: { status: "reloaded" },
+  });
+  expect(installCalls).toEqual([false]);
+  expect(reloadCalls).toHaveLength(2);
+
+  // Working pane -> install still succeeds, reload skipped cleanly without calling reloadCompanion.
+  fake.reply("agent.list", {
+    type: "agent_list",
+    agents: [{ ...agent("p1", "tab-1", "pi", null), agent_status: "working" }],
+  });
+  expect(await call(muxCompanionRpc, { action: "install", target: { terminalId: "t-p1", paneId: "p1" } })).toEqual({
+    state: "current",
+    path: "/p/ext/paseo-mux-pi-input.ts",
+    reload: { status: "skipped", reason: "Agent is currently working." },
+  });
+  expect(reloadCalls).toHaveLength(2);
+
+  // Remote pane -> skipped before hitting backend.
+  expect(await call(muxCompanionRpc, { action: "reload", target: { terminalId: "hc:box/t1", paneId: "hc:box/t1" } })).toEqual({
+    state: "current",
+    path: "/p/ext/paseo-mux-pi-input.ts",
+    reload: { status: "skipped", reason: "Remote panes cannot be reloaded locally." },
+  });
+  expect(reloadCalls).toHaveLength(2);
 });
 
 describe("mux.pane.close", () => {

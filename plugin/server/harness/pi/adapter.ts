@@ -21,7 +21,7 @@ import type {
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
-import { abortPi, configurePi, inspectPiInput, piInputReachable, readPiConfig, steerPiInput, submitPiInput } from "./input.js";
+import { abortPi, configurePi, inspectPiInput, piInputReachable, probePiCompanion, readPiConfig, steerPiInput, submitPiInput, type PiCompanionProbe } from "./input.js";
 import {
   MAX_PI_HEADER_BYTES,
   MAX_PI_TRANSCRIPT_BYTES,
@@ -732,6 +732,95 @@ async function checkFallbackScreenDraft(
   }
 }
 
+const PI_RELOAD_POLL_MS = 150;
+const PI_RELOAD_TIMEOUT_MS = 4000;
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function reloadPiCompanion(
+  target: { terminalId: string; paneId: string; pid: number; ref: AgentSessionRef | null },
+  ctx: { request: BackendRequestFn; signal: AbortSignal },
+  opts?: {
+    probe?: (pid: number, ref: AgentSessionRef | null, signal?: AbortSignal) => Promise<PiCompanionProbe>;
+    pollMs?: number;
+    timeoutMs?: number;
+  },
+): Promise<{ status: "reloaded" | "skipped" | "failed"; reason?: string }> {
+  if (isRemotePane(target)) {
+    return { status: "skipped", reason: "Remote panes cannot be reloaded locally." };
+  }
+  if (!isBackendFallbackPane(target.paneId)) {
+    return { status: "skipped", reason: "This terminal backend cannot deliver /reload." };
+  }
+  const probeFn = opts?.probe ?? probePiCompanion;
+  const initial = await probeFn(target.pid, target.ref, ctx.signal);
+  if (initial.reachable) {
+    if (initial.current) return { status: "reloaded" };
+    if (initial.hasDraft === true) return { status: "skipped", reason: "Pi has an unsent draft in its terminal." };
+    if (initial.dialogActive === true) return { status: "skipped", reason: "Pi is showing a dialog in its terminal." };
+    if (initial.idle === false || initial.hasPendingMessages === true) return { status: "skipped", reason: "Pi is busy." };
+  } else {
+    const draftCheck = await checkFallbackScreenDraft(ctx.request, target.paneId, ctx.signal);
+    if (draftCheck === "draft") {
+      return { status: "skipped", reason: "Pi has an unsent draft in its terminal." };
+    }
+  }
+
+  const expectation = {
+    terminalId: target.terminalId,
+    sessionRef: null,
+    accepts: (kind: string | null | undefined) => kind === "pi",
+  };
+  let delivery: PromptDelivery;
+  try {
+    delivery = classifyPromptDelivery(
+      await ctx.request(
+        "agent.prompt",
+        {
+          target: target.paneId,
+          text: "/reload",
+          ...(target.paneId.startsWith("tmux:") ? { expected_pid: target.pid } : {}),
+        },
+        { signal: ctx.signal },
+      ),
+      undefined,
+      expectation,
+    );
+  } catch (error) {
+    delivery = classifyPromptDelivery(undefined, error, expectation);
+  }
+  if (delivery.type === "rejected") {
+    return { status: "skipped", reason: delivery.message };
+  }
+  if (delivery.type === "written_not_submitted") {
+    return { status: "failed", reason: delivery.message };
+  }
+
+  const pollMs = opts?.pollMs ?? PI_RELOAD_POLL_MS;
+  const deadline = Date.now() + (opts?.timeoutMs ?? PI_RELOAD_TIMEOUT_MS);
+  while (!ctx.signal.aborted) {
+    const live = await probeFn(target.pid, target.ref, ctx.signal);
+    if (live.current) return { status: "reloaded" };
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleepWithSignal(Math.min(pollMs, remaining), ctx.signal);
+  }
+  return { status: "failed", reason: "Sent /reload, but the companion did not connect yet." };
+}
+
 function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
   if (!ref) throw new Error("Pi requires a native session ref.");
   return ref;
@@ -1021,6 +1110,7 @@ export const piAdapter: PiAdapter = {
   inputCompanionStatus: () => piCompanionDiagnostic(),
   companionStatus: (ctx) => piCompanionInstallStatus(ctx?.env, ctx?.home),
   installCompanion: (ctx, { replace }) => installPiCompanion({ replace, env: ctx?.env, home: ctx?.home }),
+  reloadCompanion: (target, ctx) => reloadPiCompanion(target, ctx),
   // Stop goes through `interrupt`; companion uses Pi's abort(), degraded backend fallback sends Esc.
   interruptKeys: [],
   promptWhileWorking: "reject",
