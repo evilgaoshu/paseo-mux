@@ -4,6 +4,7 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import * as reactQuery from "@tanstack/react-query";
 import { muxChatReadyRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
+import { cancelPendingTerminalFocus } from "../terminal-focus.js";
 import {
   errorMessage,
   localTerminalIdOnRemote,
@@ -144,6 +145,7 @@ export function useOpenAgentInFlight(terminalId: string): boolean {
 
 /** Opens a chat on another host; says so in a toast (and returns false) when the host shell declines the switch. */
 function openRemoteAgentSafely(navigation: Navigation, agentId: string, serverId: string, toast: Toast): boolean {
+  cancelPendingTerminalFocus();
   try {
     navigation?.openAgent({ agentId, serverId });
     return true;
@@ -218,6 +220,7 @@ export function useOpenAgent(
       }
       markPaneSeen({ terminalId: agent.terminalId });
       onChanged();
+      cancelPendingTerminalFocus();
       navigation?.openAgent({ agentId });
     },
     // Options-level, so it still shows if the row or sheet that started the attach unmounted meanwhile.
@@ -239,6 +242,7 @@ export function useOpenAgent(
           }
           if (agent.paseoAgentId) {
             markPaneSeen({ terminalId: agent.terminalId });
+            cancelPendingTerminalFocus();
             navigation?.openAgent({ agentId: agent.paseoAgentId });
           }
           return;
@@ -263,6 +267,7 @@ export function useOpenAgent(
       }
       if (agent.paseoAgentId) {
         markPaneSeen({ terminalId: agent.terminalId });
+        cancelPendingTerminalFocus();
         navigation?.openAgent({ agentId: agent.paseoAgentId });
       } else if (!inFlight() && remoteHostOf(agent.terminalId) === null) {
         mutate({ agent, label });
