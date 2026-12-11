@@ -1,0 +1,983 @@
+/**
+ * End-to-end Agent Lifecycle gate (Issue #180 Stage 1.3 / #143 section 3 remaining items):
+ * Runs a deterministic zero-token fake Claude process (`test/support/fake-claude.mjs`) inside real
+ * tmux panes (and real herdr-core panes when `herdr-core` is available) driven through a real,
+ * isolated `paseo daemon` and `@getpaseo/client`.
+ *
+ * Covers:
+ * 1. Bind existing pane via `createAgent` (`muxBind`) + `sendMessage` -> pane receives input and completes a turn.
+ * 2. Idempotency: resending with the same `clientMessageId` (`messageId`) does NOT write twice to the pane (#79).
+ * 3. Steer queue during active turn: sending a 2nd message while turn 1 is in progress exposes queued state via
+ *    `mux.steers.get` + `mux.steers.subscribe` without presenting it as already committed prematurely, then empties
+ *    and correlates cleanly once turn 1 completes (#174).
+ * 4. `/clear` and `/new` in-place reset: `terminalId` stays identical and NO extra pane is spawned (#164).
+ * 5. `finished-unseen` marker appears after turn completes -> cleared after `mux.pane.seen` (#80 / #130).
+ * 6. Freeze guard: after foreground process is replaced (new PID/session in the same pane), agent enters freeze
+ *    (read-only) state and refuses writes with zero bytes reaching the replacement process (#22 / #78).
+ * 7. Plugin reload (`reloadPlugin`): binding recovers and subsequent messages complete cleanly.
+ *
+ * Strict isolation: never touches `~/.paseo`, user's daily tmux server, user's herdr-core socket, or user agent
+ * config dirs. Copies `plugin/` without `node_modules/` into `/tmp/pmx-lc-*` before installing.
+ * Zero LLM token usage.
+ */
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, openSync } from "node:fs";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { createHostClient } from "@getpaseo/client/node";
+import type { PluginRpcContract } from "@getpaseo/plugin";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { ZodType, z } from "zod";
+import { resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
+import {
+  muxOverviewRpc,
+  muxPaneSeenRpc,
+  muxWorkspaceCreateRpc,
+  type OverviewAgent,
+} from "../shared/rpc.js";
+
+const execFileAsync = promisify(execFile);
+
+type DaemonClient = ReturnType<typeof createHostClient>;
+
+const PLUGIN_ID = "paseo-mux";
+const SETTINGS_ID = "mux-connection";
+const HC_BIN = "herdr-core";
+const HC_SESSION = "s";
+const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const FAKE_CLAUDE_SRC = join(PLUGIN_DIR, "test", "support", "fake-claude.cjs");
+
+function hasBinary(bin: string, args: string[]): boolean {
+  const res = spawnSync(bin, args, { stdio: "ignore", timeout: 10_000 });
+  return res.error === undefined && res.status === 0;
+}
+
+const hasPaseo = hasBinary("paseo", ["--version"]);
+const hasTmux = hasBinary("tmux", ["-V"]);
+const hasHerdrCore = hasBinary(HC_BIN, ["--version"]);
+const required = process.env.PASEO_MUX_E2E_REQUIRED === "1";
+const tmuxRunnable = hasPaseo && hasTmux;
+const herdrRunnable = hasPaseo && hasHerdrCore;
+
+if (!tmuxRunnable && required) {
+  throw new Error(`PASEO_MUX_E2E_REQUIRED=1 but ${hasPaseo ? "" : "paseo "}${hasTmux ? "" : "tmux "}is missing from PATH`);
+}
+if (!herdrRunnable && required) {
+  throw new Error(`PASEO_MUX_E2E_REQUIRED=1 but ${hasPaseo ? "" : "paseo "}${hasHerdrCore ? "" : "herdr-core "}is missing from PATH`);
+}
+
+/** Env prefixes and names that could point the daemon or plugin at the user's real state; all are dropped. */
+const LEAKY_ENV_PREFIXES = ["PASEO_", "HC_", "HERDR_", "REX_", "TMUX", "FAKE_CLAUDE_"];
+const LEAKY_ENV_NAMES = [
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "PI_CODING_AGENT_DIR",
+  "ANTIGRAVITY_CLI_CONFIG_DIR",
+  "ANTIGRAVITY_AGENTAPI_EXE",
+  "AGY_DATA_DIR",
+];
+
+interface FakeClaudeEvent {
+  ts: string;
+  pid: number;
+  sessionId: string;
+  event: string;
+  text?: string;
+  whileWorking?: boolean;
+  command?: string;
+  oldSessionId?: string | null;
+  newSessionId?: string;
+  reason?: string;
+}
+
+function sandboxEnv(
+  root: string,
+  paseoHome: string,
+  socket: string,
+  eventLogPath: string,
+  gateDir: string,
+  hcSocketPath: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (LEAKY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) || LEAKY_ENV_NAMES.includes(key)) continue;
+    if (key === "VITEST" || key.startsWith("VITEST_") || key === "NODE_ENV") continue;
+    env[key] = value;
+  }
+  return {
+    ...env,
+    SHELL: "/bin/sh",
+    PASEO_HOME: paseoHome,
+    PASEO_LISTEN: socket,
+    PASEO_RELAY_ENABLED: "false",
+    HOME: join(root, "h"),
+    XDG_RUNTIME_DIR: join(root, "r"),
+    XDG_STATE_HOME: join(root, "s"),
+    XDG_CONFIG_HOME: join(root, "c"),
+    XDG_DATA_HOME: join(root, "d"),
+    XDG_CACHE_HOME: join(root, "k"),
+    TMUX_TMPDIR: root,
+    HC_SESSION,
+    HC_SOCKET: hcSocketPath,
+    FAKE_CLAUDE_EVENT_LOG: eventLogPath,
+    FAKE_CLAUDE_GATE_DIR: gateDir,
+    FAKE_CLAUDE_TURN_MS: "250",
+    FAKE_CLAUDE_STEER_DRAIN_MS: "600",
+  };
+}
+
+async function waitFor<T>(
+  label: string,
+  probe: () => Promise<T | undefined> | T | undefined,
+  timeoutMs = 30_000,
+  intervalMs = 150,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const value = await probe();
+      if (value !== undefined) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out waiting for ${label}${lastError ? `: ${String(lastError)}` : ""}`);
+}
+
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readEvents(eventLogPath: string): Promise<FakeClaudeEvent[]> {
+  if (!existsSync(eventLogPath)) return [];
+  const raw = await readFile(eventLogPath, "utf8").catch(() => "");
+  const out: FakeClaudeEvent[] = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed) as FakeClaudeEvent);
+    } catch {
+      // Ignore partial line during concurrent append.
+    }
+  }
+  return out;
+}
+
+function findOverviewAgent(
+  overview: z.output<typeof muxOverviewRpc.output>,
+  terminalId: string,
+): OverviewAgent | undefined {
+  for (const ws of overview.workspaces) {
+    for (const tab of ws.tabs) {
+      for (const agent of tab.agents) {
+        if (agent.terminalId === terminalId) return agent;
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractTimelineTexts(payload: unknown): Array<{ type: string; text: string }> {
+  const entries = (payload as { entries?: Array<{ item?: { type?: string; text?: string } }> })?.entries ?? [];
+  const items: Array<{ type: string; text: string }> = [];
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (item && typeof item.type === "string" && typeof item.text === "string") {
+      items.push({ type: item.type, text: item.text });
+    }
+  }
+  return items;
+}
+
+function extractProviderOptions(snapshot: unknown): Record<string, unknown> | undefined {
+  const rec = snapshot as {
+    agent?: { options?: Record<string, unknown>; config?: { providerOptions?: Record<string, unknown> } };
+    options?: Record<string, unknown>;
+    config?: { providerOptions?: Record<string, unknown> };
+  } | null;
+  return rec?.agent?.options ?? rec?.options ?? rec?.agent?.config?.providerOptions ?? rec?.config?.providerOptions;
+}
+
+function extractMuxMetadataOutcome(snapshot: unknown): string | undefined {
+  const rec = snapshot as {
+    agent?: { metadata?: { mux?: { outcome?: string } } };
+    metadata?: { mux?: { outcome?: string } };
+  } | null;
+  return rec?.agent?.metadata?.mux?.outcome ?? rec?.metadata?.mux?.outcome;
+}
+
+function extractAgentStatus(snapshot: unknown): string | undefined {
+  const rec = snapshot as { agent?: { status?: string }; status?: string } | null;
+  return rec?.agent?.status ?? rec?.status;
+}
+
+function extractAgentNotices(snapshot: unknown): Array<{ id?: string; title?: string; description?: string }> {
+  const rec = snapshot as {
+    agent?: { runtimeInfo?: { extra?: unknown }; notices?: Array<{ id?: string; title?: string; description?: string }> };
+    notices?: Array<{ id?: string; title?: string; description?: string }>;
+  } | null;
+  return rec?.agent?.notices ?? rec?.notices ?? [];
+}
+
+interface BackendDriver {
+  readonly backend: "tmux" | "herdr-core";
+  readonly suiteName: string;
+  readonly runnable: boolean;
+  startBackend?(ctx: SandboxContext): Promise<void>;
+  stopBackend?(ctx: SandboxContext): Promise<void>;
+  launchFakeClaudeInPane(ctx: SandboxContext, terminalId: string): Promise<void>;
+  countBackendPanes(ctx: SandboxContext): Promise<number>;
+}
+
+interface SandboxContext {
+  root: string;
+  paseoHome: string;
+  socket: string;
+  workDir: string;
+  binDir: string;
+  eventLogPath: string;
+  gateDir: string;
+  daemonLog: string;
+  env: NodeJS.ProcessEnv;
+  hcServerEnv: NodeJS.ProcessEnv;
+  hcSocketPath: string;
+  daemon: ChildProcess | undefined;
+  client: DaemonClient;
+  trackedHcPids: Set<number>;
+  invoke: (method: string, input: unknown) => Promise<unknown>;
+  call: <I extends ZodType, O extends ZodType>(contract: PluginRpcContract<I, O>, input: z.input<I>) => Promise<z.output<O>>;
+  tmux: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  hc: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  recordHcServerPids: () => Promise<void>;
+}
+
+function registerBackendLifecycleSuite(driver: BackendDriver): void {
+  describe.skipIf(!driver.runnable)(driver.suiteName, () => {
+    let ctx: SandboxContext;
+    let terminalId = "";
+    let agentId = "";
+    let activePid = 0;
+    let clearedAgentId = "";
+    let newAgentId = "";
+
+    beforeAll(async () => {
+      // Short path under `/tmp` keeps macOS Unix socket paths (paseo, tmux, herdr-core holder) under 104 bytes.
+      const root = await realpath(await mkdtemp(`/tmp/pmx-lc-${driver.backend === "tmux" ? "t" : "h"}-`));
+      const paseoHome = join(root, "paseo");
+      const socket = join(root, "d.sock");
+      const workDir = join(root, "w");
+      const binDir = join(root, "bin");
+      const eventLogPath = join(root, "events.jsonl");
+      const gateDir = join(root, "gates");
+      const daemonLog = join(root, "daemon.out");
+
+      for (const dir of [
+        paseoHome,
+        workDir,
+        binDir,
+        gateDir,
+        join(root, "h"),
+        join(root, "r"),
+        join(root, "s"),
+        join(root, "c", "herdr-core"),
+        join(root, "d"),
+        join(root, "k"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+
+      // Deterministic fake `claude` binary on sandbox PATH: `#!<binDir>/node` so `isClaudeProcess`
+      // stably detects `argv[0]=node`, `argv[1]=.../bin/claude` on both macOS and Linux CI.
+      const nodeLink = join(binDir, "node");
+      await symlink(process.execPath, nodeLink);
+      const fakeSource = await readFile(FAKE_CLAUDE_SRC, "utf8");
+      const claudeBin = join(binDir, "claude");
+      await writeFile(claudeBin, `#!${nodeLink}\n${fakeSource}`, "utf8");
+      await chmod(claudeBin, 0o755);
+
+      await writeFile(
+        join(root, "c", "herdr-core", "config.toml"),
+        'notes = false\nshell = ["/bin/sh"]\n',
+        "utf8",
+      );
+
+      await writeFile(
+        join(paseoHome, "config.json"),
+        `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
+      );
+
+      const hcBaseEnv: NodeJS.ProcessEnv = {
+        HOME: join(root, "h"),
+        XDG_RUNTIME_DIR: join(root, "r"),
+        XDG_STATE_HOME: join(root, "s"),
+        XDG_CONFIG_HOME: join(root, "c"),
+        XDG_DATA_HOME: join(root, "d"),
+        XDG_CACHE_HOME: join(root, "k"),
+        HC_SESSION,
+      };
+      const hcSocketPath = resolveHerdrCoreSocketPath({
+        home: join(root, "h"),
+        env: hcBaseEnv,
+        session: HC_SESSION,
+      });
+
+      const env = sandboxEnv(root, paseoHome, socket, eventLogPath, gateDir, hcSocketPath);
+      const hcServerEnv: NodeJS.ProcessEnv = { ...env };
+      delete hcServerEnv.HC_SOCKET;
+
+      const trackedHcPids = new Set<number>();
+      const tmux = (args: string[]) => execFileAsync("tmux", args, { env, timeout: 10_000 });
+      const hc = (args: string[]) => execFileAsync(HC_BIN, args, { env: hcServerEnv, timeout: 10_000 });
+      const recordHcServerPids = async () => {
+        try {
+          const { stdout } = await hc(["server", "status", "--json"]);
+          const parsed = JSON.parse(stdout) as { pid?: number; holders?: Array<{ pid?: number }> };
+          if (typeof parsed.pid === "number" && parsed.pid > 0) trackedHcPids.add(parsed.pid);
+          for (const h of parsed.holders ?? []) {
+            if (typeof h?.pid === "number" && h.pid > 0) trackedHcPids.add(h.pid);
+          }
+        } catch {
+          // Server not running.
+        }
+      };
+
+      const tempCtx: SandboxContext = {
+        root,
+        paseoHome,
+        socket,
+        workDir,
+        binDir,
+        eventLogPath,
+        gateDir,
+        daemonLog,
+        env,
+        hcServerEnv,
+        hcSocketPath,
+        daemon: undefined,
+        client: undefined as unknown as DaemonClient,
+        trackedHcPids,
+        invoke: () => Promise.reject(new Error("client not initialized")),
+        call: () => Promise.reject(new Error("client not initialized")),
+        tmux,
+        hc,
+        recordHcServerPids,
+      };
+      ctx = tempCtx;
+
+      if (driver.startBackend) {
+        await driver.startBackend(ctx);
+      }
+
+      const out = openSync(daemonLog, "a");
+      const daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], {
+        env,
+        cwd: root,
+        stdio: ["ignore", out, out],
+        detached: true,
+      });
+      closeSync(out);
+      ctx.daemon = daemon;
+
+      let exited: string | null = null;
+      daemon.once("exit", (code, signal) => {
+        exited = `code=${code} signal=${signal}`;
+      });
+      await waitFor(
+        "daemon socket",
+        () => {
+          if (exited) throw new Error(`paseo daemon exited early (${exited})`);
+          return existsSync(socket) ? true : undefined;
+        },
+        60_000,
+      ).catch(async (error) => {
+        throw new Error(`${(error as Error).message}\n${await readFile(daemonLog, "utf8").catch(() => "")}`);
+      });
+
+      const client = createHostClient(`unix://${socket}`, {
+        clientId: `paseo-mux-lc-${driver.backend}`,
+        clientType: "cli",
+      });
+      await waitFor("daemon connection", async () => {
+        await client.connect();
+        return true;
+      });
+      ctx.client = client;
+      ctx.invoke = (method, input) => client.invokePluginRpc(PLUGIN_ID, method, input);
+      ctx.call = async <I extends ZodType, O extends ZodType>(
+        contract: PluginRpcContract<I, O>,
+        input: z.input<I>,
+      ): Promise<z.output<O>> =>
+        contract.output.parse(await ctx.invoke(contract.name, contract.input.parse(input))) as z.output<O>;
+
+      // Stage plugin directory without node_modules (mirrors real `git:` installation).
+      const staged = join(root, "plugin-src");
+      await cp(PLUGIN_DIR, staged, { recursive: true, filter: (src) => basename(src) !== "node_modules" });
+      const installed = await client.installDirectoryPlugin(staged);
+      expect(installed).toMatchObject({ id: PLUGIN_ID, enabled: true, status: "running" });
+      expect(installed.error ?? null).toBeNull();
+
+      // Pin target backend via plugin settings BEFORE probing providers so unused backends (e.g. Rex) are never touched.
+      const read = (await ctx.invoke(`settings.${SETTINGS_ID}.read`, {})) as {
+        revision: string;
+        values: Record<string, unknown>;
+      };
+      const saved = (await ctx.invoke(`settings.${SETTINGS_ID}.write`, {
+        revision: read.revision,
+        values: {
+          ...read.values,
+          backendMode: driver.backend,
+          rexBin: join(root, "no-rex"),
+          ...(driver.backend === "herdr-core" ? { herdrCoreSocketPath: hcSocketPath } : {}),
+        },
+      })) as { status: string };
+      expect(saved.status).toBe("saved");
+
+      // Wait for mux-claude provider registration.
+      await waitFor("mux-claude provider", async () => {
+        const snapshot = await client.getProvidersSnapshot();
+        return snapshot.entries.some((entry) => String(entry.provider) === "mux-claude") ? true : undefined;
+      });
+    }, 120_000);
+
+    afterAll(async () => {
+      if (!ctx) return;
+      const problems: string[] = [];
+
+      // Collect any fake-claude PIDs launched during this suite before removing files.
+      const fakePids = new Set((await readEvents(ctx.eventLogPath)).map((e) => e.pid).filter((p) => p > 0));
+
+      await ctx.client?.close().catch(() => {});
+
+      const pgid = ctx.daemon?.pid;
+      if (pgid && groupAlive(pgid)) {
+        process.kill(-pgid, "SIGTERM");
+        const deadline = Date.now() + 15_000;
+        while (groupAlive(pgid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+        if (groupAlive(pgid)) {
+          problems.push("paseo daemon ignored SIGTERM for 15s");
+          process.kill(-pgid, "SIGKILL");
+          await new Promise((r) => setTimeout(r, 500));
+          if (groupAlive(pgid)) problems.push("paseo daemon process group survived SIGKILL");
+        }
+      }
+
+      if (driver.stopBackend) {
+        await driver.stopBackend(ctx).catch((err) => {
+          problems.push(`stopBackend failed: ${String(err)}`);
+        });
+      }
+      await ctx.tmux(["kill-server"]).catch(() => {});
+
+      // Verify no fake-claude processes lingered after backend shutdown.
+      const fakeDeadline = Date.now() + 3_000;
+      while ([...fakePids].some(pidAlive) && Date.now() < fakeDeadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const survivors = [...fakePids].filter(pidAlive);
+      for (const pid of survivors) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      if (survivors.length > 0) {
+        problems.push(`fake-claude processes survived teardown: ${survivors.join(", ")}`);
+      }
+
+      // Verify any tracked herdr-core processes exited cleanly.
+      const hcSurvivors = [...ctx.trackedHcPids].filter(pidAlive);
+      for (const pid of hcSurvivors) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      if (hcSurvivors.length > 0) {
+        problems.push(`herdr-core processes survived teardown: ${hcSurvivors.join(", ")}`);
+      }
+
+      if (ctx.root) {
+        await rm(ctx.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        if (existsSync(ctx.root)) problems.push(`sandbox ${ctx.root} was not removed`);
+      }
+
+      if (problems.length > 0) {
+        throw new Error(problems.join("; "));
+      }
+    }, 60_000);
+
+    it("1. starts deterministic fake-claude, binds via createAgent(muxBind), and completes a sendMessage turn", async () => {
+      const ws = await ctx.call(muxWorkspaceCreateRpc, {
+        cwd: ctx.workDir,
+        label: `lc-${driver.backend}`,
+        backend: driver.backend,
+      });
+      expect(ws.terminalId).toBeTruthy();
+      terminalId = ws.terminalId!;
+
+      await driver.launchFakeClaudeInPane(ctx, terminalId);
+
+      // Wait until the plugin detects the fake-claude process as a ready `claude` agent.
+      const detected = await waitFor(
+        `${driver.backend} claude agent detection`,
+        async () => {
+          const overview = await ctx.call(muxOverviewRpc, {});
+          const row = findOverviewAgent(overview, terminalId);
+          return row && row.kind === "claude" && row.provider === "mux-claude" && !row.plain && (row.status === "idle" || row.status === "done")
+            ? row
+            : undefined;
+        },
+        20_000,
+      );
+      expect(detected.kind).toBe("claude");
+      expect(detected.provider).toBe("mux-claude");
+
+      const initEvent = await waitFor("fake-claude startup event", async () => {
+        const events = await readEvents(ctx.eventLogPath);
+        return events.find((e) => e.event === "session_init" && e.reason === "startup");
+      });
+      activePid = initEvent.pid;
+      expect(activePid).toBeGreaterThan(0);
+
+      // Bind via createAgent with muxBind.
+      const created = await ctx.client.createAgent({
+        provider: "mux-claude",
+        cwd: ctx.workDir,
+        providerOptions: {
+          [MUX_BIND_OPTION]: { terminalId, paneId: terminalId },
+        },
+      });
+      agentId = created.id;
+      expect(agentId).toBeTruthy();
+
+      // Overview reflects the bound Paseo chat.
+      const linked = await waitFor("overview bound chat", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, terminalId);
+        return row?.paseoAgentId === agentId ? row : undefined;
+      });
+      expect(linked.paseoAgentId).toBe(agentId);
+
+      // Send turn 1 and verify pane receives input and completes the turn.
+      await ctx.client.sendMessage(agentId, "hello-turn-1", { messageId: "lc-turn-1" });
+
+      await waitFor("turn 1 completion in timeline", async () => {
+        const tl = await ctx.client.fetchAgentTimeline(agentId);
+        const texts = extractTimelineTexts(tl);
+        const hasAssistant = texts.some((t) => t.text.includes("echo: hello-turn-1"));
+        if (!hasAssistant) return undefined;
+        const snap = await ctx.client.fetchAgent(agentId);
+        return extractAgentStatus(snap) === "idle" ? true : undefined;
+      });
+
+      const events = await readEvents(ctx.eventLogPath);
+      const turn1Writes = events.filter((e) => e.event === "prompt_received" && e.text === "hello-turn-1");
+      expect(turn1Writes).toHaveLength(1);
+    }, 60_000);
+
+    it("2. enforces clientMessageId idempotency so resending does not write twice to the pane (#79)", async () => {
+      // Case 2a: resend already-completed messageId.
+      await ctx.client.sendMessage(agentId, "hello-turn-1", { messageId: "lc-turn-1" }).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 400));
+
+      const afterReplay = (await readEvents(ctx.eventLogPath)).filter(
+        (e) => e.event === "prompt_received" && e.text === "hello-turn-1",
+      );
+      expect(afterReplay).toHaveLength(1);
+
+      // Case 2b: in-flight duplicate with identical clientMessageId while turn is actively running.
+      const idemGate = `idem-${driver.backend}`;
+      const idemText = `HOLD:${idemGate} idem-payload`;
+      const p1 = ctx.client.sendMessage(agentId, idemText, { messageId: "lc-idem-inflight" });
+      await waitFor("idem gate started", () => (existsSync(join(ctx.gateDir, `${idemGate}.started`)) ? true : undefined));
+
+      // Duplicate send with the exact same messageId while turn is in flight.
+      const p2 = ctx.client
+        .sendMessage(agentId, idemText, { messageId: "lc-idem-inflight" })
+        .catch(() => undefined);
+
+      await Promise.all([p1, p2]);
+      await new Promise((r) => setTimeout(r, 300));
+      await writeFile(join(ctx.gateDir, `${idemGate}.release`), "go\n", "utf8");
+
+      await waitFor("idem turn completion", async () => {
+        const tl = await ctx.client.fetchAgentTimeline(agentId);
+        const hasAssistant = extractTimelineTexts(tl).some((t) => t.text.includes(`echo: ${idemText}`));
+        if (!hasAssistant) return undefined;
+        const snap = await ctx.client.fetchAgent(agentId);
+        return extractAgentStatus(snap) === "idle" ? true : undefined;
+      });
+
+      const inflightWrites = (await readEvents(ctx.eventLogPath)).filter(
+        (e) => e.event === "prompt_received" && e.text === idemText,
+      );
+      expect(inflightWrites).toHaveLength(1);
+    }, 60_000);
+
+    it("3. exposes queued steer state during active turn (mux.steers.get + subscribe) and clears on completion (#174)", async () => {
+      const steerGate = `steer-${driver.backend}`;
+      const primaryText = `HOLD:${steerGate} primary-active-turn`;
+      const steerText = "queued-steer-follow-up";
+      const steerMsgId = `lc-steer-${driver.backend}`;
+
+      // Subscribe to live steer updates before starting the turn.
+      const observedSubSnapshots: PendingSteersSnapshot[] = [];
+      const sub = ctx.client.observePluginRpc(PLUGIN_ID, "mux.steers.subscribe", { agentId });
+      const stopListening = sub.subscribe({
+        snapshot() {},
+        update(message) {
+          const payload = (message as { payload?: { data?: unknown; event?: unknown; value?: unknown } })?.payload;
+          const raw = payload?.data ?? payload?.event ?? payload?.value;
+          const parsed = pendingSteersSnapshotSchema.safeParse(raw);
+          if (parsed.success) observedSubSnapshots.push(parsed.data);
+        },
+      });
+      await sub.ready;
+
+      try {
+        // Start held turn 1.
+        await ctx.client.sendMessage(agentId, primaryText, { messageId: `lc-primary-${driver.backend}` });
+        await waitFor("primary held turn started", () =>
+          existsSync(join(ctx.gateDir, `${steerGate}.started`)) ? true : undefined,
+        );
+        await waitFor("agent running status", async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractAgentStatus(snap) === "running" ? true : undefined;
+        });
+
+        // Queue 2nd message mid-turn via steer delivery.
+        await ctx.client.sendMessage(agentId, steerText, {
+          messageId: steerMsgId,
+          activeTurnBehavior: "steer",
+        });
+
+        // Assert queued state is immediately visible via `mux.steers.get`.
+        const queued = await waitFor("pending steer visible via mux.steers.get", async () => {
+          const snap = await ctx.call(muxPendingSteersRpc, { agentId });
+          return snap.items.some((item) => item.text === steerText) ? snap : undefined;
+        });
+        expect(queued.agentId).toBe(agentId);
+        expect(queued.harness).toBe("claude");
+        expect(queued.items).toHaveLength(1);
+        expect(queued.items[0]!.text).toBe(steerText);
+
+        // Subscription also observed the queued steer snapshot (if subscription pushes are wired on this daemon).
+        await waitFor("steer subscription update", () =>
+          observedSubSnapshots.some((snap) => snap.items.some((item) => item.text === steerText)) ? true : undefined,
+        );
+
+        // While turn 1 is still active, the steered message must NOT be completed/committed as an assistant reply or duplicated.
+        const midTimeline = extractTimelineTexts(await ctx.client.fetchAgentTimeline(agentId));
+        expect(midTimeline.some((t) => t.text.includes(`echo: ${steerText}`))).toBe(false);
+        // The fake-claude process received and queued the steer, and has NOT drained it into the JSONL transcript yet.
+        await waitFor("fake-claude logged steer_queued", async () => {
+          const eventsMid = await readEvents(ctx.eventLogPath);
+          return eventsMid.some((e) => e.event === "steer_queued" && e.text === steerText) ? true : undefined;
+        });
+        const eventsMid = await readEvents(ctx.eventLogPath);
+        expect(eventsMid.some((e) => e.event === "steer_drained" && e.text === steerText)).toBe(false);
+
+        // Release turn 1 -> turn 1 completes, then fake-claude drains the queued steer into turn 2.
+        await writeFile(join(ctx.gateDir, `${steerGate}.release`), "go\n", "utf8");
+
+        // Wait for steer queue to empty and turn 2 to complete.
+        await waitFor("pending steer queue emptied", async () => {
+          const snap = await ctx.call(muxPendingSteersRpc, { agentId });
+          return snap.items.length === 0 ? snap : undefined;
+        });
+
+        await waitFor("steered turn completion", async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          const texts = extractTimelineTexts(tl);
+          const hasSteerReply = texts.some((t) => t.text.includes(`echo: ${steerText}`));
+          if (!hasSteerReply) return undefined;
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractAgentStatus(snap) === "idle" ? true : undefined;
+        });
+
+        // No duplicate user message bubble after correlation.
+        const finalTimeline = extractTimelineTexts(await ctx.client.fetchAgentTimeline(agentId));
+        const steerUserRows = finalTimeline.filter((t) => t.type === "user_message" && t.text === steerText);
+        expect(steerUserRows).toHaveLength(1);
+        expect(observedSubSnapshots.at(-1)?.items ?? []).toEqual([]);
+      } finally {
+        stopListening();
+        await sub.release().catch(() => {});
+      }
+    }, 60_000);
+
+    it("4. marks finishedUnseen after turn completes and clears it via mux.pane.seen (#80 / #130)", async () => {
+      // Turns completed above while no viewer held an active `viewing: true` lease -> finishedUnseen must be true.
+      const unseenRow = await waitFor("finishedUnseen=true in mux.overview", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, terminalId);
+        return row?.finishedUnseen === true ? row : undefined;
+      });
+      expect(unseenRow.finishedUnseen).toBe(true);
+
+      const seenResult = await ctx.call(muxPaneSeenRpc, { terminalId });
+      expect(seenResult.cleared).toBe(true);
+
+      const clearedOverview = await ctx.call(muxOverviewRpc, {});
+      const clearedRow = findOverviewAgent(clearedOverview, terminalId);
+      expect(clearedRow?.finishedUnseen).toBe(false);
+    }, 30_000);
+
+    it("5. resets in-place on /clear and /new: terminalId stays identical and NO extra pane is spawned (#164)", async () => {
+      const panesBefore = await driver.countBackendPanes(ctx);
+      expect(panesBefore).toBe(1);
+
+      // Read published muxOrigin from the bound agent (if exposed by daemon's agent.options),
+      // falling back to the exact `{ terminalId, paneId, agentId }` payload that Paseo's /clear & /new inherit.
+      const snapBeforeClear = await ctx.client.fetchAgent(agentId);
+      const publishedOrigin1 = extractProviderOptions(snapBeforeClear)?.[MUX_ORIGIN_OPTION] as
+        | { terminalId?: string; paneId?: string; agentId?: string }
+        | undefined;
+      const origin1 =
+        publishedOrigin1?.terminalId === terminalId && publishedOrigin1.agentId === agentId
+          ? publishedOrigin1
+          : { terminalId, paneId: terminalId, agentId };
+
+      // Step 5a: `/clear` flow (archive old chat + create replacement inheriting muxOrigin).
+      await ctx.client.archiveAgent(agentId);
+      const cleared = await ctx.client.createAgent({
+        provider: "mux-claude",
+        cwd: ctx.workDir,
+        providerOptions: { [MUX_ORIGIN_OPTION]: origin1 },
+      });
+      clearedAgentId = cleared.id;
+      expect(clearedAgentId).not.toBe(agentId);
+
+      // Must reuse the exact same terminalId and spawn ZERO extra panes!
+      expect(await driver.countBackendPanes(ctx)).toBe(panesBefore);
+      const afterClearRow = await waitFor("overview bound to clearedAgentId on same terminalId", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, terminalId);
+        return row?.paseoAgentId === clearedAgentId ? row : undefined;
+      });
+      expect(afterClearRow.terminalId).toBe(terminalId);
+
+      // Fake-claude received `/clear` in-process and rotated its native sessionId.
+      const eventsAfterClear = await readEvents(ctx.eventLogPath);
+      expect(eventsAfterClear.some((e) => e.event === "reset_completed" && e.command === "/clear")).toBe(true);
+
+      // Old timeline must not leak into cleared chat; new message works cleanly on the same pane.
+      const clearTimelineBefore = extractTimelineTexts(await ctx.client.fetchAgentTimeline(clearedAgentId));
+      expect(clearTimelineBefore.some((t) => t.text.includes("hello-turn-1"))).toBe(false);
+
+      await ctx.client.sendMessage(clearedAgentId, "after-clear-turn", { messageId: "lc-after-clear" });
+      await waitFor("after-clear turn completion", async () => {
+        const tl = await ctx.client.fetchAgentTimeline(clearedAgentId);
+        const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes("echo: after-clear-turn"));
+        if (!hasReply) return undefined;
+        const snap = await ctx.client.fetchAgent(clearedAgentId);
+        return extractAgentStatus(snap) === "idle" ? true : undefined;
+      });
+
+      // Step 5b: chained `/new` flow using clearedAgent's updated muxOrigin.
+      const snapBeforeNew = await ctx.client.fetchAgent(clearedAgentId);
+      const publishedOrigin2 = extractProviderOptions(snapBeforeNew)?.[MUX_ORIGIN_OPTION] as
+        | { terminalId?: string; paneId?: string; agentId?: string }
+        | undefined;
+      const origin2 =
+        publishedOrigin2?.terminalId === terminalId && publishedOrigin2.agentId === clearedAgentId
+          ? publishedOrigin2
+          : { terminalId, paneId: terminalId, agentId: clearedAgentId };
+
+      await ctx.client.archiveAgent(clearedAgentId);
+      const fresh = await ctx.client.createAgent({
+        provider: "mux-claude",
+        cwd: ctx.workDir,
+        providerOptions: { [MUX_ORIGIN_OPTION]: origin2 },
+      });
+      newAgentId = fresh.id;
+      expect(newAgentId).not.toBe(clearedAgentId);
+
+      // Still the exact same terminalId and STILL zero extra panes!
+      expect(await driver.countBackendPanes(ctx)).toBe(panesBefore);
+      const afterNewRow = await waitFor("overview bound to newAgentId on same terminalId", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, terminalId);
+        return row?.paseoAgentId === newAgentId ? row : undefined;
+      });
+      expect(afterNewRow.terminalId).toBe(terminalId);
+
+      await ctx.client.sendMessage(newAgentId, "after-new-turn", { messageId: "lc-after-new" });
+      await waitFor("after-new turn completion", async () => {
+        const tl = await ctx.client.fetchAgentTimeline(newAgentId);
+        const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes("echo: after-new-turn"));
+        if (!hasReply) return undefined;
+        const snap = await ctx.client.fetchAgent(newAgentId);
+        return extractAgentStatus(snap) === "idle" ? true : undefined;
+      });
+    }, 90_000);
+
+    it("6. recovers binding cleanly across plugin reload", async () => {
+      const reloaded = await ctx.client.reloadPlugin(PLUGIN_ID);
+      expect(reloaded).toMatchObject({ id: PLUGIN_ID, status: "running" });
+      expect(reloaded.error ?? null).toBeNull();
+
+      // Overview recovers the existing pane and its linked Paseo chat after reload.
+      const recovered = await waitFor("overview after reload", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, terminalId);
+        return row && row.kind === "claude" && row.paseoAgentId === newAgentId ? row : undefined;
+      });
+      expect(recovered.terminalId).toBe(terminalId);
+
+      // Sending a message after reload reopens persistence, validates occupant, and completes a turn.
+      await ctx.client.sendMessage(newAgentId, "after-reload-turn", { messageId: "lc-after-reload" });
+      await waitFor("after-reload turn completion", async () => {
+        const tl = await ctx.client.fetchAgentTimeline(newAgentId);
+        const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes("echo: after-reload-turn"));
+        if (!hasReply) return undefined;
+        const snap = await ctx.client.fetchAgent(newAgentId);
+        return extractAgentStatus(snap) === "idle" ? true : undefined;
+      });
+    }, 120_000);
+
+    it("7. freezes and refuses writes after foreground process replacement (#22 / #78)", async () => {
+      // Terminate the bound fake-claude process and launch a replacement fake-claude (new PID + session) in the same pane.
+      process.kill(activePid, "SIGTERM");
+      await waitFor("original fake-claude exit", () => (!pidAlive(activePid) ? true : undefined), 10_000);
+
+      // Give the shell a brief moment to reclaim the foreground before starting the replacement occupant.
+      await new Promise((r) => setTimeout(r, 300));
+      await driver.launchFakeClaudeInPane(ctx, terminalId);
+
+      const replacementInit = await waitFor("replacement fake-claude startup", async () => {
+        const events = await readEvents(ctx.eventLogPath);
+        return events.find((e) => e.event === "session_init" && e.pid !== activePid);
+      });
+      const replacementPid = replacementInit.pid;
+      expect(replacementPid).not.toBe(activePid);
+
+      // Wait until the backend reports the new claude process in the pane.
+      await waitFor("replacement detected in overview", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, terminalId);
+        return row && row.kind === "claude" && (row.status === "idle" || row.status === "done") ? row : undefined;
+      });
+
+      // Attempting to send on the old bound chat MUST fail/refuse and NEVER write to the replacement process.
+      const forbiddenText = "must-never-reach-replacement";
+      let sendError: unknown = null;
+      try {
+        await ctx.client.sendMessage(newAgentId, forbiddenText, { messageId: "lc-frozen-write" });
+      } catch (error) {
+        sendError = error;
+      }
+
+      // Verify sendMessage was refused and/or the mirrored mux metadata transitioned to `readonly` (frozen).
+      await waitFor("freeze readonly state or write rejection", async () => {
+        const snap = await ctx.client.fetchAgent(newAgentId);
+        const outcome = extractMuxMetadataOutcome(snap);
+        const notices = extractAgentNotices(snap);
+        const hasFreezeNotice = notices.some((n) =>
+          /replaced|changed|unavailable|read-only/i.test(`${n.title ?? ""} ${n.description ?? ""}`),
+        );
+        const lastError = (snap as { agent?: { lastError?: string } } | null)?.agent?.lastError ?? "";
+        const hasReadonlyError = /read-only|replaced|changed|unavailable/i.test(lastError);
+        return outcome === "readonly" || hasFreezeNotice || hasReadonlyError || sendError !== null
+          ? true
+          : undefined;
+      });
+      // Confirm the bound chat actually entered frozen read-only state (not just a transient send failure).
+      await waitFor("mux metadata outcome=readonly", async () => {
+        const snap = await ctx.client.fetchAgent(newAgentId);
+        return extractMuxMetadataOutcome(snap) === "readonly" ? true : undefined;
+      });
+
+      await new Promise((r) => setTimeout(r, 400));
+      const eventsAfterFreeze = await readEvents(ctx.eventLogPath);
+      expect(eventsAfterFreeze.filter((e) => e.event === "prompt_received" && e.text === forbiddenText)).toEqual([]);
+      expect(eventsAfterFreeze.filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
+    }, 60_000);
+  });
+}
+
+registerBackendLifecycleSuite({
+  backend: "tmux",
+  suiteName: "agent lifecycle E2E on isolated paseo daemon + real tmux (test:e2e:daemon)",
+  runnable: tmuxRunnable,
+  async launchFakeClaudeInPane(ctx, terminalId) {
+    const rawPane = terminalId.slice("tmux:".length);
+    await ctx.tmux(["send-keys", "-l", "-t", rawPane, "--", join(ctx.binDir, "claude")]);
+    await ctx.tmux(["send-keys", "-t", rawPane, "Enter"]);
+  },
+  async countBackendPanes(ctx) {
+    const { stdout } = await ctx.tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
+    return stdout
+      .trim()
+      .split("\n")
+      .filter((line) => line.trim().length > 0).length;
+  },
+});
+
+registerBackendLifecycleSuite({
+  backend: "herdr-core",
+  suiteName: "agent lifecycle E2E on isolated paseo daemon + real herdr-core (test:e2e:daemon)",
+  runnable: herdrRunnable,
+  async startBackend(ctx) {
+    const { stdout } = await ctx.hc(["server", "start", "--json"]);
+    const started = JSON.parse(stdout) as { pid?: number };
+    if (typeof started.pid === "number" && started.pid > 0) {
+      ctx.trackedHcPids.add(started.pid);
+    }
+    await ctx.recordHcServerPids();
+  },
+  async stopBackend(ctx) {
+    await ctx.recordHcServerPids();
+    try {
+      const { stdout } = await ctx.hc(["ls", "--json"]);
+      const parsed = JSON.parse(stdout) as Array<{ address?: string }> | { terminals?: Array<{ address?: string }> };
+      const terms = Array.isArray(parsed) ? parsed : (parsed?.terminals ?? []);
+      for (const t of terms) {
+        if (typeof t?.address === "string" && t.address) {
+          await ctx.hc(["kill", t.address, "--json"]).catch(() => undefined);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    await ctx.hc(["server", "stop", "--json"]).catch(() => undefined);
+    const deadline = Date.now() + 3_000;
+    while ([...ctx.trackedHcPids].some(pidAlive) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  },
+  async launchFakeClaudeInPane(ctx, terminalId) {
+    const addr = terminalId.slice("hc:".length);
+    await ctx.hc(["send", addr, join(ctx.binDir, "claude"), "--json"]);
+    await ctx.recordHcServerPids();
+  },
+  async countBackendPanes(ctx) {
+    const { stdout } = await ctx.hc(["ls", "--json"]);
+    const parsed = JSON.parse(stdout) as Array<{ state?: string }> | { terminals?: Array<{ state?: string }> };
+    const terms = Array.isArray(parsed) ? parsed : (parsed?.terminals ?? []);
+    return terms.filter((t) => t?.state !== "finished").length;
+  },
+});
