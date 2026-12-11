@@ -82,7 +82,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       const tmux = createTmuxClient({ execTmux: async () => ({ stdout: "", stderr: "" }) });
 
       expect(hc.capabilities()).toEqual({
-        closePane: false,
+        closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
       });
@@ -92,7 +92,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         guardedWrite: "best-effort",
       });
       expect(tmux.capabilities()).toEqual({
-        closePane: false,
+        closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
       });
@@ -118,7 +118,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
 
       // Per-paneId capability routing
       expect(composite.capabilities("hc:t1")).toEqual({
-        closePane: false,
+        closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
       });
@@ -128,7 +128,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         guardedWrite: "atomic",
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
-        closePane: false,
+        closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
       });
@@ -148,7 +148,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         guardedWrite: "none",
       });
       expect(tmuxOnly.capabilities()).toEqual({
-        closePane: false,
+        closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
       });

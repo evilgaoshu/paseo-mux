@@ -117,7 +117,7 @@ export class HerdrCoreClient implements PaneBackend {
 
   capabilities(_paneId?: string): BackendCapabilities {
     return {
-      closePane: false,
+      closePane: true,
       processIdentity: { local: true, remote: false },
       guardedWrite: "best-effort",
     };
@@ -252,6 +252,10 @@ export class HerdrCoreClient implements PaneBackend {
 
   closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.closeTab(tabId, options);
+  }
+
+  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.closePane(paneId, options);
   }
 
   readPane(
