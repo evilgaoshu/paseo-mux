@@ -33,7 +33,10 @@ import { Badge, Banner, Button, Chip, HostIcon, IconButton } from "./ui/primitiv
 import { SPACE, toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
-type Sheet = { kind: "pane"; item: FlatAgent } | { kind: "new"; workspaceId: string | null } | { kind: "backends" };
+type Sheet =
+  | { kind: "pane"; item: FlatAgent; initialConfirmClose?: boolean }
+  | { kind: "new"; workspaceId: string | null }
+  | { kind: "backends" };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
@@ -68,6 +71,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
+  const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item, initialConfirmClose: true }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
   const showTerminals = useCallback(() => setFilter("terminals"), []);
 
@@ -164,11 +168,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
         navigation={navigation}
         onChanged={refresh}
         onMore={openPane}
+        onClosePane={openClosePane}
         onNew={openNew}
         onShowTerminals={showTerminals}
       />
     ),
-    [skew, multiHost, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openNew, showTerminals],
+    [skew, multiHost, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, showTerminals],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -390,7 +395,18 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
           />
         }
       />
-      <PaneSheet item={sheetItem} onClose={closeSheet} skewMs={skew} companion={companion} remoteHosts={remoteHosts} theme={theme} styles={styles} navigation={navigation} onChanged={refresh} />
+      <PaneSheet
+        item={sheetItem}
+        initialConfirmClose={sheet?.kind === "pane" ? Boolean(sheet.initialConfirmClose) : false}
+        onClose={closeSheet}
+        skewMs={skew}
+        companion={companion}
+        remoteHosts={remoteHosts}
+        theme={theme}
+        styles={styles}
+        navigation={navigation}
+        onChanged={refresh}
+      />
       <NewSheet
         open={sheet?.kind === "new"}
         initialWorkspaceId={sheet?.kind === "new" ? sheet.workspaceId : null}

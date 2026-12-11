@@ -207,6 +207,8 @@ async function renderPaneRow(opts: {
   remoteHosts?: TestRemoteHostsState | null;
   compact?: boolean;
   navigation?: TestNavigation;
+  onMore?: ReturnType<typeof vi.fn>;
+  onClosePane?: ReturnType<typeof vi.fn> | undefined;
 } = {}) {
   const item = opts.item ?? makeItem();
   const compact = opts.compact ?? true;
@@ -219,6 +221,8 @@ async function renderPaneRow(opts: {
     PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
     PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
   };
+  const onMore = opts.onMore ?? vi.fn();
+  const onClosePane = "onClosePane" in opts ? opts.onClosePane : vi.fn();
   const tree = PaneRow.type({
     item,
     skewMs: opts.skewMs ?? 0,
@@ -231,11 +235,12 @@ async function renderPaneRow(opts: {
     styles,
     navigation: "navigation" in opts ? opts.navigation : NAVIGATION,
     onChanged: vi.fn(),
-    onMore: vi.fn(),
+    onMore,
+    onClosePane,
   });
   const contentNode = collectElements(tree, (el) => el.type === PaneRowContent)[0];
   const metaTree = contentNode?.props ? PaneRowContent.type(contentNode.props) : null;
-  return { tree, metaTree, contentNode, PaneRowContent, styles, toneColor };
+  return { tree, metaTree, contentNode, PaneRowContent, styles, toneColor, onMore, onClosePane };
 }
 
 function findMetaRow(metaTree: unknown, styles: TestStyles): ElementNode | undefined {
@@ -804,5 +809,42 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     });
     expect(collectElements(remoteRender.tree, (el) => el.type === ErrorText && el.props?.error === "Couldn't open a chat: attach failed")).toHaveLength(1);
     expect(collectElements(remoteRender.tree, (el) => el.type === Button && el.props?.label === "Import it instead")).toEqual([]);
+  });
+});
+
+describe("PaneRow inline close button (Scheme B)", () => {
+  it("renders inline × beside ⋯ on wide local rows and invokes onClosePane(item) for confirmation", async () => {
+    const item = makeItem({ terminalId: "hc:t1", paneId: "hc:p1", title: "Build worker" });
+    const onClosePane = vi.fn();
+    const onMore = vi.fn();
+    const { tree } = await renderPaneRow({ item, compact: false, onClosePane, onMore });
+
+    const iconButtons = collectElements(tree, (el) => el.type === IconButton);
+    expect(iconButtons.map((b) => [b.props?.glyph, b.props?.label, b.props?.disabled])).toEqual([
+      ["×", "Close Build worker", false],
+      ["⋯", "More for Build worker", undefined],
+    ]);
+
+    (iconButtons[0]!.props!.onPress as () => void)();
+    expect(onClosePane).toHaveBeenCalledOnce();
+    expect(onClosePane).toHaveBeenCalledWith(item);
+    expect(onMore).not.toHaveBeenCalled();
+  });
+
+  it("hides inline × on compact rows and remote rows", async () => {
+    const localItem = makeItem({ terminalId: "hc:t1", paneId: "hc:p1", title: "Local shell" });
+    const compactRender = await renderPaneRow({ item: localItem, compact: true });
+    expect(collectElements(compactRender.tree, (el) => el.type === IconButton).map((b) => b.props?.glyph)).toEqual(["⋯"]);
+
+    const remoteItem = makeItem({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3", title: "Remote worker" });
+    const remoteWideRender = await renderPaneRow({ item: remoteItem, compact: false });
+    expect(collectElements(remoteWideRender.tree, (el) => el.type === IconButton).map((b) => b.props?.glyph)).toEqual(["⋯"]);
+  });
+
+  it("disables inline × while the row is busy", async () => {
+    mockOpenAgentState.link.isPending = true;
+    const { tree } = await renderPaneRow({ item: makeItem({ title: "Busy agent" }), compact: false });
+    const closeBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.glyph === "×")[0];
+    expect(closeBtn?.props?.disabled).toBe(true);
   });
 });

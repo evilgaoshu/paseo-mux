@@ -214,6 +214,34 @@ export function useStyles(theme: Theme, compact: boolean) {
         padding: SPACE.md,
         gap: SPACE.xs,
       },
+      checkboxRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: SPACE.sm,
+        minHeight: compact ? HIT : 32,
+        paddingVertical: SPACE.xs,
+      },
+      checkboxBox: {
+        width: 18,
+        height: 18,
+        borderRadius: 4,
+        borderWidth: 1.5,
+        borderColor: p.borderControl,
+        backgroundColor: "transparent",
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexShrink: 0,
+      },
+      checkboxBoxChecked: {
+        backgroundColor: c.accent,
+        borderColor: c.accent,
+      },
+      checkboxMark: {
+        color: c.accentForeground,
+        fontSize: 12,
+        fontWeight: "700" as const,
+        lineHeight: 14,
+      },
 
       // Sections and rows
       section: { gap: SPACE.sm },

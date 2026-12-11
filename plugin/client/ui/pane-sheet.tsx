@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
-import { muxAgentRestartRpc, muxChatReadyRpc, muxDuplicatesArchiveRpc, muxOverviewRpc } from "../../shared/rpc.js";
+import { muxAgentRestartRpc, muxChatReadyRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
 import {
   agentLabel,
@@ -19,6 +19,7 @@ import {
   remoteHostOf,
   PASEO_MUX_INSTALL_COMMAND,
   isLocalPiAgent,
+  paneCloseToast,
   plainState,
   rowActions,
   statusLabel,
@@ -159,10 +160,11 @@ function remotePaneBanner(
 
 /**
  * Everything about one pane that the row doesn't show: its facts, the attach command, and the less common actions
- * (open in terminal, restart, archive duplicate chats). Restart is the one destructive step, so it asks first, in place.
+ * (open in terminal, restart, close pane, archive duplicate chats). Destructive steps ask first, in place.
  */
-export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, theme, styles, navigation, onChanged }: {
+export function PaneSheet({ item, initialConfirmClose = false, onClose, skewMs, companion, remoteHosts, theme, styles, navigation, onChanged }: {
   item: FlatAgent | null;
+  initialConfirmClose?: boolean;
   onClose(): void;
   skewMs: number;
   companion?: CompanionNotice | null;
@@ -177,15 +179,15 @@ export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, theme
     <Modal title={item ? agentLabel(item.agent) : ""} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
         {item ? (
-          <PaneSheetBody key={item.agent.terminalId} item={item} skewMs={skewMs} companion={companion ?? null} remoteHosts={remoteHosts ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
+          <PaneSheetBody key={item.agent.terminalId} item={item} initialConfirmClose={initialConfirmClose} skewMs={skewMs} companion={companion ?? null} remoteHosts={remoteHosts ?? null} theme={theme} styles={styles} navigation={navigation} onChanged={onChanged} onClose={onClose} />
         ) : null}
       </Modal.Content>
     </Modal>
   );
 }
 
-function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, navigation, onChanged, onClose }: {
-  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; remoteHosts: RemoteHostsState | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
+function PaneSheetBody({ item, initialConfirmClose, skewMs, companion, remoteHosts, theme, styles, navigation, onChanged, onClose }: {
+  item: FlatAgent; initialConfirmClose: boolean; skewMs: number; companion: CompanionNotice | null; remoteHosts: RemoteHostsState | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -208,10 +210,17 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const terminal = useOpenTerminal(navigation);
   const details = useMemo(() => detailLines(item, Date.now() + skewMs), [item, skewMs]);
   const [confirmRestart, setConfirmRestart] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(initialConfirmClose);
+  const [archiveChat, setArchiveChat] = useState(true);
   const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
+  useEffect(() => {
+    setConfirmClose(initialConfirmClose);
+    setArchiveChat(true);
+  }, [initialConfirmClose, agent.terminalId]);
 
   const ready = useRpc(muxChatReadyRpc);
   const restartRpc = useRpc(muxAgentRestartRpc);
+  const closeRpc = useRpc(muxPaneCloseRpc);
   const markPaneSeen = useMarkPaneSeen();
   const restartMutationKey = useMemo(() => ["mux", "restart", agent.terminalId] as const, [agent.terminalId]);
   const restart = useMutation({
@@ -239,7 +248,26 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const restartInFlight = useIsMutating({ mutationKey: restartMutationKey }) > 0;
   const restarting = restart.isPending || restartInFlight;
 
+  const closeMutationKey = useMemo(() => ["mux", "close", agent.terminalId] as const, [agent.terminalId]);
+  const closePane = useMutation({
+    mutationKey: closeMutationKey,
+    mutationFn: (shouldArchive: boolean) =>
+      closeRpc({ terminalId: agent.terminalId, paneId: agent.paneId, archiveChat: shouldArchive }),
+    onSuccess: (result) => {
+      onChanged();
+      onClose();
+      const notice = paneCloseToast(result);
+      toast.show(notice.message, { variant: notice.variant });
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  });
+  const closeInFlight = useIsMutating({ mutationKey: closeMutationKey }) > 0;
+  const closing = closePane.isPending || closeInFlight;
+
   const duplicates = duplicateChatsToArchive(agent);
+  const hasLinkedChats = Boolean(agent.paseoAgentId) || duplicates.length > 0;
+  const linkedChatCount = (agent.paseoAgentId ? 1 : 0) + duplicates.length;
+  const archiveLinkedLabel = linkedChatCount > 1 ? "Also archive linked Paseo chats" : "Also archive linked Paseo chat";
   const fetchOverview = useRpc(muxOverviewRpc);
   const archiveOnServer = useRpc(muxDuplicatesArchiveRpc);
   const archive = useMutation({
@@ -272,7 +300,8 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   useEffect(() => {
     if (!replacingCompanion) setConfirmReplaceCompanion(false);
   }, [replacingCompanion, agent.terminalId]);
-  const busy = opening || terminal.isPending || restarting || archive.isPending || installCompanion.isPending;
+  const busy = opening || terminal.isPending || restarting || closing || archive.isPending || installCompanion.isPending;
+  const confirmingClose = actions.closePane && confirmClose;
   const summary = [
     agent.plain ? plainState(agent) : isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status),
     agent.harness,
@@ -377,7 +406,22 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
             disabled={busy}
             onPress={() => {
               if (restarting) return;
+              setConfirmClose(false);
               setConfirmRestart(true);
+            }}
+            styles={styles}
+          />
+        ) : null}
+        {actions.closePane && !confirmingClose ? (
+          <Button
+            kind="outline"
+            label={closing ? "Closing…" : "Close pane"}
+            disabled={busy}
+            onPress={() => {
+              if (busy) return;
+              setConfirmRestart(false);
+              setArchiveChat(true);
+              setConfirmClose(true);
             }}
             styles={styles}
           />
@@ -406,6 +450,50 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
           )}
         >
           {`${agent.harness ?? "The agent"} quits and resumes this same conversation in the same pane. Anything typed in its terminal but not sent is lost.`}
+        </Banner>
+      ) : null}
+
+      {confirmingClose ? (
+        <Banner
+          tone="danger"
+          title={`Close ${label}?`}
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button
+                kind="destructive"
+                label={closing ? "Closing…" : "Close"}
+                disabled={busy}
+                onPress={() => {
+                  if (busy) return;
+                  closePane.mutate(hasLinkedChats && archiveChat);
+                }}
+                styles={styles}
+              />
+              <Button kind="outline" label="Cancel" disabled={closing} onPress={() => setConfirmClose(false)} styles={styles} />
+            </>
+          )}
+        >
+          <Text style={styles.muted} selectable>
+            This terminates the terminal process running in this pane and closes the tab if it is the last pane in the tab.
+          </Text>
+          {hasLinkedChats ? (
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: archiveChat, disabled: closing }}
+              accessibilityLabel={archiveLinkedLabel}
+              disabled={closing}
+              onPress={() => setArchiveChat((prev) => !prev)}
+              hitSlop={{ top: 6, bottom: 6, left: 0, right: 0 }}
+              style={({ pressed }) => [styles.checkboxRow, pressed && !closing && styles.pressed, closing && styles.disabled]}
+            >
+              <View style={[styles.checkboxBox, archiveChat && styles.checkboxBoxChecked]}>
+                {archiveChat ? <Text style={styles.checkboxMark} accessibilityElementsHidden importantForAccessibility="no">✓</Text> : null}
+              </View>
+              <Text style={styles.text}>{archiveLinkedLabel}</Text>
+            </Pressable>
+          ) : null}
         </Banner>
       ) : null}
 
