@@ -600,18 +600,16 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
             };
           } else if (msg.method === "terminal.get") {
             result = {
-              terminal: {
-                address: "t6",
-                name: "claude-hc",
-                pid: 6000,
-                cwd: "/work/hc",
-                state: "live",
-                turn: 4,
-                title: "Claude",
-                labels: { "herdr.space": "s1", "herdr.tab": "tab1" },
-                foreground: { pid: 6001, name: "claude", argv: ["claude"], cwd: "/work/hc" },
-                status: { app: "claude-code", state: "done" },
-              },
+              address: "t6",
+              name: "claude-hc",
+              pid: 6000,
+              cwd: "/work/hc",
+              state: "live",
+              turn: 4,
+              title: "Claude",
+              labels: { "herdr.space": "s1", "herdr.tab": "tab1" },
+              foreground: { pid: 6001, name: "claude", argv: ["claude"], cwd: "/work/hc" },
+              status: { app: "claude-code", state: "done" },
             };
           } else if (msg.method === "doc.get") {
             result = { doc: { spaces: [{ id: "s1", name: "Main", tabs: [{ id: "tab1", name: "Agents" }] }] } };

@@ -11,7 +11,7 @@ import type {
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
 import { isShellForeground } from "../shell.js";
-import { parseHcPaneId, parseHcTabId, parseHcWorkspaceId, toHcPaneId, toHcTabId, toHcWorkspaceId } from "./ids.js";
+import { isHerdrCoreId, parseHcPaneId, parseHcTabId, parseHcWorkspaceId, toHcPaneId, toHcTabId, toHcWorkspaceId } from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, PROMPT_REQUEST_TIMEOUT_MS } from "./transport.js";
 import {
   buildProcessInfo,
@@ -238,12 +238,43 @@ export class HerdrCoreAgents {
     return { type: "ok" };
   }
 
+  private async getTargetedAgent(addr: string, options: RequestOptions): Promise<AgentInfo | null> {
+    let term: HcTerminal | null;
+    try {
+      term = (await this.rpc.rpcCall(
+        "terminal.get",
+        { terminal: addr },
+        DEFAULT_REQUEST_TIMEOUT_MS,
+        options.signal,
+      )) as HcTerminal | null;
+    } catch (err) {
+      if (err instanceof BackendError && err.code === "agent_not_found") return null;
+      throw err;
+    }
+    if (!term || typeof term !== "object" || typeof term.address !== "string" || !term.address || term.state === "finished") {
+      return null;
+    }
+    const mapped = await this.snapshots.mapTerminal(term);
+    return mapped.agent;
+  }
+
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+    const addr = terminalId ? parseHcPaneId(terminalId) : null;
+    if (addr) {
+      const agent = await this.getTargetedAgent(addr, options);
+      if (agent !== null) return { type: "agent_list", agents: [agent] };
+    }
     const { agents } = await this.snapshots.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    const hcAddr = isHerdrCoreId(target) ? parseHcPaneId(target) : null;
+    if (hcAddr) {
+      const agent = await this.getTargetedAgent(hcAddr, options);
+      if (!agent) throw new BackendError("agent_not_found", `herdr-core agent not found: ${target}`);
+      return { type: "agent_info", agent };
+    }
     const { agents } = await this.snapshots.buildSnapshot(options, true);
     const addr = parseHcPaneId(target);
     const nsTarget = addr ? toHcPaneId(addr) : target;
