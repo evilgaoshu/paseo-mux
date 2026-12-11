@@ -5,6 +5,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
+import { agyLaunchArgs, readAgyCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
@@ -175,8 +176,10 @@ export const agyAdapter: AgyAdapter = {
   turnEvidence: "transcript",
   launch: {
     kind: "agy",
-    args: () => [],
+    args: agyLaunchArgs,
   },
+  catalogRefresh: "on_demand",
+  readCatalog: (ctx) => readAgyCatalog({ host: ctx?.host, signal: ctx?.signal }),
   cliVersion: { command: "agy", args: ["--version"] },
   resumeArgs: agyResumeArgs,
   sessionRoots: (ctx) => agySessionRoots(ctx),

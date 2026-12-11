@@ -6,6 +6,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
+import { claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import type {
   HarnessAdapter,
   HarnessHostContext,
@@ -250,8 +251,9 @@ export const claudeAdapter: ClaudeAdapter = {
   turnEvidence: "transcript",
   launch: {
     kind: "claude",
-    args: (_config: ProviderSessionConfig): string[] => [],
+    args: (config: ProviderSessionConfig): string[] => claudeLaunchArgs(config),
   },
+  readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   inProcessResetCommand: "/clear",
   cliVersion: { command: "claude", args: ["--version"] },
   resumeArgs,
