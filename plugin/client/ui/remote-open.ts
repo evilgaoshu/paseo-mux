@@ -80,7 +80,7 @@ function resolveCrossHostAction(
   navigation: Navigation,
   remoteHosts: RemoteHostsState | null | undefined,
 ): { actions: RowActions; target: RemoteHostTargetState & { readonly serverId: string } } | null {
-  if (!remoteHosts?.supported || !agent.terminalId.startsWith("hc:")) return null;
+  if (!remoteHosts?.supported) return null;
   const machine = remoteHostOf(agent.terminalId);
   if (!machine) return null;
   const status = remoteHosts.byMachine.get(machine);
@@ -155,8 +155,8 @@ function openRemoteAgentSafely(navigation: Navigation, agentId: string, serverId
 
 /**
  * Opens an agent's Paseo chat. An agent with none gets a chat bound to the running process (nothing new is started),
- * which then opens. For a remote `herdr-core` pane matched to an online mux-capable Paseo host, opens or attaches the
- * chat directly on that remote host (`serverId`) using its restored local `hc:<addr>` ID.
+ * which then opens. For a remote `herdr-core` or `Rex` pane matched to an online mux-capable Paseo host, opens or
+ * attaches the chat directly on that remote host (`serverId`) using its restored local ID (`hc:<addr>` / `rex:block:<uuid>`).
  */
 export function useOpenAgent(
   navigation: Navigation,
@@ -208,7 +208,7 @@ export function useOpenAgent(
         const harness = agent.provider?.startsWith("mux-") ? agent.provider.slice(4) : "";
         remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId, harness, agent.sessionRef);
         remoteHosts?.refreshRemote(plan.serverId);
-        // The "finished, unseen" state of a remote pane lives in this daemon (keyed by its `hc:<machine>/<addr>` id).
+        // The "finished, unseen" state of a remote pane lives in this daemon (keyed by its remote terminal id).
         markPaneSeen({ terminalId: agent.terminalId });
         onChanged();
         if (openRemoteAgentSafely(navigation, agentId, plan.serverId, toast)) {
