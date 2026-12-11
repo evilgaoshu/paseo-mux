@@ -8,6 +8,7 @@ import {
   PaneProcessInfoResultSchema,
   PaneReadResultSchema,
 } from "../backend/protocol.js";
+import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError } from "../backend/types.js";
 import { classifyPromptDelivery } from "../prompt.js";
 import {
@@ -158,6 +159,13 @@ export function createTuiPromptSupport(
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
       }
+      const controlChar = findDisallowedControlChar(text);
+      if (controlChar !== null) {
+        return {
+          type: "rejected",
+          message: formatLexicalRejection(options.label, { kind: "control_char", codePoint: controlChar }),
+        };
+      }
       const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
@@ -198,8 +206,24 @@ export function createTuiPromptSupport(
 
       if (ctx.signal.aborted) {
         return hasAttachments
-          ? { type: "written_not_submitted", message: formatWrittenNotSubmitted("unavailable", "delivery aborted") }
+          ? {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unavailable", "delivery aborted", "images"),
+            }
           : { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+      }
+
+      // Reject non-whitespace C0/DEL control bytes before writing anything across all backends and paths
+      // (both split paste and agent.prompt fallback/steer) so raw control keys never reach the terminal.
+      const controlChar = findDisallowedControlChar(text);
+      if (controlChar !== null) {
+        const rejection = formatLexicalRejection(options.label, { kind: "control_char", codePoint: controlChar });
+        return hasAttachments
+          ? {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unavailable", rejection, "images"),
+            }
+          : { type: "rejected", message: rejection };
       }
 
       let shouldRunSplitVerify = false;
@@ -213,7 +237,7 @@ export function createTuiPromptSupport(
           if (ctx.signal.aborted) {
             return {
               type: "written_not_submitted",
-              message: formatWrittenNotSubmitted("unavailable", "delivery aborted"),
+              message: formatWrittenNotSubmitted("unavailable", "delivery aborted", "images"),
             };
           }
           const preParsed: ParsedInputBox =
@@ -223,7 +247,7 @@ export function createTuiPromptSupport(
           if (preParsed.kind === "completion_menu" || preParsed.kind === "bash_mode") {
             return {
               type: "written_not_submitted",
-              message: formatWrittenNotSubmitted(preParsed.kind),
+              message: formatWrittenNotSubmitted(preParsed.kind, undefined, "images"),
             };
           }
           // Only enter (b) when the input box is recognisable (`empty` or `draft` with image chips);
@@ -273,7 +297,10 @@ export function createTuiPromptSupport(
       if (isTmux) {
         if (ctx.signal.aborted) {
           return hasAttachments
-            ? { type: "written_not_submitted", message: formatWrittenNotSubmitted("unavailable", "delivery aborted") }
+            ? {
+                type: "written_not_submitted",
+                message: formatWrittenNotSubmitted("unavailable", "delivery aborted", "images"),
+              }
             : { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
         }
         // Nothing of the text is written yet: a pane whose occupant changed, or that is blocked or still launching,
@@ -281,14 +308,17 @@ export function createTuiPromptSupport(
         const occupantFailure = await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal);
         if (ctx.signal.aborted) {
           return hasAttachments
-            ? { type: "written_not_submitted", message: formatWrittenNotSubmitted("unavailable", "delivery aborted") }
+            ? {
+                type: "written_not_submitted",
+                message: formatWrittenNotSubmitted("unavailable", "delivery aborted", "images"),
+              }
             : { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
         }
         if (occupantFailure) {
           return hasAttachments
             ? {
                 type: "written_not_submitted",
-                message: formatWrittenNotSubmitted(occupantFailure.code, occupantFailure.message),
+                message: formatWrittenNotSubmitted(occupantFailure.code, occupantFailure.message, "images"),
               }
             : { type: "rejected", message: `${occupantFailure.message}; input was not sent` };
         }
@@ -296,10 +326,13 @@ export function createTuiPromptSupport(
 
       // (d) Split paste -> verify -> guarded Enter on tmux.
       if (shouldRunSplitVerify) {
+        const pastedSubject = hasAttachments ? "images_and_text" : "text";
+        const pastedUncertainPrefix = hasAttachments ? "Images and prompt text were" : "Prompt text was";
         try {
           await ctx.request(
             "pane.send_text",
-            { pane_id: target.paneId, text, bracketed: /[\r\n]/.test(text) },
+            // Bracketed-paste CR/LF (avoid premature Enter) and Tab (avoid Tab completion / mode toggles).
+            { pane_id: target.paneId, text, bracketed: /[\r\n\t]/.test(text) },
             { signal: ctx.signal },
           );
         } catch (error) {
@@ -309,6 +342,7 @@ export function createTuiPromptSupport(
               message: formatWrittenNotSubmitted(
                 "unavailable",
                 error instanceof Error ? error.message : String(error),
+                "images",
               ),
             };
           }
@@ -326,7 +360,7 @@ export function createTuiPromptSupport(
         if (ctx.signal.aborted) {
           return {
             type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unavailable", "delivery aborted"),
+            message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
           };
         }
 
@@ -334,13 +368,13 @@ export function createTuiPromptSupport(
         if (ctx.signal.aborted) {
           return {
             type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unavailable", "delivery aborted"),
+            message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
           };
         }
         if (postScreen === null) {
           return {
             type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unrecognised"),
+            message: formatWrittenNotSubmitted("unrecognised", undefined, pastedSubject),
           };
         }
 
@@ -351,7 +385,7 @@ export function createTuiPromptSupport(
         if (!check.ok) {
           return {
             type: "written_not_submitted",
-            message: formatWrittenNotSubmitted(check.reason, check.detail),
+            message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
           };
         }
 
@@ -373,21 +407,20 @@ export function createTuiPromptSupport(
           if (!parsedWrite.success) {
             return {
               type: "uncertain",
-              message:
-                "Prompt text was pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply",
+              message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply`,
             };
           }
           if (parsedWrite.data.type === "rejected") {
             return {
               type: "written_not_submitted",
-              message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message),
+              message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message, pastedSubject),
             };
           }
           return { type: "accepted" };
         } catch (error) {
           return {
             type: "uncertain",
-            message: `Prompt text was pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
+            message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
           };
         }
       }
@@ -402,7 +435,7 @@ export function createTuiPromptSupport(
         hasAttachments && delivery.type === "rejected"
           ? {
               type: "written_not_submitted",
-              message: formatWrittenNotSubmitted("unavailable", delivery.message),
+              message: formatWrittenNotSubmitted("unavailable", delivery.message, "images"),
             }
           : delivery;
       try {
