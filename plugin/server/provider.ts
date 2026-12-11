@@ -244,7 +244,37 @@ export function createMuxProvider(
                 if (!enabled) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
               }
               const bindOption = input.config.providerOptions?.[MUX_BIND_OPTION];
-              if (bindOption !== undefined) {
+              const hasBindOption = bindOption !== undefined && bindOption !== null;
+              // Paseo 0.19+ `listDraftControls()` / `listDraftCommands()` calls `session.open` with no persistence
+              // and `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session
+              // controls/commands before closing immediately. Answer with an empty ready probe session instead of
+              // binding or launching a real terminal — and clear any inherited `muxBind` from a cleared legacy chat.
+              if (hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
+                emit({
+                  type: "session.opened",
+                  requestId: input.requestId,
+                  sessionId: input.sessionId,
+                  restoration: "core",
+                  capabilities,
+                  cwd: input.config.cwd,
+                });
+                if (hasBindOption) {
+                  emit({
+                    type: "session.config",
+                    sessionId: input.sessionId,
+                    config: {
+                      models: [],
+                      modes: [],
+                      thinkingOptions: [],
+                      settings: [],
+                      providerOptions: { [MUX_BIND_OPTION]: null },
+                    },
+                  });
+                }
+                emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+                return;
+              }
+              if (hasBindOption) {
                 const parsed = BindOptionSchema.safeParse(bindOption);
                 if (!parsed.success) throw new Error("Invalid muxBind option: expected { terminalId, paneId? }");
                 const requestedRemoteHost = remoteHostOf(parsed.data.terminalId)
@@ -279,21 +309,6 @@ export function createMuxProvider(
                   if (sessions.get(input.sessionId) === session) sessions.delete(input.sessionId);
                   if (!closedMeanwhile) throw error;
                 }
-                return;
-              }
-              // Paseo 0.19+ `listDraftControls()` calls `session.open` with no persistence, no `muxBind`, and
-              // `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session controls
-              // before closing immediately. Answer with an empty ready probe session instead of launching a real terminal!
-              if (hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
-                emit({
-                  type: "session.opened",
-                  requestId: input.requestId,
-                  sessionId: input.sessionId,
-                  restoration: "core",
-                  capabilities,
-                  cwd: input.config.cwd,
-                });
-                emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
                 return;
               }
               // An adapter without a launch spec is import/bind only; refuse before the companion
