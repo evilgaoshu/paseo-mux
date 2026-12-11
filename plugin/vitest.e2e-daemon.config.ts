@@ -4,6 +4,7 @@ export default {
       "test/daemon-e2e.integration.ts",
       "test/daemon-e2e-catalog.integration.ts",
       "test/daemon-e2e-herdr-core.integration.ts",
+      "test/daemon-e2e-lifecycle.integration.ts",
     ],
     // One daemon, one sandbox: the cases run in order against shared state.
     sequence: { concurrent: false },
