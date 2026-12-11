@@ -1,7 +1,13 @@
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneProcessInfo, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import { mapAgentExecutable, posixSingleQuote, sanitizeBracketedText, stripAnsi } from "../backend/shell-quote.js";
+import {
+  DISALLOWED_CONTROL_CHAR_RE,
+  mapAgentExecutable,
+  posixSingleQuote,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { isShellForeground } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
@@ -179,6 +185,12 @@ export class TmuxPaneIo {
       this.snapshots.invalidate();
       return { type: "ok" };
     }
+    if (DISALLOWED_CONTROL_CHAR_RE.test(text)) {
+      throw new BackendError(
+        "invalid_params",
+        "Literal pane text must not contain control characters; use pane.send_keys for keys",
+      );
+    }
     await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
     this.snapshots.invalidate();
     return { type: "ok" };
@@ -279,7 +291,7 @@ export class TmuxPaneIo {
    * - Rejects blocked dialog (`agent_blocked`) BEFORE sending any keystrokes (both cached and live screen check)
    * - Rejects pane whose foreground process is a shell or non-agent (`agent_not_ready`)
    * - Accepts `allowWorking: true` for mid-turn steering while `agent_status === "working"` (still refusing `blocked` and shells)
-   * - Sends single-line text via `send-keys -l -- <text>` and multi-line text as one bracketed paste
+   * - Sends plain single-line text via `send-keys -l -- <text>` and text with CR/LF/Tab as one bracketed paste
    *   (`paste-buffer -p`), waits settle delay, then presses `Enter` once.
    */
   async agentPrompt(
@@ -288,6 +300,9 @@ export class TmuxPaneIo {
   ): Promise<AgentPromptedResult> {
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
+    }
+    if (DISALLOWED_CONTROL_CHAR_RE.test(params.text)) {
+      throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
     const { agents } = await this.snapshots.get(options, true);
     const agent = resolveTmuxAgent(agents, params.target);
@@ -324,9 +339,9 @@ export class TmuxPaneIo {
       }
     }
 
-    // A literal newline typed into a TUI is Enter, which would submit the first line on its own:
-    // multi-line prompts go in as one bracketed paste, then a single Enter submits them.
-    if (/[\r\n]/.test(params.text)) {
+    // A literal newline acts as Enter (submitting the first line early) and a literal Tab can trigger
+    // completion or mode toggles: send prompts containing CR/LF/Tab as one bracketed paste, then press Enter once.
+    if (/[\r\n\t]/.test(params.text)) {
       await this.sendText(agent.pane_id, params.text, options, true);
     } else {
       await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", params.text], { signal: options.signal });
