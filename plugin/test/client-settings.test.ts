@@ -27,6 +27,7 @@ let mockCompanionQuery: { data?: Record<string, unknown>; error?: unknown };
 let mockInstallState: { isPending: boolean; error?: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockRpcFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
 let mockCopyText: ReturnType<typeof vi.fn<(text: string) => Promise<void>>>;
+let mockInvalidateQueries: ReturnType<typeof vi.fn<(filters?: unknown) => Promise<void>>>;
 
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
@@ -85,7 +86,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 
 vi.mock("@tanstack/react-query", () => ({
   useQuery: () => mockCompanionQuery,
-  useQueryClient: () => ({ invalidateQueries: vi.fn(async () => {}) }),
+  useQueryClient: () => ({ invalidateQueries: (filters?: unknown) => mockInvalidateQueries(filters) }),
 }));
 
 vi.mock("../client/ui/hooks.js", () => ({
@@ -177,6 +178,7 @@ beforeEach(() => {
     saveError: null,
     values: {
       backendMode: "auto",
+      defaultLaunchBackend: "auto",
       herdrCoreSocketPath: "",
       rexBin: "",
       enableClaude: true,
@@ -192,6 +194,7 @@ beforeEach(() => {
   mockInstallState = { isPending: false, error: undefined, mutate: vi.fn() };
   mockRpcFn = vi.fn<(input: unknown) => Promise<unknown>>();
   mockCopyText = vi.fn<(text: string) => Promise<void>>(async () => {});
+  mockInvalidateQueries = vi.fn<(filters?: unknown) => Promise<void>>(async () => {});
 });
 
 describe("MuxSettings WCAG AA contrast via paletteFor (Issue #21 P3)", () => {
@@ -357,5 +360,46 @@ describe("MuxSettings Pi companion replace confirmation and destructive styling"
       expect(mockInstallState.mutate).toHaveBeenCalledWith("install");
       expect(collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
     }
+  });
+});
+
+describe("MuxSettings defaultLaunchBackend (Issue #163)", () => {
+  it("shows Default launch backend selector when backendMode is auto, saves changes, and invalidates queries", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    const tree = await renderSettings();
+    const select = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Default launch backend")[0];
+    expect(select).toBeDefined();
+    expect(select!.props?.value).toBe("auto");
+    expect(select!.props?.disabled).toBe(false);
+    expect(((select!.props?.options ?? []) as Array<{ value: string }>).map((o) => o.value)).toEqual([
+      "auto",
+      "herdr-core",
+      "rex",
+      "tmux",
+    ]);
+
+    await (select!.props!.onValueChange as (next: string) => Promise<void>)("tmux");
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ backendMode: "auto", defaultLaunchBackend: "tmux" }),
+      1,
+    );
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "target"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+  });
+
+  it("hides Default launch backend selector when backendMode is restricted to a single backend", async () => {
+    for (const mode of ["herdr-core", "rex", "tmux"] as const) {
+      mockSettingsState.values = { ...(mockSettingsState.values as Record<string, unknown>), backendMode: mode };
+      const tree = await renderSettings();
+      const selects = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Default launch backend");
+      expect(selects, `backendMode=${mode}`).toEqual([]);
+    }
+  });
+
+  it("disables Default launch backend selector while settings are saving", async () => {
+    mockSettingsState.saving = true;
+    const tree = await renderSettings();
+    const select = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Default launch backend")[0];
+    expect(select?.props?.disabled).toBe(true);
   });
 });

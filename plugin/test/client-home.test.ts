@@ -161,6 +161,53 @@ describe("launchMuxAgent & availableLaunchAgents", () => {
       await paseo.dispose();
     }
   });
+
+  it("forwards explicit workspaceId or backend via config.options (providerOptions) without silently swallowing daemon errors", async () => {
+    const createAgent = vi.fn(async () => ({ id: "chat-launched-2" }));
+    const openProject = vi.fn(async (cwd: string) => ({ workspace: { id: "ws-launch", workspaceDirectory: cwd } }));
+    const paseo = fakePaseo({ openProject, createAgent });
+    try {
+      // Existing workspace passthrough sends muxWorkspaceId (and omits muxBackend).
+      await launchMuxAgent(paseo, "/repo", "mux-claude", { title: "main", workspaceId: "tmux:ws:proj" });
+      expect(createAgent).toHaveBeenLastCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          provider: "mux-claude",
+          providerOptions: { muxWorkspaceId: "tmux:ws:proj" },
+        }),
+      }));
+
+      // Explicit backend selection sends muxBackend (including explicit "auto" override).
+      await launchMuxAgent(paseo, "/repo", "mux-codex", { backend: "rex" });
+      expect(createAgent).toHaveBeenLastCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          provider: "mux-codex",
+          providerOptions: { muxBackend: "rex" },
+        }),
+      }));
+
+      await launchMuxAgent(paseo, "/repo", "mux-pi", { backend: "auto" });
+      expect(createAgent).toHaveBeenLastCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          provider: "mux-pi",
+          providerOptions: { muxBackend: "auto" },
+        }),
+      }));
+
+      // If both are provided, workspaceId takes precedence and muxBackend is omitted.
+      await launchMuxAgent(paseo, "/repo", "mux-claude", { workspaceId: "hc:ws:1", backend: "tmux" });
+      expect(createAgent).toHaveBeenLastCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          providerOptions: { muxWorkspaceId: "hc:ws:1" },
+        }),
+      }));
+
+      // Daemon errors when an explicit backend fails are propagated cleanly.
+      createAgent.mockRejectedValueOnce(new Error("Rex backend is unavailable"));
+      await expect(launchMuxAgent(paseo, "/repo", "mux-claude", { backend: "rex" })).rejects.toThrow("Rex backend is unavailable");
+    } finally {
+      await paseo.dispose();
+    }
+  });
 });
 
 describe("bindMuxChat", () => {

@@ -13,7 +13,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../shared/rpc.js";
-import { muxSettings, type BackendMode, type HarnessSettingKey } from "../shared/settings.js";
+import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
 import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner } from "./helpers.js";
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
 import { Banner, Button } from "./ui/primitives.js";
@@ -186,6 +186,13 @@ const BACKEND_MODE_OPTIONS: readonly { label: string; value: BackendMode }[] = [
   { label: "tmux only", value: "tmux" },
 ];
 
+const DEFAULT_LAUNCH_BACKEND_OPTIONS: readonly { label: string; value: LaunchBackend }[] = [
+  { label: "Auto (herdr-core → Rex → tmux)", value: "auto" },
+  { label: "herdr-core", value: "herdr-core" },
+  { label: "Rex", value: "rex" },
+  { label: "tmux", value: "tmux" },
+];
+
 const HARNESS_TOGGLES: readonly { key: HarnessSettingKey; label: string; hint: string }[] = [
   { key: "enableClaude", label: "Claude Code", hint: "Off: no new Claude Code discovery, import or launch. Open chats keep working." },
   { key: "enableCodex", label: "Codex", hint: "Off: no new Codex discovery, import or launch. Open chats keep working." },
@@ -220,6 +227,12 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
     },
     [settings, afterSave],
   );
+  const changeDefaultLaunchBackend = useCallback(
+    async (defaultLaunchBackend: LaunchBackend) => {
+      if (await settings.save({ ...settings.values, defaultLaunchBackend }, settings.revision)) afterSave();
+    },
+    [settings, afterSave],
+  );
   const changeHerdrCoreSocket = useCallback((herdrCoreSocket: string) => setDraft((d) => ({ ...d, herdrCoreSocket })), []);
   const changeRexBin = useCallback((rexBin: string) => setDraft((d) => ({ ...d, rexBin })), []);
   const pathsChanged = draft.herdrCoreSocket.trim() !== settings.values.herdrCoreSocketPath || draft.rexBin.trim() !== settings.values.rexBin;
@@ -244,6 +257,16 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
             disabled={settings.saving}
             onValueChange={changeBackendMode}
           />
+          {settings.values.backendMode === "auto" ? (
+            <SettingsSelect
+              label="Default launch backend"
+              hint="Target backend for new agents and terminals when Backend mode is Auto. Auto picks herdr-core, then Rex, then tmux."
+              value={settings.values.defaultLaunchBackend ?? "auto"}
+              options={DEFAULT_LAUNCH_BACKEND_OPTIONS}
+              disabled={settings.saving}
+              onValueChange={changeDefaultLaunchBackend}
+            />
+          ) : null}
           <SettingsInput
             label="herdr-core socket path"
             hint="Optional Unix socket for herdr-core (hc). Empty uses HC_SOCKET or the default runtime socket."

@@ -28,7 +28,7 @@ import { formatQuotaMetrics } from "./quota.js";
 import type { PaseoSessionApi } from "./host.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import { MetadataMirror } from "./metadata-mirror.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 
@@ -604,6 +604,7 @@ export class MuxHarnessSession {
     }
     if (this.isAborted) return;
     const clearMuxBind = config.providerOptions?.[MUX_BIND_OPTION] !== undefined && config.providerOptions?.[MUX_BIND_OPTION] !== null;
+    const clearMuxWorkspace = config.providerOptions?.[MUX_WORKSPACE_OPTION] !== undefined && config.providerOptions?.[MUX_WORKSPACE_OPTION] !== null;
     const rawOrigin = config.providerOptions?.[MUX_ORIGIN_OPTION];
     const hasForeignIncomingOrigin =
       rawOrigin !== undefined &&
@@ -614,6 +615,7 @@ export class MuxHarnessSession {
     const originValue = this.originOptionValue();
     const optionsPatch: Record<string, NonNullable<ProviderConfigState["providerOptions"]>[string]> = {};
     if (clearMuxBind) optionsPatch[MUX_BIND_OPTION] = null;
+    if (clearMuxWorkspace) optionsPatch[MUX_WORKSPACE_OPTION] = null;
     if (originValue !== null) {
       optionsPatch[MUX_ORIGIN_OPTION] = originValue;
     } else if (hasForeignIncomingOrigin) {
@@ -630,8 +632,9 @@ export class MuxHarnessSession {
       this.publishSnapshotTelemetry(this.state.snapshot);
     }
     if (hasOptionsPatch && !optionsPublished) {
-      // `muxBind` is a one-shot attach directive (cleared before `session.ready`), while `muxOrigin` records the
-      // validated pane + Paseo agent id so Paseo's `/clear` and `/new` draft can reset the original pane in place.
+      // `muxBind` and `muxWorkspaceId` are one-shot attach/launch directives (cleared before `session.ready`),
+      // while `muxOrigin` records the validated pane + Paseo agent id so Paseo's `/clear` and `/new` draft
+      // can reset the original pane in place.
       this.config.publishProviderOptions(optionsPatch);
     }
     await this.publishCommands(this.state.binding.cwd || config.cwd);

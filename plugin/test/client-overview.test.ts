@@ -1056,4 +1056,25 @@ describe("MuxOverviewScreen virtualized list", () => {
     (showEverything.props!.onPress as () => void)();
     expect(overviewList(await renderOverview(data)).props?.data).toHaveLength(2);
   });
+
+  it("forwards backends health and defaultLaunchBackend from overview data to NewSheet", async () => {
+    const backends = {
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, error: null },
+      rex: { enabled: true, available: true, version: "0.1.0", sessions: 0, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    };
+    const tree = await renderOverview({
+      connection,
+      backends,
+      defaultLaunchBackend: "rex",
+      piEnabled: true,
+      chatError: null,
+      workspaces: twoWorkspaces(),
+    });
+    const newSheets = collectElements(tree, (el) => el.type === NewSheet);
+    expect(newSheets).toHaveLength(1);
+    expect(newSheets[0]!.props?.backends).toBe(backends);
+    expect(newSheets[0]!.props?.defaultLaunchBackend).toBe("rex");
+  });
 });

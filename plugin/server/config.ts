@@ -3,7 +3,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
-import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 
 /** Session config (model and thinking selection) needs both halves of the adapter contract. */
 export function supportsConfigure(adapter: HarnessAdapter): boolean {
@@ -220,11 +220,21 @@ export class ConfigController {
     let reserved = false;
     try {
       if (session.isAborted) return fail("The conversation was closed", "closed");
+      if (
+        (changes.providerOptions && Object.prototype.hasOwnProperty.call(changes.providerOptions, MUX_BACKEND_OPTION)) ||
+        (changes.settings && Object.prototype.hasOwnProperty.call(changes.settings, MUX_BACKEND_OPTION))
+      ) {
+        return fail("The terminal backend cannot be changed after a session has opened", "unsupported");
+      }
       if (!supportsConfigure(this.adapter)) return fail("Changing the model or thinking level is not supported", "unsupported");
       if (state.outcome !== "active") return fail("This conversation is read-only; model and thinking level cannot be changed", "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
       if (state.admitting || state.tracker.activeTurn || state.pending) return fail("The agent is working; change the model between turns", "busy");
-      if ((changes.mode !== undefined && changes.mode !== null) || Object.keys(changes.settings ?? {}).length) {
+      if (
+        (changes.mode !== undefined && changes.mode !== null) ||
+        Object.keys(changes.settings ?? {}).length ||
+        Object.keys(changes.providerOptions ?? {}).length
+      ) {
         return fail("Only the model and the thinking level can be changed", "unsupported");
       }
       const model = changes.model ?? undefined;
