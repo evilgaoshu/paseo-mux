@@ -8,6 +8,7 @@ import {
   isPluginRemovedFromPaseoConfig,
   isSafeStateDir,
 } from "../server/uninstall-cleanup.js";
+import { hookSessionTempPath } from "../server/backend/hook-store.js";
 
 const dirs: string[] = [];
 
@@ -387,6 +388,49 @@ describe("uninstall-cleanup", () => {
     expect(fs.readFileSync(lookalike, "utf8")).toBe("keep\n");
 
     fs.unlinkSync(lookalike);
+    const again = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
+    expect(again.cleaned).toBe(true);
+    expect(fs.existsSync(sb.stateBase)).toBe(false);
+  });
+
+  it("removes orphaned session-hook temp files in the exact shape the hook writers produce", () => {
+    const sb = makeSandbox();
+    fs.writeFileSync(path.join(sb.paseoHome, "config.json"), JSON.stringify({ version: 1, plugins: {} }));
+    fs.unlinkSync(path.join(sb.stateBase, "hooks"));
+
+    const tmuxDir = path.join(sb.stateBase, "tmux-sessions");
+    const hcDir = path.join(sb.stateBase, "hc-sessions");
+    const rexDir = path.join(sb.stateBase, "rex-sessions");
+    fs.mkdirSync(rexDir, { recursive: true });
+    const orphans = [
+      // Server writer (`writeHookSessionRecord`), derived from the same helper so a naming change is caught here.
+      hookSessionTempPath(path.join(tmuxDir, "pane-3.json"), undefined, 4242),
+      hookSessionTempPath(path.join(hcDir, "addr-t6.json"), undefined, 4242),
+      hookSessionTempPath(path.join(hcDir, "addr-box__t7.json"), undefined, 4242),
+      hookSessionTempPath(path.join(rexDir, "block-abc.json"), undefined, 4242),
+      hookSessionTempPath(path.join(rexDir, "block-abc.json"), "rex", 4242),
+      // Pi hook script (`writeAtomicJson` in install-tmux-hooks.mjs): `<file>.<pid>.tmp`.
+      path.join(tmuxDir, "pane-3.json.4242.tmp"),
+      path.join(hcDir, "addr-t6.json.4242.tmp"),
+      path.join(rexDir, "block-abc.json.4242.tmp"),
+      // Older accepted shape: `<file>.<pid>.<hex>.tmp`.
+      path.join(tmuxDir, "pane-3.json.4242.0a1b2c3d.tmp"),
+    ];
+    for (const file of orphans) fs.writeFileSync(file, "{}\n");
+    // Lookalikes that do not come from a writer must survive.
+    const lookalikes = [
+      path.join(tmuxDir, "pane-3.json.notes.tmp"),
+      path.join(tmuxDir, "pane-3.json.4242-.tmp"),
+      path.join(hcDir, "addr-t6.json.4242-xyz.tmp"),
+    ];
+    for (const file of lookalikes) fs.writeFileSync(file, "keep\n");
+
+    const res = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
+    expect(res.cleaned).toBe(true);
+    for (const file of orphans) expect(fs.existsSync(file), file).toBe(false);
+    for (const file of lookalikes) expect(fs.readFileSync(file, "utf8")).toBe("keep\n");
+
+    for (const file of lookalikes) fs.unlinkSync(file);
     const again = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
     expect(again.cleaned).toBe(true);
     expect(fs.existsSync(sb.stateBase)).toBe(false);
