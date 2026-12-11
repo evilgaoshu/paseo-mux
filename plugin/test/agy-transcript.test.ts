@@ -910,4 +910,194 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       reader.close();
     }
   });
+
+  it("resolves backgrounded run_command tool calls when SYSTEM_MESSAGE reports completion, failure, or cancellation", async () => {
+    const conv = "621d0efa-c5ec-4a84-918a-9435006901a1";
+    const entries = parseAgyEntries([
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "Install plugin" }),
+      // 1. Backgrounded command that succeeds (even though stdout mentions "Command exited with code 1.")
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "paseo plugin install foo" } }],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        status: "RUNNING",
+        content: `Created At: 2026-12-11T13:00:10+08:00\nTool is running as a background task with task id: ${conv}/task-68\nLog output:\nstarting...`,
+      }),
+      // Agent pauses turn while background task is still running
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "Waiting for install.",
+      }),
+      // Progress notification must NOT complete the running tool
+      JSON.stringify({
+        step_index: 5,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T05:00:20Z sender=${conv}/task-68 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 10s: paseo plugin install foo\n</SYSTEM_MESSAGE>`,
+      }),
+      // 2. Backgrounded command that fails with exit code 1
+      JSON.stringify({
+        step_index: 6,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }],
+      }),
+      JSON.stringify({
+        step_index: 7,
+        type: "GENERIC",
+        status: "RUNNING",
+        content: `Tool is running as a background task with task id: ${conv}/task-27\nLog output:\nrunning...`,
+      }),
+      // 3. Backgrounded command that gets canceled
+      JSON.stringify({
+        step_index: 8,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "sleep 999" } }],
+      }),
+      JSON.stringify({
+        step_index: 9,
+        type: "GENERIC",
+        status: "RUNNING",
+        content: `Tool is running as a background task with task id: ${conv}/task-91`,
+      }),
+      // Completion of task-68 (code 0; stdout contains misleading "Command exited with code 1.")
+      JSON.stringify({
+        step_index: 10,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T05:00:29Z sender=${conv}/task-68 priority=MESSAGE_PRIORITY_HIGH content=Task id "${conv}/task-68" finished with result:\nDuration: 17s\nCommand exited with code 0.\n\nCommand output:\nCommand exited with code 1.\npaseo-mux running\n</SYSTEM_MESSAGE>`,
+      }),
+      // Completion of task-27 (code 1)
+      JSON.stringify({
+        step_index: 11,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T05:00:30Z sender=${conv}/task-27 priority=MESSAGE_PRIORITY_HIGH content=Task id "${conv}/task-27" finished with result:\nDuration: 11s\nCommand exited with code 1.\n\nCommand output:\nBuild failed\n</SYSTEM_MESSAGE>`,
+      }),
+      // Cancellation of task-91
+      JSON.stringify({
+        step_index: 12,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T05:00:31Z sender=${conv}/task-91 priority=MESSAGE_PRIORITY_LOW content=Task id "${conv}/task-91" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>`,
+      }),
+      // Orphan completion for an unknown task id must never leak into items
+      JSON.stringify({
+        step_index: 13,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T05:00:32Z sender=${conv}/task-999 priority=MESSAGE_PRIORITY_HIGH content=Task id "${conv}/task-999" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+      }),
+      JSON.stringify({
+        step_index: 14,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "All done.",
+      }),
+    ]);
+
+    const { items } = mapAgyEntriesToProviderItems(entries, "agy:bg");
+    const observed = observeAgyEntries(entries);
+    expect(observed.turnState).toBe("idle");
+    expect(observed.lastTurnEnd).toBe("completed");
+    expect(JSON.stringify(items)).not.toContain("task-999");
+
+    const tools = items.filter((item) => item.type === "tool_call");
+    expect(tools).toHaveLength(3);
+    expect(tools[0]).toMatchObject({
+      name: "run_command",
+      status: "completed",
+      error: null,
+      detail: { type: "shell", command: "paseo plugin install foo" },
+    });
+    expect(tools[0]!.detail.type === "shell" ? tools[0]!.detail.output : "").toContain("paseo-mux running");
+
+    expect(tools[1]).toMatchObject({
+      name: "run_command",
+      status: "failed",
+      error: "Command exited with code 1.",
+      detail: { type: "shell", command: "npm test" },
+    });
+    expect(tools[1]!.detail.type === "shell" ? tools[1]!.detail.output : "").toContain("Build failed");
+
+    expect(tools[2]).toMatchObject({
+      name: "run_command",
+      status: "canceled",
+      error: null,
+      detail: { type: "shell", command: "sleep 999" },
+    });
+
+    // Verify incremental reader transitions the tool from "running" to "completed" when the SYSTEM_MESSAGE appends.
+    const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const host = { home: tempDir, env: { AGY_DATA_DIR: tempDir } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+
+    await writeFile(
+      fullPath,
+      jsonl([
+        { step_index: 1, type: "USER_INPUT", status: "DONE", content: "Install" },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          tool_calls: [{ name: "run_command", args: { CommandLine: "paseo plugin install" } }],
+        },
+        {
+          step_index: 3,
+          type: "GENERIC",
+          status: "RUNNING",
+          content: `Tool is running as a background task with task id: ${id}/task-1`,
+        },
+        { step_index: 4, type: "PLANNER_RESPONSE", status: "DONE", content: "Waiting." },
+      ]),
+    );
+
+    const reader = openAgyTranscript(
+      { path: fullPath, nativeSessionKey: id, agyRef: { kind: "id", value: id }, agyHost: host },
+      { pollMs: 50 },
+    );
+    try {
+      const s1 = await reader.snapshot();
+      const tool1 = s1.items.find((item) => item.type === "tool_call");
+      expect(tool1).toMatchObject({ status: "running", error: null });
+      expect(s1.turnState).toBe("idle");
+
+      await appendFile(
+        fullPath,
+        jsonl([
+          {
+            step_index: 5,
+            source: "SYSTEM",
+            type: "SYSTEM_MESSAGE",
+            status: "DONE",
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T05:00:29Z sender=${id}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id "${id}/task-1" finished with result:\nDuration: 5s\nCommand exited with code 0.\n\nCommand output:\nInstalled\n</SYSTEM_MESSAGE>`,
+          },
+        ]),
+      );
+
+      const s2 = await reader.snapshot();
+      const tool2 = s2.items.find((item) => item.type === "tool_call");
+      expect(tool2).toMatchObject({ status: "completed", error: null });
+      expect(tool2?.detail.type === "shell" ? tool2.detail.output : "").toContain("Installed");
+      expect(s2.turnState).toBe("idle");
+      expect(s2.extendsPrevious(s1)).toBe(true);
+    } finally {
+      reader.close();
+    }
+  });
 });
