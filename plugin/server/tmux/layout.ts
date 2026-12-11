@@ -166,20 +166,23 @@ export class TmuxLayout {
       rawSession = sessions[0]!.id;
     }
 
-    const fmt = ["#{session_id}", "#{window_id}", "#{pane_id}", "#{pane_current_path}"].join(TMUX_FIELD_SEP);
-    const args = ["new-window", "-d", "-P", "-F", fmt, "-t", rawSession];
-    if (params.cwd) args.push("-c", params.cwd);
+    const fmt = ["#{session_id}", "#{window_id}", "#{pane_id}", "#{pane_current_path}", "#{session_path}"].join(TMUX_FIELD_SEP);
+    // Without -c, tmux roots the window in the *calling client's* cwd (the Paseo daemon's), not the session's:
+    // default to the session's start directory so a new tab opens in its workspace.
+    const args = ["new-window", "-d", "-P", "-F", fmt, "-t", rawSession, "-c", params.cwd || "#{session_path}"];
     if (params.label?.trim()) args.push("-n", sanitizeSessionLabel(params.label));
 
     const { stdout } = await this.execTmux(args, { signal: options.signal });
-    const [sessionId, windowId, rawPaneId, reportedCwd] = stdout.replace(/\r?\n$/, "").split(TMUX_FIELD_SEP);
+    const [sessionId, windowId, rawPaneId, reportedCwd, sessionPath] = stdout.replace(/\r?\n$/, "").split(TMUX_FIELD_SEP);
     if (!sessionId || !windowId || !rawPaneId) {
       throw new BackendError("tmux_error", `Unexpected tmux new-window output: ${stdout.trim()}`);
     }
     const workspaceId = toTmuxWorkspaceId(sessionId);
     const tabId = toTmuxTabId(windowId);
     const paneId = toTmuxPaneId(rawPaneId);
-    const cwd = reportedCwd || params.cwd || null;
+    // `pane_current_path` is read before the new shell has changed directory, so it reports tmux's own cwd (or
+    // nothing): the start directory just passed with -c is the truth.
+    const cwd = params.cwd || sessionPath || reportedCwd || null;
     this.snapshots.invalidate();
     return {
       type: "tab_created",
