@@ -4,6 +4,8 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
 export type { PromptErrorCode } from "./harness/types.js";
 import { sleep } from "./backend/async.js";
+import { findDisallowedControlChar } from "./backend/shell-quote.js";
+import { formatLexicalRejection } from "./harness/prompt-guards.js";
 import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
@@ -363,6 +365,13 @@ export class PromptController {
     }
     const hasAttachments = imageParts.length > 0 || uploadedPaths.length > 0;
     if (!rawText.trim() && !hasAttachments) return fail("Prompt cannot be empty");
+    // One gate for every adapter and backend: a non-whitespace C0/DEL byte (Ctrl+C, Ctrl+D, Esc, ...) must never reach a
+    // terminal, whichever path delivers the text (adapter guard, backend `agent.prompt`, or a paste). Uploaded paths are
+    // inlined into the text, so they are checked too.
+    const controlChar = findDisallowedControlChar([rawText, ...uploadedPaths].join("\n"));
+    if (controlChar !== null) {
+      return fail(formatLexicalRejection(session.adapter.label, { kind: "control_char", codePoint: controlChar }));
+    }
     if (hasAttachments && isRemoteTarget([state.binding.terminalId, state.paneId])) {
       return fail("Local image and file attachments cannot be sent to a remote terminal pane");
     }

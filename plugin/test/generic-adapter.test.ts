@@ -301,6 +301,33 @@ describe("generic adapter in a session", () => {
     expect(count("pane.send_keys")).toBe(0); // submission is agent.prompt, never raw keystrokes
   });
 
+  it("refuses non-whitespace C0/DEL control characters before agent.prompt, so raw keys never reach the terminal", async () => {
+    for (const [char, hex] of [["\x03", "0x03"], ["\x04", "0x04"], ["\x1b", "0x1B"], ["\x7f", "0x7F"]] as const) {
+      const { session, events, count } = await world();
+      await session.prompt(prompt("p1", `abort${char}now`));
+      const results = events.flatMap((e) => e.type === "session.prompt_result" ? [e.result] : []);
+      expect(results, hex).toEqual([{ type: "failed", error: {
+        code: "not_written",
+        message: `Prompt contains a control character (${hex}), which cannot be safely sent to Generic; remove it or send it directly in the terminal.`,
+      } }]);
+      expect(count("agent.prompt"), hex).toBe(0);
+      expect(turnStates(events), hex).toEqual([]);
+      session.close();
+    }
+    // Tab, LF and CR stay allowed.
+    const { session, events, log } = await world();
+    await session.prompt(prompt("p2", "line one\n\tline two\r\n"));
+    expect(promptResults(events)).toEqual(["p2:turn"]);
+    expect(log.find((entry) => entry.method === "agent.prompt")?.params).toEqual({ target: "pane-1", text: "line one\n\tline two\r\n" });
+  });
+
+  it("refuses a control character in a slash command's arguments before agent.prompt", async () => {
+    const { session, events, count } = await world();
+    await session.prompt({ clientMessageId: "c1", delivery: "auto", input: { type: "command", name: "review", arguments: "x\x1b[2J" } });
+    expect(promptResults(events)).toEqual(["c1:failed"]);
+    expect(count("agent.prompt")).toBe(0);
+  });
+
   it("correlates the accepted ledger echo with its optimistic user row", async () => {
     const { session, events } = await world();
     await session.prompt(prompt("msg_123", "same text"));

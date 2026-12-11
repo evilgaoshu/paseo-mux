@@ -466,6 +466,14 @@ describe("TmuxClient (mocked tmux runner)", () => {
       ).rejects.toMatchObject({ code: "invalid_params" });
     }
     expect(calls.length).toBe(beforeCtrlCalls);
+
+    // 5. Bracketed pane.send_text also rejects them (after paste markers and NUL are stripped) before writing
+    for (const badText of ["bad\x03ctrl", "bad\x04eof", "bad\x1b[31mesc", "bad\x7fdel"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "tmux:%2", text: badText, bracketed: true }),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+    }
+    expect(calls.length).toBe(beforeCtrlCalls);
   });
 
   it("falls back to native ~/.claude/sessions/<fgPid>.json when tmux hook file is absent for Claude Code", async () => {
