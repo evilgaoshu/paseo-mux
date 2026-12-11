@@ -194,8 +194,8 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     env = sandboxEnv(root, paseoHome, socket);
 
     const out = openSync(daemonLog, "a");
-    // Own process group so teardown can signal the supervisor, its worker, the terminal worker and plugin processes at once.
-    daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], { env, cwd: workDir, stdio: ["ignore", out, out], detached: true });
+    // cwd differs from workDir so a tab that falls back to the daemon's cwd is caught. Own process group so teardown can signal the supervisor, its worker, the terminal worker and plugin processes at once.
+    daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], { env, cwd: root, stdio: ["ignore", out, out], detached: true });
     closeSync(out);
     let exited: string | null = null;
     daemon.once("exit", (code, signal) => {
@@ -310,6 +310,14 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     expect(pane.workspaceId).toBe(workspace.workspaceId);
     expect(pane.terminalId).toMatch(/^tmux:%\d+$/);
     expect(pane.terminalId).not.toBe(workspace.terminalId);
+    // The new tab opens in the workspace's folder, not in the daemon's working directory: both as reported and as
+    // the shell's actual cwd once it has started.
+    expect(pane.cwd).toBe(workDir);
+    const shellCwd = await waitFor("new tab's shell cwd", async () => {
+      const { stdout } = await tmux(["display-message", "-p", "-t", pane.terminalId.slice("tmux:".length), "#{pane_current_path}"]);
+      return stdout.trim() === workDir ? stdout.trim() : undefined;
+    }, 10_000).catch(async () => (await tmux(["display-message", "-p", "-t", pane.terminalId.slice("tmux:".length), "#{pane_current_path}"])).stdout.trim());
+    expect(shellCwd).toBe(workDir);
 
     // The panes exist on the sandbox tmux server itself.
     const { stdout } = await tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
