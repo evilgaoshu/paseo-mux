@@ -103,6 +103,43 @@ export async function piInputReachable(pid: number, deps: PiInputDeps = defaultD
   return false;
 }
 
+export interface PiCompanionProbe {
+  reachable: boolean;
+  current: boolean;
+  idle?: boolean;
+  hasDraft?: boolean | null;
+  dialogActive?: boolean;
+  hasPendingMessages?: boolean;
+}
+
+/**
+ * Lightweight companion probe for `pid`: reports whether a companion socket responds, whether its running code hash
+ * matches this plugin's bundled version, and (when `ref` matches) live idle/draft/dialog flags. Never throws.
+ */
+export async function probePiCompanion(
+  pid: number,
+  ref: AgentSessionRef | null,
+  signal?: AbortSignal,
+  deps: PiInputDeps = defaultDeps(),
+): Promise<PiCompanionProbe> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { reachable: false, current: false };
+  const outcome = await call(pid, "inspect", { ...(ref ? { ref } : {}), models: false }, signal, deps);
+  if (outcome.type !== "reply") return { reachable: false, current: false };
+  const { reply } = outcome;
+  const current = reply.companionSha256 === COMPANION_SHA256;
+  if (reply.type === "inspected") {
+    return {
+      reachable: true,
+      current,
+      idle: typeof reply.idle === "boolean" ? reply.idle : undefined,
+      hasDraft: reply.hasDraft === null || typeof reply.hasDraft === "boolean" ? reply.hasDraft : undefined,
+      dialogActive: typeof reply.dialogActive === "boolean" ? reply.dialogActive : undefined,
+      hasPendingMessages: typeof reply.hasPendingMessages === "boolean" ? reply.hasPendingMessages : undefined,
+    };
+  }
+  return { reachable: true, current };
+}
+
 interface RoundTrip { wrote: boolean; line?: string; message?: string; }
 
 function exchange(socketPath: string, payload: string, timeoutMs: number, signal?: AbortSignal): Promise<RoundTrip> {

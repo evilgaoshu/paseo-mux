@@ -203,6 +203,17 @@ export const companionStatusSchema = z.object({
 });
 export type CompanionStatus = z.infer<typeof companionStatusSchema>;
 
+export const companionReloadResultSchema = z.object({
+  status: z.enum(["reloaded", "skipped", "failed"]),
+  reason: z.string().optional(),
+});
+export type CompanionReloadResult = z.infer<typeof companionReloadResultSchema>;
+
+export const muxCompanionResultSchema = companionStatusSchema.extend({
+  reload: companionReloadResultSchema.optional(),
+});
+export type MuxCompanionResult = z.infer<typeof muxCompanionResultSchema>;
+
 /**
  * Paseo ToS safety check: Paseo's daemon enables usage polling by default (`daemon.usage.enabled !== false`),
  * which reads local agent OAuth credentials. Safe only when explicitly set to `false` in `$PASEO_HOME/config.json`.
@@ -481,14 +492,20 @@ export const quotaGroupSchema = z.object({
 export type QuotaGroupWire = z.infer<typeof quotaGroupSchema>;
 
 /**
- * The input companion (today only Pi's): read its status, or install it. Installing writes one file (this plugin's
- * bundled companion) into the agent's extensions directory and runs only on an explicit user action; nothing installs
- * it automatically. `replace` also overwrites a file at that path that isn't this plugin's companion (never a directory).
+ * The input companion (today only Pi's): read its status, install/replace it, or reload a running local agent so it
+ * picks up the installed companion. When `target` is supplied with `install`, `replace`, or `reload` and the file is
+ * current, the daemon attempts a safe in-place reload of that local idle pane and reports the outcome in `reload`.
  */
 export const muxCompanionRpc = defineRpc({
   name: "mux.companion",
-  input: z.object({ action: z.enum(["status", "install", "replace"]) }),
-  output: companionStatusSchema,
+  input: z.object({
+    action: z.enum(["status", "install", "replace", "reload"]),
+    target: z.object({
+      terminalId: z.string().min(1),
+      paneId: z.string().min(1),
+    }).optional(),
+  }),
+  output: muxCompanionResultSchema,
 });
 
 export const quotaSnapshotSchema = z.object({
