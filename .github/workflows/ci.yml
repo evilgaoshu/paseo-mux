@@ -104,7 +104,7 @@ jobs:
       - run: npm run test:herdr-core-smoke
 
   e2e-daemon:
-    name: Isolated paseo daemon + real tmux e2e (ubuntu-latest)
+    name: Isolated paseo daemon + real herdr-core & tmux e2e (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -121,6 +121,17 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
+      - name: Install herdr-core 0.1.23 (Linux)
+        run: |
+          HC_VERSION="0.1.23"
+          HC_SHA256="c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+          mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
+          curl -fsSL "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
+          echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
+          chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
+          echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
       - name: Install Paseo CLI
         run: npm install -g @getpaseo/cli@0.20.3 && paseo --version
       - run: npm ci
