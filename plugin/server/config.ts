@@ -14,10 +14,24 @@ export const CATALOG_STALE_MS = 5 * 60 * 1000;
 const READ_TIMEOUT_MS = 8000;
 const REFRESH_TIMEOUT_MS = 4000;
 
+export interface ModelCacheOptions {
+  /** Whether the adapter can launch new panes; attach-only adapters use an attach-only fallback label. */
+  canLaunch?: boolean;
+}
+
+const DEFAULT_FALLBACK_MODEL_LABEL = "Configured default";
+const ATTACH_ONLY_FALLBACK_MODEL_LABEL = "Attach existing terminal pane only";
+
 /** Install-wide model list from the most recent successful config read of any session. */
 export class ModelCache {
   private config: HarnessConfig | null = null;
   private readAt = 0;
+  private readonly fallbackModelLabel: string;
+
+  constructor(options?: ModelCacheOptions) {
+    this.fallbackModelLabel =
+      options?.canLaunch === false ? ATTACH_ONLY_FALLBACK_MODEL_LABEL : DEFAULT_FALLBACK_MODEL_LABEL;
+  }
   update(config: HarnessConfig): void { this.config = config; this.readAt = Date.now(); }
   get models(): readonly HarnessModel[] | null { return this.config?.models ?? null; }
   get empty(): boolean { return this.config === null; }
@@ -26,7 +40,7 @@ export class ModelCache {
   catalog(): ProviderCatalog {
     const config = this.config;
     if (!config || config.models.length === 0) {
-      return { models: [{ id: NATIVE_DEFAULT_MODEL, label: "Configured default", isDefault: true }], modes: [] };
+      return { models: [{ id: NATIVE_DEFAULT_MODEL, label: this.fallbackModelLabel, isDefault: true }], modes: [] };
     }
     const labelCount = new Map<string, number>();
     for (const model of config.models) labelCount.set(model.label, (labelCount.get(model.label) ?? 0) + 1);
@@ -81,7 +95,7 @@ export class ConfigController {
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
 
   constructor(private readonly session: MuxHarnessSession) {
-    this.cache = session.deps.modelCache ?? new ModelCache();
+    this.cache = session.deps.modelCache ?? new ModelCache({ canLaunch: Boolean(session.adapter.launch) });
   }
 
   private get adapter(): HarnessAdapter { return this.session.adapter; }
