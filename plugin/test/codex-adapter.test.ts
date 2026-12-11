@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,9 +6,11 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { bindingOf } from "../server/binding.js";
 import { BackendError } from "../server/backend/types.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
+import { resolveLayeredSessionRef } from "../server/backend/session-ref.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { codexAdapter, isCodexProcess } from "../server/harness/codex/adapter.js";
 import { CODEX_BUILTIN_COMMANDS } from "../server/harness/codex/commands.js";
+import { buildAgentProbeTable } from "../server/harness/registry.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
 const tempDirs: string[] = [];
@@ -57,6 +59,8 @@ describe("codexAdapter", () => {
     expect(codexAdapter.label).toBe("Codex");
     expect(codexAdapter.settingKey).toBe("enableCodex");
     expect(codexAdapter.nativeKinds).toEqual(["codex"]);
+    expect(codexAdapter.pidSessionStrategy).toBe("fg-first");
+    expect(typeof codexAdapter.readPidSessionId).toBe("function");
     expect(codexAdapter.muxIntegration).toBe("codex");
     expect(codexAdapter.binding).toBe("native-ref");
     expect(codexAdapter.sessionRefTiming).toBe("lazy");
@@ -282,5 +286,47 @@ describe("codexAdapter", () => {
       kind: "skill",
     });
     expect(commands.some((cmd) => cmd.name === "evil-link" || cmd.name === "evil-skill")).toBe(false);
+  });
+
+  it("wires readPidSessionId with fg-first strategy into AgentProbeTable and resolveLayeredSessionRef", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-mux-codex-layered-")));
+    tempDirs.push(root);
+    const procRoot = join(root, "proc");
+    const dayDir = join(root, ".codex", "sessions", "2026", "12", "11");
+    await mkdir(dayDir, { recursive: true });
+
+    const sessionId = "01a263bb-2910-72b1-8c8f-84cb38cfe055";
+    const rolloutPath = join(dayDir, `rollout-2026-12-11T07-25-33-${sessionId}.jsonl`);
+    await writeFile(rolloutPath, "{}\n", "utf8");
+
+    // Foreground process PID (888) differs from pgrp leader (999); fg-first must probe 888.
+    const fdDir = join(procRoot, "888", "fd");
+    await mkdir(fdDir, { recursive: true });
+    await symlink(rolloutPath, join(fdDir, "21"));
+
+    const probes = buildAgentProbeTable([codexAdapter]);
+    expect(probes.hasPidSessionReader("codex")).toBe(true);
+
+    const resolved = await resolveLayeredSessionRef({
+      agentKind: "codex",
+      argvSourcePrefix: "tmux",
+      isLocal: true,
+      foregroundArgv: ["codex", "--no-daemon"],
+      proc: {
+        pane_id: "tmux:%1",
+        shell_pid: 100,
+        foreground_process_group_id: 999,
+        tty: "/dev/pts/1",
+        foreground_processes: [{ pid: 888, name: "codex", argv0: "codex", argv: ["codex", "--no-daemon"] }],
+      },
+      pidContext: { home: root, env: {}, procRoot },
+      probes,
+    });
+    expect(resolved).toEqual({
+      source: "tmux:codex-pid",
+      agent: "codex",
+      kind: "id",
+      value: sessionId,
+    });
   });
 });

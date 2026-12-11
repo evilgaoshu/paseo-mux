@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { EMPTY_SUMMARY } from "../server/activity.js";
 import { foldCodexTranscriptLines } from "../server/harness/codex/activity.js";
-import { codexContextWindowForModel, parseCodexSnapshot } from "../server/harness/codex/transcript.js";
+import {
+  codexContextWindowForModel,
+  createCodexIncrementalParser,
+  parseCodexSnapshot,
+} from "../server/harness/codex/transcript.js";
 
 const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
 
@@ -413,5 +417,130 @@ describe("codex transcript parsing", () => {
       fiveHour: { usedPercent: 100 },
       updatedAt: "2026-12-06T10:10:00.000Z",
     });
+  });
+
+  it("maps event_msg:task_complete payload.error (object and string forms) to error items and error turn-end, bounded to 2000 chars", () => {
+    const unsupportedMsg = "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.";
+    const longMsg = "x".repeat(2500);
+    const lines = [
+      line({ timestamp: "2026-12-11T06:12:21.000Z", ordinal: 0, type: "session_meta", payload: { id: "err-sess" } }),
+      // Turn 1: real Codex v0.173+ object error payload
+      line({ timestamp: "2026-12-11T06:12:21.100Z", ordinal: 1, type: "event_msg", payload: { type: "task_started", turn_id: "turn-obj" } }),
+      line({ timestamp: "2026-12-11T06:12:21.200Z", ordinal: 2, type: "response_item", payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "Hello" }] } }),
+      line({
+        timestamp: "2026-12-11T06:12:29.619Z",
+        ordinal: 3,
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          root_turn_id: "turn-obj",
+          turn_id: "turn-obj",
+          last_agent_message: null,
+          error: { message: unsupportedMsg, codex_error_info: "model_not_found" },
+          started_at: 1796969541,
+          completed_at: 1796969549,
+          duration_ms: 7896,
+        },
+      }),
+      // Turn 2: string error payload (> 2000 chars)
+      line({ timestamp: "2026-12-11T06:13:00.000Z", ordinal: 4, type: "event_msg", payload: { type: "task_started", turn_id: "turn-str" } }),
+      line({
+        timestamp: "2026-12-11T06:13:01.000Z",
+        ordinal: 5,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-str", error: longMsg },
+      }),
+    ];
+
+    const snapAfterTurn1 = parseCodexSnapshot(lines.slice(0, 4), { namespace: "codex:err-sess" });
+    expect(snapAfterTurn1.turnState).toBe("idle");
+    expect(snapAfterTurn1.lastTurnEnd).toBe("error");
+    expect(snapAfterTurn1.lastTurnEndId).toBe("turn-obj");
+    expect(snapAfterTurn1.items.map((item) => item.type)).toEqual(["user_message", "error"]);
+    expect(snapAfterTurn1.items[1]).toMatchObject({ type: "error", message: unsupportedMsg });
+    expect(snapAfterTurn1.timestamps[snapAfterTurn1.items[1]!.id]).toBe("2026-12-11T06:12:29.619Z");
+
+    const fullSnap = parseCodexSnapshot(lines, { namespace: "codex:err-sess" });
+    expect(fullSnap.turnState).toBe("idle");
+    expect(fullSnap.lastTurnEnd).toBe("error");
+    expect(fullSnap.lastTurnEndId).toBe("turn-str");
+    const errors = fullSnap.items.filter((item) => item.type === "error");
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toMatchObject({ type: "error", message: unsupportedMsg });
+    expect(errors[1]?.type === "error" ? errors[1].message.length : 0).toBe(2000);
+    expect(errors[1]?.type === "error" ? errors[1].message.endsWith("…") : false).toBe(true);
+
+    // Incremental fold must match batch parse at every single line boundary.
+    const parser = createCodexIncrementalParser({ namespace: "codex:err-sess" });
+    const state = parser.createState({ path: "/tmp/err-sess.jsonl" });
+    for (let i = 0; i < lines.length; i++) {
+      parser.fold(state, [lines[i]!], i, { path: "/tmp/err-sess.jsonl" });
+      expect(parser.toSnapshot(state, { path: "/tmp/err-sess.jsonl" })).toEqual(
+        parseCodexSnapshot(lines.slice(0, i + 1), { namespace: "codex:err-sess" }),
+      );
+    }
+  });
+
+  it("deduplicates task_complete error against preceding same-turn event_msg:error without suppressing distinct or next-turn errors", () => {
+    const lines = [
+      // Turn 1: identical event_msg:error + task_complete error -> emit once, lastTurnEnd still "error"
+      line({ timestamp: "2026-12-11T06:20:00.000Z", ordinal: 0, type: "event_msg", payload: { type: "task_started", turn_id: "t1" } }),
+      line({ timestamp: "2026-12-11T06:20:01.000Z", ordinal: 1, type: "event_msg", payload: { type: "error", message: "Model unsupported" } }),
+      line({
+        timestamp: "2026-12-11T06:20:02.000Z",
+        ordinal: 2,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t1", error: { message: "Model unsupported" } },
+      }),
+      // Turn 2: same error message in task_complete with no preceding event_msg:error -> must emit!
+      line({ timestamp: "2026-12-11T06:21:00.000Z", ordinal: 3, type: "event_msg", payload: { type: "task_started", turn_id: "t2" } }),
+      line({
+        timestamp: "2026-12-11T06:21:01.000Z",
+        ordinal: 4,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t2", error: { message: "Model unsupported" } },
+      }),
+      // Turn 3: event_msg:error followed by task_complete with a different error -> emit both
+      line({ timestamp: "2026-12-11T06:22:00.000Z", ordinal: 5, type: "event_msg", payload: { type: "task_started", turn_id: "t3" } }),
+      line({ timestamp: "2026-12-11T06:22:01.000Z", ordinal: 6, type: "event_msg", payload: { type: "error", message: "Stream interrupted" } }),
+      line({
+        timestamp: "2026-12-11T06:22:02.000Z",
+        ordinal: 7,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t3", error: "Max retries exceeded" },
+      }),
+      // Turn 4: normal task_complete with null / empty error -> no error item, lastTurnEnd "completed"
+      line({ timestamp: "2026-12-11T06:23:00.000Z", ordinal: 8, type: "event_msg", payload: { type: "task_started", turn_id: "t4" } }),
+      line({
+        timestamp: "2026-12-11T06:23:01.000Z",
+        ordinal: 9,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t4", error: null },
+      }),
+    ];
+
+    const afterTurn1 = parseCodexSnapshot(lines.slice(0, 3), { namespace: "codex:dedup" });
+    expect(afterTurn1.lastTurnEnd).toBe("error");
+    expect(afterTurn1.lastTurnEndId).toBe("t1");
+    expect(afterTurn1.items).toHaveLength(1);
+    expect(afterTurn1.items[0]).toMatchObject({ type: "error", message: "Model unsupported" });
+
+    const fullSnap = parseCodexSnapshot(lines, { namespace: "codex:dedup" });
+    expect(fullSnap.turnState).toBe("idle");
+    expect(fullSnap.lastTurnEnd).toBe("completed");
+    expect(fullSnap.lastTurnEndId).toBe("t4");
+    expect(
+      fullSnap.items.filter((item) => item.type === "error").map((item) => item.message),
+    ).toEqual(["Model unsupported", "Model unsupported", "Stream interrupted", "Max retries exceeded"]);
+
+    // Verify incremental line-by-line parity across all turns.
+    const parser = createCodexIncrementalParser({ namespace: "codex:dedup" });
+    const state = parser.createState({ path: "/tmp/dedup.jsonl" });
+    for (let i = 0; i < lines.length; i++) {
+      parser.fold(state, [lines[i]!], i, { path: "/tmp/dedup.jsonl" });
+      expect(parser.toSnapshot(state, { path: "/tmp/dedup.jsonl" })).toEqual(
+        parseCodexSnapshot(lines.slice(0, i + 1), { namespace: "codex:dedup" }),
+      );
+    }
   });
 });
