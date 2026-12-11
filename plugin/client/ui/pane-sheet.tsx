@@ -44,17 +44,29 @@ function muxProvidersIncludes(providers: ReadonlySet<string> | readonly string[]
   return false;
 }
 
+/**
+ * The "Runs on <machine>" banner for a remote pane. `canOpenTerminal` is `actions.openTerminal`: Rex panes (and any
+ * pane without an attach command) can't be opened as a terminal, so the banner must not promise one.
+ */
 function remotePaneBanner(
   agent: { plain: boolean; provider: string | null; cwd: string | null },
   remoteMachine: string | null,
   canNavigate: boolean,
   hasOpenAgent: boolean,
+  canOpenTerminal: boolean,
   remoteHosts: RemoteHostsState | null | undefined,
   remoteStatus: RemoteMachineStatus | undefined,
 ): RemotePaneBannerSpec | null {
   if (!remoteMachine) return null;
   const title = `Runs on ${remoteMachine}`;
-  const defaultSetupText = `Here you can open its terminal${hasOpenAgent ? " and its chat" : ""}. Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`;
+  /** Ends a clause: "…here; you can already open its terminal." when the terminal is on offer, else "…here." */
+  const andTerminal = (text: string, when: "already" | "still") =>
+    canOpenTerminal ? `${text}; you can ${when} open its terminal.` : `${text}.`;
+  /** Appends "You can still open its terminal." as its own sentence when the terminal is on offer. */
+  const plusTerminal = (text: string, when: "already" | "still") =>
+    canOpenTerminal ? `${text} You can ${when} open its terminal.` : text;
+  const openHere = [canOpenTerminal ? "its terminal" : null, hasOpenAgent ? "its chat" : null].filter(Boolean).join(" and ");
+  const defaultSetupText = `${openHere ? `Here you can open ${openHere}. ` : ""}Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`;
   switch (remoteStatus?.kind) {
     case "ready": {
       if (hasOpenAgent || agent.plain || !canNavigate || !agent.provider) {
@@ -65,7 +77,7 @@ function remotePaneBanner(
         return {
           tone: "accent",
           title,
-          text: `Paseo host ${remoteStatus.hostLabel} does not register ${agent.provider} yet. Update paseo-mux on ${remoteMachine} to attach a chat here; you can already open its terminal.`,
+          text: andTerminal(`Paseo host ${remoteStatus.hostLabel} does not register ${agent.provider} yet. Update paseo-mux on ${remoteMachine} to attach a chat here`, "already"),
           showInstallCommand: true,
         };
       }
@@ -75,7 +87,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: `Can't attach a chat on Paseo host ${remoteStatus.hostLabel} because ${reason}. You can still open its terminal.`,
+        text: plusTerminal(`Can't attach a chat on Paseo host ${remoteStatus.hostLabel} because ${reason}.`, "still"),
         showInstallCommand: false,
       };
     }
@@ -83,7 +95,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: `Checking Paseo host ${remoteStatus.hostLabel}… You can already open its terminal.`,
+        text: plusTerminal(`Checking Paseo host ${remoteStatus.hostLabel}…`, "already"),
         showInstallCommand: false,
       };
     case "offline": {
@@ -96,7 +108,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: `Paseo host ${remoteStatus.hostLabel} is offline${detail}. Bring it online in Paseo to open or attach chats here; you can still open its terminal.`,
+        text: andTerminal(`Paseo host ${remoteStatus.hostLabel} is offline${detail}. Bring it online in Paseo to open or attach chats here`, "still"),
         showInstallCommand: false,
       };
     }
@@ -104,7 +116,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: `Paseo host ${remoteStatus.hostLabel} is online, but paseo-mux is not installed on it yet. Run this on ${remoteMachine} to open or attach chats here; you can already open its terminal.`,
+        text: andTerminal(`Paseo host ${remoteStatus.hostLabel} is online, but paseo-mux is not installed on it yet. Run this on ${remoteMachine} to open or attach chats here`, "already"),
         showInstallCommand: true,
       };
     case "no-backend":
@@ -112,30 +124,32 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: `paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex reachable there to open or attach chats here; you can already open its terminal.`,
+        text: andTerminal(`paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex reachable there to open or attach chats here`, "already"),
         showInstallCommand: false,
       };
     case "ambiguous":
       return {
         tone: "warning",
         title,
-        text: `Multiple Paseo hosts match ${remoteMachine}, so Mux won't guess which host to use. Give the host a unique name in Paseo or switch to it directly; you can still open its terminal.`,
+        text: andTerminal(`Multiple Paseo hosts match ${remoteMachine}, so Mux won't guess which host to use. Give the host a unique name in Paseo or switch to it directly`, "still"),
         showInstallCommand: false,
       };
     case "query-error":
       return {
         tone: "warning",
         title,
-        text: `Couldn't load chats from Paseo host ${remoteStatus.hostLabel} (${remoteStatus.error}). You can still open its terminal.`,
+        text: plusTerminal(`Couldn't load chats from Paseo host ${remoteStatus.hostLabel} (${remoteStatus.error}).`, "still"),
         showInstallCommand: false,
       };
     case "unmatched":
     case undefined:
       if (remoteHosts?.supported) {
+        // Hosts match on their exact label (or server ID): a host added as e.g. `user@10.0.0.5` never matches
+        // `homelab`, and reinstalling paseo-mux there wouldn't fix that, so point at the label first.
         return {
           tone: "accent",
           title,
-          text: `No online Paseo host named ${remoteMachine} matched. Run this on ${remoteMachine} and connect Paseo to it to open or attach chats here; you can already open its terminal.`,
+          text: andTerminal(`No online Paseo host named ${remoteMachine} matched. If ${remoteMachine} is already connected to Paseo, set that host's label to exactly "${remoteMachine}". Otherwise run this on ${remoteMachine} and connect Paseo to it to open or attach chats here`, "already"),
           showInstallCommand: true,
         };
       }
@@ -251,7 +265,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const copyText = useCopyText();
   const installCompanion = useInstallCompanion();
 
-  const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), remoteHosts, remoteStatus);
+  const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), actions.openTerminal, remoteHosts, remoteStatus);
   const piCompanion = isLocalPiAgent(agent) ? companion : null;
   const replacingCompanion = piCompanion?.action === "replace";
   const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
