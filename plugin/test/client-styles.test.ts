@@ -273,4 +273,29 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     }
     expect(seenSvgs.size).toBe(3);
   });
+
+  it("keeps compact sheet actions single-column nowrap stretched so buttons span full width with centered labels", async () => {
+    const { useStyles } = await loadStyles();
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const compactStyles = useStyles(THEME, true);
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const wideStyles = useStyles(THEME, false);
+
+    expect(compactStyles.actions).toMatchObject({
+      flexDirection: "column",
+      flexWrap: "nowrap",
+      alignItems: "stretch",
+    });
+    expect(wideStyles.actions).toMatchObject({
+      flexDirection: "row",
+      flexWrap: "wrap",
+      alignItems: "center",
+    });
+
+    for (const key of ["primaryText", "secondaryText", "destructiveText"] as const) {
+      expect(compactStyles[key]).toMatchObject({ flexShrink: 1, textAlign: "center" });
+    }
+    expect(compactStyles.codeBox.paddingLeft).toBeGreaterThan(compactStyles.codeBox.padding as number);
+  });
 });

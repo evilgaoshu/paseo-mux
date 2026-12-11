@@ -140,12 +140,12 @@ export function useStyles(theme: Theme, compact: boolean) {
 
       // Buttons (Paseo native full-pill buttons)
       primary: { ...button, backgroundColor: c.accent, borderColor: c.accent },
-      primaryText: { color: c.accentForeground, fontSize: 14, fontWeight: "500" as const },
+      primaryText: { color: c.accentForeground, fontSize: 14, fontWeight: "500" as const, flexShrink: 1, textAlign: "center" as const },
       secondary: { ...button, backgroundColor: p.surface3, borderColor: p.pillBorder },
-      secondaryText: { color: c.foreground, fontSize: 14, fontWeight: "500" as const },
+      secondaryText: { color: c.foreground, fontSize: 14, fontWeight: "500" as const, flexShrink: 1, textAlign: "center" as const },
       outline: { ...button, backgroundColor: "transparent", borderColor: p.borderControl },
       destructive: { ...button, backgroundColor: c.statusDanger, borderColor: c.statusDanger },
-      destructiveText: { color: p.dangerForeground, fontSize: 14, fontWeight: "500" as const },
+      destructiveText: { color: p.dangerForeground, fontSize: 14, fontWeight: "500" as const, flexShrink: 1, textAlign: "center" as const },
 
       // Small pill buttons inside a pane row; `rowButtonOn` uses Paseo's low-saturation accent tint.
       rowButton: { ...rowButtonBase, backgroundColor: p.surface3, borderColor: p.pillBorder },
@@ -290,11 +290,15 @@ export function useStyles(theme: Theme, compact: boolean) {
       // Sheets
       sheetSection: { gap: SPACE.sm },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
-      actions: { flexDirection: compact ? ("column" as const) : ("row" as const), flexWrap: "wrap" as const, gap: SPACE.sm, alignItems: compact ? ("stretch" as const) : ("center" as const) },
+      // In compact column mode, `flexWrap: "wrap"` triggers Yoga's multi-line column path where `alignContent`
+      // defaults to `flex-start`, shrinking stretched buttons to a left-aligned column and mis-centering labels.
+      actions: compact
+        ? { flexDirection: "column" as const, flexWrap: "nowrap" as const, gap: SPACE.sm, alignItems: "stretch" as const }
+        : { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: SPACE.sm, alignItems: "center" as const },
       detail: { flexDirection: "row" as const, gap: SPACE.md, alignItems: "flex-start" as const },
       detailLabel: { color: c.foregroundMuted, fontSize: 13, width: compact ? 96 : 120, flexShrink: 0 },
       detailValue: { color: c.foreground, fontSize: 13, flex: 1, minWidth: 0 },
-      codeBox: { backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, padding: SPACE.sm, flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
+      codeBox: { backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, padding: SPACE.sm, paddingLeft: SPACE.md, flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
 
       // Form fields (FolderField's shape included)
       input: {
