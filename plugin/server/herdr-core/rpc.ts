@@ -10,17 +10,23 @@ import {
   type JsonRpcResponse,
   mapHcRpcError,
   type PersistentRpcConn,
+  type RpcLane,
   RpcTransportError,
+  SLOW_LIST_RPC_METHODS,
 } from "./transport.js";
 import type { HcTerminal } from "./parse.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 
-/** Persistent UDS JSON-RPC connection and framed bracketed paste of `HerdrCoreClient`. */
+/** Persistent UDS JSON-RPC connections (fast + slow-list lanes) and framed bracketed paste of `HerdrCoreClient`. */
 export class HerdrCoreRpc {
   private readonly socketPath: string;
   private readonly maxBufferBytes: number;
   private readonly scope: DisposeScope;
-  private rpcConn: PersistentRpcConn | null = null;
+  private readonly lanes: Record<RpcLane, PersistentRpcConn | null> = {
+    fast: null,
+    list: null,
+  };
+  private readonly openConns = new Set<PersistentRpcConn>();
 
   constructor(deps: { socketPath: string; maxBufferBytes: number; scope: DisposeScope }) {
     this.socketPath = deps.socketPath;
@@ -28,11 +34,11 @@ export class HerdrCoreRpc {
     this.scope = deps.scope;
   }
 
-  /** Fails every in-flight request and drops the persistent socket (client dispose). */
+  /** Fails every in-flight request and drops all persistent (and retiring) sockets (client dispose). */
   closeConnection(error: unknown): void {
-    if (this.rpcConn) {
-      const conn = this.rpcConn;
-      this.rpcConn = null;
+    this.lanes.fast = null;
+    this.lanes.list = null;
+    for (const conn of [...this.openConns]) {
       conn.failAll(error);
     }
   }
@@ -244,7 +250,11 @@ export class HerdrCoreRpc {
     }
   }
 
-  private openRpcConn(): PersistentRpcConn {
+  private laneForMethod(method: string): RpcLane {
+    return SLOW_LIST_RPC_METHODS.has(method) ? "list" : "fast";
+  }
+
+  private openRpcConn(lane: RpcLane): PersistentRpcConn {
     const sock = connect({ path: this.socketPath });
     sock.setEncoding("utf8");
 
@@ -257,6 +267,7 @@ export class HerdrCoreRpc {
     ready.catch(() => undefined);
 
     const conn: PersistentRpcConn = {
+      lane,
       socket: sock,
       buffer: "",
       bufferBytes: 0,
@@ -271,7 +282,8 @@ export class HerdrCoreRpc {
       failAll: (err: unknown) => {
         if (conn.closed) return;
         conn.closed = true;
-        if (this.rpcConn === conn) this.rpcConn = null;
+        if (this.lanes[conn.lane] === conn) this.lanes[conn.lane] = null;
+        this.openConns.delete(conn);
         const error = err instanceof Error ? err : new Error(String(err));
         if (!conn.isReady) rejectReady(error);
         const inflight = [...conn.pending.values()];
@@ -364,19 +376,20 @@ export class HerdrCoreRpc {
       if (conn.bufferBytes > this.maxBufferBytes) overflow();
     });
 
-    this.rpcConn = conn;
+    this.lanes[lane] = conn;
+    this.openConns.add(conn);
     return conn;
   }
 
-  private getOrOpenRpcConn(): { conn: PersistentRpcConn; reused: boolean } {
-    const existing = this.rpcConn;
+  private getOrOpenRpcConn(lane: RpcLane): { conn: PersistentRpcConn; reused: boolean } {
+    const existing = this.lanes[lane];
     if (existing && !existing.closed && !existing.retiring && !existing.socket.destroyed && existing.socket.writable) {
       return { conn: existing, reused: existing.isReady || existing.completedCount > 0 };
     }
     if (existing && !existing.closed && !existing.retiring) {
       existing.failAll(new RpcTransportError("herdr-core socket is no longer writable"));
     }
-    return { conn: this.openRpcConn(), reused: false };
+    return { conn: this.openRpcConn(lane), reused: false };
   }
 
   private rpcCallOnConn(
@@ -421,9 +434,9 @@ export class HerdrCoreRpc {
         } else {
           if (retireIfBusy) {
             // A timed-out request may mean the daemon is stuck on this connection. Keep the other in-flight requests
-            // (they may still be answered), but route new ones to a fresh socket instead of queueing them behind it.
+            // (they may still be answered), but route new ones on this lane to a fresh socket instead of queueing them behind it.
             conn.retiring = true;
-            if (this.rpcConn === conn) this.rpcConn = null;
+            if (this.lanes[conn.lane] === conn) this.lanes[conn.lane] = null;
           }
           this.updateRpcSocketRef(conn);
         }
@@ -506,7 +519,8 @@ export class HerdrCoreRpc {
   ): Promise<unknown> {
     const effective = this.scope.effectiveSignal(signal);
     if (effective.aborted) throw new BackendError("aborted", "herdr-core request aborted");
-    const { conn, reused } = this.getOrOpenRpcConn();
+    const lane = this.laneForMethod(method);
+    const { conn, reused } = this.getOrOpenRpcConn(lane);
     try {
       return await this.rpcCallOnConn(conn, method, params, timeoutMs, effective);
     } catch (err) {
@@ -518,7 +532,7 @@ export class HerdrCoreRpc {
         conn.closed &&
         IDEMPOTENT_RPC_METHODS.has(method);
       if (!canRetry) throw err;
-      const { conn: fresh } = this.getOrOpenRpcConn();
+      const { conn: fresh } = this.getOrOpenRpcConn(lane);
       return this.rpcCallOnConn(fresh, method, params, timeoutMs, effective);
     }
   }
