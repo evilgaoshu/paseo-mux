@@ -105,10 +105,10 @@ async function block(rig: Rig): Promise<void> {
   await rig.session.live.reconcile();
 }
 
-it("advertises permission and plugin timeline rows only for an adapter that supports approvals", async () => {
+it("advertises permission only for an adapter that supports approvals and always advertises plugin timeline rows", async () => {
   expect(supportsApprovals(makeFakeAdapter())).toBe(false);
   expect(capabilitiesFor(makeFakeAdapter())).not.toContain("permission");
-  expect(capabilitiesFor(makeFakeAdapter())).not.toContain("timeline.plugin");
+  expect(capabilitiesFor(makeFakeAdapter())).toContain("timeline.plugin");
   const half = { ...makeFakeAdapter(undefined, { approvals: new FakeApprovals() }), resolveApproval: undefined };
   expect(capabilitiesFor(half)).not.toContain("permission");
   expect(capabilitiesFor(makeFakeAdapter(undefined, { approvals: new FakeApprovals() }))).toEqual(expect.arrayContaining(["permission", "timeline.plugin"]));

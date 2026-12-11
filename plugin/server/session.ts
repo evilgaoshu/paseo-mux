@@ -17,6 +17,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow, type TimelineState } from "./timeline.js";
+import { compactTimelineSnapshot } from "./compact-timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
@@ -68,6 +69,8 @@ export interface SessionDeps {
   promptSettleMs?: number;
   /** Capabilities negotiated on the provider connection (gates optional Paseo 0.19+ events like `session.metrics`). */
   negotiatedCapabilities?: readonly string[];
+  /** Collapse consecutive thinking and exploratory/command tool calls into compact plugin activity groups (default `true`). */
+  compactTimeline?: boolean;
   /** Tests: replaces the real timer between approval polls. Must resolve on abort. */
   approvalSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** Tests: override how long a disconnect must persist before emitting a warning notice (default 5000ms). */
@@ -125,7 +128,7 @@ export interface SessionState {
   staleWorking: { endId: string | undefined; echoed: boolean } | null;
   tracker: TurnTracker;
 }
-const CAPABILITIES = ["prompt.message", "prompt.image", "session.can_stop_runtime", "session.list", "session.metrics", "session.persistence"] as const;
+const CAPABILITIES = ["prompt.message", "prompt.image", "session.can_stop_runtime", "session.list", "session.metrics", "session.persistence", "timeline.plugin"] as const;
 /** Capabilities a session of this adapter supports; provider-level negotiation uses the same list. */
 export function capabilitiesFor(adapter: HarnessAdapter): readonly string[] {
   return [
@@ -133,7 +136,7 @@ export function capabilitiesFor(adapter: HarnessAdapter): readonly string[] {
     ...(adapter.supportsSteer ? ["prompt.steer"] : []),
     ...(typeof adapter.listCommands === "function" ? ["prompt.command"] : []),
     ...(supportsConfigure(adapter) ? ["session.configure"] : []),
-    ...(supportsApprovals(adapter) ? ["permission", "timeline.plugin"] : []),
+    ...(supportsApprovals(adapter) ? ["permission"] : []),
   ];
 }
 
@@ -271,6 +274,13 @@ export class MuxHarnessSession {
   get signal(): AbortSignal { return this.controller.signal; }
   get isAborted(): boolean { return this.signal.aborted; }
   get capabilities(): readonly string[] { return capabilitiesFor(this.adapter); }
+  get compactTimeline(): boolean { return this.deps.compactTimeline !== false; }
+  /** Apply Mode A timeline compaction when enabled and `timeline.plugin` is negotiated/supported. */
+  transformSnapshot(snapshot: TranscriptSnapshot): TranscriptSnapshot {
+    const activeCapabilities = this.deps.negotiatedCapabilities ?? this.capabilities;
+    if (!this.compactTimeline || !activeCapabilities.includes("timeline.plugin")) return snapshot;
+    return compactTimelineSnapshot(snapshot, { cwd: this.state.binding.cwd || undefined });
+  }
   current(generation: number): boolean { return !this.isAborted && this.state.generation === generation; }
   emit(event: ProviderEvent): void {
     if (this.isAborted) return;
@@ -570,7 +580,7 @@ export class MuxHarnessSession {
         ? await this.importTitleRow(snapshot.title) : null;
       if (!this.current(generation)) { this.deferred = null; return; }
       if (titleRow) this.state.binding.importTitled = true;
-      const seeded = seedTimeline(snapshot, this.state.binding.submittedMessages);
+      const seeded = seedTimeline(this.transformSnapshot(snapshot), this.state.binding.submittedMessages);
       this.state.timeline = seeded.state;
       emitOpened();
       if (titleRow) this.emit(titleRow);

@@ -221,6 +221,12 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
     },
     [settings, afterSave],
   );
+  const toggleCompactTimeline = useCallback(
+    async (compactTimeline: boolean) => {
+      if (await settings.save({ ...settings.values, compactTimeline }, settings.revision)) afterSave();
+    },
+    [settings, afterSave],
+  );
   const changeBackendMode = useCallback(
     async (backendMode: BackendMode) => {
       if (await settings.save({ ...settings.values, backendMode }, settings.revision)) afterSave();
@@ -309,6 +315,17 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
               onValueChange={(enabled) => void toggleHarness(toggle.key, enabled)}
             />
           ))}
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="Timeline">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Compact tool & thinking activity"
+            hint="Collapse consecutive thinking, shell, and read steps into one expandable row. File edits keep native diff cards. Applies to newly opened or reloaded chats."
+            value={settings.values.compactTimeline ?? true}
+            disabled={settings.saving}
+            onValueChange={(enabled) => void toggleCompactTimeline(enabled)}
+          />
         </SettingsCard>
       </SettingsSection>
       {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
