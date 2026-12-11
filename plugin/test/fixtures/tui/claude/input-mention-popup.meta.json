@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-mention-popup",
+  "description": "`@` file-mention popup open for `look at @src` (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, Enter never pressed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "send-keys -l 'look at @src'",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-11T00:30:22.089Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "902ac85fb6d3d19210616c1c78b67a74e605cccc45827f8c61b6433f6298cf91"
+}

@@ -175,6 +175,11 @@ const CODEX_PLACEHOLDER_RE =
 const CODEX_BASH_PLACEHOLDER_RE = /^run a local shell command\.?$/i;
 const CODEX_EXPLICIT_FOOTER_RE =
   /^(?:(?!\s*[›!]).)*(?:\?\s*for\s+shortcuts\b|\b\d+%\s*(?:context\s+)?left\b|\btab\s+to\s+queue\b|\bctrl\+[a-z]\b|\benter\s+to\s+steer\b|\brun\s+a\s+local\s+shell\s+command\b|\b(?:workspace-write|danger-full-access|full\s+access|read-only|on-request|auto-edit)\b|\bcontext\s+left\b|\btokens\s+used\b)/i;
+/**
+ * Codex status line that replaces the shortcuts hint once text is typed or shell mode is on (real Codex 0.172:
+ * `⚠ 2 warnings · f2 to view`, `Shell mode · ⚠ 2 warnings · f2 to view`). Anchored to the whole line.
+ */
+const CODEX_STATUS_LINE_RE = /^\s*(?=\S)(?:shell\s+mode\s*(?:·\s*)?)?(?:⚠\s*\d+\s+warnings?\s*·\s*f\d+\s+to\s+view)?\s*$/i;
 const CODEX_MODEL_FOOTER_RE =
   /^\s*(?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex(?:-[a-z0-9._-]+)?)(?:\s*·|\s+\S|\s*$)/i;
 
@@ -972,7 +977,7 @@ function parseClaudeInputBox(screen: NormalizedScreen, options: ParseInputBoxOpt
 }
 
 const CODEX_FOOTER_MATCHER: FooterMatcher = {
-  isExplicitFooter: (line) => CODEX_EXPLICIT_FOOTER_RE.test(line.trim()),
+  isExplicitFooter: (line) => CODEX_EXPLICIT_FOOTER_RE.test(line.trim()) || CODEX_STATUS_LINE_RE.test(line),
   isStatusBar: (line) => !CODEX_PROMPT_LINE_RE.test(line) && CODEX_MODEL_FOOTER_RE.test(line.trim()),
 };
 
@@ -1182,7 +1187,10 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   const effectiveText =
     classified.kind === "draft" ? classified.text : classified.kind === "unknown" ? joinedPlain : "";
 
-  const aboveOverlay = detectCompletionOverlayAbove(lines, promptIdx, effectiveText, CODEX_FOOTER_MATCHER);
+  // Real Codex 0.172 draws its `/` and `@` popups above the unframed composer with one blank line in between
+  // (`› /model  choose …`, blank, `› /mo`). Look past that single blank line; this can only add refusals.
+  const aboveTopIdx = promptIdx >= 2 && lines[promptIdx - 1]!.trim() === "" ? promptIdx - 1 : promptIdx;
+  const aboveOverlay = detectCompletionOverlayAbove(lines, aboveTopIdx, effectiveText, CODEX_FOOTER_MATCHER);
   let overlay: DetectedOverlay | null = aboveOverlay;
   if (!overlay && belowOverlay && middleNonEmpty.length > 0) {
     const highlighted =

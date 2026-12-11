@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "input-placeholder",
+  "description": "Idle, empty box showing the dim placeholder suggestion (ANSI; isolated CODEX_HOME with the temp repo pre-trusted, placeholder API key, Enter never pressed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.172.0",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "(nothing typed)",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-11T00:32:10.516Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "a472cee2605ca46b6be9b2fefac912446e587bf4e8a8077494edcc6e1d9f22db"
+}

@@ -50,18 +50,34 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   captureAnsi?: boolean;
  *   isolatedConfig: boolean;
  *   gitInit?: boolean;
+ *   cols?: number;
+ *   rows?: number;
+ *   input?: string;
  *   argv: string[];
  *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
  *   extraEnv?: (ctx: { cwd: string; configDir: string }) => Record<string, string>;
  *   secrets?: () => string[];
  *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
- *   interact?: (ctx: {
- *     sendKeys: (keys: string[]) => Promise<void>;
- *     sendText: (text: string) => Promise<void>;
- *     waitStable: (ms?: number) => Promise<string>;
- *     capture: () => Promise<string>;
- *   }) => Promise<string | null>;
+ *   interact?: (ctx: InteractContext) => Promise<string | null>;
  * }} ScenarioSpec
+ *
+ * `cols` / `rows` override the CLI geometry for one scenario; `input` is a human-readable note of what was typed,
+ * recorded in the meta.
+ *
+ * @typedef {{
+ *   sendKeys: (keys: string[]) => Promise<void>;
+ *   sendText: (text: string) => Promise<void>;
+ *   pasteText: (text: string) => Promise<void>;
+ *   sleep: (ms: number) => Promise<void>;
+ *   waitStable: (ms?: number) => Promise<string>;
+ *   waitFor: (pattern: RegExp, timeoutMs?: number) => Promise<string | null>;
+ *   capture: () => Promise<string>;
+ * }} InteractContext
+ *
+ * `sendText` types with `send-keys -l` (what the tmux backend does for single-line prompts); `pasteText` uses
+ * `set-buffer` + `paste-buffer -p` (bracketed paste, what it does for multi-line prompts). Neither presses Enter.
+ * `capture` returns the pane in the scenario's capture format; `waitFor` matches `pattern` against the
+ * ANSI-stripped pane, lets it settle and returns the settled frame (or `null` on timeout).
  *
  * @typedef {{
  *   cwd?: string;
@@ -84,6 +100,10 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
 const USAGE = `Usage: node scripts/capture-tui-fixtures.mjs [options]
 
 Capture real TUI screens from local agent CLIs in an isolated temporary tmux server.
+
+Safe-mode scenarios include \`input-*\` prompt-box screens (Claude Code, Codex) captured with \`capture-pane -e\`:
+text is typed or pasted into the box but Enter is never pressed, and the agent runs with an isolated config dir
+and a placeholder API key, so nothing can reach a model.
 
 Options:
   --agents <list>      Comma-separated agents: claude,codex,pi,agy (default: all)
@@ -617,6 +637,232 @@ async function waitForDialog(capture, pattern, timeoutMs) {
   return null;
 }
 
+/** Dummy files seeded into the temp workspace so `@` file mentions have candidates. */
+const DUMMY_WORKSPACE_FILES = /** @type {const} */ ([
+  ["README.md", "# demo workspace\n"],
+  ["package.json", '{ "name": "demo", "private": true }\n'],
+  ["src/app.ts", "export const app = 1;\n"],
+  ["src/util.ts", "export const util = 2;\n"],
+  ["docs/guide.md", "# guide\n"],
+]);
+
+/** @param {string} cwd */
+async function seedDummyWorkspace(cwd) {
+  for (const [rel, content] of DUMMY_WORKSPACE_FILES) {
+    await fsp.mkdir(path.dirname(path.join(cwd, rel)), { recursive: true });
+    await fsp.writeFile(path.join(cwd, rel), content);
+  }
+}
+
+/** Settle delay the tmux split path waits between writing a prompt and re-reading the box (`tui-prompt.ts`). */
+export const PROMPT_SETTLE_MS = 120;
+
+/** A long bracketed paste (40 lines, > 3000 chars) that both Claude Code and Codex collapse into a paste badge. */
+export const LONG_PASTE_TEXT = Array.from(
+  { length: 40 },
+  (_, i) => `Line ${i + 1} of a pasted note about the parser fixtures and the prompt guard behaviour.`,
+).join("\n");
+
+/** A short multi-line paste that both TUIs show inline (no badge). */
+export const SHORT_MULTILINE_TEXT = "first line of the draft\nsecond line of the draft\nthird line";
+
+/** A single-line draft long enough to wrap inside a 120-column box. */
+export const WRAPPED_DRAFT_TEXT =
+  "please read the parser in src/app.ts and the helpers in src/util.ts, then explain how the prompt box is detected and which screens are treated as an open completion menu";
+
+/**
+ * @typedef {{
+ *   scenario: string;
+ *   description: string;
+ *   input: string;
+ *   cols?: number;
+ *   run: (ctx: InteractContext) => Promise<string | null>;
+ * }} InputStep
+ */
+
+/**
+ * Prompt-box screens shared by Claude Code and Codex. Text is typed (`send-keys -l`) or pasted (`paste-buffer -p`)
+ * but Enter is never sent; each scenario starts a fresh agent, and the tmux server is killed after the capture.
+ * @param {"claude" | "codex"} agent
+ * @param {RegExp} readyPattern  visible once the agent accepts input
+ * @returns {InputStep[]}
+ */
+function inputBoxSteps(agent, readyPattern) {
+  /** @param {InteractContext} ctx */
+  const ready = async (ctx) => {
+    if ((await ctx.waitFor(readyPattern, 30_000)) === null) return false;
+    await ctx.waitStable(3000);
+    return true;
+  };
+  /**
+   * Type `text` and return the settled screen once `pattern` shows.
+   * @param {string} text
+   * @param {RegExp} pattern
+   */
+  const typed = (text, pattern) => /** @param {InteractContext} ctx */ async (ctx) => {
+    if (!(await ready(ctx))) return null;
+    await ctx.sendText(text);
+    return ctx.waitFor(pattern, 15_000);
+  };
+  /**
+   * Type `text` and capture after exactly the split path's settle delay (what its post-paste check sees).
+   * @param {string} text
+   */
+  const typedAfterSettle = (text) => /** @param {InteractContext} ctx */ async (ctx) => {
+    if (!(await ready(ctx))) return null;
+    await ctx.sendText(text);
+    await ctx.sleep(PROMPT_SETTLE_MS);
+    return ctx.capture();
+  };
+  /**
+   * @param {string} text
+   * @param {RegExp} pattern
+   */
+  const pasted = (text, pattern) => /** @param {InteractContext} ctx */ async (ctx) => {
+    if (!(await ready(ctx))) return null;
+    await ctx.pasteText(text);
+    return ctx.waitFor(pattern, 15_000);
+  };
+  const slashFilter = agent === "claude" ? "/eff" : "/mo";
+  const slashFilterRe = agent === "claude" ? /^\s+❯ \/effort\s{2,}\S/m : /^› \/model\s{2,}\S/m;
+  const promptGlyph = agent === "claude" ? "❯" : "›";
+  const slashRows = agent === "claude" ? /\/add-dir\b/ : /\/model\b/;
+
+  /** @type {InputStep[]} */
+  const steps = [
+    {
+      scenario: "input-placeholder",
+      description: "Idle, empty box showing the dim placeholder suggestion",
+      input: "(nothing typed)",
+      run: async (ctx) => ((await ready(ctx)) ? ctx.capture() : null),
+    },
+    {
+      scenario: "input-draft",
+      description: "Single-line draft typed with send-keys -l, not submitted",
+      input: "send-keys -l 'fix the failing parser test'",
+      run: typed("fix the failing parser test", /fix the failing parser test/),
+    },
+    {
+      scenario: "input-draft-wrapped",
+      description: "Long single-line draft that wraps across box rows, not submitted",
+      input: "send-keys -l <WRAPPED_DRAFT_TEXT>",
+      run: typed(WRAPPED_DRAFT_TEXT, /completion menu/),
+    },
+    {
+      scenario: "input-draft-multiline",
+      description: "Short three-line bracketed paste shown inline, not submitted",
+      input: "paste-buffer -p <SHORT_MULTILINE_TEXT>",
+      run: pasted(SHORT_MULTILINE_TEXT, /third line/),
+    },
+    {
+      scenario: "input-mention-popup",
+      description: "`@` file-mention popup open for `look at @src`",
+      input: "send-keys -l 'look at @src'",
+      run: typed("look at @src", agent === "claude" ? /\+ src\/app\.ts/ : /app\.ts\s+src\//),
+    },
+    {
+      scenario: "input-slash-popup",
+      description: "`/` slash-command popup open with the first row highlighted",
+      input: "send-keys -l '/'",
+      run: typed("/", slashRows),
+    },
+    {
+      scenario: "input-slash-filtered",
+      description: `Slash popup filtered by \`${slashFilter}\` with the matching row highlighted`,
+      input: `send-keys -l '${slashFilter}'`,
+      run: typed(slashFilter, slashFilterRe),
+    },
+    {
+      scenario: "input-slash-popup-narrow",
+      description: "`/` slash-command popup in a 70-column window",
+      input: "send-keys -l '/'",
+      cols: 70,
+      run: typed("/", slashRows),
+    },
+    {
+      scenario: "input-slash-filtered-narrow",
+      description: `Slash popup filtered by \`${slashFilter}\` in a 70-column window`,
+      input: `send-keys -l '${slashFilter}'`,
+      cols: 70,
+      run: typed(slashFilter, slashFilterRe),
+    },
+    {
+      scenario: "input-bash-empty",
+      description: "Shell mode entered with `!`, nothing typed after it",
+      input: "send-keys -l '!'",
+      run: typed("!", agent === "claude" ? /^!\s/m : /shell mode/i),
+    },
+    {
+      scenario: "input-bash-draft",
+      description: "Shell mode with `ls -la` typed after `!`, not run",
+      input: "send-keys -l '!' then send-keys -l 'ls -la'",
+      run: async (ctx) => {
+        if (!(await ready(ctx))) return null;
+        await ctx.sendText("!");
+        if ((await ctx.waitFor(agent === "claude" ? /^!\s/m : /shell mode/i, 10_000)) === null) return null;
+        await ctx.sendText("ls -la");
+        return ctx.waitFor(/^!\s*ls -la/m, 10_000);
+      },
+    },
+    {
+      scenario: "input-cmd-hint",
+      description: "`/model ` typed: the slash command with its argument hint / options, if any",
+      input: "send-keys -l '/model '",
+      run: typed("/model ", new RegExp(`^${promptGlyph}\\s/model`, "m")),
+    },
+    {
+      scenario: "input-paste-badge",
+      description: "Long bracketed paste (40 lines, 3311 chars) collapsed into the paste badge, not submitted",
+      input: "load-buffer + paste-buffer -p <LONG_PASTE_TEXT>",
+      run: pasted(LONG_PASTE_TEXT, /\[Pasted (?:text|Content)/i),
+    },
+  ];
+
+  if (agent === "claude") {
+    steps.push(
+      {
+        scenario: "input-placeholder-narrow60",
+        description: "Idle box with placeholder in a 60-column window (where a wrapped `/effort` footer used to appear)",
+        input: "(nothing typed)",
+        cols: 60,
+        run: async (ctx) => ((await ready(ctx)) ? ctx.capture() : null),
+      },
+      {
+        scenario: "input-placeholder-narrow80",
+        description: "Idle box with placeholder in an 80-column window",
+        input: "(nothing typed)",
+        cols: 80,
+        run: async (ctx) => ((await ready(ctx)) ? ctx.capture() : null),
+      },
+      {
+        scenario: "input-cmd-args",
+        description: "`/model sonnet` typed in one send-keys -l burst, settled (issue #86 question a)",
+        input: "send-keys -l '/model sonnet'",
+        run: typed("/model sonnet", /^❯\s\/model sonnet/m),
+      },
+      {
+        scenario: "input-cmd-args-settle",
+        description: `\`/model sonnet\` typed in one send-keys -l burst, captured ${PROMPT_SETTLE_MS} ms later like the split path's post-paste check`,
+        input: "send-keys -l '/model sonnet'",
+        run: typedAfterSettle("/model sonnet"),
+      },
+      {
+        scenario: "input-mention-trailing",
+        description: "Prompt ending in `@src/app` typed in one send-keys -l burst, settled (issue #86 question b)",
+        input: "send-keys -l 'please review @src/app'",
+        run: typed("please review @src/app", /\+ src\/app\.ts/),
+      },
+      {
+        scenario: "input-mention-trailing-settle",
+        description: `Prompt ending in \`@src/app\` typed in one send-keys -l burst, captured ${PROMPT_SETTLE_MS} ms later like the split path's post-paste check`,
+        input: "send-keys -l 'please review @src/app'",
+        run: typedAfterSettle("please review @src/app"),
+      },
+    );
+  }
+  return steps;
+}
+
 /**
  * Build the deterministic list of capture scenarios for the requested agents.
  * Safe scenarios never spend LLM tokens or mutate user config directories.
@@ -680,6 +926,39 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           );
         },
       });
+      for (const step of inputBoxSteps("claude", /Try "|^❯/m)) {
+        specs.push({
+          agent: "claude",
+          scenario: step.scenario,
+          description: `${step.description} (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, Enter never pressed)`,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          captureMode: "safe",
+          isolatedConfig: true,
+          gitInit: true,
+          captureAnsi: true,
+          input: step.input,
+          ...(step.cols ? { cols: step.cols } : {}),
+          // Not `--bare`: real sessions run without it (Claude Code 2.1.345 shows the dim placeholder either way).
+          argv: ["claude"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await seedDummyWorkspace(cwd);
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true } },
+              }),
+            );
+          },
+          interact: step.run,
+        });
+      }
       if (includePrompts) {
         /**
          * Opt-in LLM-backed Claude tool-approval capture in an isolated, pre-trusted CLAUDE_CONFIG_DIR. The dialog is
@@ -779,6 +1058,36 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
         },
       });
+      for (const step of inputBoxSteps("codex", /^›\s/m)) {
+        specs.push({
+          agent: "codex",
+          scenario: step.scenario,
+          description: `${step.description} (ANSI; isolated CODEX_HOME with the temp repo pre-trusted, placeholder API key, Enter never pressed)`,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          captureMode: "safe",
+          isolatedConfig: true,
+          gitInit: true,
+          captureAnsi: true,
+          input: step.input,
+          ...(step.cols ? { cols: step.cols } : {}),
+          argv: ["codex", "-c", 'approval_policy="on-request"'],
+          extraEnv: ({ configDir }) => ({
+            CODEX_HOME: configDir,
+            OPENAI_API_KEY: placeholderOpenAiKey,
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await seedDummyWorkspace(cwd);
+            await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
+            // Pre-trust only the throwaway repo, and skip the update banner so it does not push the composer around.
+            await fsp.writeFile(
+              path.join(configDir, "config.toml"),
+              `check_for_update_on_startup = false\n\n[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`,
+            );
+          },
+          interact: step.run,
+        });
+      }
       if (includePrompts) {
         const authSeed = createHostCodexAuthSeed();
         specs.push({
@@ -1295,9 +1604,9 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       "-s",
       sessionName,
       "-x",
-      String(opts.cols),
+      String(spec.cols ?? opts.cols),
       "-y",
-      String(opts.rows),
+      String(spec.rows ?? opts.rows),
       "-c",
       cwd,
       "--",
@@ -1317,6 +1626,26 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
         extraSecrets: spec.secrets ? spec.secrets() : [],
       });
 
+    /** @param {number} ms */
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    /**
+     * Poll until the visible (ANSI-stripped) pane matches `pattern`, let it settle, and return the settled frame.
+     * @param {RegExp} pattern
+     * @param {number} [timeoutMs]
+     */
+    const waitFor = async (pattern, timeoutMs = opts.timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(200);
+        if (!pattern.test(stripAnsiEscapes(await capturePane()))) continue;
+        await sleep(1200);
+        const settled = await capturePane();
+        if (pattern.test(stripAnsiEscapes(settled))) return settled;
+      }
+      return null;
+    };
+
     let rawScreen = await waitStable(opts.timeoutMs);
     if (spec.interact) {
       const interacted = await spec.interact({
@@ -1326,11 +1655,18 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
         sendText: async (text) => {
           await runTmux(["send-keys", "-l", "-t", targetPane, "--", text]);
         },
+        pasteText: async (text) => {
+          // Same as the tmux backend's bracketed `sendText`: a named buffer pasted with `-p` and deleted (`-d`).
+          await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
+          await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+        },
+        sleep,
         waitStable,
+        waitFor,
         capture: capturePane,
       });
       if (interacted === null) {
-        const last = redact(await capturePane().catch(() => "")).text;
+        const last = stripAnsiEscapes(redact(await capturePane().catch(() => "")).text);
         throw new Error(
           `${spec.agent}/${spec.scenario}: the expected screen never appeared; nothing was written. Last (redacted) screen:\n${last}`,
         );
@@ -1437,7 +1773,8 @@ async function runCaptureToDir(opts, targetDir) {
       isolatedConfig: spec.isolatedConfig,
       cliVersion,
       tmuxVersion,
-      geometry: { cols: opts.cols, rows: opts.rows },
+      geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
+      ...(spec.input ? { input: spec.input } : {}),
       captureArgs: captured.captureArgs,
       argv: captured.resolvedArgv,
       capturedAt: new Date().toISOString(),

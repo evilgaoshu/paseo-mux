@@ -1,0 +1,40 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m/tmp/pmx-workspace[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[1m›[0m first line of the draft
+  second line of the draft
+  third line
+
+  [38;2;246;226;183mGPT-6.2-Sol default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m
+                                                                                              ⚠ [38;2;196;167;103m2 warnings[39m · [1mf2[0m to view
