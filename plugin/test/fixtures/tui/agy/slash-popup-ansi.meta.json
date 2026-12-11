@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "slash-popup-ansi",
+  "description": "Open / slash command completion popup for partial prefix `/co` highlighting `/config` (capture-pane -e; never submitted)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.28",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-11T00:13:31.411Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "6dadbb422c6dad655e66fe95b6bc92289f47406643123504588d7ca1824963ed"
+}

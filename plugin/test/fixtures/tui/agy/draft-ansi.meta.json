@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "draft-ansi",
+  "description": "Single-line user draft text in default foreground color (capture-pane -e; never submitted)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.28",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-11T00:13:17.682Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "176c10b8fdd038e7e1311286b8b293e2e61c17ac3c5f0b50a02fc7a15f467f8e"
+}
