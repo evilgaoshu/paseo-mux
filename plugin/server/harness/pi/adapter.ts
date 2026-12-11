@@ -809,6 +809,65 @@ export const piAdapter: PiAdapter = {
       return args;
     },
   },
+  inProcessResetCommand: "/new",
+  checkResetInput: async (target, { signal, request }) => {
+    if (!isRemotePane(target) && target.ref && (await piInputReachable(target.pid))) {
+      const live = await inspectPiInput(target.pid, target.ref, signal).catch(() => null);
+      if (live) {
+        if (live.hasDraft === true) {
+          return {
+            type: "rejected",
+            message: "Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed.",
+          };
+        }
+        if (live.dialogActive === true) {
+          return {
+            type: "rejected",
+            message: "Pi is showing a dialog; answer it in the terminal first.",
+          };
+        }
+        if (!live.idle || live.hasPendingMessages === true) {
+          return {
+            type: "rejected",
+            message: "Pi is working; wait until it is idle.",
+          };
+        }
+        return null;
+      }
+    }
+    const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
+    if (draftCheck === "draft") {
+      return {
+        type: "rejected",
+        message: "Pi appears to have an unsent draft in its terminal editor. Send or clear the draft in the terminal first.",
+      };
+    }
+    return null;
+  },
+  submitInProcessReset: async (target, ctx): Promise<PromptDelivery> => {
+    const expectation = {
+      terminalId: target.terminalId,
+      sessionRef: null,
+      accepts: (kind: string | null | undefined) => kind === "pi",
+    };
+    try {
+      return classifyPromptDelivery(
+        await ctx.request(
+          "agent.prompt",
+          {
+            target: target.paneId,
+            text: "/new",
+            ...(target.paneId.startsWith("tmux:") ? { expected_pid: target.pid } : {}),
+          },
+          { signal: ctx.signal },
+        ),
+        undefined,
+        expectation,
+      );
+    } catch (error) {
+      return classifyPromptDelivery(undefined, error, expectation);
+    }
+  },
   cliVersion: { command: "pi", args: ["--version"] },
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {
