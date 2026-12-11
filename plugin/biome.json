@@ -5,7 +5,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!assets", "!node_modules", "!dist"]
+    "includes": ["**", "!assets", "!node_modules", "!dist", "!test-results"]
   },
   "formatter": {
     "enabled": false
