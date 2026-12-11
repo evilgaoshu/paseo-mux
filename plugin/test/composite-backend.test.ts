@@ -15,7 +15,7 @@ import { mergeSubscriptions } from "../server/backend/observer.js";
 import { checkBackendStatus } from "../server/backend/status.js";
 import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createHerdrCoreClient, hcAttachArgs } from "../server/herdr-core/client.js";
-import { detectPiScreenDraft, piAdapter } from "../server/harness/pi/adapter.js";
+import { detectPiScreenDraft, piAdapter, reloadPiCompanion } from "../server/harness/pi/adapter.js";
 import { installPiCompanion } from "../server/harness/pi/companion-install.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP, tmuxAttachArgs } from "../server/tmux/client.js";
@@ -985,6 +985,91 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       else process.env.PI_CODING_AGENT_DIR = prevDir;
       await rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("reloadPiCompanion guards unsent drafts, sends /reload on empty editor, and polls until current", async () => {
+    const emptyBox = ["────────────────────", "", "────────────────────"].join("\n");
+    const draftBox = ["────────────────────", "half typed prompt", "────────────────────"].join("\n");
+
+    // 1. Unsent terminal draft -> skipped, never calls agent.prompt.
+    const draftCalls: string[] = [];
+    const skipped = await reloadPiCompanion(
+      { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
+      {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          draftCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: draftBox } };
+          return { delivered: true };
+        }),
+      },
+      { probe: async () => ({ reachable: false, current: false }), pollMs: 5, timeoutMs: 50 },
+    );
+    expect(skipped).toMatchObject({ status: "skipped", reason: expect.stringMatching(/unsent draft/i) });
+    expect(draftCalls).toEqual(["pane.read"]);
+
+    // 2. Empty editor -> sends /reload via agent.prompt and polls until companion reports current.
+    const sent: Array<{ method: string; params: unknown }> = [];
+    let probeCalls = 0;
+    const reloaded = await reloadPiCompanion(
+      { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
+      {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method, params) => {
+          sent.push({ method, params });
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: emptyBox } };
+          if (method === "agent.prompt") return { delivered: true };
+          return {};
+        }),
+      },
+      {
+        probe: async () => {
+          probeCalls += 1;
+          return probeCalls >= 3 ? { reachable: true, current: true } : { reachable: false, current: false };
+        },
+        pollMs: 5,
+        timeoutMs: 200,
+      },
+    );
+    expect(reloaded).toEqual({ status: "reloaded" });
+    expect(sent).toEqual([
+      { method: "pane.read", params: { pane_id: "hc:t1", source: "visible", lines: 25, strip_ansi: true } },
+      { method: "agent.prompt", params: { target: "hc:t1", text: "/reload" } },
+    ]);
+
+    // 3. Already current -> short-circuits without sending /reload.
+    const noCalls: string[] = [];
+    const already = await reloadPiCompanion(
+      { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
+      {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method) => {
+          noCalls.push(method);
+          return {};
+        }),
+      },
+      { probe: async () => ({ reachable: true, current: true }), pollMs: 5, timeoutMs: 50 },
+    );
+    expect(already).toEqual({ status: "reloaded" });
+    expect(noCalls).toEqual([]);
+
+    // 4. Timeout after /reload -> reports failed without throwing.
+    const timedOut = await reloadPiCompanion(
+      { terminalId: "tmux:%1", paneId: "tmux:%1", pid: 1234, ref: null },
+      {
+        signal: new AbortController().signal,
+        request: mockBackendRequest(async (method, params) => {
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: emptyBox } };
+          if (method === "agent.prompt") {
+            expect(params).toEqual({ target: "tmux:%1", text: "/reload", expected_pid: 1234 });
+            return { delivered: true };
+          }
+          return {};
+        }),
+      },
+      { probe: async () => ({ reachable: false, current: false }), pollMs: 5, timeoutMs: 20 },
+    );
+    expect(timedOut).toMatchObject({ status: "failed", reason: expect.stringMatching(/did not connect/i) });
   });
 
   it("passes pane.send_text bracketed:true through to herdr-core, Rex, and tmux", async () => {

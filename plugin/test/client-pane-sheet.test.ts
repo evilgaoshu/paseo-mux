@@ -406,27 +406,26 @@ describe("PaneSheet open-chat re-entry guard and error surface", () => {
   });
 });
 
-describe("PaneSheet companion Replace confirmation", () => {
+describe("PaneSheet companion notice, Replace confirmation, and auto-reload", () => {
   it("requires inline confirmation before replacing a foreign companion file and resets on cancel, success, or state change", async () => {
     const item = flatItem(piAgent("hc:t1"));
     const foreign = companionNotice({ state: "foreign", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" }, true, true);
 
     const initialTree = await renderPaneSheet({ item, companion: foreign });
-    const warningBanner = collectElements(initialTree, (el) => el.type === Banner && el.props?.title === foreign!.title)[0];
-    expect(warningBanner).toBeDefined();
-    const triggerBtn = warningBanner!.props?.action as ElementNode | undefined;
-    expect(triggerBtn?.props).toMatchObject({ kind: "destructive", label: "Replace file" });
+    expect(collectElements(initialTree, (el) => el.type === Banner && el.props?.tone === "warning")).toEqual([]);
+    expect(textContent(initialTree)).toContain("Companion path occupied");
+    expect(textContent(initialTree)).toContain("~/.pi/agent/extensions/paseo-mux-pi-input.ts");
+    const triggerBtn = collectElements(initialTree, (el) => el.type === Button && el.props?.label === "Replace")[0];
+    expect(triggerBtn?.props).toMatchObject({ kind: "destructive", label: "Replace", accessibilityLabel: "Replace file" });
 
-    // First tap does not mutate; reveals inline danger confirmation banner.
+    // First tap does not mutate; reveals inline danger confirmation banner and hides the inline trigger.
     (triggerBtn!.props!.onPress as () => void)();
     expect(mockInstallCompanion.mutate).not.toHaveBeenCalled();
 
     const confirmTree = await renderPaneSheet({ item, companion: foreign });
-    const warningWhileConfirming = collectElements(confirmTree, (el) => el.type === Banner && el.props?.title === foreign!.title)[0];
-    expect(warningWhileConfirming?.props?.action).toBeUndefined();
-
     const confirmBanner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Replace existing file?")[0];
     expect(confirmBanner).toBeDefined();
+    expect(collectElements(confirmTree, (el) => el.type === Button && el.props?.accessibilityLabel === "Replace file")).toEqual([]);
     const confirmButtons = collectElements(confirmBanner!.props?.action, (el) => el.type === Button);
     const replaceBtn = confirmButtons.find((b) => b.props?.label === "Replace");
     const cancelBtn = confirmButtons.find((b) => b.props?.label === "Cancel");
@@ -439,8 +438,8 @@ describe("PaneSheet companion Replace confirmation", () => {
     expect(collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
     expect(mockInstallCompanion.mutate).not.toHaveBeenCalled();
 
-    // Open again -> pending state shows "Replacing…" and blocks press -> idle confirm calls mutate("replace", ...).
-    const reopenTrigger = collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === foreign!.title)[0]!.props!.action as ElementNode;
+    // Open again -> pending state shows "Replacing…" and blocks press -> idle confirm calls mutate({ action: "replace", target }, ...).
+    const reopenTrigger = collectElements(afterCancelTree, (el) => el.type === Button && el.props?.accessibilityLabel === "Replace file")[0]!;
     (reopenTrigger.props!.onPress as () => void)();
 
     mockInstallCompanion.isPending = true;
@@ -462,7 +461,10 @@ describe("PaneSheet companion Replace confirmation", () => {
     );
     (readyBtns.find((b) => b.props?.label === "Replace")!.props!.onPress as () => void)();
     expect(mockInstallCompanion.mutate).toHaveBeenCalledOnce();
-    expect(mockInstallCompanion.mutate).toHaveBeenCalledWith("replace", expect.objectContaining({ onSuccess: expect.any(Function) }));
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledWith(
+      { action: "replace", target: { terminalId: "hc:t1", paneId: "hc:t1" } },
+      expect.objectContaining({ onSuccess: expect.any(Function) }),
+    );
 
     // Completing replace resets confirm state.
     const mutateOpts = mockInstallCompanion.mutate.mock.calls[0]![1] as { onSuccess?: () => void };
@@ -471,28 +473,59 @@ describe("PaneSheet companion Replace confirmation", () => {
     expect(collectElements(afterSuccessTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
 
     // Leaving foreign companion state also resets confirm state.
-    const triggerAgain = collectElements(afterSuccessTree, (el) => el.type === Banner && el.props?.title === foreign!.title)[0]!.props!.action as ElementNode;
+    const triggerAgain = collectElements(afterSuccessTree, (el) => el.type === Button && el.props?.accessibilityLabel === "Replace file")[0]!;
     (triggerAgain.props!.onPress as () => void)();
     await renderPaneSheet({ item, companion: null });
     const returnedForeignTree = await renderPaneSheet({ item, companion: foreign });
     expect(collectElements(returnedForeignTree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
   });
 
-  it("keeps Install (missing) and Update (outdated) one-tap in PaneSheet", async () => {
-    const item = flatItem(piAgent("hc:t1"));
+  it("keeps Install (missing) and Update (outdated) one-tap as secondary buttons targeting the pane, without duplicate warning banners", async () => {
+    const item = flatItem(piAgent("hc:t1", { inputMode: "degraded", inputReady: false }));
     const path = "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts";
-    for (const state of ["missing", "outdated"] as const) {
+    for (const [state, expectedLabel] of [["missing", "Install"], ["outdated", "Update"]] as const) {
       mockInstallCompanion.mutate.mockClear();
       const notice = companionNotice({ state, path }, true, true)!;
       const tree = await renderPaneSheet({ item, companion: notice });
-      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === notice.title)[0];
-      const actionBtn = banner!.props?.action as ElementNode;
-      expect(actionBtn.props).toMatchObject({ kind: "primary", label: notice.actionLabel });
-      (actionBtn.props!.onPress as () => void)();
+      // No heavy warning Banners and no misleading "Restart to enable companion" before install completes.
+      expect(collectElements(tree, (el) => el.type === Banner && el.props?.tone === "warning")).toEqual([]);
+      expect(collectElements(tree, (el) => el.type === Button && el.props?.label === "Restart to enable companion")).toEqual([]);
+      expect(collectElements(tree, (el) => el.type === Button && el.props?.label === "Restart agent")).toHaveLength(1);
+      expect(textContent(tree)).toContain("~/.pi/agent/extensions/paseo-mux-pi-input.ts");
+
+      const actionBtn = collectElements(tree, (el) => el.type === Button && el.props?.label === expectedLabel)[0];
+      expect(actionBtn?.props).toMatchObject({ kind: "secondary", label: expectedLabel, accessibilityLabel: notice.actionLabel });
+      (actionBtn!.props!.onPress as () => void)();
       expect(mockInstallCompanion.mutate).toHaveBeenCalledOnce();
-      expect(mockInstallCompanion.mutate).toHaveBeenCalledWith("install");
+      expect(mockInstallCompanion.mutate).toHaveBeenCalledWith({
+        action: "install",
+        target: { terminalId: "hc:t1", paneId: "hc:t1" },
+      });
       expect(collectElements(tree, (el) => el.type === Banner && el.props?.title === "Replace existing file?")).toEqual([]);
     }
+  });
+
+  it("offers one-tap Reload and Restart to enable companion when the companion is installed but not yet active on an idle local Pi pane", async () => {
+    const idleItem = flatItem(piAgent("hc:t2", { status: "idle", inputMode: "degraded", inputReady: false }));
+    const idleTree = await renderPaneSheet({ item: idleItem, companion: null });
+    expect(collectElements(idleTree, (el) => el.type === Banner && el.props?.tone === "warning")).toEqual([]);
+    expect(textContent(idleTree)).toContain("Fallback input");
+    expect(collectElements(idleTree, (el) => el.type === Button && el.props?.label === "Restart to enable companion")).toHaveLength(1);
+
+    const reloadBtn = collectElements(idleTree, (el) => el.type === Button && el.props?.label === "Reload")[0];
+    expect(reloadBtn?.props).toMatchObject({ kind: "secondary", label: "Reload" });
+    (reloadBtn!.props!.onPress as () => void)();
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledOnce();
+    expect(mockInstallCompanion.mutate).toHaveBeenCalledWith({
+      action: "reload",
+      target: { terminalId: "hc:t2", paneId: "hc:t2" },
+    });
+
+    // While working, hides the Reload button so it doesn't interrupt an active turn.
+    resetHooks();
+    const busyItem = flatItem(piAgent("hc:t2", { status: "working", inputMode: "degraded", inputReady: false }));
+    const busyTree = await renderPaneSheet({ item: busyItem, companion: null });
+    expect(collectElements(busyTree, (el) => el.type === Button && el.props?.label === "Reload")).toEqual([]);
   });
 });
 

@@ -199,21 +199,49 @@ export function useTick(intervalMs: number | null): number {
 
 export const PI_COMPANION_QUERY_KEY = ["mux", "pi-companion"] as const;
 
+export type CompanionMutationRequest =
+  | CompanionAction
+  | { action: CompanionAction | "reload"; target?: { terminalId: string; paneId: string } };
+
 /**
- * Installs, updates or replaces the Pi input companion when the user presses the button; never otherwise. On success it
- * refreshes everything that shows the companion's state and says what to do next.
+ * Installs, updates, replaces, or reloads the Pi input companion when the user presses the button; never otherwise.
+ * On success it refreshes everything that shows the companion's state and reports the reload outcome when targeted.
  */
 export function useInstallCompanion() {
   const run = useRpc(muxCompanionRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
   return useMutation({
-    mutationFn: (action: CompanionAction) => run({ action }),
-    onSuccess: (status) => {
+    mutationFn: (request: CompanionMutationRequest) =>
+      typeof request === "string" ? run({ action: request }) : run(request),
+    onSuccess: (status, request) => {
       void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: PI_COMPANION_QUERY_KEY });
-      if (status.state === "current") toast.show("Companion installed. Run /reload in Pi agents, or restart them from ⋯.", { variant: "success" });
-      else toast.error(`The companion is still ${status.state}${status.path ? ` at ${status.path}` : ""}.`);
+      const action = typeof request === "string" ? request : request.action;
+      if (status.state !== "current") {
+        toast.error(`The companion is still ${status.state}${status.path ? ` at ${status.path}` : ""}.`);
+        return;
+      }
+      if (action === "reload") {
+        if (status.reload?.status === "reloaded") {
+          toast.show("Pi reloaded; companion active.", { variant: "success" });
+        } else {
+          const detail = status.reload?.reason ? `${status.reload.reason} ` : "";
+          toast.show(`${detail}Run /reload in Pi or restart it.`, { variant: "warning" });
+        }
+        return;
+      }
+      if (status.reload?.status === "reloaded") {
+        toast.show("Companion installed and Pi reloaded.", { variant: "success" });
+      } else if (status.reload?.status === "skipped") {
+        const reason = status.reload.reason ? ` (${status.reload.reason})` : "";
+        toast.show(`Companion installed. Auto-reload skipped${reason} — run /reload in Pi.`, { variant: "success" });
+      } else if (status.reload?.status === "failed") {
+        const reason = status.reload.reason ? ` (${status.reload.reason})` : "";
+        toast.show(`Companion installed, but auto-reload didn't complete${reason} — run /reload in Pi.`, { variant: "warning" });
+      } else {
+        toast.show("Companion installed. Run /reload in Pi agents, or restart them from ⋯.", { variant: "success" });
+      }
     },
     onError: (error) => toast.error(errorMessage(error)),
   });
