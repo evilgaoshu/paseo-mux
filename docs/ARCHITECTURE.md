@@ -101,6 +101,18 @@ npm test            # vitest
 
 CI runs both on Node 22 and 24; `plugin/package.json` requires Node `^22.13.0 || >=24.3.0`, the floor set by react-native 0.86 and metro. To try a working copy: `paseo plugin install /abs/path/to/plugin`, install the Pi companion from the Mux screen if you use Pi, then watch `paseo plugin logs paseo-mux`.
 
+### Daemon end-to-end gate (`npm run test:e2e:daemon`)
+
+Unit tests run the TypeScript sources; they cannot see how Paseo bundles and loads the plugin. `test/daemon-e2e.integration.ts` starts a real `paseo daemon run` on a Unix socket, installs this directory with `installDirectoryPlugin`, and drives it through `@getpaseo/client` against a real tmux server. It uses no LLM and needs `paseo` (`npm i -g @getpaseo/cli`) and `tmux` on `PATH`; without them it skips, unless `PASEO_MUX_E2E_REQUIRED=1` (set in CI) turns the skip into a failure. It checks:
+
+- the daemon builds and starts the plugin (`running`, no error), and a plugin whose server entry has no default export is rejected (`test/fixtures/e2e-broken-plugin`);
+- the catalog's client bundle evaluates as the app loader does it, and every contributed `Component` is a plain function (a `React.memo` export fails here);
+- one `mux-*` provider per harness adapter is registered;
+- `mux.overview`, `mux.workspace.create` and `mux.pane.create` round-trip through the shared Zod contracts, with the backend pinned to tmux through the `mux-connection` settings RPC;
+- `reloadPlugin` keeps settings and the live layout, and the plugin logs show no uncaught errors or schema failures.
+
+Everything lives in one `/tmp/pmx-e2e-*` directory (short, for macOS's 104-byte socket limit): `PASEO_HOME`, the daemon socket, `HOME`, every `XDG_*` dir, `TMUX_TMPDIR` and `HC_SOCKET`; inherited `PASEO_*`, `HC_*`, `HERDR_*`, `REX_*`, `TMUX*` and agent config variables are dropped. `~/.paseo`, the user's tmux server and any running herdr-core or Rex are never touched. Teardown stops the daemon's process group, kills the sandbox tmux server and removes the directory, and fails if any survive. Agent create/bind, message delivery, freeze and finished-unseen need a fake agent fixture and are not covered yet (#143).
+
 ## Conventions
 
 - Server code imports types only from `@getpaseo/plugin`, never `@getpaseo/client` or `@getpaseo/server`.
