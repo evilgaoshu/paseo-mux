@@ -138,6 +138,12 @@ export interface HarnessCommand {
   kind?: "command" | "skill";
 }
 
+/**
+ * Why a transcript that exists could not be read at all: `oversized` = past the reader's byte / line / entry caps,
+ * `unsafe` = a symlink, symlinked ancestor or non-regular file the reader refuses to follow.
+ */
+export type TranscriptUnreadableReason = "oversized" | "unsafe";
+
 export interface TranscriptSnapshot {
   /** A sampled pane screen: live rows are emitted once per observed turn end, never as mutable upserts. */
   screen?: { itemId: string; fresh: boolean };
@@ -159,6 +165,11 @@ export interface TranscriptSnapshot {
   usage?: TranscriptUsage;
   /** Passive subscription quota windows (5h / weekly) when reported natively in the transcript. */
   quota?: QuotaSnapshot;
+  /**
+   * Set when the transcript file exists but cannot be read (the snapshot is then empty with `turnState: "unknown"`).
+   * Consumers must report this reason instead of reading the empty snapshot as a branched or busy conversation.
+   */
+  unreadable?: TranscriptUnreadableReason;
   extendsPrevious(previous: TranscriptSnapshot): boolean;
 }
 
