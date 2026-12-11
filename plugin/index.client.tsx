@@ -3,6 +3,7 @@ import { MuxOverviewScreen } from "./client/overview";
 import { MuxSettings } from "./client/settings";
 import { MuxSidebarItem } from "./client/sidebar";
 import { MuxChatViewer } from "./client/chat-viewer";
+import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { registerMuxHome } from "./client/home";
 import { ActivityGroupRow } from "./client/activity-group-row";
@@ -64,6 +65,7 @@ export default function contribute(client: PluginClientContext) {
   }
   if (typeof client.addComposerPillItem === "function") {
     cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
+    cleanups.push(client.addComposerPillItem({ id: "mux-pending-steers", title: "Queued", Component: MuxPendingSteersPill }));
   }
   return () => {
     for (const cleanup of cleanups) cleanup();

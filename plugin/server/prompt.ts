@@ -757,11 +757,15 @@ export class PromptController {
         }
         if (outcome.type === "accepted") {
           state.pendingSteers.push({
+            id: prompt.clientMessageId.trim() || randomUUID(),
             clientMessageId: prompt.clientMessageId,
             text: deliveredLabel,
             previousUserIds: baselineUserIds,
+            queuedAt: new Date(session.now()).toISOString(),
+            idleSince: null,
           });
           if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
+          session.publishPendingSteers();
           this.emitResult(prompt.clientMessageId, { type: "steer", turnId: steerTurnId! });
           void session.live.reconcile();
         } else if (outcome.type === "uncertain") {

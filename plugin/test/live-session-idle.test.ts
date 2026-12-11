@@ -110,12 +110,17 @@ async function settleWatcherReplay(session: InstanceType<typeof MuxHarnessSessio
   await session.live.reconcile();
 }
 
-async function openIdleSession(adapter: HarnessAdapter, agent: AgentInfo) {
+async function openIdleSession(
+  adapter: HarnessAdapter,
+  agent: AgentInfo,
+  extraDeps: { now?: () => number; pendingSteerIdleExpireMs?: number } = {},
+) {
   const events: ProviderEvent[] = [];
   const listAgents = vi.fn(async () => [agent]);
   const session = new MuxHarnessSession("idle-s1", bindingOf(agent, adapter), {
     adapter,
     listAgents,
+    ...extraDeps,
     request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") {
         return {
@@ -447,7 +452,7 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
     expect(events.some((e) => e.type === "session.turn" && e.state === "failed")).toBe(true);
   });
 
-  it("clears unmatched pendingSteers after turn ends even when snapshot === previous", async () => {
+  it("clears unmatched pendingSteers after idle grace window even when snapshot === previous", async () => {
     const stableSnapshot: TranscriptSnapshot = {
       items: [{ id: "u1", type: "user_message", text: "first" }],
       timestamps: {},
@@ -468,18 +473,32 @@ describe("LiveSession single tick and unchanged snapshot short-circuit (#18-1, #
       }),
     };
 
+    let nowMs = 1_000_000;
     const agent = makeAgent({ agent_status: "idle" });
-    const { session } = await openIdleSession(adapter, agent);
+    const { session } = await openIdleSession(adapter, agent, {
+      now: () => nowMs,
+      pendingSteerIdleExpireMs: 5_000,
+    });
     session.state.pendingSteers.push({
+      id: "steer-1",
       clientMessageId: "steer-1",
       text: "never echoed",
       previousUserIds: new Set(["u1"]),
+      queuedAt: new Date(nowMs).toISOString(),
+      idleSince: null,
     });
 
     timelineCounts.diffTimeline = 0;
     timelineCounts.hashItem = 0;
     await session.live.reconcile();
+    // Retained within the idle grace window so a steer draining right at a turn boundary can still correlate.
+    expect(session.state.pendingSteers).toHaveLength(1);
+    expect(timelineCounts.diffTimeline).toBe(0);
+    expect(timelineCounts.hashItem).toBe(0);
 
+    // Cleared once the idle grace window elapses, still without re-diffing the unchanged snapshot.
+    nowMs += 5_000;
+    await session.live.reconcile();
     expect(session.state.pendingSteers).toEqual([]);
     expect(timelineCounts.diffTimeline).toBe(0);
     expect(timelineCounts.hashItem).toBe(0);

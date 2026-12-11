@@ -18,6 +18,11 @@ export const RECONCILE_FALLBACK_INTERVAL_MS = 30_000;
 export const RECONCILE_DISCONNECTED_INTERVAL_MS = 10_000;
 
 const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
+/**
+ * Grace window after the session becomes cleanly idle (`!activeTurn && status in ["idle", "done"]`) before
+ * unmatched `pendingSteers` are dropped. Preserves correlation when a queued steer drains right at a turn boundary.
+ */
+export const PENDING_STEER_IDLE_EXPIRE_MS = 5_000;
 
 /**
  * Passive quota caches (e.g. Claude's statusLine file) change independently of this chat's transcript — after the
@@ -35,10 +40,14 @@ export class LiveSession {
   observeTurn(turnId: string, state: string): void {
     if (state === "started") {
       this.screenTurn = null;
+      for (const steer of this.session.state.pendingSteers) steer.idleSince = null;
+      clearTimeout(this.pendingSteerExpireTimer);
+      this.pendingSteerExpireTimer = undefined;
       this.scheduleConnectivityNotice();
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       this.screenTurn = turnId;
       if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
+      this.reconcilePendingSteerExpiry();
     }
   }
 
@@ -58,6 +67,7 @@ export class LiveSession {
   /** Transcript-mode idle-settle safety valve: prevents an active turn from spinning forever if the backend is idle/done without a trailing text turn-end. */
   private transcriptIdleSince: number | null = null;
   private transcriptSettleTimer: NodeJS.Timeout | undefined;
+  private pendingSteerExpireTimer: NodeJS.Timeout | undefined;
   private activeCompletionBaseline: number | null = null;
   /** Last snapshot reference passed to `session.onSnapshot()` during this live run. */
   private lastTelemetrySnapshot: TranscriptSnapshot | null = null;
@@ -113,6 +123,8 @@ export class LiveSession {
     this.connectivityNoticeTimer = undefined;
     clearTimeout(this.transcriptSettleTimer);
     this.transcriptSettleTimer = undefined;
+    clearTimeout(this.pendingSteerExpireTimer);
+    this.pendingSteerExpireTimer = undefined;
     this.transcriptIdleSince = null;
     this.activeCompletionBaseline = null;
     this.lastTelemetrySnapshot = null;
@@ -317,6 +329,7 @@ export class LiveSession {
         if (!this.statusEvidence) {
           this.checkTranscriptIdleSettle(agent.completion_seq ?? null);
         }
+        this.reconcilePendingSteerExpiry();
         // Deferred until after doReadTranscript so a lazy-ref Turn 1 that settles in the same tick as its transcript
         // arrival can still correlate `state.binding.submittedMessages[user.id] = pending.clientMessageId`.
         if (this.statusEvidence && state.pending && !state.tracker.activeTurn) state.pending = null;
@@ -460,6 +473,7 @@ export class LiveSession {
   private correlatePendingSteers(snapshot: TranscriptSnapshot): void {
     const session = this.session;
     const state = session.state;
+    if (state.pendingSteers.length === 0) return;
     let persistedSteer = false;
     const remainingSteers: typeof state.pendingSteers = [];
     for (const steer of state.pendingSteers) {
@@ -473,12 +487,66 @@ export class LiveSession {
       if (matched) {
         state.binding.submittedMessages[matched.id] = steer.clientMessageId;
         persistedSteer = true;
-      } else if (state.tracker.activeTurn) {
+      } else {
         remainingSteers.push(steer);
       }
     }
-    state.pendingSteers = remainingSteers;
-    if (persistedSteer) session.persist();
+    if (persistedSteer) {
+      state.pendingSteers = remainingSteers;
+      session.persist();
+      session.publishPendingSteers();
+      if (state.pendingSteers.length === 0) {
+        clearTimeout(this.pendingSteerExpireTimer);
+        this.pendingSteerExpireTimer = undefined;
+      }
+    }
+  }
+
+  /**
+   * Drop unmatched `pendingSteers` only after the session has stayed cleanly idle
+   * (`!activeTurn && (status === "idle" || status === "done")`) for the full grace window.
+   * While a turn is active or the agent is working/blocked, reset `idleSince` so a queued steer
+   * draining across a turn boundary keeps its `clientMessageId` correlation and live UI state.
+   */
+  private reconcilePendingSteerExpiry(): void {
+    clearTimeout(this.pendingSteerExpireTimer);
+    this.pendingSteerExpireTimer = undefined;
+    const session = this.session;
+    const state = session.state;
+    if (state.pendingSteers.length === 0 || session.isAborted || state.outcome !== "active") return;
+    const busy = Boolean(state.tracker.activeTurn) || state.status === "working" || state.status === "blocked";
+    if (busy) {
+      for (const steer of state.pendingSteers) steer.idleSince = null;
+      return;
+    }
+    if (state.status !== "idle" && state.status !== "done") return;
+    const now = session.now();
+    const expireMs = session.deps.pendingSteerIdleExpireMs ?? PENDING_STEER_IDLE_EXPIRE_MS;
+    let dropped = false;
+    let minRemaining = Number.POSITIVE_INFINITY;
+    const remainingSteers: typeof state.pendingSteers = [];
+    for (const steer of state.pendingSteers) {
+      steer.idleSince ??= now;
+      const remaining = expireMs - (now - steer.idleSince);
+      if (remaining <= 0) {
+        dropped = true;
+      } else {
+        remainingSteers.push(steer);
+        if (remaining < minRemaining) minRemaining = remaining;
+      }
+    }
+    if (dropped) {
+      state.pendingSteers = remainingSteers;
+      session.publishPendingSteers();
+    }
+    if (state.pendingSteers.length > 0 && this.running && Number.isFinite(minRemaining)) {
+      this.pendingSteerExpireTimer = setTimeout(() => {
+        this.pendingSteerExpireTimer = undefined;
+        if (!this.running || session.isAborted) return;
+        void this.reconcile();
+      }, Math.max(minRemaining, 0));
+      this.pendingSteerExpireTimer.unref?.();
+    }
   }
 
   private reconcilePending(snapshot: TranscriptSnapshot, previous: TranscriptSnapshot | null): void {
@@ -570,6 +638,7 @@ export class LiveSession {
         session.publishSnapshotTelemetry(snapshot);
       }
       this.observeNativeTurnEnd(snapshot);
+      this.reconcilePendingSteerExpiry();
       return;
     }
     if (previous && !snapshot.extendsPrevious(previous)) {
@@ -619,5 +688,6 @@ export class LiveSession {
     this.lastTelemetryAt = Date.now();
     session.onSnapshot(previous, snapshot);
     this.observeNativeTurnEnd(snapshot);
+    this.reconcilePendingSteerExpiry();
   }
 }

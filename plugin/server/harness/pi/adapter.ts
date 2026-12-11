@@ -1025,5 +1025,6 @@ export const piAdapter: PiAdapter = {
   interruptKeys: [],
   promptWhileWorking: "reject",
   supportsSteer: true,
+  steerEditHint: "Option+Up in terminal to edit queued messages",
   blockedHint: "Pi needs attention in its terminal.",
 };
