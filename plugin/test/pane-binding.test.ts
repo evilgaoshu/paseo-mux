@@ -189,12 +189,17 @@ it("a pane binding ignores the native session ref but not the agent kind", async
   expect(notices(events)).toEqual(["The bound agent was replaced"]);
 });
 
-it("a native-ref binding with no ref still freezes as history unavailable", async () => {
+it("a native-ref binding with no ref still freezes as history unavailable with an actionable message", async () => {
   const agents = [agentOf("t1", "pane-1", { agent: "fake" })];
   const rig = world(agents, { binding: "native-ref", nativeKinds: ["fake"] });
   const { session, events } = await rig.open(agents[0]!);
   expect(session.state.outcome).toBe("readonly");
   expect(notices(events)).toEqual(["History unavailable"]);
+  const notice = events.find((e) => e.type === "session.notice");
+  expect(notice?.type === "session.notice" && notice.notice.description).toContain("native session reference");
   await session.prompt(prompt("p1"));
   expect(rig.sent).toEqual([]);
+  const failed = events.find((e) => e.type === "session.prompt_result");
+  expect(failed?.type === "session.prompt_result" && failed.result.type === "failed" && failed.result.error.message)
+    .toContain("no native session reference was reported");
 });

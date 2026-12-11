@@ -47,6 +47,7 @@ import {
   toRexWorkspaceId,
   writeRexSessionHook,
 } from "../server/rex/client.js";
+import { extractResumeArgvs, extractResumeRecords } from "../server/rex/parse.js";
 import { readHint } from "../server/backend/attach.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -176,6 +177,74 @@ describe("Rex ids, helpers, and $REX_BLOCK hook store", () => {
       kind: "id",
       value: "12345678-1234-1234-1234-1234567890ab",
     });
+  });
+
+  it("extracts live Rex program_resume_records `command` arrays, prioritizes chosen/trusted, and preserves legacy argv/words shapes", () => {
+    const livePayload = {
+      records: [
+        {
+          owner: { pid: 2429469, name: "node" },
+          program: "pi",
+          cwd: "/home/yue/repo/rex",
+          reported_at: "2026-12-07T13:04:30Z",
+          chosen: true,
+          trusted: true,
+          rule: "pi",
+          command: ["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"],
+        },
+      ],
+    };
+    expect(extractResumeArgvs(livePayload)).toEqual([["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"]]);
+    expect(extractResumeRecords(livePayload)).toEqual([
+      {
+        argv: ["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"],
+        program: "pi",
+        chosen: true,
+        trusted: true,
+      },
+    ]);
+
+    // Multiple records: `chosen: true` comes first, then `trusted: true`, then unspecified, then `trusted: false`
+    const multiPayload = {
+      records: [
+        { program: "pi", chosen: false, trusted: false, command: ["pi", "--session", "untrusted-id"] },
+        { program: "pi", chosen: false, command: ["pi", "--session", "unspecified-id"] },
+        { program: "pi", chosen: false, trusted: true, command: ["pi", "--session", "trusted-unchosen-id"] },
+        { program: "pi", chosen: true, trusted: true, command: ["pi", "--session", "chosen-id"] },
+        { program: "pi", chosen: false, trusted: true, command: [] },
+      ],
+    };
+    expect(extractResumeArgvs(multiPayload)).toEqual([
+      ["pi", "--session", "chosen-id"],
+      ["pi", "--session", "trusted-unchosen-id"],
+      ["pi", "--session", "unspecified-id"],
+      ["pi", "--session", "untrusted-id"],
+    ]);
+
+    // Backward compatibility with legacy `argv`, `record`, `words`, and plain string arrays
+    expect(extractResumeArgvs({ records: [{ argv: ["pi", "--session", "/a/b.jsonl"] }] })).toEqual([
+      ["pi", "--session", "/a/b.jsonl"],
+    ]);
+    expect(extractResumeArgvs({ record: { command: ["claude", "--resume", "abc-1234"] } })).toEqual([
+      ["claude", "--resume", "abc-1234"],
+    ]);
+    expect(
+      extractResumeArgvs({
+        words: {
+          "100": { argv: ["codex", "resume", "cx-1111"] },
+          "200": ["pi", "--session", "pi-2222"],
+        },
+      }),
+    ).toEqual([
+      ["codex", "resume", "cx-1111"],
+      ["pi", "--session", "pi-2222"],
+    ]);
+    // When both `command` and `argv` are present on the same record, prefer `command` without duplicating
+    expect(
+      extractResumeArgvs({
+        records: [{ command: ["pi", "--session", "from-command"], argv: ["pi", "--session", "from-argv"] }],
+      }),
+    ).toEqual([["pi", "--session", "from-command"]]);
   });
 });
 
@@ -1803,6 +1872,128 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     // Ordinary key lists keep the original argv (no `--`)
     await client.request("pane.send_keys", { pane_id: "rex:block:b-1", keys: ["enter"] });
     expect(recorded.at(-1)?.args).toEqual(["--autostart=false", "send-key", "-s", "session:s-1", "-b", "block:b-1", "enter"]);
+  });
+
+  it("resolves live Rex `program_resume_records` (`command` + `chosen`) for Pi and skips mismatched agent program records", async () => {
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "live-resume-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+        const rest = args.slice(1);
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              active_window_id: "window:w-1",
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "Main",
+                  focused_block_id: "block:fde355",
+                  layers: [
+                    {
+                      blocks: [
+                        { block_id: "block:fde355", label: "pi", creator_name: "com.superlogical.terminal" },
+                        { block_id: "block:stale", label: "pi", creator_name: "com.superlogical.terminal" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const bIdx = rest.indexOf("-b");
+          const blockId = rest[bIdx + 1]!;
+          const method = rest[bIdx + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/home/yue/repo/rex"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "pi" }), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: "idle" }] }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 2429362, name: "bash" },
+                foreground: { pid: 2429469, name: "node", argv0: "pi", cwd: "/home/yue/repo/rex" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "program_resume_records") {
+            if (blockId === "block:fde355") {
+              return {
+                stdout: JSON.stringify({
+                  records: [
+                    {
+                      owner: { pid: 2429000, name: "codex" },
+                      program: "codex",
+                      chosen: false,
+                      trusted: true,
+                      command: ["codex", "--session", "codex-old-session"],
+                    },
+                    {
+                      owner: { pid: 2429400, name: "node" },
+                      program: "pi",
+                      chosen: false,
+                      trusted: true,
+                      command: ["pi", "--session", "older-pi-session-id"],
+                    },
+                    {
+                      owner: { pid: 2429469, name: "node" },
+                      program: "pi",
+                      cwd: "/home/yue/repo/rex",
+                      reported_at: "2026-12-07T13:04:30Z",
+                      chosen: true,
+                      trusted: true,
+                      rule: "pi",
+                      command: ["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"],
+                    },
+                  ],
+                }),
+                stderr: "",
+              };
+            }
+            // Only a foreign program's record (codex) on a block now running pi: must NOT be misread as Pi's session
+            return {
+              stdout: JSON.stringify({
+                records: [
+                  {
+                    owner: { pid: 2429000, name: "codex" },
+                    program: "codex",
+                    chosen: true,
+                    trusted: true,
+                    command: ["codex", "--session", "codex-foreign-id"],
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    try {
+      const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+      const piMain = agents.agents.find((a) => a.pane_id === "rex:block:fde355");
+      expect(piMain?.agent_session).toEqual({
+        source: "rex:resume:pi",
+        agent: "pi",
+        kind: "id",
+        value: "01a2509b-0737-7189-abf0-f96735dcb049",
+      });
+      const piStale = agents.agents.find((a) => a.pane_id === "rex:block:stale");
+      expect(piStale?.agent_session).toBeNull();
+    } finally {
+      client.dispose();
+    }
   });
 });
 

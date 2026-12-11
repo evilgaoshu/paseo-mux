@@ -798,6 +798,8 @@ export const piAdapter: PiAdapter = {
   binding: "native-ref",
   turnEvidence: "transcript",
   sessionRoots: ({ home, env }) => [join(piAgentDir({ cwd: home, env, home }), "sessions")],
+  resolveSessionFile: async (ref, ctx) =>
+    ref.kind === "path" ? ref.value : (await resolvePiSession(ref, ctx))?.path ?? null,
   launch: {
     kind: "pi",
     args: (config: ProviderSessionConfig): string[] => {

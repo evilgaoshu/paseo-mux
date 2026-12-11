@@ -6,6 +6,7 @@ import { openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
 import { findPiForks } from "../server/harness/pi/forks.js";
 import { capabilitiesFor } from "../server/session.js";
 import {
+  isOfficialPiRef,
   MAX_PI_TRANSCRIPT_BYTES, piAgentDir, piDefaultSessionDir, piSessionDir, resolvePiSession,
   type PiPathContext,
 } from "../server/harness/pi/session-path.js";
@@ -105,6 +106,57 @@ describe("Pi profile and session resolution", () => {
     expect(await resolvePiSession(official(duplicate), context)).toBeNull();
     await rm(duplicate);
     expect(await resolvePiSession(ref, context)).toMatchObject({ path });
+  });
+
+  it("accepts all official backend Pi ref sources (including rex:resume:pi) and rejects spoofed refs", async () => {
+    const context = await sandbox();
+    const path = await session(join(await piSessionDir(context), "rex-resumed.jsonl"), parentId);
+
+    for (const source of [
+      "hc:pi",
+      "rex:pi",
+      "rex:resume:pi",
+      "tmux:pi",
+      "herdr-core:pi-pid",
+      "rex:pi-pid",
+      "tmux:pi-pid",
+    ]) {
+      const idRef = { kind: "id" as const, value: parentId, source, agent: "pi" };
+      const pathRef = { kind: "path" as const, value: path, source, agent: "pi" };
+      expect(isOfficialPiRef(idRef)).toBe(true);
+      expect(isOfficialPiRef(pathRef)).toBe(true);
+      expect(await resolvePiSession(idRef, context)).toEqual({
+        path,
+        nativeSessionKey: parentId,
+        expectedSessionId: parentId,
+      });
+      expect(await resolvePiSession(pathRef, context)).toEqual({ path, nativeSessionKey: path });
+    }
+
+    for (const bad of [
+      { kind: "id" as const, value: parentId, source: "tmux:other", agent: "pi" },
+      { kind: "id" as const, value: parentId, source: "rex:resume:claude", agent: "pi" },
+      { kind: "id" as const, value: parentId, source: "custom:pi", agent: "pi" },
+      { kind: "id" as const, value: parentId, source: "", agent: "pi" },
+      { kind: "id" as const, value: parentId, agent: "pi" },
+      { kind: "id" as const, value: parentId, source: "rex:resume:pi", agent: "claude" },
+      { kind: "id" as const, value: parentId, source: "rex:resume:pi" },
+    ]) {
+      expect(isOfficialPiRef(bad)).toBe(false);
+      expect(await resolvePiSession(bad, context)).toBeNull();
+    }
+
+    // Overview session-file lookup also resolves ID refs (e.g. from Rex program_resume_records)
+    expect(await piAdapter.resolveSessionFile?.({ kind: "id", value: parentId }, {
+      home: context.home!,
+      env: context.env!,
+      cwd: context.cwd,
+    })).toBe(path);
+    expect(await piAdapter.resolveSessionFile?.({ kind: "path", value: path }, {
+      home: context.home!,
+      env: context.env!,
+      cwd: context.cwd,
+    })).toBe(path);
   });
 
   it("pins ID locators across replacement and rereads guarded paths", async () => {
