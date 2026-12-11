@@ -22,13 +22,20 @@ export interface NewPane {
   attach?: AttachSpec | null;
 }
 
+/** The Paseo workspace and terminal created by {@link openMuxTerminal}. */
+export interface OpenedMuxTerminal {
+  readonly workspaceId: string;
+  readonly terminalId: string | null;
+}
+
 /**
- * What a create action did: `agentId` is a chat to open; `workspaceId` is the Paseo workspace now holding a terminal attached
- * to a new pane; a bare `note` means neither could be done and the user needs to be told.
+ * What a create action did: `agentId` is a chat to open; `workspaceId` (+ optional `terminalId`) is the Paseo
+ * workspace now holding a terminal attached to a new pane; a bare `note` means neither could be done and the user
+ * needs to be told.
  */
 export type NewAgentResult =
   | { agentId: string; note: null }
-  | { agentId: null; workspaceId: string; note: null }
+  | { agentId: null; workspaceId: string; terminalId?: string | null; note: null }
   | { agentId: null; note: string };
 
 const TMUX_PANE_RE = /^%\d+$/;
@@ -63,13 +70,13 @@ export type ResolveHome = (folder: string) => Promise<string | null>;
 /**
  * Open a herdr-core, Rex or tmux pane as a Paseo terminal in the workspace for `cwd`: a terminal running the attach
  * command without a shell. A remote herdr-core pane's folder is on the other machine, so its terminal opens in this
- * daemon's home folder instead (through `resolveHome`). Returns the Paseo workspace to navigate to.
+ * daemon's home folder instead (through `resolveHome`). Returns the Paseo workspace and terminal IDs to navigate to.
  */
 export async function openMuxTerminal(
   paseo: Paseo,
   target: { cwd: string | null; attach: AttachSpec | null | undefined; name: string; terminalId?: string; workspaceId?: string },
   resolveHome?: ResolveHome,
-): Promise<string> {
+): Promise<OpenedMuxTerminal> {
   const isRex = Boolean(target.terminalId?.startsWith("rex:"));
   if (isRex) {
     throw new Error("Rex panes don't support interactive CLI terminal attach; open the pane in your Rex app or chat with the agent directly here.");
@@ -93,8 +100,9 @@ export async function openMuxTerminal(
       : "This pane can't be opened as a terminal here: the pane has no folder");
   }
   const workspace = await paseo.workspaces.open(localCwd);
-  await workspace.terminals.create({ name: target.name, command: attach.command, args: attach.args });
-  return workspace.id;
+  const created = await workspace.terminals.create({ name: target.name, command: attach.command, args: attach.args });
+  const terminalId = typeof created?.id === "string" && created.id.trim().length > 0 ? created.id : null;
+  return { workspaceId: workspace.id, terminalId };
 }
 
 /**
@@ -136,7 +144,8 @@ export async function openNewPane(
     const prefix = isHc ? "herdr-core" : isTmux ? "tmux" : "Terminal";
     try {
       const target = { cwd, attach: pane.attach, name: `${prefix}: ${title}`, terminalId: pane.terminalId };
-      return { agentId: null, workspaceId: await openMuxTerminal(paseo, target, resolveHome), note: null };
+      const opened = await openMuxTerminal(paseo, target, resolveHome);
+      return { agentId: null, workspaceId: opened.workspaceId, terminalId: opened.terminalId, note: null };
     } catch (error) {
       throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
     }

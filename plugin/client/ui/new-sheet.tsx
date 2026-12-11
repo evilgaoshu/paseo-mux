@@ -5,6 +5,7 @@ import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { availableLaunchBackends, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
+import { cancelPendingTerminalFocus, openWorkspaceTerminal } from "../terminal-focus.js";
 import { FolderField } from "../folder-field.js";
 import { agentBlockedReason, backendLabel, backendOf, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
@@ -226,9 +227,14 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
         if (!mountedRef.current) return;
         const { onClose: close, navigation: nav, toast: notify } = latestRef.current;
         close();
-        if (result.agentId !== null) nav?.openAgent({ agentId: result.agentId });
-        else if (result.note === null) nav?.openWorkspace({ workspaceId: result.workspaceId });
-        else notify.show(result.note, { variant: "info" });
+        if (result.agentId !== null) {
+          cancelPendingTerminalFocus();
+          nav?.openAgent({ agentId: result.agentId });
+        } else if (result.note === null) {
+          openWorkspaceTerminal(nav, result.workspaceId, result.terminalId);
+        } else {
+          notify.show(result.note, { variant: "info" });
+        }
       },
     });
   }, [starting, navigation, agentBlocked, where.kind, folder, completionMessage, mutate]);
