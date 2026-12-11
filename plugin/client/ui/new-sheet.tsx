@@ -6,7 +6,7 @@ import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { availableLaunchBackends, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { FolderField } from "../folder-field.js";
-import { agentBlockedReason, backendLabel, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
+import { agentBlockedReason, backendLabel, backendOf, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
 import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
@@ -100,12 +100,17 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
 
   const agent = launchAgents.find((option) => option.provider === what) ?? null;
   const workspace = where.kind === "workspace" ? workspaces.find((candidate) => candidate.id === where.id) ?? null : null;
+  const workspaceBackend = workspace ? backendOf({ backend: workspace.backend, workspaceId: workspace.id }) : null;
   const launchBackends = useMemo(
     () => (backends?.mode === "auto" ? availableLaunchBackends(backends) : []),
     [backends],
   );
   const defaultBackend: LaunchBackendWire = defaultLaunchBackend ?? "auto";
   const unavailableDefault = defaultBackend !== "auto" && !launchBackends.includes(defaultBackend) ? defaultBackend : null;
+  const unavailableWorkspace =
+    workspaceBackend !== null && !launchBackends.includes(workspaceBackend) && workspaceBackend !== unavailableDefault
+      ? workspaceBackend
+      : null;
   const backendChoices = useMemo<readonly { value: LaunchBackendWire; label: string }[]>(() => {
     const choices: Array<{ value: LaunchBackendWire; label: string }> = [
       { value: "auto", label: "Auto" },
@@ -114,18 +119,44 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
     if (unavailableDefault) {
       choices.push({ value: unavailableDefault, label: `${backendLabel(unavailableDefault)} (unavailable)` });
     }
+    if (unavailableWorkspace) {
+      choices.push({ value: unavailableWorkspace, label: `${backendLabel(unavailableWorkspace)} (unavailable)` });
+    }
     return choices;
-  }, [launchBackends, unavailableDefault]);
+  }, [launchBackends, unavailableDefault, unavailableWorkspace]);
+  // Show Backend selector for new folders and local workspaces with a folder (remote or folderless workspaces can only open a tab in place).
+  const showBackendSelector =
+    launchBackends.length >= 2 &&
+    (where.kind === "folder" || Boolean(workspace && workspace.remoteMachines.length === 0 && workspace.cwd?.trim()));
+  const implicitBackend: LaunchBackendWire = workspace ? (workspaceBackend ?? "auto") : defaultBackend;
   const activeBackend: LaunchBackendWire =
     chosenBackend !== null && backendChoices.some((choice) => choice.value === chosenBackend)
       ? chosenBackend
-      : defaultBackend;
-  const showBackendSelector = where.kind === "folder" && launchBackends.length >= 2;
+      : implicitBackend;
+  const usesSelectedWorkspace = Boolean(
+    workspace &&
+      (!showBackendSelector ||
+        (workspaceBackend !== null ? activeBackend === workspaceBackend : chosenBackend === null)),
+  );
+  const switchesBackend = Boolean(workspace && showBackendSelector && !usesSelectedWorkspace);
+  const multiBackend = useMemo(() => {
+    if (launchBackends.length >= 2) return true;
+    const seen = new Set<string>();
+    for (const candidate of workspaces) {
+      const kind = backendOf({ backend: candidate.backend, workspaceId: candidate.id });
+      if (kind) seen.add(kind);
+    }
+    return seen.size >= 2;
+  }, [launchBackends.length, workspaces]);
   // An agent needs a local folder to start in: a remote workspace, or one reported without a folder, only takes a terminal.
   const blockedReason = agent ? agentBlockedReason(workspace) : null;
   const agentBlocked = blockedReason !== null;
   const resolveHome = useResolveHome();
-  const place = workspace ? workspaceText(workspace) : folder.trim() ? shortPath(folder.trim()) : null;
+  const place = workspace
+    ? (usesSelectedWorkspace ? workspaceText(workspace) : shortPath(workspace.cwd!.trim()))
+    : folder.trim()
+      ? shortPath(folder.trim())
+      : null;
   const completionMessage = agent
     ? (place ? `Started ${agent.label} in ${place}` : `Started ${agent.label}`)
     : (place ? `Opened terminal in ${place}` : "Opened terminal");
@@ -134,7 +165,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
     mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
     mutationFn: async (): Promise<NewAgentResult> => {
       const title = name.trim() || undefined;
-      if (workspace) {
+      if (workspace && usesSelectedWorkspace) {
         if (agent) {
           return launchMuxAgent(paseo, workspace.cwd!, agent.provider, {
             title: title ?? workspaceText(workspace),
@@ -143,15 +174,16 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
         }
         return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace), resolveHome);
       }
+      const targetCwd = workspace ? workspace.cwd! : folder;
       const targetBackend = showBackendSelector ? activeBackend : undefined;
       if (agent) {
-        return launchMuxAgent(paseo, folder, agent.provider, {
+        return launchMuxAgent(paseo, targetCwd, agent.provider, {
           resolve: resolveHome,
           ...(title ? { title } : {}),
           ...(targetBackend ? { backend: targetBackend } : {}),
         });
       }
-      return createMuxTerminal(paseo, folder, async (cwd) => {
+      return createMuxTerminal(paseo, targetCwd, async (cwd) => {
         const created = await createWorkspace({
           cwd,
           ...(title ? { label: title } : {}),
@@ -224,17 +256,23 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
 
       <SheetSection label="In" styles={styles}>
         <View style={styles.wrap}>
-          {sortedWorkspaces.map((candidate) => (
-            <Chip
-              key={candidate.id}
-              label={candidate.remoteMachines.length ? `${workspaceText(candidate)} · on ${candidate.remoteMachines.join(", ")}` : workspaceText(candidate)}
-              selected={where.kind === "workspace" && where.id === candidate.id}
-              disabled={starting}
-              onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
-              styles={styles}
-              theme={theme}
-            />
-          ))}
+          {sortedWorkspaces.map((candidate) => {
+            const candidateBackend = multiBackend ? backendOf({ backend: candidate.backend, workspaceId: candidate.id }) : null;
+            const parts = [workspaceText(candidate)];
+            if (candidateBackend) parts.push(backendLabel(candidateBackend));
+            if (candidate.remoteMachines.length) parts.push(`on ${candidate.remoteMachines.join(", ")}`);
+            return (
+              <Chip
+                key={candidate.id}
+                label={parts.join(" · ")}
+                selected={where.kind === "workspace" && where.id === candidate.id}
+                disabled={starting}
+                onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
+                styles={styles}
+                theme={theme}
+              />
+            );
+          })}
           <Chip label="New folder…" selected={where.kind === "folder"} disabled={starting} onPress={() => setWhere({ kind: "folder" })} styles={styles} theme={theme} />
         </View>
         {workspace?.cwd ? (
@@ -272,6 +310,13 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
               />
             ))}
           </View>
+          {switchesBackend && workspace?.cwd ? (
+            <Text style={styles.small}>
+              {activeBackend === "auto"
+                ? `Starts in ${shortPath(workspace.cwd)} with Auto backend priority instead of adding a tab to ${workspaceText(workspace)}.`
+                : `Starts in ${shortPath(workspace.cwd)} on ${backendLabel(activeBackend)} instead of adding a tab to ${workspaceText(workspace)}.`}
+            </Text>
+          ) : null}
         </SheetSection>
       ) : null}
 

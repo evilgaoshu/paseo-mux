@@ -202,8 +202,15 @@ const theme = {
 
 const styles = new Proxy({}, { get: () => ({}) });
 
-const defaultWorkspaces = [
-  { id: "hc:ws:1", number: 1, label: "main", cwd: "/repo", remoteMachines: [] as readonly string[] },
+const defaultWorkspaces: readonly {
+  id: string;
+  number: number;
+  label: string;
+  cwd: string | null;
+  backend?: "herdr-core" | "rex" | "tmux";
+  remoteMachines: readonly string[];
+}[] = [
+  { id: "hc:ws:1", number: 1, label: "main", cwd: "/repo", remoteMachines: [] },
 ];
 
 const defaultLaunchAgents: readonly LaunchAgentOption[] = [
@@ -632,15 +639,29 @@ function multiBackends(overrides: Partial<BackendsHealth> = {}): BackendsHealth 
 }
 
 describe("NewSheet workspace passthrough and launch backend selector (Issue #163)", () => {
-  it("passes workspaceId via muxWorkspaceId (without muxBackend) when launching an agent in an existing workspace, and hides Backend chips", async () => {
+  it("shows Backend chips defaulted to the workspace's own backend and passes muxWorkspaceId (without muxBackend) when launching in place", async () => {
+    const instance = createHookInstance();
     const sheet = await renderNewSheet({
+      instance,
       initialWorkspaceId: "hc:ws:1",
       backends: multiBackends(),
       defaultLaunchBackend: "tmux",
     });
 
-    // Backend selector is hidden for existing workspaces even when >= 2 backends are available.
-    expect(collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+    // Multi-backend mode labels workspace chips with their owning backend.
+    const inSection = collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
+    const inChips = collectElements(inSection, (el) => el.type === Chip);
+    expect(inChips.map((c) => c.props?.label)).toEqual(["main · herdr-core", "New folder…"]);
+
+    // Backend selector stays visible for local workspaces with a folder and defaults to the workspace's backend (not defaultLaunchBackend).
+    const backendSections = collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend");
+    expect(backendSections).toHaveLength(1);
+    const backendChips = collectElements(backendSections[0], (el) => el.type === Chip);
+    expect(backendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
+      ["Auto", false],
+      ["herdr-core", true],
+      ["tmux", false],
+    ]);
 
     const result = await (sheet.mutationOptions!.mutationFn as () => Promise<unknown>)();
     expect(result).toEqual({ agentId: "ag-created", note: null });
@@ -652,6 +673,236 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
         options: { muxWorkspaceId: "hc:ws:1" },
       },
     });
+
+    // Switching to Terminal without changing Backend still calls mux.pane.create on the workspace.
+    const termChip = collectElements(sheet.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+    (termChip.props!.onPress as () => void)();
+    const termSheet = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "hc:ws:1",
+      backends: multiBackends(),
+      defaultLaunchBackend: "tmux",
+    });
+    await (termSheet.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreatePaneRpc).toHaveBeenCalledWith({ workspaceId: "hc:ws:1" });
+    expect(mockCreateWorkspaceRpc).not.toHaveBeenCalled();
+  });
+
+  it("allows selecting a different backend for an existing local workspace's folder (Agent and Terminal) and restores workspaceId when switched back", async () => {
+    const workspaces = [
+      { id: "hc:ws:1", number: 1, label: "paseo-mux", cwd: "/home/yue/repo/quipu", remoteMachines: [] as readonly string[] },
+    ];
+    const backends = multiBackends();
+    const instance = createHookInstance();
+    const initial = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "hc:ws:1",
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+
+    // Pick tmux instead of the workspace's herdr-core backend.
+    const tmuxChip = collectElements(
+      collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip && el.props?.label === "tmux",
+    )[0]!;
+    (tmuxChip.props!.onPress as () => void)();
+    const onTmux = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "hc:ws:1",
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+
+    const primaryBtn = collectElements(onTmux.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(primaryBtn.props?.label).toBe("Start Claude Code in …/repo/quipu");
+
+    await (onTmux.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockOpenWorkspace).toHaveBeenLastCalledWith("/home/yue/repo/quipu");
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "quipu",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxBackend: "tmux" },
+      },
+    });
+
+    // Switch to Terminal on tmux: calls mux.workspace.create with backend instead of mux.pane.create on hc:ws:1.
+    const termChip = collectElements(onTmux.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+    (termChip.props!.onPress as () => void)();
+    const termOnTmux = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "hc:ws:1",
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    await (termOnTmux.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateWorkspaceRpc).toHaveBeenLastCalledWith({ cwd: "/home/yue/repo/quipu", backend: "tmux" });
+    expect(mockCreatePaneRpc).not.toHaveBeenCalled();
+
+    // Pick Auto: still launches in workspace.cwd with muxBackend: "auto" (no muxWorkspaceId).
+    const agentChip = collectElements(termOnTmux.tree, (el) => el.type === Chip && el.props?.label === "Claude Code")[0]!;
+    (agentChip.props!.onPress as () => void)();
+    const autoChip = collectElements(
+      collectElements(termOnTmux.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip && el.props?.label === "Auto",
+    )[0]!;
+    (autoChip.props!.onPress as () => void)();
+    const onAuto = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "hc:ws:1",
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    await (onAuto.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "quipu",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxBackend: "auto" },
+      },
+    });
+
+    // Switch back to herdr-core (workspace's own backend): restores direct muxWorkspaceId targeting.
+    const hcChip = collectElements(
+      collectElements(onAuto.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip && el.props?.label === "herdr-core",
+    )[0]!;
+    (hcChip.props!.onPress as () => void)();
+    const backToHc = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "hc:ws:1",
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    const restoredBtn = collectElements(backToHc.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(restoredBtn.props?.label).toBe("Start Claude Code in paseo-mux");
+    await (backToHc.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "paseo-mux",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxWorkspaceId: "hc:ws:1" },
+      },
+    });
+  });
+
+  it("keeps Backend selector visible when picking a workspace chip from header and preserves explicit backend selection across In switches", async () => {
+    const workspaces = [
+      { id: "tmux:ws:paseo-mux", number: 1, label: "paseo-mux", cwd: "/home/yue/repo/quipu", remoteMachines: [] as readonly string[] },
+    ];
+    const backends = multiBackends();
+    const instance = createHookInstance();
+
+    // Opened from header ("New folder…"): defaults to defaultLaunchBackend ("herdr-core").
+    const initial = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    const wsChip = collectElements(
+      collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
+      (el) => el.type === Chip && el.props?.label === "paseo-mux · tmux",
+    )[0]!;
+    (wsChip.props!.onPress as () => void)();
+
+    // Selecting the tmux workspace without an explicit backend pick keeps Backend visible and highlights tmux.
+    const onWs = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    const wsBackendChips = collectElements(
+      collectElements(onWs.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip,
+    );
+    expect(wsBackendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
+      ["Auto", false],
+      ["herdr-core", false],
+      ["tmux", true],
+    ]);
+
+    // Switching back to "New folder…" restores defaultLaunchBackend ("herdr-core").
+    const newFolderChip = collectElements(
+      collectElements(onWs.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
+      (el) => el.type === Chip && el.props?.label === "New folder…",
+    )[0]!;
+    (newFolderChip.props!.onPress as () => void)();
+    const backToFolder = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    const folderBackendChips = collectElements(
+      collectElements(backToFolder.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip,
+    );
+    expect(folderBackendChips.find((c) => c.props?.label === "herdr-core")?.props?.selected).toBe(true);
+
+    // Explicitly pick herdr-core, then select the tmux workspace: explicit backend choice stays active.
+    (folderBackendChips.find((c) => c.props?.label === "herdr-core")!.props!.onPress as () => void)();
+    const wsChipAgain = collectElements(
+      collectElements(backToFolder.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
+      (el) => el.type === Chip && el.props?.label === "paseo-mux · tmux",
+    )[0]!;
+    (wsChipAgain.props!.onPress as () => void)();
+    const explicitOnWs = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      workspaces,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    const explicitBackendChips = collectElements(
+      collectElements(explicitOnWs.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      (el) => el.type === Chip,
+    );
+    expect(explicitBackendChips.find((c) => c.props?.label === "herdr-core")?.props?.selected).toBe(true);
+    await (explicitOnWs.mutationOptions!.mutationFn as () => Promise<unknown>)();
+    expect(mockCreateAgent).toHaveBeenLastCalledWith({
+      title: "quipu",
+      config: {
+        provider: "mux-claude/native-default",
+        options: { muxBackend: "herdr-core" },
+      },
+    });
+  });
+
+  it("hides Backend selector for remote workspaces and workspaces without a folder", async () => {
+    const backends = multiBackends();
+    const remoteWs = [
+      { id: "hc:ws:r1", number: 1, label: "remote", cwd: "/srv/app", remoteMachines: ["homelab"] as readonly string[] },
+    ];
+    const remoteSheet = await renderNewSheet({
+      initialWorkspaceId: "hc:ws:r1",
+      workspaces: remoteWs,
+      backends,
+      defaultLaunchBackend: "tmux",
+    });
+    expect(collectElements(remoteSheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+
+    resetHooks();
+    const folderlessWs = [
+      { id: "tmux:ws:0", number: 0, label: "0", cwd: null, remoteMachines: [] as readonly string[] },
+    ];
+    const folderlessSheet = await renderNewSheet({
+      initialWorkspaceId: "tmux:ws:0",
+      workspaces: folderlessWs,
+      backends,
+      defaultLaunchBackend: "herdr-core",
+    });
+    expect(collectElements(folderlessSheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
   });
 
   it("hides Backend chips and omits backend param for single-backend or non-auto modes", async () => {

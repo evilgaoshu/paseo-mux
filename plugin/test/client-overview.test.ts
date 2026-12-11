@@ -1064,17 +1064,25 @@ describe("MuxOverviewScreen virtualized list", () => {
       rex: { enabled: true, available: true, version: "0.1.0", sessions: 0, error: null },
       tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
     };
+    const [ws1, ws2] = twoWorkspaces();
     const tree = await renderOverview({
       connection,
       backends,
       defaultLaunchBackend: "rex",
       piEnabled: true,
       chatError: null,
-      workspaces: twoWorkspaces(),
+      workspaces: [
+        { ...ws1!, backend: "herdr-core" },
+        { ...ws2!, backend: "tmux" },
+      ],
     });
     const newSheets = collectElements(tree, (el) => el.type === NewSheet);
     expect(newSheets).toHaveLength(1);
     expect(newSheets[0]!.props?.backends).toBe(backends);
     expect(newSheets[0]!.props?.defaultLaunchBackend).toBe("rex");
+    expect(newSheets[0]!.props?.workspaces).toEqual([
+      expect.objectContaining({ id: "hc:ws:1", backend: "herdr-core" }),
+      expect.objectContaining({ id: "hc:ws:2", backend: "tmux" }),
+    ]);
   });
 });
