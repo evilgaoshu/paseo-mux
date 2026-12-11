@@ -1083,4 +1083,39 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const result = (await composite.request("pane.list", {})) as { panes: Array<{ pane_id: string }> };
     expect(result.panes.map((p) => p.pane_id)).toEqual(["hc:t1", "rex:yue@100.112.26.64/block:b-1"]);
   });
+
+  it("reports closePane: true for herdr-core, rex, and tmux and routes pane.close by ID prefix", async () => {
+    const closed: string[] = [];
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        request: async (method, params) => {
+          if (method === "pane.close") { closed.push(`hc:${(params as { pane_id: string }).pane_id}`); return { type: "ok" }; }
+          throw new Error(`unexpected ${method}`);
+        },
+      }),
+      rex: mockBackend({
+        request: async (method, params) => {
+          if (method === "pane.close") { closed.push(`rex:${(params as { pane_id: string }).pane_id}`); return { type: "ok" }; }
+          throw new Error(`unexpected ${method}`);
+        },
+      }),
+      tmux: mockBackend({
+        request: async (method, params) => {
+          if (method === "pane.close") { closed.push(`tmux:${(params as { pane_id: string }).pane_id}`); return { type: "ok" }; }
+          throw new Error(`unexpected ${method}`);
+        },
+      }),
+    });
+
+    expect(composite.capabilities().closePane).toBe(true);
+    expect(composite.capabilities("hc:t1").closePane).toBe(true);
+    expect(composite.capabilities("rex:block:b1").closePane).toBe(true);
+    expect(composite.capabilities("tmux:%1").closePane).toBe(true);
+
+    await composite.request("pane.close", { pane_id: "hc:t1" });
+    await composite.request("pane.close", { pane_id: "rex:block:b1" });
+    await composite.request("pane.close", { pane_id: "tmux:%1" });
+    expect(closed).toEqual(["hc:hc:t1", "rex:rex:block:b1", "tmux:tmux:%1"]);
+  });
 });

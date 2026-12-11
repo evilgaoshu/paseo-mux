@@ -173,7 +173,7 @@ export class TmuxClient implements PaneBackend {
 
   capabilities(_paneId?: string): BackendCapabilities {
     return {
-      closePane: false,
+      closePane: true,
       processIdentity: { local: true, remote: false },
       guardedWrite: "best-effort",
     };
@@ -322,6 +322,10 @@ export class TmuxClient implements PaneBackend {
 
   listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
     return this.layout.listPanes(options);
+  }
+
+  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+    return this.layout.closePane(paneId, options);
   }
 
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {

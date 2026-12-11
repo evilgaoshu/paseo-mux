@@ -429,6 +429,24 @@ export const muxPaneCreateRpc = defineRpc({
   }),
 });
 
+/**
+ * Close a local backend pane (terminating its process) and optionally archive any unarchived
+ * Paseo `mux-*` chats bound to that terminal.
+ */
+export const muxPaneCloseRpc = defineRpc({
+  name: "mux.pane.close",
+  input: z.object({
+    terminalId: z.string().min(1),
+    paneId: z.string().min(1),
+    archiveChat: z.boolean().optional(),
+  }),
+  output: z.object({
+    closed: z.literal(true),
+    archived: z.array(z.string()),
+    archiveFailures: z.array(z.object({ id: z.string(), error: z.string() })),
+  }),
+});
+
 export const folderSourceSchema = z.enum(["backend", "paseo", "filesystem"]);
 export type FolderSource = z.infer<typeof folderSourceSchema>;
 export const folderSuggestionSchema = z.object({ path: z.string(), source: folderSourceSchema });
