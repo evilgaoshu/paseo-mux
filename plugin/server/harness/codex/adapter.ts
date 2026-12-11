@@ -7,6 +7,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { readCodexLatestQuota } from "./quota.js";
+import { codexLaunchArgs, readCodexCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { listCodexCommands } from "./commands.js";
@@ -155,8 +156,9 @@ export const codexAdapter: CodexAdapter = {
   turnEvidence: "transcript",
   launch: {
     kind: "codex",
-    args: () => [],
+    args: codexLaunchArgs,
   },
+  readCatalog: (ctx) => readCodexCatalog({ host: ctx?.host }),
   inProcessResetCommand: "/new",
   cliVersion: { command: "codex", args: ["--version"] },
   resumeArgs,

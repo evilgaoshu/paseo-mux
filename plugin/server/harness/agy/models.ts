@@ -1,0 +1,270 @@
+import { execFile } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
+import { join } from "node:path";
+import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
+import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../types.js";
+import { agyDataDir } from "./paths.js";
+import { buildAgyUsageEnv, resolveAgyBinary, type AgyExecFn } from "./quota.js";
+import { agyContextWindowMaxTokens } from "./transcript.js";
+
+const AGY_MODELS_TIMEOUT_MS = 15_000;
+const MAX_SETTINGS_BYTES = 128 * 1024;
+const SAFE_OPEN_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_NOFOLLOW ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,127}$/;
+const EFFORT_ID_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+const EFFORT_LABEL_SUFFIX_RE = /^(.*?)\s*\((Minimal|Low|Medium|High|XHigh|Max)\)$/i;
+
+const AGY_THINKING_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const AGY_LAUNCH_EFFORTS = new Set<string>(["none", ...AGY_THINKING_ORDER]);
+
+export const AGY_THINKING_LABELS: Readonly<Record<string, string>> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra",
+  max: "Max",
+};
+
+interface RawAgyModelRow {
+  id: string;
+  label: string;
+}
+
+interface GroupedAgyModel {
+  id: string;
+  label: string;
+  efforts: Set<string>;
+  rawIds: Map<string, string>;
+  rawLabels: Map<string, string>;
+}
+
+/** Validate a model ID before passing it to `agy --model`. */
+export function isSafeAgyModelId(value: string): boolean {
+  return SAFE_MODEL_ID_RE.test(value);
+}
+
+/** Build `agy` launch CLI arguments from a Paseo session config. */
+export function agyLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): string[] {
+  const args: string[] = [];
+  const model = typeof config.model === "string" ? config.model.trim() : "";
+  if (model && model !== NATIVE_DEFAULT_MODEL && isSafeAgyModelId(model)) {
+    args.push("--model", model);
+  }
+  const rawThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim().toLowerCase() : "";
+  const effort = rawThinking === "off" ? "none" : rawThinking;
+  if (effort && AGY_LAUNCH_EFFORTS.has(effort)) {
+    args.push("--effort", effort);
+  }
+  return args;
+}
+
+function parseRawModelRows(stdout: string): RawAgyModelRow[] {
+  const rows: RawAgyModelRow[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    // Strip spinner carriage-return prefixes and ANSI escapes if any leaked into stdout.
+    const segment = rawLine.includes("\r") ? rawLine.slice(rawLine.lastIndexOf("\r") + 1) : rawLine;
+    const cleaned = segment.replace(ANSI_RE, "").trim();
+    if (!cleaned) continue;
+    let id = "";
+    let label = "";
+    const tabIdx = cleaned.indexOf("\t");
+    if (tabIdx > 0) {
+      id = cleaned.slice(0, tabIdx).trim();
+      label = cleaned.slice(tabIdx + 1).trim();
+    } else {
+      const split = /^(\S+)\s{2,}(.+)$/.exec(cleaned);
+      if (!split) continue;
+      id = split[1]!.trim();
+      label = split[2]!.trim();
+    }
+    if (!isSafeAgyModelId(id) || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ id, label: label || id });
+  }
+  return rows;
+}
+
+function defaultEffortFor(efforts: readonly string[]): string | undefined {
+  if (efforts.length === 0) return undefined;
+  if (efforts.includes("high")) return "high";
+  if (efforts.includes("medium")) return "medium";
+  return efforts[0];
+}
+
+/**
+ * Parse `agy models` stdout (`<id>\t<label>` lines) into a grouped `HarnessConfig`,
+ * collapsing effort variants (e.g. `gemini-4-neon-{low,medium,high,xhigh}`) into a
+ * base model with per-model `thinkingLevels` while leaving non-effort variants intact.
+ */
+export function parseAgyModelsOutput(
+  stdout: string,
+  options: { configuredModel?: string | null } = {},
+): HarnessConfig | null {
+  const rows = parseRawModelRows(stdout);
+  if (rows.length === 0) return null;
+
+  const groups = new Map<string, GroupedAgyModel>();
+  const orderedKeys: string[] = [];
+
+  for (const row of rows) {
+    const idMatch = EFFORT_ID_SUFFIX_RE.exec(row.id);
+    const labelMatch = EFFORT_LABEL_SUFFIX_RE.exec(row.label);
+    const isEffortVariant =
+      idMatch !== null &&
+      labelMatch !== null &&
+      idMatch[2]!.toLowerCase() === labelMatch[2]!.toLowerCase();
+
+    const baseId = isEffortVariant ? idMatch[1]! : row.id;
+    const baseLabel = isEffortVariant ? labelMatch[1]!.trim() || baseId : row.label;
+    const effort = isEffortVariant ? idMatch[2]!.toLowerCase() : null;
+
+    let group = groups.get(baseId);
+    if (!group) {
+      group = {
+        id: baseId,
+        label: baseLabel,
+        efforts: new Set<string>(),
+        rawIds: new Map<string, string>(),
+        rawLabels: new Map<string, string>(),
+      };
+      groups.set(baseId, group);
+      orderedKeys.push(baseId);
+    }
+    if (effort) {
+      group.efforts.add(effort);
+      group.rawIds.set(row.id.toLowerCase(), effort);
+      group.rawLabels.set(row.label.toLowerCase(), effort);
+    } else {
+      group.rawIds.set(row.id.toLowerCase(), "");
+      group.rawLabels.set(row.label.toLowerCase(), "");
+    }
+  }
+
+  let matchedModelId: string | null = null;
+  let matchedEffort: string | null = null;
+  const configured = options.configuredModel?.trim().toLowerCase() ?? "";
+  if (configured) {
+    for (const key of orderedKeys) {
+      const group = groups.get(key)!;
+      if (group.rawIds.has(configured)) {
+        matchedModelId = group.id;
+        matchedEffort = group.rawIds.get(configured) || null;
+        break;
+      }
+      if (group.rawLabels.has(configured)) {
+        matchedModelId = group.id;
+        matchedEffort = group.rawLabels.get(configured) || null;
+        break;
+      }
+      if (group.id.toLowerCase() === configured || group.label.toLowerCase() === configured) {
+        matchedModelId = group.id;
+        break;
+      }
+    }
+  }
+
+  const models: HarnessModel[] = orderedKeys.map((key) => {
+    const group = groups.get(key)!;
+    const thinkingLevels = AGY_THINKING_ORDER.filter((level) => group.efforts.has(level));
+    const defaultThinkingLevel =
+      matchedModelId === group.id && matchedEffort && thinkingLevels.includes(matchedEffort as (typeof AGY_THINKING_ORDER)[number])
+        ? matchedEffort
+        : defaultEffortFor(thinkingLevels);
+    const contextWindow = agyContextWindowMaxTokens(group.id);
+    return {
+      id: group.id,
+      label: group.label,
+      thinkingLevels,
+      allowThinkingOff: false,
+      ...(thinkingLevels.length > 0 ? { thinkingLevelLabels: AGY_THINKING_LABELS } : {}),
+      ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    };
+  });
+
+  const defaultModel = matchedModelId ?? models[0]!.id;
+  const defaultThinking =
+    models.find((model) => model.id === defaultModel)?.defaultThinkingLevel ?? null;
+
+  return {
+    model: defaultModel,
+    thinkingLevel: defaultThinking,
+    models,
+  };
+}
+
+async function readConfiguredAgyModel(host?: HarnessHostContext): Promise<string | null> {
+  const settingsPath = join(agyDataDir(host), "settings.json");
+  let handle: FileHandle | null = null;
+  try {
+    handle = await open(settingsPath, SAFE_OPEN_FLAGS);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_SETTINGS_BYTES) return null;
+    const raw = await handle.readFile("utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const model = (parsed as Record<string, unknown>).model;
+    return typeof model === "string" && model.trim() ? model.trim() : null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function defaultExecAgyModels(bin: string): AgyExecFn {
+  return (args, options) =>
+    new Promise((resolvePromise, reject) => {
+      execFile(
+        bin,
+        [...args],
+        {
+          encoding: "utf8",
+          timeout: options?.timeoutMs ?? AGY_MODELS_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+          signal: options?.signal,
+          env: options?.env,
+        },
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolvePromise({ stdout: stdout ?? "", stderr: stderr ?? "" });
+        },
+      );
+    });
+}
+
+/** Discover available Antigravity models and thinking levels by running `agy models`. */
+export async function readAgyCatalog(options: {
+  host?: HarnessHostContext;
+  agyBin?: string;
+  execAgy?: AgyExecFn;
+  signal?: AbortSignal;
+} = {}): Promise<HarnessConfig | null> {
+  try {
+    const bin = options.execAgy ? (options.agyBin ?? "agy") : await resolveAgyBinary(options.host, options.agyBin);
+    const exec = options.execAgy ?? defaultExecAgyModels(bin);
+    const [{ stdout }, configuredModel] = await Promise.all([
+      exec(["models"], {
+        signal: options.signal,
+        timeoutMs: AGY_MODELS_TIMEOUT_MS,
+        env: buildAgyUsageEnv(options.host),
+      }),
+      readConfiguredAgyModel(options.host),
+    ]);
+    return parseAgyModelsOutput(stdout, { configuredModel });
+  } catch {
+    return null;
+  }
+}

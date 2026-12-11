@@ -7,7 +7,7 @@ import {
   type ProviderInput,
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
-import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
+import type { HarnessAdapter, HarnessConfig, PaneObservation } from "./harness/types.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { checkBackendStatus } from "./backend/status.js";
 import { type SubscriptionDescriptor } from "./backend/types.js";
@@ -107,6 +107,7 @@ export function createMuxProvider(
     label: `${adapter.label} (Mux)`,
     description: `Chat with an existing ${adapter.label} agent in herdr-core, Rex, or tmux`,
     ...(adapter.icon ? { icon: adapter.icon } : {}),
+    ...(adapter.catalogRefresh ? { catalogRefresh: adapter.catalogRefresh } : {}),
     async status() {
       try {
         const backend = await client();
@@ -141,6 +142,7 @@ export function createMuxProvider(
       const claims = new Map<MuxHarnessSession, () => void>();
       const controller = new AbortController();
       let closed = false;
+      let catalogInFlight: Promise<HarnessConfig | null> | null = null;
       const emit = (event: ProviderEvent) => { if (!closed) for (const listener of listeners) listener(event); };
       // Each session pins the socket and the backend session it opened on: a settings change applies to new
       // operations only and never moves an open chat to another backend daemon (P3.7A).
@@ -223,10 +225,28 @@ export function createMuxProvider(
           case "catalog": {
             if (modelCache.stale) {
               // Any live, validated session can list the install-wide models; a failure never fails the catalog.
+              let refreshed = false;
               for (const session of sessions.values()) {
-                if (await session.config.refreshModels().catch(() => false)) break;
+                if (await session.config.refreshModels().catch(() => false)) {
+                  refreshed = true;
+                  break;
+                }
+              }
+              if (!refreshed && typeof adapter.readCatalog === "function") {
+                if (!catalogInFlight) {
+                  const run = Promise.resolve()
+                    .then(() => adapter.readCatalog!({ cwd: input.cwd, signal: controller.signal }))
+                    .catch(() => null)
+                    .finally(() => {
+                      if (catalogInFlight === run) catalogInFlight = null;
+                    });
+                  catalogInFlight = run;
+                }
+                const discovered = await catalogInFlight;
+                if (discovered && discovered.models.length > 0) modelCache.update(discovered);
               }
             }
+            if (closed) return;
             emit({ type: "catalog", requestId: input.requestId, catalog: modelCache.catalog() });
             return;
           }
