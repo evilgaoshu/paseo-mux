@@ -54,11 +54,20 @@ export interface AgyErrorMessageEntry extends AgyEntryBase {
   error: string;
 }
 
+export interface AgyBackgroundTaskResultEntry extends AgyEntryBase {
+  type: "BACKGROUND_TASK_RESULT";
+  taskId: string;
+  outcome: "completed" | "failed" | "canceled";
+  output?: string;
+  error?: string;
+}
+
 export type AgyEntry =
   | AgyUserInputEntry
   | AgyPlannerResponseEntry
   | AgyGenericEntry
-  | AgyErrorMessageEntry;
+  | AgyErrorMessageEntry
+  | AgyBackgroundTaskResultEntry;
 
 export interface AgyUsageTotals {
   input: number;
@@ -161,11 +170,64 @@ function parseMedia(raw: unknown): AgyMediaRef[] | undefined {
   return media.length > 0 ? media : undefined;
 }
 
+const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/g;
+const BG_TASK_RESULT_RE = /^(?:[^\n]*?\bcontent=)?Task id "([^"\r\n]+)" (finished|was canceled) with result:\r?\n?([\s\S]*)$/;
+const COMMAND_OUTPUT_SPLIT_RE = /\r?\nCommand output:\r?\n/;
+const COMMAND_EXIT_CODE_RE = /^Command exited with code (\d+)\./m;
+
+function parseBackgroundTaskResultChunk(
+  chunk: string,
+): Omit<AgyBackgroundTaskResultEntry, keyof AgyEntryBase | "type"> | null {
+  const match = BG_TASK_RESULT_RE.exec(chunk.trim());
+  if (!match) return null;
+  const taskId = match[1]!.trim();
+  if (!taskId) return null;
+  const verb = match[2]!;
+  const output = match[3]?.trim() || undefined;
+  if (verb === "was canceled") {
+    return { taskId, outcome: "canceled", ...(output ? { output } : {}) };
+  }
+  const header = output ? (output.split(COMMAND_OUTPUT_SPLIT_RE, 1)[0] ?? "") : "";
+  const exitMatch = COMMAND_EXIT_CODE_RE.exec(header);
+  const exitCode = exitMatch ? Number(exitMatch[1]) : 0;
+  if (Number.isSafeInteger(exitCode) && exitCode !== 0) {
+    return {
+      taskId,
+      outcome: "failed",
+      error: `Command exited with code ${exitCode}.`,
+      ...(output ? { output } : {}),
+    };
+  }
+  return { taskId, outcome: "completed", ...(output ? { output } : {}) };
+}
+
+function parseBackgroundTaskResults(
+  content: unknown,
+): Array<Omit<AgyBackgroundTaskResultEntry, keyof AgyEntryBase | "type">> {
+  if (typeof content !== "string" || !content.includes('Task id "')) return [];
+  const blocks: string[] = [];
+  for (const match of content.matchAll(SYSTEM_MESSAGE_BLOCK_RE)) {
+    if (match[1]) blocks.push(match[1]);
+  }
+  if (blocks.length === 0) blocks.push(content);
+
+  const results: Array<Omit<AgyBackgroundTaskResultEntry, keyof AgyEntryBase | "type">> = [];
+  for (const block of blocks) {
+    const messages = block.split(/(?:^|\r?\n)\[Message\]\s+/).filter((part) => part.trim().length > 0);
+    for (const message of messages) {
+      const parsed = parseBackgroundTaskResultChunk(message);
+      if (parsed) results.push(parsed);
+    }
+  }
+  return results;
+}
+
 /**
  * Parse Antigravity JSONL lines into typed entries.
  * - Malformed, blank, or partial trailing lines are skipped by `parseJsonlRecords`.
  * - `SYSTEM_MESSAGE` entries are filtered out so internal envelopes never leak into chat timelines
- *   or disrupt `PLANNER_RESPONSE` <-> `GENERIC` pairing.
+ *   or disrupt `PLANNER_RESPONSE` <-> `GENERIC` pairing, except terminal background-task results
+ *   (`Task id "..." finished/was canceled with result:`) which resolve the matching running tool call.
  */
 export function parseAgyEntries(lines: readonly string[], startLineIndex = 0): AgyEntry[] {
   const records = parseJsonlRecords(lines, startLineIndex);
@@ -173,7 +235,7 @@ export function parseAgyEntries(lines: readonly string[], startLineIndex = 0): A
 
   for (const { lineIndex, value } of records) {
     const type = asNonEmptyString(value.type);
-    if (!type || type === "SYSTEM_MESSAGE") continue;
+    if (!type) continue;
 
     const stepIndex = asCount(value.step_index) ?? lineIndex;
     const source = asNonEmptyString(value.source);
@@ -182,6 +244,12 @@ export function parseAgyEntries(lines: readonly string[], startLineIndex = 0): A
     const base: AgyEntryBase = { stepIndex, lineIndex, source, status, createdAt };
 
     switch (type) {
+      case "SYSTEM_MESSAGE": {
+        for (const taskResult of parseBackgroundTaskResults(value.content)) {
+          entries.push({ ...base, type: "BACKGROUND_TASK_RESULT", ...taskResult });
+        }
+        break;
+      }
       case "USER_INPUT": {
         const content = typeof value.content === "string" ? value.content : "";
         entries.push({ ...base, type: "USER_INPUT", content, media: parseMedia(value.media) });
@@ -408,6 +476,8 @@ export function foldAgyObservation(state: AgyObservationState, entries: readonly
         state.lastTurnEnd = "error";
         state.lastTurnEndId = stepId;        break;
       }
+      case "BACKGROUND_TASK_RESULT":
+        break;
     }
   }
 }
