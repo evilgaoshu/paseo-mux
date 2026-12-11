@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, degradedInputNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels, tones, and text-selector glyphs for statuses", () => {
@@ -285,27 +285,5 @@ describe("primary row action", () => {
     expect(agentSpeech(flat({ inputReady: false }), "Old Pi", hidden, now)).toContain("read-only, input unavailable");
     expect(agentSpeech(flat({ inputReady: true, inputMode: "companion" }), "Live Pi", hidden, now)).not.toMatch(/read-only|degraded/);
     expect(agentSpeech(flat({ inputReady: null }), "Shell", hidden, now)).not.toMatch(/read-only|degraded/);
-  });
-
-  it("builds a degradedInputNotice banner when any Pi agent is running in degraded fallback mode", () => {
-    expect(degradedInputNotice([flat({ inputReady: true, inputMode: "companion" })], { state: "current" })).toBeNull();
-    const one = degradedInputNotice([flat({ title: "Pi alpha", inputReady: false, inputMode: "degraded" })], { state: "current" })!;
-    expect(one.title).toBe("1 Pi agent is using degraded input");
-    expect(one.text).toContain("Pi alpha");
-    expect(one.text).toContain("/reload");
-    expect(one.text).not.toContain("Install or update");
-
-    const two = degradedInputNotice(
-      [
-        flat({ title: "Pi alpha", inputReady: false, inputMode: "degraded" }, "hc:t1"),
-        flat({ title: "Pi beta", inputReady: false, inputMode: "degraded" }, "hc:t2"),
-      ],
-      { state: "missing" },
-    )!;
-    expect(two.title).toBe("2 Pi agents are using degraded input");
-    expect(two.text).toContain("Install or update");
- 
-    // A remote agent can't be fixed by the local companion, so it never raises the banner.
-    expect(degradedInputNotice([flat({ inputReady: false, inputMode: "degraded" }, "hc:box/t1")], { state: "missing" })).toBeNull();
   });
 });

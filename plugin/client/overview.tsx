@@ -3,7 +3,7 @@ import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { FlatList, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, degradedInputNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, usageGuardBanner } from "./helpers.js";
 import { clockSkewMs } from "./time.js";
 import {
   availableBackends,
@@ -135,7 +135,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     [compact, sections, companion],
   );
   const companionBanner = showCompanionBanner(data?.companion, companion, companionOnRows) ? companion : null;
-  const degradedBanner = useMemo(() => degradedInputNotice(items, data?.companion), [items, data?.companion]);
   const installCompanion = useInstallCompanion();
   const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
   const replacingCompanion = companionBanner?.action === "replace";
@@ -251,11 +250,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           )}
         >
           {`This overwrites the existing file${data?.companion?.path ? ` at ${data.companion.path}` : ""} with this plugin's Pi input companion. Any custom contents in that file will be lost.`}
-        </Banner>
-      ) : null}
-      {degradedBanner ? (
-        <Banner tone="warning" title={degradedBanner.title} styles={styles} theme={theme}>
-          {degradedBanner.text}
         </Banner>
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}

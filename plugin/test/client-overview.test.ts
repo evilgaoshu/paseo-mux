@@ -333,30 +333,17 @@ describe("MuxOverviewScreen banners", () => {
     expect(banners).toHaveLength(5);
   });
 
-  it("shows a warning banner on the overview when a Pi agent is running in degraded fallback mode", async () => {
-    const degradedTree = await renderOverview({
-      connection: { status: "connected", version: "0.1.0", autoStarted: false },
-      piEnabled: true,
-      companion: { state: "current", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
-      chatError: null,
-      workspaces: workspaceWith([piAgent("hc:t1", { title: "Pi fallback", inputReady: false, inputMode: "degraded" })]),
-    });
-    const degradedBanners = collectElements(degradedTree, (el) => el.type === Banner);
-    expect(degradedBanners).toHaveLength(1);
-    expect(degradedBanners[0]!.props).toMatchObject({
-      tone: "warning",
-      title: "1 Pi agent is using degraded input",
-    });
-    expect(String(degradedBanners[0]!.props?.children)).toContain("Pi fallback");
-
-    const healthyTree = await renderOverview({
-      connection: { status: "connected", version: "0.1.0", autoStarted: false },
-      piEnabled: true,
-      companion: { state: "current", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
-      chatError: null,
-      workspaces: workspaceWith([piAgent("hc:t1", { title: "Pi healthy", inputReady: true, inputMode: "companion" })]),
-    });
-    expect(collectElements(healthyTree, (el) => el.type === Banner)).toEqual([]);
+  it("does not show a top degraded-input warning banner on the overview (rows and PaneSheet already surface degraded state)", async () => {
+    for (const state of ["current", "missing"] as const) {
+      const degradedTree = await renderOverview({
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        companion: { state, path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:t1", { title: "Pi fallback", inputReady: false, inputMode: "degraded" })]),
+      });
+      expect(collectElements(degradedTree, (el) => el.type === Banner)).toEqual([]);
+    }
   });
 
   it("renders backend status as a dot Badge and unified pill filter chips across Status and Host", async () => {
