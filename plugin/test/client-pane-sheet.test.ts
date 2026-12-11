@@ -232,7 +232,6 @@ const styles = new Proxy({}, { get: () => ({}) });
 
 async function renderPaneSheet(props: {
   item: ReturnType<typeof flatItem> | null;
-  initialConfirmClose?: boolean;
   companion?: ReturnType<typeof companionNotice>;
   remoteHosts?: TestRemoteHostsState | null;
   navigation?: Record<string, unknown>;
@@ -251,7 +250,6 @@ async function renderPaneSheet(props: {
   const tree = expandSheet(
     PaneSheet({
       item: props.item,
-      initialConfirmClose: props.initialConfirmClose ?? false,
       companion: props.companion ?? null,
       ...("remoteHosts" in props ? { remoteHosts: props.remoteHosts } : {}),
       skewMs: 0,
@@ -265,6 +263,30 @@ async function renderPaneSheet(props: {
   );
   for (const idx of pendingEffects) effectSlots[idx]!.effect();
   return tree;
+}
+
+async function renderClosePaneSheet(props: {
+  item: ReturnType<typeof flatItem> | null;
+  onChanged?: ReturnType<typeof vi.fn>;
+  onClose?: ReturnType<typeof vi.fn>;
+}) {
+  stateCursor = 0;
+  effectCursor = 0;
+  pendingEffects = [];
+  capturedMutations = [];
+  const modPath = "../client/ui/pane-sheet.js";
+  const { ClosePaneSheet } = (await import(modPath)) as {
+    ClosePaneSheet: (p: Record<string, unknown>) => unknown;
+  };
+  const raw = ClosePaneSheet({
+    item: props.item,
+    styles,
+    onChanged: props.onChanged ?? vi.fn(),
+    onClose: props.onClose ?? vi.fn(),
+  }) as ElementNode;
+  const tree = expandSheet(raw);
+  for (const idx of pendingEffects) effectSlots[idx]!.effect();
+  return { modalProps: raw.props, tree };
 }
 
 beforeEach(() => {
@@ -972,35 +994,46 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
   });
 
-  it("opens directly in close confirmation when initialConfirmClose is true, defaults archive toggle ON for linked chats, and supports toggling off", async () => {
+  it("ClosePaneSheet renders only the close confirmation modal, defaults archive toggle ON for linked chats, supports toggling off and Cancel closes the modal", async () => {
     const linkedItem = flatItem(
       piAgent("hc:pane-11", { paneId: "hc:p-11", title: "API worker", paseoAgentId: "chat-1", duplicateChatIds: ["chat-old"] }),
     );
-    const directTree = await renderPaneSheet({ item: linkedItem, initialConfirmClose: true });
+    const onClose = vi.fn();
+    const { modalProps, tree: directTree } = await renderClosePaneSheet({ item: linkedItem, onClose });
 
-    const banner = collectElements(directTree, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close API worker?")[0];
-    expect(banner).toBeDefined();
-    const checkbox = collectElements(banner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
+    expect(modalProps).toMatchObject({ open: true, title: "Close API worker?" });
+    expect(textContent(directTree)).toContain("terminates the terminal process");
+    // Does not render full PaneSheet sections (no Restart agent / Open in terminal / Details / Attach command).
+    expect(collectElements(directTree, (el) => el.type === SheetSection)).toEqual([]);
+    expect(collectElements(directTree, (el) => el.type === Button).map((b) => b.props?.label)).toEqual(["Close", "Cancel"]);
+
+    const checkbox = collectElements(directTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
     expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chats");
 
     // Default ON -> confirm passes archiveChat: true.
-    const confirmOn = collectElements(banner!.props?.action, (el) => el.type === Button && el.props?.label === "Close")[0]!;
+    const confirmOn = collectElements(directTree, (el) => el.type === Button && el.props?.label === "Close")[0]!;
     (confirmOn.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith(true);
 
     // Toggle OFF -> confirm passes archiveChat: false.
     mockCloseMutation.mutate.mockClear();
     (checkbox!.props!.onPress as () => void)();
-    const toggledTree = await renderPaneSheet({ item: linkedItem, initialConfirmClose: true });
-    const toggledBanner = collectElements(toggledTree, (el) => el.type === Banner && el.props?.title === "Close API worker?")[0]!;
-    const toggledCheckbox = collectElements(toggledBanner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
+    const { tree: toggledTree } = await renderClosePaneSheet({ item: linkedItem, onClose });
+    const toggledCheckbox = collectElements(toggledTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
     expect(toggledCheckbox.props?.accessibilityState).toEqual({ checked: false, disabled: false });
 
-    const confirmOff = collectElements(toggledBanner.props?.action, (el) => el.type === Button && el.props?.label === "Close")[0]!;
+    const confirmOff = collectElements(toggledTree, (el) => el.type === Button && el.props?.label === "Close")[0]!;
     (confirmOff.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith(false);
+
+    // Cancel closes the modal directly without mutating.
+    mockCloseMutation.mutate.mockClear();
+    const cancelBtn = collectElements(toggledTree, (el) => el.type === Button && el.props?.label === "Cancel")[0]!;
+    (cancelBtn.props!.onPress as () => void)();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
 
     const closeOptions = capturedMutations.find(
       (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[1] === "close",
@@ -1008,17 +1041,17 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     await (closeOptions.mutationFn as (shouldArchive: boolean) => Promise<unknown>)(true);
     expect(mockCloseRpc).toHaveBeenCalledWith({ terminalId: "hc:pane-11", paneId: "hc:p-11", archiveChat: true });
 
-    // Remote panes never show Close pane or close confirmation even if initialConfirmClose is true.
+    // Remote panes never open ClosePaneSheet.
     resetHooks();
     const remoteItem = flatItem(piAgent("hc:homelab/t9", { paneId: "hc:homelab/t9", title: "Remote" }));
-    const remoteTree = await renderPaneSheet({ item: remoteItem, initialConfirmClose: true });
-    expect(collectElements(remoteTree, (el) => el.type === Button && el.props?.label === "Close pane")).toEqual([]);
-    expect(collectElements(remoteTree, (el) => el.type === Banner && el.props?.title === "Close Remote?")).toEqual([]);
+    const { modalProps: remoteModalProps, tree: remoteTree } = await renderClosePaneSheet({ item: remoteItem });
+    expect(remoteModalProps?.open).toBe(false);
+    expect(collectElements(remoteTree, (el) => el.type === Button)).toEqual([]);
   });
 
-  it("shows archive toggle for duplicateChatIds-only panes with singular label when only 1 linked chat exists", async () => {
+  it("shows archive toggle in ClosePaneSheet for duplicateChatIds-only panes with singular label when only 1 linked chat exists", async () => {
     const dupOnly = flatItem(piAgent("hc:pane-12", { paneId: "hc:p-12", paseoAgentId: null, duplicateChatIds: ["dup-1"] }));
-    const tree = await renderPaneSheet({ item: dupOnly, initialConfirmClose: true });
+    const { tree } = await renderClosePaneSheet({ item: dupOnly });
     const checkbox = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
@@ -1042,11 +1075,10 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     (closingTrigger!.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
 
-    // While confirmation banner is open and closing is pending, Close shows Closing… and is disabled.
+    // While ClosePaneSheet is open and closing is pending, Close shows Closing… and is disabled.
     resetHooks();
-    const pendingConfirmTree = await renderPaneSheet({ item, initialConfirmClose: true, onChanged, onClose });
-    const confirmBanner = collectElements(pendingConfirmTree, (el) => el.type === Banner && el.props?.tone === "danger")[0]!;
-    const confirmClosingBtn = collectElements(confirmBanner.props?.action, (el) => el.type === Button && el.props?.label === "Closing…")[0];
+    const { tree: pendingConfirmTree } = await renderClosePaneSheet({ item, onChanged, onClose });
+    const confirmClosingBtn = collectElements(pendingConfirmTree, (el) => el.type === Button && el.props?.label === "Closing…")[0];
     expect(confirmClosingBtn?.props).toMatchObject({ kind: "destructive", disabled: true });
     (confirmClosingBtn!.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
