@@ -1,4 +1,4 @@
-import type { ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import type { ProviderSessionConfig, ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import type { AgentPidSessionContext } from "../backend/agent-probes.js";
 import type { AgentSessionRef, AgentStatus, GuardedWriteMode, PaneProcessIdentityResult, PaneProcessInfo } from "../backend/protocol.js";
 import type { ApprovalOptionDescriptor, ApprovalOptionScope } from "../../shared/decision.js";
@@ -215,6 +215,8 @@ export interface PendingApproval {
   reason?: string;
   /** Tool arguments; `{ truncated: true }` when too large to ship. */
   args?: unknown;
+  /** Structured Paseo tool call detail, when extracted by the harness. */
+  detail?: ProviderToolCallDetail;
   approvalMode?: string;
   /** Structured TUI options observed for this approval, when available. */
   options?: readonly ApprovalOptionDescriptor[];

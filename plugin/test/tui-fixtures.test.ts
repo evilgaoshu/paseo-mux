@@ -212,6 +212,8 @@ describe("real captured TUI screen fixtures", () => {
     expect(fixture).toBeDefined();
     const parsed = parseDialog(fixture!.screen, "Claude Code", "claude");
     expect(parsed.title).toBe("Claude Code: Is this a project you created or one you trust?");
+    expect(parsed.detail).toEqual({ type: "plain_text", label: "Workspace trust", text: "/tmp/pmx-workspace" });
+    expect(parsed.preview).not.toContain("Enter to confirm");
     expect(parsed.key).toContain("is this a project you created or one you trust?");
     expect(parsed.highlighted).toBe("No, exit");
     expect(parsed.options).toEqual([
@@ -244,6 +246,8 @@ describe("real captured TUI screen fixtures", () => {
     expect(fixture).toBeDefined();
     const parsed = parseDialog(fixture!.screen, "Codex", "codex");
     expect(parsed.title).toBe("Codex: Trust this folder?");
+    expect(parsed.detail).toEqual({ type: "plain_text", label: "Workspace trust", text: "/tmp/pmx-workspace" });
+    expect(parsed.preview).not.toContain("enter continue");
     expect(parsed.key).toContain("trust this folder?");
     expect(parsed.highlighted).toBe("Trust and continue");
     expect(parsed.options).toEqual([
@@ -281,6 +285,8 @@ describe("real captured TUI screen fixtures", () => {
     expect(fixture).toBeDefined();
     const parsed = parseDialog(fixture!.screen, "Pi", "pi");
     expect(parsed.title).toBe("Pi: Trust project folder?");
+    expect(parsed.detail).toEqual({ type: "plain_text", label: "Workspace trust", text: "/tmp/pmx-workspace" });
+    expect(parsed.preview).not.toContain("escape/ctrl+c cancel");
     expect(parsed.key).toContain("trust project folder?");
     expect(parsed.highlighted).toBe("Trust");
     expect(parsed.options.map((opt) => [opt.label, opt.scope, opt.workspaceTrust ?? false, opt.highlighted, opt.readOnly])).toEqual([
@@ -306,6 +312,8 @@ describe("real captured TUI screen fixtures", () => {
     expect(fixture).toBeDefined();
     const parsed = parseDialog(fixture!.screen, "Antigravity", "agy");
     expect(parsed.title).toBe("Antigravity: Do you trust the contents of this project?");
+    expect(parsed.detail).toEqual({ type: "plain_text", label: "Workspace trust", text: "/tmp/pmx-workspace" });
+    expect(parsed.preview).not.toContain("↑/↓ Navigate");
     expect(parsed.highlighted).toBe("Yes, I trust this folder");
     expect(parsed.options).toEqual([
       {
@@ -358,6 +366,10 @@ describe("real captured TUI screen fixtures", () => {
       expect(parsed.key).toContain("touch paseo_tui_fixture.txt");
       expect(parsed.key).toContain("do you want to proceed?");
       expect(parsed.preview).toContain("touch PASEO_TUI_FIXTURE.txt");
+      expect(parsed.preview).not.toContain("Claude Code v2.1.341");
+      expect(parsed.preview).not.toContain("tab to amend");
+      expect(parsed.contextPreview).not.toContain("❯ 1. Yes");
+      expect(parsed.detail).toEqual({ type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" });
       expect(parsed.highlighted).toBe("Yes");
       expect(parsed.options).toEqual([
         { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
@@ -415,6 +427,10 @@ describe("real captured TUI screen fixtures", () => {
 
       const parsed = parseDialog(screen, "Claude Code", "claude");
       expect(parsed.title).toBe("Claude Code: Do you want to create fixture.txt?");
+      expect(parsed.preview).not.toContain("Claude Code v2.1.341");
+      expect(parsed.preview).not.toContain("tab to amend");
+      expect(parsed.contextPreview).not.toContain("❯ 1. Yes");
+      expect(parsed.detail).toEqual({ type: "plain_text", label: "Create file", text: "fixture.txt\n1 hi" });
       expect(parsed.key).toContain("do you want to create fixture.txt?");
       expect(parsed.highlighted).toBe("Yes");
       expect(parsed.options).toEqual([
@@ -453,6 +469,9 @@ describe("real captured TUI screen fixtures", () => {
       expect(parsed.key).toContain("would you like to run the following command?");
       expect(parsed.key).toContain("$ touch paseo_tui_fixture.txt");
       expect(parsed.preview).toContain("$ touch PASEO_TUI_FIXTURE.txt");
+      expect(parsed.preview).not.toContain("Press enter to confirm");
+      expect(parsed.contextPreview).not.toContain("› 1. Yes, proceed (y)");
+      expect(parsed.detail).toEqual({ type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" });
       expect(parsed.highlighted).toBe("Yes, proceed (y)");
       expect(parsed.options).toEqual([
         { index: 1, scope: "once", label: "Yes, proceed (y)", keySequence: ["enter"], highlighted: true, readOnly: false },
