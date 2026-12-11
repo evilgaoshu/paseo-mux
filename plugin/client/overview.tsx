@@ -112,7 +112,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const sections = useMemo(() => paneSectionsOf(index, filter, search, activeHost, activeBackend), [index, filter, search, activeHost, activeBackend]);
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
-    () => workspaces.map((workspace) => ({ id: workspace.workspaceId, number: workspace.number, label: workspace.label, cwd: workspace.cwd, remoteMachines: workspaceMachines(workspace) })),
+    () => workspaces.map((workspace) => ({
+      id: workspace.workspaceId,
+      number: workspace.number,
+      label: workspace.label,
+      cwd: workspace.cwd,
+      ...(workspace.backend ? { backend: workspace.backend } : {}),
+      remoteMachines: workspaceMachines(workspace),
+    })),
     [workspaces],
   );
   const launchAgents = useMemo(() => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled), [data?.enabledHarnesses, data?.piEnabled]);
