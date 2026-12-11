@@ -16,6 +16,7 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "./protocol.js";
+import type { BackendKind } from "../../shared/rpc.js";
 import { BackendError, type RequestOptions } from "./types.js";
 
 /**
@@ -26,13 +27,14 @@ export interface BackendParams {
   ping: Record<string, never>;
   "integration.list": Record<string, never>;
   "workspace.list": Record<string, never>;
-  /** `focus` is accepted for wire compatibility; no current backend changes focus on create. */
-  "workspace.create": { cwd?: string; label?: string; focus?: boolean };
+  /** `focus` is accepted for wire compatibility; no current backend changes focus on create. `backend` routes strictly in the composite backend. */
+  "workspace.create": { cwd?: string; label?: string; focus?: boolean; backend?: BackendKind };
   "workspace.close": { workspace_id: string };
   "tab.list": { workspace_id?: string };
   "tab.create": { workspace_id?: string; cwd?: string; label?: string; focus?: boolean };
   "tab.close": { tab_id: string };
-  "pane.list": { workspace_id?: string; tab_id?: string };
+  /** `backend` scopes listing to a single backend in the composite backend without fan-out or cross-backend dedup. */
+  "pane.list": { workspace_id?: string; tab_id?: string; backend?: BackendKind };
   "pane.close": { pane_id: string };
   /** `cached`: an overview read that may be served from a backend's short-lived cache; otherwise read live. */
   "pane.process_info": { pane_id: string; cached?: boolean };

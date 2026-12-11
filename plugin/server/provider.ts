@@ -5,13 +5,14 @@ import {
   type ProviderConnection,
   type ProviderEvent,
   type ProviderInput,
+  type ProviderOptionControl,
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { checkBackendStatus } from "./backend/status.js";
 import { type SubscriptionDescriptor } from "./backend/types.js";
-import type { PaneBackendClient } from "./backend/composite.js";
+import { backendKindOfBackendId, isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./backend/targets.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, parseBinding, type Binding } from "./binding.js";
@@ -25,8 +26,10 @@ import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
+import { availableLaunchBackends, type BackendKind } from "../shared/rpc.js";
+import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 
 export interface ProviderHooks {
   /** Factory for the backend client (the composite herdr-core + Rex + tmux backend in production). */
@@ -63,6 +66,8 @@ export interface ProviderHooks {
    * is treated as a Paseo 0.19+ `listDraftControls` probe and returns an empty ready session without launching a terminal.
    */
   ignoreDraftControlsProbe?: boolean;
+  /** Read launch-backend settings (`backendMode`, `defaultLaunchBackend`) for draft controls and launch routing. */
+  readLaunchSettings?: () => Promise<{ backendMode: BackendMode; defaultLaunchBackend: LaunchBackend }>;
   /** Tests: replaces the real timer between approval polls. */
   approvalSleep?: SessionDeps["approvalSleep"];
 }
@@ -81,6 +86,33 @@ const OriginOptionSchema = z.object({
   agentId: z.string().min(1),
 });
 const MAX_CONSUMED_ORIGINS = 512;
+
+const BACKEND_LABELS: Readonly<Record<BackendKind, string>> = {
+  "herdr-core": "herdr-core",
+  rex: "Rex",
+  tmux: "tmux",
+};
+
+function buildLaunchBackendControl(
+  available: readonly BackendKind[],
+  defaultLaunchBackend: LaunchBackend,
+): ProviderOptionControl {
+  const choices: Array<{ value: string; label: string }> = [
+    { value: "auto", label: "Auto" },
+    ...available.map((kind) => ({ value: kind, label: BACKEND_LABELS[kind] })),
+  ];
+  if (defaultLaunchBackend !== "auto" && !available.includes(defaultLaunchBackend)) {
+    choices.push({ value: defaultLaunchBackend, label: `${BACKEND_LABELS[defaultLaunchBackend]} (unavailable)` });
+  }
+  return {
+    type: "select",
+    key: MUX_BACKEND_OPTION,
+    label: "Backend",
+    description: "Terminal backend for the new agent pane",
+    defaultValue: defaultLaunchBackend,
+    choices,
+  };
+}
 
 export function createMuxProvider(
   adapter: HarnessAdapter,
@@ -166,7 +198,31 @@ export function createMuxProvider(
           ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
           // An adapter without a launch spec is import/bind only; `session.open` refuses to create.
           ...(adapter.launch
-            ? { launch: hooks.launch ?? ((config, signal) => launchAgent({ request }, adapter, config, signal)) }
+            ? {
+                launch:
+                  hooks.launch ??
+                  (async (config, signal) => {
+                    const launchSettings = hooks.readLaunchSettings
+                      ? await hooks.readLaunchSettings()
+                      : isCompositeBackendClient(backend)
+                        ? { backendMode: backend.mode, defaultLaunchBackend: "auto" as LaunchBackend }
+                        : undefined;
+                    return launchAgent(
+                      {
+                        request,
+                        ...(launchSettings
+                          ? {
+                              backendMode: launchSettings.backendMode,
+                              defaultLaunchBackend: launchSettings.defaultLaunchBackend,
+                            }
+                          : {}),
+                      },
+                      adapter,
+                      config,
+                      signal,
+                    );
+                  }),
+              }
             : {}),
         };
       };
@@ -269,10 +325,12 @@ export function createMuxProvider(
               }
               const bindOption = input.config.providerOptions?.[MUX_BIND_OPTION];
               const hasBindOption = bindOption !== undefined && bindOption !== null;
+              const workspaceOption = input.config.providerOptions?.[MUX_WORKSPACE_OPTION];
+              const hasWorkspaceOption = workspaceOption !== undefined && workspaceOption !== null;
               // Paseo 0.19+ `listDraftControls()` / `listDraftCommands()` calls `session.open` with no persistence
               // and `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session
               // controls/commands before closing immediately. Answer with an empty ready probe session instead of
-              // binding or launching a real terminal — and clear any inherited `muxBind` from a cleared legacy chat.
+              // binding or launching a real terminal — and clear any inherited one-shot options.
               if (hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
                 emit({
                   type: "session.opened",
@@ -282,7 +340,34 @@ export function createMuxProvider(
                   capabilities,
                   cwd: input.config.cwd,
                 });
-                if (hasBindOption) {
+                const controls: ProviderOptionControl[] = [];
+                if (adapter.launch && hooks.createClient) {
+                  try {
+                    const backend = await client();
+                    if (closed) return;
+                    const launchSettings = hooks.readLaunchSettings
+                      ? await hooks.readLaunchSettings()
+                      : {
+                          backendMode: (isCompositeBackendClient(backend) ? backend.mode : "auto") as BackendMode,
+                          defaultLaunchBackend: "auto" as LaunchBackend,
+                        };
+                    if (closed) return;
+                    if (launchSettings.backendMode === "auto" && isCompositeBackendClient(backend)) {
+                      const health = await backend.checkHealth();
+                      if (closed) return;
+                      const available = availableLaunchBackends(health);
+                      if (available.length >= 2) {
+                        controls.push(buildLaunchBackendControl(available, launchSettings.defaultLaunchBackend));
+                      }
+                    }
+                  } catch {
+                    // Draft control discovery is best-effort UX and must never fail the probe.
+                  }
+                }
+                const clearOptions: Record<string, null> = {};
+                if (hasBindOption) clearOptions[MUX_BIND_OPTION] = null;
+                if (hasWorkspaceOption) clearOptions[MUX_WORKSPACE_OPTION] = null;
+                if (controls.length > 0 || Object.keys(clearOptions).length > 0) {
                   emit({
                     type: "session.config",
                     sessionId: input.sessionId,
@@ -291,7 +376,8 @@ export function createMuxProvider(
                       modes: [],
                       thinkingOptions: [],
                       settings: [],
-                      providerOptions: { [MUX_BIND_OPTION]: null },
+                      ...(controls.length > 0 ? { controls } : {}),
+                      ...(Object.keys(clearOptions).length > 0 ? { providerOptions: clearOptions } : {}),
                     },
                   });
                 }
@@ -376,6 +462,16 @@ export function createMuxProvider(
               const originRaw = input.config.providerOptions?.[MUX_ORIGIN_OPTION];
               const parsedOrigin =
                 originRaw !== undefined && originRaw !== null ? OriginOptionSchema.safeParse(originRaw) : null;
+              const explicitBackendOpt = input.config.providerOptions?.[MUX_BACKEND_OPTION];
+              const explicitBackendKind =
+                explicitBackendOpt === "herdr-core" || explicitBackendOpt === "rex" || explicitBackendOpt === "tmux"
+                  ? explicitBackendOpt
+                  : null;
+              const originMatchesExplicitTarget =
+                !hasWorkspaceOption &&
+                (!explicitBackendKind ||
+                  !parsedOrigin?.success ||
+                  backendKindOfBackendId(parsedOrigin.data.terminalId) === explicitBackendKind);
               const currentAgentId = input.config.env?.PASEO_AGENT_ID || null;
               const resetInPane =
                 hooks.resetInPane ??
@@ -386,6 +482,7 @@ export function createMuxProvider(
               let eligibleOrigin: z.infer<typeof OriginOptionSchema> | null = null;
               if (
                 parsedOrigin?.success &&
+                originMatchesExplicitTarget &&
                 resetInPane !== null &&
                 parsedOrigin.data.agentId !== currentAgentId &&
                 !consumedOrigins.has(parsedOrigin.data.agentId) &&

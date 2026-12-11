@@ -7,8 +7,12 @@ import { basename, isAbsolute, normalize, sep } from "node:path";
 import { sleep as defaultSleep } from "./backend/async.js";
 import { BackendError } from "./backend/types.js";
 import { attachHint, readHint } from "./backend/attach.js";
+import { backendKindOfBackendId } from "./backend/composite.js";
 import { supportsApprovals } from "./approvals.js";
+import { MUX_BACKEND_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
+import { launchBackendSchema, type BackendKind } from "../shared/rpc.js";
+import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import {
   AgentInfoResultSchema,
   AgentStartedResultSchema,
@@ -39,6 +43,10 @@ export interface LaunchDeps {
   checkDirectory?: (path: string) => Promise<void>;
   /** Injected for tests; default fs.promises.realpath. Used only when reported and requested paths differ as strings. */
   realpath?: (path: string) => Promise<string>;
+  /** Effective `backendMode` setting (default `"auto"`). `defaultLaunchBackend` only applies when `backendMode === "auto"`. */
+  backendMode?: BackendMode;
+  /** Configured default target backend when `backendMode === "auto"` (default `"auto"`). */
+  defaultLaunchBackend?: LaunchBackend;
 }
 
 /** Everything known about a launched agent; enough to persist a Binding. */
@@ -217,8 +225,59 @@ export async function launchAgent(
     }
     if (signal.aborted) throw abortedError();
 
-    // 2. Pick a place: a new tab in a workspace already rooted at cwd, else a new workspace. A remote herdr-core pane's
-    //    folder is on another machine, even when its path matches, so it never hosts a local agent.
+    // 1b. Parse optional launch routing overrides (`muxWorkspaceId` / `muxBackend`) and `defaultLaunchBackend`.
+    const rawWorkspaceOpt = config.providerOptions?.[MUX_WORKSPACE_OPTION];
+    let targetWorkspaceId: string | null = null;
+    if (rawWorkspaceOpt !== undefined && rawWorkspaceOpt !== null) {
+      if (typeof rawWorkspaceOpt !== "string" || !rawWorkspaceOpt.trim()) {
+        throw new LaunchError(`Invalid ${MUX_WORKSPACE_OPTION} option: expected a non-empty workspace id`, "start_rejected");
+      }
+      targetWorkspaceId = rawWorkspaceOpt.trim();
+      const remoteHost = remoteHostOf(targetWorkspaceId);
+      if (remoteHost) {
+        throw new LaunchError(
+          `Can't launch a local agent in remote workspace ${targetWorkspaceId} on host ${remoteHost}`,
+          "start_rejected",
+        );
+      }
+    }
+
+    const rawBackendOpt = config.providerOptions?.[MUX_BACKEND_OPTION];
+    let explicitBackend: LaunchBackend | null = null;
+    if (rawBackendOpt !== undefined && rawBackendOpt !== null) {
+      const parsed = launchBackendSchema.safeParse(rawBackendOpt);
+      if (!parsed.success) {
+        throw new LaunchError(
+          `Invalid ${MUX_BACKEND_OPTION} option: expected one of auto, herdr-core, rex, tmux`,
+          "start_rejected",
+        );
+      }
+      explicitBackend = parsed.data;
+    }
+
+    if (targetWorkspaceId && explicitBackend && explicitBackend !== "auto") {
+      const wsBackend = backendKindOfBackendId(targetWorkspaceId);
+      if (wsBackend && wsBackend !== explicitBackend) {
+        throw new LaunchError(
+          `Workspace ${targetWorkspaceId} belongs to ${wsBackend}, which conflicts with requested backend ${explicitBackend}`,
+          "start_rejected",
+        );
+      }
+    }
+
+    const backendMode: BackendMode = deps.backendMode ?? "auto";
+    const effectiveBackend: LaunchBackend =
+      explicitBackend !== null
+        ? explicitBackend
+        : backendMode === "auto"
+          ? (deps.defaultLaunchBackend ?? "auto")
+          : "auto";
+    const targetBackend: BackendKind | null = effectiveBackend === "auto" ? null : effectiveBackend;
+
+    // 2. Pick a place:
+    //    - Explicit `muxWorkspaceId`: route directly to that workspace's backend for `tab.create` (no cwd reverse lookup).
+    //    - Explicit/default specific backend: look up existing cwd panes and create workspace strictly on that backend (no silent fallback).
+    //    - `"auto"`: existing behavior — first local pane rooted at cwd across enabled backends, else new workspace in priority order.
     const wanted = normalizePath(cwd);
     // Same directory under another spelling (symlink): realpath both sides, but only when the strings differ.
     let wantedReal: Promise<string | null> | undefined;
@@ -230,33 +289,57 @@ export async function launchAgent(
     };
     let rootPane: { pane_id: string; terminal_id: string; workspace_id: string; tab_id: string; cwd?: string | null; foreground_cwd?: string | null };
     try {
-      const panes = PaneListResultSchema.parse(await call("pane.list")).panes;
-      let host: (typeof panes)[number] | undefined;
-      for (const pane of panes) {
-        if (remoteHostOf(pane.terminal_id) !== null) continue;
-        if (pane.cwd != null && (await sameDirectory(pane.cwd))) {
-          host = pane;
-          break;
-        }
-      }
-      if (host) {
+      if (targetWorkspaceId) {
         const reply = TabCreatedResultSchema.parse(
-          await call("tab.create", { workspace_id: host.workspace_id, cwd, focus: false, label: "paseo" }),
+          await call("tab.create", { workspace_id: targetWorkspaceId, cwd, focus: false, label: "paseo" }),
         );
         rootPane = reply.root_pane;
         created = { workspaceId: reply.tab.workspace_id, tabId: reply.tab.tab_id, paneId: rootPane.pane_id, terminalId: rootPane.terminal_id };
       } else {
-        const reply = WorkspaceCreatedResultSchema.parse(
-          await call("workspace.create", { cwd, label: basename(cwd) || cwd, focus: false }),
-        );
-        rootPane = reply.root_pane;
-        createdWorkspace = true;
-        created = { workspaceId: reply.workspace.workspace_id, tabId: reply.tab.tab_id, paneId: rootPane.pane_id, terminalId: rootPane.terminal_id };
+        const panes = PaneListResultSchema.parse(
+          await call("pane.list", targetBackend ? { backend: targetBackend } : undefined),
+        ).panes;
+        let host: (typeof panes)[number] | undefined;
+        for (const pane of panes) {
+          if (remoteHostOf(pane.terminal_id) !== null) continue;
+          if (targetBackend) {
+            const paneBackend = backendKindOfBackendId(pane.workspace_id) ?? backendKindOfBackendId(pane.pane_id);
+            if (paneBackend !== null && paneBackend !== targetBackend) continue;
+          }
+          if (pane.cwd != null && (await sameDirectory(pane.cwd))) {
+            host = pane;
+            break;
+          }
+        }
+        if (host) {
+          const reply = TabCreatedResultSchema.parse(
+            await call("tab.create", { workspace_id: host.workspace_id, cwd, focus: false, label: "paseo" }),
+          );
+          rootPane = reply.root_pane;
+          created = { workspaceId: reply.tab.workspace_id, tabId: reply.tab.tab_id, paneId: rootPane.pane_id, terminalId: rootPane.terminal_id };
+        } else {
+          const reply = WorkspaceCreatedResultSchema.parse(
+            await call("workspace.create", {
+              cwd,
+              label: basename(cwd) || cwd,
+              focus: false,
+              ...(targetBackend ? { backend: targetBackend } : {}),
+            }),
+          );
+          rootPane = reply.root_pane;
+          createdWorkspace = true;
+          created = { workspaceId: reply.workspace.workspace_id, tabId: reply.tab.tab_id, paneId: rootPane.pane_id, terminalId: rootPane.terminal_id };
+        }
       }
     } catch (error) {
       if (error instanceof LaunchError) throw error;
       if (signal.aborted) throw abortedError();
-      throw new LaunchError(`The terminal backend could not create a pane for ${cwd}: ${describe(error)}`, "start_rejected");
+      const targetLabel = targetWorkspaceId
+        ? `in workspace ${targetWorkspaceId}`
+        : targetBackend
+          ? `on ${targetBackend} for ${cwd}`
+          : `for ${cwd}`;
+      throw new LaunchError(`The terminal backend could not create a pane ${targetLabel}: ${describe(error)}`, "start_rejected");
     }
     const paneCreatedAt = now();
 

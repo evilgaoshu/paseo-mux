@@ -11,3 +11,9 @@ export const MUX_BIND_OPTION = "muxBind";
  * `{ terminalId, paneId?, agentId }`.
  */
 export const MUX_ORIGIN_OPTION = "muxOrigin";
+
+/** `config.options` / `providerOptions` key selecting the target backend on a new launch: `"auto" | "herdr-core" | "rex" | "tmux"`. */
+export const MUX_BACKEND_OPTION = "muxBackend";
+
+/** `config.options` / `providerOptions` key targeting an existing backend workspace id on a new launch (creates a tab directly in that workspace). */
+export const MUX_WORKSPACE_OPTION = "muxWorkspaceId";
