@@ -243,6 +243,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
   it("supports workspace/tab creation, startAgent with safe quoting, readPane, and send_keys mapping", async () => {
     const calls: string[][] = [];
     let hasSession = false;
+    let newWindowOutput = [`$0`, `@1`, `%2`, `/repo`];
 
     const client = createTmuxClient({
       hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
@@ -257,7 +258,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
           return { stdout: [`$0`, `@0`, `%1`, `/repo`].join(SEP) + "\n", stderr: "" };
         }
         if (args[0] === "new-window") {
-          return { stdout: [`$0`, `@1`, `%2`, `/repo`].join(SEP) + "\n", stderr: "" };
+          return { stdout: newWindowOutput.join(SEP) + "\n", stderr: "" };
         }
         if (args[0] === "list-panes") {
           return {
@@ -288,6 +289,18 @@ describe("TmuxClient (mocked tmux runner)", () => {
       await client.request("workspace.create", { cwd: "/repo", label: "my project" }),
     );
     expect(createdWs.workspace.workspace_id).toBe("tmux:ws:$0");
+
+    // A tab without a cwd opens in its workspace's start directory, never in the caller's (daemon's) cwd, and
+    // reports that directory rather than the not-yet-started shell's `pane_current_path`.
+    newWindowOutput = [`$0`, `@2`, `%3`, `/daemon-cwd`, `/workspace`];
+    const plainTab = TabCreatedResultSchema.parse(await client.request("tab.create", { workspace_id: "tmux:ws:$0" }));
+    expect(calls.findLast((c) => c[0] === "new-window")).toEqual(
+      expect.arrayContaining(["-t", "$0", "-c", "#{session_path}"]),
+    );
+    expect(plainTab.root_pane.cwd).toBe("/workspace");
+    await client.request("tab.create", { workspace_id: "tmux:ws:$0", cwd: "/elsewhere" });
+    const explicit = calls.findLast((c) => c[0] === "new-window")!;
+    expect(explicit.slice(explicit.indexOf("-c"), explicit.indexOf("-c") + 2)).toEqual(["-c", "/elsewhere"]);
 
     // Start codex with args containing spaces/quotes -> safely single-quoted
     await client.request("agent.start", {
