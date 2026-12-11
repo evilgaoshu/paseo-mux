@@ -10,28 +10,48 @@ export type AgentMetadataPatch = Parameters<ReturnType<PluginHandlerContext["pas
 export interface PaseoAgentHandle {
   respondToPermission(options: { requestId: string; response: ProviderPermissionResponse }): Promise<void>;
   setMetadata?(patch: AgentMetadataPatch): Promise<void>;
+  refresh?(requestId?: string): Promise<{ agent: { id: string; archivedAt?: string | null } } | null>;
 }
 
 /**
- * The slice of Paseo's `PaseoApi` the approvals bridge and session metadata mirror use. Structural so tests
- * can fake it and the real `PluginHookContext["paseo"]` is assignable.
+ * The slice of Paseo's `PaseoApi` the approvals bridge, session metadata mirror, and origin-pane reuse checks use.
+ * Structural so tests can fake it and the real `PluginHookContext["paseo"]` is assignable.
  */
 export interface PaseoSessionApi {
   agents: {
     ref(agentId: string): PaseoAgentHandle;
+    list?: PluginHandlerContext["paseo"]["agents"]["list"];
   };
 }
 
 /** Backwards-compatible alias kept for existing callers and tests. */
 export type PermissionResponder = PaseoSessionApi;
 
+const MAX_REMEMBERED_ARCHIVED_AGENTS = 512;
+
 /**
- * Holder for the Paseo API handle. Paseo hands one `PaseoApi` to every lifecycle hook and RPC handler of a plugin
- * (plugin-process.ts: created at initialize, closed at stop), so a handle captured in a hook stays usable after the
- * hook returns, until the plugin stops. Provider code has no other way to reach it.
+ * Holder for the Paseo API handle and recently observed agent archive events. Paseo hands one `PaseoApi` to every
+ * lifecycle hook and RPC handler of a plugin (plugin-process.ts: created at initialize, closed at stop), so a handle
+ * captured in a hook stays usable after the hook returns, until the plugin stops. Provider code has no other way to
+ * reach it.
  */
 export class PaseoHost {
   paseo: PaseoSessionApi | null = null;
+  private readonly archivedIds = new Set<string>();
+
   capture(paseo: PaseoSessionApi): void { this.paseo = paseo; }
   get(): PaseoSessionApi | null { return this.paseo; }
+
+  noteArchived(agentId: string): void {
+    if (!agentId) return;
+    if (!this.archivedIds.has(agentId) && this.archivedIds.size >= MAX_REMEMBERED_ARCHIVED_AGENTS) {
+      const oldest = this.archivedIds.values().next().value;
+      if (oldest !== undefined) this.archivedIds.delete(oldest);
+    }
+    this.archivedIds.add(agentId);
+  }
+
+  isArchived(agentId: string): boolean {
+    return this.archivedIds.has(agentId);
+  }
 }

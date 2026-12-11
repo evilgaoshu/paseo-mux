@@ -2,10 +2,12 @@ import { isAbsolute, normalize } from "node:path";
 import { getDefaultAgentProbes, type AgentPidSessionContext, type AgentProbeTable } from "./agent-probes.js";
 import { liveForegroundPids } from "./hook-store.js";
 import type { AgentSessionInfo, AgentSessionRef, PaneProcessInfo } from "./protocol.js";
+import { DISALLOWED_CONTROL_CHAR_RE } from "./shell-quote.js";
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,255}$/;
-const NODE_ARGV0 = new Set(["node", "nodejs"]);
-const argvBaseName = (value: string) => value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
+const NODE_ARGV0 = new Set(["node", "nodejs", "bun"]);
+const argvBaseName = (value: string) =>
+  value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1).replace(/^-/, "");
 
 /** Validate a session ID token (no path traversal, no leading flags, 4..256 safe characters). */
 export function sanitizeSessionId(value: string | undefined): string | null {
@@ -89,6 +91,110 @@ export function extractSessionRefFromArgv(
     default:
       return null;
   }
+}
+
+/**
+ * Strip session/resume/continue CLI flags from a running agent's `argv` while preserving other user-supplied
+ * launch flags (e.g. `--dangerously-skip-permissions`, `--full-auto`, `--no-tools`), then append `configArgs`.
+ */
+export function stripSessionArgsFromArgv(
+  agentKind: string,
+  argv: readonly string[] | null | undefined,
+  configArgs: readonly string[] = [],
+): string[] {
+  const cleanConfig = configArgs.filter((arg) => !DISALLOWED_CONTROL_CHAR_RE.test(arg) && !/[\r\n\t]/.test(arg));
+  if (!argv || argv.length < 2) return [...cleanConfig];
+
+  const overrideModel = cleanConfig.includes("--model");
+  const overrideThinking = cleanConfig.includes("--thinking");
+
+  const valueFlags = new Set<string>();
+  const boolFlags = new Set<string>(["--continue", "-c"]);
+
+  switch (agentKind) {
+    case "claude":
+      valueFlags.add("--resume");
+      valueFlags.add("-r");
+      valueFlags.add("--session-id");
+      break;
+    case "codex":
+      valueFlags.add("--resume");
+      valueFlags.add("--session");
+      break;
+    case "pi":
+      valueFlags.add("--session");
+      valueFlags.add("-s");
+      boolFlags.add("--resume");
+      boolFlags.add("-r");
+      if (overrideModel) {
+        valueFlags.add("--model");
+        valueFlags.add("-m");
+      }
+      if (overrideThinking) {
+        valueFlags.add("--thinking");
+      }
+      break;
+    case "agy":
+      valueFlags.add("--conversation");
+      valueFlags.add("--resume");
+      valueFlags.add("-r");
+      break;
+    default:
+      break;
+  }
+
+  let startIdx = 1;
+  if (NODE_ARGV0.has(argvBaseName(argv[0] ?? ""))) {
+    while (startIdx < argv.length && argv[startIdx]!.startsWith("-")) {
+      startIdx++;
+    }
+    if (startIdx < argv.length) startIdx++;
+  }
+
+  const preserved: string[] = [];
+  let sawPositional = false;
+  for (let i = startIdx; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (DISALLOWED_CONTROL_CHAR_RE.test(token) || /[\r\n\t]/.test(token)) continue;
+    if (token === "--") {
+      for (let j = i; j < argv.length; j++) {
+        const rest = argv[j]!;
+        if (!DISALLOWED_CONTROL_CHAR_RE.test(rest) && !/[\r\n\t]/.test(rest)) preserved.push(rest);
+      }
+      break;
+    }
+
+    if (valueFlags.has(token)) {
+      if (i + 1 < argv.length) i++;
+      continue;
+    }
+    let matchedPrefix = false;
+    for (const flag of valueFlags) {
+      if (flag.startsWith("--") && token.startsWith(`${flag}=`)) {
+        matchedPrefix = true;
+        break;
+      }
+    }
+    if (matchedPrefix) continue;
+    if (boolFlags.has(token)) continue;
+
+    if (agentKind === "codex" && !sawPositional && !token.startsWith("-")) {
+      sawPositional = true;
+      if (token === "resume") {
+        while (i + 1 < argv.length && (argv[i + 1] === "--last" || !argv[i + 1]!.startsWith("-"))) {
+          i++;
+        }
+        continue;
+      }
+    }
+
+    preserved.push(token);
+  }
+
+  for (const arg of cleanConfig) {
+    preserved.push(arg);
+  }
+  return preserved;
 }
 
 export interface LayeredSessionRefOptions {

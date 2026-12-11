@@ -78,6 +78,11 @@ export interface PiLiveState {
   paneId: string | null;
   leafId: string | null;
   idle: boolean;
+  hasDraft?: boolean | null;
+  dialogActive?: boolean;
+  hasPendingMessages?: boolean;
+  model?: string | null;
+  thinkingLevel?: string | null;
 }
 
 /** The companion directory and socket must be this user's own, private, and not links. */
@@ -233,6 +238,11 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
   return {
     pid, instanceId: `${started}${SEPARATOR}${reply.instanceId as string}`,
     paneId: typeof reply.paneId === "string" ? reply.paneId : null, leafId: reply.leafId, idle: reply.idle,
+    ...(reply.hasDraft === null || typeof reply.hasDraft === "boolean" ? { hasDraft: reply.hasDraft } : {}),
+    ...(typeof reply.dialogActive === "boolean" ? { dialogActive: reply.dialogActive } : {}),
+    ...(typeof reply.hasPendingMessages === "boolean" ? { hasPendingMessages: reply.hasPendingMessages } : {}),
+    ...(reply.model === null || typeof reply.model === "string" ? { model: reply.model } : {}),
+    ...(typeof reply.thinkingLevel === "string" ? { thinkingLevel: reply.thinkingLevel === "off" ? null : reply.thinkingLevel } : {}),
   };
 }
 

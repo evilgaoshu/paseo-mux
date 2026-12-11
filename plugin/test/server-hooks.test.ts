@@ -30,6 +30,7 @@ function contributeWith(lifecycle: Record<string, unknown>) {
 describe("index.server.ts lifecycle hooks", () => {
   it("captures PaseoHost from non-blocking addHook hooks only (no waiting agent.open.before, no server.on)", async () => {
     const captureSpy = vi.spyOn(PaseoHost.prototype, "capture");
+    const noteArchivedSpy = vi.spyOn(PaseoHost.prototype, "noteArchived");
     const handlers = new Map<string, HookHandler>();
     const on = vi.fn();
     const { stop } = contributeWith({
@@ -37,13 +38,20 @@ describe("index.server.ts lifecycle hooks", () => {
       on,
     });
     try {
-      expect([...handlers.keys()]).toEqual(["agent.permission.before", "agent.turn.before", "agent.create.after"]);
+      expect([...handlers.keys()]).toEqual([
+        "agent.permission.before",
+        "agent.turn.before",
+        "agent.create.after",
+        "agent.archive.after",
+      ]);
       expect(on).not.toHaveBeenCalled();
-      for (const handler of handlers.values()) {
-        expect(await handler({}, { paseo: fakePaseo, signal })).toBeUndefined();
+      for (const [name, handler] of handlers) {
+        const payload = name === "agent.archive.after" ? { agent: { id: "archived-1" } } : {};
+        expect(await handler(payload, { paseo: fakePaseo, signal })).toBeUndefined();
       }
-      expect(captureSpy).toHaveBeenCalledTimes(3);
+      expect(captureSpy).toHaveBeenCalledTimes(4);
       expect(captureSpy).toHaveBeenLastCalledWith(fakePaseo);
+      expect(noteArchivedSpy).toHaveBeenCalledWith("archived-1");
     } finally {
       stop();
     }
@@ -51,14 +59,22 @@ describe("index.server.ts lifecycle hooks", () => {
 
   it("falls back to the legacy server.on names on a host without addHook (Paseo < 0.20)", async () => {
     const captureSpy = vi.spyOn(PaseoHost.prototype, "capture");
+    const noteArchivedSpy = vi.spyOn(PaseoHost.prototype, "noteArchived");
     const handlers = new Map<string, HookHandler>();
     const { stop } = contributeWith({
       on: vi.fn((name: string, handler: HookHandler) => { handlers.set(name, handler); return () => {}; }),
     });
     try {
-      expect([...handlers.keys()]).toEqual(["agent.permission_requested", "agent.turn_started", "agent.created"]);
+      expect([...handlers.keys()]).toEqual([
+        "agent.permission_requested",
+        "agent.turn_started",
+        "agent.created",
+        "agent.archived",
+      ]);
       await handlers.get("agent.created")!({}, { paseo: fakePaseo, signal });
       expect(captureSpy).toHaveBeenLastCalledWith(fakePaseo);
+      await handlers.get("agent.archived")!({ agent: { id: "legacy-arch-1" } }, { paseo: fakePaseo, signal });
+      expect(noteArchivedSpy).toHaveBeenCalledWith("legacy-arch-1");
     } finally {
       stop();
     }

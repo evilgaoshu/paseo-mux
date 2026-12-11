@@ -15,7 +15,8 @@ import type {
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
 import { listClaudeCommands, type ClaudeCommand } from "./commands.js";
-import { confinedRegularSessionPath } from "../../activity.js";
+import { lstat } from "node:fs/promises";
+import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import {
   claudeSessionRoots,
   isValidClaudeSessionId,
@@ -251,6 +252,7 @@ export const claudeAdapter: ClaudeAdapter = {
     kind: "claude",
     args: (_config: ProviderSessionConfig): string[] => [],
   },
+  inProcessResetCommand: "/clear",
   cliVersion: { command: "claude", args: ["--version"] },
   resumeArgs,
   sessionRoots: (ctx) => claudeSessionRoots(ctx),
@@ -263,16 +265,33 @@ export const claudeAdapter: ClaudeAdapter = {
     if (ref.kind === "path") {
       const normalized = normalizeClaudeSessionPath(ref.value);
       if (!normalized) return null;
-      const confined = await confinedRegularSessionPath(normalized, claudeSessionRoots(ctx));
-      if (!confined) return null;
-      return {
-        path: confined,
-        nativeSessionKey: normalized,
-        ref,
-        cwd: ctx.cwd,
-        pathContext: ctx,
-        resolved: true,
-      };
+      const roots = claudeSessionRoots(ctx);
+      const confined = await confinedRegularSessionPath(normalized, roots);
+      if (confined) {
+        return {
+          path: confined,
+          nativeSessionKey: normalized,
+          ref,
+          cwd: ctx.cwd,
+          pathContext: ctx,
+          resolved: true,
+        };
+      }
+      const isMissing = await lstat(normalized).then(
+        () => false,
+        (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+      );
+      if (isMissing && (await ancestorConfinedToRoots(normalized, roots))) {
+        return {
+          path: normalized,
+          nativeSessionKey: normalized,
+          ref,
+          cwd: ctx.cwd,
+          pathContext: ctx,
+          resolved: false,
+        };
+      }
+      return null;
     }
     if (!isValidClaudeSessionId(ref.value)) return null;
     const found = await resolveClaudeSessionFile(ref, ctx);
