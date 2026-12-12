@@ -616,6 +616,10 @@ async function loadHomeModule() {
     formatRuntimeModelFullLabel: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined) => string | null;
     formatRuntimeModelBadge: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined, maxLength?: number) => string | null;
     formatReconnectSkipReason: (reason: unknown) => string;
+    resolveCanConfigureModel: (
+      meta: { readonly terminalId: string; readonly canConfigureModel: boolean | null } | null | undefined,
+    ) => boolean | null;
+    formatModelPopoverHint: (canConfigureModel: boolean | null | undefined) => string;
     needsReconnect: (agent: { status?: string | null; lastError?: string | null } | null | undefined) => boolean;
     MuxHomePill: (props: Record<string, unknown>) => unknown;
     MuxTerminalPill: (props: Record<string, unknown>) => unknown;
@@ -769,7 +773,15 @@ describe("Declarative Mux composer pills", () => {
       workspaceId: "ws-1",
       status: "idle",
       runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" },
-      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
+      metadata: {
+        mux: {
+          backend: "tmux",
+          terminalId: "tmux:%0",
+          paneId: "tmux:%0",
+          workspaceId: "tmux:ws:$0",
+          canConfigureModel: false,
+        },
+      },
     });
     mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
     renderInstance(root);
@@ -811,7 +823,8 @@ describe("Declarative Mux composer pills", () => {
     expect(popoverTexts).toContain("high");
     expect(popoverTexts).toContain("Pane");
     expect(popoverTexts).toContain("tmux:%0 · local");
-    expect(popoverTexts.some((t) => /model picker/i.test(t))).toBe(true);
+    expect(popoverTexts).toContain("Reported by the live TUI. Change models in the terminal.");
+    expect(popoverTexts.some((t) => /model picker/i.test(t))).toBe(false);
 
     // Model already ending with `-high` does not duplicate suffix, and clearing thinking updates popover live.
     mockFullAgents.set("mux-a", {
@@ -858,6 +871,207 @@ describe("Declarative Mux composer pills", () => {
       archivedAt: "2026-12-12T00:00:00Z",
     });
     expect(renderInstance(root)).toBeNull();
+  });
+
+  it("shows accurate MuxModelPopover copy for live Pi, degraded Pi, remote Pi, non-Pi adapters, and unknown/older metadata", async () => {
+    const { MuxModelPopover, resolveCanConfigureModel, formatModelPopoverHint } = await loadHomeModule();
+    expect(typeof MuxModelPopover).toBe("function");
+
+    // Pure helper checks across true / false / null / remote override.
+    expect(resolveCanConfigureModel({ terminalId: "tmux:%0", canConfigureModel: true })).toBe(true);
+    expect(resolveCanConfigureModel({ terminalId: "tmux:%0", canConfigureModel: false })).toBe(false);
+    expect(resolveCanConfigureModel({ terminalId: "tmux:%0", canConfigureModel: null })).toBeNull();
+    expect(resolveCanConfigureModel(null)).toBeNull();
+    expect(resolveCanConfigureModel({ terminalId: "hc:remote-box/t1", canConfigureModel: true })).toBe(false);
+    expect(resolveCanConfigureModel({ terminalId: "rex:remote-box/block:b1", canConfigureModel: null })).toBe(false);
+
+    expect(formatModelPopoverHint(true)).toBe("Reported by the live TUI. Use Paseo’s model picker below to change models.");
+    expect(formatModelPopoverHint(false)).toBe("Reported by the live TUI. Change models in the terminal.");
+    expect(formatModelPopoverHint(null)).toBe("Reported by the live TUI.");
+    expect(formatModelPopoverHint(undefined)).toBe("Reported by the live TUI.");
+
+    const openPopoverFor = async (
+      agentId: string,
+      agent: Omit<MockAgentSnapshot, "id" | "workspaceId" | "status">,
+    ) => {
+      const full: MockAgentSnapshot = { id: agentId, workspaceId: "ws-1", status: "idle", ...agent };
+      mockAgentSnapshots.set(agentId, full);
+      mockFullAgents.set(agentId, full);
+      const popoverRoot = createInstance(MuxModelPopover, {
+        agentId,
+        workspaceId: "ws-1",
+        theme: darkTheme,
+        host: { id: "local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+        openScreen: vi.fn(),
+      });
+      renderInstance(popoverRoot);
+      await flushMicrotasks();
+      return { popoverRoot, texts: collectText(renderInstance(popoverRoot)) };
+    };
+
+    // 1. Live local Pi (active companion -> canConfigureModel: true) directs user to Paseo's model picker.
+    const livePi = await openPopoverFor("pi-live", {
+      provider: "mux-pi",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: "medium" },
+      metadata: {
+        mux: {
+          version: 1,
+          backend: "tmux",
+          terminalId: "tmux:%1",
+          paneId: "tmux:%1",
+          workspaceId: "tmux:ws:$0",
+          harness: "pi",
+          outcome: "active",
+          sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
+          canConfigureModel: true,
+        },
+      },
+    });
+    expect(livePi.texts).toContain("Reported by the live TUI. Use Paseo’s model picker below to change models.");
+    expect(livePi.texts.some((t) => /in the terminal/i.test(t))).toBe(false);
+
+    // Live update when live Pi freezes (canConfigureModel flips true -> false) updates the popover copy.
+    const frozenPiSnapshot: MockAgentSnapshot = {
+      id: "pi-live",
+      provider: "mux-pi",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: "medium" },
+      metadata: {
+        mux: {
+          version: 1,
+          backend: "tmux",
+          terminalId: "tmux:%1",
+          paneId: "tmux:%1",
+          workspaceId: "tmux:ws:$0",
+          harness: "pi",
+          outcome: "readonly",
+          sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
+          canConfigureModel: false,
+        },
+      },
+    };
+    mockAgentSnapshots.set("pi-live", frozenPiSnapshot);
+    mockFullAgents.set("pi-live", frozenPiSnapshot);
+    const frozenTexts = collectText(renderInstance(livePi.popoverRoot));
+    expect(frozenTexts).toContain("Reported by the live TUI. Change models in the terminal.");
+    expect(frozenTexts.some((t) => /model picker/i.test(t))).toBe(false);
+
+    // 2. Degraded local Pi (no companion -> canConfigureModel: false) tells user to change models in the terminal.
+    const degradedPi = await openPopoverFor("pi-degraded", {
+      provider: "mux-pi",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
+      metadata: {
+        mux: {
+          version: 1,
+          backend: "herdr-core",
+          terminalId: "hc:t2",
+          paneId: "hc:t2",
+          workspaceId: "hc:ws:main",
+          harness: "pi",
+          outcome: "active",
+          sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
+          canConfigureModel: false,
+        },
+      },
+    });
+    expect(degradedPi.texts).toContain("Reported by the live TUI. Change models in the terminal.");
+    expect(degradedPi.texts.some((t) => /model picker/i.test(t))).toBe(false);
+
+    // 3. Remote Pi (both herdr-core and Rex remote panes, even if canConfigureModel is omitted) -> terminal only.
+    const remotePiHc = await openPopoverFor("pi-remote-hc", {
+      provider: "mux-pi",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
+      metadata: {
+        mux: {
+          version: 1,
+          backend: "herdr-core",
+          terminalId: "hc:devbox/t3",
+          paneId: "hc:devbox/t3",
+          workspaceId: "hc:devbox/ws:main",
+          harness: "pi",
+          outcome: "active",
+          sessionRef: null,
+          canConfigureModel: false,
+        },
+      },
+    });
+    expect(remotePiHc.texts).toContain("Reported by the live TUI. Change models in the terminal.");
+    expect(remotePiHc.texts.some((t) => /model picker/i.test(t))).toBe(false);
+
+    const remotePiRexLegacy = await openPopoverFor("pi-remote-rex", {
+      provider: "mux-pi",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
+      metadata: {
+        mux: {
+          version: 1,
+          backend: "rex",
+          terminalId: "rex:devbox/block:b9",
+          paneId: "rex:devbox/block:b9",
+          workspaceId: "rex:devbox/ws:s1",
+          harness: "pi",
+          outcome: "active",
+          sessionRef: null,
+        },
+      },
+    });
+    expect(remotePiRexLegacy.texts).toContain("Reported by the live TUI. Change models in the terminal.");
+    expect(remotePiRexLegacy.texts.some((t) => /model picker/i.test(t))).toBe(false);
+
+    // 4. Non-Pi adapters (claude, codex, agy, generic) -> terminal only.
+    for (const adapter of ["claude", "codex", "agy", "generic"] as const) {
+      const nonPi = await openPopoverFor(`non-pi-${adapter}`, {
+        provider: `mux-${adapter}`,
+        runtimeInfo: { model: "test/model-1", thinkingOptionId: null },
+        metadata: {
+          mux: {
+            version: 1,
+            backend: "tmux",
+            terminalId: `tmux:%${adapter}`,
+            paneId: `tmux:%${adapter}`,
+            workspaceId: "tmux:ws:$0",
+            harness: adapter,
+            outcome: "active",
+            sessionRef: null,
+            canConfigureModel: false,
+          },
+        },
+      });
+      expect(nonPi.texts).toContain("Reported by the live TUI. Change models in the terminal.");
+      expect(nonPi.texts.some((t) => /model picker/i.test(t))).toBe(false);
+    }
+
+    // 5. Missing/unknown capability field (older server or missing metadata.mux) -> neutral copy (never claims picker works).
+    const olderPi = await openPopoverFor("pi-older-server", {
+      provider: "mux-pi",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
+      metadata: {
+        mux: {
+          version: 1,
+          backend: "tmux",
+          terminalId: "tmux:%8",
+          paneId: "tmux:%8",
+          workspaceId: "tmux:ws:$0",
+          harness: "pi",
+          outcome: "active",
+          sessionRef: null,
+        },
+      },
+    });
+    expect(olderPi.texts).toContain("Reported by the live TUI.");
+    expect(olderPi.texts.some((t) => /model picker/i.test(t))).toBe(false);
+    expect(olderPi.texts.some((t) => /in the terminal/i.test(t))).toBe(false);
+
+    const noMetaClaude = await openPopoverFor("claude-no-meta", {
+      provider: "mux-claude",
+      runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: null },
+      metadata: {},
+    });
+    expect(noMetaClaude.texts).toContain("Reported by the live TUI.");
+    expect(noMetaClaude.texts.some((t) => /model picker/i.test(t))).toBe(false);
+    expect(noMetaClaude.texts.some((t) => /in the terminal/i.test(t))).toBe(false);
   });
 
   it("deduplicates single-agent refresh across MuxModelPill and MuxReconnectPill and refreshes Pi catalog on mux-pi", async () => {

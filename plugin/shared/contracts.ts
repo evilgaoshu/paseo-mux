@@ -29,6 +29,13 @@ export const muxAgentMetadataSchema = z.object({
   harness: z.string(),
   outcome: z.enum(["active", "readonly"]),
   sessionRef: z.object({ kind: z.string(), value: z.string() }).nullable(),
+  /**
+   * Optional: whether this validated session can live-switch model/thinking from Paseo
+   * (`true` only when active on an adapter implementing `configure` with a non-degraded local control channel;
+   * `false` for terminal-only adapters, degraded fallback, remote panes, or readonly chats;
+   * omitted by older servers).
+   */
+  canConfigureModel: z.boolean().optional(),
 });
 
 export type MuxAgentMetadata = z.infer<typeof muxAgentMetadataSchema>;
