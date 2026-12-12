@@ -238,20 +238,23 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
       accessibilityRole="header"
       accessibilityLabel={headerAccessibilityLabel}
     >
-      {headerLeading}
-      <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1}>{title}</Text>
-      {groupBy === "project"
-        ? sectionBackends.map((backend) => (
+      <View style={styles.headerTitleLead}>
+        {headerLeading}
+        <Text style={[styles.h2, styles.headerTitleText]} numberOfLines={1}>{title}</Text>
+      </View>
+      {groupBy === "project" && sectionBackends.length > 0 ? (
+        <View style={styles.headerBadges}>
+          {sectionBackends.map((backend) => (
             <Badge
               key={backend}
               label={backendLabel(backend)}
               size="xs"
               icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={11} />}
               styles={styles}
-              style={{ flexShrink: 0 }}
             />
-          ))
-        : null}
+          ))}
+        </View>
+      ) : null}
     </View>
   );
 

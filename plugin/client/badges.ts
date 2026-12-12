@@ -1,6 +1,6 @@
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { remoteHostOf } from "./helpers.js";
-import { filterCounts, flattenOverview } from "./view.js";
+import { bucketOf, filterCounts, flattenOverview } from "./view.js";
 
 /** Pure attention count helpers for sidebar & workspace row badges (zero RN dependencies). */
 
@@ -97,4 +97,112 @@ export function workspaceAttentionCounts(
   if (matched.length === 0) return ZERO_COUNTS;
   const counts = filterCounts(matched);
   return { blocked: counts.blocked, finished: counts.finished };
+}
+
+const EMPTY_COUNTS_MAP: ReadonlyMap<string, AttentionCounts> = new Map();
+
+/**
+ * Computes `{ blocked, finished }` for every directory in `allWorkspaceDirectories` in a single pass over
+ * `workspaces`, with exact parity to `workspaceAttentionCounts` (longest-prefix matching, `.worktrees`
+ * isolation, remote pane exclusion, and `bucketOf` rules).
+ */
+export function workspaceAttentionCountsByDirectory(
+  workspaces: readonly OverviewWorkspace[],
+  allWorkspaceDirectories: readonly string[],
+): ReadonlyMap<string, AttentionCounts> {
+  const unique = new Set<string>();
+  for (const raw of allWorkspaceDirectories) {
+    const normalized = normalizeDirPath(raw);
+    if (normalized) unique.add(normalized);
+  }
+  if (unique.size === 0 || workspaces.length === 0) return EMPTY_COUNTS_MAP;
+  const candidates = [...unique];
+
+  const counts = new Map<string, { blocked: number; finished: number }>();
+  for (const workspace of workspaces) {
+    for (const tab of workspace.tabs) {
+      for (const agent of tab.agents) {
+        const bucket = bucketOf(agent);
+        if (bucket !== "blocked" && bucket !== "finished") continue;
+        if (remoteHostOf(agent.terminalId) !== null) continue;
+        const paneDir = normalizeDirPath(agent.cwd ?? workspace.cwd);
+        if (!paneDir) continue;
+        let best: string | null = null;
+        for (const candidate of candidates) {
+          if (!dirMatchesWorkspace(paneDir, candidate)) continue;
+          if (best === null || candidate.length > best.length) {
+            best = candidate;
+          }
+        }
+        if (best === null) continue;
+        let entry = counts.get(best);
+        if (!entry) {
+          entry = { blocked: 0, finished: 0 };
+          counts.set(best, entry);
+        }
+        if (bucket === "blocked") entry.blocked += 1;
+        else entry.finished += 1;
+      }
+    }
+  }
+  return counts;
+}
+
+interface NormalizedDirListInfo {
+  readonly key: string;
+  readonly unique: readonly string[];
+  readonly set: ReadonlySet<string>;
+}
+
+const normalizedDirListCache = new WeakMap<readonly string[], NormalizedDirListInfo>();
+const snapshotAttentionCache = new WeakMap<
+  readonly OverviewWorkspace[],
+  Map<string, ReadonlyMap<string, AttentionCounts>>
+>();
+
+function getNormalizedDirInfo(allWorkspaceDirectories: readonly string[]): NormalizedDirListInfo {
+  const cached = normalizedDirListCache.get(allWorkspaceDirectories);
+  if (cached) return cached;
+  const set = new Set<string>();
+  for (const raw of allWorkspaceDirectories) {
+    const normalized = normalizeDirPath(raw);
+    if (normalized) set.add(normalized);
+  }
+  const unique = [...set].sort();
+  const info: NormalizedDirListInfo = { key: unique.join("\0"), unique, set };
+  normalizedDirListCache.set(allWorkspaceDirectories, info);
+  return info;
+}
+
+/**
+ * Shared per-overview-snapshot attention lookup for `MuxWorkspaceRowBadge`: aggregates every workspace in
+ * `allWorkspaceDirectories` once per `(workspaces, normalizedDirectorySet)` snapshot and serves each row in O(1),
+ * matching `workspaceAttentionCounts` identically (including fallback when `allWorkspaceDirectories` is omitted
+ * or does not yet include `workspaceDirectory`).
+ */
+export function cachedWorkspaceAttentionCounts(
+  workspaces: readonly OverviewWorkspace[],
+  workspaceDirectory: string | null | undefined,
+  allWorkspaceDirectories?: readonly string[],
+): AttentionCounts {
+  const targetDir = normalizeDirPath(workspaceDirectory);
+  if (!targetDir || workspaces.length === 0) return ZERO_COUNTS;
+  if (allWorkspaceDirectories === undefined) {
+    return workspaceAttentionCounts(workspaces, targetDir);
+  }
+  const dirInfo = getNormalizedDirInfo(allWorkspaceDirectories);
+  if (!dirInfo.set.has(targetDir)) {
+    return workspaceAttentionCounts(workspaces, targetDir, dirInfo.unique);
+  }
+  let byDirKey = snapshotAttentionCache.get(workspaces);
+  if (!byDirKey) {
+    byDirKey = new Map();
+    snapshotAttentionCache.set(workspaces, byDirKey);
+  }
+  let countsByDir = byDirKey.get(dirInfo.key);
+  if (!countsByDir) {
+    countsByDir = workspaceAttentionCountsByDirectory(workspaces, dirInfo.unique);
+    byDirKey.set(dirInfo.key, countsByDir);
+  }
+  return countsByDir.get(targetDir) ?? ZERO_COUNTS;
 }

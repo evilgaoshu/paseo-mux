@@ -5,7 +5,8 @@ import * as pluginClient from "@getpaseo/plugin/client";
 import type { PluginSidebarItemProps, PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { overviewAttentionCounts, workspaceAttentionCounts } from "./badges.js";
+import { cachedWorkspaceAttentionCounts, overviewAttentionCounts } from "./badges.js";
+import type { OverviewWorkspace } from "../shared/rpc.js";
 import { setLocalHostId } from "./cross-host-viewer.js";
 import { OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { useOverview } from "./ui/hooks.js";
@@ -13,6 +14,28 @@ import { paletteFor } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
 
 const workspaceDirGroupBy = (ws: PluginWorkspaceSnapshot) => ws.directory;
+const EMPTY_WORKSPACES: readonly OverviewWorkspace[] = [];
+const workspaceDirListCache = new WeakMap<readonly unknown[], readonly string[] | undefined>();
+
+function extractWorkspaceDirectories(rawWorkspaceGroups: unknown): readonly string[] | undefined {
+  if (!Array.isArray(rawWorkspaceGroups)) return undefined;
+  if (workspaceDirListCache.has(rawWorkspaceGroups)) {
+    return workspaceDirListCache.get(rawWorkspaceGroups);
+  }
+  const dirs: string[] = [];
+  for (const entry of rawWorkspaceGroups as readonly unknown[]) {
+    if (typeof entry === "string") {
+      if (entry) dirs.push(entry);
+    } else if (entry && typeof entry === "object") {
+      const record = entry as { key?: unknown; directory?: unknown };
+      if (typeof record.key === "string" && record.key) dirs.push(record.key);
+      else if (typeof record.directory === "string" && record.directory) dirs.push(record.directory);
+    }
+  }
+  const result = dirs.length > 0 ? dirs : undefined;
+  workspaceDirListCache.set(rawWorkspaceGroups, result);
+  return result;
+}
 
 function optionalExport<M extends object, K extends keyof M>(mod: M, key: K): M[K] | undefined {
   return key in mod ? mod[key] : undefined;
@@ -39,9 +62,9 @@ export function MuxSidebarItem({ host, theme, currentScreen, openScreen }: Plugi
   }, [host?.id]);
   const open = useCallback(() => openScreen({ screenId: OVERVIEW_SCREEN_ID }), [openScreen]);
   const { query } = useOverview();
-  const workspaces = query.data?.workspaces;
+  const workspaces = query.data?.workspaces ?? EMPTY_WORKSPACES;
   const { blocked, finished } = useMemo(
-    () => overviewAttentionCounts(workspaces ?? []),
+    () => overviewAttentionCounts(workspaces),
     [workspaces],
   );
   const palette = paletteFor(theme);
@@ -102,24 +125,14 @@ export function MuxSidebarItem({ host, theme, currentScreen, openScreen }: Plugi
 export function MuxWorkspaceRowBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
   const workspace = useOptionalWorkspace(workspaceId);
   const rawWorkspaceGroups = useOptionalWorkspacesByDir(host?.id);
-  const allWorkspaceDirectories = useMemo(() => {
-    if (!Array.isArray(rawWorkspaceGroups)) return undefined;
-    const dirs: string[] = [];
-    for (const entry of rawWorkspaceGroups as readonly unknown[]) {
-      if (typeof entry === "string") {
-        if (entry) dirs.push(entry);
-      } else if (entry && typeof entry === "object") {
-        const record = entry as { key?: unknown; directory?: unknown };
-        if (typeof record.key === "string" && record.key) dirs.push(record.key);
-        else if (typeof record.directory === "string" && record.directory) dirs.push(record.directory);
-      }
-    }
-    return dirs.length > 0 ? dirs : undefined;
-  }, [rawWorkspaceGroups]);
+  const allWorkspaceDirectories = useMemo(
+    () => extractWorkspaceDirectories(rawWorkspaceGroups),
+    [rawWorkspaceGroups],
+  );
   const { query } = useOverview();
-  const workspaces = query.data?.workspaces;
+  const workspaces = query.data?.workspaces ?? EMPTY_WORKSPACES;
   const { blocked, finished } = useMemo(
-    () => workspaceAttentionCounts(workspaces ?? [], workspace?.directory, allWorkspaceDirectories),
+    () => cachedWorkspaceAttentionCounts(workspaces, workspace?.directory, allWorkspaceDirectories),
     [workspaces, workspace?.directory, allWorkspaceDirectories],
   );
   const WorkspaceRowBadge = optionalExport(PaseoUi, "WorkspaceRowBadge");
