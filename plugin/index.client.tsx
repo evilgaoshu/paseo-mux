@@ -1,3 +1,4 @@
+import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { MuxOverviewScreen } from "./client/overview";
 import { MuxSettings } from "./client/settings";
@@ -9,7 +10,7 @@ import { MuxHomePill, MuxModelPill, MuxReconnectPill } from "./client/home";
 import { handleNotificationOpen } from "./client/notifications";
 import { registerMuxActionsAndKeybindings } from "./client/shortcuts";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
-import { registerCrossHostViewerRpc, registerCrossHostViewerSubscribe } from "./client/cross-host-viewer";
+import { registerCrossHostAliasesReader, registerCrossHostViewerRpc, registerCrossHostViewerSubscribe } from "./client/cross-host-viewer";
 import { registerOverviewSubscriber } from "./client/overview-subscription";
 import { registerViewerSubscriber } from "./client/viewer-subscription";
 import { ActivityGroupRow } from "./client/activity-group-row";
@@ -17,6 +18,7 @@ import { DecisionRow } from "./client/decision-row";
 import { ACTIVITY_GROUP_KIND, ACTIVITY_GROUP_VERSION, ActivityGroupDataSchema } from "./shared/activity-group";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
 import { muxOverviewSub, muxPaneSeenRpc, muxPaneViewingSub, muxQuotaRefreshRpc } from "./shared/rpc";
+import { muxSettings } from "./shared/settings";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -75,6 +77,15 @@ export default function contribute(client: PluginClientContext) {
   }
   if (typeof client.rpc === "function") {
     cleanups.push(registerCrossHostViewerRpc((input) => client.rpc(muxPaneSeenRpc, input)));
+    const readSettingsRpc = settingsRpc(muxSettings.id).read;
+    cleanups.push(
+      registerCrossHostAliasesReader(async () => {
+        const result = await client.rpc(readSettingsRpc, {});
+        if (result?.status !== "ready") return null;
+        const parsed = muxSettings.schema.safeParse(result.values);
+        return parsed.success ? parsed.data.remoteHostAliases : null;
+      }),
+    );
   }
   if (typeof client.subscribe === "function") {
     cleanups.push(

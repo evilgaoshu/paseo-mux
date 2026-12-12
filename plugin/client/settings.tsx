@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
+import * as pluginClient from "@getpaseo/plugin/client";
 import { useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
 import {
   copyText,
@@ -15,12 +16,40 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
-import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, usageGuardBanner } from "./helpers.js";
+import { syncRemoteHostAliases } from "./cross-host-viewer.js";
+import {
+  diagnosticsText,
+  errorMessage,
+  filterAliasTargetHosts,
+  formatRemoteHostOptionLabel,
+  normalizeRemoteHostAliases,
+  OVERVIEW_QUERY_KEY,
+  usageGuardBanner,
+  validateRemoteHostAlias,
+  type RemoteHostSummary,
+} from "./helpers.js";
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
 import { Banner, Button } from "./ui/primitives.js";
 import { paletteFor, useStyles } from "./ui/styles.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
+
+const EMPTY_HOSTS: readonly RemoteHostSummary[] = [];
+
+function useSafeSettingsHosts(): { readonly supported: boolean; readonly hosts: readonly RemoteHostSummary[] } {
+  try {
+    const hostsFn = (pluginClient as Record<string, unknown>).useHosts;
+    if (typeof hostsFn === "function") {
+      return {
+        supported: true,
+        hosts: (hostsFn as () => readonly RemoteHostSummary[])(),
+      };
+    }
+  } catch {
+    // Older Paseo client or unit-test mock without `useHosts`.
+  }
+  return { supported: false, hosts: EMPTY_HOSTS };
+}
 
 /** Bug-report data in one tap: fetched from the daemon on press, never polled. */
 function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
@@ -259,8 +288,19 @@ export function reconcilePathsDraft(
   return draft.rebaseFromRevision === null ? draft : { ...draft, rebaseFromRevision: null };
 }
 
-function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme: PluginSurfaceProps["theme"]; compact: boolean }) {
+function MuxSettingsForm({
+  settings,
+  currentServerId,
+  theme,
+  compact,
+}: {
+  settings: Ready;
+  currentServerId: string | null;
+  theme: PluginSurfaceProps["theme"];
+  compact: boolean;
+}) {
   const queryClient = useQueryClient();
+  const { supported: hostsSupported, hosts } = useSafeSettingsHosts();
   const [draft, setDraft] = useState<PathsDraft>(() => ({
     revision: settings.revision,
     baseHerdrCoreSocket: settings.values.herdrCoreSocketPath,
@@ -270,6 +310,10 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
     syncKey: 0,
     rebaseFromRevision: null,
   }));
+  const [aliasMachine, setAliasMachine] = useState("");
+  const [aliasServerId, setAliasServerId] = useState("");
+  const [aliasFormKey, setAliasFormKey] = useState(0);
+  const [aliasError, setAliasError] = useState<string | null>(null);
   const activeDraft = reconcilePathsDraft(draft, settings);
   useEffect(() => {
     if (activeDraft !== draft) setDraft(activeDraft);
@@ -284,7 +328,7 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
   }, [queryClient]);
 
   const saveImmediate = useCallback(
-    async (patch: Partial<Ready["values"]>) => {
+    async (patch: Partial<Ready["values"]>): Promise<boolean> => {
       const priorRevision = settings.revision;
       const shouldRebaseDraft = activeDraft.revision === priorRevision;
       if (await settings.save({ ...settings.values, ...patch }, priorRevision)) {
@@ -292,10 +336,85 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
           setDraft((d) => (d.revision === priorRevision ? { ...d, rebaseFromRevision: priorRevision } : d));
         }
         afterSave();
+        return true;
       }
+      return false;
     },
     [settings, activeDraft.revision, afterSave],
   );
+
+  const availableAliasHosts = useMemo(
+    () => filterAliasTargetHosts(hosts, currentServerId),
+    [hosts, currentServerId],
+  );
+  const normalizedAliases = useMemo(
+    () => normalizeRemoteHostAliases(settings.values.remoteHostAliases),
+    [settings.values.remoteHostAliases],
+  );
+  const aliasEntries = useMemo(() => Object.entries(normalizedAliases), [normalizedAliases]);
+  const hostSelectOptions = useMemo(
+    () => [
+      { label: "Select a Paseo host…", value: "" },
+      ...availableAliasHosts.map((host) => ({
+        label: formatRemoteHostOptionLabel(host, availableAliasHosts),
+        value: host.serverId,
+      })),
+    ],
+    [availableAliasHosts],
+  );
+  const effectiveAliasServerId = availableAliasHosts.some((host) => host.serverId === aliasServerId)
+    ? aliasServerId
+    : "";
+  const trimmedAliasMachine = aliasMachine.trim();
+  const aliasExists = Boolean(trimmedAliasMachine && Object.hasOwn(normalizedAliases, trimmedAliasMachine));
+
+  const saveRemoteHostAlias = useCallback(async () => {
+    const checked = validateRemoteHostAlias(
+      aliasMachine,
+      effectiveAliasServerId,
+      availableAliasHosts,
+      currentServerId,
+    );
+    if (!checked.ok) {
+      setAliasError(checked.error);
+      return;
+    }
+    setAliasError(null);
+    const nextAliases = normalizeRemoteHostAliases({
+      ...normalizedAliases,
+      [checked.machine]: checked.serverId,
+    });
+    if (await saveImmediate({ remoteHostAliases: nextAliases })) {
+      syncRemoteHostAliases(nextAliases);
+      setAliasMachine("");
+      setAliasServerId("");
+      setAliasFormKey((k) => k + 1);
+    }
+  }, [aliasMachine, effectiveAliasServerId, availableAliasHosts, currentServerId, normalizedAliases, saveImmediate]);
+
+  const removeRemoteHostAlias = useCallback(
+    async (machine: string) => {
+      if (!Object.hasOwn(normalizedAliases, machine)) return;
+      setAliasError(null);
+      const { [machine]: _removed, ...rest } = normalizedAliases;
+      if (await saveImmediate({ remoteHostAliases: rest })) {
+        syncRemoteHostAliases(rest);
+      }
+    },
+    [normalizedAliases, saveImmediate],
+  );
+
+  const aliasRowHint = (serverId: string): string => {
+    if (currentServerId && serverId === currentServerId) {
+      return `Points to this host (${serverId}) — ignored until removed or reassigned.`;
+    }
+    if (hostsSupported) {
+      const target = availableAliasHosts.find((host) => host.serverId === serverId);
+      if (target) return formatRemoteHostOptionLabel(target, availableAliasHosts);
+      return `Host not configured (${serverId}) — treated as unmatched.`;
+    }
+    return serverId;
+  };
 
   const toggleHarness = useCallback(
     async (key: HarnessSettingKey, enabled: boolean) => {
@@ -462,6 +581,77 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
           />
         ) : null}
       </SettingsSection>
+      <SettingsSection title="Remote host aliases">
+        <SettingsCard>
+          {aliasEntries.length === 0 ? (
+            <SettingsRow
+              label="No remote host aliases"
+              hint="Map a backend machine name (herdr-core or Rex) to a configured Paseo host when its label doesn't match exactly."
+            />
+          ) : (
+            aliasEntries.map(([machine, serverId]) => (
+              <SettingsRow key={machine} label={machine} hint={aliasRowHint(serverId)}>
+                <Button
+                  kind="outline"
+                  label="Remove"
+                  accessibilityLabel={`Remove alias for ${machine}`}
+                  disabled={settings.saving}
+                  onPress={() => void removeRemoteHostAlias(machine)}
+                  styles={styles}
+                />
+              </SettingsRow>
+            ))
+          )}
+          {availableAliasHosts.length > 0 ? (
+            <>
+              <SettingsInput
+                key={`remote-alias-machine:${aliasFormKey}`}
+                label="Remote machine name"
+                hint="Exact, case-sensitive machine name reported by herdr-core or Rex (for example homelab or user@10.0.0.5)."
+                initialValue={aliasMachine}
+                placeholder="homelab"
+                disabled={settings.saving}
+                onChangeText={(text) => {
+                  setAliasMachine(text);
+                  setAliasError(null);
+                }}
+              />
+              <SettingsSelect
+                label="Paseo host"
+                hint="Target non-current Paseo host (saved by serverId, not mutable label)."
+                value={effectiveAliasServerId}
+                options={hostSelectOptions}
+                disabled={settings.saving}
+                onValueChange={(next) => {
+                  setAliasServerId(next);
+                  setAliasError(null);
+                }}
+              />
+              <SettingsAction
+                label={aliasExists ? "Update alias" : "Add alias"}
+                hint={
+                  trimmedAliasMachine && effectiveAliasServerId
+                    ? `Map "${trimmedAliasMachine}" to ${effectiveAliasServerId}.`
+                    : "Enter a remote machine name and select a configured Paseo host."
+                }
+                actionLabel={settings.saving ? "Saving…" : aliasExists ? "Update" : "Save"}
+                disabled={settings.saving || !trimmedAliasMachine || !effectiveAliasServerId}
+                onPress={() => void saveRemoteHostAlias()}
+              />
+            </>
+          ) : hostsSupported ? (
+            <SettingsRow
+              label="Add alias"
+              hint="Connect another Paseo host in Paseo to map remote machine names."
+            />
+          ) : null}
+        </SettingsCard>
+        {aliasError ? (
+          <Text accessibilityRole="alert" style={danger}>
+            {aliasError}
+          </Text>
+        ) : null}
+      </SettingsSection>
       <SettingsSection title="Agents">
         <SettingsCard>
           {HARNESS_TOGGLES.map((toggle) => (
@@ -504,7 +694,7 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
   );
 }
 
-export function MuxSettings({ theme, layout }: PluginSurfaceProps) {
+export function MuxSettings({ host, theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(muxSettings);
   const compact = layout?.compact ?? false;
   const styles = useStyles(theme, compact);
@@ -526,5 +716,5 @@ export function MuxSettings({ theme, layout }: PluginSurfaceProps) {
         ) : null}
       </SettingsSection>
     );
-  return <MuxSettingsForm settings={settings} theme={theme} compact={compact} />;
+  return <MuxSettingsForm settings={settings} currentServerId={host?.id ?? null} theme={theme} compact={compact} />;
 }

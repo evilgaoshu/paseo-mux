@@ -12,7 +12,7 @@ function remoteWorkspaceFootnote(
   isRemote: boolean,
   supportsRemoteHosts: boolean,
   remoteHosts: RemoteHostsState | null | undefined,
-): { readonly text: string; readonly showCopySetup: boolean } | null {
+): { readonly text: string; readonly showCopySetup: boolean; readonly mapMachine: string | null } | null {
   if (remoteMachines.length === 0) return null;
   if (!supportsRemoteHosts || !remoteHosts?.supported) {
     const machines = remoteMachines.join(", ");
@@ -21,6 +21,7 @@ function remoteWorkspaceFootnote(
         ? `Remote host · set up Paseo on ${machines} to attach chats`
         : `Panes on ${machines} are remote · set up Paseo there to attach chats`,
       showCopySetup: true,
+      mapMachine: null,
     };
   }
 
@@ -35,6 +36,17 @@ function remoteWorkspaceFootnote(
     const kind = status?.kind;
     return kind === undefined || kind === "unmatched" || kind === "missing-plugin";
   });
+  const canMapHost = Boolean(
+    remoteHosts.canEditAliases &&
+    remoteHosts.setAlias &&
+    (remoteHosts.availableHosts?.length ?? 0) > 0,
+  );
+  const mapMachine = canMapHost
+    ? (statuses.find(({ status }) => {
+        const kind = status?.kind;
+        return kind === undefined || kind === "unmatched" || kind === "ambiguous";
+      })?.machine ?? null)
+    : null;
   const kinds = new Set(statuses.map(({ status }) => status?.kind ?? "unmatched"));
   const names = pending.join(", ");
   // Several machines can resolve to one Paseo host: name each host once.
@@ -53,6 +65,7 @@ function remoteWorkspaceFootnote(
             ? `Remote host · ${labels} ${verb} offline in Paseo`
             : `Panes on ${names} are remote · ${labels} ${verb} offline in Paseo`,
           showCopySetup: false,
+          mapMachine: null,
         };
       }
       case "ambiguous":
@@ -61,6 +74,7 @@ function remoteWorkspaceFootnote(
             ? `Remote host · multiple Paseo hosts match ${names}`
             : `Panes on ${names} are remote · multiple Paseo hosts match ${names}`,
           showCopySetup: false,
+          mapMachine,
         };
       case "query-error":
         return {
@@ -68,6 +82,7 @@ function remoteWorkspaceFootnote(
             ? `Remote host · couldn't load chats from ${labels}`
             : `Panes on ${names} are remote · couldn't load chats from ${labels}`,
           showCopySetup: false,
+          mapMachine: null,
         };
       case "no-backend":
         return {
@@ -75,6 +90,7 @@ function remoteWorkspaceFootnote(
             ? `Remote host · paseo-mux on ${labels} has no terminal backend available`
             : `Panes on ${names} are remote · paseo-mux on ${labels} has no terminal backend available`,
           showCopySetup: false,
+          mapMachine: null,
         };
       case "missing-plugin":
         return {
@@ -82,6 +98,7 @@ function remoteWorkspaceFootnote(
             ? `Remote host · install paseo-mux on ${names} to attach chats`
             : `Panes on ${names} are remote · install paseo-mux there to attach chats`,
           showCopySetup: true,
+          mapMachine: null,
         };
       case "unmatched":
         return {
@@ -89,6 +106,7 @@ function remoteWorkspaceFootnote(
             ? `Remote host · set up Paseo on ${names} to attach chats`
             : `Panes on ${names} are remote · set up Paseo there to attach chats`,
           showCopySetup: true,
+          mapMachine,
         };
     }
   }
@@ -112,6 +130,7 @@ function remoteWorkspaceFootnote(
   return {
     text: `${isRemote ? "Remote hosts" : "Remote panes"} · ${parts.join(", ")}`,
     showCopySetup,
+    mapMachine,
   };
 }
 
@@ -120,7 +139,7 @@ function remoteWorkspaceFootnote(
  * host badge, harness icon + name, backend badge, or activity bucket label), its panes as rows with non-redundant
  * row badges, remote host footnote, and "+" when grouped by project.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
@@ -135,6 +154,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   onMore(item: FlatAgent): void;
   onClosePane?(item: FlatAgent): void;
   onNew(workspaceId: string | null, target?: SectionNewTarget | null): void;
+  onMapHost?(machine: string): void;
 }) {
   const copyText = useCopyText();
   const { workspace, items, remoteMachines, hosts } = section;
@@ -170,6 +190,10 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
     [onNew, targetWorkspaceId, sectionNewTarget],
   );
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);
+  const mapMachine = footnote?.mapMachine ?? null;
+  const handleMapHost = useCallback(() => {
+    if (mapMachine) onMapHost?.(mapMachine);
+  }, [mapMachine, onMapHost]);
 
   const headerLeading =
     groupBy === "host" ? (
@@ -268,6 +292,9 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
         {footnote ? (
           <View style={[styles.footnote, styles.wrap, items.length > 0 ? null : { borderTopWidth: 0 }]}>
             <Text style={[styles.small, styles.grow]}>{footnote.text}</Text>
+            {mapMachine && onMapHost ? (
+              <RowButton label="Map host" accessibilityLabel={`Map ${mapMachine} to a Paseo host`} onPress={handleMapHost} styles={styles} />
+            ) : null}
             {footnote.showCopySetup ? (
               <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={handleCopySetup} styles={styles} />
             ) : null}

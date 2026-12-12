@@ -25,6 +25,13 @@ interface TestRemoteHostsState {
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
   readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
+  readonly availableHosts?: readonly { readonly serverId: string; readonly label: string; readonly status: RemoteHostConnectionStatus }[];
+  readonly aliases?: Readonly<Record<string, string>>;
+  readonly canEditAliases?: boolean;
+  readonly savingAliases?: boolean;
+  readonly aliasSaveError?: string | null;
+  readonly setAlias?: (machine: string, serverId: string) => Promise<boolean>;
+  readonly removeAlias?: (machine: string) => Promise<boolean>;
 }
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
@@ -163,7 +170,9 @@ function expandSheet(node: unknown): unknown {
   const el = node as ElementNode;
   if (!("type" in el)) return node;
   if (el.type === Banner || el.type === Button || el.type === ErrorText || el.type === SheetSection) {
-    return el;
+    return el.props && "children" in el.props
+      ? { ...el, props: { ...el.props, children: expandSheet(el.props.children) } }
+      : el;
   }
   if (typeof el.type === "function") {
     return expandSheet((el.type as (props: Record<string, unknown>) => unknown)(el.props ?? {}));
@@ -1382,5 +1391,95 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
       const kind = (btn.props?.kind as string | undefined) ?? "secondary";
       expect(Number(btnStyles[kind]?.minHeight)).toBeGreaterThanOrEqual(HIT);
     }
+  });
+
+  it("lets the user pick a non-current Paseo host and confirm saving or removing an alias from PaneSheet (#248)", async () => {
+    const nav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const remoteItem = flatItem(
+      piAgent("hc:homelab/t3", {
+        attach: { command: "herdr-core", args: ["attach", "homelab/t3"] },
+        attachCommand: "herdr-core attach homelab/t3",
+        canRestart: false,
+      }),
+    );
+    const setAlias = vi.fn(async (_machine: string, _serverId: string) => true);
+    const removeAlias = vi.fn(async (_machine: string) => true);
+    const baseHosts: TestRemoteHostsState = {
+      supported: true,
+      currentServerId: "srv_local",
+      byMachine: new Map([["homelab", { kind: "unmatched" }]]),
+      refreshRemote: vi.fn(),
+      markMissingPlugin: vi.fn(),
+      recordOptimisticBind: vi.fn(),
+      availableHosts: [
+        { serverId: "srv_box", label: "My Home Server", status: "online" },
+        { serverId: "srv_off", label: "Sleeping Lab", status: "offline" },
+      ],
+      aliases: {},
+      canEditAliases: true,
+      savingAliases: false,
+      aliasSaveError: null,
+      setAlias,
+      removeAlias,
+    };
+
+    // 1. Unmatched banner offers "Map to Paseo host"; nothing is auto-saved.
+    const tree1 = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
+    const banner1 = collectElements(tree1, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
+    const mapBtn = collectElements(banner1, (el) => el.type === Button && el.props?.label === "Map to Paseo host")[0];
+    expect(mapBtn).toBeDefined();
+    expect(setAlias).not.toHaveBeenCalled();
+
+    // 2. Clicking "Map to Paseo host" opens inline radio picker with Save alias disabled until a host is chosen.
+    (mapBtn!.props!.onPress as () => void)();
+    const tree2 = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
+    const banner2 = collectElements(tree2, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
+    const radios = collectElements(banner2, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
+    expect(radios).toHaveLength(2);
+    expect(radios.map((r) => r.props?.accessibilityLabel)).toEqual([
+      "My Home Server (srv_box)",
+      "Sleeping Lab (srv_off) · offline",
+    ]);
+    const disabledSave = collectElements(banner2, (el) => el.type === Button && el.props?.label === "Save alias")[0]!;
+    expect(disabledSave.props?.disabled).toBe(true);
+
+    // 3. Selecting a host highlights it WITHOUT auto-saving.
+    (radios[0]!.props!.onPress as () => void)();
+    expect(setAlias).not.toHaveBeenCalled();
+    const tree3 = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
+    const banner3 = collectElements(tree3, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
+    const saveBtn = collectElements(banner3, (el) => el.type === Button && el.props?.label === "Save alias")[0]!;
+    expect(saveBtn.props?.disabled).toBe(false);
+
+    // 4. Confirming "Save alias" saves `machine -> serverId` and shows success toast.
+    await (saveBtn.props!.onPress as () => Promise<void>)();
+    expect(setAlias).toHaveBeenCalledExactlyOnceWith("homelab", "srv_box");
+    expect(mockToast.show).toHaveBeenCalledWith("Mapped homelab to My Home Server", { variant: "success" });
+
+    // 5. Stale alias pointing to a missing host shows warning banner + "Change Paseo host" & "Remove alias".
+    resetHooks();
+    const staleTree = await renderPaneSheet({
+      item: remoteItem,
+      remoteHosts: { ...baseHosts, aliases: { homelab: "srv_deleted" } },
+      navigation: nav,
+    });
+    const staleBanner = collectElements(staleTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
+    expect(staleBanner.props?.tone).toBe("warning");
+    expect(textContent(staleBanner)).toContain("homelab is aliased to Paseo host srv_deleted, which is not configured here");
+    expect(collectElements(staleBanner, (el) => el.type === Button && el.props?.label === "Change Paseo host")).toHaveLength(1);
+    const removeBtn = collectElements(staleBanner, (el) => el.type === Button && el.props?.label === "Remove alias")[0]!;
+    await (removeBtn.props!.onPress as () => Promise<void>)();
+    expect(removeAlias).toHaveBeenCalledExactlyOnceWith("homelab");
+
+    // 6. Stale alias pointing to the current host warns that self-mapping isn't allowed.
+    resetHooks();
+    const selfAliasTree = await renderPaneSheet({
+      item: remoteItem,
+      remoteHosts: { ...baseHosts, aliases: { homelab: "srv_local" } },
+      navigation: nav,
+    });
+    const selfBanner = collectElements(selfAliasTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
+    expect(selfBanner.props?.tone).toBe("warning");
+    expect(textContent(selfBanner)).toContain("Saved alias for homelab points to this host (srv_local)");
   });
 });

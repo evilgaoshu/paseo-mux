@@ -1,16 +1,23 @@
 import { cleanTitle } from "../shared/labels.js";
 import {
+  configuredRemoteHostAlias,
+  filterAliasTargetHosts,
+  formatRemoteHostOptionLabel,
   localTerminalIdOnRemote,
   matchRemoteHost,
+  normalizeRemoteHostAliases,
   pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
+  validateRemoteHostAlias,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
   type RemoteBoundChat,
   type RemoteBoundChats,
+  type RemoteHostAliases,
+  type RemoteHostAliasValidation,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
@@ -371,17 +378,24 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
 
 export {
+  configuredRemoteHostAlias,
+  filterAliasTargetHosts,
+  formatRemoteHostOptionLabel,
   localTerminalIdOnRemote,
   matchRemoteHost,
+  normalizeRemoteHostAliases,
   pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
+  validateRemoteHostAlias,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
   type RemoteBoundChat,
   type RemoteBoundChats,
+  type RemoteHostAliases,
+  type RemoteHostAliasValidation,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
@@ -420,6 +434,8 @@ export interface RowActionsOptions {
   readonly hosts?: readonly RemoteHostSummary[];
   /** Current host's `serverId` (`props.host.id`), excluded from remote host matching. */
   readonly currentServerId?: string | null;
+  /** Explicit remote machine -> Paseo `serverId` aliases (from `muxSettings`). */
+  readonly remoteHostAliases?: RemoteHostAliases | null;
   /** Per-host mux capability and bound-chat lookup keyed by target `serverId`. */
   readonly remoteTargets?: ReadonlyMap<string, RemoteHostTargetState> | Readonly<Record<string, RemoteHostTargetState>>;
   /** Optional pre-resolved target host state for this row's remote machine. */
@@ -527,7 +543,7 @@ export function rowActions(
         resolvedTarget = opts.remoteTarget;
       }
     } else if (opts.hosts) {
-      const host = matchRemoteHost(machine, opts.hosts, opts.currentServerId);
+      const host = matchRemoteHost(machine, opts.hosts, opts.currentServerId, opts.remoteHostAliases);
       if (host) {
         const state = lookupRemoteTargetState(opts.remoteTargets, host.serverId);
         if (state) resolvedTarget = { ...state, serverId: host.serverId };
