@@ -762,6 +762,120 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO_MUX_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
   });
 
+  it("prefers session_path over racy pane_current_path in createWorkspace while preserving cwd_mismatch fallback detection", async () => {
+    const newSessionFormats: string[] = [];
+    const killedSessions: string[] = [];
+    let created = false;
+    let started = false;
+    let newSessionFields: string[] = ["$1", "@1", "%1", "/tmp/pmx-server", "/tmp/pmx-server/w"];
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "ws-cwd-race-hooks"), home: dir, env: {} },
+      promptEnterDelayMs: 0,
+      execTmux: async (args) => {
+        if (args[0] === "-V") return { stdout: "tmux 3.5a\n", stderr: "" };
+        if (args[0] === "list-sessions") {
+          return { stdout: created ? [`$1`, "w", "1", "0"].join(SEP) + "\n" : "", stderr: "" };
+        }
+        if (args[0] === "list-windows") {
+          return { stdout: created ? [`@1`, "$1", "0", "shell", "1", "1"].join(SEP) + "\n" : "", stderr: "" };
+        }
+        if (args[0] === "list-panes") {
+          if (!created) return { stdout: "", stderr: "" };
+          return {
+            stdout: [
+              "%1", "$1", "w", "@1", "shell", "0", "1", "/tmp/pmx-server/w", "8900", "/dev/pts/1",
+              started ? "codex" : "bash",
+              started ? "paseo-tmux02" : "bash",
+            ].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "new-session") {
+          const fmtIdx = args.indexOf("-F");
+          if (fmtIdx >= 0 && args[fmtIdx + 1]) newSessionFormats.push(args[fmtIdx + 1]!);
+          created = true;
+          return { stdout: newSessionFields.join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "kill-session") {
+          created = false;
+          const targetIdx = args.indexOf("-t");
+          if (targetIdx >= 0 && args[targetIdx + 1]) killedSessions.push(args[targetIdx + 1]!);
+          return { stdout: "", stderr: "" };
+        }
+        if (args[0] === "send-keys") {
+          if (args.includes("Enter")) started = true;
+          return { stdout: "", stderr: "" };
+        }
+        if (args[0] === "capture-pane") return { stdout: "codex> \n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 8900,
+        foreground_process_group_id: started ? 8901 : 8900,
+        tty: seed.paneTty,
+        foreground_processes: started
+          ? [{ pid: 8901, name: "codex", argv0: "codex", argv: ["codex"], cmdline: "codex", cwd: "/tmp/pmx-server/w" }]
+          : [{ pid: 8900, name: "bash", argv0: "-bash", argv: ["-bash"], cmdline: "-bash", cwd: "/tmp/pmx-server/w" }],
+      }),
+    });
+
+    // 1. Linux race: `pane_current_path` still holds tmux server's cwd while `session_path` has the true `-c` dir.
+    const launched = await launchAgent(
+      {
+        request: (method, params, opts) => client.request(method, params, opts),
+        checkDirectory: async () => undefined,
+        realpath: async (p) => p,
+        makeName: () => "paseo-tmux02",
+        sleep: async () => undefined,
+      },
+      codexAdapter,
+      { cwd: "/tmp/pmx-server/w", env: {}, mcpServers: {}, settings: {}, persist: true },
+      new AbortController().signal,
+    );
+    expect(newSessionFormats[0]).toContain("#{session_path}");
+    expect(launched).toMatchObject({
+      workspaceId: "tmux:ws:$1",
+      paneId: "tmux:%1",
+      cwd: "/tmp/pmx-server/w",
+    });
+    expect(killedSessions).toEqual([]);
+
+    // 2. Without `-c`, `session_path` still wins over a stale/empty `pane_current_path`.
+    newSessionFields = ["$2", "@2", "%2", "/tmp/pmx-server", "/caller-cwd"];
+    const noCwdWs = WorkspaceCreatedResultSchema.parse(await client.request("workspace.create", { label: "no-cwd" }));
+    expect(noCwdWs.root_pane.cwd).toBe("/caller-cwd");
+    expect(noCwdWs.root_pane.foreground_cwd).toBe("/caller-cwd");
+
+    // 3. When tmux actually reports a fallback path (5-field `session_path` or legacy 4-field `pane_current_path`),
+    //    createWorkspace reports it and launchAgent catches `cwd_mismatch` and cleans up the workspace.
+    for (const fallbackFields of [
+      ["$3", "@3", "%3", "/home/fallback", "/home/fallback"],
+      ["$4", "@4", "%4", "/home/fallback"],
+    ]) {
+      created = false;
+      started = false;
+      killedSessions.length = 0;
+      newSessionFields = fallbackFields;
+      await expect(
+        launchAgent(
+          {
+            request: (method, params, opts) => client.request(method, params, opts),
+            checkDirectory: async () => undefined,
+            realpath: async (p) => p,
+            makeName: () => "paseo-tmux03",
+            sleep: async () => undefined,
+          },
+          codexAdapter,
+          { cwd: "/tmp/pmx-server/w", env: {}, mcpServers: {}, settings: {}, persist: true },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "cwd_mismatch" });
+      expect(killedSessions).toEqual([fallbackFields[0]]);
+    }
+  });
+
   it("resolves agent_session from foreground leader argv for claude, codex, agy, and pi (#25 E)", async () => {
     const stateDir = join(dir, "argv-hooks");
     const client = createTmuxClient({
