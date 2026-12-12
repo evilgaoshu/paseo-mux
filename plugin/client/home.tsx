@@ -15,6 +15,7 @@ import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
 import { monoFontFamily, SPACE } from "./ui/styles.js";
+import { useRegisterToast } from "./ui/toast-hook.js";
 
 export interface RuntimeModelInfo {
   readonly model?: string | null;
@@ -321,6 +322,7 @@ function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
  * Exported as a plain function component (never `React.memo`).
  */
 export function MuxHomePill({ agentId, workspaceId, openScreen }: PluginComposerPillItemProps) {
+  useRegisterToast();
   const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
   const handlePress = useCallback(() => {
     openScreen({ screenId: OVERVIEW_SCREEN_ID });

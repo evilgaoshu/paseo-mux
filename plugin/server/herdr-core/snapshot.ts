@@ -145,6 +145,11 @@ export class HerdrCoreSnapshots {
     return this.snapshotCache.fresh();
   }
 
+  /** Return the cached snapshot, fresh or stale, without issuing any RPC. */
+  peek(): HerdrCoreSnapshot | null {
+    return this.snapshotCache.peek();
+  }
+
   /**
    * Resolve a local terminal's TTY while preserving the last known TTY for the same `(address, pid)`
    * if `/proc/<pid>/fd/0` readlink transiently fails on Linux. Remote terminals never touch local `/proc`.

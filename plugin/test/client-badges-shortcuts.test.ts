@@ -16,7 +16,9 @@ import {
   registerMuxActionsAndKeybindings,
   resetShortcutState,
   runJumpNextBlockedGlobal,
+  runQuotaRefresh,
 } from "../client/shortcuts.js";
+import { getRegisteredToast, registerToastApi, resetToastBridge } from "../client/toast-bridge.js";
 import { blockedAgents, filterCounts, flattenOverview } from "../client/view.js";
 import { markAgentViewed, markTerminalViewed } from "../client/viewed-agents.js";
 import { OVERVIEW_SCREEN_ID } from "../shared/notifications.js";
@@ -146,6 +148,7 @@ function makeWorkspace(id: string, number: number, cwd: string | null, agents: O
 beforeEach(() => {
   vi.clearAllMocks();
   resetShortcutState();
+  resetToastBridge();
   mockOverviewData = undefined;
   mockWorkspaceSnapshot = null;
   mockWorkspacesResult = undefined;
@@ -536,6 +539,77 @@ describe("pickNextBlocked & actions/keybindings", () => {
     } finally {
       releaseViewed();
       releaseViewedTerm();
+    }
+  });
+
+  it("runQuotaRefresh surfaces success and cleaned error toasts across all 3 entry points without leaking RPC metadata or retrying (QA-18)", async () => {
+    const toastA = { show: vi.fn(), error: vi.fn() };
+    const toastB = { show: vi.fn(), error: vi.fn() };
+    const unregisterA = registerToastApi(toastA);
+    const unregisterB = registerToastApi(toastB);
+    expect(getRegisteredToast()).toBe(toastB);
+
+    // 1. Direct helper success & failure (strips requestType= and code=handler_error, never retries).
+    const okRpc = vi.fn(async () => ({ updatedAt: "2026-12-12T00:00:00Z" }));
+    expect(await runQuotaRefresh(okRpc as never)).toBe(true);
+    expect(okRpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
+    expect(toastB.show).toHaveBeenCalledExactlyOnceWith("Antigravity quota refreshed", { variant: "success" });
+
+    const failRpc = vi.fn(async () => {
+      throw new Error(
+        "Quota was refreshed recently; wait 42s before refreshing again. requestType=plugin.rpc.invoke.request code=handler_error",
+      );
+    });
+    expect(await runQuotaRefresh(failRpc as never)).toBe(false);
+    expect(failRpc).toHaveBeenCalledTimes(1);
+    expect(toastB.error).toHaveBeenCalledExactlyOnceWith(
+      "Quota was refreshed recently; wait 42s before refreshing again.",
+    );
+    expect(toastB.error.mock.calls[0]![0]).not.toMatch(/requestType=|code=handler_error/i);
+
+    // Unmounting latest surface falls back to earlier mounted surface (e.g. MuxSidebarItem).
+    unregisterB();
+    expect(getRegisteredToast()).toBe(toastA);
+
+    // 2. Modern ACTION_REFRESH_QUOTA uses the shared helper.
+    const modernActions: Array<{ id: string; run?: (ctx: unknown) => Promise<void> | void }> = [];
+    registerMuxActionsAndKeybindings({
+      addAction: (a: (typeof modernActions)[number]) => {
+        modernActions.push(a);
+        return () => {};
+      },
+      addKeybinding: () => () => {},
+      addCommandCenterItem: () => () => {},
+    } as never);
+    toastA.error.mockClear();
+    await modernActions.find((a) => a.id === ACTION_REFRESH_QUOTA)!.run!({ rpc: failRpc });
+    expect(toastA.error).toHaveBeenCalledExactlyOnceWith(
+      "Quota was refreshed recently; wait 42s before refreshing again.",
+    );
+
+    // 3. Paseo 0.19.x fallback Command Center item uses the shared helper.
+    const legacyCommands: Array<{ id: string; onSelect?: (ctx: unknown) => Promise<void> | void }> = [];
+    registerMuxActionsAndKeybindings({
+      addCommandCenterItem: (cmd: (typeof legacyCommands)[number]) => {
+        legacyCommands.push(cmd);
+        return () => {};
+      },
+    } as never);
+    toastA.show.mockClear();
+    await legacyCommands.find((c) => c.id === "mux-refresh-agy-quota")!.onSelect!({ rpc: okRpc });
+    expect(toastA.show).toHaveBeenCalledExactlyOnceWith("Antigravity quota refreshed", { variant: "success" });
+
+    // 4. When no toast bridge is mounted, failure logs cleaned text via console.warn and never throws unhandled rejection.
+    unregisterA();
+    expect(getRegisteredToast()).toBeNull();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await runQuotaRefresh(failRpc as never)).toBe(false);
+      expect(warnSpy).toHaveBeenCalledOnce();
+      expect(warnSpy.mock.calls[0]![0]).toContain("Quota was refreshed recently; wait 42s before refreshing again.");
+      expect(warnSpy.mock.calls[0]![0]).not.toMatch(/requestType=|code=handler_error/i);
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

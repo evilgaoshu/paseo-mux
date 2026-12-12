@@ -112,6 +112,20 @@ describe("openNewPane", () => {
     expect(open).toHaveBeenCalledExactlyOnceWith("/ws");
     expect((await openNewPane({ workspaces: { open } } as never, fresh, null, "api")).note).toMatch(/Opened a new terminal in api/);
   });
+  it("reports an accurate Rex-app note for local and remote Rex panes without calling openMuxTerminal (QA-17)", async () => {
+    const open = vi.fn();
+    const localRex = await openNewPane({ workspaces: { open } } as never, { terminalId: "rex:block:b1", paneId: "rex:block:b1", cwd: "/repo", attach: null }, "/repo", "work");
+    expect(localRex).toEqual({
+      agentId: null,
+      note: "Created a new pane in work. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+    const remoteRex = await openNewPane({ workspaces: { open } } as never, { terminalId: "rex:homelab/block:b2", paneId: "rex:homelab/block:b2", cwd: null, attach: null }, "/srv", "homelab-ws");
+    expect(remoteRex).toEqual({
+      agentId: null,
+      note: "Created a new pane in homelab-ws. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+    expect(open).not.toHaveBeenCalled();
+  });
 });
 
 describe("launchMuxAgent & availableLaunchAgents", () => {
