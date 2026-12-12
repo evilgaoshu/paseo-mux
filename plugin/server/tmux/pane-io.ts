@@ -8,7 +8,7 @@ import {
   sanitizeBracketedText,
   stripAnsi,
 } from "../backend/shell-quote.js";
-import { isShellForeground, isShellProcess } from "../shell.js";
+import { isPlainShellForeground, isShellProcess } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { TmuxProcessInspector } from "./process.js";
@@ -261,11 +261,15 @@ export class TmuxPaneIo {
         paneTty: pane.tty,
         paneCurrentCommand: pane.command,
         paneCurrentPath: pane.cwd,
+        paneDead: pane.paneDead,
       },
       { fresh: true },
     );
     const probes = this.getProbes();
-    if (detectTmuxAgentKind(proc, probes) !== null || (!isShellForeground(proc) && proc.foreground_processes.length > 0)) {
+    if (proc.foreground_unknown) {
+      throw new BackendError("agent_pane_busy", `tmux pane ${paneId} foreground process could not be verified`);
+    }
+    if (detectTmuxAgentKind(proc, probes) !== null || !isPlainShellForeground(proc)) {
       throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
     }
 
@@ -368,6 +372,12 @@ export class TmuxPaneIo {
     // agent has exited, whatever the process scan says.
     if (isShellProcess({ name: paneCurrentCommand })) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+    if (proc.foreground_unknown) {
+      if (params.expectedPid !== undefined) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      throw new BackendError("agent_not_ready", `Could not verify the foreground process for agent ${params.target}`);
     }
     const liveKind = detectTmuxAgentKind(proc, probes);
     if (!liveKind || liveKind !== agent.agent) {

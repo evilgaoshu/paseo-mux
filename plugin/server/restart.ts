@@ -83,6 +83,9 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   const args = adapter.resumeArgs({ kind: ref.kind, value: ref.value });
 
   const before = await foreground();
+  if (before.foreground_unknown) {
+    throw new RestartError("Could not verify the pane's foreground process before restart; nothing was changed.");
+  }
   const pid = before.foreground_process_group_id;
   if (!pid || !adapter.isOccupant(before)) throw new RestartError(`The pane's foreground process isn't ${adapter.label}; nothing was changed.`);
   // Verify remote/host status via the backend process-identity contract before sending any local signal.
@@ -143,6 +146,9 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   }
 
   const preKill = await foreground();
+  if (preKill.foreground_unknown) {
+    throw new RestartError("Could not verify the pane's foreground process before restart; nothing was changed.");
+  }
   if (
     preKill.foreground_process_group_id !== pid ||
     !adapter.isOccupant(preKill) ||
@@ -168,7 +174,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {
     await sleep(POLL_MS);
     afterExit = await foreground();
-    if (!adapter.isOccupant(afterExit)) break;
+    if (!afterExit.foreground_unknown && !adapter.isOccupant(afterExit)) break;
     if (now() >= deadline) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
   }
 

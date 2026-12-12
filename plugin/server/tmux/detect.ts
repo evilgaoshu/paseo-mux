@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
+import { isShellProcess } from "../shell.js";
 
 export { stripAnsi };
 
@@ -11,12 +12,38 @@ export type TmuxDetectedAgentKind = string;
  * Detect which supported coding agent is currently the foreground occupant of a tmux pane.
  * Delegates to the injected `AgentProbeTable` (defaulting to the registered harness probes)
  * so tmux discovery and adapter validation never disagree without reverse-importing `harness/*`.
+ *
+ * Strict by default (returns `null` when `proc.foreground_unknown` is true, so write paths refuse safely).
+ * Pass `{ allowCommandHint: true }` ONLY for overview/discovery when OS process inspection failed transiently
+ * and `proc.foreground_command_hint` (`pane_current_command`) is the sole non-shell signal available.
  */
 export function detectTmuxAgentKind(
   proc: PaneProcessInfo,
   probes: AgentProbeTable = getDefaultAgentProbes(),
+  options: { allowCommandHint?: boolean } = {},
 ): TmuxDetectedAgentKind | null {
-  return probes.detectFromProcess(proc);
+  const direct = probes.detectFromProcess(proc);
+  if (direct !== null) return direct;
+  if (!options.allowCommandHint || !proc.foreground_unknown) return null;
+  const hint = proc.foreground_command_hint?.trim();
+  if (!hint || isShellProcess({ name: hint })) return null;
+  const hintProc: PaneProcessInfo = {
+    pane_id: proc.pane_id,
+    shell_pid: null,
+    foreground_process_group_id: 1,
+    tty: proc.tty ?? null,
+    foreground_processes: [
+      {
+        pid: 1,
+        name: hint,
+        argv0: hint,
+        argv: [hint],
+        cmdline: hint,
+        cwd: null,
+      },
+    ],
+  };
+  return probes.detectFromProcess(hintProc) ?? probes.mapAppHint(hint);
 }
 
 function bottomNonEmptyLines(text: string, count: number): string[] {

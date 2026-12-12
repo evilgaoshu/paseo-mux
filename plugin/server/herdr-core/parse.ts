@@ -141,10 +141,11 @@ export function mapHcStatusState(status: HcStatus | null | undefined): AgentStat
 export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProcessInfo {
   const paneId = toHcPaneId(term.address);
   const fg = term.foreground;
+  const shellPid = typeof term.pid === "number" && term.pid > 0 ? term.pid : null;
   return {
     pane_id: paneId,
-    shell_pid: typeof term.pid === "number" && term.pid > 0 ? term.pid : null,
-    foreground_process_group_id: fg ? fg.pid : typeof term.pid === "number" && term.pid > 0 ? term.pid : null,
+    shell_pid: shellPid,
+    foreground_process_group_id: fg ? fg.pid : null,
     tty,
     foreground_processes: fg
       ? [
@@ -158,6 +159,7 @@ export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProc
           },
         ]
       : [],
+    ...(!fg && term.state !== "finished" ? { foreground_unknown: true } : {}),
   };
 }
 

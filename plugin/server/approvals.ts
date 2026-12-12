@@ -314,7 +314,7 @@ export class ApprovalController {
   }
 
   private async pollNow(): Promise<void> {
-    if (this.enabled === "off" || !this.active()) return;
+    if (this.enabled === "off" || !this.active() || !this.session.state.connected) return;
     const target = this.target();
     const snapshot = this.adapter.snapshotApprovals;
     if (!target || !snapshot) return;

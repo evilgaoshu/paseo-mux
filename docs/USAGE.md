@@ -82,11 +82,11 @@ A chat goes read-only when Mux can no longer be sure who it would be typing to. 
 | … agent unavailable | The pane closed or the backend restarted | Start a new agent |
 | … already open in another conversation | Another live chat owns this agent | Close or archive the other chat |
 | This pane is handled by another provider | The backend now detects a different agent kind | Open it again from the Mux screen |
-| Input companion unavailable (Pi) | A loaded companion failed handshake (for example outdated or mismatched session), or pane validation failed. *(When no companion is loaded on `herdr-core`, `Rex`, or `tmux`, Pi runs in **degraded** backend fallback rather than freezing read-only.)* | See [Pi is degraded or read-only](TROUBLESHOOTING.md#agent-is-read-only) |
+| Input companion unavailable (Pi) | A loaded companion failed handshake with a non-recoverable error (for example outdated, insecure socket, or non-interactive session). *(When no companion is loaded on `herdr-core`, `Rex`, or `tmux`, Pi runs in **degraded** backend fallback rather than freezing read-only; transient companion or backend timeouts pause input temporarily without freezing.)* | See [Pi is degraded or read-only](TROUBLESHOOTING.md#agent-is-read-only) |
 
 **Restart to enable input** (a row's **⋯**, idle agents only) sends SIGTERM, waits up to 5 s, starts the agent again in the same pane resuming the same session, opens a fresh chat and archives the old one. Archived chats can be restored from Paseo's archive.
 
-If the backend connection drops, input is suspended ("Lost connection to the terminal backend") and resumes on its own. A turn that stays disconnected for 60 s is marked failed; the agent may still be running in the terminal.
+If the backend connection drops or a backend, process-check, or companion timeout happens (including while opening a chat), the chat stays active with input paused ("Disconnected from …") rather than freezing read-only, sends nothing while disconnected, and resumes on its own once validation succeeds. A turn that stays disconnected for 60 s is marked failed; the agent may still be running in the terminal.
 
 ## Remote hosts (`herdr-core` & `Rex`)
 

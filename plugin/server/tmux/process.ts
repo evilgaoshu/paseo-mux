@@ -33,6 +33,7 @@ export interface TmuxPaneSeed {
   paneTty: string;
   paneCurrentCommand: string;
   paneCurrentPath: string;
+  paneDead?: boolean;
 }
 
 /** Per-call inspection options. */
@@ -576,6 +577,7 @@ export function createTmuxProcessInspector(overrides: Partial<ProcessInspectDeps
       ? new PsTableCache({ execFile: deps.execFile, now: deps.now })
       : sharedPsTableCache);
   return async (seed, options = {}) => {
+    if (seed.paneDead) return fallbackProcessInfo(seed);
     const fresh = options.fresh === true;
     const detected =
       deps.platform === "linux"
@@ -600,27 +602,31 @@ export function inspectTmuxPaneProcess(
   return createTmuxProcessInspector({ ...overrides, psTableCache })(seed);
 }
 
-/** Conservative fallback when OS process inspection is restricted: report pane_pid + pane_current_command. */
+/**
+ * Conservative fallback when OS process inspection is unavailable or the pane is dead.
+ * Never fabricates `pane_pid` as `foreground_process_group_id` or synthesizes a foreground process entry:
+ * for live panes, marks `foreground_unknown: true` with `pane_current_command` as a discovery-only hint;
+ * for confirmed dead panes (`paneDead: true`), reports genuinely absent foreground without `foreground_unknown`.
+ */
 function fallbackProcessInfo(seed: TmuxPaneSeed): PaneProcessInfo {
   const fallbackPid = Number.isSafeInteger(seed.panePid) && seed.panePid > 0 ? seed.panePid : null;
+  if (seed.paneDead) {
+    return {
+      pane_id: seed.paneId,
+      shell_pid: fallbackPid,
+      foreground_process_group_id: null,
+      tty: seed.paneTty || null,
+      foreground_processes: [],
+    };
+  }
   const cmd = seed.paneCurrentCommand.trim();
   return {
     pane_id: seed.paneId,
     shell_pid: fallbackPid,
-    foreground_process_group_id: fallbackPid,
+    foreground_process_group_id: null,
     tty: seed.paneTty || null,
-    foreground_processes:
-      fallbackPid && cmd
-        ? [
-            {
-              pid: fallbackPid,
-              name: cmd,
-              argv0: cmd,
-              argv: [cmd],
-              cmdline: cmd,
-              cwd: seed.paneCurrentPath || null,
-            },
-          ]
-        : [],
+    foreground_processes: [],
+    foreground_unknown: true,
+    foreground_command_hint: cmd || null,
   };
 }

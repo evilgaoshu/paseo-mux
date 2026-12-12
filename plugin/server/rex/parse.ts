@@ -672,12 +672,15 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
     }
   }
 
+  const resolvedFgPid = fgPid ?? fgProcesses[0]?.pid ?? null;
+  const foregroundUnknown = resolvedFgPid === null && fgProcesses.length === 0 && obj.last_exit == null;
   return {
     pane_id: paneId,
     shell_pid: shellPid,
-    foreground_process_group_id: fgPid ?? fgProcesses[0]?.pid ?? shellPid,
+    foreground_process_group_id: resolvedFgPid,
     tty,
     foreground_processes: fgProcesses,
+    ...(foregroundUnknown ? { foreground_unknown: true } : {}),
   };
 }
 

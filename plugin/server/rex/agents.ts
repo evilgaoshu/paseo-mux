@@ -485,6 +485,12 @@ export class RexAgents {
     if (block) {
       const item = await this.inspector.inspectBlock(block, options, { live: true });
       if (item?.agent) return [item.agent];
+      if (item?.proc.foreground_unknown) {
+        throw new BackendError(
+          "unavailable",
+          `Could not inspect foreground process for Rex pane ${toRexPaneId(block.id, block.host)}`,
+        );
+      }
     }
     return (await this.snapshots.fetchHostSnapshot(target.host, options, strict)).agents;
   }
@@ -748,6 +754,12 @@ export class RexAgents {
       this.inspector.inspectLiveForeground(block, options),
       this.inspector.inspectWriteState(block, options),
     ]);
+    if (live.proc.foreground_unknown) {
+      if (params.expectedPid !== undefined) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      throw new BackendError("agent_not_ready", `Could not verify the foreground process for agent ${params.target}`);
+    }
     if (isPlainShellForeground(live.proc) || !live.agentKind || live.agentKind !== agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }

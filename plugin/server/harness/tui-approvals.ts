@@ -815,6 +815,13 @@ export function createTuiApprovalSupport(
           message: `Could not verify terminal process identity: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
+      if (procInfo.foreground_unknown) {
+        return {
+          type: "rejected",
+          code: "unavailable",
+          message: "Could not verify terminal process identity.",
+        };
+      }
       if (procInfo.foreground_process_group_id !== target.pid) {
         state.active = null;
         return {

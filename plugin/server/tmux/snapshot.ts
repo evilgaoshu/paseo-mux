@@ -5,6 +5,7 @@ import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.j
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
+import { isShellProcess } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
@@ -21,6 +22,8 @@ interface InspectedPane {
   nsPaneId: string;
   proc: PaneProcessInfo;
   detectedKind: ReturnType<typeof detectTmuxAgentKind>;
+  /** True when `detectedKind` was preserved from previous tracker state because OS process inspection failed transiently. */
+  preservedUnknown?: boolean;
 }
 
 interface EnrichedPane extends InspectedPane {
@@ -163,14 +166,19 @@ export class TmuxSnapshotStore {
     });
     const probes = this.getProbes();
     for (const raw of candidates) {
-      const entry = await this.enrichPane(await this.inspectPane(raw, probes, options), probes, options);
+      const entry = await this.enrichPane(await this.inspectPane(raw, probes, options, false), probes, options);
       const { agent } = this.buildPane(entry);
       if (agent && resolveTmuxAgent([agent], target)) return agent;
     }
     return undefined;
   }
 
-  private async inspectPane(raw: RawTmuxPane, probes: AgentProbeTable, options: RequestOptions): Promise<InspectedPane> {
+  private async inspectPane(
+    raw: RawTmuxPane,
+    probes: AgentProbeTable,
+    options: RequestOptions,
+    preserveOnUnknown = true,
+  ): Promise<InspectedPane> {
     if (this.scope?.disposed || options.signal?.aborted) throw this.abortError(options.signal);
     const nsPaneId = toTmuxPaneId(raw.id);
     const proc = await this.inspectProcess({
@@ -179,8 +187,24 @@ export class TmuxSnapshotStore {
       paneTty: raw.tty,
       paneCurrentCommand: raw.command,
       paneCurrentPath: raw.cwd,
+      paneDead: raw.paneDead,
     });
-    return { raw, nsPaneId, proc, detectedKind: detectTmuxAgentKind(proc, probes) };
+    let detectedKind = detectTmuxAgentKind(proc, probes, { allowCommandHint: true });
+    let preservedUnknown = false;
+    if (
+      preserveOnUnknown &&
+      detectedKind === null &&
+      proc.foreground_unknown &&
+      !raw.paneDead &&
+      !isShellProcess({ name: raw.command })
+    ) {
+      const prevAgent = this.tracker.get(nsPaneId)?.agent ?? null;
+      if (prevAgent !== null) {
+        detectedKind = prevAgent;
+        preservedUnknown = true;
+      }
+    }
+    return { raw, nsPaneId, proc, detectedKind, ...(preservedUnknown ? { preservedUnknown: true } : {}) };
   }
 
   private async enrichPane(entry: InspectedPane, probes: AgentProbeTable, options: RequestOptions): Promise<EnrichedPane> {
@@ -215,7 +239,7 @@ export class TmuxSnapshotStore {
   }
 
   /** Feeds the pane's screen to the state tracker and builds its `PaneInfo` (and `AgentInfo` when it hosts an agent). */
-  private buildPane({ raw, nsPaneId, proc, detectedKind, screenText, agentSession }: EnrichedPane): {
+  private buildPane({ raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession }: EnrichedPane): {
     pane: PaneInfo;
     agent: AgentInfo | null;
   } {
@@ -247,6 +271,7 @@ export class TmuxSnapshotStore {
       agent_session: agentSession,
       scroll: null,
       revision: state.revision,
+      ...(preservedUnknown ? { stale: true } : {}),
     };
 
     if (detectedKind === null && !state.launchPending) return { pane, agent: null };
@@ -275,6 +300,7 @@ export class TmuxSnapshotStore {
       cwd: raw.cwd || null,
       foreground_cwd: fgCwd,
       revision: state.revision,
+      ...(preservedUnknown ? { stale: true } : {}),
     };
     return { pane, agent };
   }

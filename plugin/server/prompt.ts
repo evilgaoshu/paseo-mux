@@ -16,7 +16,7 @@ import {
   PaneReadResultSchema,
   type AgentSessionRef,
 } from "./backend/protocol.js";
-import { BackendError } from "./backend/types.js";
+import { BackendError, InputValidationFreezeError } from "./backend/types.js";
 import { isPlainShellForeground } from "./shell.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import {
@@ -753,7 +753,11 @@ export class PromptController {
               try {
                 preEnterAgent = await session.validateAgent();
               } catch (error) {
-                preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
+                if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
+                  session.freeze(error.title, error.message);
+                } else {
+                  preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
+                }
               }
               return { expectedScreenHash, screenReadError, preEnterError, preEnterAgent };
             });
@@ -925,6 +929,9 @@ export class PromptController {
       }
     } catch (error) {
       if (session.isAborted) return;
+      if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
+        session.freeze(error.title, error.message);
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (reserved) state.tracker.pendingUncertain(message);
       else fail(message, progress.deliveryStarted ? "delivery_uncertain" : "not_written");
@@ -1060,6 +1067,9 @@ export class PromptController {
         throw new BackendError("unavailable", "Could not verify the foreground process before sending interrupt");
       }
       const liveProc = parsedProc.data.process_info;
+      if (liveProc.foreground_unknown) {
+        throw new BackendError("unavailable", "Could not verify the foreground process before sending interrupt");
+      }
       if (
         liveProc.pane_id !== agent.pane_id ||
         !liveProc.foreground_process_group_id ||
@@ -1079,6 +1089,9 @@ export class PromptController {
       }
     } catch (error) {
       if (session.isAborted) return;
+      if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
+        session.freeze(error.title, error.message);
+      }
       session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
         id: "interrupt-failed", severity: "error", title: "Interrupt could not be delivered",
         description: error instanceof Error ? error.message : String(error),
