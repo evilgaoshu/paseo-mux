@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
 import { isValidRexHost } from "./ids.js";
 
 export interface RawRexSession {
@@ -287,7 +288,7 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
   const fgRaw = asRecord(obj.foreground) ?? asRecord(obj.foreground_process);
   const fgPid = asNumber(fgRaw?.pid) ?? asNumber(obj.foreground_pid) ?? null;
   const shellPid = asNumber(childRaw?.pid) ?? asNumber(obj.shell_pid) ?? asNumber(obj.pid) ?? fgPid ?? null;
-  const tty = asString(obj.tty) ?? null;
+  const tty = canonicalTtyDevicePath(asString(obj.tty) ?? asString(fgRaw?.tty));
 
   const fgProcesses: PaneProcessInfo["foreground_processes"] = [];
   const pushProc = (p: Record<string, unknown>) => {
@@ -296,7 +297,9 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
     const explicitArgv = Array.isArray(p.argv) ? p.argv.map(String) : [];
     const argv0 = asString(p.argv0) ?? asString(p.invoked_path) ?? asString(p.path) ?? explicitArgv[0] ?? null;
     const name = asString(p.name) ?? asString(p.comm) ?? (argv0 ? basename(argv0) : "");
-    const argv = explicitArgv.length > 0 ? explicitArgv : argv0 ? [argv0] : name ? [name] : [];
+    const script = asString(p.script)?.trim() || null;
+    const baseArgv = explicitArgv.length > 0 ? explicitArgv : argv0 ? [argv0] : name ? [name] : [];
+    const argv = script && baseArgv.length <= 1 && baseArgv[0] !== script ? [...baseArgv, script] : baseArgv;
     fgProcesses.push({
       pid,
       name,

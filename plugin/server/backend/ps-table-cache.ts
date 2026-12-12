@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readlink } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { PaneProcessInfoProcess } from "./protocol.js";
 
@@ -61,6 +62,19 @@ export function normalizePsTty(raw: string): string | null {
   if (!trimmed || trimmed === "?" || trimmed === "??" || trimmed === "-") return null;
   const macShort = /^tty(s\d+)$/.exec(trimmed);
   return macShort ? macShort[1]! : trimmed;
+}
+
+/**
+ * Convert a `ps`/tmux/Rex tty name (`s003`, `ttys003`, `/dev/ttys003`, `pts/4`, `/dev/pts/4`, `tty1`)
+ * into the canonical `/dev/...` device path used by `tmux` (`#{pane_tty}`), Linux `/proc/<pid>/fd/0`,
+ * and `composite.ts` cross-backend deduplication.
+ */
+export function canonicalTtyDevicePath(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const key = normalizePsTty(raw);
+  if (!key) return null;
+  if (/^s\d+$/.test(key)) return `/dev/tty${key}`;
+  return `/dev/${key}`;
 }
 
 export interface PsTableEntry {
@@ -245,5 +259,62 @@ export class PsTableCache implements PsTableCacheLike {
   }
 }
 
-/** Module-level shared cache so tmux pane inspection and `processInstanceId` share macOS `ps` scans. */
+/** Module-level shared cache so tmux pane inspection, `processInstanceId`, herdr-core, and Rex share macOS `ps` scans. */
 export const sharedPsTableCache = new PsTableCache();
+
+/**
+ * Look up a live local process in a shared `PsTableCache` by PID, rescanning once if a cached
+ * snapshot predates the process (i.e. the PID was absent from both `byPid` and `lstartByPid`).
+ */
+export async function lookupPsTableEntryByPid(
+  pid: number,
+  cache: PsTableCacheLike = sharedPsTableCache,
+): Promise<PsTableEntry | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const first = await cache.get();
+  if (!first.table) return null;
+  const hit = first.table.byPid.get(pid);
+  if (hit) return hit;
+  // If `pid` was seen in `lstartByPid` without a controlling tty (`??`), a rescan won't invent one.
+  if (!first.fromCache || first.table.lstartByPid.has(pid)) return null;
+  const refreshed = await cache.get({ fresh: true });
+  return refreshed.table?.byPid.get(pid) ?? null;
+}
+
+export interface ResolveLocalTtyDeps {
+  platform?: NodeJS.Platform;
+  readlink?: (path: string) => Promise<string>;
+  psTableCache?: PsTableCacheLike;
+}
+
+/**
+ * Resolve the canonical controlling TTY device path (`/dev/pts/N`, `/dev/ttysNNN`, `/dev/ttyN`)
+ * for a local PID:
+ * - Linux: reads `/proc/<pid>/fd/0` first; if unreadable (non-ENOENT/ESRCH) or redirected away from a TTY,
+ *   falls back to `sharedPsTableCache`.
+ * - macOS & other POSIX: reuses `sharedPsTableCache` (`ps -ax -ww`) so herdr-core, Rex, and tmux share scans.
+ * - Windows: returns `null`.
+ */
+export async function resolveLocalProcessTty(pid: number, deps: ResolveLocalTtyDeps = {}): Promise<string | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const platform = deps.platform ?? process.platform;
+  if (platform === "win32") return null;
+
+  if (platform === "linux") {
+    const readLinkFn = deps.readlink ?? readlink;
+    try {
+      const target = await readLinkFn(`/proc/${pid}/fd/0`);
+      if (target.startsWith("/dev/pts/") || target.startsWith("/dev/tty")) {
+        return canonicalTtyDevicePath(target);
+      }
+      // fd/0 points to a pipe/socket/file (not a tty): fall back to controlling tty from `ps`.
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      // Process does not exist or fd/0 is absent: avoid spawning `ps` on Linux for a missing PID.
+      if (code === "ENOENT" || code === "ESRCH") return null;
+    }
+  }
+
+  const entry = await lookupPsTableEntryByPid(pid, deps.psTableCache ?? sharedPsTableCache);
+  return entry ? canonicalTtyDevicePath(entry.ttyKey) : null;
+}

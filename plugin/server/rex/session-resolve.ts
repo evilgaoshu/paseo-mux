@@ -1,4 +1,5 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
+import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -69,7 +70,7 @@ export class RexInspector {
     ]);
     const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, pwd);
     if (!block.host) {
-      await this.enrichProcessArgv(proc);
+      await this.enrichLocalProcess(proc, procRaw);
     }
     return {
       type: "pane_process_info",
@@ -134,7 +135,7 @@ export class RexInspector {
 
     const proc = parseProcessPayload(paneId, procRaw, pwd);
     if (!block.host) {
-      await this.enrichProcessArgv(proc);
+      await this.enrichLocalProcess(proc, procRaw);
     }
     const progStatus = parseProgramStatusPayload(progStatusRaw);
     const probes = this.config.getProbes();
@@ -362,14 +363,50 @@ export class RexInspector {
     }
   }
 
-  private async enrichProcessArgv(proc: PaneProcessInfo): Promise<void> {
+  private async enrichLocalProcess(proc: PaneProcessInfo, procRaw: unknown): Promise<void> {
     const fg = proc.foreground_processes[0];
-    if (!fg || (fg.argv?.length ?? 0) > 1) return;
-    const fullArgv = await this.config.readProcArgv(fg.pid);
-    if (fullArgv && fullArgv.length > 0) {
-      fg.argv = fullArgv;
-      fg.argv0 = fullArgv[0] ?? fg.argv0;
-      fg.cmdline = fullArgv.join(" ");
+    const rawObj = asRecord(procRaw);
+    const fgRaw = asRecord(rawObj?.foreground) ?? asRecord(rawObj?.foreground_process);
+    const hasExplicitMultiArgv = Array.isArray(fgRaw?.argv) && fgRaw.argv.length > 1;
+    const needArgv = Boolean(fg && !hasExplicitMultiArgv);
+    const needTty = !proc.tty;
+    if (!needArgv && !needTty) return;
+
+    const ttyCandidates: number[] = [];
+    if (needTty) {
+      for (const candidate of [fg?.pid, proc.foreground_process_group_id, proc.shell_pid]) {
+        if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0 && !ttyCandidates.includes(candidate)) {
+          ttyCandidates.push(candidate);
+        }
+      }
+    }
+
+    const [fullArgv, primaryTty] = await Promise.all([
+      needArgv && fg ? this.config.readProcArgv(fg.pid).catch(() => null) : Promise.resolve(null),
+      ttyCandidates[0] !== undefined ? this.config.readProcTty(ttyCandidates[0]).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    if (fg && fullArgv && fullArgv.length > 0) {
+      const currentLen = fg.argv?.length ?? 0;
+      if (currentLen <= 1 || fullArgv.length > currentLen) {
+        fg.argv = fullArgv;
+        fg.argv0 = fullArgv[0] ?? fg.argv0;
+        fg.cmdline = fullArgv.join(" ");
+      }
+    }
+
+    if (needTty) {
+      let resolvedTty = canonicalTtyDevicePath(primaryTty);
+      if (!resolvedTty) {
+        for (let i = 1; i < ttyCandidates.length; i++) {
+          const fallback = await this.config.readProcTty(ttyCandidates[i]!).catch(() => null);
+          resolvedTty = canonicalTtyDevicePath(fallback);
+          if (resolvedTty) break;
+        }
+      }
+      if (resolvedTty) {
+        proc.tty = resolvedTty;
+      }
     }
   }
 }

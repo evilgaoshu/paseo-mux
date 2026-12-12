@@ -2,6 +2,13 @@ import { execFile } from "node:child_process";
 import { access, constants, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import {
+  lookupPsTableEntryByPid,
+  resolveLocalProcessTty,
+  sharedPsTableCache,
+  type PsTableCacheLike,
+  type ResolveLocalTtyDeps,
+} from "../backend/ps-table-cache.js";
 import { BackendError } from "../backend/types.js";
 
 /** Message of Rex's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
@@ -144,15 +151,34 @@ export async function resolveRexBin(options: ResolveRexBinOptions = {}): Promise
   return null;
 }
 
-export async function defaultReadProcArgv(pid: number): Promise<string[] | null> {
-  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const raw = await readFile(`/proc/${pid}/cmdline`);
-    const parts = raw.toString("utf8").split("\0").filter((s) => s.length > 0);
-    return parts.length > 0 ? parts : null;
-  } catch {
-    return null;
+export interface ReadProcArgvDeps {
+  platform?: NodeJS.Platform;
+  readFile?: (path: string) => Promise<Buffer>;
+  psTableCache?: PsTableCacheLike;
+}
+
+export async function defaultReadProcArgv(pid: number, deps: ReadProcArgvDeps = {}): Promise<string[] | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const platform = deps.platform ?? process.platform;
+  if (platform === "win32") return null;
+
+  if (platform === "linux") {
+    try {
+      const raw = await (deps.readFile ?? readFile)(`/proc/${pid}/cmdline`);
+      const parts = raw.toString("utf8").split("\0").filter((s) => s.length > 0);
+      return parts.length > 0 ? parts : null;
+    } catch {
+      return null;
+    }
   }
+
+  const entry = await lookupPsTableEntryByPid(pid, deps.psTableCache ?? sharedPsTableCache);
+  const argv = entry?.process.argv;
+  return argv && argv.length > 0 ? [...argv] : null;
+}
+
+export function defaultReadProcTty(pid: number, deps?: ResolveLocalTtyDeps): Promise<string | null> {
+  return resolveLocalProcessTty(pid, deps);
 }
 
 export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => void, baseEnv: NodeJS.ProcessEnv): RexExecFn {
