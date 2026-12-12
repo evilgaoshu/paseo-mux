@@ -495,24 +495,37 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       await directClient.createWorkspace({ cwd: workDir, label: "direct-restart" }),
     );
     const workspaceId = createdWs.workspace.workspace_id;
-    const paneId = createdWs.root_pane.pane_id;
+    const sessionId = parseRexWorkspaceId(workspaceId);
+    if (!sessionId) throw new Error(`unexpected Rex workspace id: ${workspaceId}`);
 
     try {
-      // Wait for the initial shell (below `/usr/bin/login` on macOS) to finish initializing before typing `exec`,
-      // so `tcsetattr(TCSAFLUSH)` during login/shell init cannot discard buffered PTY input.
-      const readyShell = await waitFor(
-        async () => PaneProcessInfoResultSchema.parse(await directClient.paneProcessInfo(paneId)).process_info,
-        (p) => (p.shell_pid ?? 0) > 0 && p.foreground_process_group_id === p.shell_pid,
-        5000,
-      );
-      if (!readyShell.shell_pid || readyShell.foreground_process_group_id !== readyShell.shell_pid) {
-        throw new Error(`direct-restart block never reached idle shell before exec: ${JSON.stringify(readyShell)}`);
+      // Launch a genuine direct-command Rex block (`rex run -- ...`) so the agent process itself is the block's
+      // root child with no outer shell (`shell_pid === fgPid`) on both Linux and macOS (avoiding `/usr/bin/login`).
+      const createdBlock = await rexJson([
+        "run",
+        "-s",
+        sessionId,
+        "--cwd",
+        workDir,
+        "--keep-open",
+        "--focus=false",
+        "--json",
+        "--",
+        process.execPath,
+        fakeAgentPath,
+        "--resume",
+        sessionUuid,
+      ]);
+      const directBlockId =
+        typeof createdBlock.block_id === "string"
+          ? createdBlock.block_id
+          : Array.isArray(createdBlock.block_ids) && typeof createdBlock.block_ids[0] === "string"
+            ? createdBlock.block_ids[0]
+            : null;
+      if (!directBlockId) {
+        throw new Error(`unexpected 'rex run --json' output: ${JSON.stringify(createdBlock)}`);
       }
-
-      // Replace the block's root shell in-place with `exec` so there is no surviving outer shell (`shell_pid === fgPid`).
-      const execCmd = `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgentPath)} --resume ${sessionUuid}`;
-      expect(OkResultSchema.parse(await directClient.sendText(paneId, execCmd, {}, false))).toEqual({ type: "ok" });
-      expect(OkResultSchema.parse(await directClient.paneSendKeys(paneId, ["Enter"]))).toEqual({ type: "ok" });
+      const paneId = `rex:block:${directBlockId}`;
 
       let directPid = 0;
       let lastAgent: unknown = null;
@@ -521,14 +534,17 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       while (Date.now() < deadline) {
         const listed = await directClient.agentList();
         const agent = listed.agents.find((a) => a.pane_id === paneId);
-        const proc = PaneProcessInfoResultSchema.parse(await directClient.paneProcessInfo(paneId)).process_info;
+        const proc = await directClient
+          .paneProcessInfo(paneId)
+          .then((r) => PaneProcessInfoResultSchema.parse(r).process_info)
+          .catch(() => null);
         lastAgent = agent ?? null;
         lastProc = proc;
         if (
           agent?.agent === "claude" &&
           agent.agent_status === "idle" &&
           agent.agent_session?.value === sessionUuid &&
-          proc.shell_pid &&
+          proc?.shell_pid &&
           proc.shell_pid === proc.foreground_process_group_id
         ) {
           directPid = proc.foreground_process_group_id;
