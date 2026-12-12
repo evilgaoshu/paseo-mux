@@ -1,5 +1,6 @@
 import { cleanIso, cleanModel, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
+import { isSyntheticUserText } from "./transcript.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -29,12 +30,14 @@ export function foldClaudeTranscriptLines(previous: TranscriptSummary, lines: It
 
     switch (entry.type) {
       case "user": {
-        if (entry.isMeta === true || entry.isCompactSummary === true) {
-          // Still count tool_result user entries if present on a non-meta line, otherwise skip synthetic wrappers.
-          const message = record(entry.message);
-          const hasToolResult = Array.isArray(message?.content) &&
-            message.content.some((block) => record(block)?.type === "tool_result");
-          if (!hasToolResult) break;
+        const message = record(entry.message);
+        const content = message?.content;
+        const hasToolResult =
+          Array.isArray(content) && content.some((block) => record(block)?.type === "tool_result");
+        if (!hasToolResult) {
+          if (entry.isMeta === true || entry.isCompactSummary === true) break;
+          if (entry.rowSource === "harness") break;
+          if (typeof content === "string" && isSyntheticUserText(content)) break;
         }
         next.lastUserAt = laterIso(next.lastUserAt, at);
         break;

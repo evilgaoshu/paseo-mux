@@ -674,7 +674,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
 
   // Shown below the header only while there are no sections; the three cases never overlap.
   const emptyState = !data && !query.error ? (
-    <View style={styles.loadingState} accessibilityLabel="Loading Mux" accessibilityState={{ busy: true }}>
+    <View style={styles.loadingState} accessibilityLabel="Loading Mux" accessibilityState={{ busy: true }} aria-busy={true}>
       <Loading />
     </View>
   ) : connected && workspaces.length === 0 ? (

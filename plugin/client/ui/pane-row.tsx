@@ -79,6 +79,7 @@ export const PaneRowContent = memo(function PaneRowContent({
     <Pressable
       accessibilityRole={primary ? "button" : "text"}
       accessibilityState={primary ? { busy, disabled: busy } : undefined}
+      aria-busy={primary ? busy : undefined}
       accessibilityLabel={remoteMachine ? `${speech}, on ${remoteMachine}` : speech}
       accessibilityHint={actionHint}
       disabled={pressDisabled}

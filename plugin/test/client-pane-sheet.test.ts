@@ -1128,6 +1128,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     const checkbox = collectElements(directTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
+    expect(checkbox!.props?.["aria-checked"]).toBe(true);
     expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chats");
     // Checked box draws Lucide Check icon instead of raw Unicode "✓".
     const checkedIcons = collectElements(checkbox, (el) => el.type === "Icon");
@@ -1146,6 +1147,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     const { tree: toggledTree } = await renderClosePaneSheet({ item: linkedItem, onClose });
     const toggledCheckbox = collectElements(toggledTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
     expect(toggledCheckbox.props?.accessibilityState).toEqual({ checked: false, disabled: false });
+    expect(toggledCheckbox.props?.["aria-checked"]).toBe(false);
     expect(collectElements(toggledCheckbox, (el) => el.type === "Icon")).toEqual([]);
 
     const confirmOff = collectElements(toggledTree, (el) => el.type === Button && el.props?.label === "Close")[0]!;
@@ -1179,6 +1181,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     const checkbox = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
+    expect(checkbox!.props?.["aria-checked"]).toBe(true);
     expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chat");
   });
 

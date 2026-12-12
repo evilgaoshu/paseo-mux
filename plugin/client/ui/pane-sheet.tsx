@@ -213,6 +213,7 @@ function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }
     <Pressable
       accessibilityRole="checkbox"
       accessibilityState={{ checked, disabled }}
+      aria-checked={checked}
       accessibilityLabel={label}
       disabled={disabled}
       onPress={onToggle}

@@ -538,4 +538,405 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
       reader.close();
     }
   });
+
+  it("does not open a turn on local commands (/cost, /context) or ! bash mode, while keeping custom slash commands/skills active (#247)", () => {
+    const baseTurn = [
+      line({
+        type: "user",
+        uuid: "u1",
+        parentUuid: null,
+        timestamp: "2026-10-01T10:00:00.000Z",
+        message: { role: "user", content: "Initial question" },
+      }),
+      line({
+        type: "assistant",
+        uuid: "a1",
+        parentUuid: "u1",
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: {
+          id: "m1",
+          role: "assistant",
+          content: [{ type: "text", text: "Initial answer" }],
+          stop_reason: "end_turn",
+        },
+      }),
+    ];
+
+    // 1. Legacy Claude local command (/cost) + stderr + Claude 2.1.332 system/local_command (/context) + ! bash mode
+    const afterLocalAndBash = [
+      ...baseTurn,
+      line({
+        type: "user",
+        uuid: "loc-caveat",
+        parentUuid: "a1",
+        timestamp: "2026-10-01T10:00:02.000Z",
+        message: { role: "user", content: "<local-command-caveat>Caveat: local commands</local-command-caveat>" },
+      }),
+      line({
+        type: "user",
+        uuid: "loc-cost-cmd",
+        parentUuid: "loc-caveat",
+        timestamp: "2026-10-01T10:00:02.100Z",
+        message: {
+          role: "user",
+          content: "<command-name>/cost</command-name>\n            <command-message>cost</command-message>\n            <command-args></command-args>",
+        },
+      }),
+      line({
+        type: "user",
+        uuid: "loc-cost-out",
+        parentUuid: "loc-cost-cmd",
+        timestamp: "2026-10-01T10:00:02.200Z",
+        message: { role: "user", content: "<local-command-stdout>Total cost: $0.01</local-command-stdout>" },
+      }),
+      line({
+        type: "user",
+        uuid: "loc-err",
+        parentUuid: "loc-cost-out",
+        timestamp: "2026-10-01T10:00:02.300Z",
+        message: { role: "user", content: "<local-command-stderr>minor warning</local-command-stderr>" },
+      }),
+      // Claude 2.1.332 system/local_command + isMeta output
+      line({
+        type: "system",
+        subtype: "local_command",
+        uuid: "sys-loc-1",
+        parentUuid: "loc-err",
+        isMeta: false,
+        timestamp: "2026-10-01T10:00:02.400Z",
+        content: "<command-name>/context</command-name>\n            <command-message>context</command-message>\n            <command-args></command-args>",
+      }),
+      line({
+        type: "system",
+        subtype: "local_command",
+        uuid: "sys-loc-2",
+        parentUuid: "sys-loc-1",
+        isMeta: false,
+        isDisplayOnly: true,
+        timestamp: "2026-10-01T10:00:02.500Z",
+        content: "<local-command-stdout>Context usage...</local-command-stdout>",
+      }),
+      line({
+        type: "user",
+        uuid: "sys-loc-meta",
+        parentUuid: "sys-loc-2",
+        isMeta: true,
+        rowSource: "local",
+        timestamp: "2026-10-01T10:00:02.600Z",
+        message: { role: "user", content: "## Context Usage\n..." },
+      }),
+      // ! bash mode records (real Claude 2.1.332 shape)
+      line({
+        type: "user",
+        uuid: "bash-in",
+        parentUuid: "sys-loc-meta",
+        rowSource: "local",
+        timestamp: "2026-10-01T10:00:03.000Z",
+        message: { role: "user", content: "<bash-input>echo hi-from-bash</bash-input>" },
+      }),
+      line({
+        type: "user",
+        uuid: "bash-out",
+        parentUuid: "bash-in",
+        rowSource: "local",
+        timestamp: "2026-10-01T10:00:03.100Z",
+        message: { role: "user", content: "<bash-stdout>hi-from-bash</bash-stdout><bash-stderr></bash-stderr>" },
+      }),
+      line({
+        type: "user",
+        uuid: "bash-err",
+        parentUuid: "bash-out",
+        rowSource: "local",
+        timestamp: "2026-10-01T10:00:03.200Z",
+        message: { role: "user", content: "<bash-stderr>command not found</bash-stderr>" },
+      }),
+    ];
+
+    const idleSnap = parseClaudeSnapshot(afterLocalAndBash, "claude:local-bash");
+    expect(idleSnap.turnState).toBe("idle");
+    expect(idleSnap.lastTurnEnd).toBe("completed");
+    expect(idleSnap.lastTurnEndId).toBe("a1");
+    expect(idleSnap.items.filter((i) => i.type === "user_message")).toHaveLength(1);
+
+    // Overview activity folder also ignores synthetic local/bash wrappers.
+    const activity = foldClaudeTranscriptLines(EMPTY_SUMMARY, afterLocalAndBash);
+    expect(activity.lastUserAt).toBe("2026-10-01T10:00:00.000Z");
+
+    // 2. Custom slash command / skill (<command-message> first, real Claude 2.1.332 shape) MUST open a real turn!
+    const customCmdLines = [
+      ...afterLocalAndBash,
+      line({
+        type: "user",
+        uuid: "cmd-skill-1",
+        parentUuid: "bash-err",
+        origin: { kind: "human" },
+        turnOrigin: "human",
+        timestamp: "2026-10-01T10:00:04.000Z",
+        message: {
+          role: "user",
+          content: "<command-message>hello</command-message>\n<command-name>/hello</command-name>\n<command-args>world</command-args>",
+        },
+      }),
+      line({
+        type: "user",
+        uuid: "cmd-skill-meta",
+        parentUuid: "cmd-skill-1",
+        isMeta: true,
+        turnCompanion: true,
+        rowSource: "local",
+        timestamp: "2026-10-01T10:00:04.010Z",
+        message: { role: "user", content: [{ type: "text", text: "Say hello to world.\n" }] },
+      }),
+    ];
+    const workingSkill = parseClaudeSnapshot(customCmdLines, "claude:local-bash");
+    expect(workingSkill.turnState).toBe("working");
+    expect(workingSkill.lastTurnEnd).toBeUndefined();
+    expect(workingSkill.items.filter((i) => i.type === "user_message")).toHaveLength(2);
+  });
+
+  it("ends active turns and clears dangling pending tools on Esc and Deny interrupts without misclassifying real user prompts (#247)", () => {
+    // 1. Esc interrupt mid-streaming (Claude 2.1.332 shape with rowSource: "harness" + interruptedMessageId)
+    const escLines = [
+      line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Write a long essay" } }),
+      line({
+        type: "assistant",
+        uuid: "a1-partial",
+        parentUuid: "u1",
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Once upon" }], stop_reason: null },
+      }),
+      line({
+        type: "user",
+        uuid: "int-esc",
+        parentUuid: "a1-partial",
+        rowSource: "harness",
+        interruptedMessageId: "m1",
+        timestamp: "2026-10-01T10:00:02.000Z",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+      }),
+    ];
+    const escSnap = parseClaudeSnapshot(escLines, "claude:esc");
+    expect(escSnap.turnState).toBe("idle");
+    expect(escSnap.lastTurnEnd).toBe("aborted");
+    expect(escSnap.lastTurnEndId).toBe("int-esc");
+    expect(escSnap.items.filter((i) => i.type === "user_message")).toHaveLength(1);
+
+    // 2. Deny on parallel tool calls where only one has a tool_result and the second is left dangling
+    const denyParallelLines = [
+      line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Run two commands" } }),
+      line({
+        type: "assistant",
+        uuid: "a-tools",
+        parentUuid: "u1",
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: {
+          id: "m-tools",
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "tu-1", name: "Bash", input: { command: "rm -rf /tmp/a" } },
+            { type: "tool_use", id: "tu-2", name: "Bash", input: { command: "echo two" } },
+          ],
+          stop_reason: "tool_use",
+        },
+      }),
+      line({
+        type: "user",
+        uuid: "tr-deny-1",
+        parentUuid: "a-tools",
+        toolUseResult: "User rejected tool use",
+        timestamp: "2026-10-01T10:00:02.000Z",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu-1",
+              is_error: true,
+              content: "The user doesn't want to proceed with this tool use.",
+            },
+          ],
+        },
+      }),
+      line({
+        type: "user",
+        uuid: "int-tool",
+        parentUuid: "tr-deny-1",
+        rowSource: "harness",
+        timestamp: "2026-10-01T10:00:02.100Z",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] },
+      }),
+    ];
+    const denySnap = parseClaudeSnapshot(denyParallelLines, "claude:deny");
+    expect(denySnap.turnState).toBe("idle");
+    expect(denySnap.lastTurnEnd).toBe("aborted");
+    expect(denySnap.lastTurnEndId).toBe("int-tool");
+    expect(denySnap.items.filter((i) => i.type === "user_message")).toHaveLength(1);
+    const toolItems = denySnap.items.filter((i) => i.type === "tool_call");
+    expect(toolItems).toHaveLength(2);
+    expect(toolItems[0]).toMatchObject({ callId: "tu-1", status: "failed" });
+    expect(toolItems[1]).toMatchObject({ callId: "tu-2", status: "canceled" });
+
+    // A subsequent turn after Deny completes cleanly (no poisoned pendingToolIds!)
+    const afterDenyTurn = [
+      ...denyParallelLines,
+      line({ type: "user", uuid: "u2", parentUuid: "int-tool", timestamp: "2026-10-01T10:00:03.000Z", message: { role: "user", content: "Just say ok" } }),
+      line({
+        type: "assistant",
+        uuid: "a2",
+        parentUuid: "u2",
+        timestamp: "2026-10-01T10:00:04.000Z",
+        message: { id: "m2", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn" },
+      }),
+    ];
+    const recovered = parseClaudeSnapshot(afterDenyTurn, "claude:deny");
+    expect(recovered.turnState).toBe("idle");
+    expect(recovered.lastTurnEnd).toBe("completed");
+    expect(recovered.lastTurnEndId).toBe("a2");
+
+    // 3. Deny with feedback where model continues outputting (NO interrupt marker): stays working on rejected tool_result, completes on assistant end_turn
+    const denyWithFeedback = [
+      denyParallelLines[0]!,
+      line({
+        type: "assistant",
+        uuid: "a-one",
+        parentUuid: "u1",
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: { id: "m-one", role: "assistant", content: [{ type: "tool_use", id: "tu-1", name: "Bash", input: { command: "rm -rf /tmp/a" } }], stop_reason: "tool_use" },
+      }),
+      line({
+        type: "user",
+        uuid: "tr-feedback",
+        parentUuid: "a-one",
+        toolUseResult: "User rejected tool use",
+        timestamp: "2026-10-01T10:00:02.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-1", is_error: true, content: "The user doesn't want to proceed. Use ls instead." }],
+        },
+      }),
+    ];
+    expect(parseClaudeSnapshot(denyWithFeedback, "claude:fb").turnState).toBe("working");
+    const afterFeedbackReply = [
+      ...denyWithFeedback,
+      line({
+        type: "assistant",
+        uuid: "a-fb",
+        parentUuid: "tr-feedback",
+        timestamp: "2026-10-01T10:00:03.000Z",
+        message: { id: "m-fb", role: "assistant", content: [{ type: "text", text: "Understood, skipping deletion." }], stop_reason: "end_turn" },
+      }),
+    ];
+    const fbDone = parseClaudeSnapshot(afterFeedbackReply, "claude:fb");
+    expect(fbDone.turnState).toBe("idle");
+    expect(fbDone.lastTurnEnd).toBe("completed");
+    expect(fbDone.lastTurnEndId).toBe("a-fb");
+
+    // 4. Older Claude Code format (no rowSource / interruptedMessageId, single text block array during active turn)
+    const legacyEscLines = [
+      line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Do work" } }),
+      line({
+        type: "user",
+        uuid: "legacy-int",
+        parentUuid: "u1",
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+      }),
+    ];
+    const legacyEsc = parseClaudeSnapshot(legacyEscLines, "claude:legacy-esc");
+    expect(legacyEsc.turnState).toBe("idle");
+    expect(legacyEsc.lastTurnEnd).toBe("aborted");
+    expect(legacyEsc.lastTurnEndId).toBe("legacy-int");
+    expect(legacyEsc.items.filter((i) => i.type === "user_message")).toHaveLength(1);
+
+    // 5. Real user typing "[Request interrupted by user]" or "[Request interrupted by user for tool use]" MUST NOT be misclassified!
+    const literalTypedEsc = [
+      line({
+        type: "user",
+        uuid: "u-lit-1",
+        parentUuid: null,
+        promptSource: "typed",
+        origin: { kind: "human" },
+        turnOrigin: "human",
+        timestamp: "2026-10-01T10:00:00.000Z",
+        message: { role: "user", content: "[Request interrupted by user]" },
+      }),
+    ];
+    const litSnap1 = parseClaudeSnapshot(literalTypedEsc, "claude:lit");
+    expect(litSnap1.turnState).toBe("working");
+    expect(litSnap1.lastTurnEnd).toBeUndefined();
+    expect(litSnap1.items).toMatchObject([{ type: "user_message", text: "[Request interrupted by user]" }]);
+
+    // Even a minimal string-content prompt without extra metadata (or an array prompt with human markers) MUST open a turn.
+    const minimalTypedDuringActive = [
+      line({ type: "user", uuid: "u0", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Start" } }),
+      line({ type: "user", uuid: "u-lit-str", parentUuid: "u0", timestamp: "2026-10-01T10:00:01.000Z", message: { role: "user", content: "[Request interrupted by user for tool use]" } }),
+    ];
+    const litSnap2 = parseClaudeSnapshot(minimalTypedDuringActive, "claude:lit2");
+    expect(litSnap2.turnState).toBe("working");
+    expect(litSnap2.lastTurnEnd).toBeUndefined();
+    expect(litSnap2.items.filter((i) => i.type === "user_message")).toHaveLength(2);
+
+    const arrayPromptWithHumanOrigin = [
+      line({ type: "user", uuid: "u0", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Start" } }),
+      line({
+        type: "user",
+        uuid: "u-lit-arr",
+        parentUuid: "u0",
+        origin: { kind: "human" },
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+      }),
+    ];
+    const litSnap3 = parseClaudeSnapshot(arrayPromptWithHumanOrigin, "claude:lit3");
+    expect(litSnap3.turnState).toBe("working");
+    expect(litSnap3.items.filter((i) => i.type === "user_message")).toHaveLength(2);
+  });
+
+  it("produces identical snapshots between incremental tail folding and full-file parsing across local commands, bash mode, interrupts, and recovery (#247)", async () => {
+    const projectDir = join(dir, "projects", encodeClaudeCwd("/repo"));
+    const sessionId = "incremental-equivalence-session";
+    const file = join(projectDir, `${sessionId}.jsonl`);
+    await mkdir(projectDir, { recursive: true });
+
+    const sequence = [
+      line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "First" } }),
+      line({ type: "assistant", uuid: "a1", parentUuid: "u1", timestamp: "2026-10-01T10:00:01.000Z", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Done" }], stop_reason: "end_turn" } }),
+      // Local command + bash mode while idle
+      line({ type: "user", uuid: "loc1", parentUuid: "a1", timestamp: "2026-10-01T10:00:02.000Z", message: { role: "user", content: "<command-name>/cost</command-name>\n            <command-message>cost</command-message>\n            <command-args></command-args>" } }),
+      line({ type: "user", uuid: "loc2", parentUuid: "loc1", timestamp: "2026-10-01T10:00:02.100Z", message: { role: "user", content: "<local-command-stdout>$0.00</local-command-stdout>" } }),
+      line({ type: "user", uuid: "b1", parentUuid: "loc2", rowSource: "local", timestamp: "2026-10-01T10:00:02.200Z", message: { role: "user", content: "<bash-input>pwd</bash-input>" } }),
+      line({ type: "user", uuid: "b2", parentUuid: "b1", rowSource: "local", timestamp: "2026-10-01T10:00:02.300Z", message: { role: "user", content: "<bash-stdout>/repo</bash-stdout><bash-stderr></bash-stderr>" } }),
+      // Custom slash command that starts a turn, then tool call + Deny
+      line({ type: "user", uuid: "u2", parentUuid: "b2", origin: { kind: "human" }, timestamp: "2026-10-01T10:00:03.000Z", message: { role: "user", content: "<command-message>hello</command-message>\n<command-name>/hello</command-name>\n<command-args>world</command-args>" } }),
+      line({ type: "assistant", uuid: "a2-tool", parentUuid: "u2", timestamp: "2026-10-01T10:00:03.500Z", message: { id: "m2", role: "assistant", content: [{ type: "tool_use", id: "tu-9", name: "Bash", input: { command: "echo hi" } }], stop_reason: "tool_use" } }),
+      line({ type: "user", uuid: "tr-deny", parentUuid: "a2-tool", toolUseResult: "User rejected tool use", timestamp: "2026-10-01T10:00:04.000Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-9", is_error: true, content: "The user doesn't want to proceed." }] } }),
+      line({ type: "user", uuid: "int-deny", parentUuid: "tr-deny", rowSource: "harness", timestamp: "2026-10-01T10:00:04.100Z", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] } }),
+      // Literal typed interrupt string -> assistant streams -> Esc interrupt -> final normal turn
+      line({ type: "user", uuid: "u3-lit", parentUuid: "int-deny", promptSource: "typed", origin: { kind: "human" }, timestamp: "2026-10-01T10:00:05.000Z", message: { role: "user", content: "[Request interrupted by user]" } }),
+      line({ type: "assistant", uuid: "a3-part", parentUuid: "u3-lit", timestamp: "2026-10-01T10:00:05.500Z", message: { id: "m3", role: "assistant", content: [{ type: "text", text: "Sure..." }], stop_reason: null } }),
+      line({ type: "user", uuid: "int-esc", parentUuid: "a3-part", rowSource: "harness", interruptedMessageId: "m3", timestamp: "2026-10-01T10:00:06.000Z", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }),
+      line({ type: "user", uuid: "u4", parentUuid: "int-esc", timestamp: "2026-10-01T10:00:07.000Z", message: { role: "user", content: "All good now" } }),
+      line({ type: "assistant", uuid: "a4", parentUuid: "u4", timestamp: "2026-10-01T10:00:08.000Z", message: { id: "m4", role: "assistant", content: [{ type: "text", text: "Great!" }], stop_reason: "end_turn" } }),
+    ];
+
+    await writeFile(file, "");
+    const reader = openClaudeTranscript({ path: file, nativeSessionKey: sessionId }, { pollMs: 20 });
+    const namespace = `claude:${sessionId}`;
+    try {
+      const prefix: string[] = [];
+      for (const entryLine of sequence) {
+        prefix.push(entryLine);
+        await appendFile(file, `${entryLine}\n`);
+        const inc = await reader.snapshot();
+        const full = parseClaudeSnapshot(prefix, namespace, inc.updatedAt);
+        expect(inc.turnState).toBe(full.turnState);
+        expect(inc.lastTurnEnd).toBe(full.lastTurnEnd);
+        expect(inc.lastTurnEndId).toBe(full.lastTurnEndId);
+        expect(inc.chainIds).toEqual(full.chainIds);
+        expect(inc.items).toEqual(full.items);
+      }
+    } finally {
+      reader.close();
+    }
+  });
 });

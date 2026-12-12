@@ -208,7 +208,7 @@ export class RexClient implements PaneBackend {
       scope: this.scope,
       transport: this.transport,
       blocks: this.blocks,
-      inspectBlock: (block, inspectOptions) => this.inspector.inspectBlock(block, inspectOptions),
+      inspectBlock: (block, inspectOptions, extra) => this.inspector.inspectBlock(block, inspectOptions, extra),
       inspectBlockForRefresh: (block, inspectOptions) => this.inspector.inspectBlockForRefresh(block, inspectOptions),
       applyBlockEvent: (state, event, evOptions) => this.inspector.applyBlockEvent(state, event, evOptions),
       refreshBlockState: (state, scopes, refOptions) => this.inspector.refreshBlockState(state, scopes, refOptions),
