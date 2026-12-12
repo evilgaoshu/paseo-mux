@@ -56,6 +56,21 @@ export function capSubmittedMessages(submitted: Record<string, string>): Record<
   return out;
 }
 
+/**
+ * Record a native user-message -> Paseo clientMessageId mapping on `binding`, keeping at most
+ * {@link MAX_SUBMITTED_MESSAGES} newest entries in memory (matching persisted cap order).
+ * Returns `true` when the binding changed.
+ */
+export function recordSubmittedMessage(binding: Binding, nativeId: string, clientMessageId: string): boolean {
+  if (binding.submittedMessages[nativeId] === clientMessageId) return false;
+  if (Object.hasOwn(binding.submittedMessages, nativeId)) delete binding.submittedMessages[nativeId];
+  binding.submittedMessages[nativeId] = clientMessageId;
+  if (Object.keys(binding.submittedMessages).length > MAX_SUBMITTED_MESSAGES) {
+    binding.submittedMessages = capSubmittedMessages(binding.submittedMessages);
+  }
+  return true;
+}
+
 export function persistenceOf(binding: Binding): ProviderPersistence {
   return {
     version: PERSISTENCE_VERSION,

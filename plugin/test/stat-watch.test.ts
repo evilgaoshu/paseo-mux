@@ -8,20 +8,34 @@ const WARMUP = 10_000;
 
 class FakeWatcher implements WatchHandle {
   closed = false;
+  eventCount = 0;
   private errorListener?: (error: Error) => void;
+  private closeListener?: () => void;
   constructor(readonly dir: string, readonly listener: (event: string, file: string | Buffer | null) => void) {}
   close(): void {
     this.closed = true;
   }
-  on(_event: "error", listener: (error: Error) => void): this {
-    this.errorListener = listener;
+  on(event: "error", listener: (error: Error) => void): this;
+  on(event: "close", listener: () => void): this;
+  on(event: "error" | "close", listener: ((error: Error) => void) | (() => void)): this {
+    if (event === "error") {
+      this.errorListener = listener as (error: Error) => void;
+    } else if (event === "close") {
+      this.closeListener = listener as () => void;
+    }
     return this;
   }
-  emit(file: string | null): void {
-    if (!this.closed) this.listener("change", file);
+  emit(file: string | Buffer | null, event: "change" | "rename" = "change"): void {
+    if (!this.closed) {
+      this.eventCount++;
+      this.listener(event, file);
+    }
   }
   fail(): void {
     this.errorListener?.(new Error("watch failed"));
+  }
+  emitClose(): void {
+    this.closeListener?.();
   }
 }
 
@@ -212,5 +226,395 @@ describe("StatWatch fallback poll", () => {
     expect(h.poll).not.toHaveBeenCalled();
     h.watchers[0]!.listener("change", "a.jsonl");
     expect(h.notify).not.toHaveBeenCalled();
+  });
+});
+
+function sharedWatchPool(options: { watchThrows?: () => boolean } = {}) {
+  const watchers: FakeWatcher[] = [];
+  const watch = vi.fn((dir: string, listener: (event: string, file: string | Buffer | null) => void) => {
+    if (options.watchThrows?.()) throw new Error("ENOENT");
+    const watcher = new FakeWatcher(dir, listener);
+    watchers.push(watcher);
+    return watcher;
+  });
+  return {
+    watchers,
+    watch,
+    activeWatchers: () => watchers.filter((w) => !w.closed),
+    forDir: (dir: string) => watchers.filter((w) => w.dir === dir),
+    create(
+      path: string,
+      overrides: { notify?: () => void; nextPoll?: () => StatPollResult | undefined | Promise<StatPollResult | undefined> } = {},
+    ) {
+      const notify = vi.fn(overrides.notify);
+      let next: StatPollResult | undefined = { changed: false, missing: false };
+      const poll = vi.fn(async () => {
+        if (overrides.nextPoll) return overrides.nextPoll();
+        const result = next;
+        next = result ? { ...result, changed: false } : result;
+        return result;
+      });
+      const statWatch = new StatWatch({
+        path,
+        fastMs: FAST,
+        idleMs: IDLE,
+        hotMs: HOT,
+        warmupMs: WARMUP,
+        notify,
+        poll,
+        deps: { watch },
+      });
+      return {
+        statWatch,
+        notify,
+        poll,
+        setNext(result: StatPollResult | undefined) {
+          next = result;
+        },
+      };
+    },
+  };
+}
+
+describe("StatWatch shared per-directory watcher", () => {
+  it("shares one fs.watch across N=20 files in the same directory and dispatches named writes in O(N)", () => {
+    const pool = sharedWatchPool();
+    const N = 20;
+    const entries = Array.from({ length: N }, (_, i) => pool.create(`/sessions/session-${i}.jsonl`));
+
+    try {
+      for (const entry of entries) entry.statWatch.start();
+
+      // Single shared OS watcher for all 20 files in /sessions.
+      expect(pool.watch).toHaveBeenCalledTimes(1);
+      expect(pool.activeWatchers()).toHaveLength(1);
+      expect(pool.watchers[0]!.dir).toBe("/sessions");
+
+      const shared = pool.watchers[0]!;
+      // Deliver 20 named writes (one per file): each wakes ONLY its own subscriber.
+      for (let i = 0; i < N; i++) {
+        shared.emit(`session-${i}.jsonl`);
+      }
+
+      expect(shared.eventCount).toBe(N);
+      const totalNotifies = entries.reduce((sum, e) => sum + e.notify.mock.calls.length, 0);
+      expect(totalNotifies).toBe(N);
+      for (const entry of entries) {
+        expect(entry.notify).toHaveBeenCalledTimes(1);
+      }
+
+      // Unrelated files in the same directory wake zero subscribers.
+      shared.emit("unrelated.jsonl");
+      expect(entries.reduce((sum, e) => sum + e.notify.mock.calls.length, 0)).toBe(N);
+
+      // Buffer filenames also route strictly to the matching basename.
+      shared.emit(Buffer.from("session-3.jsonl"));
+      expect(entries[3]!.notify).toHaveBeenCalledTimes(2);
+      expect(entries[4]!.notify).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const entry of entries) entry.statWatch.stop();
+    }
+
+    expect(pool.activeWatchers()).toHaveLength(0);
+    expect(pool.watchers[0]!.closed).toBe(true);
+  });
+
+  it("uses separate watchers for different directories and reference-counts teardown cleanly", () => {
+    const pool = sharedWatchPool();
+    const a1 = pool.create("/dir-a/one.jsonl");
+    const a2 = pool.create("/dir-a/two.jsonl");
+    const aSame = pool.create("/dir-a/one.jsonl");
+    const b1 = pool.create("/dir-b/one.jsonl");
+
+    try {
+      a1.statWatch.start();
+      a2.statWatch.start();
+      aSame.statWatch.start();
+      b1.statWatch.start();
+
+      expect(pool.watch).toHaveBeenCalledTimes(2);
+      expect(pool.forDir("/dir-a")).toHaveLength(1);
+      expect(pool.forDir("/dir-b")).toHaveLength(1);
+
+      // Both subscribers to /dir-a/one.jsonl wake; /dir-a/two.jsonl and /dir-b/one.jsonl do not.
+      pool.forDir("/dir-a")[0]!.emit("one.jsonl");
+      expect(a1.notify).toHaveBeenCalledTimes(1);
+      expect(aSame.notify).toHaveBeenCalledTimes(1);
+      expect(a2.notify).not.toHaveBeenCalled();
+      expect(b1.notify).not.toHaveBeenCalled();
+
+      // Stopping a1 and aSame keeps /dir-a watcher alive while a2 is still active.
+      a1.statWatch.stop();
+      expect(pool.forDir("/dir-a")[0]!.closed).toBe(false);
+      aSame.statWatch.stop();
+      expect(pool.forDir("/dir-a")[0]!.closed).toBe(false);
+
+      // Stopping the last subscriber in /dir-a closes its watcher without affecting /dir-b.
+      a2.statWatch.stop();
+      expect(pool.forDir("/dir-a")[0]!.closed).toBe(true);
+      expect(pool.forDir("/dir-b")[0]!.closed).toBe(false);
+
+      // Re-starting in /dir-a creates a fresh watcher (confirming the old entry was evicted).
+      a1.statWatch.start();
+      expect(pool.forDir("/dir-a")).toHaveLength(2);
+      expect(pool.forDir("/dir-a")[1]!.closed).toBe(false);
+    } finally {
+      a1.statWatch.stop();
+      a2.statWatch.stop();
+      aSame.statWatch.stop();
+      b1.statWatch.stop();
+    }
+
+    expect(pool.activeWatchers()).toHaveLength(0);
+  });
+
+  it("wakes all subscribers in the directory on unnamed or directory-level events", () => {
+    const pool = sharedWatchPool();
+    const a = pool.create("/sessions/a.jsonl");
+    const b = pool.create("/sessions/b.jsonl");
+
+    try {
+      a.statWatch.start();
+      b.statWatch.start();
+      const shared = pool.watchers[0]!;
+
+      shared.emit(null);
+      expect(a.notify).toHaveBeenCalledTimes(1);
+      expect(b.notify).toHaveBeenCalledTimes(1);
+
+      shared.emit("");
+      expect(a.notify).toHaveBeenCalledTimes(2);
+      expect(b.notify).toHaveBeenCalledTimes(2);
+
+      shared.emit(".");
+      expect(a.notify).toHaveBeenCalledTimes(3);
+      expect(b.notify).toHaveBeenCalledTimes(3);
+    } finally {
+      a.statWatch.stop();
+      b.statWatch.stop();
+    }
+  });
+
+  it("recovers all subscribers onto a single shared watcher after error, close, or absent directory", async () => {
+    let missingDir = true;
+    const pool = sharedWatchPool({ watchThrows: () => missingDir });
+    const a = pool.create("/sessions/a.jsonl");
+    const b = pool.create("/sessions/b.jsonl");
+
+    try {
+      a.statWatch.start();
+      b.statWatch.start();
+      expect(pool.watchers).toHaveLength(0);
+      expect(a.statWatch.pollIntervalMs).toBe(FAST);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      // Directory appears: next tick attaches both subscribers to ONE shared watcher and notifies both.
+      missingDir = false;
+      await advance(FAST);
+      expect(pool.watchers).toHaveLength(1);
+      expect(a.notify).toHaveBeenCalledTimes(1);
+      expect(b.notify).toHaveBeenCalledTimes(1);
+
+      // Both warm up and relax to IDLE.
+      await advance(HOT);
+      expect(a.statWatch.pollIntervalMs).toBe(IDLE);
+      expect(b.statWatch.pollIntervalMs).toBe(IDLE);
+
+      // Shared watcher errors: both drop to FAST and recover onto ONE fresh handle on next tick.
+      pool.watchers[0]!.fail();
+      expect(pool.watchers[0]!.closed).toBe(true);
+      expect(a.statWatch.pollIntervalMs).toBe(FAST);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      a.notify.mockClear();
+      b.notify.mockClear();
+      await advance(FAST);
+      expect(pool.watchers).toHaveLength(2);
+      expect(pool.activeWatchers()).toHaveLength(1);
+      expect(a.notify).toHaveBeenCalledTimes(1);
+      expect(b.notify).toHaveBeenCalledTimes(1);
+
+      // Unexpected close event also evicts cleanly and recovers onto ONE fresh handle.
+      await advance(HOT);
+      expect(a.statWatch.pollIntervalMs).toBe(IDLE);
+      expect(b.statWatch.pollIntervalMs).toBe(IDLE);
+
+      pool.watchers[1]!.emitClose();
+      expect(pool.watchers[1]!.closed).toBe(true);
+      expect(a.statWatch.pollIntervalMs).toBe(FAST);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      await advance(FAST);
+      expect(pool.watchers).toHaveLength(3);
+      expect(pool.activeWatchers()).toHaveLength(1);
+    } finally {
+      a.statWatch.stop();
+      b.statWatch.stop();
+    }
+
+    expect(pool.activeWatchers()).toHaveLength(0);
+  });
+
+  it("recreates the shared watcher once when concurrent in-flight polls catch missed events", async () => {
+    const pool = sharedWatchPool();
+    let holdPolls = false;
+    const heldResolvers: Array<() => void> = [];
+    const gate = () =>
+      holdPolls
+        ? new Promise<void>((resolve) => {
+            heldResolvers.push(resolve);
+          })
+        : Promise.resolve();
+
+    let nextA: StatPollResult | undefined = { changed: false, missing: false };
+    let nextB: StatPollResult | undefined = { changed: false, missing: false };
+    const a = pool.create("/sessions/a.jsonl", {
+      nextPoll: async () => {
+        await gate();
+        const result = nextA;
+        nextA = result ? { ...result, changed: false } : result;
+        return result;
+      },
+    });
+    const b = pool.create("/sessions/b.jsonl", {
+      nextPoll: async () => {
+        await gate();
+        const result = nextB;
+        nextB = result ? { ...result, changed: false } : result;
+        return result;
+      },
+    });
+
+    try {
+      a.statWatch.start();
+      b.statWatch.start();
+      await advance(WARMUP);
+      expect(a.statWatch.pollIntervalMs).toBe(IDLE);
+      expect(b.statWatch.pollIntervalMs).toBe(IDLE);
+
+      // Hold both idle polls in flight against watchers[0] so both observe the same stale handle.
+      holdPolls = true;
+      nextA = { changed: true, missing: false };
+      nextB = { changed: true, missing: false };
+      await advance(IDLE, IDLE);
+      expect(heldResolvers).toHaveLength(2);
+      holdPolls = false;
+      for (const release of heldResolvers.splice(0)) release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      // Only ONE replacement handle is created (no thundering-herd recreation).
+      expect(pool.watchers).toHaveLength(2);
+      expect(pool.watchers[0]!.closed).toBe(true);
+      expect(pool.watchers[1]!.closed).toBe(false);
+      expect(a.statWatch.pollIntervalMs).toBe(FAST);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      // Proving the replacement for a.jsonl lets a relax after HOT while b stays FAST until proven.
+      pool.watchers[1]!.emit("a.jsonl");
+      await advance(HOT);
+      expect(a.statWatch.pollIntervalMs).toBe(IDLE);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      // Proving the replacement for b.jsonl lets b relax too.
+      pool.watchers[1]!.emit("b.jsonl");
+      await advance(HOT);
+      expect(b.statWatch.pollIntervalMs).toBe(IDLE);
+    } finally {
+      a.statWatch.stop();
+      b.statWatch.stop();
+    }
+  });
+
+  it("avoids cascading watcher recreations when a sibling catches up after replacement, but still catches new misses", async () => {
+    const pool = sharedWatchPool();
+    const a = pool.create("/sessions/a.jsonl");
+    const b = pool.create("/sessions/b.jsonl");
+
+    try {
+      a.statWatch.start();
+      b.statWatch.start();
+      await advance(WARMUP);
+      expect(a.statWatch.pollIntervalMs).toBe(IDLE);
+      expect(b.statWatch.pollIntervalMs).toBe(IDLE);
+
+      // Both files changed while watchers[0] was stale; a's tick runs first and replaces watchers[0] -> watchers[1].
+      a.setNext({ changed: true, missing: false });
+      b.setNext({ changed: true, missing: false });
+      await advance(IDLE, IDLE);
+      expect(pool.watchers).toHaveLength(2);
+
+      // On b's first catch-up poll under watchers[1], b sees its pre-replacement change without destroying watchers[1].
+      await advance(FAST);
+      expect(pool.watchers).toHaveLength(2);
+      expect(pool.watchers[1]!.closed).toBe(false);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      // A subsequent unannounced change under watchers[1] IS a real miss by watchers[1] and recreates it.
+      b.setNext({ changed: true, missing: false });
+      await advance(FAST);
+      expect(pool.watchers).toHaveLength(3);
+      expect(pool.watchers[1]!.closed).toBe(true);
+      expect(pool.watchers[2]!.closed).toBe(false);
+    } finally {
+      a.statWatch.stop();
+      b.statWatch.stop();
+    }
+  });
+
+  it("evicts all subscribers cleanly if watcher recreation throws and recovers once the directory returns", async () => {
+    let dirMissing = false;
+    const pool = sharedWatchPool({ watchThrows: () => dirMissing });
+    const a = pool.create("/sessions/a.jsonl");
+    const b = pool.create("/sessions/b.jsonl");
+
+    try {
+      a.statWatch.start();
+      b.statWatch.start();
+      await advance(WARMUP);
+      expect(a.statWatch.pollIntervalMs).toBe(IDLE);
+      expect(b.statWatch.pollIntervalMs).toBe(IDLE);
+
+      // Directory disappears just as a's poll triggers watcher recreation.
+      dirMissing = true;
+      a.setNext({ changed: true, missing: false });
+      await advance(IDLE, IDLE);
+      expect(pool.watchers).toHaveLength(1);
+      expect(pool.watchers[0]!.closed).toBe(true);
+      expect(a.statWatch.pollIntervalMs).toBe(FAST);
+      expect(b.statWatch.pollIntervalMs).toBe(FAST);
+
+      // Directory reappears: next tick attaches both to ONE new shared watcher.
+      dirMissing = false;
+      await advance(FAST);
+      expect(pool.watchers).toHaveLength(2);
+      expect(pool.activeWatchers()).toHaveLength(1);
+    } finally {
+      a.statWatch.stop();
+      b.statWatch.stop();
+    }
+  });
+
+  it("handles re-entrant stop inside notify without notifying stopped siblings", () => {
+    const pool = sharedWatchPool();
+    let stopB: (() => void) | undefined;
+    const a = pool.create("/sessions/a.jsonl", {
+      notify: () => stopB?.(),
+    });
+    const b = pool.create("/sessions/b.jsonl");
+    stopB = () => b.statWatch.stop();
+
+    try {
+      a.statWatch.start();
+      b.statWatch.start();
+      pool.watchers[0]!.emit(null);
+      expect(a.notify).toHaveBeenCalledTimes(1);
+      expect(b.notify).not.toHaveBeenCalled();
+      expect(pool.watchers[0]!.closed).toBe(false);
+    } finally {
+      a.statWatch.stop();
+      b.statWatch.stop();
+    }
+
+    expect(pool.watchers[0]!.closed).toBe(true);
   });
 });

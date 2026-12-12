@@ -1,11 +1,45 @@
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPiInputCompanion } from "../harness-extension/pi.js";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { abortPi, configurePi, defaultSocketBases, inspectPiInput, piInputReachable, procEnvironSocketBases, steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
 import { cleanupPi, FakePi, REF, startPi, tempBase, waitFor } from "./pi-fake.js";
+
+const execFileAsync = promisify(execFile);
+const COMPANION_MODULE_URL = pathToFileURL(fileURLToPath(new URL("../harness-extension/pi.ts", import.meta.url))).href;
+
+/**
+ * Create a writable base directory whose `<dir>/pi-input-<pid>/sock` exceeds 300 bytes while keeping every path
+ * component <= 60 bytes (well under NAME_MAX=255 and PATH_MAX=1024). Exceeds both Linux's 108-byte `sun_path` limit
+ * and macOS/BSD's 255-byte `SOCK_MAXADDRLEN` variable-length `sockaddr_un` limit (supported since libuv 1.53 / Node 26).
+ */
+async function tooLongSocketBase(root: string, fill: string): Promise<string> {
+  const dir = path.join(root, ...Array.from({ length: 5 }, (_, i) => `${fill}${i}`.repeat(30)));
+  await fs.mkdir(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * Create a real unlistening Unix domain socket file on disk (like a process that crashed or was SIGKILLed),
+ * by binding in a short-lived child process that exits via `process.exit(0)` without calling `server.close()`.
+ */
+async function createDeadSocket(socketPath: string): Promise<void> {
+  const script = `
+    const fs = require("node:fs");
+    const net = require("node:net");
+    const s = net.createServer();
+    s.listen(process.argv[1], () => {
+      fs.chmodSync(process.argv[1], 0o600);
+      process.exit(0);
+    });
+  `;
+  await execFileAsync(process.execPath, ["-e", script, socketPath]);
+}
 
 afterEach(cleanupPi);
 const pid = process.pid;
@@ -112,19 +146,95 @@ describe("Pi input companion: activation and handshake", () => {
 
   it("finds the socket through a later location when the first one is already taken", async () => {
     const [first, second] = [await tempBase(), await tempBase()];
-    await fs.mkdir(path.join(first, `pi-input-${pid}`), { mode: 0o700 });
+    const existingDir = path.join(first, `pi-input-${pid}`);
+    await fs.mkdir(existingDir, { mode: 0o700 });
+    await fs.writeFile(path.join(existingDir, "keep.txt"), "unrelated");
     const started = await startPi({ socketBases: [first, second] });
     await expect(started.connect()).resolves.toMatchObject({ pid });
     expect((await fs.stat(path.join(second, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
-    // The directory it did not create is left alone.
-    expect((await fs.stat(path.join(first, `pi-input-${pid}`))).isDirectory()).toBe(true);
+    // The non-empty directory it did not create is left alone.
+    expect(await fs.readFile(path.join(existingDir, "keep.txt"), "utf8")).toBe("unrelated");
+  });
+
+  it("recovers a stale empty or dead-socket directory on reused PID without clobbering live sockets or following symlinks", async () => {
+    // 1. Stale empty private directory (e.g. crash after mkdir or after unlink before rmdir) is recovered in place.
+    const emptyBase = await tempBase();
+    await fs.mkdir(path.join(emptyBase, `pi-input-${pid}`), { mode: 0o700 });
+    const recoveredEmpty = await startPi({ socketBases: [emptyBase] });
+    await expect(recoveredEmpty.connect()).resolves.toMatchObject({ pid, paneId: "t1" });
+    expect((await fs.stat(path.join(emptyBase, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
+    expect(recoveredEmpty.pi.notifications).toEqual([]);
+    await cleanupPi();
+
+    // 2. Stale private directory containing an unlistening (dead) socket is recovered in place.
+    const deadBase = await tempBase();
+    const deadDir = path.join(deadBase, `pi-input-${pid}`);
+    await fs.mkdir(deadDir, { mode: 0o700 });
+    const deadSock = path.join(deadDir, "sock");
+    await createDeadSocket(deadSock);
+    expect((await fs.lstat(deadSock)).isSocket()).toBe(true);
+    const recoveredDead = await startPi({ socketBases: [deadBase] });
+    await expect(recoveredDead.connect()).resolves.toMatchObject({ pid, paneId: "t1" });
+    expect((await fs.stat(deadSock)).isSocket()).toBe(true);
+    expect(recoveredDead.pi.notifications).toEqual([]);
+    await cleanupPi();
+
+    // 3. Live socket in the first base is never clobbered; companion falls back to the second base.
+    const [liveBase, fallbackBase] = [await tempBase(), await tempBase()];
+    const liveDir = path.join(liveBase, `pi-input-${pid}`);
+    await fs.mkdir(liveDir, { mode: 0o700 });
+    const liveSock = path.join(liveDir, "sock");
+    const liveServer = net.createServer((conn) => {
+      conn.on("error", () => conn.destroy());
+      conn.once("data", () => conn.end("alive\n"));
+    });
+    await new Promise<void>((resolve) => liveServer.listen(liveSock, resolve));
+    await fs.chmod(liveSock, 0o600);
+    try {
+      const started = await startPi({ socketBases: [liveBase, fallbackBase] });
+      const fallbackDeps = { ...started.deps, socketBases: [fallbackBase] };
+      await waitFor(() => piInputReachable(pid, fallbackDeps));
+      await expect(inspectPiInput(pid, REF, undefined, fallbackDeps)).resolves.toMatchObject({ pid, paneId: "t1" });
+      expect((await fs.stat(path.join(fallbackBase, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
+      expect(await raw(liveSock, "ping\n")).toBe("alive\n");
+    } finally {
+      liveServer.close();
+      await cleanupPi();
+    }
+
+    // 4. Symlinked directory, symlinked sock, and loose-permission (0755) directory are never removed or followed.
+    const victimRoot = await tempBase();
+    const victimDir = path.join(victimRoot, "victim-dir");
+    await fs.mkdir(victimDir, { mode: 0o700 });
+    const victimFile = path.join(victimDir, "precious.txt");
+    await fs.writeFile(victimFile, "do-not-delete");
+
+    const symDirBase = await tempBase();
+    await fs.symlink(victimDir, path.join(symDirBase, `pi-input-${pid}`));
+
+    const symSockBase = await tempBase();
+    const symSockDir = path.join(symSockBase, `pi-input-${pid}`);
+    await fs.mkdir(symSockDir, { mode: 0o700 });
+    await fs.symlink(victimFile, path.join(symSockDir, "sock"));
+
+    const looseBase = await tempBase();
+    await fs.mkdir(path.join(looseBase, `pi-input-${pid}`), { mode: 0o755 });
+    await fs.chmod(path.join(looseBase, `pi-input-${pid}`), 0o755);
+
+    const safeBase = await tempBase();
+    const started = await startPi({ socketBases: [symDirBase, symSockBase, looseBase, safeBase] });
+    await expect(started.connect()).resolves.toMatchObject({ pid, paneId: "t1" });
+    expect((await fs.stat(path.join(safeBase, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
+    expect((await fs.lstat(path.join(symDirBase, `pi-input-${pid}`))).isSymbolicLink()).toBe(true);
+    expect((await fs.lstat(path.join(symSockDir, "sock"))).isSymbolicLink()).toBe(true);
+    expect((await fs.lstat(path.join(looseBase, `pi-input-${pid}`))).isDirectory()).toBe(true);
+    expect(await fs.readFile(victimFile, "utf8")).toBe("do-not-delete");
   });
 
   it("falls back to the next socket base on async server.listen error (e.g. socket path exceeding sun_path limit)", async () => {
     const root = await tempBase();
-    // Create a writable directory whose `<dir>/pi-input-<pid>/sock` exceeds the 108-byte Unix socket limit.
-    const tooLong = path.join(root, "a".repeat(60), "b".repeat(60));
-    await fs.mkdir(tooLong, { recursive: true });
+    const tooLong = await tooLongSocketBase(root, "a");
+    expect(Buffer.byteLength(path.join(tooLong, `pi-input-${pid}`, "sock"))).toBeGreaterThan(260);
     const fallback = await tempBase();
     const started = await startPi({ socketBases: [tooLong, fallback] });
     await expect(started.connect()).resolves.toMatchObject({ pid, paneId: "t1" });
@@ -136,8 +246,8 @@ describe("Pi input companion: activation and handshake", () => {
 
   it("warns once when all candidate socket bases fail asynchronously", async () => {
     const root = await tempBase();
-    const tooLong = path.join(root, "x".repeat(60), "y".repeat(60));
-    await fs.mkdir(tooLong, { recursive: true });
+    const tooLong = await tooLongSocketBase(root, "x");
+    expect(Buffer.byteLength(path.join(tooLong, `pi-input-${pid}`, "sock"))).toBeGreaterThan(260);
     const started = await startPi({ socketBases: [tooLong] });
     await waitFor(() => started.pi.notifications.length > 0);
     expect(started.pi.notifications).toHaveLength(1);
@@ -145,23 +255,41 @@ describe("Pi input companion: activation and handshake", () => {
     await expect(fs.stat(path.join(tooLong, `pi-input-${pid}`))).rejects.toThrow();
   });
 
-  it("prefers $XDG_RUNTIME_DIR before /tmp in both companion and server socketBases", async () => {
-    expect(defaultSocketBases({ XDG_RUNTIME_DIR: "/run/user/1000" })[0]).toBe("/run/user/1000");
-    expect(defaultSocketBases({ XDG_RUNTIME_DIR: "relative/path" })[0]).toBe("/tmp");
-    expect(defaultSocketBases({})[0]).toBe("/tmp");
+  it("prefers $XDG_RUNTIME_DIR, then os.tmpdir(), before /tmp in both companion and server socketBases", async () => {
+    expect(defaultSocketBases({ XDG_RUNTIME_DIR: "/run/user/1000" }, "/var/folders/x/T")).toEqual(["/run/user/1000", "/var/folders/x/T", "/tmp"]);
+    expect(defaultSocketBases({ XDG_RUNTIME_DIR: "relative/path" }, "/var/folders/x/T")).toEqual(["/var/folders/x/T", "/tmp"]);
+    expect(defaultSocketBases({}, "/var/folders/x/T")).toEqual(["/var/folders/x/T", "/tmp"]);
+    expect(defaultSocketBases({}, "/tmp")).toEqual(["/tmp"]);
+    expect(defaultSocketBases({ TMPDIR: "/var/tmp/me/" })).toEqual(["/var/tmp/me", "/tmp"]);
 
+    // 1. $XDG_RUNTIME_DIR wins over TMPDIR and /tmp.
     const xdg = await tempBase();
-    const pi = new FakePi();
-    const env = { HC_TERMINAL_ID: "t9", XDG_RUNTIME_DIR: xdg };
-    createPiInputCompanion({ env, evidenceMs: 120, holdMs: 500, settleMs: 200 })(pi.api);
-    pi.emit("session_start", { reason: "startup" });
+    const tmp = await tempBase();
+    const piXdg = new FakePi();
+    const xdgEnv = { HC_TERMINAL_ID: "t9", XDG_RUNTIME_DIR: xdg, TMPDIR: tmp };
+    createPiInputCompanion({ env: xdgEnv, evidenceMs: 120, holdMs: 500, settleMs: 200 })(piXdg.api);
+    piXdg.emit("session_start", { reason: "startup" });
     try {
-      const deps = { socketBases: defaultSocketBases(env), processIdentity: async (p: number) => `${p}@xdg` };
+      const deps = { socketBases: defaultSocketBases(xdgEnv), processIdentity: async (p: number) => `${p}@xdg` };
       await waitFor(() => piInputReachable(pid, deps));
       expect((await fs.stat(path.join(xdg, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
       await expect(inspectPiInput(pid, REF, undefined, deps)).resolves.toMatchObject({ pid, paneId: "t9" });
     } finally {
-      pi.emit("session_shutdown", { reason: "quit" });
+      piXdg.emit("session_shutdown", { reason: "quit" });
+    }
+
+    // 2. Without $XDG_RUNTIME_DIR, per-user TMPDIR / os.tmpdir() wins over /tmp and aligns with server discovery.
+    const piTmp = new FakePi();
+    const tmpEnv = { HC_TERMINAL_ID: "t10", TMPDIR: tmp };
+    createPiInputCompanion({ env: tmpEnv, evidenceMs: 120, holdMs: 500, settleMs: 200 })(piTmp.api);
+    piTmp.emit("session_start", { reason: "startup" });
+    try {
+      const deps = { socketBases: defaultSocketBases(tmpEnv), processIdentity: async (p: number) => `${p}@tmp` };
+      await waitFor(() => piInputReachable(pid, deps));
+      expect((await fs.stat(path.join(tmp, `pi-input-${pid}`, "sock"))).isSocket()).toBe(true);
+      await expect(inspectPiInput(pid, REF, undefined, deps)).resolves.toMatchObject({ pid, paneId: "t10" });
+    } finally {
+      piTmp.emit("session_shutdown", { reason: "quit" });
     }
   });
 
@@ -189,11 +317,117 @@ describe("Pi input companion: activation and handshake", () => {
   it("derives Pi's socket bases from /proc/<pid>/environ like the companion does", async () => {
     const environ = (vars: string[]) => async () => Buffer.from(`${vars.join("\0")}\0`);
     expect(await procEnvironSocketBases(42, environ(["XDG_RUNTIME_DIR=/run/user/1000", "TMPDIR=/var/tmp/me", "A=b=c"])))
-      .toEqual(["/run/user/1000", "/tmp", "/var/tmp/me"]);
-    expect(await procEnvironSocketBases(42, environ(["XDG_RUNTIME_DIR=relative", "TMP=/scratch"]))).toEqual(["/tmp", "/scratch"]);
+      .toEqual(["/run/user/1000", "/var/tmp/me", "/tmp"]);
+    expect(await procEnvironSocketBases(42, environ(["XDG_RUNTIME_DIR=relative", "TMP=/scratch"]))).toEqual(["/scratch", "/tmp"]);
     expect(await procEnvironSocketBases(42, environ([]))).toEqual(["/tmp"]);
     expect(await procEnvironSocketBases(42, async () => { throw new Error("EACCES"); })).toEqual([]);
     expect(await procEnvironSocketBases(-1, environ(["XDG_RUNTIME_DIR=/run/user/1000"]))).toEqual([]);
+  });
+
+  it("cleans up socket and directory on process exit and SIGTERM without leaking listeners or breaking host signal handlers", async () => {
+    // 1. Shutdown detaches exit/SIGTERM/SIGINT listeners cleanly (no listener leak across sessions).
+    const before = {
+      exit: process.listenerCount("exit"),
+      sigterm: process.listenerCount("SIGTERM"),
+      sigint: process.listenerCount("SIGINT"),
+    };
+    const started = await startPi();
+    await started.connect();
+    expect(process.listenerCount("exit")).toBe(before.exit + 1);
+    expect(process.listenerCount("SIGTERM")).toBe(before.sigterm + 1);
+    expect(process.listenerCount("SIGINT")).toBe(before.sigint + 1);
+
+    // 2. When the host/Pi has its own SIGINT listener, emitting SIGINT must not tear down the companion or re-raise.
+    let hostSigintCalls = 0;
+    const hostSigint = () => { hostSigintCalls++; };
+    process.on("SIGINT", hostSigint);
+    try {
+      process.emit("SIGINT");
+      expect(hostSigintCalls).toBe(1);
+      expect(await piInputReachable(pid, started.deps)).toBe(true);
+    } finally {
+      process.off("SIGINT", hostSigint);
+    }
+
+    await cleanupPi();
+    expect(process.listenerCount("exit")).toBe(before.exit);
+    expect(process.listenerCount("SIGTERM")).toBe(before.sigterm);
+    expect(process.listenerCount("SIGINT")).toBe(before.sigint);
+
+    // 3. Real child process: process.exit(0) without session_shutdown cleans up via the exit handler,
+    //    and SIGTERM without another handler cleans up and terminates with signal SIGTERM (not swallowed).
+    const runChild = async (mode: "exit" | "sigterm" | "sigint") => {
+      const base = await tempBase();
+      const childScript = `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        (async () => {
+          const { createPiInputCompanion } = await import(${JSON.stringify(COMPANION_MODULE_URL)});
+          const handlers = new Map();
+          const ctx = {
+            mode: "tui",
+            ui: { getEditorText: () => "", notify: () => {} },
+            sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => "s1", getLeafId: () => "l1" },
+            modelRegistry: { getAvailable: () => [], find: () => undefined, hasConfiguredAuth: () => true },
+            model: undefined,
+            isIdle: () => true,
+            hasPendingMessages: () => false,
+            abort: () => {},
+          };
+          const api = {
+            on: (e, h) => handlers.set(e, [...(handlers.get(e) ?? []), h]),
+            sendUserMessage: () => {},
+            setModel: async () => true,
+            getThinkingLevel: () => "off",
+            setThinkingLevel: () => {},
+          };
+          createPiInputCompanion({ socketBases: [process.argv[1]], env: { HC_TERMINAL_ID: "t1" } })(api);
+          for (const h of handlers.get("session_start") ?? []) h({ reason: "startup" }, ctx);
+          const sock = path.join(process.argv[1], "pi-input-" + process.pid, "sock");
+          const waitReady = setInterval(() => {
+            if (fs.existsSync(sock)) {
+              clearInterval(waitReady);
+              process.stdout.write("READY:" + process.pid + "\\n");
+              if (process.argv[2] === "exit") process.exit(0);
+            }
+          }, 10);
+          setInterval(() => {}, 1000);
+        })();
+      `;
+      const child = spawn(process.execPath, ["--experimental-strip-types", "-e", childScript, base, mode], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      let childPid = 0;
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        let err = "";
+        child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString(); });
+        child.stdout.on("data", (chunk: Buffer) => {
+          out += chunk.toString();
+          const match = out.match(/READY:(\d+)\n/);
+          if (match) {
+            childPid = Number(match[1]);
+            resolve();
+          }
+        });
+        void exitPromise.then(({ code, signal }) => {
+          if (!childPid) reject(new Error(`child exited before READY (code=${code}, signal=${signal}, err=${err})`));
+        });
+      });
+      const childDir = path.join(base, `pi-input-${childPid}`);
+      if (mode === "sigterm") child.kill("SIGTERM");
+      if (mode === "sigint") child.kill("SIGINT");
+      const outcome = await exitPromise;
+      await expect(fs.stat(childDir)).rejects.toThrow();
+      return outcome;
+    };
+
+    expect(await runChild("exit")).toEqual({ code: 0, signal: null });
+    expect(await runChild("sigterm")).toEqual({ code: null, signal: "SIGTERM" });
+    expect(await runChild("sigint")).toEqual({ code: null, signal: "SIGINT" });
   });
 
   it("rejects insecure and symlinked endpoints", async () => {

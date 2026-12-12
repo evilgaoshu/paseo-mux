@@ -15,7 +15,7 @@ import {
 import { chatTitle } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
-import { persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
+import { capSubmittedMessages, MAX_SUBMITTED_MESSAGES, persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow, type TimelineState } from "./timeline.js";
 import { compactTimelineSnapshot } from "./compact-timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
@@ -531,7 +531,12 @@ export class MuxHarnessSession {
       // Command discovery is best-effort UX and must never block session open.
     }
   }
-  persist(): void { this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence: persistenceOf(this.state.binding) }); }
+  persist(): void {
+    if (Object.keys(this.state.binding.submittedMessages).length > MAX_SUBMITTED_MESSAGES) {
+      this.state.binding.submittedMessages = capSubmittedMessages(this.state.binding.submittedMessages);
+    }
+    this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence: persistenceOf(this.state.binding) });
+  }
 
   /**
    * Create path: launch a new agent, bind to it, then run the normal open flow.

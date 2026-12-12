@@ -8,7 +8,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { createResolver } from "../server/harness/resolve.js";
-import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages } from "../server/binding.js";
+import { bindingOf, parseBinding, persistenceOf, capSubmittedMessages, recordSubmittedMessage, MAX_SUBMITTED_MESSAGES } from "../server/binding.js";
 import { diffTimeline, seedTimeline, emptyTimelineState } from "../server/timeline.js";
 import { discoverSessions } from "../server/discovery.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -83,6 +83,55 @@ describe("neutral core", () => {
     expect(capped["msg-43"]).toBeUndefined();
     expect(capped["msg-44"]).toBe("client-44");
     expect(capped["msg-299"]).toBe("client-299");
+  });
+
+  it("trims in-memory state.binding.submittedMessages via recordSubmittedMessage and session.persist() while preserving order (#154)", () => {
+    const adapter = makeFakeAdapter();
+    const binding = bindingOf(fakeAgent(), adapter);
+
+    for (let i = 0; i < MAX_SUBMITTED_MESSAGES + 40; i++) {
+      expect(recordSubmittedMessage(binding, `msg-${i}`, `client-${i}`)).toBe(true);
+    }
+    expect(Object.keys(binding.submittedMessages)).toHaveLength(MAX_SUBMITTED_MESSAGES);
+    expect(binding.submittedMessages["msg-39"]).toBeUndefined();
+    expect(binding.submittedMessages["msg-40"]).toBe("client-40");
+    expect(binding.submittedMessages[`msg-${MAX_SUBMITTED_MESSAGES + 39}`]).toBe(`client-${MAX_SUBMITTED_MESSAGES + 39}`);
+    expect(Object.keys(binding.submittedMessages)[0]).toBe("msg-40");
+    expect(Object.keys(binding.submittedMessages).at(-1)).toBe(`msg-${MAX_SUBMITTED_MESSAGES + 39}`);
+
+    // Duplicate value is a no-op; updated value refreshes insertion recency.
+    expect(recordSubmittedMessage(binding, "msg-40", "client-40")).toBe(false);
+    expect(recordSubmittedMessage(binding, "msg-40", "client-40-updated")).toBe(true);
+    expect(Object.keys(binding.submittedMessages).at(-1)).toBe("msg-40");
+    expect(binding.submittedMessages["msg-40"]).toBe("client-40-updated");
+
+    // session.persist() also trims any overgrown in-memory binding.submittedMessages.
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("cap-mem", binding, {
+      adapter,
+      listAgents: async () => [],
+      request: mockBackendRequest(async () => ({})),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      for (let i = 0; i < 30; i++) {
+        session.state.binding.submittedMessages[`extra-${i}`] = `extra-client-${i}`;
+      }
+      expect(Object.keys(session.state.binding.submittedMessages)).toHaveLength(MAX_SUBMITTED_MESSAGES + 30);
+      session.persist();
+      expect(Object.keys(session.state.binding.submittedMessages)).toHaveLength(MAX_SUBMITTED_MESSAGES);
+      expect(session.state.binding.submittedMessages["extra-29"]).toBe("extra-client-29");
+      const persisted = events.findLast((event) => event.type === "session.persistence");
+      expect(persisted?.type).toBe("session.persistence");
+      if (persisted?.type === "session.persistence") {
+        expect((persisted.persistence.data as { submittedMessages: Record<string, string> }).submittedMessages).toEqual(
+          session.state.binding.submittedMessages,
+        );
+      }
+    } finally {
+      session.close();
+    }
   });
 
   it("diffTimeline emits only new/changed rows", () => {
