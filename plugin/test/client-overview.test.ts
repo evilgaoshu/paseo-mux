@@ -40,6 +40,8 @@ type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
 
 let stateSlots: unknown[] = [];
 let stateCursor = 0;
+let refSlots: Array<{ current: unknown }> = [];
+let refCursor = 0;
 let effectSlots: EffectEntry[] = [];
 let effectCursor = 0;
 let pendingEffects: number[] = [];
@@ -52,6 +54,8 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
 function resetHooks(): void {
   stateSlots = [];
   stateCursor = 0;
+  refSlots = [];
+  refCursor = 0;
   effectSlots = [];
   effectCursor = 0;
   pendingEffects = [];
@@ -70,6 +74,11 @@ vi.mock("react", async () => {
         stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateSlots[idx] as T) : next;
       };
       return [stateSlots[idx] as T, setState] as const;
+    },
+    useRef: <T,>(init: T) => {
+      const idx = refCursor++;
+      if (!(idx in refSlots)) refSlots[idx] = { current: init };
+      return refSlots[idx] as { current: T };
     },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
@@ -241,6 +250,7 @@ async function renderOverview(
   opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean; compact?: boolean; host?: { id: string; label: string } } = {},
 ) {
   stateCursor = 0;
+  refCursor = 0;
   effectCursor = 0;
   pendingEffects = [];
   mockOverviewState = {

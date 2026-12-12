@@ -29,6 +29,7 @@ import {
   useMarkPaneSeen,
   type OverviewCache,
 } from "./base-hooks.js";
+import { useWindowAttention } from "./window-focus.js";
 
 // The remote-host and open-agent hooks live in their own modules; this file stays the import surface for both.
 export {
@@ -60,31 +61,41 @@ export {
   useOpenAgent,
   useOpenAgentInFlight,
 } from "./remote-open.js";
+export {
+  isWindowFocused,
+  useWindowAttention,
+  WINDOW_ATTENTION_CHECK_MS,
+  WINDOW_IDLE_MS,
+} from "./window-focus.js";
 
 const { usePaseo, useRpc } = pluginClient;
 const { useMutation, useQuery, useQueryClient } = reactQuery;
 
 /**
- * Query options for `useOverview`: pauses polling when backgrounded/hidden, backs off exponentially up to
- * `OVERVIEW_ERROR_REFETCH_MAX_MS` on consecutive foreground errors (resetting to `OVERVIEW_REFETCH_MS` on recovery),
- * caps per-fetch retries with exponential backoff, and keeps a short `staleTime`.
+ * Query options for `useOverview`: disables fetching when backgrounded/hidden (`foreground = false`), pauses periodic
+ * polling when a visible desktop window is blurred or idle (`active = false`, letting the server's 60 s `statePoll`
+ * lease expire cleanly), backs off exponentially up to `OVERVIEW_ERROR_REFETCH_MAX_MS` on consecutive active errors
+ * (resetting to `OVERVIEW_REFETCH_MS` on recovery), caps per-fetch retries with exponential backoff, and keeps a short
+ * `staleTime`.
  */
-export function overviewQueryOptions(foreground: boolean) {
+export function overviewQueryOptions(foreground: boolean, active = foreground) {
   return {
     queryKey: OVERVIEW_QUERY_KEY,
     enabled: foreground,
     retry: OVERVIEW_RETRY_COUNT,
     retryDelay: overviewRetryDelay,
-    refetchInterval: foreground ? overviewRefetchInterval : (false as const),
+    refetchInterval: foreground && active ? overviewRefetchInterval : (false as const),
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };
 }
 
-/** The overview, refetched while in the foreground, plus a manual refresh whose spinner lasts until that fetch lands. */
+/** The overview, refetched while in the foreground and actively attended, plus a manual refresh whose spinner lasts until that fetch lands. */
 export function useOverview() {
   const fetchOverview = useRpc(muxOverviewRpc);
   const foreground = useAppForeground();
+  const attended = useWindowAttention(foreground);
+  const activePolling = foreground && attended;
   const viewed = useViewedAgentIds();
   // A new `select` per change of the viewed set makes TanStack re-run it on the cached data; the same set keeps it memoized.
   const select = useMemo(
@@ -92,18 +103,28 @@ export function useOverview() {
     [viewed],
   );
   const query = useQuery({
-    ...overviewQueryOptions(foreground),
+    ...overviewQueryOptions(foreground, attended),
     queryFn: () => fetchOverview({}),
     select,
   });
   const [manual, setManual] = useState(false);
   const mounted = useRef(true);
   const manualSeq = useRef(0);
+  const prevActivePolling = useRef(activePolling);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   const { refetch } = query;
+  useEffect(() => {
+    const wasActive = prevActivePolling.current;
+    prevActivePolling.current = activePolling;
+    // Refresh immediately when focus/activity or visibility returns after polling was paused.
+    // `cancelRefetch: false` coalesces with any fetch TanStack already started on `enabled: false -> true`.
+    if (!wasActive && activePolling) {
+      void Promise.resolve(refetch({ cancelRefetch: false })).catch(() => undefined);
+    }
+  }, [activePolling, refetch]);
   const refresh = useCallback(() => {
     const seq = ++manualSeq.current;
     setManual(true);

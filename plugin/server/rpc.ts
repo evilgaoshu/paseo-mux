@@ -9,7 +9,7 @@ import { muxPendingSteersRpc, muxPendingSteersSub, type PendingSteersSnapshot } 
 import { createAttachCommands } from "./rpc-attach.js";
 import { createActiveBackendResolver } from "./rpc-backend.js";
 import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
-import { registerDiagnosticsRpc, registerOverviewRpc, registerTargetRpc } from "./rpc-overview.js";
+import { registerDiagnosticsRpc, registerOverviewRpc } from "./rpc-overview.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "./rpc-pane-seen.js";
 import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCloseRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
 import { createStatusProbes } from "./rpc-probes.js";
@@ -73,7 +73,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     probes: createStatusProbes({ deps, resolver, now, home, hostContext, transcripts }),
   };
 
-  registerTargetRpc(server, ctx);
   registerFoldersSuggestRpc(server, ctx);
   registerOverviewRpc(server, ctx);
   registerDiagnosticsRpc(server, ctx);

@@ -226,17 +226,6 @@ export const paseoUsageGuardSchema = z.object({
 });
 export type PaseoUsageGuard = z.infer<typeof paseoUsageGuardSchema>;
 
-export const muxTargetRpc = defineRpc({
-  name: "mux.target",
-  input: z.object({}),
-  output: z.object({
-    piEnabled: z.boolean(),
-    enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
-    backendMode: backendModeSchema.optional(),
-    defaultLaunchBackend: launchBackendSchema.optional(),
-  }),
-});
-
 export const muxOverviewRpc = defineRpc({
   name: "mux.overview",
   input: z.object({

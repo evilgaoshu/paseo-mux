@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxDiagnosticsRpc, muxOverviewRpc, muxTargetRpc, type BackendsHealth, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxOverviewRpc, type BackendsHealth, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
@@ -14,19 +14,6 @@ import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } f
 import type { ManagementContext } from "./rpc-context.js";
 import type { AgentFacts } from "./rpc-probes.js";
 import { errorMessage } from "./rpc-support.js";
-
-export function registerTargetRpc(server: Pick<PluginServerContext, "handle">, { deps, enabledMap }: ManagementContext): void {
-  server.handle(muxTargetRpc, async () => {
-    const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor } = await deps.readSettings();
-    const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
-    return {
-      piEnabled,
-      enabledHarnesses: enabledMap(enabled),
-      ...(backendMode ? { backendMode } : {}),
-      ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}),
-    };
-  });
-}
 
 export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const {

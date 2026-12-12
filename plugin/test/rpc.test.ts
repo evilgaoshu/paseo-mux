@@ -9,7 +9,7 @@ import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
-import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc, muxPaneCreateRpc, muxCompanionRpc, muxTargetRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc, muxPaneCreateRpc, muxCompanionRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { FakeBackend } from "./fake-backend.js";
 
@@ -29,7 +29,10 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
     companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
     ...overrides,
   });
-  return { call: (rpc: { name: string }, input: unknown, paseo: unknown = {}) => handlers.get(rpc.name)!(input, { paseo }) };
+  return {
+    handlers,
+    call: (rpc: { name: string }, input: unknown, paseo: unknown = {}) => handlers.get(rpc.name)!(input, { paseo }),
+  };
 }
 
 const pane = (id: string, tab: string, cwd: string) => ({ pane_id: id, terminal_id: `t-${id}`, workspace_id: "w1", tab_id: tab, focused: false, cwd, agent_status: "idle", revision: 1 });
@@ -57,9 +60,9 @@ const list = (entries: unknown[], pages?: unknown[][]) => {
   return { agents: { list: async () => { const e = all[i++]; return { entries: e.map((agent) => ({ agent })), pageInfo: { hasMore: i < all.length, nextCursor: i < all.length ? `c${i}` : null, prevCursor: null } }; } } };
 };
 
-it("mux.target returns the plugin settings", async () => {
-  const { call } = setup();
-  expect(await call(muxTargetRpc, {})).toEqual({ piEnabled: true, enabledHarnesses: { pi: true } });
+it("does not register the retired mux.target RPC", () => {
+  const { handlers } = setup();
+  expect(handlers.has("mux.target")).toBe(false);
 });
 
 it("overview builds workspaces/tabs/agents with provider, cwd and paseo binding", async () => {
