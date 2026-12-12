@@ -21,10 +21,16 @@ Every agent keeps running in its herdr-core, Rex or tmux pane. Paseo and the ter
 Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any Mux chat's composer (composer pills and active-reading unread suppression require Paseo app `>= 0.20.0`). It refreshes every 10 seconds while in the foreground and active (pausing when backgrounded, unfocused, or idle for 5 minutes on desktop, and refreshing immediately when you return; consecutive fetch errors back off exponentially up to 60 seconds).
 
 - **Header**: refresh, **+ New**, and a one-line backend status (which backends answered, how many are down). Tap the status for details.
-- **Needs you**: when an agent is blocked on a dialog or approval, a call-out names it; **Show** filters to those agents.
+- **Needs you**: when an agent is blocked on a dialog or approval, a call-out names it; **Show** filters to those agents and **Next** jumps to the next blocked pane.
 - **Finished (green dot)**: when a background agent finishes a turn while you are not viewing its pane or chat, a green dot appears on its row and it counts under **Finished**. Opening the pane or its chat clears the dot (stored on the daemon so desktop and phone stay in sync); turns that finish while you are already viewing the chat are not marked unseen. On desktop, viewing requires the Paseo window to be focused (switching apps or locking releases it, and so do 5 minutes without keyboard, pointer or touch input in the focused window; any input takes it back). On the phone there is no idle timeout: an open chat counts as viewed while Paseo is in the foreground and the screen is unlocked.
-- **Search and filters**: search matches names, workspace/tab/pane, program and folder. The chips (All, Needs you, Finished, Working, Idle, Terminals) show counts; empty ones are hidden. **All** is every pane, the ones with no agent included.
-- **Workspaces** come from the backends, in their own order. Each section lists its agents with status glyph and word, where the pane is, and the last activity or cache countdown (in warning colour when it needs attention). When more than one backend is active, the section shows a backend badge.
+- **Search and filters**: search matches names, project, host, backend, workspace/tab/pane, harness, program, folder, and pane id. Status chips (All, Needs you, Finished, Working, Idle, Terminals) show counts; empty ones are hidden. **All** is every pane, the ones with no agent included. When multiple hosts or backends are present, **Host** and **Backend** filter rows also appear.
+- **Grouping and sorting**: by default, panes are grouped by **Project** (`A → Z`), using a meaningful workspace name, else the repository or folder name from the working directory (normalizing `.worktrees/<name>` paths to the parent repo), else the fallback workspace label (fallback groups sort last). Each section lists its panes with status glyph and word, where the pane is, and last activity or cache countdown (in warning colour when it needs attention). Under **Project**, section headers show backend badges (and a host badge when remote or multi-host) plus **+** to start a new agent or terminal; empty workspaces remain visible under **Project** when filtering **All** with no search. Tap the sort button beside the search box to open **Sort & group** (per-host filters, search, and sort persist in memory for the current session):
+  - **Project** (*Workspace or repo folder*) — default `A → Z` (`A → Z` / `Z → A`).
+  - **Host** (*Local machine and remote peers*) — default `Local first (A → Z)` (`Local first (A → Z)` / `Remote first (Z → A)`).
+  - **Agent** (*Harness or terminal*) — default `A → Z` (`A → Z` / `Z → A`; plain **Terminals** always last).
+  - **Backend** (*herdr-core, Rex, tmux*) — default `Default order` (`herdr-core`, `Rex`, `tmux`) or `Reverse order` (unknown **Other** always last).
+  - **Activity** (*Recency of last activity*) — default `Newest first` (`Newest first` / `Oldest first`). Buckets: `Active now` (working agents or activity ≤ 15 min), `Last hour`, `Today`, `Earlier`, and `No recent activity` (always last).
+  - Within each section, rows sort by status urgency (`Blocked` → unseen `Finished` → `Working` → `Idle`/`Done` → `Unknown` → plain terminals), then most recent activity, then name, then backend order (when grouped by **Activity**, rows sort by activity timestamp first).
 - **Harness icon**: each agent row shows Paseo's official icon and the name of the adapter that drives its chat: Claude Code, Codex, Antigravity or Pi. Any other agent shows its program's icon where Paseo has one (opencode, omp), else a robot, with the program name. A chat attached through the generic adapter keeps the robot even if the pane is later detected as Claude Code, because the generic adapter still drives it.
 - **Tap a row** to open the agent's chat. If it has none yet, Mux attaches a chat to the running process (nothing new is started) and loads its earlier conversation.
 - **Panes with no agent** (a shell, an editor, a build) are listed in each group along with the agents; the **Terminals** chip shows only them. On `tmux` and `herdr-core`, tapping one opens it as a Paseo terminal (Rex blocks are GUI-managed and have no interactive CLI attach command — open them in the Rex app). Mux never types into a plain shell.
@@ -35,6 +41,22 @@ Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in an
 Only backend workspaces and panes are listed. Paseo's own workspaces and chats that aren't bound to a pane never appear here.
 
 Folder fields suggest folders the backends and Paseo already know, then subdirectories as you type. A leading `~` is expanded on the daemon host, using the daemon user's home.
+
+### Sidebar and workspace status badges
+
+- **Mux sidebar row**: shows live attention count pills across all Mux workspaces (matching the Mux screen): a warning badge (`!` icon + count) for **Blocked** agents (**Needs you**) and a success badge (`✓` icon + count) for agents with unseen **Finished** turns. Badges are hidden when their count is zero.
+- **Paseo workspace rows**: on Paseo's own sidebar workspace list (when the host supports workspace row badges), Mux shows matching warning (**Blocked**) and success (**Finished**) count badges for **local** Mux panes whose working directory belongs to that Paseo workspace. Matching uses the longest matching workspace directory prefix without crossing a `.worktrees` segment below the workspace root (so a worktree checkout never bleeds into its parent repo's workspace, while a workspace rooted inside `.worktrees/<name>` still matches its own subdirectories). Remote panes are always excluded.
+
+### Keyboard shortcuts
+
+Mux registers actions and default keybindings in Paseo (`Mod` is `Cmd` on macOS and `Ctrl` on Linux/Windows; requires Paseo app `>= 0.20.0`, while older `0.19.x` hosts fall back to command center entries for **Open Mux home** and **Refresh Antigravity quota**):
+
+| Shortcut | Command Center action | Scope | Effect |
+|---|---|---|---|
+| `Mod+Shift+M` | **Open Mux home** | Global | Opens the Mux screen |
+| `Mod+Shift+J` | **Jump to next blocked Mux agent** | Global | Cycles through blocked panes (skipping ones already viewed when starting a cycle); opens a local bound chat directly, or opens the Mux screen focused on the pane |
+| `R` | **Refresh Mux overview** | Mux screen (`mux-overview`) | Refreshes the local overview and in-scope remote hosts |
+| `Mod+Shift+U` | **Refresh Antigravity quota** | Global | Runs an explicit Antigravity (`agy`) quota refresh |
 
 ## Chatting
 
@@ -77,15 +99,19 @@ When `herdr-core` or `Rex` exposes panes running on remote machines (`hc:<machin
 
 ## Settings
 
-**Settings → Plugins → paseo-mux**, or **Mux settings** from the command center.
+**Settings → Plugins → Mux**, or **Mux settings** from the command center.
 
-| Setting | Effect |
-|---|---|
-| **Backend mode** | `Auto` (default) lists every backend that answers. A process seen by two backends is listed once, preferring herdr-core, then Rex, then tmux. `herdr-core only`, `Rex only` and `tmux only` restrict discovery and launch. |
-| **Enable Pi / Claude Code / Codex / Antigravity** | Off: no new import or launch for that agent. Open chats keep working. |
-| **herdr-core socket path** | Empty uses `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`, else `${XDG_STATE_HOME:-~/.local/state}/herdr-core/${HC_SESSION:-default}/${HC_SESSION:-default}.sock` (macOS / unset `XDG_RUNTIME_DIR`). |
-| **Rex binary path** | Empty uses `rex` on the daemon's `PATH`. Rex is only probed with `--autostart=false`. |
-| **Diagnostics** | Copies a redacted report for bug reports. |
+| Setting | Default | Effect |
+|---|---|---|
+| **Backend mode** | `Auto (herdr-core + Rex + tmux)` | Lists every backend that answers. A process seen by two backends is listed once, preferring `herdr-core`, then `Rex`, then `tmux`. `herdr-core only`, `Rex only` and `tmux only` restrict discovery and launch to that backend. |
+| **Default launch backend** | `Auto (herdr-core → Rex → tmux)` | Shown only when **Backend mode** is `Auto`. Picks the default target backend for **+ New** (`Auto`, `herdr-core`, `Rex`, or `tmux`). Under `Auto`, reusing an existing local workspace at the same folder checks `herdr-core` → `Rex` → `tmux`, while creating a new workspace prefers backends with interactive terminal attach (`herdr-core` → `tmux` → `Rex`). Ignored under single-backend modes. |
+| **herdr-core socket path** | Empty (`auto`) | Explicit Unix socket path for `herdr-core` (`hc`). Empty uses `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`, else `${XDG_STATE_HOME:-~/.local/state}/herdr-core/${HC_SESSION:-default}/${HC_SESSION:-default}.sock` (macOS / unset `XDG_RUNTIME_DIR`). Saved via **Apply paths → Save**. |
+| **Rex binary path** | Empty (`auto`) | Explicit path to the Superlogical `rex` CLI (`~` expands to the daemon user's home). Empty searches the daemon's `PATH` first, then standard install locations in order: on macOS `~/Library/Application Support/com.superlogical.rex/RexServer/CLI/rex`, `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`, and `/Applications/Rex.app/Contents/MacOS/rex`; then `~/.local/bin/rex`; on macOS `/opt/homebrew/bin/rex`; then `/usr/local/bin/rex` and `/usr/bin/rex`. Rex is always probed with `--autostart=false` (`REX_AUTOSTART=0`) and never auto-started. Saved via **Apply paths → Save**. |
+| **Agents: Claude Code / Codex / Antigravity (agy) / Pi** | On (each) | Off: no new discovery, import or launch for that agent. Open chats keep working. |
+| **Compact tool & thinking activity** | On | Collapses consecutive thinking, shell, and read steps into one expandable row. File edits keep native diff cards. Applies to newly opened or reloaded chats. |
+| **Native notifications** | On | Notifies when a Mux agent needs approval or finishes a turn while you are not viewing its chat. |
+| **Pi input companion** | — | Shown when **Pi** is enabled. Reports companion state and provides explicit **Install**, **Update**, or **Replace** actions. |
+| **Diagnostics** (**Bug report info → Copy diagnostics**) | — | Copies a redacted report for bug reports. |
 
 The plugin reads the **daemon's** environment, not your shell's: set `HC_SOCKET`, `HC_SESSION` or `PATH` where the daemon starts. It never starts or stops a backend.
 
