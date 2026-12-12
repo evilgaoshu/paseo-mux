@@ -1,5 +1,6 @@
 import { cleanIso, cleanModel, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
+import { extractCodexUserMessageText } from "./to-provider-items.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -50,7 +51,7 @@ export function foldCodexTranscriptLines(previous: TranscriptSummary, lines: Ite
       if (itemType === "message") {
         if (payload.role === "assistant") {
           next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
-        } else if (payload.role === "user") {
+        } else if (payload.role === "user" && extractCodexUserMessageText(payload.content)) {
           next.lastUserAt = laterIso(next.lastUserAt, at);
         }
       } else if (itemType === "function_call" || itemType === "custom_tool_call" || itemType === "local_shell_call" || itemType === "reasoning") {

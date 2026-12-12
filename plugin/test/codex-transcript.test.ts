@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import { EMPTY_SUMMARY } from "../server/activity.js";
 import { foldCodexTranscriptLines } from "../server/harness/codex/activity.js";
 import {
+  extractCodexUserMessageText,
+  stripCodexInjectedContext,
+} from "../server/harness/codex/to-provider-items.js";
+import {
   codexContextWindowForModel,
   createCodexIncrementalParser,
   parseCodexSnapshot,
@@ -540,6 +544,258 @@ describe("codex transcript parsing", () => {
       parser.fold(state, [lines[i]!], i, { path: "/tmp/dedup.jsonl" });
       expect(parser.toSnapshot(state, { path: "/tmp/dedup.jsonl" })).toEqual(
         parseCodexSnapshot(lines.slice(0, i + 1), { namespace: "codex:dedup" }),
+      );
+    }
+  });
+
+  it("filters Codex-injected user context blocks without hiding user text or mentions (#246)", () => {
+    const envBlock = [
+      "<environment_context>",
+      "  <cwd>/tmp/repo</cwd>",
+      "  <shell>zsh</shell>",
+      "  <current_date>2026-12-12</current_date>",
+      "</environment_context>",
+    ].join("\n");
+    const agentsBlock = [
+      "# AGENTS.md instructions for /tmp/repo",
+      "",
+      "<INSTRUCTIONS>",
+      "# Repo Rules",
+      "```xml",
+      "</INSTRUCTIONS>",
+      "```",
+      "Follow strict checks.",
+      "</INSTRUCTIONS>",
+    ].join("\n");
+    const abortedBlock = [
+      "<turn_aborted>",
+      "The user interrupted the previous turn on purpose.",
+      "</turn_aborted>",
+    ].join("\n");
+
+    // 1. Unit tests on shared stripCodexInjectedContext / extractCodexUserMessageText helpers
+    expect(stripCodexInjectedContext(envBlock)).toBe("");
+    expect(stripCodexInjectedContext(`${agentsBlock}\n\n${envBlock}\n   `)).toBe("");
+    expect(stripCodexInjectedContext(abortedBlock)).toBe("");
+
+    // Mixed injected block + user text -> strip ONLY injected block(s)
+    expect(stripCodexInjectedContext(`${envBlock}\n\nFix the login bug`)).toBe("Fix the login bug");
+    expect(stripCodexInjectedContext(`Fix the login bug\n\n${envBlock}`)).toBe("Fix the login bug");
+    expect(stripCodexInjectedContext(`First paragraph\n\n${envBlock}\n\nSecond paragraph`)).toBe(
+      "First paragraph\n\nSecond paragraph",
+    );
+
+    // User text quoting/mentioning tags or writing unrelated XML MUST remain intact
+    expect(stripCodexInjectedContext("Why does <environment_context> leak into chat?")).toBe(
+      "Why does <environment_context> leak into chat?",
+    );
+    expect(stripCodexInjectedContext("Fix `<environment_context>...</environment_context>` leaking")).toBe(
+      "Fix `<environment_context>...</environment_context>` leaking",
+    );
+    expect(stripCodexInjectedContext("> <environment_context>\n>   <cwd>/tmp</cwd>\n> </environment_context>")).toBe(
+      "> <environment_context>\n>   <cwd>/tmp</cwd>\n> </environment_context>",
+    );
+    const fencedQuote = [
+      "Please strip this block:",
+      "```xml",
+      "<environment_context>",
+      "  <cwd>/tmp/repo</cwd>",
+      "</environment_context>",
+      "```",
+    ].join("\n");
+    expect(stripCodexInjectedContext(fencedQuote)).toBe(fencedQuote);
+    expect(stripCodexInjectedContext("<environment_context>\nunclosed user note")).toBe(
+      "<environment_context>\nunclosed user note",
+    );
+    expect(stripCodexInjectedContext("<custom_tag>\n  keep me\n</custom_tag>")).toBe(
+      "<custom_tag>\n  keep me\n</custom_tag>",
+    );
+
+    // Large >32KB AGENTS.md block paired with real user text must not truncate user text
+    const hugeAgentsBlock = `# AGENTS.md instructions for /tmp/repo\n\n<INSTRUCTIONS>\n${"a".repeat(40_000)}\n</INSTRUCTIONS>`;
+    expect(
+      extractCodexUserMessageText([
+        { type: "input_text", text: hugeAgentsBlock },
+        { type: "input_text", text: envBlock },
+        { type: "input_text", text: "Run the unit tests" },
+      ]),
+    ).toBe("Run the unit tests");
+
+    // Injected context + image-only user message preserves "[Image attached]"
+    expect(
+      extractCodexUserMessageText([
+        { type: "input_text", text: envBlock },
+        { type: "input_image", image_url: "data:image/png;base64,abc" },
+      ]),
+    ).toBe("[Image attached]");
+  });
+
+  it("hides Codex-injected user context blocks in timeline, turn state, incremental fold, and activity summary (#246)", () => {
+    const envBlock = [
+      "<environment_context>",
+      "  <cwd>/tmp/repo</cwd>",
+      "  <shell>zsh</shell>",
+      "  <current_date>2026-12-12</current_date>",
+      "</environment_context>",
+    ].join("\n");
+    const agentsBlock = [
+      "# AGENTS.md instructions for /tmp/repo",
+      "",
+      "<INSTRUCTIONS>",
+      "# Repo Rules",
+      "Follow strict checks.",
+      "</INSTRUCTIONS>",
+    ].join("\n");
+    const abortedBlock = [
+      "<turn_aborted>",
+      "The user interrupted the previous turn on purpose.",
+      "</turn_aborted>",
+    ].join("\n");
+
+    // End-to-end timeline, turn-state, incremental parity, and activity checks
+    const lines = [
+      line({
+        timestamp: "2026-12-12T08:00:00.000Z",
+        ordinal: 0,
+        type: "session_meta",
+        payload: { id: "sess-ctx", cwd: "/tmp/repo", timestamp: "2026-12-12T08:00:00.000Z" },
+      }),
+      // Pure injected AGENTS.md + environment_context before any user prompt -> hidden, stays idle, no lastUserAt
+      line({
+        timestamp: "2026-12-12T08:00:00.100Z",
+        ordinal: 1,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "ctx-1",
+          role: "user",
+          content: [
+            { type: "input_text", text: agentsBlock },
+            { type: "input_text", text: envBlock },
+          ],
+        },
+      }),
+      // Pure standalone environment_context -> hidden, stays idle
+      line({
+        timestamp: "2026-12-12T08:00:00.200Z",
+        ordinal: 2,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "ctx-2",
+          role: "user",
+          content: [{ type: "input_text", text: envBlock }],
+        },
+      }),
+      // Turn 1: mixed environment_context + real user text, plus mirrored event_msg:user_message (must dedup!)
+      line({
+        timestamp: "2026-12-12T08:00:01.000Z",
+        ordinal: 3,
+        type: "turn_context",
+        payload: { model: "gpt-5.4" },
+      }),
+      line({
+        timestamp: "2026-12-12T08:00:01.100Z",
+        ordinal: 4,
+        type: "event_msg",
+        payload: { type: "user_message", message: "Why does <environment_context> show up?" },
+      }),
+      line({
+        timestamp: "2026-12-12T08:00:01.200Z",
+        ordinal: 5,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "usr-1",
+          role: "user",
+          content: [
+            { type: "input_text", text: envBlock },
+            { type: "input_text", text: "Why does <environment_context> show up?" },
+          ],
+        },
+      }),
+      // Assistant quoting <environment_context> must NOT be stripped
+      line({
+        timestamp: "2026-12-12T08:00:02.000Z",
+        ordinal: 6,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "asst-1",
+          role: "assistant",
+          phase: "final_answer",
+          status: "completed",
+          content: [{ type: "output_text", text: `Codex injects:\n${envBlock}` }],
+        },
+      }),
+      line({
+        timestamp: "2026-12-12T08:00:02.100Z",
+        ordinal: 7,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t1" },
+      }),
+      // Aborted turn: <turn_aborted> user response_item must be hidden and must not flip turnState to working
+      line({
+        timestamp: "2026-12-12T08:00:03.000Z",
+        ordinal: 8,
+        type: "event_msg",
+        payload: { type: "turn_aborted", turn_id: "t2" },
+      }),
+      line({
+        timestamp: "2026-12-12T08:00:03.100Z",
+        ordinal: 9,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "abort-1",
+          role: "user",
+          content: [{ type: "input_text", text: abortedBlock }],
+        },
+      }),
+    ];
+
+    // Before turn 1 (only session_meta + injected context blocks): idle, zero items, no lastUserAt!
+    const prePromptSnap = parseCodexSnapshot(lines.slice(0, 3), { namespace: "codex:sess-ctx" });
+    expect(prePromptSnap.turnState).toBe("idle");
+    expect(prePromptSnap.items).toEqual([]);
+    expect(foldCodexTranscriptLines(EMPTY_SUMMARY, lines.slice(0, 3))).toEqual({
+      sessionStartedAt: "2026-12-12T08:00:00.000Z",
+      lastUserAt: null,
+      lastAssistantAt: null,
+      model: null,
+    });
+
+    // Full rollout: only the single real user prompt and assistant message appear; <turn_aborted> does not mark working or lastUserAt.
+    const fullSnap = parseCodexSnapshot(lines, { namespace: "codex:sess-ctx" });
+    expect(fullSnap.turnState).toBe("idle");
+    expect(fullSnap.lastTurnEnd).toBe("aborted");
+    expect(fullSnap.items).toEqual([
+      {
+        type: "user_message",
+        id: 'codex:sess-ctx:[5,"user","usr-1"]',
+        messageId: "usr-1",
+        text: "Why does <environment_context> show up?",
+      },
+      {
+        type: "assistant_message",
+        id: 'codex:sess-ctx:[6,"assistant","asst-1"]',
+        text: `Codex injects:\n${envBlock}`,
+      },
+    ]);
+    expect(foldCodexTranscriptLines(EMPTY_SUMMARY, lines)).toEqual({
+      sessionStartedAt: "2026-12-12T08:00:00.000Z",
+      lastUserAt: "2026-12-12T08:00:01.200Z",
+      lastAssistantAt: "2026-12-12T08:00:02.100Z",
+      model: "gpt-5.4",
+    });
+
+    // Verify incremental line-by-line parity (both foldCodexTimeline and mapCodexRecordsToProviderItems paths).
+    const parser = createCodexIncrementalParser({ namespace: "codex:sess-ctx" });
+    const state = parser.createState({ path: "/tmp/ctx.jsonl" });
+    for (let i = 0; i < lines.length; i++) {
+      parser.fold(state, [lines[i]!], i, { path: "/tmp/ctx.jsonl" });
+      expect(parser.toSnapshot(state, { path: "/tmp/ctx.jsonl" })).toEqual(
+        parseCodexSnapshot(lines.slice(0, i + 1), { namespace: "codex:sess-ctx" }),
       );
     }
   });
