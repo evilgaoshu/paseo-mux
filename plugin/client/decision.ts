@@ -12,45 +12,45 @@ const LONG_OPTION_CHARS = 80;
 
 export interface DecisionPresentation {
   readonly tone: StatusTone;
-  readonly glyph: string;
+  readonly icon: string;
 }
 
 export interface DecisionColors {
   readonly border: string;
-  readonly glyph: string;
+  readonly icon: string;
   readonly text: string;
 }
 
-/** Semantic tone and monochrome glyph for each decision outcome; never colour alone. */
+/** Semantic tone and Lucide icon name for each decision outcome; never colour alone. */
 export function decisionPresentation(outcome: DecisionRowData["outcome"]): DecisionPresentation {
   switch (outcome) {
     case "approved":
     case "answered":
-      return { tone: "success", glyph: "✓" };
+      return { tone: "success", icon: "CircleCheck" };
     case "denied":
     case "cancelled":
-      return { tone: "danger", glyph: "✕" };
+      return { tone: "danger", icon: "CircleX" };
     case "timed_out":
     case "withdrawn":
-      return { tone: "warning", glyph: "!" };
+      return { tone: "warning", icon: "CircleAlert" };
     case "chat":
-      return { tone: "muted", glyph: "↩\uFE0E" };
+      return { tone: "muted", icon: "CornerDownLeft" };
   }
 }
 
-/** Resolves WCAG-calibrated border, glyph, and summary colors from the derived theme palette. */
+/** Resolves WCAG-calibrated border, icon, and summary colors from the derived theme palette. */
 export function decisionColors(colors: ThemeColors, palette: DerivedPalette, tone: StatusTone): DecisionColors {
   switch (tone) {
     case "success":
-      return { border: palette.statusSuccess, glyph: palette.statusSuccess, text: palette.statusSuccess };
+      return { border: palette.statusSuccess, icon: palette.statusSuccess, text: palette.statusSuccess };
     case "danger":
-      return { border: palette.statusDanger, glyph: palette.statusDanger, text: palette.statusDanger };
+      return { border: palette.statusDanger, icon: palette.statusDanger, text: palette.statusDanger };
     case "warning":
-      return { border: palette.statusWarning, glyph: palette.statusWarning, text: palette.statusWarning };
+      return { border: palette.statusWarning, icon: palette.statusWarning, text: palette.statusWarning };
     case "accent":
-      return { border: palette.readableAccent, glyph: palette.readableAccent, text: palette.readableAccent };
+      return { border: palette.readableAccent, icon: palette.readableAccent, text: palette.readableAccent };
     case "muted":
-      return { border: colors.border, glyph: colors.foregroundMuted, text: colors.foreground };
+      return { border: colors.border, icon: colors.foregroundMuted, text: colors.foreground };
   }
 }
 

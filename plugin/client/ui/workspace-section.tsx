@@ -213,7 +213,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
     <View style={styles.section}>
       <View style={styles.sectionHeader}>
         {headerTitle}
-        {showNew ? <IconButton glyph="+" label={`New in ${title}`} onPress={handleNew} styles={styles} /> : null}
+        {showNew ? <IconButton icon="Plus" label={`New in ${title}`} onPress={handleNew} styles={styles} /> : null}
       </View>
       <View style={styles.card}>
         {items.length === 0 && hiddenTerminals === 0 ? (

@@ -4,8 +4,8 @@ import type { PluginSvgIcon } from "@getpaseo/plugin";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
-import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusGlyph, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
-import type { OverviewGroupBy } from "../view.js";
+import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
+import type { OverviewGroupBy, SortDirection } from "../view.js";
 import { toneColor, type Styles, type Theme } from "./styles.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
@@ -65,10 +65,11 @@ export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPre
   );
 }
 
-/** A circular, glyph-only ghost button with a spoken label. Glyphs render consistently across clients. */
-export function IconButton({ glyph, label, onPress, styles, disabled }: {
-  glyph: string; label: string; onPress(): void; styles: Styles; disabled?: boolean;
+/** A circular, icon-only ghost button with a spoken label. */
+export function IconButton({ icon, label, onPress, styles, color, size = 16, disabled }: {
+  icon: string; label: string; onPress(): void; styles: Styles; color?: string; size?: number; disabled?: boolean;
 }) {
+  const iconColor = color ?? styles.iconText?.color;
   return (
     <Pressable
       accessibilityRole="button"
@@ -79,7 +80,9 @@ export function IconButton({ glyph, label, onPress, styles, disabled }: {
       hitSlop={6}
       style={({ pressed }) => [styles.iconButton, pressed && !disabled && styles.iconButtonPressed, disabled && styles.disabled]}
     >
-      <Text style={styles.iconText}>{glyph}</Text>
+      <View accessibilityElementsHidden importantForAccessibility="no">
+        <Icon name={icon} size={size} color={iconColor} />
+      </View>
     </Pressable>
   );
 }
@@ -182,16 +185,22 @@ export function Banner({ tone, title, children, action, styles, theme }: {
   );
 }
 
-/** Status is never colour alone: a glyph here, and the word in the row's text and spoken label. */
+const STATUS_GLYPH_ICONS: Record<PaneAgentStatus, string> = {
+  working: "Play",
+  blocked: "CircleAlert",
+  done: "CircleCheck",
+  idle: "Circle",
+  unknown: "CircleHelp",
+};
+
+/** Status is never colour alone: a Lucide icon here, and the word in the row's text and spoken label. */
 export function StatusGlyph({ status, plain, styles, theme }: { status: PaneAgentStatus; plain: boolean; styles: Styles; theme: Theme }) {
-  const style = useMemo(
-    () => [styles.glyph, { color: plain ? theme.colors.foregroundMuted : toneColor(theme, statusTone(status)) }],
-    [styles, theme, plain, status],
-  );
+  const color = plain ? theme.colors.foregroundMuted : toneColor(theme, statusTone(status));
+  const name = plain ? "Terminal" : STATUS_GLYPH_ICONS[status];
   return (
-    <Text style={style} accessibilityElementsHidden importantForAccessibility="no">
-      {plain ? "$" : statusGlyph(status)}
-    </Text>
+    <View style={styles.glyph} accessibilityElementsHidden importantForAccessibility="no">
+      <Icon name={name} size={14} color={color} />
+    </View>
   );
 }
 
@@ -232,6 +241,11 @@ export function GroupByIcon({ groupBy, color, size = 14 }: { groupBy: OverviewGr
 /** Lucide icon for the compact sort/group trigger next to the search box. */
 export function SortIcon({ color, size = 14 }: { color: string; size?: number }) {
   return <Icon name="ArrowUpDown" size={size} color={color} />;
+}
+
+/** Lucide directional arrow for the overview sort trigger (`ArrowUp` for asc, `ArrowDown` for desc). */
+export function SortDirectionIcon({ dir, color, size = 12 }: { dir: SortDirection; color: string; size?: number }) {
+  return <Icon name={dir === "asc" ? "ArrowUp" : "ArrowDown"} size={size} color={color} />;
 }
 
 export function HostBadge({ host, remote, styles, theme }: { host: string; remote: boolean; styles: Styles; theme: Theme }) {

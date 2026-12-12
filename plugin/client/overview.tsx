@@ -33,7 +33,7 @@ import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
-import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
@@ -213,7 +213,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
             <Badge label={status.text} tone={status.tone} dot styles={styles} />
           </Pressable>
         </View>
-        <IconButton glyph={refreshing ? "…" : "↻"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
+        <IconButton icon={refreshing ? "LoaderCircle" : "RefreshCw"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
         {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
       </View>
 
@@ -305,7 +305,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
                 style={styles.search}
               />
               {search.length > 0 ? (
-                <IconButton glyph="×" label="Clear search" onPress={clearSearch} styles={styles} />
+                <IconButton icon="X" label="Clear search" onPress={clearSearch} styles={styles} />
               ) : null}
             </View>
             <Pressable
@@ -317,9 +317,9 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
             >
               <SortIcon color={theme.colors.foregroundMuted} size={14} />
               <Text style={styles.sortTriggerText} numberOfLines={1}>{activeSortOption.label}</Text>
-              <Text style={styles.sortTriggerDir} accessibilityElementsHidden importantForAccessibility="no">
-                {sort.dir === "asc" ? "↑" : "↓"}
-              </Text>
+              <View style={styles.sortTriggerDir} accessibilityElementsHidden importantForAccessibility="no">
+                <SortDirectionIcon dir={sort.dir} color={theme.colors.foregroundMuted} size={12} />
+              </View>
             </Pressable>
           </View>
           <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Status">

@@ -125,6 +125,7 @@ const HostBadge = () => null;
 const HostIcon = () => null;
 const IconButton = () => null;
 const RowButton = () => null;
+const SortDirectionIcon = () => null;
 const SortIcon = () => null;
 const StatusIcon = () => null;
 const PaneRow = () => null;
@@ -135,7 +136,7 @@ const NewSheet = () => null;
 const BackendsSheet = () => null;
 const SortSheet = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SortIcon, StatusIcon }));
+vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SortDirectionIcon, SortIcon, StatusIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
@@ -570,7 +571,7 @@ describe("MuxOverviewScreen banners", () => {
     expect(populatedInput!.props?.value).toBe("pi");
     const clearButtons = collectElements(populatedTree, (el) => el.type === IconButton && el.props?.label === "Clear search");
     expect(clearButtons).toHaveLength(1);
-    expect(clearButtons[0]!.props?.glyph).toBe("×");
+    expect(clearButtons[0]!.props?.icon).toBe("X");
 
     (clearButtons[0]!.props!.onPress as () => void)();
     const clearedTree = await renderOverview(overviewData, undefined, { compact: true });
@@ -1176,8 +1177,22 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(toolbar.type).toBe("View");
     const backendsBtn = collectElements(toolbar, (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"));
     expect(backendsBtn).toHaveLength(1);
-    expect(collectElements(toolbar, (el) => el.type === IconButton && el.props?.label === "Refresh")).toHaveLength(1);
+    const refreshBtn = collectElements(toolbar, (el) => el.type === IconButton && el.props?.label === "Refresh");
+    expect(refreshBtn).toHaveLength(1);
+    expect(refreshBtn[0]!.props?.icon).toBe("RefreshCw");
     expect(collectElements(toolbar, (el) => el.type === Button && el.props?.label === "+ New" && el.props?.kind === "primary")).toHaveLength(1);
+
+    // Refreshing state switches Refresh icon to LoaderCircle while preserving the spoken label.
+    const refreshingTree = await renderOverview(data, undefined, { refreshing: true });
+    const refreshingBtn = collectElements(refreshingTree, (el) => el.type === IconButton && el.props?.label === "Refreshing");
+    expect(refreshingBtn).toHaveLength(1);
+    expect(refreshingBtn[0]!.props?.icon).toBe("LoaderCircle");
+
+    // Sort trigger uses Lucide SortDirectionIcon instead of raw ↑ / ↓ text.
+    const sortDirIcons = collectElements(header, (el) => el.type === SortDirectionIcon);
+    expect(sortDirIcons).toHaveLength(1);
+    expect(sortDirIcons[0]!.props?.dir).toBe("asc");
+    expect(collectElements(header, (el) => el.type === "Text" && (textContent(el) === "↑" || textContent(el) === "↓"))).toEqual([]);
 
     // Tapping the Backends status pill still opens BackendsSheet.
     (backendsBtn[0]!.props!.onPress as () => void)();
@@ -1514,7 +1529,7 @@ describe("MuxOverviewScreen virtualized list", () => {
 
     // Project: shows "+", hides row project tag, shows row host & backend because merged section is mixed.
     const project = renderGroup("project");
-    const plusBtn = collectElements(project.tree, (el) => el.type === IconButton && el.props?.glyph === "+");
+    const plusBtn = collectElements(project.tree, (el) => el.type === IconButton && el.props?.icon === "Plus");
     expect(plusBtn).toHaveLength(1);
     (plusBtn[0]!.props!.onPress as () => void)();
     expect(project.onNew).toHaveBeenCalledWith(null);
@@ -1524,25 +1539,25 @@ describe("MuxOverviewScreen virtualized list", () => {
     // Host: HostBadge header, no "+", row shows project & backend but hides host.
     const host = renderGroup("host");
     expect(collectElements(host.tree, (el) => el.type === HostBadge)).toHaveLength(1);
-    expect(collectElements(host.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(host.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(host.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: false, showRowBackend: true, hideRowHarness: false });
 
     // Agent: AgentGroupBadge header, no "+", row hides harness text and shows project/host/backend.
     const agentGroup = renderGroup("agent");
     expect(collectElements(agentGroup.tree, (el) => el.type === AgentGroupBadge)).toHaveLength(1);
-    expect(collectElements(agentGroup.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(agentGroup.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(agentGroup.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: true });
 
     // Backend: Badge header with BackendIcon, no "+", row hides backend and shows project/host.
     const backend = renderGroup("backend");
     expect(collectElements(backend.tree, (el) => el.type === Badge && el.props?.label === "herdr-core")).toHaveLength(1);
-    expect(collectElements(backend.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(backend.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(backend.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: false, hideRowHarness: false });
 
     // Activity: GroupByIcon("activity") header, no "+", row shows project/host/backend.
     const activity = renderGroup("activity");
     expect(collectElements(activity.tree, (el) => el.type === GroupByIcon && el.props?.groupBy === "activity")).toHaveLength(1);
-    expect(collectElements(activity.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(activity.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(activity.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: false });
   });
 });
