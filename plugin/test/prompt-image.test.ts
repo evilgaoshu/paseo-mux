@@ -774,3 +774,407 @@ describe("native two-step bracketed-paste image delivery", () => {
     }
   });
 });
+
+describe("structured ProviderContent attachments in prompts", () => {
+  async function makeActiveSession(agentOverrides: Partial<AgentInfo> = {}) {
+    const transcript = new FakeTranscript();
+    const base = makeFakeAdapter(transcript);
+    const submitted: string[] = [];
+    const submitPrompt = vi.fn(async (_target: unknown, text: string) => {
+      submitted.push(text);
+      return { type: "accepted" as const };
+    });
+    const adapter = { ...base, submitPrompt };
+    const agent = fakeAgent(agentOverrides);
+    const binding = bindingOf(agent, adapter);
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession(`s-struct-${agent.terminal_id}`, binding, {
+      adapter,
+      listAgents: async () => [agent],
+      capabilities: () => ({
+        closePane: false,
+        processIdentity: { local: true, remote: true },
+        guardedWrite: "best-effort" as const,
+      }),
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.process_identity") {
+          return {
+            type: "pane_process_identity",
+            supported: true,
+            remote: agent.terminal_id.includes("/"),
+            host: agent.terminal_id.includes("/") ? "prod-box" : null,
+            pid: 100,
+            instanceId: "inst-1",
+            tty: "/dev/pts/1",
+          };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    await session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
+    events.length = 0;
+    return { session, events, submitted, submitPrompt };
+  }
+
+  it("delivers text + github_pr in arrival order", async () => {
+    const { session, events, submitted } = await makeActiveSession();
+    try {
+      await session.prompt({
+        clientMessageId: "order-1",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "text", text: "Please review this PR:" },
+            {
+              type: "github_pr",
+              mimeType: "application/github-pr",
+              number: 42,
+              title: "Add attachment support",
+              url: "https://github.com/evilgaoshu/paseo-mux/pull/42",
+              baseRefName: "main",
+              headRefName: "feat/att",
+              body: "Summary of changes",
+            },
+          ],
+        },
+      });
+      expect(submitted).toEqual([
+        [
+          "Please review this PR:",
+          "GitHub PR #42: Add attachment support",
+          "https://github.com/evilgaoshu/paseo-mux/pull/42",
+          "Base: main",
+          "Head: feat/att",
+          "",
+          "Summary of changes",
+        ].join("\n"),
+      ]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "session.prompt_result",
+          clientMessageId: "order-1",
+          result: expect.objectContaining({ type: "turn" }),
+        }),
+      );
+    } finally {
+      session.close();
+    }
+
+    const second = await makeActiveSession();
+    try {
+      await second.session.prompt({
+        clientMessageId: "order-2",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            {
+              type: "github_pr",
+              mimeType: "application/github-pr",
+              number: 42,
+              title: "Add attachment support",
+              url: "https://github.com/evilgaoshu/paseo-mux/pull/42",
+            },
+            { type: "text", text: "Focus on error handling." },
+          ],
+        },
+      });
+      expect(second.submitted).toEqual([
+        [
+          "GitHub PR #42: Add attachment support",
+          "https://github.com/evilgaoshu/paseo-mux/pull/42",
+          "Focus on error handling.",
+        ].join("\n"),
+      ]);
+    } finally {
+      second.session.close();
+    }
+  });
+
+  it("delivers review, forge_change_request, forge_issue, github_issue, and text attachments", async () => {
+    const reviewCase = await makeActiveSession();
+    try {
+      await reviewCase.session.prompt({
+        clientMessageId: "review-1",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            {
+              type: "review",
+              mimeType: "application/paseo-review",
+              cwd: "/work",
+              mode: "uncommitted",
+              comments: [
+                {
+                  filePath: "src/app.ts",
+                  side: "new",
+                  lineNumber: 10,
+                  body: "Handle null case",
+                  context: {
+                    hunkHeader: "@@ -9,2 +9,3 @@",
+                    targetLine: { oldLineNumber: null, newLineNumber: 10, type: "add", content: "return x.id;" },
+                    lines: [
+                      { oldLineNumber: 9, newLineNumber: 9, type: "context", content: "function getId(x) {" },
+                      { oldLineNumber: null, newLineNumber: 10, type: "add", content: "return x.id;" },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(reviewCase.submitted).toEqual([
+        [
+          "Paseo review attachment (uncommitted)",
+          "CWD: /work",
+          "",
+          "Comment 1: src/app.ts:new:10",
+          "Handle null case",
+          "@@ -9,2 +9,3 @@",
+          "   9  9  function getId(x) {",
+          ">  - 10 +return x.id;",
+        ].join("\n"),
+      ]);
+    } finally {
+      reviewCase.session.close();
+    }
+
+    const multiCase = await makeActiveSession();
+    try {
+      await multiCase.session.prompt({
+        clientMessageId: "multi-1",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            {
+              type: "text",
+              mimeType: "text/plain",
+              contextKind: "chat_history",
+              title: "Previous session",
+              text: "Earlier context",
+            },
+            {
+              type: "forge_change_request",
+              mimeType: "application/paseo-forge-change-request",
+              forge: "gitlab",
+              number: 9,
+              title: "Fix pipeline",
+              url: "https://gitlab.example/g/p/-/merge_requests/9",
+              projectPath: "g/p",
+            },
+            {
+              type: "forge_issue",
+              mimeType: "application/paseo-forge-issue",
+              forge: "codeberg",
+              number: 12,
+              title: "Dark theme bug",
+              url: "https://codeberg.org/o/r/issues/12",
+            },
+            {
+              type: "github_issue",
+              mimeType: "application/github-issue",
+              number: 194,
+              title: "Attachment parity",
+              url: "https://github.com/evilgaoshu/paseo-mux/issues/194",
+            },
+            {
+              type: "text",
+              mimeType: "text/plain",
+              title: "Linear ticket",
+              text: "LIN-42: tighten validation",
+              externalResource: {
+                provider: "linear",
+                providerLabel: "Linear",
+                resourceType: "issue",
+                id: "lin-42",
+                identifier: "LIN-42",
+                title: "Tighten validation",
+                url: "https://linear.app/acme/issue/LIN-42",
+              },
+            },
+          ],
+        },
+      });
+      expect(multiCase.submitted).toEqual([
+        [
+          "Earlier context",
+          "GitLab MR !9: Fix pipeline",
+          "https://gitlab.example/g/p/-/merge_requests/9",
+          "Project: g/p",
+          "Codeberg Issue #12: Dark theme bug",
+          "https://codeberg.org/o/r/issues/12",
+          "GitHub Issue #194: Attachment parity",
+          "https://github.com/evilgaoshu/paseo-mux/issues/194",
+          "LIN-42: tighten validation",
+        ].join("\n"),
+      ]);
+    } finally {
+      multiCase.session.close();
+    }
+  });
+
+  it("sanitizes ESC and FF in attachment bodies without relaxing control-char rejection for plain user text", async () => {
+    const cleanCase = await makeActiveSession();
+    try {
+      await cleanCase.session.prompt({
+        clientMessageId: "ctrl-att",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "text", text: "Check this diff" },
+            {
+              type: "github_pr",
+              mimeType: "application/github-pr",
+              number: 7,
+              title: "Logs with \x1b[31mANSI\x1b[0m",
+              url: "https://github.com/org/repo/pull/7",
+              body: "Before\x0cAfter\r\nBare esc:\x1bend",
+            },
+            {
+              type: "text",
+              mimeType: "text/plain",
+              title: "Attached log",
+              text: "Output \x1b[32mok\x1b[0m\x0cdone",
+            },
+          ],
+        },
+      });
+      expect(cleanCase.submitted).toEqual([
+        [
+          "Check this diff",
+          "GitHub PR #7: Logs with ANSI",
+          "https://github.com/org/repo/pull/7",
+          "",
+          "Before\uFFFDAfter",
+          "Bare esc:\uFFFDend",
+          "Output ok\uFFFDdone",
+        ].join("\n"),
+      ]);
+    } finally {
+      cleanCase.session.close();
+    }
+
+    const userCtrlCase = await makeActiveSession();
+    try {
+      await userCtrlCase.session.prompt({
+        clientMessageId: "ctrl-user",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "user typed \x1b[31mred\x1b[0m" }],
+        },
+      });
+      expect(userCtrlCase.submitPrompt).not.toHaveBeenCalled();
+      expect(userCtrlCase.events).toContainEqual(
+        expect.objectContaining({
+          type: "session.prompt_result",
+          clientMessageId: "ctrl-user",
+          result: {
+            type: "failed",
+            error: { message: expect.stringMatching(/control character/i), code: "not_written" },
+          },
+        }),
+      );
+    } finally {
+      userCtrlCase.session.close();
+    }
+  });
+
+  it("allows forge and review attachments on remote panes since they render as plain text", async () => {
+    const stateDir = await makeTempDir("paseo-remote-struct-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    for (const remoteId of ["hc:prod-box/t9", "rex:yue@100.112.26.64/block:b-1"]) {
+      const { session, events, submitted } = await makeActiveSession({ terminal_id: remoteId, pane_id: remoteId });
+      try {
+        await session.prompt({
+          clientMessageId: `remote-forge-${remoteId}`,
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [
+              {
+                type: "forge_change_request",
+                mimeType: "application/paseo-forge-change-request",
+                forge: "github",
+                number: 101,
+                title: "Remote PR",
+                url: "https://github.com/org/repo/pull/101",
+              },
+              {
+                type: "review",
+                mimeType: "application/paseo-review",
+                cwd: "/srv/app",
+                mode: "all",
+                comments: [],
+              },
+            ],
+          },
+        });
+        expect(submitted).toEqual([
+          [
+            "GitHub PR #101: Remote PR",
+            "https://github.com/org/repo/pull/101",
+            "Paseo review attachment (all)",
+            "CWD: /srv/app",
+          ].join("\n"),
+        ]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "session.prompt_result",
+            clientMessageId: `remote-forge-${remoteId}`,
+            result: expect.objectContaining({ type: "turn" }),
+          }),
+        );
+        await expect(fs.readdir(path.join(stateDir, "paseo-mux", "attachments"))).rejects.toThrow();
+      } finally {
+        session.close();
+      }
+    }
+  });
+
+  it("still rejects truly unknown content part types with not_written", async () => {
+    const { session, events, submitPrompt } = await makeActiveSession();
+    try {
+      await session.prompt({
+        clientMessageId: "unknown-part",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [{ type: "audio", data: "AA==", mimeType: "audio/wav" } as unknown as { type: "text"; text: string }],
+        },
+      });
+      expect(submitPrompt).not.toHaveBeenCalled();
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "session.prompt_result",
+          clientMessageId: "unknown-part",
+          result: {
+            type: "failed",
+            error: { message: expect.stringMatching(/unsupported.*audio/i), code: "not_written" },
+          },
+        }),
+      );
+    } finally {
+      session.close();
+    }
+  });
+});
