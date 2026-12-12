@@ -282,6 +282,8 @@ const NONE_CAPABILITIES: BackendCapabilities = {
   closePane: false,
   processIdentity: { local: false, remote: false },
   guardedWrite: "none",
+  terminalAttach: false,
+  ansiScreenRead: false,
 };
 
 const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
@@ -290,11 +292,13 @@ const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
   atomic: 2,
 };
 
-function defaultCapabilitiesForSlot(_slot: BackendSlot): BackendCapabilities {
+function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
   return {
     closePane: true,
     processIdentity: { local: true, remote: false },
     guardedWrite: "best-effort",
+    terminalAttach: slot !== "rex",
+    ansiScreenRead: slot !== "herdr-core",
   };
 }
 
@@ -306,7 +310,9 @@ function defaultCapabilitiesForSlot(_slot: BackendSlot): BackendCapabilities {
  * - Duplicate live processes (`host + pid + non-null tty`) deduplicate with priority
  *   `herdr-core` > `rex` > `tmux`.
  * - Targeted methods route by ID prefix (`hc:` -> herdr-core, `rex:` -> Rex, `tmux:` -> tmux).
- * - Unscoped creation (`workspace.create`) tries enabled backends in order `herdr-core` -> `rex` -> `tmux`.
+ * - Unscoped creation (`workspace.create`, unscoped `tab.create` / `agent.start`) prefers enabled
+ *   backends with `terminalAttach` capability first, falling back to unattachable backends only
+ *   when no attachable backend succeeds (`herdr-core` -> `tmux` -> `rex` in `auto` mode).
  */
 export function createCompositeBackend(options: CompositeBackendOptions): CompositeBackendClient {
   const mode = options.mode;
@@ -333,17 +339,22 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     return client;
   };
 
+  const resolveClientCaps = (
+    slot: BackendSlot,
+    client: PaneBackendClient | null,
+    paneId?: string,
+  ): BackendCapabilities => {
+    if (!client) return NONE_CAPABILITIES;
+    return client.capabilities ? client.capabilities(paneId) : defaultCapabilitiesForSlot(slot);
+  };
+
   function capabilities(paneId?: string): BackendCapabilities {
-    const resolveClientCaps = (slot: BackendSlot, client: PaneBackendClient | null): BackendCapabilities => {
-      if (!client) return NONE_CAPABILITIES;
-      return client.capabilities ? client.capabilities(paneId) : defaultCapabilitiesForSlot(slot);
-    };
     if (paneId) {
-      if (isHerdrCoreBackendId(paneId)) return resolveClientCaps("herdr-core", herdrCore);
-      if (isRexBackendId(paneId)) return resolveClientCaps("rex", rex);
-      if (isTmuxBackendId(paneId)) return resolveClientCaps("tmux", tmux);
+      if (isHerdrCoreBackendId(paneId)) return resolveClientCaps("herdr-core", herdrCore, paneId);
+      if (isRexBackendId(paneId)) return resolveClientCaps("rex", rex, paneId);
+      if (isTmuxBackendId(paneId)) return resolveClientCaps("tmux", tmux, paneId);
       const first = enabledBackends()[0];
-      return first ? resolveClientCaps(first.kind, first.client) : NONE_CAPABILITIES;
+      return first ? resolveClientCaps(first.kind, first.client, paneId) : NONE_CAPABILITIES;
     }
     const enabled = enabledBackends();
     if (enabled.length === 0) return NONE_CAPABILITIES;
@@ -361,6 +372,8 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         remote: all.some((c) => c.processIdentity.remote),
       },
       guardedWrite,
+      terminalAttach: all.some((c) => c.terminalAttach),
+      ansiScreenRead: all.some((c) => c.ansiScreenRead),
     };
   }
 
@@ -611,7 +624,8 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       return requireBackend("tmux").request(method, params, reqOptions);
     }
 
-    const ordered = enabledBackends().map((entry) => entry.client);
+    const enabled = enabledBackends();
+    const ordered = enabled.map((entry) => entry.client);
     if (ids.length > 0) {
       if (method === "agent.get" && ordered.length > 1) {
         return tryInOrder(ordered, method, params, reqOptions);
@@ -620,8 +634,19 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       throw new Error(`No terminal backends are configured for backendMode="${mode}"`);
     }
 
-    // Unscoped creation (`workspace.create`, etc.): prefer herdr-core -> rex -> tmux in `auto` mode.
-    return tryInOrder(ordered, method, params, reqOptions);
+    // Unscoped creation (`workspace.create`, unscoped `tab.create` / `agent.start`): prefer
+    // backends whose capabilities declare interactive CLI attach (`terminalAttach`) before
+    // unattachable backends, preserving relative order within each tier.
+    const attachable: PaneBackendClient[] = [];
+    const unattachable: PaneBackendClient[] = [];
+    for (const entry of enabled) {
+      if (resolveClientCaps(entry.kind, entry.client).terminalAttach) {
+        attachable.push(entry.client);
+      } else {
+        unattachable.push(entry.client);
+      }
+    }
+    return tryInOrder([...attachable, ...unattachable], method, params, reqOptions);
   }
 
   function integrationList(reqOptions?: RequestOptions): Promise<IntegrationListResult> {

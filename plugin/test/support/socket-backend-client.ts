@@ -74,6 +74,8 @@ const DEFAULT_SOCKET_CAPABILITIES: BackendCapabilities = {
   closePane: false,
   processIdentity: { local: false, remote: false },
   guardedWrite: "none",
+  terminalAttach: false,
+  ansiScreenRead: false,
 };
 
 export class SocketBackendClient {

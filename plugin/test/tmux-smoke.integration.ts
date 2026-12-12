@@ -300,6 +300,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       };
       const signal = new AbortController().signal;
       const request = client.request.bind(client);
+      const capabilities = client.capabilities.bind(client);
 
       // 1. ANSI-styled real draft present in tmux pane -> rejected, nothing written
       await client.sendText(paneId, "leftover draft", {}, false);
@@ -308,6 +309,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const draftResult = await claudeAdapter.submitPrompt(target, "should not write", {
         signal,
         request,
+        capabilities,
         promptSettleMs: 150,
       });
       expect(draftResult.type).toBe("rejected");
@@ -327,6 +329,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const atResult = await claudeAdapter.submitPrompt(target, "inspect @foo", {
         signal,
         request,
+        capabilities,
         promptSettleMs: 150,
       });
       expect(atResult.type).toBe("rejected");
@@ -340,6 +343,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const popupResult = await claudeAdapter.submitPrompt(target, "trigger #popup", {
         signal,
         request,
+        capabilities,
         promptSettleMs: 150,
       });
       expect(popupResult.type).toBe("written_not_submitted");
@@ -359,6 +363,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const costResult = await claudeAdapter.submitPrompt(target, "/cost", {
         signal,
         request,
+        capabilities,
         promptSettleMs: 150,
       });
       expect(costResult).toEqual({ type: "accepted" });
@@ -369,6 +374,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const okResult = await claudeAdapter.submitPrompt(target, "hello from smoke", {
         signal,
         request,
+        capabilities,
         promptSettleMs: 150,
       });
       expect(okResult).toEqual({ type: "accepted" });
@@ -384,6 +390,7 @@ describe("TmuxClient real tmux integration smoke", () => {
           delivery: "steer",
           signal,
           request,
+          capabilities,
           promptSettleMs: 150,
         },
       );
@@ -398,6 +405,7 @@ describe("TmuxClient real tmux integration smoke", () => {
         delivery: "steer",
         signal,
         request,
+        capabilities,
         promptSettleMs: 150,
       });
       expect(okSteer).toEqual({ type: "accepted" });

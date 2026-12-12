@@ -132,6 +132,9 @@ export class HerdrCoreClient implements PaneBackend {
       closePane: true,
       processIdentity: { local: true, remote: false },
       guardedWrite: "best-effort",
+      terminalAttach: true,
+      // `terminal.read` returns plain text without ANSI styling (#140), so herdr-core keeps its non-ANSI `agent.prompt` path.
+      ansiScreenRead: false,
     };
   }
 

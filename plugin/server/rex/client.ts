@@ -188,6 +188,10 @@ export class RexClient implements PaneBackend {
       closePane: true,
       processIdentity: { local: true, remote: false },
       guardedWrite: "best-effort",
+      // Rex blocks are GUI-managed and have no interactive CLI attach command (`rpc-attach.ts` returns null).
+      terminalAttach: false,
+      // `rex capture --format=vt` preserves ANSI/VT attributes when `stripAnsi` is false.
+      ansiScreenRead: true,
     };
   }
 

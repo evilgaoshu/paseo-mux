@@ -4,13 +4,9 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  createCompositeBackend,
-  isHerdrCoreBackendId,
-  isRexBackendId,
-  isTmuxBackendId,
-  type PaneBackendClient,
-} from "../server/backend/composite.js";
+import { createCompositeBackend, isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId, type PaneBackendClient } from "../server/backend/composite.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import { createAttachCommands } from "../server/rpc-attach.js";
 import { mergeSubscriptions } from "../server/backend/observer.js";
 import { checkBackendStatus } from "../server/backend/status.js";
 import { BackendError, type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
@@ -37,9 +33,11 @@ function mockBackend(handlers: {
   ping?: () => Promise<{ type: "pong"; version: string; protocol: number; capabilities?: Record<string, unknown> }>;
   request?: (method: string, params?: object) => Promise<unknown>;
   subscribe?: () => BackendSubscription;
+  capabilities?: (paneId?: string) => BackendCapabilities;
 }): PaneBackendClient {
   const req = handlers.request ?? (async (method: string) => { throw new Error(`unhandled ${method}`); });
   return {
+    ...(handlers.capabilities ? { capabilities: handlers.capabilities } : {}),
     request: mockBackendRequest((method: string, params: Record<string, unknown> = {}) => (method === "ping" && handlers.ping ? handlers.ping() : req(method, params))),
     ping: handlers.ping ?? (async () => ({ type: "pong", version: "0.9.5", protocol: 1 })),
     integrationList: async () => (await req("integration.list", {})) as { type: "integration_list"; integrations: [] },
@@ -487,6 +485,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
           };
         }
         if (method === "agent.prompt") return { type: "agent_prompted", target: (params as Record<string, unknown>).target };
+        if (method === "workspace.create") return { type: "workspace_created", workspace: { workspace_id: "tmux:ws:new" } };
         throw new Error(`unexpected tmux ${method}`);
       },
     });
@@ -515,9 +514,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     await composite.request("agent.prompt", { target: "tmux:%2", text: "hi tmux" });
     expect(calls).toEqual(["hc:agent.prompt", "rex:agent.prompt", "tmux:agent.prompt"]);
 
-    // Creation fallback: herdr-core fails -> falls back to Rex (before tmux)
+    // Creation fallback: herdr-core fails -> prefers attachable tmux before unattachable Rex
     const created = (await composite.request("workspace.create", { cwd: "/tmp" })) as { workspace: { workspace_id: string } };
-    expect(created.workspace.workspace_id).toBe("rex:ws:new");
+    expect(created.workspace.workspace_id).toBe("tmux:ws:new");
 
     // Health surfaces all 3 modern backends (no legacy herdr field)
     const health = await composite.checkHealth();
@@ -1238,5 +1237,204 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     await composite.request("pane.close", { pane_id: "rex:block:b1" });
     await composite.request("pane.close", { pane_id: "tmux:%1" });
     expect(closed).toEqual(["hc:hc:t1", "rex:rex:block:b1", "tmux:tmux:%1"]);
+  });
+
+  it("auto mode creation routing prefers attachable backends via capabilities ({rex+tmux}, {hc+rex+tmux}, {rex only}, explicit rex, and rpc-attach consistency) (#154)", async () => {
+    const makeWorkspaceReply = (prefix: string, cwd: string) => ({
+      type: "workspace_created" as const,
+      workspace: { workspace_id: `${prefix}:ws:1` },
+      tab: { tab_id: `${prefix}:tab:1` },
+      root_pane: {
+        pane_id: `${prefix}:p1`,
+        terminal_id: `${prefix}:p1`,
+        workspace_id: `${prefix}:ws:1`,
+        tab_id: `${prefix}:tab:1`,
+        cwd,
+      },
+    });
+    const capsWithAttach = (terminalAttach: boolean): BackendCapabilities => ({
+      closePane: true,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+      terminalAttach,
+      ansiScreenRead: true,
+    });
+
+    // 1. {rex + tmux} in auto mode (no herdr-core): routes workspace.create to attachable tmux, never touching Rex.
+    {
+      const rexCreate = vi.fn(async () => makeWorkspaceReply("rex", "/tmp"));
+      const tmuxCreate = vi.fn(async () => makeWorkspaceReply("tmux", "/tmp"));
+      const rex = mockBackend({
+        capabilities: () => capsWithAttach(false),
+        ping: async () => ({ type: "pong", version: "0.5.0", protocol: 1 }),
+        request: async (method) => {
+          if (method === "workspace.create") return rexCreate();
+          if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+          throw new Error(`unexpected rex ${method}`);
+        },
+      });
+      const tmux = mockBackend({
+        capabilities: () => capsWithAttach(true),
+        ping: async () => ({ type: "pong", version: "3.4", protocol: 1 }),
+        request: async (method) => {
+          if (method === "workspace.create") return tmuxCreate();
+          if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+          throw new Error(`unexpected tmux ${method}`);
+        },
+      });
+
+      const composite = createCompositeBackend({ mode: "auto", rex, tmux });
+      const created = await composite.request("workspace.create", { cwd: "/tmp", label: "proj" });
+      expect(created.workspace.workspace_id).toBe("tmux:ws:1");
+      expect(tmuxCreate).toHaveBeenCalledTimes(1);
+      expect(rexCreate).not.toHaveBeenCalled();
+
+      // End-to-end via mux.workspace.create RPC: returns an attachable tmux terminal spec.
+      const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const stop = registerManagementRpcs(
+        { handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => { handlers.set(c.name, h); }) as never },
+        {
+          readSettings: async () => ({ piEnabled: true, backendMode: "auto" }),
+          harnesses,
+          rexClient: rex,
+          tmuxClient: tmux,
+          findTmux: async () => "/usr/bin/tmux",
+          checkDirectory: async (p) => p,
+        } satisfies ManagementDeps,
+      );
+      stops.push(stop);
+      const rpcCreated = muxWorkspaceCreateRpc.output.parse(
+        await handlers.get("mux.workspace.create")!({ cwd: "/tmp" }, { paseo: { agents: { list: async () => ({ entries: [] }) } } }),
+      );
+      expect(rpcCreated.terminalId).toBe("tmux:p1");
+      expect(rpcCreated.attach).toEqual({
+        command: "/usr/bin/tmux",
+        args: ["attach-session", "-t", "1", ";", "select-pane", "-t", "p1"],
+      });
+    }
+
+    // 2. {herdr-core + rex + tmux} in auto mode: tries herdr-core -> tmux -> rex.
+    {
+      const order: string[] = [];
+      let hcFail = false;
+      let tmuxFail = false;
+      const hc = mockBackend({
+        capabilities: () => ({ ...capsWithAttach(true), ansiScreenRead: false }),
+        request: async (method) => {
+          if (method === "workspace.create") {
+            order.push("hc");
+            if (hcFail) throw new Error("hc offline");
+            return makeWorkspaceReply("hc", "/tmp");
+          }
+          throw new Error(`unexpected hc ${method}`);
+        },
+      });
+      const rex = mockBackend({
+        capabilities: () => capsWithAttach(false),
+        request: async (method) => {
+          if (method === "workspace.create") {
+            order.push("rex");
+            return makeWorkspaceReply("rex", "/tmp");
+          }
+          throw new Error(`unexpected rex ${method}`);
+        },
+      });
+      const tmux = mockBackend({
+        capabilities: () => capsWithAttach(true),
+        request: async (method) => {
+          if (method === "workspace.create") {
+            order.push("tmux");
+            if (tmuxFail) throw new Error("tmux offline");
+            return makeWorkspaceReply("tmux", "/tmp");
+          }
+          throw new Error(`unexpected tmux ${method}`);
+        },
+      });
+
+      const composite = createCompositeBackend({ mode: "auto", herdrCore: hc, rex, tmux });
+      expect((await composite.request("workspace.create", { cwd: "/tmp" })).workspace.workspace_id).toBe("hc:ws:1");
+      expect(order).toEqual(["hc"]);
+
+      order.length = 0;
+      hcFail = true;
+      expect((await composite.request("workspace.create", { cwd: "/tmp" })).workspace.workspace_id).toBe("tmux:ws:1");
+      expect(order).toEqual(["hc", "tmux"]);
+
+      order.length = 0;
+      tmuxFail = true;
+      expect((await composite.request("workspace.create", { cwd: "/tmp" })).workspace.workspace_id).toBe("rex:ws:1");
+      expect(order).toEqual(["hc", "tmux", "rex"]);
+    }
+
+    // 3. {rex only} in auto mode: falls back cleanly to Rex.
+    {
+      const rex = mockBackend({
+        capabilities: () => capsWithAttach(false),
+        request: async (method) => {
+          if (method === "workspace.create") return makeWorkspaceReply("rex", "/tmp");
+          throw new Error(`unexpected rex ${method}`);
+        },
+      });
+      const composite = createCompositeBackend({ mode: "auto", rex });
+      const created = await composite.request("workspace.create", { cwd: "/tmp" });
+      expect(created.workspace.workspace_id).toBe("rex:ws:1");
+    }
+
+    // 4. Explicit backendMode: "rex" routes to Rex even when attachable backends are supplied.
+    {
+      const hcCreate = vi.fn(async () => makeWorkspaceReply("hc", "/tmp"));
+      const tmuxCreate = vi.fn(async () => makeWorkspaceReply("tmux", "/tmp"));
+      const rexCreate = vi.fn(async () => makeWorkspaceReply("rex", "/tmp"));
+      const composite = createCompositeBackend({
+        mode: "rex",
+        herdrCore: mockBackend({ capabilities: () => capsWithAttach(true), request: hcCreate }),
+        rex: mockBackend({ capabilities: () => capsWithAttach(false), request: rexCreate }),
+        tmux: mockBackend({ capabilities: () => capsWithAttach(true), request: tmuxCreate }),
+      });
+      const created = await composite.request("workspace.create", { cwd: "/tmp" });
+      expect(created.workspace.workspace_id).toBe("rex:ws:1");
+      expect(rexCreate).toHaveBeenCalledTimes(1);
+      expect(hcCreate).not.toHaveBeenCalled();
+      expect(tmuxCreate).not.toHaveBeenCalled();
+    }
+
+    // 5. Capability-driven proof: inverting terminalAttach flips selection without hard-coded IDs.
+    {
+      const order: string[] = [];
+      const composite = createCompositeBackend({
+        mode: "auto",
+        rex: mockBackend({
+          capabilities: () => capsWithAttach(true),
+          request: async () => { order.push("rex"); return makeWorkspaceReply("rex", "/tmp"); },
+        }),
+        tmux: mockBackend({
+          capabilities: () => capsWithAttach(false),
+          request: async () => { order.push("tmux"); return makeWorkspaceReply("tmux", "/tmp"); },
+        }),
+      });
+      const created = await composite.request("workspace.create", { cwd: "/tmp" });
+      expect(created.workspace.workspace_id).toBe("rex:ws:1");
+      expect(order).toEqual(["rex"]);
+    }
+
+    // 6. rpc-attach.ts honors BackendCapabilities.terminalAttach consistently.
+    {
+      const attach = createAttachCommands(
+        {
+          readSettings: async () => ({ piEnabled: true }),
+          harnesses,
+          findTmux: async () => "/usr/bin/tmux",
+          findHerdrCore: async () => "/usr/local/bin/herdr-core",
+        },
+        Date.now,
+      );
+      expect(await attach.terminalAttachFor("rex:block:b1")).toBeNull();
+      expect(await attach.terminalAttachFor("tmux:%1", { workspaceId: "tmux:ws:$0" }, capsWithAttach(true))).toEqual({
+        command: "/usr/bin/tmux",
+        args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+      });
+      expect(await attach.terminalAttachFor("tmux:%1", { workspaceId: "tmux:ws:$0" }, capsWithAttach(false))).toBeNull();
+      expect(await attach.terminalAttachFor("hc:t1", undefined, capsWithAttach(false))).toBeNull();
+    }
   });
 });

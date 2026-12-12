@@ -76,7 +76,7 @@ export interface BackendParams {
   };
   /**
    * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group is this PID.
-   * Only tmux verifies it; other backends reject the request (`invalid_params`) rather than ignore it.
+   * Enforced before writing by herdr-core, Rex, and tmux; backends without it must reject (`invalid_params`) rather than ignore it.
    */
   "agent.prompt": { target: string; text: string; allowWorking?: boolean; expected_pid?: number };
 }
@@ -162,6 +162,14 @@ export interface BackendCapabilities {
   readonly processIdentity: ProcessIdentityCapability;
   /** Pre-write verification mode supported for guarded keystroke delivery. */
   readonly guardedWrite: GuardedWriteCapability;
+  /** Backend supports interactive CLI terminal attach (e.g. `herdr-core attach`, `tmux attach-session`). */
+  readonly terminalAttach: boolean;
+  /**
+   * Backend preserves ANSI/VT styling attributes on `pane.read({ strip_ansi: false })`
+   * (e.g. tmux `capture-pane -e`, Rex `capture --format=vt`), enabling dim-placeholder
+   * distinction and split post-paste screen verification before guarded Enter.
+   */
+  readonly ansiScreenRead: boolean;
 }
 
 /**

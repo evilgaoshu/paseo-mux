@@ -1,4 +1,4 @@
-import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { BackendKind, BackendsHealth } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { listPaneTargets } from "./backend/targets.js";
@@ -19,6 +19,7 @@ export function bothSucceeded(a: SucceededBackends, b: SucceededBackends): Succe
 /** The request runner, agent listing and health of the backends active under one backend mode. */
 export interface ActiveBackend {
   req: BackendRequestFn;
+  capabilities?: (paneId?: string) => BackendCapabilities;
   listAgents: () => Promise<{ agents: AgentInfo[]; succeededBackends: SucceededBackends }>;
   /** `pane.list` with the backends that answered it (otherwise a partial outage silently drops that backend's panes). */
   listPanes: () => Promise<{ panes: PaneInfo[]; succeededBackends: SucceededBackends }>;
@@ -127,6 +128,7 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
     ].filter(Boolean);
     return {
       req: (method, params) => composite.request(method, params),
+      capabilities: (paneId?: string) => composite.capabilities(paneId),
       listAgents: () => composite.listAgentsWithSources({}),
       listPanes: () => composite.listPanesWithSources({}),
       version: versionParts.join(" · ") || "available",

@@ -180,6 +180,8 @@ function openTrackedSession(options: { agent?: AgentInfo; remoteIdentity?: boole
             closePane: false,
             processIdentity: { local: true, remote: true },
             guardedWrite: "best-effort" as const,
+            terminalAttach: false,
+            ansiScreenRead: false,
           }),
         }
       : {}),

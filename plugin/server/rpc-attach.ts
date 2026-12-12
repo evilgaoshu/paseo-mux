@@ -1,4 +1,5 @@
 import type { BackendKind } from "../shared/rpc.js";
+import type { BackendCapabilities } from "./backend/pane-backend.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import type { ManagementDeps } from "./rpc-context.js";
 import { findOnPath } from "./rpc-support.js";
@@ -53,11 +54,12 @@ export interface AttachCommands {
   tmuxArgsFor(terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[];
   /**
    * Runs `herdr-core attach <addr>` or `tmux attach-session ...` without a shell, for a Paseo terminal. Rex blocks
-   * have no attach command.
+   * have no attach command (`BackendCapabilities.terminalAttach === false`).
    */
   terminalAttachFor(
     terminalId: string,
     pane?: { workspaceId?: string; tabId?: string },
+    capabilities?: BackendCapabilities,
   ): Promise<{ command: string; args: string[] } | null>;
 }
 
@@ -100,7 +102,9 @@ export function createAttachCommands(deps: ManagementDeps, now: () => number): A
   const terminalAttachFor = async (
     terminalId: string,
     pane?: { workspaceId?: string; tabId?: string },
+    capabilities?: BackendCapabilities,
   ): Promise<{ command: string; args: string[] } | null> => {
+    if (capabilities && !capabilities.terminalAttach) return null;
     if (isHerdrCoreBackendId(terminalId)) return hcAttachSpec(terminalId);
     if (isRexBackendId(terminalId)) return null;
     if (isTmuxBackendId(terminalId)) return tmuxAttachSpec(terminalId, pane);
