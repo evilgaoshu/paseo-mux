@@ -37,6 +37,7 @@ Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `requ
 | `prompt.ts` | Admission, delivery, steer, Stop |
 | `approvals.ts`, `harness/tui-approvals.ts` | Permission cards; TUI dialog parsing and safe Allow/Deny |
 | `config.ts`, `quota.ts` | Model/thinking selection; context and quota telemetry |
+| `submitted-prompt.ts` | Matches a delivered prompt or steer to its transcript user row: exact text first, then with the CLI's own additions undone by `HarnessAdapter.unwrapRecordedPrompt` |
 | `binding.ts` | What a chat is attached to, and its persistence |
 | `launch.ts`, `restart.ts` | Start an agent in a new pane; in-place SIGTERM + resume |
 | `rpc.ts` | `mux.*` management RPCs and the overview |

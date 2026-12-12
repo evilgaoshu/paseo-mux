@@ -35,6 +35,7 @@ import { MetadataMirror } from "./metadata-mirror.js";
 import { formatPendingSteerWireText } from "../shared/pending-steers.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { PendingSteerStore } from "./pending-steers.js";
+import type { SubmittedPrompt } from "./submitted-prompt.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -101,13 +102,10 @@ export const BIND_HISTORY_FALLBACK_MS = 5000;
  */
 export const PASSIVE_QUOTA_READ_INTERVAL_MS = 15_000;
 
-export interface PendingSteer {
+/** An accepted mid-turn steer; its `text` is the full label, never the truncated wire preview. */
+export interface PendingSteer extends SubmittedPrompt {
   /** Stable wire item id (`clientMessageId`, or a generated UUID if blank). */
   id: string;
-  clientMessageId: string;
-  /** Full untruncated label used for exact transcript echo correlation. */
-  text: string;
-  previousUserIds: Set<string>;
   /** ISO-8601 timestamp recorded when the steer was accepted. */
   queuedAt: string;
   /** Epoch ms when the session was first observed idle/done with no active turn while still unmatched. */
@@ -134,7 +132,7 @@ export interface SessionState {
   status: AgentStatus;
   generation: number;
   admitting: boolean;
-  pending: { clientMessageId: string; text: string; previousUserIds: Set<string> } | null;
+  pending: SubmittedPrompt | null;
   /** Accepted mid-turn steers awaiting transcript echo correlation to prevent duplicate user bubbles. */
   pendingSteers: PendingSteer[];
   turnBaselineEndId: string | null;

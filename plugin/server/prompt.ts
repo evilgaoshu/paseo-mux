@@ -540,6 +540,7 @@ export class PromptController {
         (pasteMode === "bracketed-line" || pasteMode === "bracketed-each");
       const fallbackText = hasAttachments ? formatPromptWithAttachments(rawText, savedImagePaths, uploadedPaths) : rawText;
       let deliveredLabel = fallbackText;
+      let pastedImages = 0;
       const target = { pid: occupant.pid, ref, instanceId: occupant.instanceId,
         paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, agentKind: activeAgent.agent ?? null,
         pane: { paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, process: processInfo } };
@@ -619,7 +620,11 @@ export class PromptController {
         } else {
           const imageOnlyLabel = savedImagePaths.length === 1 ? "[Attached image]" : `[Attached ${savedImagePaths.length} images]`;
           deliveredLabel = followUpText.trim() ? followUpText : imageOnlyLabel;
-          if (!isSteer && state.pending) state.pending.text = deliveredLabel;
+          pastedImages = savedImagePaths.length;
+          if (!isSteer && state.pending) {
+            state.pending.text = deliveredLabel;
+            state.pending.pastedImages = pastedImages;
+          }
           if (followUpText.trim()) {
             outcome = await session.adapter.submitPrompt(target, followUpText, {
               ...ctx,
@@ -788,6 +793,7 @@ export class PromptController {
             id: prompt.clientMessageId.trim() || randomUUID(),
             clientMessageId: prompt.clientMessageId,
             text: deliveredLabel,
+            pastedImages,
             previousUserIds: baselineUserIds,
             queuedAt: new Date(session.now()).toISOString(),
             idleSince: null,
