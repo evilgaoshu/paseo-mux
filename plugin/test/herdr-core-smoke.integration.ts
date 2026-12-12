@@ -344,16 +344,19 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     expect(bracketedOut).toContain('GOT_PASTE:"\\u001b[200~PASEO_HC_BRACKET_OK\\u001b[201~"');
 
     // 6. Real OS process inspection (`pane.process_info`) and process identity (`pane.process_identity`).
-    // `herdr-core` populates `terminal.foreground` asynchronously on its foreground poll interval, so poll briefly.
+    // `herdr-core` populates `terminal.foreground` asynchronously on its foreground poll interval, so it can be empty or
+    // still name the `node-bin` of step 5 after that exited. Wait for the shell, which outlives the checks below.
     let procResult = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    const shellInForeground = () =>
+      procResult.process_info.foreground_processes.some(({ pid }) => pid === procResult.process_info.shell_pid);
     const procDeadline = Date.now() + 5000;
-    while (procResult.process_info.foreground_processes.length === 0 && Date.now() < procDeadline) {
+    while (!shellInForeground() && Date.now() < procDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       procResult = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
     }
     expect(procResult.process_info.pane_id).toBe(rootPaneId);
     expect(procResult.process_info.shell_pid).toBeGreaterThan(0);
-    expect(procResult.process_info.foreground_process_group_id).toBeGreaterThan(0);
+    expect(procResult.process_info.foreground_process_group_id).toBe(procResult.process_info.shell_pid);
     expect(procResult.process_info.foreground_processes.length).toBeGreaterThan(0);
 
     const liveIdentity = PaneProcessIdentityResultSchema.parse(
