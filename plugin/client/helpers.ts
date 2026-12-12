@@ -199,7 +199,7 @@ export function shortPath(path: string): string {
   return parts.length <= 2 ? path : `…/${parts.slice(-2).join("/")}`;
 }
 
-/** One sentence for screen readers. Built on the coarse tick only, so it doesn't change every second. */
+/** One sentence for screen readers. Uses minute-resolution wording so it doesn't change every second. */
 export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, nowMs: number): string {
   const { agent } = item;
   const state = agent.plain

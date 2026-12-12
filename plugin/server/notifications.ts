@@ -36,6 +36,8 @@ export interface NotifyPaneInput {
   observedAt?: number | null;
   newlyFinishedUnseen: boolean;
   notificationsEnabled: boolean;
+  /** True when the observation comes from stale/preserved overview data; must never fire notifications or mutate baselines. */
+  stale?: boolean;
 }
 
 export interface MuxNotifierOptions {
@@ -177,7 +179,7 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
   const baselines = new Map<string, NotifierBaseline>();
 
   const observePane = (input: NotifyPaneInput): boolean => {
-    if (input.plain || !input.terminalId) return false;
+    if (input.plain || !input.terminalId || input.stale) return false;
     const { terminalId, sessionRef, status } = input;
     const agentKind = input.agentKind || null;
     const stateChangeSeq = finiteOrNull(input.stateChangeSeq);

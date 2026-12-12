@@ -60,6 +60,8 @@ export interface ObservePaneInput {
   stateChangeSeq?: number | null;
   /** When the listing behind this observation was requested (ms); orders observations from the overview and the poll loop. */
   observedAt?: number;
+  /** True when the observation comes from stale/preserved overview data; must never trigger or mutate unseen state. */
+  stale?: boolean;
 }
 
 /**
@@ -370,7 +372,7 @@ export class FinishedUnseenStore {
    * Returns `true` if this observation newly marked the pane as finished-unseen.
    */
   observePane(input: ObservePaneInput): boolean {
-    if (input.plain || !input.terminalId) return false;
+    if (input.plain || !input.terminalId || input.stale) return false;
     const { terminalId, sessionRef, status, paseoAgentId } = input;
     const agentKind = input.agentKind || null;
     const stateChangeSeq = finiteOrNull(input.stateChangeSeq);

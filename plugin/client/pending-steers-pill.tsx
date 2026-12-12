@@ -584,6 +584,7 @@ export function PendingSteersPopover({
                 accessibilityRole="button"
                 accessibilityLabel={terminalAction.label}
                 accessibilityState={{ disabled: openingTerminal, busy: openingTerminal }}
+                aria-busy={openingTerminal}
                 disabled={openingTerminal}
                 onPress={() => {
                   void handleOpenTerminal();

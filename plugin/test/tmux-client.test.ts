@@ -495,7 +495,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       args: ["resume", "sess'id"],
     });
     const launchCmdCall = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
-    expect(launchCmdCall?.[5]).toBe("env 'PASEO_MUX_TMUX_PANE=%2' 'codex' 'resume' 'sess'\\''id'");
+    expect(launchCmdCall?.[5]).toBe("env 'PASEO_MUX_TMUX_PANE=%2' 'codex' '--no-daemon' 'resume' 'sess'\\''id'");
 
     // Read pane strips ANSI by default
     const read = PaneReadResultSchema.parse(
@@ -1791,5 +1791,48 @@ describe("TmuxClient (mocked tmux runner)", () => {
       client.request("agent.start", { name: "claude-busy", kind: "claude", pane_id: "tmux:%4" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
     expect(calls.filter((c) => c[0] === "send-keys")).toEqual([]);
+  });
+
+  it("prepends --no-daemon for codex launches on tmux without duplicating it on reset/restart (#246)", async () => {
+    const calls: string[][] = [];
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "codex-nodaemon-hooks"), home: dir, env: {} },
+      execTmux: async (args) => {
+        calls.push([...args]);
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%7`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `700`, `/dev/pts/7`, `zsh`, `shell`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 700,
+        foreground_process_group_id: 700,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 700, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+      }),
+    });
+
+    await client.request("agent.start", {
+      name: "codex-fresh",
+      kind: "codex",
+      pane_id: "tmux:%7",
+      args: ["--model", "gpt-5.4"],
+    });
+    const freshCmd = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
+    expect(freshCmd?.[5]).toBe("env 'PASEO_MUX_TMUX_PANE=%7' 'codex' '--no-daemon' '--model' 'gpt-5.4'");
+
+    calls.length = 0;
+    await client.request("agent.start", {
+      name: "codex-reset",
+      kind: "codex",
+      pane_id: "tmux:%7",
+      args: ["--no-daemon", "--model", "gpt-5.4"],
+    });
+    const resetCmd = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
+    expect(resetCmd?.[5]).toBe("env 'PASEO_MUX_TMUX_PANE=%7' 'codex' '--no-daemon' '--model' 'gpt-5.4'");
   });
 });

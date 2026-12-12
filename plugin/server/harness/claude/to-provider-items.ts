@@ -1,5 +1,14 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
-import { count, extractUserPromptText, record, string, type ClaudeEntry, type Row } from "./transcript.js";
+import {
+  classifyClaudeInterruptEntry,
+  count,
+  extractUserPromptText,
+  isRejectedOrInterruptedToolResult,
+  record,
+  string,
+  type ClaudeEntry,
+  type Row,
+} from "./transcript.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
@@ -154,6 +163,8 @@ export interface ClaudeTimelineState {
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
   uncutUserText?: Record<string, string>;
   pending: Map<string, { position: number; name: string; input: unknown }>;
+  turnActive: boolean;
+  lastEntryWasRejectedToolResult: boolean;
 }
 
 export function createClaudeTimelineState(namespace: string): ClaudeTimelineState {
@@ -162,6 +173,8 @@ export function createClaudeTimelineState(namespace: string): ClaudeTimelineStat
     items: [],
     timestamps: {},
     pending: new Map(),
+    turnActive: false,
+    lastEntryWasRejectedToolResult: false,
   };
 }
 
@@ -195,6 +208,9 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           ...(trigger ? { trigger } : {}),
           ...(preTokens !== undefined ? { preTokens } : {}),
         });
+      } else if (subtype === "turn_duration") {
+        state.turnActive = false;
+        state.lastEntryWasRejectedToolResult = false;
       } else if (subtype === "api_error") {
         const message = apiErrorMessage(entry) ?? "Claude Code API error.";
         const isTransientRetry =
@@ -205,6 +221,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         if (isTransientRetry) {
           emit({ type: "notification", id: id("api-retry"), level: "warning", message });
         } else {
+          state.turnActive = false;
+          state.lastEntryWasRejectedToolResult = false;
           emit({ type: "error", id: id("api-error"), message });
         }
       }
@@ -217,6 +235,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         const attachment = record(entry.raw.attachment);
         const messageId = string(attachment?.source_uuid) ?? entry.id;
         emitUser(id("queued-user"), messageId, text);
+        state.turnActive = true;
+        state.lastEntryWasRejectedToolResult = false;
       }
       continue;
     }
@@ -225,12 +245,14 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       const message = record(entry.raw.message);
       const content = message?.content;
       const toolUseResult = record(entry.raw.toolUseResult);
+      let sawToolResult = false;
 
       // Process tool_result blocks first (even on meta/tool-result lines).
       if (Array.isArray(content)) {
         content.forEach((block, index) => {
           const part = record(block);
           if (part?.type !== "tool_result") return;
+          sawToolResult = true;
           const toolUseId = string(part.tool_use_id);
           const call = toolUseId ? pending.get(toolUseId) : undefined;
           if (toolUseId && call) pending.delete(toolUseId);
@@ -260,14 +282,42 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         });
       }
 
+      const interruptKind = classifyClaudeInterruptEntry(entry, {
+        turnActive: state.turnActive,
+        hasPendingTools: pending.size > 0,
+        prevWasRejectedToolResult: state.lastEntryWasRejectedToolResult,
+      });
+      if (interruptKind !== null) {
+        // Mark any still-running tool calls from the interrupted turn as canceled, and do not
+        // emit the synthetic interrupt marker as a user prompt row.
+        for (const call of pending.values()) {
+          const existing = items[call.position];
+          if (existing && existing.type === "tool_call" && existing.status === "running") {
+            items[call.position] = { ...existing, status: "canceled", error: null };
+          }
+        }
+        pending.clear();
+        state.turnActive = false;
+        state.lastEntryWasRejectedToolResult = false;
+        continue;
+      }
+
+      if (sawToolResult) {
+        state.turnActive = true;
+        state.lastEntryWasRejectedToolResult = isRejectedOrInterruptedToolResult(entry);
+      }
+
       const text = extractUserPromptText(entry);
       if (text) {
         emitUser(id("user"), entry.id, text);
+        state.turnActive = true;
+        state.lastEntryWasRejectedToolResult = false;
       }
       continue;
     }
 
     if (entry.type === "assistant") {
+      state.lastEntryWasRejectedToolResult = false;
       const message = record(entry.raw.message);
       const blocks = Array.isArray(message?.content) ? message.content : [];
       blocks.forEach((block, index) => {
@@ -297,11 +347,19 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       });
 
       if (entry.raw.isApiErrorMessage === true || (typeof entry.raw.error === "string" && entry.raw.error.trim())) {
+        state.turnActive = false;
         const messageText =
           apiErrorMessage(entry) ??
           contentText(message?.content, 2000) ??
           "Claude Code returned an error.";
         emit({ type: "error", id: id("error"), message: messageText });
+      } else {
+        const stopReason = string(message?.stop_reason);
+        if (stopReason === "end_turn" || stopReason === "stop_sequence" || stopReason === "max_tokens") {
+          state.turnActive = pending.size > 0;
+        } else {
+          state.turnActive = true;
+        }
       }
     }
   }
