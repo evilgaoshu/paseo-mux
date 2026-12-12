@@ -1374,7 +1374,8 @@ describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
       harness.opens[0]!.closeFromServer(new Error("plugin stopped"));
       expect(mockMarkSeen).toHaveBeenCalledTimes(1);
       expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-fallback-1", viewing: true });
-      expect(vi.getTimerCount()).toBe(1);
+      // 20s RPC renewal timer + 5s backoff upgrade retry timer (transient close stays retryable).
+      expect(vi.getTimerCount()).toBe(2);
 
       vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS);
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
@@ -1387,14 +1388,17 @@ describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
 
       // Case 2: permanent unsupported error on ready -> immediate RPC fallback, and next mount skips subscribe entirely.
       mockMarkSeen.mockClear();
+      const opensBeforeUnsupported = harness.subscribeFn.mock.calls.length;
       renderComponent(MuxChatViewer, { agentId: "agent-fallback-2", workspaceId: "ws-1" });
-      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
-      harness.opens[1]!.rejectReady(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(opensBeforeUnsupported + 1);
+      harness.opens[opensBeforeUnsupported]!.rejectReady(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
       await Promise.resolve();
       await Promise.resolve();
 
       expect(mockMarkSeen).toHaveBeenCalledTimes(1);
       expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-fallback-2", viewing: true });
+      // Permanent unsupported error schedules NO upgrade retry timer (only the 20s RPC renewal timer).
+      expect(vi.getTimerCount()).toBe(1);
       resetHookRuntime();
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
       expect(mockMarkSeen.mock.calls[1]![0]).toMatchObject({ agentId: "agent-fallback-2", viewing: false });
@@ -1402,9 +1406,170 @@ describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
       // Next mount goes straight to RPC without attempting subscribe again.
       mockMarkSeen.mockClear();
       renderComponent(MuxChatViewer, { agentId: "agent-fallback-3", workspaceId: "ws-1" });
-      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(opensBeforeUnsupported + 1);
       expect(mockMarkSeen).toHaveBeenCalledTimes(1);
       expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-fallback-3", viewing: true });
+    } finally {
+      unregister();
+    }
+  });
+
+  it("retries with backoff to upgrade from transient RPC fallback back to mux.pane.viewing with zero lease gap and zero double-hold (#251)", async () => {
+    const { FinishedUnseenStore } = await import("../server/finished-unseen.js");
+    const store = new FinishedUnseenStore();
+    const activeSubLeases: Array<{ release: () => void }> = [];
+
+    // Wire mockMarkSeen to the real FinishedUnseenStore so we verify zero gap and zero double-hold on the server!
+    mockMarkSeen.mockImplementation(async (input: Record<string, unknown>) => {
+      store.setViewing({
+        agentId: String(input.agentId),
+        viewing: Boolean(input.viewing),
+        viewerId: String(input.viewerId),
+        seq: Number(input.seq),
+      });
+      return { cleared: false };
+    });
+
+    const opens: Array<{
+      resolveReady: () => void;
+      rejectReady: (error: Error) => void;
+      closeFromServer: (error?: Error) => void;
+      releaseSpy: ReturnType<typeof vi.fn>;
+    }> = [];
+    const subscribeFn = vi.fn(
+      (
+        input: { agentId?: string; clientId?: string },
+        _onEvent: (event: { cleared: boolean }) => void,
+        options?: { onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        let resolveReady!: () => void;
+        let rejectReady!: (error: Error) => void;
+        const ready = new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        });
+        let closed = false;
+        let serverLease: { release: () => void } | null = null;
+        const releaseSpy = vi.fn(() => {
+          if (closed) return;
+          closed = true;
+          serverLease?.release();
+          serverLease = null;
+        });
+        const handle = Object.assign(
+          () => {
+            releaseSpy();
+          },
+          {
+            ready,
+            release: async () => {
+              releaseSpy();
+            },
+          },
+        );
+        opens.push({
+          resolveReady: () => {
+            if (!closed) {
+              // Server acquires connection-bound lease synchronously before acknowledging `ready`.
+              serverLease = store.acquireViewingLease({
+                agentId: input.agentId,
+                leaseId: `sub-${opens.length}`,
+              });
+              activeSubLeases.push(serverLease);
+            }
+            resolveReady();
+          },
+          rejectReady,
+          closeFromServer: (error) => {
+            if (closed) return;
+            closed = true;
+            serverLease?.release();
+            serverLease = null;
+            options?.onClosed?.(error ? { error } : {});
+          },
+          releaseSpy,
+        });
+        return handle;
+      },
+    );
+
+    const unregister = registerViewerSubscriber(subscribeFn);
+    try {
+      const modPath = "../client/chat-viewer.js";
+      const { CHAT_VIEWER_RENEW_MS, CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS, MuxChatViewer } = (await import(modPath)) as {
+        CHAT_VIEWER_RENEW_MS: number;
+        CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS: readonly number[];
+        MuxChatViewer: (props: Record<string, unknown>) => unknown;
+      };
+      mockPlatformOS = "ios";
+
+      renderComponent(MuxChatViewer, { agentId: "agent-upgrade", workspaceId: "ws-1" });
+      opens[0]!.resolveReady();
+      await Promise.resolve();
+      expect(store.isViewing("tmux:%1", "agent-upgrade")).toBe(true);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      // Transient "Plugin subscription closed" MUST NOT permanently disable subscriptions!
+      opens[0]!.closeFromServer(new Error("Plugin subscription closed"));
+      // Immediately falls back to RPC (zero gap!) and schedules 5s upgrade retry.
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-upgrade", viewing: true });
+      expect(store.isViewing("tmux:%1", "agent-upgrade")).toBe(true);
+
+      // 5s backoff -> upgrade attempt #1 opens; rejects transiently -> RPC stays active (no extra viewing:true spam), backs off to 15s.
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[0]!);
+      expect(subscribeFn).toHaveBeenCalledTimes(2);
+      opens[1]!.rejectReady(new Error("Plugin is not available: paseo-mux"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(store.isViewing("tmux:%1", "agent-upgrade")).toBe(true);
+
+      // 15s backoff (total t=20s) -> both 20s RPC renewal AND upgrade attempt #2 run cleanly (zero gap while #2 connects).
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[1]!);
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(store.isViewing("tmux:%1", "agent-upgrade")).toBe(true);
+
+      // Upgrade attempt #2 resolves ready -> immediately stops 20s timer AND releases old RPC lease (viewing: false)!
+      opens[2]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mockMarkSeen).toHaveBeenCalledTimes(3);
+      expect(mockMarkSeen.mock.calls[2]![0]).toMatchObject({ agentId: "agent-upgrade", viewing: false });
+      expect(vi.getTimerCount()).toBe(0);
+      // Lease is STILL held continuously via the upgraded subscription!
+      expect(store.isViewing("tmux:%1", "agent-upgrade")).toBe(true);
+
+      // Advancing past 20s sends ZERO RPCs (back in timer-free subscription mode).
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 2);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(3);
+
+      // Unmounting closes the upgraded subscription with zero extra viewing:false RPC and drops isViewing to false
+      // — proving NO double-held RPC lease remained!
+      resetHookRuntime();
+      expect(opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(3);
+      expect(store.isViewing("tmux:%1", "agent-upgrade")).toBe(false);
+
+      // Test unmount mid-upgrade: closes pending upgrade handle, releases RPC lease, and ignores late resolveReady().
+      mockMarkSeen.mockClear();
+      renderComponent(MuxChatViewer, { agentId: "agent-mid-unmount", workspaceId: "ws-1" });
+      opens[3]!.closeFromServer(new Error("Plugin subscription closed"));
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[0]!);
+      expect(subscribeFn).toHaveBeenCalledTimes(5);
+      // Unmount BEFORE opens[4].ready resolves.
+      resetHookRuntime();
+      expect(opens[4]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toMatchObject({ agentId: "agent-mid-unmount", viewing: false });
+      expect(vi.getTimerCount()).toBe(0);
+      // Late resolve on abandoned upgrade handle does nothing.
+      opens[4]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
     } finally {
       unregister();
     }

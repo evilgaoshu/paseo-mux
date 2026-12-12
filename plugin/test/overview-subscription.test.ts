@@ -7,6 +7,7 @@ import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnve
 import { persistenceOf } from "../server/binding.js";
 import { DEFAULT_VIEWER_LEASE_TTL_MS, FinishedUnseenStore } from "../server/finished-unseen.js";
 import {
+  DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
   DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
   DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS,
   MAX_OVERVIEW_SUBSCRIPTIONS,
@@ -16,6 +17,7 @@ import {
   registerManagementRpcs,
   type ManagementDeps,
 } from "../server/rpc.js";
+import { isUnsupportedSubscriptionError } from "../client/subscription-support.js";
 import {
   muxOverviewRpc,
   muxOverviewSub,
@@ -190,6 +192,7 @@ function createHarness(opts: {
   statePollLeaseMs?: number;
   overviewPushCoalesceMs?: number;
   overviewSafetySnapshotMs?: number;
+  maxOverviewBuildFailures?: number;
   maxOverviewSubscriptions?: number;
   maxOverviewSubscriptionsPerClient?: number;
   maxViewerSubscriptions?: number;
@@ -363,6 +366,7 @@ function createHarness(opts: {
     ...(opts.statePollLeaseMs !== undefined ? { statePollLeaseMs: opts.statePollLeaseMs } : {}),
     ...(opts.overviewPushCoalesceMs !== undefined ? { overviewPushCoalesceMs: opts.overviewPushCoalesceMs } : {}),
     ...(opts.overviewSafetySnapshotMs !== undefined ? { overviewSafetySnapshotMs: opts.overviewSafetySnapshotMs } : {}),
+    ...(opts.maxOverviewBuildFailures !== undefined ? { maxOverviewBuildFailures: opts.maxOverviewBuildFailures } : {}),
     ...(opts.maxOverviewSubscriptions !== undefined ? { maxOverviewSubscriptions: opts.maxOverviewSubscriptions } : {}),
     ...(opts.maxOverviewSubscriptionsPerClient !== undefined ? { maxOverviewSubscriptionsPerClient: opts.maxOverviewSubscriptionsPerClient } : {}),
     ...(opts.maxViewerSubscriptions !== undefined ? { maxViewerSubscriptions: opts.maxViewerSubscriptions } : {}),
@@ -388,7 +392,28 @@ function createHarness(opts: {
       push,
       signal: controller.signal,
     } as unknown as PluginSubscriptionContext<MuxOverview>);
-    return { ret, pushed, push, abort: () => controller.abort(), controller };
+    let closed = false;
+    let closedError: unknown = undefined;
+    if (ret && typeof (ret as PromiseLike<unknown>).then === "function") {
+      void Promise.resolve(ret).then(
+        () => {
+          closed = true;
+        },
+        (error) => {
+          closed = true;
+          closedError = error;
+        },
+      );
+    }
+    return {
+      ret,
+      pushed,
+      push,
+      abort: () => controller.abort(),
+      controller,
+      get closed() { return closed; },
+      get closedError() { return closedError; },
+    };
   };
 
   const subscribeViewing = (
@@ -450,17 +475,19 @@ describe("mux.overview.subscribe push subscription (#194 P2)", () => {
     vi.useRealTimers();
   });
 
-  it("returns void synchronously, pushes initial snapshot, opens one shared 4-descriptor stream, and pushes on backend events", async () => {
+  it("returns a pending lifecycle Promise that stays open until abort, pushes initial snapshot, opens one shared 4-descriptor stream, and pushes on backend events", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-12T10:00:00.000Z"));
     const h = createHarness({ statePollMs: 5_000, overviewPushCoalesceMs: 250, overviewSafetySnapshotMs: 30_000 });
     stops.push(h.stop);
 
     const sub = h.subscribeOverview({ clientId: "client-1" });
-    // CRITICAL Paseo 0.21.1 rule: subscription handler MUST return void synchronously (never a Promise).
-    expect(sub.ret).toBeUndefined();
+    // Lifecycle Promise stays pending while subscription is open (acknowledges immediately in Paseo 0.21.1,
+    // resolves cleanly on abort/stop, and rejects on sustained build failures).
+    expect(typeof (sub.ret as PromiseLike<unknown> | undefined)?.then).toBe("function");
 
     await flushMicrotasks();
+    expect(sub.closed).toBe(false);
     expect(sub.pushed).toHaveLength(1);
     expect(sub.pushed[0]!.connection.status).toBe("connected");
     expect(sub.pushed[0]!.workspaces[0]!.tabs[0]!.agents[0]!.status).toBe("idle");
@@ -482,6 +509,12 @@ describe("mux.overview.subscribe push subscription (#194 P2)", () => {
 
     expect(sub.pushed).toHaveLength(2);
     expect(sub.pushed[1]!.workspaces[0]!.tabs[0]!.agents[0]!.status).toBe("working");
+
+    // Aborting resolves the lifecycle Promise cleanly with no error.
+    sub.abort();
+    await flushMicrotasks();
+    expect(sub.closed).toBe(true);
+    expect(sub.closedError).toBeUndefined();
   });
 
   it("coalesces rapid event bursts to <= 1 push per coalesceMs with trailing-edge guarantee", async () => {
@@ -509,7 +542,7 @@ describe("mux.overview.subscribe push subscription (#194 P2)", () => {
     expect(sub.pushed[1]!.workspaces[0]!.tabs[0]!.agents[0]!.title).toBe("Step 10");
   });
 
-  it("deduplicates unchanged snapshots on statePoll ticks and pushes periodic full safety snapshots", async () => {
+  it("deduplicates unchanged snapshots on statePoll ticks and suppresses redundant idle wire pushes while still reconciling non-event changes (#251)", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-12T10:00:00.000Z"));
     const h = createHarness({ statePollMs: 5_000, overviewPushCoalesceMs: 250, overviewSafetySnapshotMs: 30_000 });
@@ -518,24 +551,99 @@ describe("mux.overview.subscribe push subscription (#194 P2)", () => {
     const sub = h.subscribeOverview({ clientId: "client-1" });
     await flushMicrotasks();
     expect(sub.pushed).toHaveLength(1);
-    const firstServerNow = sub.pushed[0]!.serverNow;
+    const initialBuilds = h.workspaceListCalls;
 
-    // 25s pass: 5 statePoll samples run, serverNow advances, state unchanged -> ZERO pushes.
+    // 25s pass: 5 statePoll samples run, serverNow advances, state unchanged -> ZERO extra builds, ZERO wire pushes.
     await vi.advanceTimersByTimeAsync(25_000);
+    expect(h.workspaceListCalls).toBe(initialBuilds);
     expect(sub.pushed).toHaveLength(1);
 
-    // At 30s safety-net boundary: pushes a fresh full snapshot with updated serverNow.
+    // At 30s reconciliation boundary: server rebuilds once to check non-event facts, but since semantic state is
+    // unchanged, ZERO redundant wire pushes are sent (and safetyTimer does NOT spin).
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(sub.pushed).toHaveLength(2);
-    expect(sub.pushed[1]!.serverNow).not.toBe(firstServerNow);
+    expect(h.workspaceListCalls).toBe(initialBuilds + 1);
+    expect(sub.pushed).toHaveLength(1);
 
-    // Another 25s with no changes -> still 2 pushes.
-    await vi.advanceTimersByTimeAsync(25_000);
-    expect(sub.pushed).toHaveLength(2);
+    // Another 30s idle (t=60s) -> exactly 1 more reconciliation build, STILL ZERO redundant wire pushes!
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.workspaceListCalls).toBe(initialBuilds + 2);
+    expect(sub.pushed).toHaveLength(1);
 
-    // At 60s -> 3rd safety snapshot.
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(sub.pushed).toHaveLength(3);
+    // Non-event fact changes silently (e.g. defaultLaunchBackend without firing settings event): next 30s check catches & pushes it!
+    h.setDefaultLaunchBackend("tmux");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sub.pushed).toHaveLength(2);
+    expect(sub.pushed[1]!.defaultLaunchBackend).toBe("tmux");
+  });
+
+  it("closes active subscriptions with a transient error after consecutive build failures reach threshold (#251)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-12T10:00:00.000Z"));
+    expect(DEFAULT_MAX_OVERVIEW_BUILD_FAILURES).toBe(4);
+    const h = createHarness({
+      statePollMs: 5_000,
+      overviewPushCoalesceMs: 250,
+      overviewSafetySnapshotMs: 30_000,
+      maxOverviewBuildFailures: 4,
+      streamMode: "controlled",
+    });
+    stops.push(h.stop);
+
+    h.setReadSettingsError(new Error("settings unreadable"));
+    const sub = h.subscribeOverview({ clientId: "client-fail" });
+    await flushMicrotasks();
+    expect(sub.closed).toBe(false);
+    expect(sub.pushed).toHaveLength(0);
+
+    // Attempt 2 (250ms backoff) fails; an external dirty event arrives and MUST NOT reset the consecutive failure streak!
+    await vi.advanceTimersByTimeAsync(250);
+    await flushMicrotasks();
+    expect(sub.closed).toBe(false);
+
+    h.fireExternalDirty();
+    await vi.advanceTimersByTimeAsync(250);
+    await flushMicrotasks();
+    expect(sub.closed).toBe(false);
+
+    // Attempt 4 fails -> hits threshold (4) -> closes subscription with transient error and tears down poll/stream resources!
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(sub.closed).toBe(true);
+    expect(sub.closedError).toBeInstanceOf(Error);
+    expect((sub.closedError as Error).message).toMatch(/failed after 4 consecutive attempts.*settings unreadable/i);
+    // Error MUST be classified as transient (retryable), never permanently unsupported.
+    expect(isUnsupportedSubscriptionError(sub.closedError)).toBe(false);
+    expect(h.subscribeCalls).toBe(0);
+
+    // State poll lease & stream retry timer were released (no leaked ticks or stream opens after teardown).
+    const agentCallsAfterClose = h.agentListCalls;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.agentListCalls).toBe(agentCallsAfterClose);
+    expect(h.subscribeCalls).toBe(0);
+
+    // Once settings recover, a subsequent client reconnect gets a fresh budget and succeeds immediately.
+    h.setReadSettingsError(null);
+    const recovered = h.subscribeOverview({ clientId: "client-fail" });
+    await flushMicrotasks();
+    expect(recovered.closed).toBe(false);
+    expect(recovered.pushed).toHaveLength(1);
+    expect(h.streams[0]!.closed).toBe(false);
+
+    // Sustained mid-stream build failures ALSO close the live subscription and tear down the open backend stream!
+    h.setReadSettingsError(new Error("settings corrupted mid-stream"));
+    h.fireExternalDirty();
+    await vi.advanceTimersByTimeAsync(250);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(250);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(recovered.closed).toBe(true);
+    expect(recovered.closedError).toBeInstanceOf(Error);
+    expect((recovered.closedError as Error).message).toMatch(/failed after 4 consecutive attempts.*settings corrupted mid-stream/i);
+    expect(h.streams[0]!.closed).toBe(true);
   });
 
   it("does not spin-loop microtasks when initial build fails (e.g. invalid settings) and recovers on retry or settings fix", async () => {

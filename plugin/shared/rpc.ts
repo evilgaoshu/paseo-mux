@@ -287,9 +287,10 @@ export const muxOverviewRpc = defineRpc({
 });
 
 /**
- * Live overview push subscription: pushes an initial snapshot on subscribe, coalesced updates when backend,
- * chat, settings, or unseen state changes, and a periodic full snapshot as a safety net. Holds the server's
- * state-poll lease for the lifetime of the subscription instead of relying on periodic `mux.overview` polling.
+ * Live overview push subscription: pushes an initial snapshot on subscribe and coalesced updates whenever
+ * backend, chat, settings, unseen, or periodically reconciled overview state changes (suppressing redundant
+ * unchanged pushes while idle). Holds the server's state-poll lease for the lifetime of the subscription
+ * instead of relying on periodic `mux.overview` polling.
  */
 export const muxOverviewSub = defineSubscription({
   name: "mux.overview.subscribe",
