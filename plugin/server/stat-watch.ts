@@ -25,6 +25,7 @@ export interface StatPollResult {
 export interface WatchHandle {
   close(): void;
   on(event: "error", listener: (error: Error) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
 }
 
 export interface StatWatchDeps {
@@ -48,10 +49,199 @@ export interface StatWatchOptions {
   deps?: StatWatchDeps;
 }
 
-const defaultWatch: NonNullable<StatWatchDeps["watch"]> = (dir, listener) => fsWatch(dir, { persistent: false }, listener);
+type WatchFn = NonNullable<StatWatchDeps["watch"]>;
+
+const defaultWatch: WatchFn = (dir, listener) => fsWatch(dir, { persistent: false }, listener);
+
+interface DirWatcherSubscriber {
+  readonly base: string;
+  onSharedEvent(entry: SharedDirWatcher, handle: WatchHandle): void;
+  onWatcherReplaced(entry: SharedDirWatcher, handle: WatchHandle): void;
+  onWatcherLost(entry: SharedDirWatcher): void;
+}
 
 /**
- * Directory `fs.watch` plus an `lstat` fallback poll whose interval follows the watcher's health.
+ * Active per-directory `fs.watch` entries, scoped by `watchFn`.
+ *
+ * Production instances share `defaultWatch` and therefore share a single OS watcher per parent directory.
+ * Test instances sharing a `deps.watch` fake share within that fake; isolated test closures stay isolated
+ * and are garbage-collected automatically.
+ */
+const watcherRegistries = new WeakMap<WatchFn, Map<string, SharedDirWatcher>>();
+
+function getWatcherRegistry(watchFn: WatchFn): Map<string, SharedDirWatcher> {
+  let registry = watcherRegistries.get(watchFn);
+  if (!registry) {
+    registry = new Map();
+    watcherRegistries.set(watchFn, registry);
+  }
+  return registry;
+}
+
+/**
+ * Reference-counted shared directory watcher backing all {@link StatWatch} instances in the same directory.
+ *
+ * Named events are dispatched in O(1) to only the subscriber(s) watching that basename, avoiding O(N^2)
+ * fan-out across sibling sessions. Unnamed / directory-level events safely wake every subscriber in the dir.
+ */
+class SharedDirWatcher {
+  private handle?: WatchHandle;
+  private readonly all = new Set<DirWatcherSubscriber>();
+  private readonly byBasename = new Map<string, Set<DirWatcherSubscriber>>();
+
+  private constructor(
+    private readonly registry: Map<string, SharedDirWatcher>,
+    private readonly dir: string,
+    private readonly watchFn: WatchFn,
+  ) {}
+
+  static acquire(
+    watchFn: WatchFn,
+    dir: string,
+    subscriber: DirWatcherSubscriber,
+  ): { entry: SharedDirWatcher; handle: WatchHandle } | undefined {
+    const registry = getWatcherRegistry(watchFn);
+    let entry = registry.get(dir);
+    if (!entry) {
+      entry = new SharedDirWatcher(registry, dir, watchFn);
+      const opened = entry.openHandle();
+      if (!opened) return undefined;
+      registry.set(dir, entry);
+    }
+    const handle = entry.handle;
+    if (!handle) return undefined;
+    entry.add(subscriber);
+    return { entry, handle };
+  }
+
+  private openHandle(): WatchHandle | undefined {
+    let created: WatchHandle | undefined;
+    try {
+      created = this.watchFn(this.dir, (_event, file) => {
+        if (created) this.dispatch(created, file);
+      });
+      const active = created;
+      this.handle = active;
+      active.on("error", () => this.evict(active));
+      active.on("close", () => this.evict(active));
+      return this.handle === active ? active : undefined;
+    } catch {
+      if (this.handle === created) this.handle = undefined;
+      try {
+        created?.close();
+      } catch {
+        // Ignore close errors on a partially initialized watcher.
+      }
+      return undefined;
+    }
+  }
+
+  private add(subscriber: DirWatcherSubscriber): void {
+    this.all.add(subscriber);
+    let bucket = this.byBasename.get(subscriber.base);
+    if (!bucket) {
+      bucket = new Set();
+      this.byBasename.set(subscriber.base, bucket);
+    }
+    bucket.add(subscriber);
+  }
+
+  release(subscriber: DirWatcherSubscriber): void {
+    if (!this.all.delete(subscriber)) return;
+    const bucket = this.byBasename.get(subscriber.base);
+    if (bucket) {
+      bucket.delete(subscriber);
+      if (bucket.size === 0) this.byBasename.delete(subscriber.base);
+    }
+    if (this.all.size > 0) return;
+    if (this.registry.get(this.dir) === this) {
+      this.registry.delete(this.dir);
+    }
+    const handle = this.handle;
+    this.handle = undefined;
+    try {
+      handle?.close();
+    } catch {
+      // Ignore close errors during teardown.
+    }
+  }
+
+  recreate(expectedHandle: WatchHandle): void {
+    if (this.handle !== expectedHandle) return;
+    const oldHandle = this.handle;
+    this.handle = undefined;
+    try {
+      oldHandle.close();
+    } catch {
+      // Ignore close errors on a handle being replaced.
+    }
+    if (this.all.size === 0) {
+      if (this.registry.get(this.dir) === this) this.registry.delete(this.dir);
+      return;
+    }
+    const nextHandle = this.openHandle();
+    if (!nextHandle) {
+      if (this.registry.get(this.dir) === this) this.registry.delete(this.dir);
+      const subscribers = [...this.all];
+      this.all.clear();
+      this.byBasename.clear();
+      for (const subscriber of subscribers) {
+        subscriber.onWatcherLost(this);
+      }
+      return;
+    }
+    const subscribers = [...this.all];
+    for (const subscriber of subscribers) {
+      subscriber.onWatcherReplaced(this, nextHandle);
+    }
+  }
+
+  private evict(handle: WatchHandle): void {
+    if (this.handle !== handle) return;
+    this.handle = undefined;
+    if (this.registry.get(this.dir) === this) {
+      this.registry.delete(this.dir);
+    }
+    const subscribers = [...this.all];
+    this.all.clear();
+    this.byBasename.clear();
+    try {
+      handle.close();
+    } catch {
+      // Ignore close errors on a failed or already-closed watcher.
+    }
+    for (const subscriber of subscribers) {
+      subscriber.onWatcherLost(this);
+    }
+  }
+
+  private dispatch(handle: WatchHandle, file: string | Buffer | null): void {
+    if (this.handle !== handle) return;
+    const name = file == null ? "" : file.toString();
+    const bucket = name.length > 0 && name !== "." ? this.byBasename.get(name) : this.all;
+    if (!bucket || bucket.size === 0) return;
+    const targets = [...bucket];
+    let firstError: unknown;
+    let hasError = false;
+    for (const subscriber of targets) {
+      try {
+        subscriber.onSharedEvent(this, handle);
+      } catch (error) {
+        if (!hasError) {
+          firstError = error;
+          hasError = true;
+        }
+      }
+    }
+    if (hasError) throw firstError;
+  }
+}
+
+/**
+ * Shared per-directory `fs.watch` plus an `lstat` fallback poll whose interval follows the watcher's health.
+ *
+ * All instances watching paths in the same parent directory share a single reference-counted `fs.watch`
+ * handle and dispatch named events directly to the matching basename subscriber(s).
  *
  * The poll runs every `fastMs` (2s) whenever the watcher could be missing changes: no watcher (parent absent, watch
  * unsupported, errored or closed), a watcher younger than `warmupMs`, a missing file, a change within the last `hotMs`,
@@ -66,7 +256,9 @@ const defaultWatch: NonNullable<StatWatchDeps["watch"]> = (dir, listener) => fsW
  * so an atomic replace (rename over the path) is reported under the file's own name.
  */
 export class StatWatch {
-  private watcher?: WatchHandle;
+  private dirEntry?: SharedDirWatcher;
+  private watcherHandle?: WatchHandle;
+  private lastPollHandle?: WatchHandle;
   private watcherSince = 0;
   private trusted = true;
   private timer?: NodeJS.Timeout;
@@ -76,14 +268,24 @@ export class StatWatch {
   private missing = true;
   private running = false;
   private ticking = false;
+  private readonly dir: string;
+  private readonly subscriber: DirWatcherSubscriber;
   private readonly fastMs: number;
   private readonly idleMs: number;
   private readonly hotMs: number;
   private readonly warmupMs: number;
-  private readonly watchFn: NonNullable<StatWatchDeps["watch"]>;
+  private readonly watchFn: WatchFn;
   private readonly now: () => number;
 
   constructor(private readonly options: StatWatchOptions) {
+    this.dir = dirname(options.path);
+    const base = basename(options.path);
+    this.subscriber = {
+      base,
+      onSharedEvent: (entry, handle) => this.onEvent(entry, handle),
+      onWatcherReplaced: (entry, handle) => this.onWatcherReplaced(entry, handle),
+      onWatcherLost: (entry) => this.onWatcherLost(entry),
+    };
     this.fastMs = options.fastMs ?? DEFAULT_FAST_POLL_MS;
     this.idleMs = Math.max(this.fastMs, options.idleMs ?? DEFAULT_IDLE_POLL_MS);
     this.hotMs = options.hotMs ?? DEFAULT_HOT_WINDOW_MS;
@@ -121,7 +323,7 @@ export class StatWatch {
   private desiredPeriod(): number {
     const now = this.now();
     const relaxed =
-      this.watcher !== undefined &&
+      this.dirEntry !== undefined &&
       this.trusted &&
       !this.missing &&
       now - this.watcherSince >= this.warmupMs &&
@@ -141,9 +343,9 @@ export class StatWatch {
 
   private tick(): void {
     if (!this.running) return;
-    const hadWatcher = this.watcher !== undefined;
+    const hadWatcher = this.dirEntry !== undefined;
     this.ensureWatcher();
-    if (!hadWatcher && this.watcher) {
+    if (!hadWatcher && this.dirEntry) {
       // The parent appeared (or watching recovered): the file may have been created while nothing watched it.
       this.lastActivityAt = this.now();
       this.options.notify();
@@ -153,18 +355,26 @@ export class StatWatch {
     if (this.ticking) return;
     this.ticking = true;
     const announced = this.eventSinceTick;
+    const polledEntry = this.dirEntry;
+    const polledHandle = this.watcherHandle;
+    const handleActiveSinceLastPoll = polledHandle !== undefined && this.lastPollHandle === polledHandle;
     this.eventSinceTick = false;
     void this.options.poll()
       .then((result) => {
         if (!this.running || !result) return;
         this.missing = result.missing;
+        if (polledHandle && this.watcherHandle === polledHandle) {
+          this.lastPollHandle = polledHandle;
+        }
         if (result.changed) {
           this.lastActivityAt = this.now();
-          if (!announced && !this.eventSinceTick && this.watcher) {
+          if (!announced && !this.eventSinceTick && this.dirEntry && handleActiveSinceLastPoll) {
             // The poll saw a change the watcher never reported: stop relying on it until it proves itself again.
             this.trusted = false;
-            this.closeWatcher();
-            this.ensureWatcher();
+            if (polledEntry && polledHandle && this.dirEntry === polledEntry && this.watcherHandle === polledHandle) {
+              polledEntry.recreate(polledHandle);
+              this.lastPollHandle = this.watcherHandle;
+            }
           }
         }
       })
@@ -175,9 +385,8 @@ export class StatWatch {
       });
   }
 
-  private onEvent(handle: WatchHandle, file: string | Buffer | null): void {
-    if (!this.running || this.watcher !== handle) return;
-    if (file && file.toString() !== basename(this.options.path)) return;
+  private onEvent(entry: SharedDirWatcher, handle: WatchHandle): void {
+    if (!this.running || this.dirEntry !== entry || this.watcherHandle !== handle) return;
     this.eventSinceTick = true;
     this.trusted = true;
     this.lastActivityAt = this.now();
@@ -185,26 +394,38 @@ export class StatWatch {
     this.options.notify();
   }
 
+  private onWatcherReplaced(entry: SharedDirWatcher, handle: WatchHandle): void {
+    if (!this.running || this.dirEntry !== entry) return;
+    this.watcherHandle = handle;
+    // Leave `lastPollHandle` pointing at the previous handle so a sibling's first catch-up poll
+    // does not blame the freshly recreated watcher for changes that predated it.
+    this.watcherSince = this.now();
+    this.reschedule();
+  }
+
+  private onWatcherLost(entry: SharedDirWatcher): void {
+    if (this.dirEntry !== entry) return;
+    this.dirEntry = undefined;
+    this.watcherHandle = undefined;
+    this.lastPollHandle = undefined;
+    this.reschedule();
+  }
+
   private ensureWatcher(): void {
-    if (!this.running || this.watcher) return;
-    try {
-      const handle = this.watchFn(dirname(this.options.path), (_event, file) => this.onEvent(handle, file));
-      handle.on("error", () => {
-        handle.close();
-        if (this.watcher !== handle) return;
-        this.watcher = undefined;
-        this.reschedule();
-      });
-      this.watcher = handle;
-      this.watcherSince = this.now();
-    } catch {
-      // Polling stays at the fast interval while the parent is absent or this filesystem cannot watch.
-    }
+    if (!this.running || this.dirEntry) return;
+    const acquired = SharedDirWatcher.acquire(this.watchFn, this.dir, this.subscriber);
+    if (!acquired) return;
+    this.dirEntry = acquired.entry;
+    this.watcherHandle = acquired.handle;
+    this.lastPollHandle = acquired.handle;
+    this.watcherSince = this.now();
   }
 
   private closeWatcher(): void {
-    const handle = this.watcher;
-    this.watcher = undefined;
-    handle?.close();
+    const entry = this.dirEntry;
+    this.dirEntry = undefined;
+    this.watcherHandle = undefined;
+    this.lastPollHandle = undefined;
+    entry?.release(this.subscriber);
   }
 }
