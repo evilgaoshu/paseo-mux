@@ -241,6 +241,7 @@ Run from `plugin/`:
 ```bash
 npm run test:tmux-smoke                                # real tmux integration smoke
 npm run test:herdr-core-smoke                          # real herdr-core smoke (skips if not on PATH)
+npm run test:rex-smoke                                 # real Rex smoke on a private `rex server run` (skips if not on PATH)
 npm run test:e2e:daemon                                # isolated paseo daemon + real tmux e2e gate (skips if paseo/tmux not on PATH)
 node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures
 node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real TUI fixtures in isolated tmux

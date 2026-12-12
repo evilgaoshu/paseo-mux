@@ -1,0 +1,394 @@
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  OkResultSchema,
+  PaneListResultSchema,
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneReadResultSchema,
+  PingResultSchema,
+  TabCreatedResultSchema,
+  TabListResultSchema,
+  WorkspaceCreatedResultSchema,
+  WorkspaceListResultSchema,
+  subscriptionEventSchema,
+} from "../server/backend/protocol.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { createRexClient, parseRexVersionJson, REX_BLOCK_EVENT_ARGV_MAX_BYTES, type RexClient } from "../server/rex/client.js";
+
+/**
+ * Real Superlogical `rex` integration smoke (`npm run test:rex-smoke`).
+ *
+ * Starts a private `rex server run` whose socket, state, config and home all live under one `/tmp/pmx-rx-*` root
+ * (`REX_RUNTIME_DIR` picks the socket directory; `XDG_RUNTIME_DIR` alone does NOT move it off `/run/user/<uid>/rex`),
+ * drives it through `RexClient`, and tears it down. The user's own Rex server is never contacted.
+ * Skips cleanly when no Superlogical `rex` is on `PATH` (Debian/Fedora ship an unrelated Perl `rex`), unless
+ * `PASEO_MUX_E2E_REQUIRED=1` (CI), which turns the skip into a failure.
+ */
+
+const execFileAsync = promisify(execFile);
+
+const REX_BIN = "rex";
+
+function detectSuperlogicalRex(): boolean {
+  const res = spawnSync(REX_BIN, ["--autostart=false", "version", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, REX_AUTOSTART: "0" },
+    timeout: 5000,
+  });
+  return res.error === undefined && res.status === 0 && parseRexVersionJson(res.stdout ?? "") !== null;
+}
+
+const hasRex = detectSuperlogicalRex();
+if (process.env.PASEO_MUX_E2E_REQUIRED === "1" && !hasRex) {
+  throw new Error("PASEO_MUX_E2E_REQUIRED=1 but no Superlogical rex (`rex version --json`) is on PATH");
+}
+
+const LEAKY_ENV_PREFIXES = ["REX_", "TMUX"];
+
+async function waitFor<T>(
+  read: () => Promise<T>,
+  done: (value: T) => boolean,
+  timeoutMs = 10_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last = await read();
+  while (!done(last) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    last = await read();
+  }
+  return last;
+}
+
+async function waitForEvent(
+  iter: AsyncIterator<SubscriptionEventEnvelope>,
+  predicate: (ev: SubscriptionEventEnvelope) => boolean,
+  timeoutMs = 10_000,
+): Promise<SubscriptionEventEnvelope> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(50, deadline - Date.now());
+    const next = await Promise.race([
+      iter.next(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), remaining)),
+    ]);
+    if (next === null) break;
+    if (next.done) throw new Error("rex observer stream ended unexpectedly");
+    if (predicate(next.value)) return next.value;
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for matching rex observer event`);
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Raw-mode stdin reader that reports what arrived between the bracketed-paste markers. */
+const RECV_PASTE_SCRIPT = [
+  'process.stdin.setRawMode(true);',
+  'process.stdin.setEncoding("utf8");',
+  'let buf = "";',
+  'const timer = setTimeout(() => process.exit(1), 15000);',
+  'process.stdin.on("data", (chunk) => {',
+  '  buf += chunk;',
+  '  const end = buf.indexOf("\\x1b[201~");',
+  '  if (end !== -1) {',
+  '    clearTimeout(timer);',
+  '    process.stdin.setRawMode(false);',
+  '    const start = buf.indexOf("\\x1b[200~");',
+  '    const body = start === -1 ? null : buf.slice(start + 6, end);',
+  '    const summary = body !== null && body.length > 64',
+  '      ? "LEN=" + body.length + ",UNIFORM=" + (/^x+$/.test(body) ? 1 : 0)',
+  '      : JSON.stringify(buf);',
+  '    process.stdout.write("GOT_PASTE:" + summary + "\\n");',
+  '    process.exit(0);',
+  '  }',
+  '});',
+  // Turn on bracketed-paste mode (DECSET 2004) so Rex frames `paste` events, then signal readiness.
+  'process.stdout.write("\\x1b[?2004hPASTE_READY\\n");',
+].join("\n");
+
+describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
+  let rexRoot: string;
+  let workDir: string;
+  let rexEnv: NodeJS.ProcessEnv;
+  let serverProc: ChildProcess | null = null;
+  let client: RexClient;
+  const trackedPids = new Set<number>();
+
+  async function rexJson(args: string[]): Promise<Record<string, unknown>> {
+    const { stdout } = await execFileAsync(REX_BIN, ["--autostart=false", ...args], { env: rexEnv, timeout: 10_000 });
+    return JSON.parse(stdout) as Record<string, unknown>;
+  }
+
+  async function readText(paneId: string, stripAnsi = true): Promise<string> {
+    const read = PaneReadResultSchema.parse(await client.readPane(paneId, { source: "recent", lines: 200, stripAnsi }));
+    return read.read.text;
+  }
+
+  async function waitForText(paneId: string, needle: string, timeoutMs = 10_000, stripAnsi = true): Promise<string> {
+    return waitFor(() => readText(paneId, stripAnsi), (text) => text.includes(needle), timeoutMs);
+  }
+
+  async function runInPane(paneId: string, command: string): Promise<void> {
+    expect(OkResultSchema.parse(await client.sendText(paneId, command, {}, false))).toEqual({ type: "ok" });
+    expect(OkResultSchema.parse(await client.paneSendKeys(paneId, ["Enter"]))).toEqual({ type: "ok" });
+  }
+
+  beforeAll(async () => {
+    // Keep the root short: Unix socket paths are capped at 104 bytes on macOS (`sun_path`).
+    rexRoot = await realpath(await mkdtemp("/tmp/pmx-rx-"));
+    const homeDir = join(rexRoot, "h");
+    const configDir = join(rexRoot, "c");
+    const stateDir = join(rexRoot, "s");
+    const runtimeDir = join(rexRoot, "r");
+    const dataDir = join(rexRoot, "d");
+    const cacheDir = join(rexRoot, "k");
+    workDir = join(rexRoot, "w");
+    await Promise.all(
+      [homeDir, configDir, stateDir, runtimeDir, dataDir, cacheDir, workDir].map((dir) => mkdir(dir, { recursive: true })),
+    );
+    await symlink(process.execPath, join(workDir, "node-bin"));
+    await writeFile(join(workDir, "recv-paste.mjs"), RECV_PASTE_SCRIPT, "utf8");
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (LEAKY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) delete env[key];
+    }
+    rexEnv = {
+      ...env,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: configDir,
+      XDG_STATE_HOME: stateDir,
+      XDG_RUNTIME_DIR: runtimeDir,
+      XDG_DATA_HOME: dataDir,
+      XDG_CACHE_HOME: cacheDir,
+      REX_RUNTIME_DIR: runtimeDir,
+      REX_AUTOSTART: "0",
+      SHELL: "/bin/sh",
+    };
+
+    // Refuse to start unless the client resolves to the sandbox socket: a server on the default
+    // `/run/user/<uid>/rex` endpoint would be the user's own (or would land there and leak).
+    const probe = spawnSync(REX_BIN, ["--autostart=false", "server", "status", "--json"], {
+      encoding: "utf8",
+      env: rexEnv,
+      timeout: 5000,
+    });
+    expect(probe.status).not.toBe(0);
+    expect(`${probe.stderr}`).toContain(join(runtimeDir, "server.sock"));
+
+    const logFd = openSync(join(rexRoot, "server.log"), "a");
+    try {
+      serverProc = spawn(
+        REX_BIN,
+        ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(stateDir, "rex-server")],
+        { env: rexEnv, cwd: workDir, stdio: ["ignore", logFd, logFd] },
+      );
+    } finally {
+      closeSync(logFd);
+    }
+    if (serverProc.pid) trackedPids.add(serverProc.pid);
+
+    const status = await waitFor(
+      async () => {
+        try {
+          return await rexJson(["server", "status", "--json"]);
+        } catch {
+          return null;
+        }
+      },
+      (value) => value !== null,
+      10_000,
+    );
+    expect(status).not.toBeNull();
+    expect(status?.endpoint).toBe(`unix://${join(runtimeDir, "server.sock")}`);
+    if (typeof status?.pid === "number") trackedPids.add(status.pid);
+
+    client = createRexClient({
+      rexBin: REX_BIN,
+      home: homeDir,
+      env: rexEnv,
+      hookStateDir: join(stateDir, "paseo-mux", "rex-sessions"),
+      localCacheTtlMs: 0,
+      remoteCacheTtlMs: 0,
+      hostListCacheTtlMs: 0,
+      debounceMs: 20,
+    });
+  }, 20_000);
+
+  afterAll(async () => {
+    client?.dispose();
+
+    if (rexEnv) {
+      try {
+        const listed = await rexJson(["ls", "--json"]);
+        const sessions = Array.isArray(listed.sessions) ? (listed.sessions as Array<{ session_id?: string }>) : [];
+        for (const session of sessions) {
+          if (typeof session.session_id === "string") {
+            await execFileAsync(REX_BIN, ["--autostart=false", "kill", session.session_id], {
+              env: rexEnv,
+              timeout: 5000,
+            }).catch(() => undefined);
+          }
+        }
+      } catch {
+        // Server may already be stopped.
+      }
+      await execFileAsync(REX_BIN, ["--autostart=false", "server", "stop"], { env: rexEnv, timeout: 10_000 }).catch(
+        () => undefined,
+      );
+    }
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && [...trackedPids].some(isPidAlive)) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const survivors = [...trackedPids].filter(isPidAlive);
+    for (const pid of survivors) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Exited between check and kill.
+      }
+    }
+
+    if (rexRoot) {
+      await rm(rexRoot, { recursive: true, force: true });
+    }
+    expect(survivors, "rex server must exit on `rex server stop`").toEqual([]);
+  }, 20_000);
+
+  it("exercises session/window/block lifecycle, text/paste/key I/O, process inspection and the observer", async () => {
+    // 1. Version/health probe against the isolated, empty server
+    const status = await client.rexStatus();
+    expect(status).toMatchObject({ installed: true, running: true, sessions: 0, blocks: 0 });
+    expect(status.version).toBeTruthy();
+
+    const ping = PingResultSchema.parse(await client.ping());
+    expect(ping.type).toBe("pong");
+    expect(ping.capabilities).toMatchObject({ backend: "rex", running: true, sessions: 0, blocks: 0 });
+    expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
+    expect((await client.agentList()).agents).toEqual([]);
+
+    // 2. Workspace = Rex session (`rex new --json`)
+    const createdWs = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: workDir, label: "smoke" }));
+    const workspaceId = createdWs.workspace.workspace_id;
+    const rootPaneId = createdWs.root_pane.pane_id;
+    expect(workspaceId).toMatch(/^rex:session:[0-9a-f-]{36}$/);
+    expect(createdWs.tab.tab_id).toMatch(/^rex:window:[0-9a-f-]{36}$/);
+    expect(rootPaneId).toMatch(/^rex:block:[0-9a-f-]{36}$/);
+
+    const workspaces = WorkspaceListResultSchema.parse(await client.listWorkspaces());
+    expect(workspaces.workspaces).toHaveLength(1);
+    expect(workspaces.workspaces[0]).toMatchObject({ workspace_id: workspaceId, label: "smoke" });
+
+    // 3. Tab = Rex window (`rex window new`)
+    const createdTab = TabCreatedResultSchema.parse(
+      await client.createTab({ workspaceId, cwd: workDir, label: "second" }),
+    );
+    const secondTabId = createdTab.tab.tab_id;
+    const secondPaneId = createdTab.root_pane.pane_id;
+    expect(createdTab.tab.workspace_id).toBe(workspaceId);
+    expect(secondTabId).not.toBe(createdWs.tab.tab_id);
+
+    const tabs = TabListResultSchema.parse(await client.listTabs());
+    expect(tabs.tabs.map((t) => t.tab_id).sort()).toEqual([createdWs.tab.tab_id, secondTabId].sort());
+    const panes = PaneListResultSchema.parse(await client.listPanes());
+    expect(panes.panes.map((p) => p.pane_id).sort()).toEqual([rootPaneId, secondPaneId].sort());
+
+    // 4. Literal text via `rex send` (stdin, punctuation verbatim) + Enter via `rex send-key`, read back via `rex capture`
+    await runInPane(rootPaneId, "printf '%s%s\\n' PASEO_REX_ LITERAL_OK");
+    expect(await waitForText(rootPaneId, "PASEO_REX_LITERAL_OK")).toContain("PASEO_REX_LITERAL_OK");
+
+    // 5. VT capture (`--format=vt`) keeps SGR attributes when stripAnsi is false; the text read drops them.
+    // Rex re-encodes the colour it stored, so SGR 31 comes back as 256-colour index 1 (`38;5;1`).
+    await runInPane(rootPaneId, "printf '\\033[31m%s\\033[0m\\n' PASEO_REX_RED");
+    const vt = await waitForText(rootPaneId, "PASEO_REX_RED", 10_000, false);
+    expect(vt).toMatch(/\u001b\[(?:[0-9;]*;)?(?:31|38;5;1)m(?:\u001b\[[0-9;]*m)*PASEO_REX_RED/);
+    expect(await readText(rootPaneId)).not.toContain("\u001b[");
+
+    // 6. Bracketed paste via `rex api call block.event <json>` (argv path)
+    await runInPane(rootPaneId, "./node-bin recv-paste.mjs");
+    expect(await waitForText(rootPaneId, "PASTE_READY")).toContain("PASTE_READY");
+    expect(OkResultSchema.parse(await client.sendText(rootPaneId, "PASEO_REX_BRACKET_OK", {}, true))).toEqual({
+      type: "ok",
+    });
+    const bracketed = await waitForText(rootPaneId, "GOT_PASTE:");
+    expect(bracketed).toContain('GOT_PASTE:"\\u001b[200~PASEO_REX_BRACKET_OK\\u001b[201~"');
+
+    // 7. Bracketed paste above REX_BLOCK_EVENT_ARGV_MAX_BYTES goes through `block.event -` + stdin
+    const bigLength = REX_BLOCK_EVENT_ARGV_MAX_BYTES + 8 * 1024;
+    await runInPane(secondPaneId, "./node-bin recv-paste.mjs");
+    expect(await waitForText(secondPaneId, "PASTE_READY")).toContain("PASTE_READY");
+    expect(OkResultSchema.parse(await client.sendText(secondPaneId, "x".repeat(bigLength), {}, true))).toEqual({
+      type: "ok",
+    });
+    expect(await waitForText(secondPaneId, "GOT_PASTE:", 15_000)).toContain(`GOT_PASTE:LEN=${bigLength},UNIFORM=1`);
+
+    // 8. Real OS process inspection (`block call process`) and process identity
+    const proc = await waitFor(
+      async () => PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId)),
+      (p) => p.process_info.foreground_process_group_id === p.process_info.shell_pid,
+      5000,
+    );
+    expect(proc.process_info.pane_id).toBe(rootPaneId);
+    const shellPid = proc.process_info.shell_pid;
+    if (typeof shellPid !== "number") throw new Error("rex `block call process` returned no shell pid");
+    expect(shellPid).toBeGreaterThan(0);
+    expect(proc.process_info.foreground_process_group_id).toBe(shellPid);
+    expect(isPidAlive(shellPid)).toBe(true);
+    trackedPids.add(shellPid);
+
+    const identity = PaneProcessIdentityResultSchema.parse(await client.inspectProcessIdentity(rootPaneId));
+    expect(identity.supported).toBe(true);
+    expect(identity.remote).toBe(false);
+    expect(identity.pid).toBe(proc.process_info.foreground_process_group_id);
+    expect(identity.instanceId).toBeTruthy();
+
+    // 9. Observer (`rex events --all --json`): connect, then a block in a new window is pushed as `pane.updated`
+    // (the Rex observer reports a newly seen pane as `pane.updated`; it has no added/removed events).
+    const sub = client.subscribe([{ type: "pane.updated" }]);
+    try {
+      const iter = sub[Symbol.asyncIterator]();
+      const connected = await waitForEvent(iter, (ev) => ev.event === "observer.connected");
+      expect(connected.event).toBe("observer.connected");
+
+      const third = TabCreatedResultSchema.parse(await client.createTab({ workspaceId, cwd: workDir, label: "third" }));
+      const thirdPaneId = third.root_pane.pane_id;
+      const added = await waitForEvent(
+        iter,
+        (ev) => ev.event === "pane.updated" && (ev.data as { pane?: { pane_id?: string } } | undefined)?.pane?.pane_id === thirdPaneId,
+      );
+      expect(subscriptionEventSchema.parse(added).event).toBe("pane.updated");
+
+      // `rex block close` on the window's only block
+      expect(OkResultSchema.parse(await client.closePane(thirdPaneId))).toEqual({ type: "ok" });
+      const afterClose = await waitFor(
+        async () => PaneListResultSchema.parse(await client.listPanes()).panes.map((p) => p.pane_id),
+        (ids) => !ids.includes(thirdPaneId),
+        5000,
+      );
+      expect(afterClose).not.toContain(thirdPaneId);
+    } finally {
+      sub.close();
+    }
+
+    // 10. Close the second window, then the session
+    expect(OkResultSchema.parse(await client.closeTab(secondTabId))).toEqual({ type: "ok" });
+    expect(PaneListResultSchema.parse(await client.listPanes()).panes.map((p) => p.pane_id)).toEqual([rootPaneId]);
+
+    expect(OkResultSchema.parse(await client.closeWorkspace(workspaceId))).toEqual({ type: "ok" });
+    expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
+    expect(await client.rexStatus()).toMatchObject({ running: true, sessions: 0, blocks: 0 });
+  }, 60_000);
+});
