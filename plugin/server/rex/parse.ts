@@ -526,6 +526,8 @@ export interface RexResumeRecord {
   program: string | null;
   chosen: boolean;
   trusted: boolean | null;
+  ownerPid: number | null;
+  ownerName: string | null;
 }
 
 function isNonEmptyStringArray(value: unknown): value is string[] {
@@ -544,7 +546,7 @@ export function extractResumeRecords(raw: unknown): RexResumeRecord[] {
     if (!node) return;
     if (Array.isArray(node)) {
       if (isNonEmptyStringArray(node)) {
-        out.push({ argv: node, program: null, chosen: false, trusted: null });
+        out.push({ argv: node, program: null, chosen: false, trusted: null, ownerPid: null, ownerName: null });
       } else {
         for (const item of node) visit(item);
       }
@@ -558,11 +560,15 @@ export function extractResumeRecords(raw: unknown): RexResumeRecord[] {
         ? rec.argv
         : null;
     if (argv) {
+      const owner = asRecord(rec.owner);
+      const rawOwnerPid = asNumber(owner?.pid);
       out.push({
         argv,
         program: asString(rec.program)?.trim() || null,
         chosen: rec.chosen === true,
         trusted: typeof rec.trusted === "boolean" ? rec.trusted : null,
+        ownerPid: rawOwnerPid !== undefined && Number.isSafeInteger(rawOwnerPid) && rawOwnerPid > 0 ? rawOwnerPid : null,
+        ownerName: asString(owner?.name)?.trim() || null,
       });
     }
     if (rec.record) visit(rec.record);

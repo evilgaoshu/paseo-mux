@@ -508,6 +508,9 @@ export class RexInspector {
 
       const prevFgPid = state.proc.foreground_processes[0]?.pid ?? null;
       const nextFgPid = nextProc.foreground_processes[0]?.pid ?? null;
+      if (!nextAgentKind || nextFgPid !== prevFgPid) {
+        this.blocks.liveResumePidByBlock.delete(paneId);
+      }
       let nextAgentSession: AgentSessionInfo | null = null;
       if (nextAgentKind) {
         if (nextAgentKind === state.agentKind && nextFgPid === prevFgPid && state.agentSession !== null) {
@@ -541,6 +544,7 @@ export class RexInspector {
         foreground_processes: [],
       };
       this.blocks.pendingLaunches.delete(paneId);
+      this.blocks.liveResumePidByBlock.delete(paneId);
       const nextState: RexBlockInspectState = {
         ...state,
         proc: nextProc,
@@ -623,11 +627,16 @@ export class RexInspector {
 
     const prevFgPid = state.proc.foreground_processes[0]?.pid ?? null;
     const nextFgPid = nextProc.foreground_processes[0]?.pid ?? null;
+    if (!nextAgentKind || (needProcess && nextFgPid !== prevFgPid)) {
+      this.blocks.liveResumePidByBlock.delete(paneId);
+    }
     let nextAgentSession = state.agentSession;
     if (!nextAgentKind) {
       nextAgentSession = null;
     } else if (needResume || nextAgentKind !== state.agentKind || (needProcess && nextFgPid !== prevFgPid)) {
-      nextAgentSession = await this.resolveBlockSessionRef(block, nextAgentKind, nextProc, options);
+      nextAgentSession = await this.resolveBlockSessionRef(block, nextAgentKind, nextProc, options, {
+        explicitResumeEvent: needResume,
+      });
     }
 
     const nextState: RexBlockInspectState = {
@@ -728,21 +737,22 @@ export class RexInspector {
     agentKind: string,
     proc: PaneProcessInfo,
     options: RequestOptions,
+    behavior: { explicitResumeEvent?: boolean } = {},
   ): Promise<AgentSessionInfo | null> {
     const fgProc = proc.foreground_processes[0];
+    const paneId = toRexPaneId(block.id, block.host);
+    const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
     return resolveLayeredSessionRef({
       agentKind,
       argvSourcePrefix: "rex",
       isLocal: !block.host,
       readHook: (livePids) => readRexSessionHook(block.id, agentKind, this.config.hookOpts, livePids),
-      foregroundArgv: fgProc?.argv,
-      proc,
-      pidContext: { home: this.config.hookOpts.home, env: this.config.hookOpts.env },
-      probes: this.config.getProbes(),
-      readFallback: async () => {
-        // Layer 4: Native OSC 7577 `program_resume_records`
+      readLiveResume: async (livePids) => {
+        // Native OSC 7577 `program_resume_records` (works for both local and remote Rex using Rex's own `proc` PIDs).
         const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
+        if (resumeRaw === null) return { kind: "absent" };
         const probes = this.config.getProbes();
+        const matches: Array<{ chosen: boolean; info: AgentSessionInfo }> = [];
         for (const rec of extractResumeRecords(resumeRaw)) {
           if (rec.program) {
             const recKind = probes.mapAppHint(rec.program);
@@ -750,12 +760,41 @@ export class RexInspector {
               continue;
             }
           }
+          // Reject stale records whose owner PID does not belong to the live foreground job.
+          if (rec.ownerPid !== null && livePids !== null && !livePids.has(rec.ownerPid)) {
+            continue;
+          }
           const ref = extractSessionRefFromArgv(agentKind, rec.argv);
-          if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
+          if (!ref) continue;
+          matches.push({
+            chosen: rec.chosen,
+            info: { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref },
+          });
         }
-        return null;
+        if (matches.length === 0) {
+          if (fgPid !== null && (behavior.explicitResumeEvent || this.blocks.liveResumePidByBlock.get(paneId) === fgPid)) {
+            if (behavior.explicitResumeEvent) this.blocks.liveResumePidByBlock.set(paneId, fgPid);
+            return { kind: "cleared" };
+          }
+          return { kind: "absent" };
+        }
+        const chosen = matches.filter((m) => m.chosen);
+        const pool = chosen.length > 0 ? chosen : matches;
+        const first = pool[0]!.info;
+        for (let i = 1; i < pool.length; i++) {
+          const other = pool[i]!.info;
+          if (other.kind !== first.kind || other.value !== first.value) {
+            return { kind: "ambiguous" };
+          }
+        }
+        if (fgPid !== null) this.blocks.liveResumePidByBlock.set(paneId, fgPid);
+        return { kind: "ref", info: first };
       },
-      fallbackLocalOnly: false,
+      liveResumeLocalOnly: false,
+      foregroundArgv: fgProc?.argv,
+      proc,
+      pidContext: { home: this.config.hookOpts.home, env: this.config.hookOpts.env },
+      probes: this.config.getProbes(),
     });
   }
 
