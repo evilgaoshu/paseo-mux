@@ -149,6 +149,8 @@ export interface TranscriptSnapshot {
   screen?: { itemId: string; fresh: boolean };
   items: ProviderTimelineItem[];
   timestamps: Readonly<Record<string, string>>;
+  /** Full recorded text, by item id, of the user rows whose displayed `text` was cut; used only to match submitted prompts. */
+  uncutUserText?: Readonly<Record<string, string>>;
   title?: string;
   updatedAt?: string;
   chainHead: string | null;
@@ -429,6 +431,13 @@ export interface HarnessAdapter {
     ctx: PromptDeliveryContext,
   ): Promise<{ type: "rejected"; message: string } | null>;
   submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: PromptDeliveryContext): Promise<PromptDelivery>;
+  /**
+   * Optional: undo what this CLI itself adds when it records a delivered prompt (e.g. a wrapper around a long paste, chips
+   * for the `pastedImages` images pasted ahead of it). Pure, and used only to match a transcript row to a submitted prompt,
+   * never for display: return the recorded text as it is (outer whitespace aside) when in doubt, since a false
+   * match hides someone else's message.
+   */
+  unwrapRecordedPrompt?(recorded: string, submitted: { pastedImages: number }): string;
   readonly interruptKeys: readonly string[];
   /**
    * Optional: keys that stop a turn of a pane whose backend `agent` kind is `kind`, for an adapter that serves several

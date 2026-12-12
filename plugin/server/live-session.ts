@@ -5,6 +5,7 @@ import { recordSubmittedMessage } from "./binding.js";
 import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
+import { findSubmittedRow, matchSubmittedText, userRowsSince, type RecordedUserRow, type SubmittedPrompt } from "./submitted-prompt.js";
 
 /**
  * Minimum gap between notification-driven reconciles. A burst collapses into one trailing refresh, so a fast-output
@@ -471,6 +472,16 @@ export class LiveSession {
     }
   }
 
+  /** The row among `rows` that records `prompt` (see {@link findSubmittedRow}). */
+  private findRow(rows: readonly RecordedUserRow[], prompt: SubmittedPrompt): RecordedUserRow | undefined {
+    const { adapter, state } = this.session;
+    const linked = state.binding.submittedMessages;
+    // `pending` outlives its own match (until the turn ends), so it counts as waiting only while no row is linked to it.
+    const { pending } = state;
+    const waiting = pending && !Object.values(linked).includes(pending.clientMessageId) ? [pending] : [];
+    return findSubmittedRow(rows, prompt, { adapter, linked, outstanding: [...waiting, ...state.pendingSteers] });
+  }
+
   private correlatePendingSteers(snapshot: TranscriptSnapshot): void {
     const session = this.session;
     const state = session.state;
@@ -478,13 +489,8 @@ export class LiveSession {
     let persistedSteer = false;
     const remainingSteers: typeof state.pendingSteers = [];
     for (const steer of state.pendingSteers) {
-      const matched = snapshot.items.find(
-        (item) =>
-          item.type === "user_message" &&
-          !steer.previousUserIds.has(item.id) &&
-          item.text === steer.text &&
-          state.binding.submittedMessages[item.id] === undefined,
-      );
+      const unlinked = userRowsSince(snapshot, steer).filter((row) => state.binding.submittedMessages[row.id] === undefined);
+      const matched = this.findRow(unlinked, steer);
       if (matched) {
         recordSubmittedMessage(state.binding, matched.id, steer.clientMessageId);
         persistedSteer = true;
@@ -560,14 +566,15 @@ export class LiveSession {
     // finishing turn 1 in status mode, still correlate the pending Paseo prompt id to avoid duplicate user rows.
     if (this.statusEvidence) {
       if (session.adapter.turnEvidence === "transcript") {
-        const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
+        const user = this.findRow(userRowsSince(snapshot, pending), pending);
         if (user && recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
           session.persist();
         }
       }
       return;
     }
-    const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
+    const rows = userRowsSince(snapshot, pending);
+    const user = this.findRow(rows, pending);
     if (user) {
       if (recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
         session.persist();
@@ -575,7 +582,7 @@ export class LiveSession {
       state.tracker.acceptPending();
     } else if (state.tracker.isUncertain) {
       // Only the transcript can prove an uncertain prompt arrived; status alone never settles it.
-      const foreignUserEntry = snapshot.items.some((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text !== pending.text);
+      const foreignUserEntry = rows.some((row) => matchSubmittedText(pending, row.text, session.adapter) === null);
       const nativeIdle = (state.status === "idle" || state.status === "done") && snapshot.turnState === "idle";
       if (state.tracker.settleUncertain({ nativeIdle, foreignUserEntry })) {
         state.pending = null;

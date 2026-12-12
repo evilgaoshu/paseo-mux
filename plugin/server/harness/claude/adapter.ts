@@ -27,6 +27,7 @@ import {
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
+import { unwrapClaudePrompt } from "./recorded-prompt.js";
 import {
   createClaudeTimelineState,
   foldClaudeTimeline,
@@ -112,7 +113,7 @@ export function parseClaudeSnapshot(
   updatedAt?: string,
 ): ParsedJsonlSnapshot & { usage?: ClaudeUsageSummary } {
   const parsed = parseClaudeTranscript(lines);
-  const { items, timestamps } = mapClaudeBranchToProviderItems(parsed.branch, namespace);
+  const { items, timestamps, uncutUserText } = mapClaudeBranchToProviderItems(parsed.branch, namespace);
   const observation = observeClaudeBranch(parsed.branch, {
     fallbackModel: parsed.fallbackModel,
     totalCostUsd: parsed.totalCostUsd,
@@ -122,6 +123,7 @@ export function parseClaudeSnapshot(
   return {
     items,
     timestamps,
+    ...(uncutUserText ? { uncutUserText } : {}),
     ...(parsed.title ? { title: parsed.title } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     chainHead: chainIds.at(-1) ?? null,
@@ -187,6 +189,7 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
       return {
         items: [...state.timeline.items],
         timestamps: { ...state.timeline.timestamps },
+        ...(state.timeline.uncutUserText ? { uncutUserText: { ...state.timeline.uncutUserText } } : {}),
         ...(state.transcript.title ? { title: state.transcript.title } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         chainHead: chainIds.at(-1) ?? null,
@@ -319,6 +322,7 @@ export const claudeAdapter: ClaudeAdapter = {
   openTranscript: (locator) => openClaudeTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   ...createTuiPromptSupport({ harness: "claude", label: "Claude Code", nativeKind: "claude" }),
+  unwrapRecordedPrompt: unwrapClaudePrompt,
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,

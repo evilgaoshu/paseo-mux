@@ -151,6 +151,8 @@ export interface ClaudeTimelineState {
   readonly namespace: string;
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
+  /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
+  uncutUserText?: Record<string, string>;
   pending: Map<string, { position: number; name: string; input: unknown }>;
 }
 
@@ -163,6 +165,8 @@ export function createClaudeTimelineState(namespace: string): ClaudeTimelineStat
   };
 }
 
+const USER_TEXT_LIMIT = 32_768;
+
 export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly ClaudeEntry[]): void {
   const { namespace, items, timestamps, pending } = state;
 
@@ -171,6 +175,10 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     const emit = (item: ProviderTimelineItem) => {
       if (entry.timestamp) timestamps[item.id] = entry.timestamp;
       items.push(item);
+    };
+    const emitUser = (itemId: string, messageId: string, text: string) => {
+      if (text.length > USER_TEXT_LIMIT) (state.uncutUserText ??= {})[itemId] = text;
+      emit({ type: "user_message", id: itemId, messageId, text: bounded(text, USER_TEXT_LIMIT)! });
     };
 
     if (entry.type === "system") {
@@ -208,7 +216,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       if (text) {
         const attachment = record(entry.raw.attachment);
         const messageId = string(attachment?.source_uuid) ?? entry.id;
-        emit({ type: "user_message", id: id("queued-user"), messageId, text: bounded(text, 32_768)! });
+        emitUser(id("queued-user"), messageId, text);
       }
       continue;
     }
@@ -254,7 +262,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
       const text = extractUserPromptText(entry);
       if (text) {
-        emit({ type: "user_message", id: id("user"), messageId: entry.id, text: bounded(text, 32_768)! });
+        emitUser(id("user"), entry.id, text);
       }
       continue;
     }
@@ -307,5 +315,9 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], namespace: string) {
   const state = createClaudeTimelineState(namespace);
   foldClaudeTimeline(state, branch);
-  return { items: state.items, timestamps: state.timestamps };
+  return {
+    items: state.items,
+    timestamps: state.timestamps,
+    ...(state.uncutUserText ? { uncutUserText: state.uncutUserText } : {}),
+  };
 }
