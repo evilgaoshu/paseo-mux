@@ -22,7 +22,7 @@ import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { createRexClient, parseRexVersionJson, REX_BLOCK_EVENT_ARGV_MAX_BYTES, type RexClient } from "../server/rex/client.js";
-import { parseRexPaneId, parseRexWorkspaceId } from "../server/rex/ids.js";
+import { parseRexPaneId, parseRexWorkspaceId, toRexPaneId } from "../server/rex/ids.js";
 
 /**
  * Real Superlogical `rex` integration smoke (`npm run test:rex-smoke`).
@@ -525,7 +525,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       if (!directBlockId) {
         throw new Error(`unexpected 'rex run --json' output: ${JSON.stringify(createdBlock)}`);
       }
-      const paneId = `rex:block:${directBlockId}`;
+      const paneId = toRexPaneId(directBlockId);
 
       let directPid = 0;
       let lastAgent: unknown = null;
