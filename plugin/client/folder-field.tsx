@@ -246,6 +246,7 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
                 accessibilityRole="button"
                 accessibilityLabel={`Use folder ${folder.path}`}
                 accessibilityState={{ selected: isActive }}
+                aria-selected={isActive}
                 onPressIn={onRowPressIn}
                 onPressOut={onRowPressOut}
                 onPress={() => pick(folder.path)}

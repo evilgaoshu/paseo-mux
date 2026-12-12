@@ -511,7 +511,7 @@ export function MuxSettings({ theme, layout }: PluginSurfaceProps) {
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   if (settings.status === "loading") {
     return (
-      <View style={styles.loadingState} accessibilityLabel="Loading settings" accessibilityState={{ busy: true }}>
+      <View style={styles.loadingState} accessibilityLabel="Loading settings" accessibilityState={{ busy: true }} aria-busy={true}>
         <Loading />
       </View>
     );

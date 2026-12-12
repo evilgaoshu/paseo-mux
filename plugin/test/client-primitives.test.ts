@@ -307,12 +307,17 @@ describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", 
     );
 
     const unselectedChip = Chip({ label: "Idle", selected: false, onPress: vi.fn(), styles, theme: THEME });
+    expect(unselectedChip.props?.accessibilityState).toEqual({ selected: false, disabled: false });
+    expect(unselectedChip.props?.["aria-selected"]).toBe(false);
     const unselectedChipStyle = unselectedChip.props!.style as StyleFn;
     expect(unselectedChipStyle({ pressed: false, hovered: true, focused: true })).toEqual(
       expect.arrayContaining([styles.chip, styles.controlHovered, styles.focused]),
     );
 
-    const selectedChip = Chip({ label: "All", selected: true, onPress: vi.fn(), styles, theme: THEME });
+    const selectedChip = Chip({ label: "All", selected: true, accessibilityRole: "tab", onPress: vi.fn(), styles, theme: THEME });
+    expect(selectedChip.props?.accessibilityRole).toBe("tab");
+    expect(selectedChip.props?.accessibilityState).toEqual({ selected: true, disabled: false });
+    expect(selectedChip.props?.["aria-selected"]).toBe(true);
     const selectedChipStyle = selectedChip.props!.style as StyleFn;
     expect(selectedChipStyle({ pressed: false, hovered: true, focused: true })).toEqual(
       expect.arrayContaining([styles.chipOn, styles.hovered, styles.focused]),

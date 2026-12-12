@@ -26,6 +26,7 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import { type Browser, type BrowserContext, chromium, type Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
+import { agentLabel } from "../client/helpers.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
@@ -1675,6 +1676,181 @@ esac
     for (const text of observedAlerts) {
       expect(text, `leaked RPC protocol metadata in alert/toast: ${text}`).not.toMatch(/requestType=|code=handler_error/i);
     }
+  }, 60_000);
+
+  it("exposes live aria-selected / aria-checked states in real DOM and opens/closes all sheets cleanly without Blocked aria-hidden warnings (Issue #249)", async () => {
+    await openMuxOverview(desktopPage, "e2e-ws");
+
+    // 1. Overview Status filter tabs: verify real DOM role='tab' + aria-selected initially and on switch.
+    // Scope to visible tablists because Paseo keeps previously mounted screens in the DOM.
+    const readTabs = async (tablistLabel: string) =>
+      await desktopPage
+        .locator(`[role='tablist'][aria-label='${tablistLabel}']:visible [role='tab']:visible`)
+        .evaluateAll((els) =>
+          els.map((el) => ({
+            label: el.getAttribute("aria-label") || (el.textContent || "").replace(/\s+/g, " ").trim(),
+            role: el.getAttribute("role"),
+            ariaSelected: el.getAttribute("aria-selected"),
+          })),
+        );
+
+    const statusTabsLocator = desktopPage.locator("[role='tablist'][aria-label='Status']:visible [role='tab']:visible");
+    const initialStatusTabs = await readTabs("Status");
+    expect(initialStatusTabs.length).toBeGreaterThanOrEqual(3);
+    const allTab = initialStatusTabs.find((tab) => tab.label.startsWith("All"));
+    const needsYouTab = initialStatusTabs.find((tab) => tab.label.startsWith("Needs you"));
+    expect(allTab?.ariaSelected).toBe("true");
+    expect(needsYouTab?.ariaSelected).toBe("false");
+
+    await statusTabsLocator.filter({ hasText: "Needs you" }).first().click();
+    const afterNeedsYouTabs = await readTabs("Status");
+    expect(afterNeedsYouTabs.find((tab) => tab.label.startsWith("Needs you"))?.ariaSelected).toBe("true");
+    expect(afterNeedsYouTabs.find((tab) => tab.label.startsWith("All"))?.ariaSelected).toBe("false");
+
+    await desktopPage
+      .locator("[role='tablist'][aria-label='Status']:visible [role='tab'][aria-label^='All,']:visible")
+      .first()
+      .click();
+    const resetStatusTabs = await readTabs("Status");
+    expect(resetStatusTabs.find((tab) => tab.label.startsWith("All"))?.ariaSelected).toBe("true");
+
+    // Also verify Backend filter tabs when multiple backends are visible.
+    const backendTabs = await readTabs("Backend");
+    if (backendTabs.length >= 2) {
+      expect(backendTabs.find((tab) => tab.label.startsWith("All"))?.ariaSelected).toBe("true");
+      expect(backendTabs.some((tab) => !tab.label.startsWith("All") && tab.ariaSelected === "false")).toBe(true);
+    }
+
+    // 2. SortSheet: verify real DOM role='radio' + aria-checked and Order role='tab' + aria-selected,
+    // plus open/close via both Done button click and Escape key.
+    const sortTrigger = desktopPage.locator("[aria-label^='Sort and group:']:visible").first();
+    await sortTrigger.waitFor({ state: "visible", timeout: 10_000 });
+    await sortTrigger.click();
+    const sortDialog = desktopPage.locator("[role='dialog']:visible").first();
+    await sortDialog.waitFor({ state: "visible", timeout: 10_000 });
+
+    const readSortRadios = async () =>
+      await sortDialog
+        .locator("[role='radiogroup'][aria-label='Group by'] [role='radio']")
+        .evaluateAll((els) =>
+          els.map((el) => ({
+            label: el.getAttribute("aria-label") || (el.textContent || "").replace(/\s+/g, " ").trim(),
+            ariaChecked: el.getAttribute("aria-checked"),
+          })),
+        );
+
+    const initialRadios = await readSortRadios();
+    expect(initialRadios.length).toBe(5);
+    expect(initialRadios.find((r) => r.label.startsWith("Project"))?.ariaChecked).toBe("true");
+    expect(initialRadios.find((r) => r.label.startsWith("Activity"))?.ariaChecked).toBe("false");
+
+    const initialOrderTabs = await readTabs("Order");
+    expect(initialOrderTabs.length).toBe(2);
+    expect(initialOrderTabs.filter((t) => t.ariaSelected === "true")).toHaveLength(1);
+    expect(initialOrderTabs.filter((t) => t.ariaSelected === "false")).toHaveLength(1);
+
+    await sortDialog.locator("[role='radio']").filter({ hasText: "Activity" }).first().click();
+    const afterActivityRadios = await readSortRadios();
+    expect(afterActivityRadios.find((r) => r.label.startsWith("Activity"))?.ariaChecked).toBe("true");
+    expect(afterActivityRadios.find((r) => r.label.startsWith("Project"))?.ariaChecked).toBe("false");
+
+    // Restore Project grouping and close via Done button click.
+    await sortDialog.locator("[role='radio']").filter({ hasText: "Project" }).first().click();
+    await sortDialog.locator("button, [role='button']").filter({ hasText: /^Done$/ }).first().click();
+    await sortDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    // Reopen SortSheet and close via Escape.
+    await sortTrigger.click();
+    await sortDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await desktopPage.keyboard.press("Escape");
+    await sortDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    // 3. ClosePaneSheet checkbox: open on a pane bound to a Paseo chat so the archive checkbox renders,
+    // verify real DOM role='checkbox' + aria-checked='true' initially and toggles to 'false' / 'true'.
+    const ov = await call(muxOverviewRpc, {});
+    const linkedAgent = ov.workspaces
+      .flatMap((w) => w.tabs.flatMap((t) => t.agents))
+      .find((a) => Boolean(a.paseoAgentId));
+    expect(linkedAgent).toBeDefined();
+    const linkedLabel = agentLabel(linkedAgent!);
+    const closeLinkedBtn = desktopPage
+      .locator(
+        `button[aria-label=${JSON.stringify(`Close ${linkedLabel}`)}]:visible, [role='button'][aria-label=${JSON.stringify(`Close ${linkedLabel}`)}]:visible`,
+      )
+      .first();
+    await closeLinkedBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await closeLinkedBtn.click();
+    const closeDialog = desktopPage.locator("[role='dialog']:visible").first();
+    await closeDialog.waitFor({ state: "visible", timeout: 10_000 });
+
+    const checkbox = closeDialog.locator("[role='checkbox']").first();
+    await checkbox.waitFor({ state: "visible", timeout: 10_000 });
+    expect(await checkbox.getAttribute("aria-checked")).toBe("true");
+    await checkbox.click();
+    expect(await checkbox.getAttribute("aria-checked")).toBe("false");
+    await checkbox.click();
+    expect(await checkbox.getAttribute("aria-checked")).toBe("true");
+
+    // Close via Cancel button click, then reopen and close via Escape.
+    await closeDialog.locator("button, [role='button']").filter({ hasText: /^Cancel$/ }).first().click();
+    await closeDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    await closeLinkedBtn.click();
+    await closeDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await desktopPage.keyboard.press("Escape");
+    await closeDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    // 4. PaneSheet inline close confirmation checkbox + open/close via click and Escape.
+    const moreLinkedBtn = desktopPage
+      .locator(
+        `button[aria-label=${JSON.stringify(`More for ${linkedLabel}`)}]:visible, [role='button'][aria-label=${JSON.stringify(`More for ${linkedLabel}`)}]:visible`,
+      )
+      .first();
+    await moreLinkedBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await moreLinkedBtn.click();
+    const paneDialog = desktopPage.locator("[role='dialog']:visible").first();
+    await paneDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Close pane$/ }).first().click();
+    const inlineCheckbox = paneDialog.locator("[role='checkbox']").first();
+    await inlineCheckbox.waitFor({ state: "visible", timeout: 10_000 });
+    expect(await inlineCheckbox.getAttribute("aria-checked")).toBe("true");
+    await inlineCheckbox.click();
+    expect(await inlineCheckbox.getAttribute("aria-checked")).toBe("false");
+    const paneCloseBtn = paneDialog.locator("button[aria-label='Close'], [role='button'][aria-label='Close']").first();
+    if (await paneCloseBtn.isVisible().catch(() => false)) {
+      await paneCloseBtn.click();
+    } else {
+      await desktopPage.keyboard.press("Escape");
+    }
+    await paneDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    // 5. BackendsSheet & NewSheet open/close via both click and Escape (exercising focus transitions).
+    const backendsTrigger = desktopPage.locator("[aria-label^='Backends:']:visible").first();
+    await backendsTrigger.waitFor({ state: "visible", timeout: 10_000 });
+    await backendsTrigger.click();
+    const backendsDialog = desktopPage.locator("[role='dialog']:visible").first();
+    await backendsDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await backendsDialog.locator("button[aria-label='Close'], [role='button'][aria-label='Close']").first().click();
+    await backendsDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    await backendsTrigger.click();
+    await backendsDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await desktopPage.keyboard.press("Escape");
+    await backendsDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    const newTrigger = desktopPage.locator("button:visible, [role='button']:visible").filter({ hasText: /^\+\s*New$/ }).first();
+    await newTrigger.click();
+    const newDialog = desktopPage.locator("[role='dialog']:visible").first();
+    await newDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await newDialog.getByLabel("Name", { exact: true }).focus();
+    await newDialog.locator("button[aria-label='Close'], [role='button'][aria-label='Close']").first().click();
+    await newDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    await newTrigger.click();
+    await newDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await newDialog.getByLabel("Name", { exact: true }).focus();
+    await desktopPage.keyboard.press("Escape");
+    await newDialog.waitFor({ state: "detached", timeout: 10_000 });
   }, 60_000);
 
   it("logged zero uncaught page errors, browser console violations, or daemon/plugin runtime failures", async () => {

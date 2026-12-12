@@ -291,6 +291,7 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
     // Advance past countdown expiry (30s more -> 45s elapsed): compact cache goes cold -> `1000 -> 60000` (speech cadence), dropping the 1 Hz timer with zero leaks.
     advanceBySteps(30_000);
     expect(leafText("hc:t-cooling")).toContain("cache cold est.");
+    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold less than a minute ago");
     expect(vi.getTimerCount()).toBe(2); // 1 slow 60s timer for coolingLeaf speech + 1 15s timer for idleLeaf
     const coolingRendersAtCold = contentSpy.count("hc:t-cooling");
     advanceBySteps(5_000);
@@ -305,10 +306,10 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
     for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(1);
     expect(contentSpy.count("hc:t-shell")).toBe(1);
 
-    // Advance 45s more (105s total, 60s after cold): coolingLeaf fires its single 60s speech tick and updates accessibilityLabel to cold-ago wording.
+    // Advance 45s more (105s total, 60s after cold): coolingLeaf fires its single 60s speech tick and updates accessibilityLabel to 1 minute ago.
     advanceBySteps(45_000, 15_000);
     expect(contentSpy.count("hc:t-cooling")).toBe(coolingRendersAtCold + 1);
-    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold less than a minute ago");
+    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold 1 minute ago");
 
     // Backgrounding the app pauses all remaining leaf timers; resuming catches up immediately and re-arms.
     appStateMock.currentState = "background";
@@ -330,7 +331,7 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
     expect(vi.getTimerCount()).toBe(2);
     expect(leafText("hc:t-idle")).toContain("active 3m");
     expect(leafA11yLabel("hc:t-idle")).toContain("active 3 minutes ago");
-    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold 1 minute ago");
+    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold 2 minutes ago");
 
     // Filter out active rows so only a static plain shell remains -> zero timers and zero listeners.
     mountedTree.rerender(renderSections([{ ...sectionUnchanged, items: [staticShell] }]));
