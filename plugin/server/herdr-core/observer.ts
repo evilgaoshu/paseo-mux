@@ -416,7 +416,7 @@ export class HerdrCoreObserver {
 
     const mapped = await this.snapshots.mapTerminal(nextTerm);
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
-    const prevStatus = mapHcStatusState(prev?.status);
+    const prevStatus = prevKind !== null ? mapHcStatusState(prev?.status) : "unknown";
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;
     const events: SubscriptionEventEnvelope[] = [];

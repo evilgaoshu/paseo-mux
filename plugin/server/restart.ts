@@ -3,7 +3,7 @@ import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError } from "./backend/types.js";
-import { isShellForeground } from "./shell.js";
+import { isPlainShellForeground } from "./shell.js";
 import {
   AgentListResultSchema,
   AgentStartedResultSchema,
@@ -99,7 +99,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
 
   // Clear any leftover buffered shell line input before `agent.start` types the relaunch command.
   // Only send C-e / C-u when the live foreground is a shell — never send C-c or write into a non-shell process.
-  if (isShellForeground(afterExit)) {
+  if (isPlainShellForeground(afterExit)) {
     try {
       await deps.request("pane.send_keys", { pane_id: target.paneId, keys: ["ctrl+e", "ctrl+u"] });
     } catch (error) {

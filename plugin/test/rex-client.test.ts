@@ -5,7 +5,6 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DISALLOWED_CONTROL_CHAR_RE } from "../server/backend/shell-quote.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
@@ -49,7 +48,7 @@ import {
   writeRexSessionHook,
 } from "../server/rex/client.js";
 import { extractResumeArgvs, extractResumeRecords, parseProcessPayload } from "../server/rex/parse.js";
-import { isPlainShellForeground } from "../server/rex/session-resolve.js";
+import { isPlainShellForeground } from "../server/shell.js";
 import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
 import { createCompositeBackend } from "../server/backend/composite.js";
 import { PsTableCache } from "../server/backend/ps-table-cache.js";
@@ -2496,6 +2495,7 @@ describe("RexClient security hardening (issue #154)", () => {
     expect(isPlainShellForeground(makeProc({ pid: 5006, name: "bash", argv: ["/bin/bash", "/usr/local/bin/claude-wrapper.sh"] }))).toBe(false);
     expect(isPlainShellForeground(makeProc({ pid: 5007, name: "sh", argv: ["/bin/sh", "--", "/tmp/run.sh"] }))).toBe(false);
     expect(isPlainShellForeground(makeProc({ pid: 5008, name: "bash", argv: ["bash", "-e", "/tmp/run.sh"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5011, name: "sh", argv: ["sh", "-C", "wrapper.sh"] }))).toBe(false);
 
     // Shell leader with non-shell child in same foreground process group
     expect(
@@ -2943,8 +2943,7 @@ describe("RexClient security hardening (issue #154)", () => {
     expect(prompted.agent.agent).toBe("claude");
   });
 
-  // Runs automatically once backend/shell-quote.ts extends DISALLOWED_CONTROL_CHAR_RE to include 8-bit C1 (U+0080..U+009F).
-  it.runIf(DISALLOWED_CONTROL_CHAR_RE.test("\u009b"))(
+  it(
     "rejects 8-bit C1 control characters in sendText and agentPrompt without writing",
     async () => {
       const cliCalls: string[][] = [];

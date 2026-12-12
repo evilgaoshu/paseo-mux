@@ -22,3 +22,71 @@ export function isShellForeground(proc: Pick<PaneProcessInfo, "foreground_proces
   const leader = proc.foreground_processes.find((p) => p.pid === pgid);
   return leader ? isShellProcess(leader) : false;
 }
+
+const SHELL_COMMAND_FLAG_RE = /^-[A-Za-z]*c[A-Za-z]*$/;
+const SHELL_COMMAND_LONG_FLAGS = new Set(["--command", "-command", "-file"]);
+const SHELL_OPTION_WITH_ARG = new Set([
+  "-o",
+  "+o",
+  "-O",
+  "+O",
+  "--rcfile",
+  "--init-file",
+  "--init-command",
+  "--config",
+  "--env-config",
+]);
+
+/**
+ * True when the foreground process group is a plain interactive shell rather than a shell wrapper
+ * (`sh -c ...`, `bash wrapper.sh`, or a shell group containing a non-shell child process).
+ */
+export function isPlainShellForeground(
+  proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes">,
+): boolean {
+  const pgid = proc.foreground_process_group_id;
+  if (!pgid) return false;
+  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
+  if (!leader || !isShellProcess(leader)) return false;
+  if (proc.foreground_processes.some((p) => p.pid !== leader.pid && !isShellProcess(p))) {
+    return false;
+  }
+  const shellName = programName(leader.name);
+  const rawArgv =
+    leader.argv && leader.argv.length > 0
+      ? leader.argv
+      : leader.cmdline?.trim()
+        ? leader.cmdline.trim().split(/\s+/)
+        : [];
+  const args = rawArgv.slice(1);
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg) continue;
+    if (afterDoubleDash) return false;
+    if (arg === "--" || arg === "-") {
+      afterDoubleDash = true;
+      continue;
+    }
+    const lower = arg.toLowerCase();
+    if (
+      SHELL_COMMAND_FLAG_RE.test(arg) ||
+      SHELL_COMMAND_LONG_FLAGS.has(lower) ||
+      lower.startsWith("--command=") ||
+      lower.startsWith("-command=") ||
+      lower.startsWith("-file=")
+    ) {
+      return false;
+    }
+    // `-C` takes an init-command operand in `fish`, whereas in POSIX shells (`sh`/`bash`/`zsh`) it is boolean `noclobber`.
+    if (SHELL_OPTION_WITH_ARG.has(arg) || (arg === "-C" && shellName === "fish")) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") || arg.startsWith("+")) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}

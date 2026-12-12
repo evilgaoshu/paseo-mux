@@ -27,7 +27,8 @@ import {
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
-import { detectHcAgentKind, isPlainShellForeground } from "../server/herdr-core/parse.js";
+import { detectHcAgentKind } from "../server/herdr-core/parse.js";
+import { isPlainShellForeground } from "../server/shell.js";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { HC_SEND_TIMEOUT_MS, PROMPT_REQUEST_TIMEOUT_MS } from "../server/herdr-core/transport.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
@@ -744,7 +745,8 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       { pid: 102, name: "zsh", argv: ["zsh", "-i"], cwd: "/repo" },
       { pid: 103, name: "bash", argv: ["bash", "-o", "pipefail", "-l"], cwd: "/repo" },
       { pid: 104, name: "fish", argv: ["fish", "--init-command", "echo hi"], cwd: "/repo" },
-      { pid: 105, name: "sh", argv: ["sh", "--"], cwd: "/repo" },
+      { pid: 105, name: "fish", argv: ["fish", "-C", "echo hi"], cwd: "/repo" },
+      { pid: 106, name: "sh", argv: ["sh", "--"], cwd: "/repo" },
     ];
     for (const fg of plainShells) {
       const term = mkTerm("t-shell", fg);
@@ -759,14 +761,15 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       expect(detectHcAgentKind(term, proc, probes), fg.argv.join(" ")).toBeNull();
     }
 
-    // Shell wrappers (`sh -c ...`, wrapper scripts, pwsh -Command/-File, or pgrp with non-shell child) are preserved.
+    // Shell wrappers (`sh -c ...`, wrapper scripts, POSIX `-C` noclobber + script, pwsh -Command/-File, or pgrp with non-shell child) are preserved.
     const wrapperShells = [
       { pid: 201, name: "sh", argv: ["sh", "-c", "claude"], cwd: "/repo" },
       { pid: 202, name: "bash", argv: ["bash", "-lc", "exec claude"], cwd: "/repo" },
       { pid: 203, name: "bash", argv: ["bash", "/usr/local/bin/wrap-claude.sh"], cwd: "/repo" },
       { pid: 204, name: "sh", argv: ["sh", "--", "/tmp/run-agent.sh"], cwd: "/repo" },
-      { pid: 205, name: "pwsh", argv: ["pwsh", "-Command", "claude"], cwd: "/repo" },
-      { pid: 206, name: "pwsh", argv: ["pwsh", "-File", "run.ps1"], cwd: "/repo" },
+      { pid: 205, name: "sh", argv: ["sh", "-C", "wrapper.sh"], cwd: "/repo" },
+      { pid: 206, name: "pwsh", argv: ["pwsh", "-Command", "claude"], cwd: "/repo" },
+      { pid: 207, name: "pwsh", argv: ["pwsh", "-File", "run.ps1"], cwd: "/repo" },
     ];
     for (const fg of wrapperShells) {
       const term = mkTerm("t-wrap", fg);
@@ -781,6 +784,28 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       expect(detectHcAgentKind(term, proc, probes), fg.argv.join(" ")).toBe("claude");
     }
 
+    // Live process detection takes precedence over stale OSC 7501 status.app (e.g. codex running after claude crashed).
+    const codexWithStaleClaudeStatus = mkTerm(
+      "t-codex",
+      { pid: 208, name: "codex", argv: ["codex", "--no-daemon"], cwd: "/repo" },
+      "claude-code",
+    );
+    expect(
+      detectHcAgentKind(
+        codexWithStaleClaudeStatus,
+        {
+          pane_id: "hc:t-codex",
+          shell_pid: 100,
+          foreground_process_group_id: 208,
+          tty: null,
+          foreground_processes: [
+            { pid: 208, name: "codex", argv0: "codex", argv: ["codex", "--no-daemon"], cmdline: "codex --no-daemon", cwd: "/repo" },
+          ],
+        },
+        probes,
+      ),
+    ).toBe("codex");
+
     // Shell pgrp with a non-shell child process is also NOT a plain shell.
     const pgrpWithChild = {
       pane_id: "hc:t-child",
@@ -794,11 +819,16 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     };
     expect(isPlainShellForeground(pgrpWithChild)).toBe(false);
 
-    // End-to-end: forged OSC 7501 on shell is omitted from agent.list and refused by agent.prompt; wrapper is accepted.
-    const forgedShell = mkTerm("t-forged", { pid: 300, name: "zsh", argv: ["-zsh"], cwd: "/repo" }, "claude-code");
+    // End-to-end: forged OSC 7501 on shell is omitted from agent.list, clamped to agent_status="unknown" (no workspace/tab rollup), and refused by agent.prompt; wrapper is accepted.
+    const forgedShell = {
+      ...mkTerm("t-forged", { pid: 300, name: "zsh", argv: ["-zsh"], cwd: "/repo" }, "claude-code"),
+      labels: { "herdr.space": "sp-forged", "herdr.tab": "tb-forged" },
+      status: { app: "claude-code", state: "blocked" },
+    };
     const wrappedAgent = mkTerm("t-wrap", { pid: 301, name: "sh", argv: ["sh", "-c", "claude"], cwd: "/repo" }, "claude-code");
     const termsByAddr: Record<string, ReturnType<typeof mkTerm>> = { "t-forged": forgedShell, "t-wrap": wrappedAgent };
     fake
+      .on("doc.get", () => ({ value: { spaces: [] } }))
       .on("terminal.list", () => ({ terminals: Object.values(termsByAddr) }))
       .on("terminal.get", (p) => {
         const hit = termsByAddr[String(p.terminal)];
@@ -810,6 +840,16 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
     const list = AgentListResultSchema.parse(await client.request("agent.list"));
     expect(list.agents.map((a) => [a.pane_id, a.agent])).toEqual([["hc:t-wrap", "claude"]]);
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    expect(panes.panes.find((p) => p.pane_id === "hc:t-forged")).toMatchObject({
+      agent: null,
+      agent_status: "unknown",
+    });
+    const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+    expect(workspaces.workspaces.find((w) => w.workspace_id === "hc:ws:sp-forged")?.agent_status).toBe("unknown");
+    const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+    expect(tabs.tabs.find((t) => t.tab_id === "hc:tab:sp-forged:tb-forged")?.agent_status).toBe("unknown");
 
     // Prompt against forged shell is refused with agent_not_ready (zero terminal.send).
     await expect(client.request("agent.prompt", { target: "hc:t-forged", text: "rm -rf /" })).rejects.toMatchObject({
@@ -955,11 +995,11 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
 
     expect(detected).toMatchObject({
       event: "pane.agent_detected",
-      data: { pane_id: "hc:t1", agent: null, released: true },
+      data: { pane_id: "hc:t1", agent: null, released: true, final_status: "unknown" },
     });
     expect(updated).toMatchObject({
       event: "pane.updated",
-      data: { pane: { pane_id: "hc:t1", agent: null } },
+      data: { pane: { pane_id: "hc:t1", agent: null, agent_status: "unknown" } },
     });
   });
 

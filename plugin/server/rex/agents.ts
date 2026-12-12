@@ -16,6 +16,7 @@ import {
   sanitizeBracketedText,
   stripAnsi,
 } from "../backend/shell-quote.js";
+import { isPlainShellForeground } from "../shell.js";
 import { clearRexSessionHook } from "./hooks.js";
 import {
   parseRexPaneTarget,
@@ -30,7 +31,7 @@ import { CAPTURE_MAX_BUFFER_BYTES, DEFAULT_CAPTURE_MAX_LINES } from "./transport
 import { asRecord, asString, mapRexKeyName, parseJsonSafe } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-import { isPlainShellForeground, type RexInspector } from "./session-resolve.js";
+import type { RexInspector } from "./session-resolve.js";
 
 /** Workspace/tab/pane writes and agent interaction of `RexClient`. */
 export class RexAgents {

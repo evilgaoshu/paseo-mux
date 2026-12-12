@@ -13,7 +13,7 @@ import type {
 } from "../backend/protocol.js";
 import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { stripAnsi } from "../backend/shell-quote.js";
-import { isShellProcess } from "../shell.js";
+import { isPlainShellForeground } from "../shell.js";
 import { readRexSessionHook } from "./hooks.js";
 import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
@@ -29,73 +29,6 @@ import {
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-
-const SHELL_COMMAND_FLAG_RE = /^-[A-Za-z]*c[A-Za-z]*$/;
-const SHELL_COMMAND_LONG_FLAGS = new Set(["--command", "-command", "-file"]);
-const SHELL_OPTION_WITH_ARG = new Set([
-  "-o",
-  "+o",
-  "-O",
-  "+O",
-  "--rcfile",
-  "--init-file",
-  "--init-command",
-  "-C",
-  "--config",
-  "--env-config",
-]);
-
-/**
- * True when the foreground process group is a plain interactive shell (not a shell wrapper running a command
- * or script such as `sh -c ...` or `bash wrapper.sh`, and with no non-shell sibling in the foreground group).
- */
-export function isPlainShellForeground(
-  proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes">,
-): boolean {
-  const pgid = proc.foreground_process_group_id;
-  if (!pgid) return false;
-  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
-  if (!leader || !isShellProcess(leader)) return false;
-  if (proc.foreground_processes.some((p) => p.pid !== leader.pid && !isShellProcess(p))) {
-    return false;
-  }
-  const rawArgv =
-    leader.argv && leader.argv.length > 0
-      ? leader.argv
-      : leader.cmdline?.trim()
-        ? leader.cmdline.trim().split(/\s+/)
-        : [];
-  const args = rawArgv.slice(1);
-  let afterDoubleDash = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (!arg) continue;
-    if (afterDoubleDash) return false;
-    if (arg === "--" || arg === "-") {
-      afterDoubleDash = true;
-      continue;
-    }
-    const lower = arg.toLowerCase();
-    if (
-      SHELL_COMMAND_FLAG_RE.test(arg) ||
-      SHELL_COMMAND_LONG_FLAGS.has(lower) ||
-      lower.startsWith("--command=") ||
-      lower.startsWith("-command=") ||
-      lower.startsWith("-file=")
-    ) {
-      return false;
-    }
-    if (SHELL_OPTION_WITH_ARG.has(arg)) {
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("-") || arg.startsWith("+")) {
-      continue;
-    }
-    return false;
-  }
-  return true;
-}
 
 /**
  * Detect the coding agent kind occupying a Rex block.

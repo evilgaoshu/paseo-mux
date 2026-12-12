@@ -6,6 +6,7 @@ import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
+  AgentStatus,
   PaneInfo,
   PaneListResult,
   PaneProcessIdentityResult,
@@ -332,7 +333,7 @@ export class HerdrCoreSnapshots {
     const proc = buildProcessInfo(term, null);
     const probes = this.config.getProbes();
     const agentKind = detectHcAgentKind(term, proc, probes);
-    const status = mapHcStatusState(term.status);
+    const status: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
     const completionSeq = (status === "idle" || status === "done") && turn > 0 ? turn : null;
 

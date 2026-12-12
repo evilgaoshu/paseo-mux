@@ -16,6 +16,7 @@ import type {
   TabCreatedResult,
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
+import { isPlainShellForeground } from "../shell.js";
 import { isHerdrCoreId, parseHcPaneId, parseHcTabId, parseHcWorkspaceId, toHcPaneId, toHcTabId, toHcWorkspaceId } from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, HC_SEND_TIMEOUT_MS } from "./transport.js";
 import {
@@ -24,7 +25,6 @@ import {
   DEFAULT_TAB_ID,
   detectHcAgentKind,
   type HcTerminal,
-  isPlainShellForeground,
   mapHcStatusState,
   mapKeyNameForHc,
 } from "./parse.js";
