@@ -10,6 +10,7 @@ import {
   codexTimelineSnapshot,
   createCodexTimelineState,
   extractCodexErrorMessage,
+  extractCodexUserMessageText,
   foldCodexTimeline,
   mapCodexRecordsToProviderItems,
   nonEmptyString,
@@ -300,7 +301,9 @@ function observeCodexTurnState(
     if (entry.type === "response_item" && payload) {
       if (payload.type === "message") {
         if (payload.role === "user") {
-          turnState = "working";
+          if (extractCodexUserMessageText(payload.content)) {
+            turnState = "working";
+          }
         } else if (payload.role === "assistant" && !sawTaskLifecycle) {
           if (payload.phase === "final_answer" || payload.status === "completed") {
             turnState = "idle";
@@ -562,7 +565,9 @@ export function foldCodexIncrementalState(
       } else if (entry.type === "response_item") {
         if (payload.type === "message") {
           if (payload.role === "user") {
-            state.turnState = "working";
+            if (extractCodexUserMessageText(payload.content)) {
+              state.turnState = "working";
+            }
           } else if (payload.role === "assistant" && !state.sawTaskLifecycle) {
             if (payload.phase === "final_answer" || payload.status === "completed") {
               state.turnState = "idle";

@@ -557,6 +557,7 @@ export class RexAgents {
     }
     const argv = mapAgentExecutable(params.kind, extraArgs, {
       backendLabel: "Rex",
+      codexNoDaemon: true,
       allowAliases: true,
     });
 
