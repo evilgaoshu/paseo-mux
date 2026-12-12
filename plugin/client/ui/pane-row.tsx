@@ -12,6 +12,14 @@ import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowBut
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 /**
+ * Non-breaking spaces keep `·` surrounded by whitespace inside flex-row `<Text numberOfLines={1}>` items on RN-Web,
+ * where CSS `white-space: nowrap` trims leading/trailing collapsible ASCII spaces.
+ */
+const META_SEP = "\u00A0·\u00A0";
+
+type RowMetaSlot = "project" | "host" | "harness" | "backend";
+
+/**
  * Leaf clock for one visible pane row: owns `useTick` (one timer per active row, none for static/empty/filtered rows)
  * and renders the row's main `Pressable` (with its live screen-reader `accessibilityLabel`) plus line-2 metadata.
  * Keeping static leading/title elements as props lets ticks update both visible times and VoiceOver announcements
@@ -24,6 +32,7 @@ export const PaneRowContent = memo(function PaneRowContent({
   skewMs,
   compact,
   head,
+  extraContext,
   pending,
   primary,
   busy,
@@ -41,6 +50,7 @@ export const PaneRowContent = memo(function PaneRowContent({
   skewMs: number;
   compact: boolean;
   head: string | null;
+  extraContext?: string | null;
   pending: string | null;
   primary: PrimaryRowAction;
   busy: boolean;
@@ -55,8 +65,13 @@ export const PaneRowContent = memo(function PaneRowContent({
   const nowMs = Date.now() + skewMs;
   const intervalMs = pending ? null : rowTickIntervalMs(item.agent, nowMs, compact);
   useTick(intervalMs);
-  const { place, pin, times, alert, speech } = rowTexts(item, label, nowMs, { compact, grouped: true });
-  const line2Lead = [compact ? null : head, place].filter(Boolean).join(" · ");
+  const { place, pin, times, headSuffix, alert, speech } = rowTexts(item, label, nowMs, {
+    compact,
+    grouped: true,
+    extraContext,
+  });
+  const wideHead = head && headSuffix ? `${head} ${headSuffix}` : head;
+  const line2Lead = [compact ? null : wideHead, place].filter(Boolean).join(" · ");
   const line2Pin = pin || null;
   const line2Tail = pending ?? (times || null);
   const hasLine2 = Boolean(line2Lead || line2Pin || line2Tail);
@@ -82,7 +97,7 @@ export const PaneRowContent = memo(function PaneRowContent({
             ) : null}
             {line2Pin ? (
               <>
-                {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                {line2Lead ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{META_SEP}</Text> : null}
                 <Text style={[styles.muted, styles.paneMetaPin]} numberOfLines={1}>
                   {line2Pin}
                 </Text>
@@ -90,7 +105,7 @@ export const PaneRowContent = memo(function PaneRowContent({
             ) : null}
             {line2Tail ? (
               <>
-                {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{" · "}</Text> : null}
+                {line2Lead || line2Pin ? <Text style={[styles.muted, styles.paneMetaTail]} numberOfLines={1}>{META_SEP}</Text> : null}
                 <Text
                   style={[
                     styles.muted,
@@ -211,11 +226,34 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
-  // The icon alone doesn't say which harness runs the row; name it too, unless the title or section header already does.
-  const harnessLabel = hideRowHarness ? null : (harnessBadgeSpec(agent)?.label ?? null);
+  // On compact phones `HarnessBadge` already identifies the harness; hide the redundant text label so the title has room.
+  const harnessLabel = compact || hideRowHarness ? null : (harnessBadgeSpec(agent)?.label ?? null);
   const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
   const rowProject = showRowProject ? deriveProject(item.workspace, agent.cwd).name : null;
+  const rowHost = showRowHost && remoteMachine ? remoteMachine : null;
   const rowBackend = showRowBackend ? paneBackend(agent, item.workspace) : null;
+  // Cap line-1 metadata labels so the title never gets squeezed (<=1 on compact, <=2 on wide); overflow moves to line 2.
+  const maxLine1Meta = compact ? 1 : 2;
+  const line1Slots = new Set<RowMetaSlot>();
+  const line2Extras: string[] = [];
+  const metaCandidates: Array<{ slot: RowMetaSlot; line2Text: string | null }> = [
+    ...(rowProject ? [{ slot: "project" as const, line2Text: rowProject }] : []),
+    ...(rowHost ? [{ slot: "host" as const, line2Text: rowHost }] : []),
+    ...(harness ? [{ slot: "harness" as const, line2Text: null }] : []),
+    ...(rowBackend ? [{ slot: "backend" as const, line2Text: backendLabel(rowBackend) }] : []),
+  ];
+  for (const candidate of metaCandidates) {
+    if (line1Slots.size < maxLine1Meta) {
+      line1Slots.add(candidate.slot);
+    } else if (candidate.line2Text) {
+      line2Extras.push(candidate.line2Text);
+    }
+  }
+  const line1Harness = line1Slots.has("harness") ? harness : null;
+  const line1Project = line1Slots.has("project") ? rowProject : null;
+  const line1Host = line1Slots.has("host") ? rowHost : null;
+  const line1Backend = line1Slots.has("backend") ? rowBackend : null;
+  const extraContext = line2Extras.length > 0 ? line2Extras.join(" · ") : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const finishedUnseen = isFinishedUnseen(agent);
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
@@ -243,14 +281,14 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
         <View style={styles.unseenDot} testID="mux-unseen-dot" accessibilityElementsHidden importantForAccessibility="no" />
       ) : null}
       <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
-      {harness ? <Text style={styles.paneHarness} numberOfLines={1}>{harness}</Text> : null}
-      {rowProject ? <Badge label={rowProject} size="xs" styles={styles} style={styles.paneMetaBadge} /> : null}
-      {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
-      {rowBackend ? (
+      {line1Harness ? <Text style={styles.paneHarness} numberOfLines={1}>{line1Harness}</Text> : null}
+      {line1Project ? <Badge label={line1Project} size="xs" styles={styles} style={styles.paneMetaBadge} /> : null}
+      {line1Host ? <Badge label={line1Host} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
+      {line1Backend ? (
         <Badge
-          label={backendLabel(rowBackend)}
+          label={backendLabel(line1Backend)}
           size="xs"
-          icon={<BackendIcon backend={rowBackend} color={theme.colors.foregroundMuted} size={11} />}
+          icon={<BackendIcon backend={line1Backend} color={theme.colors.foregroundMuted} size={11} />}
           styles={styles}
           style={styles.paneMetaBadge}
         />
@@ -268,6 +306,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
           skewMs={skewMs}
           compact={compact}
           head={head}
+          extraContext={extraContext}
           pending={pending}
           primary={primary}
           busy={busy || primary === "remoteLoading"}

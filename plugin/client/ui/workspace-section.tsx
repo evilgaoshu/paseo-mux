@@ -159,7 +159,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
     groupBy === "project"
       ? sectionBackends.length > 1
       : groupBy !== "backend" && (multiBackend || sectionBackends.length > 1);
-  const hideRowHarness = groupBy === "agent";
+  const hideRowHarness = groupBy === "agent" || compact;
   const terminals = `${hiddenTerminals} ${hiddenTerminals === 1 ? "terminal" : "terminals"}`;
   const handleNew = useCallback(() => onNew(targetWorkspaceId), [onNew, targetWorkspaceId]);
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);

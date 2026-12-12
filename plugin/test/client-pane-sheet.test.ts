@@ -267,6 +267,7 @@ async function renderPaneSheet(props: {
 
 async function renderClosePaneSheet(props: {
   item: ReturnType<typeof flatItem> | null;
+  styles?: Record<string, unknown>;
   onChanged?: ReturnType<typeof vi.fn>;
   onClose?: ReturnType<typeof vi.fn>;
 }) {
@@ -280,7 +281,7 @@ async function renderClosePaneSheet(props: {
   };
   const raw = ClosePaneSheet({
     item: props.item,
-    styles,
+    styles: props.styles ?? styles,
     onChanged: props.onChanged ?? vi.fn(),
     onClose: props.onClose ?? vi.fn(),
   }) as ElementNode;
@@ -1089,6 +1090,26 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
     expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chat");
+  });
+
+  it("uses styles.actions (not styles.wrap) for ClosePaneSheet action buttons so compact mode stacks them full-width", async () => {
+    const actionsStyle = { flexDirection: "column", flexWrap: "nowrap", alignItems: "stretch", gap: 8 };
+    const wrapStyle = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 };
+    const taggedStyles = new Proxy(
+      { actions: actionsStyle, wrap: wrapStyle } as Record<string, unknown>,
+      { get: (target, key) => (typeof key === "string" && key in target ? target[key] : {}) },
+    );
+
+    const item = flatItem(piAgent("hc:pane-compact", { paneId: "hc:p-compact" }));
+    const { tree } = await renderClosePaneSheet({ item, styles: taggedStyles });
+
+    const actionContainers = collectElements(
+      tree,
+      (el) => el.type === "View" && collectElements(el, (child) => child.type === Button).length === 2,
+    );
+    expect(actionContainers).toHaveLength(1);
+    expect(actionContainers[0]!.props?.style).toBe(actionsStyle);
+    expect(actionContainers[0]!.props?.style).not.toBe(wrapStyle);
   });
 
   it("guards against duplicate concurrent closes via useIsMutating and reports success, partial archive failure, and error toasts", async () => {
