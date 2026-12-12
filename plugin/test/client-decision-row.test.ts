@@ -442,4 +442,37 @@ describe("DecisionRow component", () => {
     )!;
     expect(collapsedAgainOption.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
   });
+
+  it("applies desktop hover highlight and keyboard focus ring alongside pressed feedback", async () => {
+    const darkPalette = derivePalette(DARK_COLORS);
+    const row = await renderDecisionRow({
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "Allow tool: bash",
+      at: "2026-11-12T13:10:00.000Z",
+    });
+    const styleFn = row.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    const flatten = (entries: unknown[]) =>
+      Object.assign({}, ...entries.filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === "object"));
+
+    const idle = flatten(styleFn({ pressed: false, hovered: false, focused: false }));
+    expect(idle.backgroundColor).toBeUndefined();
+    expect(idle.outlineWidth).toBeUndefined();
+
+    const hovered = flatten(styleFn({ pressed: false, hovered: true, focused: false }));
+    expect(hovered).toMatchObject({ backgroundColor: darkPalette.hoverSurface });
+
+    const focused = flatten(styleFn({ pressed: false, hovered: false, focused: true }));
+    expect(focused).toMatchObject({
+      outlineWidth: 2,
+      outlineStyle: "solid",
+      outlineColor: darkPalette.borderFocus,
+      outlineOffset: -2,
+    });
+
+    const pressed = flatten(styleFn({ pressed: true, hovered: true, focused: false }));
+    expect(pressed).toMatchObject({ opacity: 0.8 });
+    expect(pressed.backgroundColor).toBeUndefined();
+  });
 });

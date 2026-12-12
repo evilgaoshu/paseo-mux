@@ -33,9 +33,9 @@ import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
-import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { SortSheet } from "./ui/sort-sheet.js";
-import { SPACE, toneColor, useStyles } from "./ui/styles.js";
+import { SPACE, toneColor, useStyles, type WebPressableState } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
@@ -75,6 +75,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const [hostFilter, setHostFilter] = useState<HostFilter>("all");
   const [backendFilter, setBackendFilter] = useState<BackendFilter>("all");
   const [search, setSearch] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
   const [sort, setSort] = useState<OverviewSort>(DEFAULT_OVERVIEW_SORT);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -171,6 +172,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
   const clearSearch = useCallback(() => setSearch(""), []);
+  const handleSearchFocus = useCallback(() => setSearchFocused(true), []);
+  const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
 
   // A new function whenever anything a section shows changes, which is also what tells the (pure) list to re-render its
   // mounted cells; the memoized WorkspaceSection then skips the sections whose props are unchanged.
@@ -206,7 +209,13 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
             accessibilityLabel={`Backends: ${status.text}`}
             onPress={() => setSheet({ kind: "backends" })}
             hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-            style={({ pressed }) => [styles.backendsLink, { maxWidth: "100%" as const }, pressed && styles.pressed]}
+            style={({ pressed, hovered, focused }: WebPressableState) => [
+              styles.backendsLink,
+              { maxWidth: "100%" as const },
+              hovered && styles.hovered,
+              focused && styles.focused,
+              pressed && styles.pressed,
+            ]}
           >
             <Badge label={status.text} tone={status.tone} dot styles={styles} />
           </Pressable>
@@ -289,13 +298,18 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
       {connected && items.length > 0 ? (
         <View style={styles.stack}>
           <View style={styles.searchRow}>
-            <View style={[styles.searchBox, styles.grow]}>
+            <View style={[styles.searchBox, styles.grow, searchFocused && styles.searchBoxFocused]}>
+              <View style={styles.searchIcon} accessibilityElementsHidden importantForAccessibility="no">
+                <SearchIcon color={searchFocused ? theme.colors.foreground : theme.colors.foregroundMuted} size={14} />
+              </View>
               <TextInput
                 accessibilityLabel="Search panes"
                 placeholder="Search agents, terminals, hosts, folders"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 value={search}
                 onChangeText={setSearch}
+                onFocus={handleSearchFocus}
+                onBlur={handleSearchBlur}
                 autoCapitalize="none"
                 autoCorrect={false}
                 returnKeyType="search"
@@ -311,7 +325,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
               accessibilityLabel={`Sort and group: ${activeSortOption.label}, ${activeSortDirectionLabel}`}
               accessibilityHint="Opens grouping and sort options"
               onPress={openSort}
-              style={({ pressed }) => [styles.sortTrigger, pressed && styles.pressed]}
+              style={({ pressed, hovered, focused }: WebPressableState) => [
+                styles.sortTrigger,
+                hovered && styles.controlHovered,
+                focused && styles.focused,
+                pressed && styles.pressed,
+              ]}
             >
               <SortIcon color={theme.colors.foregroundMuted} size={14} />
               <Text style={styles.sortTriggerText} numberOfLines={1}>{activeSortOption.label}</Text>

@@ -11,7 +11,7 @@ import {
   formatDecisionTime,
   isLongDecisionContent,
 } from "./decision.js";
-import { HIT, paletteFor } from "./ui/styles.js";
+import { HIT, paletteFor, type WebPressableState } from "./ui/styles.js";
 
 const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: PluginTimelineItemProps<DecisionRowData>) {
   const [expanded, setExpanded] = useState(false);
@@ -33,7 +33,7 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
       accessibilityHint={expanded ? "Collapse approval details" : "Expand full approval details"}
       accessibilityState={{ expanded }}
       onPress={() => setExpanded((prev) => !prev)}
-      style={({ pressed }) => [
+      style={({ pressed, hovered, focused }: WebPressableState) => [
         {
           minHeight: HIT,
           justifyContent: "center",
@@ -44,6 +44,13 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
           borderLeftColor: colors.border,
         },
         pressed && { opacity: 0.8 },
+        hovered && !pressed && { backgroundColor: palette.hoverSurface },
+        focused && {
+          outlineWidth: 2,
+          outlineStyle: "solid" as const,
+          outlineColor: palette.borderFocus,
+          outlineOffset: -2,
+        },
       ]}
     >
       <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>

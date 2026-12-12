@@ -9,7 +9,7 @@ import { rowTexts, rowTickIntervalMs } from "../row.js";
 import { paneBackend, type FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenAgentInFlight, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
 import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
-import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
+import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 /**
  * Non-breaking spaces keep `·` surrounded by whitespace inside flex-row `<Text numberOfLines={1}>` items on RN-Web,
@@ -83,7 +83,14 @@ export const PaneRowContent = memo(function PaneRowContent({
       accessibilityHint={actionHint}
       disabled={pressDisabled}
       onPress={onPress}
-      style={({ pressed }) => [styles.row, styles.grow, { gap: 10 }, pressed && !pressDisabled && styles.pressed]}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        styles.row,
+        styles.grow,
+        { gap: 10 },
+        hovered && !pressDisabled && styles.surfaceHovered,
+        focused && !pressDisabled && styles.focusedInset,
+        pressed && !pressDisabled && styles.pressed,
+      ]}
     >
       {leading}
       <View style={styles.paneMain}>

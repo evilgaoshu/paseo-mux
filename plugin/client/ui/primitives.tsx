@@ -6,7 +6,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
 import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
 import type { OverviewGroupBy, SortDirection } from "../view.js";
-import { toneColor, type Styles, type Theme } from "./styles.js";
+import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
   label: string;
@@ -37,7 +37,13 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
-      style={({ pressed }) => [box, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        box,
+        hovered && !disabled && styles.hovered,
+        focused && !disabled && styles.focused,
+        pressed && !disabled && styles.pressed,
+        disabled && styles.disabled,
+      ]}
     >
       <Text style={text} numberOfLines={1}>{label}</Text>
     </Pressable>
@@ -58,7 +64,13 @@ export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPre
       disabled={disabled}
       onPress={onPress}
       hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
-      style={({ pressed }) => [box, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        box,
+        hovered && !disabled && styles.hovered,
+        focused && !disabled && styles.focused,
+        pressed && !disabled && styles.pressed,
+        disabled && styles.disabled,
+      ]}
     >
       <Text style={textStyle} numberOfLines={1}>{label}</Text>
     </Pressable>
@@ -78,7 +90,13 @@ export function IconButton({ icon, label, onPress, styles, color, size = 16, dis
       disabled={disabled}
       onPress={onPress}
       hitSlop={6}
-      style={({ pressed }) => [styles.iconButton, pressed && !disabled && styles.iconButtonPressed, disabled && styles.disabled]}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        styles.iconButton,
+        hovered && !disabled && styles.surfaceHovered,
+        focused && !disabled && styles.focused,
+        pressed && !disabled && styles.iconButtonPressed,
+        disabled && styles.disabled,
+      ]}
     >
       <View accessibilityElementsHidden importantForAccessibility="no">
         <Icon name={icon} size={size} color={iconColor} />
@@ -113,7 +131,13 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
       disabled={disabled}
       onPress={onPress}
       hitSlop={{ top: 7, bottom: 7, left: 2, right: 2 }}
-      style={({ pressed }) => [baseStyle, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        baseStyle,
+        hovered && !disabled && (selected ? styles.hovered : styles.controlHovered),
+        focused && !disabled && styles.focused,
+        pressed && !disabled && styles.pressed,
+        disabled && styles.disabled,
+      ]}
     >
       {icon}
       <Text style={selected ? styles.chipTextOn : styles.chipText} numberOfLines={1}>{label}</Text>
@@ -246,6 +270,11 @@ export function SortIcon({ color, size = 14 }: { color: string; size?: number })
 /** Lucide directional arrow for the overview sort trigger (`ArrowUp` for asc, `ArrowDown` for desc). */
 export function SortDirectionIcon({ dir, color, size = 12 }: { dir: SortDirection; color: string; size?: number }) {
   return <Icon name={dir === "asc" ? "ArrowUp" : "ArrowDown"} size={size} color={color} />;
+}
+
+/** Lucide magnifying glass icon for the overview search input. */
+export function SearchIcon({ color, size = 14 }: { color: string; size?: number }) {
+  return <Icon name="Search" size={size} color={color} />;
 }
 
 export function HostBadge({ host, remote, styles, theme }: { host: string; remote: boolean; styles: Styles; theme: Theme }) {

@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FolderFieldStyles {
   input: object;
+  inputFocused?: object;
   text: object;
   muted: object;
   list: object;
   option: object;
+  optionHovered?: object;
+  optionFocused?: object;
   optionLine: object;
 }
 
@@ -593,5 +596,57 @@ describe("FolderField nested scroll and keyboard inside Modal.Content (Issue #10
     expect(inputRef.focus).not.toHaveBeenCalled();
     vi.advanceTimersByTime(300);
     expect(listOf(render())).toHaveLength(1);
+  });
+
+  it("toggles inputFocused ring on TextInput focus/blur immediately and applies optionHovered/optionFocused on suggestion Pressables", async () => {
+    const { FolderField, useStyles: makeStyles } = await loadModules();
+    const styles = makeStyles(THEME, false);
+    expect(styles.inputFocused).toBeDefined();
+    expect(styles.optionHovered).toBeDefined();
+    expect(styles.optionFocused).toBeDefined();
+    mockQueryData = { folders: [{ path: "/Users/dev/repo/paseo-mux", source: "backend" }] };
+
+    const render = (editable = true) => {
+      beginRender();
+      return FolderField({
+        value: "/Users/dev/",
+        onChangeText: vi.fn(),
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        editable,
+        styles,
+      });
+    };
+
+    // Initially unfocused: TextInput uses base styles.input only.
+    let tree = render();
+    let input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    expect(input.props?.style).toBe(styles.input);
+
+    // Focus TextInput: applies inputFocused ring alongside styles.input.
+    (input.props!.onFocus as () => void)();
+    tree = render();
+    input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    expect(input.props?.style).toEqual([styles.input, styles.inputFocused]);
+
+    // Editable=false suppresses focus ring even while focused state is set.
+    const disabledTree = render(false);
+    const disabledInput = collectElements(disabledTree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    expect(disabledInput.props?.style).toBe(styles.input);
+
+    // Suggestion row Pressable applies hover and focus styles cleanly while preserving pressed opacity.
+    const row = rowsOf(tree)[0]!;
+    const rowStyleFn = row.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(flattenStyle(rowStyleFn({ pressed: false, hovered: false, focused: false }))).toEqual(flattenStyle(styles.option));
+    expect(flattenStyle(rowStyleFn({ pressed: false, hovered: true, focused: false }))).toMatchObject(styles.optionHovered!);
+    expect(flattenStyle(rowStyleFn({ pressed: false, hovered: false, focused: true }))).toMatchObject(styles.optionFocused!);
+    expect(flattenStyle(rowStyleFn({ pressed: true, hovered: true, focused: false }))).toMatchObject({ opacity: 0.75 });
+
+    // Blur TextInput: inputFocused ring clears immediately even before the 200ms suggestion-list hide timer fires.
+    (input.props!.onBlur as () => void)();
+    tree = render();
+    input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+    expect(input.props?.style).toBe(styles.input);
+    expect(listOf(tree)).toHaveLength(1);
   });
 });
