@@ -96,6 +96,7 @@ export function RemoteHostAliasPicker({
               key={host.serverId}
               accessibilityRole="radio"
               accessibilityState={{ checked: selected, disabled: busy }}
+              aria-checked={selected}
               accessibilityLabel={formatRemoteHostOptionLabel(host, availableHosts)}
               disabled={busy}
               onPress={() => setSelectedServerId(host.serverId)}
