@@ -342,16 +342,20 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const restartMutationKey = useMemo(() => ["mux", "restart", agent.terminalId] as const, [agent.terminalId]);
   const restart = useMutation({
     mutationKey: restartMutationKey,
-    mutationFn: () => restartRpc({ terminalId: agent.terminalId, paneId: agent.paneId }),
-    onSuccess: async () => {
-      markPaneSeen({ terminalId: agent.terminalId });
+    mutationFn: (target: { agent: FlatAgent["agent"]; label: string }) =>
+      restartRpc({ terminalId: target.agent.terminalId, paneId: target.agent.paneId }),
+    onSuccess: async (_result, target) => {
+      markPaneSeen({ terminalId: target.agent.terminalId });
       toast.show("Restarted; input is enabled", { variant: "success" });
       onChanged();
       // The old chat stays read-only (it was frozen): open a fresh one on the same conversation and archive the old one.
-      if (agent.paseoAgentId && navigation) {
+      // Use the pre-restart `target` snapshot captured when Restart was clicked: an overview poll during the SIGTERM ->
+      // relaunch window can transiently observe the pane at its plain shell (`paseoAgentId: null`, `provider: null`),
+      // which would otherwise skip rebinding and leave the user on a frozen chat.
+      if (target.agent.paseoAgentId && navigation) {
         try {
-          const fresh = await bindMuxChat(paseo, ready, agent, label);
-          await paseo.agents.ref(agent.paseoAgentId).archive().catch(() => undefined);
+          const fresh = await bindMuxChat(paseo, ready, target.agent, target.label);
+          await paseo.agents.ref(target.agent.paseoAgentId).archive().catch(() => undefined);
           navigation.openAgent({ agentId: fresh });
         } catch (error) {
           toast.error(`Restarted, but couldn't reopen the chat: ${errorMessage(error)}`);
@@ -669,7 +673,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
                     disabled={restarting}
                     onPress={() => {
                       if (restarting) return;
-                      restart.mutate();
+                      restart.mutate({ agent, label });
                     }}
                     styles={styles}
                   />

@@ -1539,7 +1539,7 @@ esac
         await singleDialog.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
       }
     }
-    await desktopPage.locator(".xterm, .xterm-screen, .xterm-rows").first().waitFor({ state: "visible", timeout: 20_000 });
+    await desktopPage.locator(".xterm:visible, .xterm-screen:visible, .xterm-rows:visible").first().waitFor({ state: "visible", timeout: 20_000 });
 
     const createdSinglePane = await waitFor(
       "new pane created in e2e-ws workspace via group header +",
@@ -1607,7 +1607,7 @@ esac
         await mergedDialog.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
       }
     }
-    await desktopPage.locator(".xterm, .xterm-screen, .xterm-rows").first().waitFor({ state: "visible", timeout: 20_000 });
+    await desktopPage.locator(".xterm:visible, .xterm-screen:visible, .xterm-rows:visible").first().waitFor({ state: "visible", timeout: 20_000 });
 
     await waitFor(
       "new pane opened in mergedDir from merged-group + prefill",

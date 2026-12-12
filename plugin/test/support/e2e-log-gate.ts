@@ -27,6 +27,11 @@ export const DEFAULT_HEAVY_WS_REQUEST_THRESHOLDS_MS: Readonly<Record<string, num
   "agent.create.request": 15_000,
   /** Sends SIGTERM, waits for shell settle, relaunches the agent CLI with --resume, and verifies input readiness. */
   "plugin.rpc.invoke.request:mux.agent.restart": 15_000,
+  /**
+   * Guarded split-paste delivery runs pre-send VT capture, live occupant check, paste, settle wait, re-capture,
+   * and guarded Enter. Against real Rex CLI (each call spawns a Go subprocess), Linux & macOS CI observe 2.0-2.7s.
+   */
+  send_agent_message_request: 5_000,
 };
 
 export const DEFAULT_CONTEXT_RADIUS = 2;

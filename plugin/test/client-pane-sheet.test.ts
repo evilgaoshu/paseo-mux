@@ -49,6 +49,9 @@ function resetHooks(): void {
 }
 
 const mockToast = { show: vi.fn(), error: vi.fn() };
+const mockArchiveAgent = vi.fn(async () => {});
+const mockCreateAgent = vi.fn(async (_opts?: Record<string, unknown>) => ({ id: "agent-rebound-1" }));
+const mockOpenWorkspace = vi.fn(async (_cwd?: string) => ({ agents: { create: mockCreateAgent } }));
 const mockCloseRpc = vi.fn(async (_input?: Record<string, unknown>) => ({ closed: true as const, archived: [] as string[], archiveFailures: [] as Array<{ id: string; error: string }> }));
 let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
 let mockRestartMutation: { isPending: boolean; error: unknown; mutate: ReturnType<typeof vi.fn> };
@@ -96,7 +99,10 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  usePaseo: () => ({ agents: { ref: () => ({ archive: vi.fn(async () => {}) }) } }),
+  usePaseo: () => ({
+    agents: { ref: () => ({ archive: mockArchiveAgent }) },
+    workspaces: { open: mockOpenWorkspace },
+  }),
   useRpc: (rpc?: { name?: string }) => (rpc?.name === "mux.pane.close" ? mockCloseRpc : vi.fn(async () => ({}))),
 }));
 
@@ -387,6 +393,65 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     );
     (readyButtons.find((b) => b.props?.label === "Restart")!.props!.onPress as () => void)();
     expect(mockRestartMutation.mutate).toHaveBeenCalledOnce();
+  });
+
+  it("rebinds and opens the restarted chat using the pre-restart snapshot even if an overview poll sees a transient plain shell", async () => {
+    const boundAgent = piAgent("tmux:%9", {
+      paseoAgentId: "agent-old-1",
+      provider: "mux-pi",
+      cwd: "/tmp/proj",
+      title: "Bound Agent",
+    });
+    const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+    await renderPaneSheet({ item: flatItem(boundAgent), navigation, onChanged, onClose });
+
+    // Trigger Restart so `restart.mutate({ agent, label })` captures the pre-restart bound agent snapshot.
+    const restartBtn = collectElements(
+      await renderPaneSheet({ item: flatItem(boundAgent), navigation, onChanged, onClose }),
+      (el) => el.type === Button && el.props?.label === "Restart agent",
+    )[0]!;
+    (restartBtn.props!.onPress as () => void)();
+    const confirmTree = await renderPaneSheet({ item: flatItem(boundAgent), navigation, onChanged, onClose });
+    const confirmBanner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.tone === "danger")[0]!;
+    const confirmBtn = collectElements(confirmBanner.props?.action, (el) => el.type === Button).find(
+      (b) => b.props?.label === "Restart",
+    )!;
+    (confirmBtn.props!.onPress as () => void)();
+    expect(mockRestartMutation.mutate).toHaveBeenCalledOnce();
+    const capturedTarget = mockRestartMutation.mutate.mock.calls[0]![0];
+
+    // Simulate an overview poll landing mid-restart when the pane is momentarily at its plain shell (`paseoAgentId: null`).
+    const transientShell = piAgent("tmux:%9", {
+      plain: true,
+      kind: null,
+      provider: null,
+      paseoAgentId: null,
+      canRestart: false,
+    });
+    capturedMutations.length = 0;
+    await renderPaneSheet({ item: flatItem(transientShell), navigation, onChanged, onClose });
+    const latestRestartOptions = capturedMutations.find(
+      (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[0] === "mux" && opts.mutationKey[1] === "restart",
+    )!;
+
+    mockArchiveAgent.mockClear();
+    mockCreateAgent.mockClear();
+    mockOpenWorkspace.mockClear();
+    await (latestRestartOptions.onSuccess as (result: unknown, target: unknown) => Promise<void>)(
+      { pid: 99999 },
+      capturedTarget,
+    );
+    expect(mockOpenWorkspace).toHaveBeenCalledWith("/tmp/proj");
+    expect(mockCreateAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Bound Agent",
+      }),
+    );
+    expect(mockArchiveAgent).toHaveBeenCalledOnce();
+    expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "agent-rebound-1" });
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });
 
