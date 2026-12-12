@@ -127,6 +127,7 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
     <Pressable
       accessibilityRole={accessibilityRole}
       accessibilityState={{ selected, disabled: Boolean(disabled) }}
+      aria-selected={selected}
       accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
       disabled={disabled}
       onPress={onPress}

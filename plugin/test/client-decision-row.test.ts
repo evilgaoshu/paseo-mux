@@ -339,6 +339,7 @@ describe("DecisionRow component", () => {
     expect(collapsed.props).toMatchObject({
       accessibilityRole: "button",
       accessibilityState: { expanded: false },
+      "aria-expanded": false,
     });
     const collapsedTexts = collectElements(collapsed, (el) => el.type === "Text");
     const collapsedTitle = collapsedTexts.find((el) => textContent(el) === longTitle)!;
@@ -352,6 +353,7 @@ describe("DecisionRow component", () => {
     expect(expanded.props).toMatchObject({
       accessibilityRole: "button",
       accessibilityState: { expanded: true },
+      "aria-expanded": true,
     });
     const expandedTexts = collectElements(expanded, (el) => el.type === "Text");
     const expandedTitle = expandedTexts.find((el) => textContent(el) === longTitle)!;
