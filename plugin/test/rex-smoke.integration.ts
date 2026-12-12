@@ -18,6 +18,9 @@ import {
   subscriptionEventSchema,
 } from "../server/backend/protocol.js";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { createAgentProbeTable } from "../server/backend/agent-probes.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { RestartError, restartAgent } from "../server/restart.js";
 import { createRexClient, parseRexVersionJson, REX_BLOCK_EVENT_ARGV_MAX_BYTES, type RexClient } from "../server/rex/client.js";
 import { parseRexPaneId, parseRexWorkspaceId } from "../server/rex/ids.js";
 
@@ -453,4 +456,108 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
     expect(await client.rexStatus()).toMatchObject({ running: true, sessions: 0, blocks: 0 });
   }, 60_000);
+
+  it("refuses restartAgent on a direct-launch Rex block while keeping the process and pane alive", async () => {
+    const claudeDir = join(workDir, "claude");
+    await mkdir(claudeDir, { recursive: true });
+    const fakeAgentPath = join(claudeDir, "cli.mjs");
+    await writeFile(
+      fakeAgentPath,
+      [
+        'const rule = "─".repeat(60);',
+        'process.stdout.write("\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
+        'process.stdout.write(["Fake Direct Rex Claude", "", rule, "❯ ", rule, "  ? for shortcuts"].join("\\n") + "\\n");',
+        "setInterval(() => {}, 10_000);",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const sessionUuid = "33333333-4444-4555-8666-777777777777";
+    const directClient = createRexClient({
+      rexBin: REX_BIN,
+      home: join(rexRoot, "h"),
+      env: rexEnv,
+      hookStateDir: join(rexRoot, "s", "paseo-mux", "rex-sessions-direct"),
+      localCacheTtlMs: 0,
+      remoteCacheTtlMs: 0,
+      hostListCacheTtlMs: 0,
+      debounceMs: 20,
+      probes: createAgentProbeTable([
+        {
+          kind: "claude",
+          appHints: ["claude-code"],
+          isProcess: (proc) => claudeAdapter.isOccupant(proc),
+        },
+      ]),
+    });
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await directClient.createWorkspace({ cwd: workDir, label: "direct-restart" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const paneId = createdWs.root_pane.pane_id;
+
+    try {
+      // Wait for the initial shell (below `/usr/bin/login` on macOS) to finish initializing before typing `exec`,
+      // so `tcsetattr(TCSAFLUSH)` during login/shell init cannot discard buffered PTY input.
+      const readyShell = await waitFor(
+        async () => PaneProcessInfoResultSchema.parse(await directClient.paneProcessInfo(paneId)).process_info,
+        (p) => (p.shell_pid ?? 0) > 0 && p.foreground_process_group_id === p.shell_pid,
+        5000,
+      );
+      if (!readyShell.shell_pid || readyShell.foreground_process_group_id !== readyShell.shell_pid) {
+        throw new Error(`direct-restart block never reached idle shell before exec: ${JSON.stringify(readyShell)}`);
+      }
+
+      // Replace the block's root shell in-place with `exec` so there is no surviving outer shell (`shell_pid === fgPid`).
+      const execCmd = `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgentPath)} --resume ${sessionUuid}`;
+      expect(OkResultSchema.parse(await directClient.sendText(paneId, execCmd, {}, false))).toEqual({ type: "ok" });
+      expect(OkResultSchema.parse(await directClient.paneSendKeys(paneId, ["Enter"]))).toEqual({ type: "ok" });
+
+      let directPid = 0;
+      let lastAgent: unknown = null;
+      let lastProc: unknown = null;
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const listed = await directClient.agentList();
+        const agent = listed.agents.find((a) => a.pane_id === paneId);
+        const proc = PaneProcessInfoResultSchema.parse(await directClient.paneProcessInfo(paneId)).process_info;
+        lastAgent = agent ?? null;
+        lastProc = proc;
+        if (
+          agent?.agent === "claude" &&
+          agent.agent_status === "idle" &&
+          agent.agent_session?.value === sessionUuid &&
+          proc.shell_pid &&
+          proc.shell_pid === proc.foreground_process_group_id
+        ) {
+          directPid = proc.foreground_process_group_id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (directPid <= 0) {
+        const screen = await readText(paneId).catch((e: unknown) => `<read failed: ${String(e)}>`);
+        throw new Error(
+          `direct-launch Rex block never became ready idle claude agent (shell_pid === fgPid): agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}; screen=${JSON.stringify(screen)}`,
+        );
+      }
+      trackedPids.add(directPid);
+
+      const err = await restartAgent(
+        { request: directClient.request.bind(directClient) },
+        claudeAdapter,
+        { terminalId: paneId, paneId },
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RestartError);
+      expect(String(err)).toMatch(/running directly as the pane's root process.*close the pane/);
+
+      // Process and pane MUST still be alive!
+      expect(isPidAlive(directPid)).toBe(true);
+      expect((await directClient.listPanes()).panes.some((p) => p.pane_id === paneId)).toBe(true);
+    } finally {
+      directClient.dispose();
+      await client.closeWorkspace(workspaceId).catch(() => undefined);
+    }
+  }, 30_000);
 });

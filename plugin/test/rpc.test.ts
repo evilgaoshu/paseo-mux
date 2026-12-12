@@ -877,3 +877,59 @@ it("mux.overview surfaces blockingSubprocess for local working agents only, skip
   expect(probedPids).toEqual([5100]);
   expect(fake.requestsFor("pane.process_info").filter((r) => r.params.pane_id === "p1")).toHaveLength(1);
 });
+
+it("mux.overview sets canRestart=false for known direct-launch panes (shell_pid === fgPid) and true for shell-hosted, missing shell_pid, or failed process_info", async () => {
+  fake.reply("workspace.list", {
+    type: "workspace_list",
+    workspaces: [{ workspace_id: "w1", number: 1, label: "proj", focused: true, pane_count: 4, tab_count: 1, active_tab_id: "tab1", agent_status: "idle" }],
+  });
+  fake.reply("tab.list", {
+    type: "tab_list",
+    tabs: [{ tab_id: "tab1", workspace_id: "w1", number: 1, label: "one", focused: true, pane_count: 4, agent_status: "idle" }],
+  });
+  const mkAgent = (id: string) => ({
+    ...agent(id, "tab1", "pi", `paseo-${id}`),
+    agent_status: "idle",
+    agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: `/sessions/${id}.jsonl` },
+  });
+  fake.reply("pane.list", {
+    type: "pane_list",
+    panes: [pane("p-direct", "tab1", "/a"), pane("p-shell", "tab1", "/a"), pane("p-unknown", "tab1", "/a"), pane("p-fail", "tab1", "/a")],
+  });
+  fake.reply("agent.list", {
+    type: "agent_list",
+    agents: [mkAgent("p-direct"), mkAgent("p-shell"), mkAgent("p-unknown"), mkAgent("p-fail")],
+  });
+  fake.handle("pane.process_info", (req, stream) => {
+    const paneId = String(req.params.pane_id);
+    if (paneId === "p-fail") {
+      stream.end(JSON.stringify({ id: req.id, error: { code: "pane_not_found", message: "gone" } }) + "\n");
+      return;
+    }
+    const byPane: Record<string, object> = {
+      "p-direct": { pane_id: "p-direct", shell_pid: 400, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: "node", argv0: "pi" }] },
+      "p-shell": { pane_id: "p-shell", shell_pid: 100, foreground_process_group_id: 500, foreground_processes: [{ pid: 500, name: "node", argv0: "pi" }] },
+      "p-unknown": { pane_id: "p-unknown", shell_pid: null, foreground_process_group_id: 600, foreground_processes: [{ pid: 600, name: "node", argv0: "pi" }] },
+    };
+    stream.end(JSON.stringify({ id: req.id, result: { type: "pane_process_info", process_info: byPane[paneId] } }) + "\n");
+  });
+
+  const { call } = setup({
+    harnesses: [{ ...piAdapter, inputReachable: async () => "companion" as const }],
+  });
+  const overview = muxOverviewRpc.output.parse(await call(muxOverviewRpc, {}, list([])));
+  const rows = new Map(overview.workspaces[0]!.tabs[0]!.agents.map((row) => [row.paneId, row]));
+
+  expect(rows.get("p-direct")?.canRestart).toBe(false);
+  expect(rows.get("p-shell")?.canRestart).toBe(true);
+  expect(rows.get("p-unknown")?.canRestart).toBe(true);
+  expect(rows.get("p-fail")?.canRestart).toBe(true);
+
+  // Every pane.process_info call uses cached: true and is deduplicated once per pane via processCache.
+  const procReqs = fake.requestsFor("pane.process_info");
+  for (const paneId of ["p-direct", "p-shell", "p-unknown", "p-fail"]) {
+    const matching = procReqs.filter((r) => r.params.pane_id === paneId);
+    expect(matching, paneId).toHaveLength(1);
+    expect(matching[0]?.params.cached, paneId).toBe(true);
+  }
+});

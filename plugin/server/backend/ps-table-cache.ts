@@ -26,7 +26,7 @@ export const PS_TABLE_ARGS = [
 
 const ETIME_BODY = "(?:(?:\\d+-)?(?:\\d+:)?\\d+:\\d{2}|[-?])";
 
-const LSTART_BODY =
+export const LSTART_BODY =
   "(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \\d]\\d \\d\\d:\\d\\d:\\d\\d \\d{4}";
 
 /** C-locale `ps -o lstart=`: `Thu Oct 30 22:13:44 2026` (day space-padded). Anything else (e.g. `?` for a process ps cannot inspect) is not an identity. */

@@ -20,7 +20,10 @@ import {
   subscriptionEventSchema,
 } from "../server/backend/protocol.js";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { createAgentProbeTable } from "../server/backend/agent-probes.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { createHerdrCoreClient, type HerdrCoreClient, resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
+import { RestartError, restartAgent } from "../server/restart.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -579,12 +582,24 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
   }, 25_000);
 
   it("exercises real terminal.interrupt (OSC 7501 esc vs non-7501 ctrl+c) and dedicated mux-app doc subscription alongside terminal events (#193)", async () => {
-    const rawRpcCall = (method: string, params: Record<string, unknown>): Promise<unknown> =>
+    const rawRpcCall = (method: string, params: Record<string, unknown>, timeoutMs = 5000): Promise<unknown> =>
       new Promise((resolve, reject) => {
         const sock = connect({ path: expectedSocketPath });
         sock.setEncoding("utf8");
         let buf = "";
-        sock.on("error", reject);
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sock.destroy();
+          fn();
+        };
+        const timer = setTimeout(() => {
+          finish(() => reject(new Error(`rawRpcCall(${method}) timed out after ${timeoutMs}ms`)));
+        }, timeoutMs);
+        sock.on("error", (err) => finish(() => reject(err)));
+        sock.on("close", () => finish(() => reject(new Error(`rawRpcCall(${method}) socket closed before reply`))));
         sock.on("data", (chunk: string) => {
           buf += chunk;
           let nl = buf.indexOf("\n");
@@ -595,9 +610,10 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
             if (!line) continue;
             const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
             if (msg.id === 2) {
-              sock.destroy();
-              if (msg.error) reject(new Error(msg.error.message ?? "rpc error"));
-              else resolve(msg.result);
+              finish(() => {
+                if (msg.error) reject(new Error(msg.error.message ?? "rpc error"));
+                else resolve(msg.result);
+              });
               return;
             }
           }
@@ -723,4 +739,136 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       await client.closePane(sleepPaneId).catch(() => undefined);
     }
   }, 25_000);
+
+  it("refuses restartAgent on a direct-launch herdr-core terminal while keeping the process and pane alive", async () => {
+    const rawRpcCall = (method: string, params: Record<string, unknown>, timeoutMs = 5000): Promise<unknown> =>
+      new Promise((resolve, reject) => {
+        const sock = connect({ path: expectedSocketPath });
+        sock.setEncoding("utf8");
+        let buf = "";
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sock.destroy();
+          fn();
+        };
+        const timer = setTimeout(() => {
+          finish(() => reject(new Error(`rawRpcCall(${method}) timed out after ${timeoutMs}ms`)));
+        }, timeoutMs);
+        sock.on("error", (err) => finish(() => reject(err)));
+        sock.on("close", () => finish(() => reject(new Error(`rawRpcCall(${method}) socket closed before reply`))));
+        sock.on("data", (chunk: string) => {
+          buf += chunk;
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+            if (!line) continue;
+            const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
+            if (msg.id === 2) {
+              finish(() => {
+                if (msg.error) reject(new Error(msg.error.message ?? "rpc error"));
+                else resolve(msg.result);
+              });
+              return;
+            }
+          }
+        });
+        sock.once("connect", () => {
+          sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } }) + "\n");
+          sock.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }) + "\n");
+        });
+      });
+
+    const claudeDir = join(workDir, "claude");
+    await mkdir(claudeDir, { recursive: true });
+    const fakeAgentPath = join(claudeDir, "cli.mjs");
+    await writeFile(
+      fakeAgentPath,
+      [
+        'const rule = "─".repeat(60);',
+        'process.stdout.write("\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
+        'process.stdout.write(["Fake Direct HC Claude", "", rule, "❯ ", rule, "  ? for shortcuts"].join("\\n") + "\\n");',
+        "setInterval(() => {}, 10_000);",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const sessionUuid = "22222222-3333-4444-8555-666666666666";
+    const directTerm = (await rawRpcCall("terminal.run", {
+      argv: [process.execPath, fakeAgentPath, "--resume", sessionUuid],
+      cwd: workDir,
+      keep: false,
+      outlive_parent: true,
+      wait: false,
+      labels: { "herdr.space": "directspace", "herdr.tab": "directtab" },
+    })) as { address: string };
+    const paneId = `hc:${directTerm.address}`;
+    await recordServerPids();
+
+    const directClient = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 0,
+      probes: createAgentProbeTable([
+        {
+          kind: "claude",
+          appHints: ["claude-code"],
+          isProcess: (proc) => claudeAdapter.isOccupant(proc),
+        },
+      ]),
+    });
+
+    try {
+      // Wait for herdr-core to observe the direct-launch process as an idle claude agent with its session ref.
+      const deadline = Date.now() + 8000;
+      let directPid = 0;
+      let lastAgent: unknown = null;
+      let lastProc: unknown = null;
+      while (Date.now() < deadline) {
+        const listed = await directClient.agentList();
+        const agent = listed.agents.find((a) => a.pane_id === paneId);
+        const proc = PaneProcessInfoResultSchema.parse(await directClient.paneProcessInfo(paneId)).process_info;
+        lastAgent = agent ?? null;
+        lastProc = proc;
+        if (
+          agent?.agent === "claude" &&
+          agent.agent_status === "idle" &&
+          agent.agent_session?.value === sessionUuid &&
+          proc.shell_pid &&
+          proc.shell_pid === proc.foreground_process_group_id
+        ) {
+          directPid = proc.foreground_process_group_id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (directPid <= 0) {
+        throw new Error(
+          `direct-launch herdr-core terminal never became ready idle claude agent (shell_pid === fgPid): agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}`,
+        );
+      }
+      trackedPids.add(directPid);
+
+      const err = await restartAgent(
+        { request: directClient.request.bind(directClient) },
+        claudeAdapter,
+        { terminalId: paneId, paneId },
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RestartError);
+      expect(String(err)).toMatch(/running directly as the pane's root process.*close the pane/);
+
+      // Process and pane MUST still be alive!
+      expect(isPidAlive(directPid)).toBe(true);
+      expect((await directClient.listPanes()).panes.some((p) => p.pane_id === paneId)).toBe(true);
+    } finally {
+      directClient.dispose();
+      await client.closePane(paneId).catch(() => undefined);
+    }
+  }, 20_000);
 });

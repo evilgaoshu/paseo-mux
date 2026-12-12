@@ -93,6 +93,11 @@ Installing from a directory (`paseo plugin install /path`) skips this step; run 
 | Only an idle or finished agent can be restarted | Wait until it is idle |
 | … reports no saved session … | Nothing to resume; restart the agent by hand |
 | The pane's foreground process isn't … | The pane runs something else now; refresh |
+| … is running directly as the pane's root process, so restarting it would close the pane. Restart it manually in the terminal. | The pane has no outer interactive shell behind the agent; restart it by hand in the terminal |
+| The pane's root process is not an interactive shell, so stopping … would close the pane. Restart it manually in the terminal. | The pane's root process is a wrapper (for example `sh -c …`, a script, or `env`), not an interactive shell; restart the agent by hand in the terminal |
+| Could not confirm a surviving interactive shell behind …; nothing was changed. Restart it manually in the terminal. | Mux could not inspect the pane's root shell process, so it refused to send `SIGTERM`; restart the agent by hand in the terminal |
+| Could not verify the agent process identity before restart (…); nothing was changed. | Mux could not read the live process start time before `SIGTERM`; try again or restart in the terminal |
+| The pane's foreground process changed before restart; nothing was changed. | Another process took over (or the PID was reused) before `SIGTERM`; refresh and try again |
 | … didn't exit within 5 s; nothing was started | Quit it in the terminal |
 | … stopped, but starting it again failed: … | Run the command shown in the pane |
 | … input couldn't be verified after 30 s | Pi: check the companion is current |

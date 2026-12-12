@@ -12,8 +12,19 @@ import { cacheInfo } from "./activity.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
-import type { AgentFacts } from "./rpc-probes.js";
+import { fetchCachedPaneProcess, type AgentFacts } from "./rpc-probes.js";
 import { errorMessage } from "./rpc-support.js";
+
+function isKnownDirectLaunch(proc: PaneProcessInfo | null | undefined): boolean {
+  return Boolean(
+    proc &&
+      typeof proc.shell_pid === "number" &&
+      proc.shell_pid > 0 &&
+      typeof proc.foreground_process_group_id === "number" &&
+      proc.foreground_process_group_id > 0 &&
+      proc.shell_pid === proc.foreground_process_group_id,
+  );
+}
 
 export interface BuildOverviewSnapshotOptions {
   paseo: PaseoApi;
@@ -88,10 +99,26 @@ export async function buildOverviewSnapshot(
       void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
     }
     const workingAgents = agents.filter((agent) => !isPlain(agent) && agent.agent_status === "working");
+    const isRestartEligible = (agent: AgentInfo): boolean => {
+      if (isPlain(agent)) return false;
+      if ((remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null) return false;
+      const resolved = ownerAdapter(reconciled, agent, resolver);
+      const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
+      return Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session);
+    };
+    const restartCandidates = agents.filter(isRestartEligible);
     const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
-    const [inputReady, blockingSubprocesses] = await Promise.all([
+    const [inputReady, blockingSubprocesses, restartProcesses] = await Promise.all([
       probes.readInputReady(active.req, agents, reconciled, enabled, processCache),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
+      Promise.all(
+        restartCandidates.map(async (agent): Promise<[string, PaneProcessInfo | null]> => {
+          const proc = fetchedProcesses.has(agent.terminal_id)
+            ? fetchedProcesses.get(agent.terminal_id) ?? null
+            : await fetchCachedPaneProcess(active.req, agent.pane_id, processCache);
+          return [agent.terminal_id, proc];
+        }),
+      ).then((entries) => new Map(entries)),
     ]);
     const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
       const owner = ownerAdapter(reconciled, agent, resolver);
@@ -258,7 +285,7 @@ export async function buildOverviewSnapshot(
                 return mode === null ? null : mode === "companion";
               })(),
               inputMode: inputReady.get(agent.terminal_id) ?? null,
-              canRestart: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
+              canRestart: isRestartEligible(agent) && !isKnownDirectLaunch(restartProcesses.get(agent.terminal_id)),
               sessionRef: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null ? sessionRefOf(agent) : null,
               paneNumber: paneNumber.get(agent.pane_id) ?? null,
               paneLabel: paneLabel.get(agent.pane_id) ?? null,

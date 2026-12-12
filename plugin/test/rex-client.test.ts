@@ -2055,6 +2055,20 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     expect(parseProcessPayload("rex:block:b-1", { child: login, foreground: login, ancestors: [login] }, null).shell_pid).toBe(2891);
   });
 
+  it("returns shell_pid: null for partial foreground-only payloads without child/ancestors/shell_pid/pid", () => {
+    const partial = parseProcessPayload(
+      "rex:block:b-partial",
+      { foreground: { pid: 5555, name: "claude", argv0: "claude", cwd: "/repo" } },
+      null,
+    );
+    expect(partial.shell_pid).toBeNull();
+    expect(partial.foreground_process_group_id).toBe(5555);
+
+    const fgPidOnly = parseProcessPayload("rex:block:b-fg-only", { foreground_pid: 6666 }, null);
+    expect(fgPidOnly.shell_pid).toBeNull();
+    expect(fgPidOnly.foreground_process_group_id).toBe(6666);
+  });
+
   it("parses foreground.script for interpreter-based agent detection without full argv and normalizes TTY strings", () => {
     const claudeProc = parseProcessPayload(
       "rex:block:b-claude",

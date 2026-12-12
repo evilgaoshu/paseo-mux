@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { processInstanceId, type ProcessIdentityDeps } from "../server/harness/process-identity.js";
+import { processInstanceId, readLiveLocalProcess, type ProcessIdentityDeps } from "../server/harness/process-identity.js";
 
 const psDeps = (stdout: string) => {
   const execFile = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout }));
@@ -99,6 +99,130 @@ describe("processInstanceId", () => {
       await expect(processInstanceId(5, linux("5 (node) S 1 2 3\n").deps)).rejects.toThrow(/malformed/);
       await expect(processInstanceId(5, linux("garbage").deps)).rejects.toThrow(/malformed/);
       await expect(processInstanceId(5, linux("").deps)).rejects.toThrow(/malformed/);
+    });
+  });
+});
+
+describe("readLiveLocalProcess", () => {
+  const linuxStatWithState = (pid: number, comm: string, state: string, starttime: string) => {
+    const rest = Array.from({ length: 50 }, (_, i) => String(i + 4));
+    rest[22 - 4] = starttime;
+    return `${pid} (${comm}) ${state} ${rest.join(" ")}\n`;
+  };
+
+  it("rejects non-positive or fractional pids without touching /proc or ps", async () => {
+    const readFile = vi.fn<ProcessIdentityDeps["readFile"]>(async () => "");
+    const execFile = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout: "" }));
+    for (const pid of [0, -1, 1.5, NaN]) {
+      await expect(readLiveLocalProcess(pid, { readFile, execFile, platform: "darwin" })).rejects.toThrow(/invalid pid/);
+      await expect(readLiveLocalProcess(pid, { readFile, execFile, platform: "linux" })).rejects.toThrow(/invalid pid/);
+    }
+    expect(readFile).not.toHaveBeenCalled();
+    expect(execFile).not.toHaveBeenCalled();
+  });
+
+  it("refuses win32 (fail closed)", async () => {
+    await expect(readLiveLocalProcess(42, { platform: "win32" })).rejects.toThrow(/unsupported on win32/);
+  });
+
+  describe("linux /proc", () => {
+    const makeLinuxDeps = (files: Record<string, string | Error>) => {
+      const readFile = vi.fn<ProcessIdentityDeps["readFile"]>(async (path) => {
+        const value = files[path];
+        if (value instanceof Error) throw value;
+        if (value === undefined) throw new Error(`ENOENT: ${path}`);
+        return value;
+      });
+      const execFile = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout: "unused" }));
+      return { readFile, execFile, deps: { readFile, execFile, platform: "linux" as const } };
+    };
+
+    it("parses /proc/<pid>/stat and /proc/<pid>/cmdline including comm with spaces/parens", async () => {
+      const { readFile, execFile, deps } = makeLinuxDeps({
+        "/proc/321/stat": linuxStatWithState(321, "zsh (login)", "S", "987654"),
+        "/proc/321/cmdline": "-zsh\0-i\0\0",
+      });
+      await expect(readLiveLocalProcess(321, deps)).resolves.toEqual({
+        pid: 321,
+        name: "zsh (login)",
+        argv: ["-zsh", "-i"],
+        cmdline: "-zsh -i",
+        instanceId: "321@987654",
+      });
+      expect(readFile).toHaveBeenCalledWith("/proc/321/stat", "utf8");
+      expect(readFile).toHaveBeenCalledWith("/proc/321/cmdline", "utf8");
+      expect(execFile).not.toHaveBeenCalled();
+    });
+
+    it("refuses zombie or dead states (Z, X, x) and missing state", async () => {
+      for (const state of ["Z", "X", "x"]) {
+        const { deps } = makeLinuxDeps({
+          "/proc/12/stat": linuxStatWithState(12, "zsh", state, "555"),
+          "/proc/12/cmdline": "-zsh\0",
+        });
+        await expect(readLiveLocalProcess(12, deps), state).rejects.toThrow(/not alive/);
+      }
+      const { deps: emptyAfterParen } = makeLinuxDeps({
+        "/proc/12/stat": "12 (zsh)   \n",
+        "/proc/12/cmdline": "-zsh\0",
+      });
+      await expect(readLiveLocalProcess(12, emptyAfterParen)).rejects.toThrow(/not alive/);
+    });
+
+    it("refuses empty /proc/<pid>/cmdline or malformed stat", async () => {
+      for (const cmdline of ["", "\0", "\0\0"]) {
+        const { deps } = makeLinuxDeps({
+          "/proc/12/stat": linuxStatWithState(12, "zsh", "S", "555"),
+          "/proc/12/cmdline": cmdline,
+        });
+        await expect(readLiveLocalProcess(12, deps)).rejects.toThrow(/empty \/proc cmdline/);
+      }
+      const { deps: badStat } = makeLinuxDeps({
+        "/proc/12/stat": "12 (zsh) S 1 2 3\n",
+        "/proc/12/cmdline": "-zsh\0",
+      });
+      await expect(readLiveLocalProcess(12, badStat)).rejects.toThrow(/no start time/);
+    });
+  });
+
+  describe("darwin / POSIX targeted ps", () => {
+    it("runs targeted per-pid ps -ww with LC_ALL=C (never psTableCache) and parses stat, lstart, ucomm, args", async () => {
+      const execFile = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({
+        stdout: "Ss   Sat Nov  7 03:04:05 2026     zsh   -zsh -l\n",
+      }));
+      const psTableCache = { get: vi.fn(async () => ({ table: null, fromCache: false })) };
+      const proc = await readLiveLocalProcess(77, { execFile, psTableCache, platform: "darwin" });
+      expect(proc).toEqual({
+        pid: 77,
+        name: "zsh",
+        argv: ["-zsh", "-l"],
+        cmdline: "-zsh -l",
+        instanceId: "77@Sat Nov  7 03:04:05 2026",
+      });
+      expect(psTableCache.get).not.toHaveBeenCalled();
+      expect(execFile).toHaveBeenCalledTimes(1);
+      const [file, args, options] = execFile.mock.calls[0]!;
+      expect(file).toBe("/bin/ps");
+      expect(args).toEqual(["-ww", "-p", "77", "-o", "stat=,lstart=,ucomm=,args="]);
+      expect(options.timeout).toBe(2000);
+      expect(options.env.LC_ALL).toBe("C");
+    });
+
+    it("refuses zombie processes, unrecognised lstart, empty args, and unexpected line counts", async () => {
+      const cases = [
+        { stdout: "Z    Thu Oct 30 22:13:44 2026 zsh -zsh\n", match: /zombie/ },
+        { stdout: "Z+   Thu Oct 30 22:13:44 2026 sh /bin/sh\n", match: /zombie/ },
+        { stdout: "Ss   ? zsh -zsh\n", match: /unrecognised process line/ },
+        { stdout: "Ss   Thu Okt 30 22:13:44 2026 zsh -zsh\n", match: /unrecognised process line/ },
+        { stdout: "Ss   Thu Oct 30 22:13:44 2026 zsh\n", match: /empty args/ },
+        { stdout: "Ss   Thu Oct 30 22:13:44 2026 zsh   \n", match: /empty args/ },
+        { stdout: "\n", match: /unexpected output/ },
+        { stdout: "Ss Thu Oct 30 22:13:44 2026 zsh -zsh\nSs Thu Oct 30 22:13:44 2026 zsh -zsh\n", match: /unexpected output/ },
+      ];
+      for (const tc of cases) {
+        const { deps } = psDeps(tc.stdout);
+        await expect(readLiveLocalProcess(9, deps), tc.stdout).rejects.toThrow(tc.match);
+      }
     });
   });
 });
