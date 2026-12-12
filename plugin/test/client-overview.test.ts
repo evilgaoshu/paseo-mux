@@ -22,6 +22,13 @@ interface TestRemoteHostsState {
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
   readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
+  readonly availableHosts?: readonly { readonly serverId: string; readonly label: string; readonly status: RemoteHostConnectionStatus }[];
+  readonly aliases?: Readonly<Record<string, string>>;
+  readonly canEditAliases?: boolean;
+  readonly savingAliases?: boolean;
+  readonly aliasSaveError?: string | null;
+  readonly setAlias?: (machine: string, serverId: string) => Promise<boolean>;
+  readonly removeAlias?: (machine: string) => Promise<boolean>;
 }
 
 let mockOverviewState: {
@@ -152,6 +159,7 @@ const ClosePaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
 const SortSheet = () => null;
+const RemoteHostAliasSheet = () => null;
 
 vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
@@ -160,6 +168,7 @@ vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet }));
+vi.mock("../client/ui/remote-host-alias-picker.js", () => ({ RemoteHostAliasSheet }));
 
 interface ElementNode {
   type: unknown;
@@ -1122,6 +1131,44 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     const rexLegacyTree = renderSection(rexWorkspaces, null);
     expect(textContent(rexLegacyTree)).toContain("Remote host · set up Paseo on homelab to attach chats");
     expect(collectElements(rexLegacyTree, (el) => el.type === RowButton && el.props?.label === "Copy setup command")).toHaveLength(1);
+
+    // 7. Unmatched remote section offers a "Map host" entry point when non-current Paseo hosts are configured (#248).
+    const onMapHost = vi.fn();
+    const renderSectionWithMap = (
+      workspaces: readonly OverviewWorkspace[],
+      remoteHosts: TestRemoteHostsState,
+    ) => {
+      const [section] = paneSections(workspaces, "all", "");
+      return RealWorkspaceSection.type({
+        section,
+        skewMs: 0,
+        multiHost: true,
+        remoteHosts,
+        compact: false,
+        theme,
+        styles,
+        navigation: { openAgent: vi.fn(), openWorkspace: vi.fn() },
+        onChanged: vi.fn(),
+        onMore: vi.fn(),
+        onNew: vi.fn(),
+        onMapHost,
+      });
+    };
+    const mappableHosts: TestRemoteHostsState = {
+      ...makeHosts([["homelab", { kind: "unmatched" }]]),
+      availableHosts: [{ serverId: "srv_box", label: "My Home Server", status: "online" }],
+      canEditAliases: true,
+      setAlias: vi.fn(async () => true),
+    };
+    const mapTree = renderSectionWithMap(rexWorkspaces, mappableHosts);
+    const mapBtn = collectElements(mapTree, (el) => el.type === RowButton && el.props?.label === "Map host")[0];
+    expect(mapBtn).toBeDefined();
+    (mapBtn!.props!.onPress as () => void)();
+    expect(onMapHost).toHaveBeenCalledExactlyOnceWith("homelab");
+
+    // When no other Paseo hosts are configured, "Map host" is hidden.
+    const noTargetTree = renderSectionWithMap(rexWorkspaces, { ...mappableHosts, availableHosts: [] });
+    expect(collectElements(noTargetTree, (el) => el.type === RowButton && el.props?.label === "Map host")).toEqual([]);
   });
 });
 

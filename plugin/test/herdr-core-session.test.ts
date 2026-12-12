@@ -230,12 +230,12 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
     expect(extractSessionRefFromArgv("pi", ["pi", "--session", "/tmp/../etc/passwd"])).toBeNull();
   });
 
-  it("resolves in strict priority: hook > foreground.argv > persisted terminals.json resume.words, and rejects symlinks", async () => {
+  it("resolves in strict priority: hook > live OSC 7577 resume.words > foreground.argv, and rejects symlinks", async () => {
     const hookStateDir = join(dir, "hc-hooks");
     const hcStateDir = join(dir, "hc-state");
     await mkdir(hcStateDir, { recursive: true });
 
-    // Layer 3: persisted herdr-core terminals.json with nested resume.words[pid].record.argv
+    // Live PID-matched OSC 7577 record in herdr-core terminals.json
     await writeFile(
       join(hcStateDir, "terminals.json"),
       JSON.stringify({
@@ -263,7 +263,7 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
       value: "/home/u/.pi/agent/sessions/from-osc7577.jsonl",
     });
 
-    // Layer 2 beats Layer 3
+    // Live PID-matched OSC 7577 beats static launch-time foreground.argv (handles in-process session switch)
     expect(
       await resolveHcSessionRef(
         {
@@ -274,9 +274,22 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
         },
         { hookStateDir, hcStateDir },
       ),
+    ).toMatchObject({ value: "/home/u/.pi/agent/sessions/from-osc7577.jsonl" });
+
+    // When this foreground PID has no OSC 7577 entry yet, foreground.argv resolves (never borrows another PID's record)
+    expect(
+      await resolveHcSessionRef(
+        {
+          address: "t7",
+          agentKind: "pi",
+          foregroundPid: 96248,
+          foregroundArgv: ["pi", "--session", "/home/u/.pi/agent/sessions/from-argv.jsonl"],
+        },
+        { hookStateDir, hcStateDir },
+      ),
     ).toMatchObject({ value: "/home/u/.pi/agent/sessions/from-argv.jsonl" });
 
-    // Layer 1 (hook) beats Layer 2
+    // Layer 1 (hook) beats live OSC 7577 and foreground.argv
     await writeHcSessionHook(
       { address: "t7", agent: "pi", kind: "path", value: "/home/u/.pi/agent/sessions/from-hook.jsonl" },
       { hookStateDir },

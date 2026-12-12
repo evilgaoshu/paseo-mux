@@ -134,6 +134,11 @@ export const codexAdapter: CodexAdapter = {
   muxIntegration: "codex",
   binding: "native-ref",
   sessionRefTiming: "lazy",
+  unresolvedSessionNotice: {
+    title: "Codex replies are hidden in this chat",
+    description:
+      "Codex is running against its shared background daemon without reporting a session ID to this terminal, so Paseo cannot locate its transcript file. Launch Codex via Mux (+ New) or restart it with `codex --no-daemon` to show replies here.",
+  },
   turnEvidence: "transcript",
   launch: {
     kind: "codex",

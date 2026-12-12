@@ -27,6 +27,12 @@ import {
   type PaneProcessIdentityResult,
   type PaneProcessInfo,
 } from "./backend/protocol.js";
+import {
+  processInstanceId,
+  readLiveLocalProcess,
+  type LiveLocalProcess,
+  type ProcessIdentityReadOptions,
+} from "./backend/process-instance.js";
 import { extractSessionRefFromArgv, stripSessionArgsFromArgv } from "./backend/session-ref.js";
 import { BackendError } from "./backend/types.js";
 
@@ -34,7 +40,8 @@ export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, PromptDeliveryContext } from "./harness/types.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
-import { isShellForeground } from "./shell.js";
+import { isPlainShellForeground } from "./shell.js";
+import { verifySurvivingParentShell } from "./signal-guard.js";
 import { supportsConfigure } from "./config.js";
 
 export interface ResetOrigin {
@@ -57,6 +64,10 @@ export interface ResetInPaneDeps {
   inProcessTimeoutMs?: number;
   /** Override pre-reset idle-settle grace window after Paseo's archive interrupt (default 1500ms). */
   idleSettleMs?: number;
+  /** Live local process identity reader (default: `processInstanceId`). */
+  readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Live local process inspector for confirming a surviving parent shell (default: `readLiveLocalProcess`). */
+  inspectLocalProcess?: (pid: number) => Promise<LiveLocalProcess>;
 }
 
 const START_TIMEOUT_MS = 30_000;
@@ -90,10 +101,7 @@ function isNotFound(error: unknown): boolean {
 }
 
 function isIdleShell(proc: PaneProcessInfo): boolean {
-  if (proc.shell_pid != null && proc.foreground_process_group_id != null) {
-    return proc.foreground_process_group_id === proc.shell_pid;
-  }
-  return isShellForeground(proc);
+  return isPlainShellForeground(proc);
 }
 
 /**
@@ -131,6 +139,9 @@ export async function resetAgentInPane(
   const realpath = deps.realpath ?? defaultRealpath;
   const inProcessTimeoutMs = deps.inProcessTimeoutMs ?? IN_PROCESS_RESET_TIMEOUT_MS;
   const idleSettleMs = deps.idleSettleMs ?? IDLE_SETTLE_MS;
+  const readInstanceId =
+    deps.readProcessInstanceId ?? ((pid: number, options?: ProcessIdentityReadOptions) => processInstanceId(pid, options));
+  const inspectLocal = deps.inspectLocalProcess ?? ((pid: number) => readLiveLocalProcess(pid));
   const cwd = config.cwd;
 
   if (!isAbsolute(cwd)) throw new LaunchError(`Working directory must be an absolute path: ${cwd}`, "invalid_cwd");
@@ -285,6 +296,17 @@ export async function resetAgentInPane(
         );
       }
 
+      let initialInstanceResult: { ok: true; id: string } | { ok: false; error: unknown };
+      try {
+        initialInstanceResult = { ok: true, id: await readInstanceId(pid, { fresh: true }) };
+      } catch (error) {
+        initialInstanceResult = { ok: false, error };
+      }
+      if (signal.aborted) throw abortedError();
+      if (initialInstanceResult.ok && identityCheck?.instanceId && identityCheck.instanceId !== initialInstanceResult.id) {
+        throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before reset; nothing was changed`);
+      }
+
       previousPid = pid;
       oldRef = sessionRefOf(liveAgent);
       agentName = liveAgent.name ?? undefined;
@@ -333,12 +355,19 @@ export async function resetAgentInPane(
         canApplyConfigInProcess = mode === "companion" || mode === true;
       }
 
+      let stage1Wrote = false;
       if (resetCmd && oldRef !== null && !hasArgvPinnedSession && canApplyConfigInProcess) {
         const submitReset = adapter.submitInProcessReset
           ? () => adapter.submitInProcessReset!(resetTarget, promptCtx)
           : () => adapter.submitPrompt({ ...resetTarget, ref: null }, resetCmd, promptCtx);
 
-        const delivery = await submitReset().catch(() => ({ type: "rejected" as const, message: "reset delivery failed" }));
+        const delivery = await submitReset().catch((error) => ({
+          type: "uncertain" as const,
+          message: describe(error),
+        }));
+        if (delivery.type !== "rejected") {
+          stage1Wrote = true;
+        }
         if (signal.aborted) throw abortedError();
 
         if (delivery.type === "accepted" || delivery.type === "uncertain") {
@@ -413,12 +442,77 @@ export async function resetAgentInPane(
       }
 
       // Stage 2 Step A: Stop the existing occupant so the pane returns to its shell for a clean launch.
+      const stage2OutcomeSuffix = stage1Wrote
+        ? "; no signal was sent, but an in-process reset already wrote to the terminal. Check the pane in a terminal."
+        : "; nothing was changed";
       const preKill = await foreground();
       if (signal.aborted) throw abortedError();
       if (adapter.isOccupant(preKill)) {
-        if (preKill.foreground_process_group_id !== pid) {
-          throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before restart; nothing was changed`);
+        if (preKill.pane_id !== target.paneId || preKill.foreground_process_group_id !== pid) {
+          throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`);
         }
+
+        const preKillAgent = (await listTargetedAgents()).find((candidate) => candidate.terminal_id === origin.terminalId);
+        if (signal.aborted) throw abortedError();
+        if (
+          !preKillAgent ||
+          preKillAgent.agent !== kind ||
+          preKillAgent.pane_id !== target.paneId ||
+          (preKillAgent.agent_status !== "idle" && preKillAgent.agent_status !== "done")
+        ) {
+          const status = preKillAgent?.agent_status ?? "changed";
+          throw fail(
+            "not_ready",
+            preKillAgent && preKillAgent.agent === kind && preKillAgent.pane_id === target.paneId
+              ? `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session`
+              : `The agent in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`,
+          );
+        }
+
+        const shellCheck = await verifySurvivingParentShell(preKill, pid, inspectLocal);
+        if (signal.aborted) throw abortedError();
+        if (!shellCheck.ok) {
+          if ((shellCheck.reason === "direct_launch" || shellCheck.reason === "non_shell_root") && !stage1Wrote) {
+            return null;
+          }
+          if (shellCheck.reason === "direct_launch") {
+            throw fail(
+              "not_ready",
+              `${adapter.label} is running directly as the pane's root process, so stopping it would close the pane, and an in-process reset already wrote to the terminal. Check the pane in a terminal.`,
+            );
+          }
+          if (shellCheck.reason === "non_shell_root") {
+            throw fail(
+              "not_ready",
+              `The pane's root process is not an interactive shell, so stopping ${adapter.label} would close the pane, and an in-process reset already wrote to the terminal. Check the pane in a terminal.`,
+            );
+          }
+          throw fail(
+            "not_ready",
+            `Could not confirm a surviving interactive shell behind ${adapter.label}${stage2OutcomeSuffix}`,
+          );
+        }
+
+        if (!initialInstanceResult.ok) {
+          throw fail(
+            "not_ready",
+            `Could not verify the agent process identity before restart (${describe(initialInstanceResult.error)})${stage2OutcomeSuffix}`,
+          );
+        }
+
+        let currentInstanceId: string;
+        try {
+          currentInstanceId = await readInstanceId(pid, { fresh: true });
+        } catch (error) {
+          throw fail(
+            "not_ready",
+            `Could not verify the agent process identity before restart (${describe(error)})${stage2OutcomeSuffix}`,
+          );
+        }
+        if (currentInstanceId !== initialInstanceResult.id) {
+          throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`);
+        }
+        if (signal.aborted) throw abortedError();
         kill(pid, "SIGTERM");
         for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
           await sleep(POLL_MS);

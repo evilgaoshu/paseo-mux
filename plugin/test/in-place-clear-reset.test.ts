@@ -10,7 +10,9 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
-import { resetAgentInPane, stripSessionArgsFromArgv } from "../server/reset.js";
+import { resetAgentInPane, stripSessionArgsFromArgv, type ResetInPaneDeps } from "../server/reset.js";
+import type { LiveLocalProcess, ProcessIdentityReadOptions } from "../server/backend/process-instance.js";
+import { LaunchError } from "../server/launch.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
@@ -197,6 +199,14 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         signal: (pid) => signals.push(pid),
         checkDirectory: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@start`,
+        inspectLocalProcess: async (pid) => ({
+          pid,
+          name: "zsh",
+          argv: ["-zsh"],
+          cmdline: "-zsh",
+          instanceId: `${pid}@start`,
+        }),
       },
       adapter,
       BASE_CONFIG,
@@ -275,6 +285,14 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         signal: (pid) => signals.push(pid),
         checkDirectory: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@1`,
+        inspectLocalProcess: async (pid) => ({
+          pid,
+          name: "zsh",
+          argv: ["-zsh"],
+          cmdline: "-zsh",
+          instanceId: `${pid}@1`,
+        }),
       },
       adapter,
       { ...BASE_CONFIG, model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
@@ -431,6 +449,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       throw new Error(`unexpected method: ${method}`);
     });
 
+    const instanceIdCalls: Array<{ pid: number; options?: ProcessIdentityReadOptions }> = [];
     const result = await resetAgentInPane(
       {
         request,
@@ -444,12 +463,28 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         checkDirectory: async () => {},
         inProcessTimeoutMs: 450,
+        readProcessInstanceId: async (pid, options) => {
+          instanceIdCalls.push({ pid, options });
+          return `${pid}@t`;
+        },
+        inspectLocalProcess: async (pid) => ({
+          pid,
+          name: "zsh",
+          argv: ["-zsh"],
+          cmdline: "-zsh",
+          instanceId: `${pid}@t`,
+        }),
       },
       adapter,
       BASE_CONFIG,
       { terminalId: "tmux:%5", paneId: "tmux:%5" },
       new AbortController().signal,
     );
+
+    expect(instanceIdCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of instanceIdCalls) {
+      expect(call).toEqual({ pid: 500, options: { fresh: true } });
+    }
 
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toMatchObject({ target: "tmux:%5", text: "/new", expected_pid: 500 });
@@ -608,6 +643,14 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
             phase = "shell";
           },
           checkDirectory: async () => {},
+          readProcessInstanceId: async (pid) => `${pid}@x`,
+          inspectLocalProcess: async (pid) => ({
+            pid,
+            name: "zsh",
+            argv: ["-zsh"],
+            cmdline: "-zsh",
+            instanceId: `${pid}@x`,
+          }),
         },
         scenario.adapter,
         BASE_CONFIG,
@@ -676,6 +719,14 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
           },
           signal: (pid) => signals.push(pid),
           checkDirectory: async () => {},
+          readProcessInstanceId: async (pid) => `${pid}@1`,
+          inspectLocalProcess: async (pid) => ({
+            pid,
+            name: "zsh",
+            argv: ["-zsh"],
+            cmdline: "-zsh",
+            instanceId: `${pid}@1`,
+          }),
         },
         claudeAdapter,
         BASE_CONFIG,
@@ -829,6 +880,346 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     expect(starts).toHaveLength(1);
     expect(starts[0]).toMatchObject({ pane_id: "hc:t9", kind: "pi" });
     expect(launched?.terminalId).toBe("hc:t9");
+  });
+
+  it("keeps Stage 1 in-process /clear working on direct-launch panes (shell_pid === fgPid) with zero SIGTERM", async () => {
+    const signals: number[] = [];
+    const prompts: Array<Record<string, unknown>> = [];
+    let sessionId = "claude-direct-1";
+    let clock = 0;
+
+    const adapter = {
+      ...claudeAdapter,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+    };
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "hc:direct1", terminal_id: "hc:direct1", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo:main", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") {
+        return {
+          type: "agent_list",
+          agents: [{ terminal_id: "hc:direct1", name: "direct-claude", agent: "claude", agent_status: "idle", agent_session: { source: "hc:claude", agent: "claude", kind: "id", value: sessionId }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo:main", pane_id: "hc:direct1", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:direct1",
+            shell_pid: 400,
+            foreground_process_group_id: 400,
+            foreground_processes: [{ pid: 400, name: "claude", argv0: "claude", argv: ["claude"] }],
+          },
+        };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 400, instanceId: "400@t", tty: "/dev/ttys001" };
+      }
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:direct1", text: "❯ \n" } };
+      }
+      if (method === "agent.prompt") {
+        prompts.push(params ?? {});
+        if (params?.text === "/clear") sessionId = "claude-direct-2";
+        return {
+          type: "agent_prompted",
+          agent: { terminal_id: "hc:direct1", name: "direct-claude", agent: "claude", agent_status: "idle", agent_session: { source: "hc:claude", agent: "claude", kind: "id", value: sessionId }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo:main", pane_id: "hc:direct1", focused: true, interactive_ready: true, revision: 2 },
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const result = await resetAgentInPane(
+      {
+        request,
+        now: () => clock,
+        sleep: async (ms) => { clock += ms; },
+        signal: (pid) => signals.push(pid),
+        checkDirectory: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@t`,
+        inspectLocalProcess: async () => {
+          throw new Error("should not inspect parent shell when Stage 1 succeeds");
+        },
+      },
+      adapter,
+      BASE_CONFIG,
+      { terminalId: "hc:direct1", paneId: "hc:direct1" },
+      new AbortController().signal,
+    );
+
+    expect(signals).toEqual([]);
+    expect(prompts).toEqual([{ target: "hc:direct1", text: "/clear", expected_pid: 400 }]);
+    expect(result?.sessionRef).toEqual({ kind: "id", value: "claude-direct-2" });
+  });
+
+  it("guards Stage 2 SIGTERM against direct-launch, non-shell/wrapper roots, unverifiable parent shells, PID reuse, unreadable identity, and late working transitions", async () => {
+    const makeStage2Rig = (opts: {
+      shellPid?: number | null;
+      stage1Writes?: boolean;
+      stage1Throws?: boolean;
+      preKillStatus?: "idle" | "working";
+      inspectLocalProcess?: ResetInPaneDeps["inspectLocalProcess"];
+      readProcessInstanceId?: ResetInPaneDeps["readProcessInstanceId"];
+    }) => {
+      const signals: number[] = [];
+      const starts: Array<Record<string, unknown>> = [];
+      let clock = 0;
+      let listCount = 0;
+      const baseAdapter = opts.stage1Writes || opts.stage1Throws ? claudeAdapter : agyAdapter;
+      const kind = baseAdapter.launch!.kind;
+      const adapter = {
+        ...baseAdapter,
+        inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}@t` }),
+        ...(opts.stage1Throws
+          ? {
+              submitInProcessReset: async () => {
+                throw new Error("socket reset mid-write");
+              },
+            }
+          : {}),
+      };
+      const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [{ pane_id: "hc:g1", terminal_id: "hc:g1", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo:main", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+          };
+        }
+        if (method === "agent.list") {
+          listCount += 1;
+          const status = listCount > 1 && opts.preKillStatus ? opts.preKillStatus : "idle";
+          return {
+            type: "agent_list",
+            agents: [{
+              terminal_id: "hc:g1",
+              name: "guard-agent",
+              agent: kind,
+              agent_status: status,
+              agent_session: { source: `hc:${kind}`, agent: kind, kind: "id", value: "old-session" },
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              pane_id: "hc:g1",
+              focused: true,
+              interactive_ready: true,
+              cwd: "/repo",
+              revision: 1,
+            }],
+          };
+        }
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "hc:g1",
+              ...(opts.shellPid !== undefined ? { shell_pid: opts.shellPid } : {}),
+              foreground_process_group_id: 700,
+              foreground_processes: [{ pid: 700, name: kind, argv0: kind, argv: [kind] }],
+            },
+          };
+        }
+        if (method === "pane.process_identity") {
+          return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 700, instanceId: "700@t", tty: "/dev/ttys002" };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "hc:g1", text: "❯ \n" } };
+        }
+        if (method === "agent.prompt") {
+          return {
+            type: "agent_prompted",
+            agent: {
+              terminal_id: "hc:g1",
+              name: "guard-agent",
+              agent: kind,
+              agent_status: "idle",
+              agent_session: { source: `hc:${kind}`, agent: kind, kind: "id", value: "old-session" },
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              pane_id: "hc:g1",
+              focused: true,
+              interactive_ready: true,
+              revision: 1,
+            },
+          };
+        }
+        if (method === "agent.start") {
+          starts.push(params ?? {});
+          throw new Error("agent.start must not be called when Stage 2 SIGTERM is refused");
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const run = () =>
+        resetAgentInPane(
+          {
+            request,
+            now: () => clock,
+            sleep: async (ms) => { clock += ms; },
+            signal: (pid) => signals.push(pid),
+            checkDirectory: async () => {},
+            inProcessTimeoutMs: 300,
+            readProcessInstanceId: opts.readProcessInstanceId ?? (async (pid) => `${pid}@t`),
+            inspectLocalProcess: opts.inspectLocalProcess ?? (async (pid): Promise<LiveLocalProcess> => ({
+              pid,
+              name: "zsh",
+              argv: ["-zsh"],
+              cmdline: "-zsh",
+              instanceId: `${pid}@t`,
+            })),
+          },
+          adapter,
+          BASE_CONFIG,
+          { terminalId: "hc:g1", paneId: "hc:g1" },
+          new AbortController().signal,
+        );
+
+      return { run, signals, starts };
+    };
+
+    // 1. Direct launch (`shell_pid === pid`) with stage1Wrote=false -> returns null (caller opens a new pane), zero signals
+    const directUntouched = makeStage2Rig({ shellPid: 700, stage1Writes: false });
+    expect(await directUntouched.run()).toBeNull();
+    expect(directUntouched.signals).toEqual([]);
+    expect(directUntouched.starts).toEqual([]);
+
+    // 2. Direct launch with stage1Wrote=true (normal write or thrown write) -> LaunchError("not_ready"), zero signals
+    for (const cfg of [{ stage1Writes: true }, { stage1Throws: true }]) {
+      const directWritten = makeStage2Rig({ shellPid: 700, ...cfg });
+      const err = await directWritten.run().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(LaunchError);
+      expect((err as LaunchError).code).toBe("not_ready");
+      expect(String(err)).toMatch(/running directly as the pane's root process.*already wrote to the terminal/);
+      expect(directWritten.signals).toEqual([]);
+      expect(directWritten.starts).toEqual([]);
+    }
+
+    // 3. Wrapper root (`sh -c ...`, `bash wrapper.sh`) with stage1Wrote=false -> null; with stage1Wrote=true -> LaunchError("not_ready")
+    for (const root of [
+      { name: "sh", argv: ["/bin/sh", "-c", "claude"] },
+      { name: "bash", argv: ["/bin/bash", "/tmp/wrapper.sh"] },
+    ]) {
+      const inspectWrapper: ResetInPaneDeps["inspectLocalProcess"] = async (pid) => ({
+        pid,
+        name: root.name,
+        argv: root.argv,
+        cmdline: root.argv.join(" "),
+        instanceId: `${pid}@t`,
+      });
+      const wrapperUntouched = makeStage2Rig({ shellPid: 70, stage1Writes: false, inspectLocalProcess: inspectWrapper });
+      expect(await wrapperUntouched.run(), root.name).toBeNull();
+      expect(wrapperUntouched.signals).toEqual([]);
+
+      const wrapperWritten = makeStage2Rig({ shellPid: 70, stage1Writes: true, inspectLocalProcess: inspectWrapper });
+      const err = await wrapperWritten.run().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(LaunchError);
+      expect((err as LaunchError).code).toBe("not_ready");
+      expect(String(err)).toMatch(/root process is not an interactive shell.*already wrote to the terminal/);
+      expect(wrapperWritten.signals).toEqual([]);
+    }
+
+    // 4. Missing shell_pid or throwing parent read -> LaunchError("not_ready") saying could not confirm (and truthful suffix when stage1Wrote=true)
+    for (const cfg of [
+      { shellPid: null },
+      { shellPid: 70, inspectLocalProcess: async () => { throw new Error("EPERM"); } },
+    ]) {
+      const unverifiable = makeStage2Rig({ stage1Writes: false, ...cfg });
+      const err = await unverifiable.run().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(LaunchError);
+      expect((err as LaunchError).code).toBe("not_ready");
+      expect(String(err)).toMatch(/Could not confirm a surviving interactive shell.*; nothing was changed/);
+      expect(unverifiable.signals).toEqual([]);
+    }
+    const unverifiableWritten = makeStage2Rig({ stage1Writes: true, shellPid: null });
+    const uvWrittenErr = await unverifiableWritten.run().catch((e: unknown) => e);
+    expect(uvWrittenErr).toBeInstanceOf(LaunchError);
+    expect((uvWrittenErr as LaunchError).code).toBe("not_ready");
+    expect(String(uvWrittenErr)).toMatch(/Could not confirm a surviving interactive shell.*no signal was sent, but an in-process reset already wrote to the terminal/);
+    expect(String(uvWrittenErr)).not.toMatch(/nothing was changed/);
+    expect(unverifiableWritten.signals).toEqual([]);
+
+    // 5. Same PID, changed start time (instanceId) before SIGTERM -> LaunchError("not_ready"), zero signals
+    let reads = 0;
+    const reusedPid = makeStage2Rig({
+      shellPid: 70,
+      stage1Writes: false,
+      readProcessInstanceId: async (pid) => (++reads === 1 ? `${pid}@t` : `${pid}@t2`),
+    });
+    const reuseErr = await reusedPid.run().catch((e: unknown) => e);
+    expect(reuseErr).toBeInstanceOf(LaunchError);
+    expect((reuseErr as LaunchError).code).toBe("not_ready");
+    expect(String(reuseErr)).toMatch(/foreground process.*changed before restart; nothing was changed/);
+    expect(reusedPid.signals).toEqual([]);
+
+    // 6. readProcessInstanceId throws -> LaunchError("not_ready") saying could not verify, zero signals
+    const unreadableId = makeStage2Rig({
+      shellPid: 70,
+      stage1Writes: false,
+      readProcessInstanceId: async () => { throw new Error("ps timeout"); },
+    });
+    const idErr = await unreadableId.run().catch((e: unknown) => e);
+    expect(idErr).toBeInstanceOf(LaunchError);
+    expect((idErr as LaunchError).code).toBe("not_ready");
+    expect(String(idErr)).toMatch(/Could not verify the agent process identity before restart.*ps timeout.*nothing was changed/);
+    expect(unreadableId.signals).toEqual([]);
+
+    // 7. Agent becomes working before Stage 2 SIGTERM -> LaunchError("not_ready"), zero signals
+    const lateWorking = makeStage2Rig({ shellPid: 70, stage1Writes: false, preKillStatus: "working" });
+    const workErr = await lateWorking.run().catch((e: unknown) => e);
+    expect(workErr).toBeInstanceOf(LaunchError);
+    expect((workErr as LaunchError).code).toBe("not_ready");
+    expect(String(workErr)).toMatch(/working in the terminal/);
+    expect(lateWorking.signals).toEqual([]);
+  });
+
+  it("returns null without starting an agent for a direct-launch non-agent pane (vim with shell_pid === fgPid)", async () => {
+    const starts: Array<Record<string, unknown>> = [];
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "hc:vim", terminal_id: "hc:vim", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo:main", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") {
+        return { type: "agent_list", agents: [] };
+      }
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:vim",
+            shell_pid: 950,
+            foreground_process_group_id: 950,
+            foreground_processes: [{ pid: 950, name: "vim", argv0: "vim", argv: ["vim", "README.md"] }],
+          },
+        };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 950, instanceId: "950@t", tty: null };
+      }
+      if (method === "agent.start") {
+        starts.push(params ?? {});
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const result = await resetAgentInPane(
+      {
+        request,
+        checkDirectory: async () => {},
+      },
+      claudeAdapter,
+      BASE_CONFIG,
+      { terminalId: "hc:vim", paneId: "hc:vim" },
+      new AbortController().signal,
+    );
+
+    expect(result).toBeNull();
+    expect(starts).toEqual([]);
   });
 });
 

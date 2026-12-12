@@ -142,6 +142,9 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
                 available: input.backends.herdrCore.available,
                 version: input.backends.herdrCore.version,
                 terminals: input.backends.herdrCore.terminals,
+                ...(input.backends.herdrCore.remoteTerminals !== undefined
+                  ? { remoteTerminals: input.backends.herdrCore.remoteTerminals }
+                  : {}),
                 error: input.backends.herdrCore.error === null ? null : short(input.backends.herdrCore.error).slice(0, MAX_ERROR_CHARS),
               },
             }
@@ -160,6 +163,9 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
                 available: input.backends.rex.available,
                 version: input.backends.rex.version,
                 sessions: input.backends.rex.sessions,
+                ...(input.backends.rex.remoteSessions !== undefined
+                  ? { remoteSessions: input.backends.rex.remoteSessions }
+                  : {}),
                 error: input.backends.rex.error === null ? null : short(input.backends.rex.error).slice(0, MAX_ERROR_CHARS),
               },
             }

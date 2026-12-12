@@ -39,7 +39,7 @@ Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `requ
 | `config.ts`, `quota.ts` | Model/thinking selection; context and quota telemetry |
 | `submitted-prompt.ts` | Matches a delivered prompt or steer to its transcript user row: exact text first, then with the CLI's own additions undone by `HarnessAdapter.unwrapRecordedPrompt` |
 | `binding.ts` | What a chat is attached to, and its persistence |
-| `launch.ts`, `restart.ts` | Start an agent in a new pane; in-place SIGTERM + resume |
+| `launch.ts`, `restart.ts`, `reset.ts`, `signal-guard.ts` | Start an agent in a new pane; in-place SIGTERM + resume and `/clear`-`/new` reset guarded by live process identity and surviving interactive parent shell verification |
 | `rpc.ts` | `mux.*` management RPCs and the overview |
 | `finished-unseen.ts`, `rpc-pane-seen.ts` | Finished-unseen dots: edge-triggered turn completion per pane and session (persisted), cleared by `mux.pane.seen`; active-viewer leases held by open chats (`client/chat-viewer.tsx`) |
 | `timeline.ts`, `file-tail.ts`, `forks.ts` | Transcript diffing into rows, torn-line-safe tailing, fork detection |

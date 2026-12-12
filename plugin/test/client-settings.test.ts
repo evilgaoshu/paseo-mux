@@ -25,6 +25,7 @@ function resetHooks(): void {
 }
 
 let mockSettingsState: Record<string, unknown>;
+let mockHosts: readonly { readonly serverId: string; readonly label: string; readonly status: "idle" | "connecting" | "online" | "offline" | "error" }[] | null;
 let mockCompanionQuery: { data?: Record<string, unknown>; error?: unknown };
 let mockInstallState: { isPending: boolean; error?: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockRpcFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
@@ -71,6 +72,10 @@ vi.mock("react-native", () => ({
 vi.mock("@getpaseo/plugin/client", () => ({
   useRpc: () => mockRpcFn,
   useSettings: () => mockSettingsState,
+  get useHosts() {
+    if (!mockHosts) return undefined;
+    return () => mockHosts!;
+  },
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
@@ -158,7 +163,10 @@ const LOW_CONTRAST_DARK: ThemeColors = {
 
 const THEME = { colors: LOW_CONTRAST_DARK };
 
-async function renderSettings(layout?: { compact: boolean; platform?: string }) {
+async function renderSettings(
+  layout?: { compact: boolean; platform?: string },
+  host?: { id: string; label: string },
+) {
   stateCursor = 0;
   effectCursor = 0;
   pendingEffects = [];
@@ -167,7 +175,10 @@ async function renderSettings(layout?: { compact: boolean; platform?: string }) 
   const { MuxSettings } = (await import(modPath)) as {
     MuxSettings: (props: Record<string, unknown>) => unknown;
   };
-  const tree = renderTree(MuxSettings(layout ? { theme: THEME, layout } : { theme: THEME }));
+  const props: Record<string, unknown> = { theme: THEME };
+  if (layout) props.layout = layout;
+  if (host) props.host = host;
+  const tree = renderTree(MuxSettings(props));
   for (const idx of pendingEffects) effectSlots[idx]!.effect();
   return tree;
 }
@@ -175,6 +186,7 @@ async function renderSettings(layout?: { compact: boolean; platform?: string }) 
 beforeEach(() => {
   vi.clearAllMocks();
   resetHooks();
+  mockHosts = null;
   mockSettingsState = {
     status: "ready",
     revision: 1,
@@ -191,6 +203,7 @@ beforeEach(() => {
       enablePi: true,
       compactTimeline: true,
       notificationsEnabled: true,
+      remoteHostAliases: {},
     },
     save: vi.fn(async () => true),
     reload: vi.fn(),
@@ -801,5 +814,112 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     expect(textContent(banner)).toContain("Settings changed elsewhere");
     const applyAfterExternal = collectElements(afterExternalBump, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
     expect(applyAfterExternal.props?.disabled).toBe(true);
+  });
+
+  it("describes both PATH and standard install locations in the Rex binary path hint (QA-25)", async () => {
+    const tree = await renderSettings();
+    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const hint = String(rexInput.props?.hint ?? "");
+    expect(hint).toContain("PATH");
+    expect(hint).toContain("standard install locations");
+    expect(hint).toContain("Rex.app");
+    expect(hint).toContain("~/.local/bin/rex");
+    expect(hint).not.toContain("Empty uses rex on PATH.");
+  });
+});
+
+describe("MuxSettings Remote host aliases (#248)", () => {
+  it("lists, adds, and removes machine -> serverId aliases, excludes current host, flags missing/self aliases, and rebases dirty path drafts", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      remoteHostAliases: {
+        ghost: "srv_missing",
+        selfBad: "srv_local",
+      },
+    };
+    mockHosts = [
+      { serverId: "srv_local", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_box", label: "My Home Server", status: "online" },
+      { serverId: "srv_off", label: "Sleeping Box", status: "offline" },
+    ];
+    const currentHost = { id: "srv_local", label: "MacBook Pro" };
+
+    const tree1 = await renderSettings(undefined, currentHost);
+    const section1 = collectElements(tree1, (el) => el.type === "SettingsSection" && el.props?.title === "Remote host aliases")[0]!;
+    expect(section1).toBeDefined();
+
+    // Existing stale/self aliases render with clear diagnostic hints.
+    const ghostRow = collectElements(section1, (el) => el.type === "SettingsRow" && el.props?.label === "ghost")[0]!;
+    expect(ghostRow.props?.hint).toContain("Host not configured (srv_missing)");
+    const selfRow = collectElements(section1, (el) => el.type === "SettingsRow" && el.props?.label === "selfBad")[0]!;
+    expect(selfRow.props?.hint).toContain("Points to this host (srv_local)");
+
+    // Host selector excludes `srv_local` and starts unselected (never auto-saves).
+    const hostSelect = collectElements(section1, (el) => el.type === "SettingsSelect" && el.props?.label === "Paseo host")[0]!;
+    const optionValues = ((hostSelect.props?.options ?? []) as Array<{ value: string }>).map((o) => o.value);
+    expect(optionValues).toEqual(["", "srv_box", "srv_off"]);
+    expect(optionValues).not.toContain("srv_local");
+    const addAction1 = collectElements(section1, (el) => el.type === "SettingsAction" && el.props?.label === "Add alias")[0]!;
+    expect(addAction1.props?.disabled).toBe(true);
+
+    // Dirty path draft should rebase cleanly when adding an alias.
+    const hcInput = collectElements(tree1, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    (hcInput.props!.onChangeText as (v: string) => void)("/in-progress.sock");
+
+    // Enter machine name + pick `srv_box` (still does NOT save until confirmed).
+    const machineInput = collectElements(section1, (el) => el.type === "SettingsInput" && el.props?.label === "Remote machine name")[0]!;
+    (machineInput.props!.onChangeText as (v: string) => void)("yue@100.112.26.64");
+    (hostSelect.props!.onValueChange as (v: string) => void)("srv_box");
+    expect(save).not.toHaveBeenCalled();
+
+    const tree2 = await renderSettings(undefined, currentHost);
+    const section2 = collectElements(tree2, (el) => el.type === "SettingsSection" && el.props?.title === "Remote host aliases")[0]!;
+    const addAction2 = collectElements(section2, (el) => el.type === "SettingsAction" && el.props?.label === "Add alias")[0]!;
+    expect(addAction2.props?.disabled).toBe(false);
+
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-2";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (addAction2.props!.onPress as () => Promise<void>)();
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        remoteHostAliases: {
+          ghost: "srv_missing",
+          selfBad: "srv_local",
+          "yue@100.112.26.64": "srv_box",
+        },
+      }),
+      "rev-1",
+    );
+
+    // After saving, dirty path draft rebased onto rev-2 (no stale conflict banner) and the new alias is listed.
+    const tree3 = await renderSettings(undefined, currentHost);
+    expect(collectElements(tree3, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const section3 = collectElements(tree3, (el) => el.type === "SettingsSection" && el.props?.title === "Remote host aliases")[0]!;
+    const addedRow = collectElements(section3, (el) => el.type === "SettingsRow" && el.props?.label === "yue@100.112.26.64")[0]!;
+    expect(addedRow.props?.hint).toBe("My Home Server (srv_box)");
+
+    // Removing the self-pointing alias saves without it.
+    const selfRow3 = collectElements(section3, (el) => el.type === "SettingsRow" && el.props?.label === "selfBad")[0]!;
+    const removeSelfBtn = collectElements(selfRow3, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button")[0]!;
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-3";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (removeSelfBtn.props!.onPress as () => Promise<void>)();
+    expect(save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        remoteHostAliases: {
+          ghost: "srv_missing",
+          "yue@100.112.26.64": "srv_box",
+        },
+      }),
+      "rev-2",
+    );
   });
 });

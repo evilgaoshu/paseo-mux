@@ -1,8 +1,9 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
-import type { PluginClientContext, PluginGlobalCommandContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginCommandCapabilities, PluginGlobalCommandContext } from "@getpaseo/plugin/client";
 import { buildOverviewFocusParams, OVERVIEW_SCREEN_ID } from "../shared/notifications.js";
 import { muxOverviewRpc, muxQuotaRefreshRpc } from "../shared/rpc.js";
-import { remoteHostOf } from "./helpers.js";
+import { errorMessage, remoteHostOf } from "./helpers.js";
+import { getRegisteredToast, type ToastBridgeApi } from "./toast-bridge.js";
 import { blockedAgents, flattenOverview, type FlatAgent } from "./view.js";
 import { viewedAgentIds, viewedTerminalIds } from "./viewed-agents.js";
 
@@ -121,6 +122,40 @@ export async function runJumpNextBlockedGlobal(ctx: PluginGlobalCommandContext):
   });
 }
 
+export const DEFAULT_QUOTA_REFRESH_ADAPTER_ID = "agy";
+export const DEFAULT_QUOTA_REFRESH_LABEL = "Antigravity";
+
+/**
+ * Shared manual quota-refresh runner for the global action, 0.19.x Command Center fallback, and
+ * `/refresh-quota` slash command. Never retries or bypasses server cooldown; surfaces brief success
+ * feedback and cleaned user-facing error messages via the toast bridge (without leaking RPC protocol metadata).
+ */
+export async function runQuotaRefresh(
+  rpc: PluginCommandCapabilities["rpc"],
+  options?: {
+    adapterId?: string;
+    label?: string;
+    toast?: ToastBridgeApi | null;
+  },
+): Promise<boolean> {
+  const adapterId = options?.adapterId ?? DEFAULT_QUOTA_REFRESH_ADAPTER_ID;
+  const label = options?.label ?? DEFAULT_QUOTA_REFRESH_LABEL;
+  const toast = options?.toast !== undefined ? options.toast : getRegisteredToast();
+  try {
+    await rpc(muxQuotaRefreshRpc, { adapterId });
+    toast?.show(`${label} quota refreshed`, { variant: "success" });
+    return true;
+  } catch (error) {
+    const message = errorMessage(error);
+    if (toast) {
+      toast.error(message);
+    } else {
+      console.warn(`[mux] Couldn't refresh ${label} quota: ${message}`);
+    }
+    return false;
+  }
+}
+
 /**
  * Registers Mux's actions, keybindings, and Command Center items, degrading cleanly to standalone
  * Command Center entries on older Paseo 0.19.x hosts without `addAction` / `addKeybinding`.
@@ -159,7 +194,7 @@ export function registerMuxActionsAndKeybindings(client: PluginClientContext): P
         icon: "Gauge",
         context: "global",
         run: async ({ rpc }) => {
-          await rpc(muxQuotaRefreshRpc, { adapterId: "agy" });
+          await runQuotaRefresh(rpc);
         },
       }),
     );
@@ -228,7 +263,7 @@ export function registerMuxActionsAndKeybindings(client: PluginClientContext): P
       keywords: ["mux", "quota", "usage", "antigravity", "agy", "limit", "refresh"],
       context: "global",
       onSelect: async ({ rpc }) => {
-        await rpc(muxQuotaRefreshRpc, { adapterId: "agy" });
+        await runQuotaRefresh(rpc);
       },
     }),
   );

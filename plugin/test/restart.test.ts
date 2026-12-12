@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { paneClaims } from "../server/pane-claims.js";
-import { RestartError, restartAgent } from "../server/restart.js";
+import { RestartError, restartAgent, type RestartDeps } from "../server/restart.js";
 import type { MuxHarnessSession } from "../server/session.js";
+import type { LiveLocalProcess, ProcessIdentityReadOptions } from "../server/backend/process-instance.js";
 import { BackendError } from "../server/backend/types.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -10,28 +11,96 @@ const piAdapter = { ...realPiAdapter, inspectInput: async ({ pid }: { pid: numbe
 const SESSION = { source: "herdr:pi", agent: "pi", kind: "path", value: "/s/a.jsonl" };
 const agentInfo = (over: object = {}) => ({ terminal_id: "t1", name: null, agent: "pi", agent_status: "idle", agent_session: SESSION,
   workspace_id: "w1", tab_id: "w1:t1", pane_id: "w1:p1", focused: false, interactive_ready: true, revision: 1, ...over });
-const proc = (pid: number, name: string, argv0?: string) => ({ type: "pane_process_info", process_info: { pane_id: "w1:p1", foreground_process_group_id: pid, foreground_processes: [{ pid, name, argv0 }] } });
+const proc = (pid: number, name: string, argv0?: string, shellPid: number | null | "omit" = 5) => ({
+  type: "pane_process_info",
+  process_info: {
+    pane_id: "w1:p1",
+    ...(shellPid !== "omit" ? { shell_pid: shellPid } : {}),
+    foreground_process_group_id: pid,
+    foreground_processes: [{ pid, name, argv0 }],
+  },
+});
+
+const interactiveShell = (pid = 5, name = "zsh", argv = ["-zsh"]): LiveLocalProcess => ({
+  pid,
+  name,
+  argv,
+  cmdline: argv.join(" "),
+  instanceId: `${pid}@Thu Oct 30 22:13:44 2026`,
+});
 
 /** Scripted backend: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
-function rig(options: { name?: string; status?: string; exits?: boolean; afterExitProc?: ReturnType<typeof proc>; startErrors?: Error[]; restartedRef?: typeof SESSION | null; ready?: boolean; kind?: string } = {}) {
+function rig(options: {
+  name?: string;
+  status?: string;
+  preKillStatus?: string;
+  exits?: boolean;
+  oldProc?: ReturnType<typeof proc>;
+  preKillProc?: ReturnType<typeof proc>;
+  afterExitProc?: ReturnType<typeof proc>;
+  startErrors?: Error[];
+  restartedRef?: typeof SESSION | null;
+  ready?: boolean;
+  kind?: string;
+  identity?: Partial<{ remote: boolean; host: string | null; pid: number | null; instanceId: string | null }>;
+  readProcessInstanceId?: RestartDeps["readProcessInstanceId"];
+  inspectLocalProcess?: RestartDeps["inspectLocalProcess"];
+} = {}) {
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const signals: number[] = [];
+  const instanceIdCalls: Array<{ pid: number; options?: ProcessIdentityReadOptions }> = [];
+  const inspectLocalCalls: number[] = [];
   let phase: "old" | "shell" | "new" = "old";
+  let oldAgentListCount = 0;
+  let oldProcInfoCount = 0;
   const startErrors = [...(options.startErrors ?? [])];
   let clock = 0;
-  const deps = {
+  const readProcessInstanceId: NonNullable<RestartDeps["readProcessInstanceId"]> = async (pid, opts) => {
+    instanceIdCalls.push({ pid, options: opts });
+    if (options.readProcessInstanceId) return options.readProcessInstanceId(pid, opts);
+    return `${pid}@Thu Oct 30 22:13:44 2026`;
+  };
+  const inspectLocalProcess: NonNullable<RestartDeps["inspectLocalProcess"]> = async (pid) => {
+    inspectLocalCalls.push(pid);
+    if (options.inspectLocalProcess) return options.inspectLocalProcess(pid);
+    return interactiveShell(pid);
+  };
+  const deps: RestartDeps = {
     now: () => clock,
     sleep: async (ms: number) => { clock += ms; },
     signal: (pid: number) => { signals.push(pid); if (options.exits !== false) phase = "shell"; },
+    readProcessInstanceId,
+    inspectLocalProcess,
     request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
-      if (method === "agent.list") return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
-        ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
-        agent_status: phase === "old" ? options.status ?? "idle" : "idle" })] };
-      if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? (options.afterExitProc ?? proc(5, "zsh")) : proc(20, "node", "pi");
+      if (method === "agent.list") {
+        let status = "idle";
+        if (phase === "old") {
+          oldAgentListCount += 1;
+          status = oldAgentListCount > 1 && options.preKillStatus ? options.preKillStatus : (options.status ?? "idle");
+        }
+        return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
+          ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
+          agent_status: status })] };
+      }
+      if (method === "pane.process_info") {
+        if (phase === "old") {
+          oldProcInfoCount += 1;
+          if (oldProcInfoCount > 1 && options.preKillProc) return options.preKillProc;
+          return options.oldProc ?? proc(10, "node", "pi");
+        }
+        return phase === "shell" ? (options.afterExitProc ?? proc(5, "zsh")) : proc(20, "node", "pi");
+      }
       if (method === "pane.process_identity") {
-        return { type: "pane_process_identity", supported: true, remote: false, host: null,
-          pid: phase === "old" ? 10 : phase === "shell" ? 5 : 20, instanceId: null, tty: null };
+        return {
+          type: "pane_process_identity",
+          supported: true,
+          remote: options.identity?.remote ?? false,
+          host: options.identity?.host ?? null,
+          pid: options.identity?.pid !== undefined ? options.identity.pid : (phase === "old" ? 10 : phase === "shell" ? 5 : 20),
+          instanceId: options.identity?.instanceId !== undefined ? options.identity.instanceId : null,
+          tty: null,
+        };
       }
       if (method === "pane.send_keys") {
         return { type: "ok" };
@@ -49,7 +118,7 @@ function rig(options: { name?: string; status?: string; exits?: boolean; afterEx
       throw new Error(`unexpected ${method}`);
     }),
   };
-  return { deps, calls, signals };
+  return { deps, calls, signals, instanceIdCalls, inspectLocalCalls };
 }
 
 it("stops the idle agent and resumes the same session in the same pane", async () => {
@@ -230,5 +299,151 @@ it("freezes an active session claiming a restarted pane so an immediate rebind n
     releaseFresh?.();
   } finally {
     releaseOld?.();
+  }
+});
+
+it("refuses direct-launch panes (shell_pid === pid) with zero signals and no agent.start", async () => {
+  const { deps, calls, signals, inspectLocalCalls } = rig({
+    oldProc: proc(10, "node", "pi", 10),
+  });
+  const err = await restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toMatch(/running directly as the pane's root process.*close the pane/);
+  expect(signals).toEqual([]);
+  expect(inspectLocalCalls).toEqual([]);
+  expect(calls.some((c) => c.method === "agent.start")).toBe(false);
+});
+
+it("refuses non-shell or wrapper root processes (sh -c, bash wrapper.sh, env, login) with zero signals", async () => {
+  for (const root of [
+    { name: "sh", argv: ["/bin/sh", "-c", "pi --session /s/a.jsonl"] },
+    { name: "bash", argv: ["/bin/bash", "/usr/local/bin/wrapper.sh"] },
+    { name: "env", argv: ["/usr/bin/env", "FOO=1", "pi"] },
+    { name: "login", argv: ["/usr/bin/login", "-fp", "alice"] },
+  ]) {
+    const { deps, calls, signals } = rig({
+      inspectLocalProcess: async (pid) => ({
+        pid,
+        name: root.name,
+        argv: root.argv,
+        cmdline: root.argv.join(" "),
+        instanceId: `${pid}@Thu Oct 30 22:13:44 2026`,
+      }),
+    });
+    const err = await restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+    expect(err, root.argv.join(" ")).toBeInstanceOf(RestartError);
+    expect(String(err), root.name).toMatch(/root process is not an interactive shell.*close the pane/);
+    expect(signals, root.name).toEqual([]);
+    expect(calls.some((c) => c.method === "agent.start"), root.name).toBe(false);
+  }
+});
+
+it("refuses when shell_pid is missing or parent process inspection throws, without signaling", async () => {
+  for (const shellPid of [null, "omit"] as const) {
+    const { deps, calls, signals, inspectLocalCalls } = rig({
+      oldProc: proc(10, "node", "pi", shellPid),
+    });
+    const err = await restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RestartError);
+    expect(String(err)).toMatch(/Could not confirm a surviving interactive shell.*nothing was changed/);
+    expect(signals).toEqual([]);
+    expect(inspectLocalCalls).toEqual([]);
+    expect(calls.some((c) => c.method === "agent.start")).toBe(false);
+  }
+
+  const failedInspect = rig({
+    inspectLocalProcess: async () => {
+      throw new Error("EPERM reading /proc/5/cmdline");
+    },
+  });
+  const err = await restartAgent(failedInspect.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toMatch(/Could not confirm a surviving interactive shell.*nothing was changed/);
+  expect(failedInspect.signals).toEqual([]);
+  expect(failedInspect.calls.some((c) => c.method === "agent.start")).toBe(false);
+});
+
+it("refuses with zero signals if the PID start time (instanceId) changes between initial and pre-kill checks", async () => {
+  let reads = 0;
+  const { deps, calls, signals } = rig({
+    readProcessInstanceId: async (pid) => {
+      reads += 1;
+      return reads === 1 ? `${pid}@Thu Oct 30 22:13:44 2026` : `${pid}@Thu Oct 30 22:13:45 2026`;
+    },
+  });
+  const err = await restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toMatch(/foreground process changed before restart; nothing was changed/);
+  expect(signals).toEqual([]);
+  expect(calls.some((c) => c.method === "agent.start")).toBe(false);
+});
+
+it("refuses with 'Could not verify' (not 'changed') when readProcessInstanceId throws", async () => {
+  const initialThrow = rig({
+    readProcessInstanceId: async () => {
+      throw new Error("ps timed out");
+    },
+  });
+  const err1 = await restartAgent(initialThrow.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err1).toBeInstanceOf(RestartError);
+  expect(String(err1)).toMatch(/Could not verify the agent process identity before restart.*ps timed out.*nothing was changed/);
+  expect(String(err1)).not.toMatch(/foreground process changed/);
+  expect(initialThrow.signals).toEqual([]);
+
+  let reads = 0;
+  const preKillThrow = rig({
+    readProcessInstanceId: async (pid) => {
+      reads += 1;
+      if (reads === 1) return `${pid}@Thu Oct 30 22:13:44 2026`;
+      throw new Error("ENOENT /proc/10/stat");
+    },
+  });
+  const err2 = await restartAgent(preKillThrow.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err2).toBeInstanceOf(RestartError);
+  expect(String(err2)).toMatch(/Could not verify the agent process identity before restart.*ENOENT.*nothing was changed/);
+  expect(String(err2)).not.toMatch(/foreground process changed/);
+  expect(preKillThrow.signals).toEqual([]);
+});
+
+it("refuses with zero signals if the agent becomes working between initial and pre-kill re-check", async () => {
+  const { deps, calls, signals } = rig({ status: "idle", preKillStatus: "working" });
+  const err = await restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toMatch(/Only an idle or finished agent can be restarted.*working/);
+  expect(signals).toEqual([]);
+  expect(calls.some((c) => c.method === "agent.start")).toBe(false);
+});
+
+it("never invokes inspectLocalProcess or readProcessInstanceId for remote panes (prefix or process_identity)", async () => {
+  const byPrefix = rig();
+  await expect(restartAgent(byPrefix.deps, piAdapter, { terminalId: "hc:remote-box/t1", paneId: "hc:remote-box/t1" }))
+    .rejects.toThrow(/remote host/i);
+  expect(byPrefix.inspectLocalCalls).toEqual([]);
+  expect(byPrefix.instanceIdCalls).toEqual([]);
+  expect(byPrefix.signals).toEqual([]);
+
+  const byIdentity = rig({ identity: { remote: true, host: "lab" } });
+  await expect(restartAgent(byIdentity.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }))
+    .rejects.toThrow(/remote host lab/i);
+  expect(byIdentity.inspectLocalCalls).toEqual([]);
+  expect(byIdentity.instanceIdCalls).toEqual([]);
+  expect(byIdentity.signals).toEqual([]);
+});
+
+it("succeeds for interactive parent shells (-zsh, bash -l, fish -i) and always reads process identity with fresh: true", async () => {
+  for (const shell of [
+    { name: "zsh", argv: ["-zsh"] },
+    { name: "bash", argv: ["/bin/bash", "-l"] },
+    { name: "fish", argv: ["fish", "-i"] },
+  ]) {
+    const { deps, signals, instanceIdCalls } = rig({
+      inspectLocalProcess: async (pid) => interactiveShell(pid, shell.name, shell.argv),
+    });
+    await expect(restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }), shell.name).resolves.toEqual({ pid: 20 });
+    expect(signals, shell.name).toEqual([10]);
+    expect(instanceIdCalls.length, shell.name).toBeGreaterThanOrEqual(2);
+    for (const call of instanceIdCalls) {
+      expect(call).toEqual({ pid: 10, options: { fresh: true } });
+    }
   }
 });

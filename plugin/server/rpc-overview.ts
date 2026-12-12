@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxDiagnosticsRpc, muxOverviewRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
 import { sessionRefOf } from "./binding.js";
@@ -12,8 +13,19 @@ import { cacheInfo } from "./activity.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
-import type { AgentFacts } from "./rpc-probes.js";
+import { fetchCachedPaneProcess, type AgentFacts } from "./rpc-probes.js";
 import { errorMessage } from "./rpc-support.js";
+
+function isKnownDirectLaunch(proc: PaneProcessInfo | null | undefined): boolean {
+  return Boolean(
+    proc &&
+      typeof proc.shell_pid === "number" &&
+      proc.shell_pid > 0 &&
+      typeof proc.foreground_process_group_id === "number" &&
+      proc.foreground_process_group_id > 0 &&
+      proc.shell_pid === proc.foreground_process_group_id,
+  );
+}
 
 export interface BuildOverviewSnapshotOptions {
   paseo: PaseoApi;
@@ -34,7 +46,7 @@ export async function buildOverviewSnapshot(
   } = ctx;
 
   await finishedUnseen.load();
-  const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
+  const { piEnabled, backendMode, defaultLaunchBackend, rexBin, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
   const notificationsEnabled = notificationsSetting ?? true;
   if (renewPollLease) await statePoll.ensure();
   const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
@@ -79,7 +91,12 @@ export async function buildOverviewSnapshot(
     // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
     const agents = mergePlainPanes(rawAgents, panes);
     const isPlain = (agent: AgentInfo) => !agent.agent;
-    const programs = await probes.readPrograms(active.req, agents.filter(isPlain));
+    const hasRexPane = agents.some((agent) => backendKindOfId(agent.terminal_id) === "rex");
+    const [programs, rexPath] = await Promise.all([
+      probes.readPrograms(active.req, agents.filter(isPlain)),
+      hasRexPane && (deps.rexClient || deps.findRex) ? attach.findRexBinary(rexBin) : Promise.resolve(null),
+    ]);
+    const rexBinCommand = rexPath && isAbsolute(rexPath) ? shellQuoteArg(rexPath) : "rex";
     const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
     const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
     const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
@@ -88,10 +105,26 @@ export async function buildOverviewSnapshot(
       void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
     }
     const workingAgents = agents.filter((agent) => !isPlain(agent) && agent.agent_status === "working");
+    const isRestartEligible = (agent: AgentInfo): boolean => {
+      if (isPlain(agent)) return false;
+      if ((remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null) return false;
+      const resolved = ownerAdapter(reconciled, agent, resolver);
+      const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
+      return Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session);
+    };
+    const restartCandidates = agents.filter(isRestartEligible);
     const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
-    const [inputReady, blockingSubprocesses] = await Promise.all([
+    const [inputReady, blockingSubprocesses, restartProcesses] = await Promise.all([
       probes.readInputReady(active.req, agents, reconciled, enabled, processCache),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
+      Promise.all(
+        restartCandidates.map(async (agent): Promise<[string, PaneProcessInfo | null]> => {
+          const proc = fetchedProcesses.has(agent.terminal_id)
+            ? fetchedProcesses.get(agent.terminal_id) ?? null
+            : await fetchCachedPaneProcess(active.req, agent.pane_id, processCache);
+          return [agent.terminal_id, proc];
+        }),
+      ).then((entries) => new Map(entries)),
     ]);
     const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
       const owner = ownerAdapter(reconciled, agent, resolver);
@@ -246,7 +279,7 @@ export async function buildOverviewSnapshot(
               attachCommand: isHc && hcArgs
                 ? ["herdr-core", ...hcArgs.map(shellQuoteArg)].join(" ")
                 : isRex && rexArgs
-                  ? ["rex", ...rexArgs.map(shellQuoteArg)].join(" ")
+                  ? [rexBinCommand, ...rexArgs.map(shellQuoteArg)].join(" ")
                   : isTmux && tmuxArgs
                     ? ["tmux", ...tmuxArgs.map(shellQuoteArg)].join(" ")
                     : "",
@@ -260,7 +293,7 @@ export async function buildOverviewSnapshot(
                 return mode === null ? null : mode === "companion";
               })(),
               inputMode: inputReady.get(agent.terminal_id) ?? null,
-              canRestart: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null && Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session),
+              canRestart: isRestartEligible(agent) && !isKnownDirectLaunch(restartProcesses.get(agent.terminal_id)),
               sessionRef: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null ? sessionRefOf(agent) : null,
               paneNumber: paneNumber.get(agent.pane_id) ?? null,
               paneLabel: paneLabel.get(agent.pane_id) ?? null,
@@ -296,7 +329,42 @@ export async function buildOverviewSnapshot(
         tabs: overviewTabs,
       };
     });
-    return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
+    let overviewBackends = active.backends;
+    if (overviewBackends) {
+      let nextHc = overviewBackends.herdrCore;
+      if (
+        nextHc?.available &&
+        (paneListing.succeededBackends === "all" || paneListing.succeededBackends.has("herdr-core"))
+      ) {
+        let remoteHcTerminals = 0;
+        for (const pane of panes) {
+          if (backendKindOfId(pane.pane_id) === "herdr-core" && remoteHostOf(pane.pane_id) !== null) {
+            remoteHcTerminals += 1;
+          }
+        }
+        nextHc = { ...nextHc, remoteTerminals: remoteHcTerminals };
+      }
+      let nextRex = overviewBackends.rex;
+      if (nextRex?.available) {
+        let remoteRexSessions = 0;
+        for (const ws of workspaces) {
+          if (backendKindOfId(ws.workspace_id) === "rex" && remoteHostOf(ws.workspace_id) !== null) {
+            remoteRexSessions += 1;
+          }
+        }
+        if (remoteRexSessions > 0 || nextRex.remoteSessions !== undefined) {
+          nextRex = { ...nextRex, remoteSessions: remoteRexSessions };
+        }
+      }
+      if (nextHc !== overviewBackends.herdrCore || nextRex !== overviewBackends.rex) {
+        overviewBackends = {
+          ...overviewBackends,
+          ...(nextHc ? { herdrCore: nextHc } : {}),
+          ...(nextRex ? { rex: nextRex } : {}),
+        };
+      }
+    }
+    return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(overviewBackends ? { backends: overviewBackends } : {}), ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
   } catch (error) {
     return unavailable(error, active.backends);
   }

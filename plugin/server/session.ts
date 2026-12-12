@@ -246,6 +246,7 @@ export class MuxHarnessSession {
   private lastPassiveSnapshot: TranscriptSnapshot | null = null;
   private commandsEmitted = false;
   private degradedNoticeEmitted = false;
+  private unresolvedSessionNoticeEmitted = false;
   /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
   private readonly metadata: MetadataMirror;
   private metadataArmed = false;
@@ -1072,7 +1073,22 @@ export class MuxHarnessSession {
     const moved = binding.terminalId !== agent.terminal_id || this.state.paneId !== agent.pane_id;
     const candidateRef = sessionRefOf(agent) ?? discoveredRef ?? null;
     const adoptedRef = this.lazySessionRef && binding.sessionRef === null && candidateRef !== null;
-    if (adoptedRef) binding.sessionRef = candidateRef;
+    if (adoptedRef) {
+      binding.sessionRef = candidateRef;
+      if (this.unresolvedSessionNoticeEmitted && this.adapter.unresolvedSessionNotice) {
+        this.unresolvedSessionNoticeEmitted = false;
+        this.emit({
+          type: "session.notice",
+          sessionId: this.sessionId,
+          notice: {
+            id: "unresolved-session-ref",
+            severity: "warning",
+            title: this.adapter.unresolvedSessionNotice.title,
+            dismissed: true,
+          },
+        });
+      }
+    }
     binding.occupant = occupant;
     binding.terminalId = agent.terminal_id;
     this.state.paneId = agent.pane_id;
@@ -1152,6 +1168,25 @@ export class MuxHarnessSession {
       if (effect.state !== "started") this.prompts.noteTurnEnded(effect.turnId, effect.state, effect.error);
       this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: effect.turnId, state: effect.state,
         ...(effect.error ? { error: { message: effect.error, ...(effect.code ? { code: effect.code } : {}) } } : {}) });
+      if (
+        effect.state === "completed" &&
+        this.lazySessionRef &&
+        sessionRef === null &&
+        !this.unresolvedSessionNoticeEmitted &&
+        this.adapter.unresolvedSessionNotice
+      ) {
+        this.unresolvedSessionNoticeEmitted = true;
+        this.emit({
+          type: "session.notice",
+          sessionId: this.sessionId,
+          notice: {
+            id: "unresolved-session-ref",
+            severity: "warning",
+            title: this.adapter.unresolvedSessionNotice.title,
+            description: this.adapter.unresolvedSessionNotice.description,
+          },
+        });
+      }
     } else if (effect.type === "prompt_failed") {
       const code = effect.code ?? "delivery_uncertain";
       this.prompts.emitResult(effect.clientMessageId, { type: "failed", error: { message: effect.message, code } });

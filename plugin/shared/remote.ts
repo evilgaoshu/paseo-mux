@@ -100,27 +100,147 @@ export interface RemoteHostSummary {
   readonly status: RemoteHostConnectionStatus;
 }
 
+/** Explicit backend machine name -> Paseo host `serverId` overrides (case-sensitive keys). */
+export type RemoteHostAliases = Readonly<Record<string, string>>;
+
+const FORBIDDEN_ALIAS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Normalize a persisted or user-supplied remote host alias map:
+ * drops empty/whitespace entries and prototype-pollution keys, trims keys/values while preserving exact case,
+ * and emits keys in sorted order for stable comparisons and serialization.
+ */
+export function normalizeRemoteHostAliases(
+  aliases?: Readonly<Record<string, string>> | null,
+): Record<string, string> {
+  if (!aliases || typeof aliases !== "object") return {};
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(aliases).sort()) {
+    if (!Object.hasOwn(aliases, key)) continue;
+    const machine = key.trim();
+    if (!machine || FORBIDDEN_ALIAS_KEYS.has(machine)) continue;
+    const rawTarget = aliases[key];
+    const serverId = typeof rawTarget === "string" ? rawTarget.trim() : "";
+    if (!serverId) continue;
+    out[machine] = serverId;
+  }
+  return out;
+}
+
+/** Exact, case-sensitive lookup of a configured remote host alias (`serverId`) for `machine`, or `null` when absent. */
+export function configuredRemoteHostAlias(
+  machine: string,
+  aliases?: RemoteHostAliases | null,
+): string | null {
+  if (!machine || FORBIDDEN_ALIAS_KEYS.has(machine) || !aliases || typeof aliases !== "object") return null;
+  if (!Object.hasOwn(aliases, machine)) return null;
+  const raw = aliases[machine];
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+/** Configured Paseo hosts eligible as remote alias targets: excludes the current host and deduplicates by `serverId`. */
+export function filterAliasTargetHosts<H extends RemoteHostSummary>(
+  hosts: readonly H[],
+  currentServerId?: string | null,
+): H[] {
+  const seen = new Set<string>();
+  const out: H[] = [];
+  for (const host of hosts) {
+    if (!host.serverId) continue;
+    if (currentServerId && host.serverId === currentServerId) continue;
+    if (seen.has(host.serverId)) continue;
+    seen.add(host.serverId);
+    out.push(host);
+  }
+  return out;
+}
+
+export type RemoteHostAliasValidation =
+  | { readonly ok: true; readonly machine: string; readonly serverId: string }
+  | { readonly ok: false; readonly error: string };
+
+/** Validate a user-initiated `machine -> serverId` alias before persisting it. */
+export function validateRemoteHostAlias(
+  machine: string,
+  serverId: string,
+  hosts: readonly RemoteHostSummary[],
+  currentServerId?: string | null,
+): RemoteHostAliasValidation {
+  const trimmedMachine = typeof machine === "string" ? machine.trim() : "";
+  if (!trimmedMachine || FORBIDDEN_ALIAS_KEYS.has(trimmedMachine)) {
+    return { ok: false, error: "Enter a remote machine name." };
+  }
+  const trimmedServerId = typeof serverId === "string" ? serverId.trim() : "";
+  if (!trimmedServerId) {
+    return { ok: false, error: "Select a Paseo host." };
+  }
+  if (currentServerId && trimmedServerId === currentServerId) {
+    return { ok: false, error: "Cannot map a remote machine to the current host." };
+  }
+  const target = hosts.find((host) => host.serverId === trimmedServerId);
+  if (!target) {
+    return { ok: false, error: "Selected Paseo host is not configured." };
+  }
+  return { ok: true, machine: trimmedMachine, serverId: trimmedServerId };
+}
+
+/** Readable label for a Paseo host option in pickers/settings, including `serverId` and non-online status. */
+export function formatRemoteHostOptionLabel(
+  host: RemoteHostSummary,
+  hosts?: readonly RemoteHostSummary[],
+): string {
+  const label = host.label.trim() || host.serverId;
+  const duplicateLabel = Boolean(
+    hosts?.some((other) => other.serverId !== host.serverId && (other.label.trim() || other.serverId) === label),
+  );
+  const base = duplicateLabel || label !== host.serverId ? `${label} (${host.serverId})` : label;
+  if (host.status === "online") return base;
+  const statusDetail =
+    host.status === "connecting"
+      ? "connecting"
+      : host.status === "error"
+        ? "unreachable"
+        : host.status;
+  return `${base} · ${statusDetail}`;
+}
+
 export type RemoteHostResolution<H extends RemoteHostSummary = RemoteHostSummary> =
   | { status: "matched"; host: H }
   | { status: "offline"; host: H }
   | { status: "unmatched" | "ambiguous" };
 
 /**
- * Deterministically resolve a remote `herdr-core` `<machine>` name against configured Paseo hosts:
+ * Deterministically resolve a remote `herdr-core` / `Rex` `<machine>` name against configured Paseo hosts:
  * 1. Exclude the current host (`currentServerId` when provided).
- * 2. Exact, case-sensitive match on `label` or `serverId`. A host whose `label` and `serverId` both equal `machine` is
- *    one match, not two.
- * 3. Never guess when >1 non-self hosts match (`"ambiguous"`). This includes one host's `label` colliding with another
+ * 2. Explicit user-configured alias (`aliases[machine]` -> `serverId`, case-sensitive) takes precedence first:
+ *    - An alias pointing to `currentServerId` or a host not in `hosts` returns `"unmatched"` (never falls back to
+ *      guessing or exact label matching).
+ *    - A matching configured host that is not `"online"` returns `"offline"`.
+ * 3. Otherwise, exact, case-sensitive match on `label` or `serverId`. A host whose `label` and `serverId` both equal
+ *    `machine` is one match, not two.
+ * 4. Never guess when >1 non-self hosts match (`"ambiguous"`). This includes one host's `label` colliding with another
  *    host's `serverId`: neither side wins, so a pane is never silently routed to the wrong host.
- * 4. A single match that is not `"online"` is `"offline"`.
+ * 5. A single match that is not `"online"` is `"offline"`.
  */
 export function resolveRemoteHost<H extends RemoteHostSummary = RemoteHostSummary>(
   machine: string,
   hosts: readonly H[],
   currentServerId?: string | null,
+  aliases?: RemoteHostAliases | null,
 ): RemoteHostResolution<H> {
   if (!machine) return { status: "unmatched" };
   const candidates = currentServerId ? hosts.filter((host) => host.serverId !== currentServerId) : hosts;
+  const aliasedServerId = configuredRemoteHostAlias(machine, aliases);
+  if (aliasedServerId !== null) {
+    if (currentServerId && aliasedServerId === currentServerId) return { status: "unmatched" };
+    const aliasMatches = candidates.filter((host) => host.serverId === aliasedServerId);
+    if (aliasMatches.length === 0) return { status: "unmatched" };
+    if (aliasMatches.length > 1) return { status: "ambiguous" };
+    const host = aliasMatches[0]!;
+    return host.status === "online" ? { status: "matched", host } : { status: "offline", host };
+  }
   const matches = candidates.filter((host) => host.label === machine || host.serverId === machine);
   if (matches.length === 0) return { status: "unmatched" };
   if (matches.length > 1) return { status: "ambiguous" };
@@ -133,8 +253,9 @@ export function matchRemoteHost<H extends RemoteHostSummary = RemoteHostSummary>
   machine: string,
   hosts: readonly H[],
   currentServerId?: string | null,
+  aliases?: RemoteHostAliases | null,
 ): H | null {
-  const resolved = resolveRemoteHost(machine, hosts, currentServerId);
+  const resolved = resolveRemoteHost(machine, hosts, currentServerId, aliases);
   return resolved.status === "matched" ? resolved.host : null;
 }
 

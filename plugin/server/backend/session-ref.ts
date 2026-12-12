@@ -6,6 +6,30 @@ import { DISALLOWED_CONTROL_CHAR_RE } from "./shell-quote.js";
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,255}$/;
 const NODE_ARGV0 = new Set(["node", "nodejs", "bun"]);
+/** Codex CLI options that consume a following separate argv token (`codex --help` / `codex resume --help`). */
+const CODEX_VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "--enable",
+  "--disable",
+  "--remote",
+  "--remote-auth-token-env",
+  "--env",
+  "-i",
+  "--image",
+  "-m",
+  "--model",
+  "--local-provider",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-C",
+  "--cd",
+  "--add-dir",
+  "-a",
+  "--ask-for-approval",
+]);
 const argvBaseName = (value: string) =>
   value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1).replace(/^-/, "");
 
@@ -67,14 +91,38 @@ export function extractSessionRefFromArgv(
       let skipScript = NODE_ARGV0.has(argvBaseName(argv[0] ?? ""));
       for (let i = 1; i < argv.length - 1; i++) {
         const token = argv[i]!;
-        if (token.startsWith("-")) continue;
+        if (token === "--") break;
         if (skipScript) {
+          if (token.startsWith("-")) continue;
           skipScript = false;
           continue;
         }
+        if (token.startsWith("-")) {
+          if (CODEX_VALUE_FLAGS.has(token)) i++;
+          continue;
+        }
         if (token === "resume") {
-          const id = sanitizeSessionId(argv[i + 1]);
-          return id ? { kind: "id", value: id } : null;
+          // `codex resume --last [PROMPT]` resumes the most recent session; any positional is a prompt, not a session ID.
+          for (let k = i + 1; k < argv.length; k++) {
+            const opt = argv[k]!;
+            if (opt === "--") break;
+            if (opt === "--last") return null;
+            if (CODEX_VALUE_FLAGS.has(opt)) k++;
+          }
+          for (let j = i + 1; j < argv.length; j++) {
+            const arg = argv[j]!;
+            if (arg === "--") {
+              const id = sanitizeSessionId(argv[j + 1]);
+              return id ? { kind: "id", value: id } : null;
+            }
+            if (arg.startsWith("-")) {
+              if (CODEX_VALUE_FLAGS.has(arg)) j++;
+              continue;
+            }
+            const id = sanitizeSessionId(arg);
+            return id ? { kind: "id", value: id } : null;
+          }
+          return null;
         }
         break;
       }
@@ -219,6 +267,21 @@ export function stripSessionArgsFromArgv(
   return preserved;
 }
 
+/**
+ * Outcome of reading a live, process-bound OSC 7577 resume record (e.g. `herdr-core` `terminals.json` or
+ * Rex `program_resume_records`):
+ * - `ref`: live record for the current foreground job — fresher than launch-time `argv` (which stays frozen across `/new`).
+ * - `cleared`: the current foreground job explicitly cleared its resume record (e.g. Codex `/new` emitting `argv=[]`),
+ *   so launch-time `argv` is known to be stale and must be suppressed.
+ * - `ambiguous`: multiple conflicting live records exist for the current job — refuse to guess and return `null`.
+ * - `absent`: no live OSC 7577 state for this job yet (e.g. cold `codex resume <id>` before turn 1); fall back to `argv`.
+ */
+export type LiveResumeOutcome =
+  | { readonly kind: "ref"; readonly info: AgentSessionInfo }
+  | { readonly kind: "cleared" }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "absent" };
+
 export interface LayeredSessionRefOptions {
   agentKind: string;
   /** Backend prefix for argv-extracted refs (e.g. `"hc"`, `"rex"`, `"tmux"`). */
@@ -232,6 +295,14 @@ export interface LayeredSessionRefOptions {
    * `pid`), which the reader passes on as `livePids` so a record left by an exited process is ignored.
    */
   readHook?: (livePids: ReadonlySet<number> | null) => Promise<AgentSessionInfo | null>;
+  /**
+   * Live process-bound OSC 7577 resume reader. Runs after Layer 1 hooks and BEFORE static launch-time `foregroundArgv`
+   * so an in-process session switch (`/new`, `/resume`) overrides stale launch flags while cold `resume <id>` before
+   * turn 1 (`absent`) still falls through to `foregroundArgv`.
+   */
+  readLiveResume?: (livePids: ReadonlySet<number> | null) => Promise<LiveResumeOutcome>;
+  /** When true, skip `readLiveResume` on remote panes (`!isLocal`). Default: `false`. */
+  liveResumeLocalOnly?: boolean;
   /** Layer 2: foreground argv inspected for resume/session flags. */
   foregroundArgv?: readonly string[] | null;
   /** Layer 3 (local only): explicit foreground PID (takes precedence over `proc` PID strategy). */
@@ -242,31 +313,43 @@ export interface LayeredSessionRefOptions {
   pidContext?: AgentPidSessionContext;
   /** Probe table supplying PID session readers; defaults to `getDefaultAgentProbes()`. */
   probes?: AgentProbeTable;
-  /** Layer 4: optional backend-specific fallback (e.g. persisted `terminals.json` or OSC 7577 `program_resume_records`). */
+  /** Layer 4: optional backend-specific fallback (when not using `readLiveResume`). */
   readFallback?: () => Promise<AgentSessionInfo | null>;
   /** When true, skip `readFallback` on remote panes (`!isLocal`). Default: `false`. */
   fallbackLocalOnly?: boolean;
 }
 
 /**
- * Resolve `AgentSessionInfo | null` via the standard ordered 4-layer chain:
+ * Resolve `AgentSessionInfo | null` via the standard ordered chain:
  *  1. Hook file (local only)
- *  2. Foreground CLI argv resume/session flags
- *  3. Injected native PID session reader from `AgentProbeTable` (local only)
- *  4. Optional backend-specific fallback (e.g. persisted resume records)
+ *  2. Live process-bound OSC 7577 resume state (`readLiveResume`), when present/cleared/ambiguous
+ *  3. Foreground CLI argv resume/session flags (skipped if `readLiveResume` reported an explicit `cleared`)
+ *  4. Injected native PID session reader from `AgentProbeTable` (local only)
+ *  5. Optional legacy backend-specific fallback (`readFallback`)
  */
 export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): Promise<AgentSessionInfo | null> {
+  const livePids =
+    liveForegroundPids(opts.proc) ??
+    (typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? new Set([opts.pid]) : null);
+
   if (opts.isLocal && opts.readHook) {
-    const livePids =
-      liveForegroundPids(opts.proc) ??
-      (typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? new Set([opts.pid]) : null);
     const fromHook = await opts.readHook(livePids);
     if (fromHook) return fromHook;
   }
 
-  const fromArgv = extractSessionRefFromArgv(opts.agentKind, opts.foregroundArgv);
-  if (fromArgv) {
-    return { source: `${opts.argvSourcePrefix}:${opts.agentKind}`, agent: opts.agentKind, ...fromArgv };
+  let suppressArgv = false;
+  if (opts.readLiveResume && (opts.isLocal || !opts.liveResumeLocalOnly)) {
+    const liveResume = await opts.readLiveResume(livePids);
+    if (liveResume.kind === "ref") return liveResume.info;
+    if (liveResume.kind === "ambiguous") return null;
+    if (liveResume.kind === "cleared") suppressArgv = true;
+  }
+
+  if (!suppressArgv) {
+    const fromArgv = extractSessionRefFromArgv(opts.agentKind, opts.foregroundArgv);
+    if (fromArgv) {
+      return { source: `${opts.argvSourcePrefix}:${opts.agentKind}`, agent: opts.agentKind, ...fromArgv };
+    }
   }
 
   if (opts.isLocal) {
