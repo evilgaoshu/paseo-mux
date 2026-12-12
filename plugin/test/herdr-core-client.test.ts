@@ -1456,8 +1456,10 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
 
     await new Promise<void>((resolve) => server.listen(delayedSocket, resolve));
     const client = createHerdrCoreClient({ socketPath: delayedSocket, home: tempDir, env: {} });
+    // The request crosses a real socket and `/proc`, so wait in real time: `Date` and `setImmediate` are not faked here.
     const waitForSendCount = async (expected: number) => {
-      for (let i = 0; i < 50 && sendReceived < expected; i++) {
+      const deadline = Date.now() + 3_000;
+      while (sendReceived < expected && Date.now() < deadline) {
         await new Promise((resolve) => setImmediate(resolve));
       }
       expect(sendReceived).toBe(expected);
