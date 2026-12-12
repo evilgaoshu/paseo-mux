@@ -205,6 +205,7 @@ export class RexClient implements PaneBackend {
       terminalAttach: false,
       // `rex capture --format=vt` preserves ANSI/VT attributes when `stripAnsi` is false.
       ansiScreenRead: true,
+      nativeInterrupt: false,
     };
   }
 

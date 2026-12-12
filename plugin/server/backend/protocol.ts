@@ -243,6 +243,16 @@ export const GuardedSendKeysResultSchema = z.discriminatedUnion("type", [
 ]);
 export type GuardedSendKeysResult = z.infer<typeof GuardedSendKeysResultSchema>;
 
+export const PaneInterruptOutcomeSchema = z.enum(["stopped", "exited", "still_working", "unknown"]);
+export type PaneInterruptOutcome = z.infer<typeof PaneInterruptOutcomeSchema>;
+
+export const PaneInterruptResultSchema = z.object({
+  type: z.literal("pane_interrupted"),
+  key: z.string(),
+  outcome: PaneInterruptOutcomeSchema,
+});
+export type PaneInterruptResult = z.infer<typeof PaneInterruptResultSchema>;
+
 /* ---- subscription / lifecycle event shapes ---- */
 
 export const paneAgentStatusChangedSchema = z.object({

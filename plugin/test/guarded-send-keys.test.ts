@@ -297,6 +297,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         guardedWrite: "best-effort",
         terminalAttach: true,
         ansiScreenRead: true,
+        nativeInterrupt: false,
       });
       expect(rex.client.capabilities("rex:block:b1")).toEqual({
         closePane: true,
@@ -304,6 +305,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         guardedWrite: "best-effort",
         terminalAttach: false,
         ansiScreenRead: true,
+        nativeInterrupt: false,
       });
       expect(hc.capabilities("hc:t1")).toEqual({
         closePane: true,
@@ -311,6 +313,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         guardedWrite: "best-effort",
         terminalAttach: true,
         ansiScreenRead: false,
+        nativeInterrupt: true,
       });
 
       expect(tmux.client.capabilities().guardedWrite).toBe("best-effort");
@@ -473,6 +476,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         guardedWrite: "best-effort",
         terminalAttach: true,
         ansiScreenRead: false,
+        nativeInterrupt: true,
       });
       expect(composite.capabilities("rex:block:b1")).toEqual({
         closePane: true,
@@ -480,6 +484,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         guardedWrite: "best-effort",
         terminalAttach: false,
         ansiScreenRead: true,
+        nativeInterrupt: false,
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
         closePane: true,
@@ -487,6 +492,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         guardedWrite: "best-effort",
         terminalAttach: true,
         ansiScreenRead: true,
+        nativeInterrupt: false,
       });
 
       // Mutate tmux screen -> composite.guardedSendKeys rejects without writing to ANY backend

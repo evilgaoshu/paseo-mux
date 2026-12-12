@@ -1,10 +1,12 @@
 import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   OkResultSchema,
+  PaneInterruptResultSchema,
   PaneListResultSchema,
   PaneProcessIdentityResultSchema,
   PaneProcessInfoResultSchema,
@@ -510,6 +512,152 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       expect(text).toContain("PASEO_HC_LARGE_READ_DONE");
     } finally {
       await client.closeWorkspace(workspaceId);
+    }
+  }, 25_000);
+
+  it("exercises real terminal.interrupt (OSC 7501 esc vs non-7501 ctrl+c) and dedicated mux-app doc subscription alongside terminal events (#193)", async () => {
+    const rawRpcCall = (method: string, params: Record<string, unknown>): Promise<unknown> =>
+      new Promise((resolve, reject) => {
+        const sock = connect({ path: expectedSocketPath });
+        sock.setEncoding("utf8");
+        let buf = "";
+        sock.on("error", reject);
+        sock.on("data", (chunk: string) => {
+          buf += chunk;
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+            if (!line) continue;
+            const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
+            if (msg.id === 2) {
+              sock.destroy();
+              if (msg.error) reject(new Error(msg.error.message ?? "rpc error"));
+              else resolve(msg.result);
+              return;
+            }
+          }
+        });
+        sock.once("connect", () => {
+          sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } }) + "\n");
+          sock.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }) + "\n");
+        });
+      });
+
+    // 1. Native terminal.interrupt: OSC 7501 app -> `esc` + `stopped`, non-7501 sleep -> `ctrl+c` + `exited`.
+    const escScript = join(workDir, "interrupt-esc.mjs");
+    await writeFile(
+      escScript,
+      [
+        "process.stdin.setRawMode(true);",
+        'process.stdout.write("\\x1b]7501;app=claude:state=working\\x1b\\\\");',
+        "process.stdin.on('data', (d) => {",
+        "  if (d.includes(0x1b)) {",
+        '    process.stdout.write("\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
+        "  }",
+        "});",
+        "setTimeout(() => process.exit(0), 15_000);",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const oscTerm = (await rawRpcCall("terminal.run", {
+      argv: [process.execPath, escScript],
+      cwd: workDir,
+      keep: false,
+      outlive_parent: true,
+      wait: false,
+      labels: { "herdr.space": "docspace", "herdr.tab": "doctab" },
+    })) as { address: string };
+    const oscPaneId = `hc:${oscTerm.address}`;
+    await recordServerPids();
+
+    const sleepTerm = (await rawRpcCall("terminal.run", {
+      argv: ["sleep", "30"],
+      cwd: workDir,
+      keep: false,
+      outlive_parent: true,
+      wait: false,
+      labels: { "herdr.space": "docspace", "herdr.tab": "doctab" },
+    })) as { address: string };
+    const sleepPaneId = `hc:${sleepTerm.address}`;
+
+    // Use a client with caching enabled to exercise the real dedicated `events.subscribe({ docs: ["mux-app"] })`.
+    const cachedClient = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 60_000,
+    });
+    const sub = cachedClient.subscribe([{ type: "pane.updated" }, { type: "pane.agent_status_changed" }]);
+
+    try {
+      const iter = sub[Symbol.asyncIterator]();
+      expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+      // Wait until the OSC 7501 app reports `working`.
+      const workingDeadline = Date.now() + 5000;
+      while (Date.now() < workingDeadline) {
+        const panes = await client.listPanes();
+        if (panes.panes.find((p) => p.pane_id === oscPaneId)?.agent_status === "working") break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      // Seed mux-app doc v1 and read workspaces via cachedClient (establishes dedicated docs: ["mux-app"] subscription).
+      const initialDoc = (await rawRpcCall("doc.get", { name: "mux-app" })) as { version: number };
+      const v1 = (await rawRpcCall("doc.set", {
+        name: "mux-app",
+        version: initialDoc.version,
+        value: { spaces: [{ id: "docspace", name: "Smoke Alpha", tabs: [{ id: "doctab", name: "Tab One" }] }] },
+      })) as { version: number };
+
+      const ws1 = WorkspaceListResultSchema.parse(await cachedClient.listWorkspaces());
+      expect(ws1.workspaces.find((w) => w.workspace_id === "hc:ws:docspace")?.label).toBe("Smoke Alpha");
+
+      // Update mux-app doc v2 -> dedicated doc subscription must invalidate the 60s cache immediately!
+      await rawRpcCall("doc.set", {
+        name: "mux-app",
+        version: v1.version,
+        value: { spaces: [{ id: "docspace", name: "Smoke Beta", tabs: [{ id: "doctab", name: "Tab Two" }] }] },
+      });
+
+      const docDeadline = Date.now() + 5000;
+      let updatedLabel: string | undefined;
+      while (Date.now() < docDeadline) {
+        const ws2 = WorkspaceListResultSchema.parse(await cachedClient.listWorkspaces());
+        updatedLabel = ws2.workspaces.find((w) => w.workspace_id === "hc:ws:docspace")?.label;
+        if (updatedLabel === "Smoke Beta") break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(updatedLabel).toBe("Smoke Beta");
+
+      // Interrupt the OSC 7501 app: herdr-core picks `esc`, returns `stopped`, AND terminal subscription receives idle event!
+      const oscInt = PaneInterruptResultSchema.parse(await cachedClient.interruptPane(oscPaneId, { timeoutMs: 3000 }));
+      expect(oscInt).toEqual({ type: "pane_interrupted", key: "esc", outcome: "stopped" });
+
+      const idleEv = await waitForEvent(
+        iter,
+        (ev) =>
+          ev.event === "pane.agent_status_changed" &&
+          typeof ev.data === "object" &&
+          ev.data !== null &&
+          (ev.data as { pane_id?: string }).pane_id === oscPaneId &&
+          (ev.data as { agent_status?: string }).agent_status === "idle",
+      );
+      expect(subscriptionAgentStatusChangedSchema.parse(idleEv).data.agent_status).toBe("idle");
+
+      // Interrupt non-7501 sleep: herdr-core picks `ctrl+c` and observes `exited`.
+      const sleepInt = PaneInterruptResultSchema.parse(
+        await cachedClient.interruptPane(sleepPaneId, { timeoutMs: 3000 }),
+      );
+      expect(sleepInt).toEqual({ type: "pane_interrupted", key: "ctrl+c", outcome: "exited" });
+    } finally {
+      sub.close();
+      cachedClient.dispose();
+      await client.closePane(oscPaneId).catch(() => undefined);
+      await client.closePane(sleepPaneId).catch(() => undefined);
     }
   }, 25_000);
 });
