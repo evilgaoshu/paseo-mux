@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { describeDecision, describeDecisionOption, type DecisionRowData } from "../shared/decision.js";
 import {
   COLLAPSED_OPTION_LINES,
@@ -47,13 +48,13 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
     >
       <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, flex: 1, minWidth: 0 }}>
-          <Text
-            style={{ color: colors.glyph, fontSize: 13, fontWeight: "700", lineHeight: 18 }}
+          <View
+            style={{ height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
             accessibilityElementsHidden
             importantForAccessibility="no"
           >
-            {presentation.glyph}
-          </Text>
+            <Icon name={presentation.icon} size={14} color={colors.icon} />
+          </View>
           <Text style={{ color: colors.text, fontSize: 13, fontWeight: "500", lineHeight: 18, flex: 1, flexShrink: 1 }}>
             {summary}
           </Text>
@@ -97,7 +98,7 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
 });
 
 /**
- * Timeline row for a decided approval or question: outcome tone/glyph, decision time, and expandable request title.
+ * Timeline row for a decided approval or question: outcome tone/icon, decision time, and expandable request title.
  * Exported as a plain function component because Paseo's plugin loader requires `typeof Component === "function"`
  * and rejects `React.memo` exotic component objects directly.
  */

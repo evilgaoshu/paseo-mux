@@ -100,6 +100,7 @@ const ModalContent = ({ children }: { children?: unknown }) => children;
 const Modal = Object.assign(({ children }: { children?: unknown }) => children, { Content: ModalContent });
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
   Modal,
   useToast: () => mockToast,
 }));
@@ -1045,6 +1046,11 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
     expect(checkbox!.props?.accessibilityLabel).toBe("Also archive linked Paseo chats");
+    // Checked box draws Lucide Check icon instead of raw Unicode "✓".
+    const checkedIcons = collectElements(checkbox, (el) => el.type === "Icon");
+    expect(checkedIcons).toHaveLength(1);
+    expect(checkedIcons[0]!.props).toMatchObject({ name: "Check", size: 12 });
+    expect(textContent(checkbox)).not.toContain("✓");
 
     // Default ON -> confirm passes archiveChat: true.
     const confirmOn = collectElements(directTree, (el) => el.type === Button && el.props?.label === "Close")[0]!;
@@ -1057,6 +1063,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     const { tree: toggledTree } = await renderClosePaneSheet({ item: linkedItem, onClose });
     const toggledCheckbox = collectElements(toggledTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
     expect(toggledCheckbox.props?.accessibilityState).toEqual({ checked: false, disabled: false });
+    expect(collectElements(toggledCheckbox, (el) => el.type === "Icon")).toEqual([]);
 
     const confirmOff = collectElements(toggledTree, (el) => el.type === Button && el.props?.label === "Close")[0]!;
     (confirmOff.props!.onPress as () => void)();

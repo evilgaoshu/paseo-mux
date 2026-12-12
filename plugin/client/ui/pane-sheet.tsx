@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { muxAgentRestartRpc, muxChatReadyRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
@@ -201,7 +201,11 @@ function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }
       style={({ pressed }) => [styles.checkboxRow, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
     >
       <View style={[styles.checkboxBox, checked && styles.checkboxBoxChecked]}>
-        {checked ? <Text style={styles.checkboxMark} accessibilityElementsHidden importantForAccessibility="no">✓</Text> : null}
+        {checked ? (
+          <View accessibilityElementsHidden importantForAccessibility="no">
+            <Icon name="Check" size={12} color={styles.checkboxMark?.color} />
+          </View>
+        ) : null}
       </View>
       <Text style={styles.text}>{label}</Text>
     </Pressable>

@@ -320,9 +320,9 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
         />
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
         {!compact && actions.closePane && onClosePane ? (
-          <IconButton glyph="×" label={`Close ${label}`} disabled={busy} onPress={() => onClosePane(item)} styles={styles} />
+          <IconButton icon="X" label={`Close ${label}`} disabled={busy} onPress={() => onClosePane(item)} styles={styles} />
         ) : null}
-        <IconButton glyph="⋯" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
+        <IconButton icon="Ellipsis" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>
       {linkError || terminal.error || importInstead.error ? (
         <View style={styles.rowNote}>

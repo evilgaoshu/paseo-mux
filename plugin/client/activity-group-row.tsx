@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import {
   summarizeActivityGroup,
   type ActivityGroupData,
@@ -17,7 +18,7 @@ const HEADER_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
 const STEP_HIT_SLOP = { top: 4, bottom: 4, left: 4, right: 4 } as const;
 
 export interface GroupIndicator {
-  readonly glyph: string;
+  readonly icon: string;
   readonly tone: StatusTone;
 }
 
@@ -27,21 +28,21 @@ export interface OmissionStepSplit {
   readonly tail: readonly ActivityStep[];
 }
 
-/** Clean monochrome Unicode glyph for each collapsed activity step kind (cross-platform on macOS/iOS/Android/web). */
-export function stepKindBadge(kind: ActivityStepKind): string {
+/** Lucide icon name for each collapsed activity step kind. */
+export function stepKindIcon(kind: ActivityStepKind): string {
   switch (kind) {
     case "thinking":
-      return "◌";
+      return "LoaderCircle";
     case "command":
-      return "$";
+      return "Terminal";
     case "read":
-      return "○";
+      return "FileText";
     case "search":
-      return "⌕";
+      return "Search";
     case "fetch":
-      return "↗\uFE0E";
+      return "Globe";
     case "tool":
-      return "⚙\uFE0E";
+      return "Wrench";
   }
 }
 
@@ -58,15 +59,15 @@ export function stepStatusTone(step: Pick<ActivityStep, "status" | "error">): St
   }
 }
 
-/** Header indicator glyph and semantic tone for the collapsed/expanded activity group row. */
+/** Header indicator Lucide icon name and semantic tone for the collapsed/expanded activity group row. */
 export function groupIndicator(status: ActivityGroupData["status"], expanded: boolean): GroupIndicator {
   switch (status) {
     case "running":
-      return { glyph: expanded ? "▾" : "●", tone: "accent" };
+      return { icon: expanded ? "ChevronDown" : "LoaderCircle", tone: "accent" };
     case "failed":
-      return { glyph: expanded ? "▾" : "▸", tone: "danger" };
+      return { icon: expanded ? "ChevronDown" : "ChevronRight", tone: "danger" };
     case "completed":
-      return { glyph: expanded ? "▾" : "▸", tone: "muted" };
+      return { icon: expanded ? "ChevronDown" : "ChevronRight", tone: "muted" };
   }
 }
 
@@ -141,7 +142,7 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
     const stepExpanded = Boolean(expandedSteps[step.id]);
     const tone = stepStatusTone(step);
     const isDanger = tone === "danger";
-    const glyphColor = toneColor(theme, tone);
+    const iconColor = toneColor(theme, tone);
     const exitText = formatStepExitCode(step.exitCode);
     const isCommand = step.kind === "command";
     const labelColor = isDanger
@@ -152,21 +153,19 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
 
     const headerLine = (
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, minWidth: 0 }}>
-        <Text
+        <View
           style={{
-            color: glyphColor,
             width: 14,
-            textAlign: "center",
-            fontSize: 12,
-            lineHeight: 18,
+            height: 18,
+            alignItems: "center",
+            justifyContent: "center",
             flexShrink: 0,
-            ...(isCommand ? { fontFamily: monoFont } : {}),
           }}
           accessibilityElementsHidden
           importantForAccessibility="no"
         >
-          {stepKindBadge(step.kind)}
-        </Text>
+          <Icon name={stepKindIcon(step.kind)} size={12} color={iconColor} />
+        </View>
         <Text
           numberOfLines={stepExpanded ? undefined : 1}
           ellipsizeMode="tail"
@@ -196,19 +195,19 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
           </Text>
         ) : null}
         {expandable ? (
-          <Text
+          <View
             style={{
-              color: c.foregroundMuted,
-              fontSize: 10,
-              lineHeight: 18,
+              height: 18,
+              alignItems: "center",
+              justifyContent: "center",
               flexShrink: 0,
               opacity: 0.7,
             }}
             accessibilityElementsHidden
             importantForAccessibility="no"
           >
-            {stepExpanded ? "▾" : "▸"}
-          </Text>
+            <Icon name={stepExpanded ? "ChevronDown" : "ChevronRight"} size={12} color={c.foregroundMuted} />
+          </View>
         ) : null}
       </View>
     );
@@ -321,20 +320,19 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
           pressed && { opacity: 0.75 },
         ]}
       >
-        <Text
+        <View
           style={{
-            color: indicatorColor,
-            width: 12,
-            textAlign: "center",
-            fontSize: indicator.glyph === "●" ? 10 : 12,
-            lineHeight: 18,
+            width: 14,
+            height: 18,
+            alignItems: "center",
+            justifyContent: "center",
             flexShrink: 0,
           }}
           accessibilityElementsHidden
           importantForAccessibility="no"
         >
-          {indicator.glyph}
-        </Text>
+          <Icon name={indicator.icon} size={13} color={indicatorColor} />
+        </View>
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"

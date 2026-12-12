@@ -143,7 +143,7 @@ export function useStyles(theme: Theme, compact: boolean) {
         flexShrink: 0,
       },
       sortTriggerText: { color: c.foreground, fontSize: 13, fontWeight: "500" as const },
-      sortTriggerDir: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const },
+      sortTriggerDir: { flexShrink: 0 },
 
       // Filter chips (unified full-pill geometry across Status, Host, Backend, and sheet pickers)
       filterRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "wrap" as const },
@@ -182,7 +182,7 @@ export function useStyles(theme: Theme, compact: boolean) {
         borderRadius: RADIUS.pill,
       },
       iconButtonPressed: { backgroundColor: c.surface2, opacity: 0.85 },
-      iconText: { color: c.foregroundMuted, fontSize: 16, lineHeight: 18 },
+      iconText: { color: c.foregroundMuted },
 
       // Badges (Paseo native StatusBadge pill family)
       badge: {
@@ -282,9 +282,6 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       checkboxMark: {
         color: c.accentForeground,
-        fontSize: 12,
-        fontWeight: "700" as const,
-        lineHeight: 14,
       },
 
       // Sections and rows
@@ -306,7 +303,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneMetaTail: { flexShrink: 0 },
       // A pane name is user-set (up to 200 chars): keep it whole when short, but never let it push the tail off the line.
       paneMetaPin: { flexShrink: 0, maxWidth: "50%" as const },
-      glyph: { width: 18, textAlign: "center" as const, fontSize: 14, fontWeight: "700" as const },
+      glyph: { width: 18, alignItems: "center" as const, justifyContent: "center" as const, flexShrink: 0 },
       unseenDot: { width: 8, height: 8, borderRadius: RADIUS.pill, backgroundColor: p.statusSuccess, flexShrink: 0 },
       harnessBadge: {
         width: 24,
@@ -345,7 +342,7 @@ export function useStyles(theme: Theme, compact: boolean) {
         borderTopWidth: 1,
       },
       sortOptionSelected: { backgroundColor: p.accentTint },
-      sortOptionCheck: { color: p.readableAccent, fontSize: 15, fontWeight: "700" as const, flexShrink: 0 },
+      sortOptionCheck: { flexShrink: 0 },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
       // In compact column mode, `flexWrap: "wrap"` triggers Yoga's multi-line column path where `alignContent`
       // defaults to `flex-start`, shrinking stretched buttons to a left-aligned column and mis-centering labels.
