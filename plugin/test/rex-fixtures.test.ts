@@ -814,4 +814,14 @@ describe.runIf(hasRecordedRexFixtures())("Checked-in real Rex golden fixtures re
     expect(bundle).not.toBeNull();
     await replayBundleThroughParsersAndClient(bundle!, dir);
   });
+
+  it("takes the idle shell under macOS `/usr/bin/login` as the block's shell", async () => {
+    const bundle = await loadRexFixtureBundle();
+    const parsed = bundle?.byId.get("block-call-process")?.parsed as { child?: { name?: string; pid?: number } } | null;
+    // Only a macOS recording has the login wrapper; the checked-in one does (`meta.platform` darwin-arm64).
+    if (parsed?.child?.name !== "login") return;
+    const proc = parseProcessPayload("rex:block:fixture-b1", parsed, null);
+    expect(proc.shell_pid).not.toBe(parsed.child.pid);
+    expect(proc.shell_pid).toBe(proc.foreground_process_group_id);
+  });
 });
