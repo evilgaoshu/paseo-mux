@@ -5,6 +5,7 @@ import { classifyPromptDelivery } from "../../prompt.js";
 import { looksLikeShell, programName } from "../../shell.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
+import { findForegroundLeader } from "../kit/process-match.js";
 import { openScreenReader, recordSubmittedPrompt } from "./screen.js";
 
 /**
@@ -78,8 +79,7 @@ export const genericAdapter: HarnessAdapter = {
   interruptKeysFor: (kind) => kind ? ["esc"] : [],
   promptWhileWorking: "reject",
   isOccupant: (proc: PaneProcessInfo): boolean => {
-    const pgid = proc.foreground_process_group_id;
-    const leader = pgid ? proc.foreground_processes.find((candidate) => candidate.pid === pgid) : undefined;
+    const leader = findForegroundLeader(proc);
     return !!leader && !isNotAgent(leader);
   },
   blockedHint: "The agent needs approval in the terminal — run: <attach command>",

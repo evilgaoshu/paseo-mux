@@ -2,6 +2,7 @@ import { lstat } from "node:fs/promises";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
+import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -32,35 +33,20 @@ const CODEX_BINARY = /^codex(?:\.exe|-[a-z0-9_.-]+)?$/i;
 const CODEX_JS_ENTRY = /(?:^|\/)(?:codex|@openai\/codex\/bin\/codex\.js)$/;
 const NON_TUI_SUBCOMMANDS = new Set(["app-server", "exec", "e", "exec-server", "mcp", "mcp-server", "review"]);
 
-const baseName = (value: string) => value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
-
 /**
  * Codex CLI runs either as a native standalone binary (`codex`) or via Node (`node .../codex.js`).
  * Exclude non-TUI subcommands (`app-server`, `exec`, `mcp-server`) while allowing `codex resume <id>`.
  */
-export function isCodexProcess(info: PaneProcessInfo): boolean {
-  const leader = info.foreground_process_group_id;
-  if (!leader) return false;
-  return info.foreground_processes.some((process) => {
-    if (process.pid !== leader) return false;
-    const argv0 = baseName(process.argv0 || process.argv?.[0] || "");
-    const procName = baseName(process.name);
-    const args = process.argv?.slice(1) ?? [];
-
-    if (CODEX_BINARY.test(argv0) || (CODEX_BINARY.test(procName) && !argv0)) {
-      const firstSubcmd = args.find((arg) => !arg.startsWith("-"));
-      return !firstSubcmd || !NON_TUI_SUBCOMMANDS.has(firstSubcmd);
-    }
-
-    if (!NODE_NAMES.has(argv0 || procName)) return false;
-    const scriptIndex = args.findIndex((arg) => !arg.startsWith("-"));
-    if (scriptIndex < 0) return false;
-    const script = args[scriptIndex]!;
-    if (!CODEX_JS_ENTRY.test(script)) return false;
-    const subcmd = args.slice(scriptIndex + 1).find((arg) => !arg.startsWith("-"));
-    return !subcmd || !NON_TUI_SUBCOMMANDS.has(subcmd);
-  });
-}
+export const isCodexProcess: (info: PaneProcessInfo) => boolean = createProcessMatcher({
+  basenameStyle: "slash-or-backslash",
+  binaryNames: CODEX_BINARY,
+  directNameMatch: "argv0-or-fallback-name",
+  excludedSubcommands: NON_TUI_SUBCOMMANDS,
+  interpreter: {
+    names: NODE_NAMES,
+    scriptPattern: CODEX_JS_ENTRY,
+  },
+});
 
 function resumeArgs(ref: AgentSessionRef): string[] {
   if (ref.kind !== "id" || !isSafeCodexSessionId(ref.value)) {
