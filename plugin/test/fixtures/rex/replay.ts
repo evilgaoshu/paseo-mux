@@ -92,6 +92,21 @@ function matchFixtureCase(
     }
     return bundle.byId.get("api-call-block-event-argv") ?? null;
   }
+  if (rest[0] === "block" && rest[1] === "call") {
+    const bIdx = rest.indexOf("-b");
+    const method = bIdx !== -1 ? rest[bIdx + 2] : undefined;
+    if (
+      method === "format" ||
+      method === "blob_read" ||
+      method === "modes" ||
+      method === "input_mode" ||
+      method === "size"
+    ) {
+      // Older recorded fixture bundles do not contain these newer terminal block methods; replay the bundle's
+      // recorded `method_not_found` error so RexClient exercises its backward-compatible fallback path cleanly.
+      return bundle.byId.get("error-unknown-api-method") ?? null;
+    }
+  }
   if (rest[0] === "block" && rest[1] === "close") {
     return bundle.byId.get("block-close") ?? null;
   }

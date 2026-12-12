@@ -26,10 +26,17 @@ import {
   parseProcessPayload,
   parseProgramStatusPayload,
   parseRexFileUrl,
+  parseRexInputModePayload,
+  parseRexModesPayload,
+  parseRexSizePayload,
+  rexBlockLabelName,
   type ParsedRexEvent,
   type RawRexBlock,
   type RexBlockInspectState,
   type RexBlockRefreshScope,
+  type RexInputMode,
+  type RexTerminalModes,
+  type RexTerminalSize,
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
@@ -46,11 +53,14 @@ export type RexBlockEventPatchResult =
   | { kind: "noop" }
   | { kind: "refresh"; scope: RexBlockRefreshScope };
 
-function isRexBlockNotFoundError(error: unknown): boolean {
+export function isRexBlockNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const e = error as { code?: unknown; status?: unknown; stderr?: unknown; message?: unknown };
-  if (e.code === 3 || e.status === 3) return true;
   const msg = `${typeof e.stderr === "string" ? e.stderr : ""} ${typeof e.message === "string" ? e.message : ""}`.toLowerCase();
+  if (msg.includes("method_not_found") || msg.includes("no handler for method") || msg.includes("unknown block method")) {
+    return false;
+  }
+  if (e.code === 3 || e.status === 3) return true;
   return msg.includes("not found") || msg.includes("invalid block id");
 }
 
@@ -164,7 +174,21 @@ export class RexInspector {
     const tabId = toRexTabId(block.windowId, block.host);
     const status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
 
-    const customName = this.blocks.customNames.get(paneId) ?? null;
+    const persistedName = rexBlockLabelName(block.label, block.id);
+    let customName: string | null;
+    if (this.blocks.customNames.has(paneId)) {
+      const localName = this.blocks.customNames.get(paneId) ?? null;
+      const baseLabel = this.blocks.customNameBaseLabel.get(paneId);
+      if (persistedName === localName || (baseLabel !== undefined && block.label !== baseLabel)) {
+        this.blocks.customNames.delete(paneId);
+        this.blocks.customNameBaseLabel.delete(paneId);
+        customName = persistedName;
+      } else {
+        customName = localName;
+      }
+    } else {
+      customName = persistedName;
+    }
     const rawTitle = progStatus?.title?.trim() || progStatus?.msg?.trim() || titleRaw || block.label || null;
     const cwd = pwd ?? proc.foreground_processes[0]?.cwd ?? null;
     const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
@@ -436,6 +460,8 @@ export class RexInspector {
     }
 
     if (event.kind === "block_label_changed") {
+      this.blocks.customNames.delete(paneId);
+      this.blocks.customNameBaseLabel.delete(paneId);
       const nextState: RexBlockInspectState = {
         ...state,
         block: { ...state.block, label: event.label },
@@ -616,6 +642,45 @@ export class RexInspector {
       processGeneration: needProcess ? null : state.processGeneration,
     };
     return this.buildInspectedBlock(nextState, startWriteEpoch);
+  }
+
+  /** Query `com.superlogical.terminal.input_mode` (`echo`, `canonical`, `signals`); `null` when unsupported (e.g. Windows). */
+  async inspectInputMode(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<RexInputMode | null> {
+    const raw = await this.blockCallJson(block.host, block.sessionId, block.id, "input_mode", options);
+    return parseRexInputModePayload(raw);
+  }
+
+  /** Query `com.superlogical.terminal.modes` (`screen: primary|alternate`, `bracketed_paste`); `null` when unsupported. */
+  async inspectTerminalModes(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<RexTerminalModes | null> {
+    const raw = await this.blockCallJson(block.host, block.sessionId, block.id, "modes", options);
+    return parseRexModesPayload(raw);
+  }
+
+  /** Query `input_mode` and `modes` in parallel right before automated writes. */
+  async inspectWriteState(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<{ inputMode: RexInputMode | null; modes: RexTerminalModes | null }> {
+    const [inputMode, modes] = await Promise.all([
+      this.inspectInputMode(block, options),
+      this.inspectTerminalModes(block, options),
+    ]);
+    return { inputMode, modes };
+  }
+
+  /** Query `com.superlogical.terminal.size` (`columns`, `rows`) for `source: "visible"` viewport slicing; `null` when unsupported. */
+  async inspectBlockSize(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<RexTerminalSize | null> {
+    const raw = await this.blockCallJson(block.host, block.sessionId, block.id, "size", options);
+    return parseRexSizePayload(raw);
   }
 
   /** Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. */

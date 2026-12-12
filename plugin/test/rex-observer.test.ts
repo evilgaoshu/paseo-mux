@@ -1292,5 +1292,133 @@ setInterval(() => {}, 1000);
         client.dispose();
       }
     });
+
+    it("patches persisted block label on block_label_changed push events without shadowing by local customNames (#193)", async () => {
+      const children: FakeRexChild[] = [];
+      let blockLabel = "shell";
+      const client = createRexClient({
+        home: tmpdir(),
+        hookStateDir: join(tmpdir(), "nonexistent-rex-label-event-hooks"),
+        env: {},
+        includeRemoteHosts: false,
+        localCacheTtlMs: 60_000,
+        debounceMs: 0,
+        minReconcileIntervalMs: 0,
+        safetyReconcileIntervalMs: 0,
+        readProcArgv: async () => null,
+        spawnRex: () => {
+          const child = new FakeRexChild();
+          children.push(child);
+          return child;
+        },
+        execRex: async (args) => {
+          const rest = args.filter((a) => a !== "--autostart=false");
+          if (rest[0] === "ls") {
+            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+          }
+          if (rest[0] === "window" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                windows: [
+                  {
+                    window_id: "window:w-1",
+                    label: "Main",
+                    focused_block_id: "block:89abcdef-0001",
+                    layers: [
+                      {
+                        blocks: [
+                          {
+                            block_id: "block:89abcdef-0001",
+                            label: blockLabel,
+                            creator_name: "com.superlogical.terminal",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "block" && rest[1] === "call") {
+            const method = rest[rest.indexOf("-b") + 2]!;
+            if (method === "process") {
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 5000, name: "zsh" },
+                  foreground: { pid: 5001, name: "claude", argv0: "claude", cwd: "/repo" },
+                }),
+                stderr: "",
+              };
+            }
+            if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
+            if (method === "title") return { stdout: JSON.stringify({ title: "Claude" }), stderr: "" };
+            if (method === "program_status") {
+              return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
+            }
+            if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          }
+          if (rest[0] === "api" && rest[1] === "call" && rest[4] === "session.set_block_label") {
+            const payload = JSON.parse(rest[5]!) as { label: string };
+            blockLabel = payload.label.trim() || "Block 89abcdef";
+            return { stdout: JSON.stringify({ revision: 2 }), stderr: "" };
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+
+      const sub = client.subscribe([{ type: "pane.updated" }]);
+      const iter = sub[Symbol.asyncIterator]();
+      try {
+        expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+        // Rename via client first (sets local override + persists in Rex).
+        await client.renameAgent("rex:block:89abcdef-0001", "local-name");
+
+        // External GUI rename arrives as a `block_label_changed` push event -> must override stale local customNames!
+        children[0]!.stdout.write(
+          JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: "session:s-1",
+              event: {
+                type: "block_label_changed",
+                payload: { block_id: "block:89abcdef-0001", label: "gui-renamed" },
+              },
+            },
+          }) + "\n",
+        );
+        const ev1 = (await iter.next()).value;
+        expect(ev1).toMatchObject({
+          event: "pane.updated",
+          data: { pane: { pane_id: "rex:block:89abcdef-0001", label: "gui-renamed" } },
+        });
+        expect((await client.agentList()).agents[0]?.name).toBe("gui-renamed");
+
+        // Clearing back to Rex default `"Block 89abcdef"` maps `agent.name` to `null`.
+        children[0]!.stdout.write(
+          JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: "session:s-1",
+              event: {
+                type: "block_label_changed",
+                payload: { block_id: "block:89abcdef-0001", label: "Block 89abcdef" },
+              },
+            },
+          }) + "\n",
+        );
+        const ev2 = (await iter.next()).value;
+        expect(ev2).toMatchObject({
+          event: "pane.updated",
+          data: { pane: { pane_id: "rex:block:89abcdef-0001", label: "Claude" } },
+        });
+        expect((await client.agentList()).agents[0]?.name).toBeNull();
+      } finally {
+        sub.close();
+        client.dispose();
+      }
+    });
   });
 });

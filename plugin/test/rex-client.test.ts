@@ -10,6 +10,7 @@ import {
   AgentListResultSchema,
   AgentPromptedResultSchema,
   AgentStartedResultSchema,
+  GuardedSendKeysResultSchema,
   PaneListResultSchema,
   PaneProcessInfoResultSchema,
   PaneReadResultSchema,
@@ -24,11 +25,14 @@ import {
   createRexClient,
   defaultRexCandidatePaths,
   isRexId,
+  isRexPasswordInputMode,
   isValidRexHost,
   mapRexKeyName,
   mapRexProgramStatus,
   parseRexFileUrl,
   parseRexHostsJson,
+  parseRexInputModePayload,
+  parseRexModesPayload,
   parseRexPaneId,
   parseRexPaneTarget,
   parseRexTabId,
@@ -38,10 +42,13 @@ import {
   parseRexWorkspaceTarget,
   readRexSessionHook,
   resolveRexBin,
+  REX_FORMAT_MAX_BYTES,
   REX_ID_PREFIX,
+  rexBlockLabelName,
   rexFocusArgs,
   rexFocusCommand,
   sanitizeRexBlockFilename,
+  sliceTailLines,
   toRexPaneId,
   toRexTabId,
   toRexWorkspaceId,
@@ -57,7 +64,7 @@ import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
-import { isClaudeProcess } from "../server/harness/claude/adapter.js";
+import { claudeAdapter, isClaudeProcess } from "../server/harness/claude/adapter.js";
 import { isCodexProcess } from "../server/harness/codex/adapter.js";
 import { isPiProcess } from "../server/harness/pi/adapter.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
@@ -2520,7 +2527,9 @@ describe("RexClient security hardening (issue #154)", () => {
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
-        if (rest[0] === "api" || rest[0] === "send" || rest[0] === "send-key") writes.push([...rest]);
+        if ((rest[0] === "api" && rest.includes("block.event")) || rest[0] === "send" || rest[0] === "send-key") {
+          writes.push([...rest]);
+        }
         if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
         if (rest[0] === "window" && rest[1] === "ls") {
           return {
@@ -2622,7 +2631,9 @@ describe("RexClient security hardening (issue #154)", () => {
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
-        if (rest[0] === "api" || rest[0] === "send" || rest[0] === "send-key") writes.push([...rest]);
+        if ((rest[0] === "api" && rest.includes("block.event")) || rest[0] === "send" || rest[0] === "send-key") {
+          writes.push([...rest]);
+        }
         if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
         if (rest[0] === "window" && rest[1] === "ls") {
           return {
@@ -2975,6 +2986,725 @@ describe("RexClient security hardening (issue #154)", () => {
       expect(cliCalls).toEqual([]);
     },
   );
+});
+
+describe("RexClient capture protection, modal/password guards, tui-prompt alignment, and persistent rename (#193)", () => {
+  it("parses modes, input_mode, block labels, and tail line slices accurately", () => {
+    expect(parseRexModesPayload({})).toBeNull();
+    expect(
+      parseRexModesPayload({
+        screen: "alternate",
+        modes: [
+          // ANSI mode 2004 (ansi: true) must NOT be confused with DEC private mode 2004 (`bracketed_paste`).
+          { name: "other_ansi", number: 2004, ansi: true, set: false },
+          { name: "bracketed_paste", number: 2004, set: true },
+        ],
+      }),
+    ).toEqual({ screen: "alternate", bracketedPaste: true });
+    expect(parseRexModesPayload({ screen: "unexpected", modes: null })).toEqual({
+      screen: "primary",
+      bracketedPaste: null,
+    });
+    expect(
+      parseRexModesPayload({
+        screen: "primary",
+        modes: [{ name: "bracketed_paste", number: 2004, set: false }],
+      }),
+    ).toEqual({ screen: "primary", bracketedPaste: false });
+
+    expect(parseRexInputModePayload({})).toBeNull();
+    const passwordMode = parseRexInputModePayload({ echo: false, canonical: true, signals: true });
+    const rawTuiMode = parseRexInputModePayload({ echo: false, canonical: false, signals: false });
+    const normalShellMode = parseRexInputModePayload({ echo: true, canonical: true, signals: true });
+    const minimalEchoFalse = parseRexInputModePayload({ echo: false });
+    expect(isRexPasswordInputMode(passwordMode)).toBe(true);
+    expect(isRexPasswordInputMode(minimalEchoFalse)).toBe(true);
+    expect(isRexPasswordInputMode(rawTuiMode)).toBe(false);
+    expect(isRexPasswordInputMode(normalShellMode)).toBe(false);
+    expect(isRexPasswordInputMode(null)).toBe(false);
+
+    expect(rexBlockLabelName("", "block:89abcdef-1234")).toBeNull();
+    expect(rexBlockLabelName("shell", "block:89abcdef-1234")).toBeNull();
+    expect(rexBlockLabelName("Block 89abcdef", "block:89abcdef-1234")).toBeNull();
+    expect(rexBlockLabelName("Block b-claude", "block:b-claude")).toBeNull();
+    expect(rexBlockLabelName("reviewer", "block:89abcdef-1234")).toBe("reviewer");
+    expect(rexBlockLabelName("Block party", "block:89abcdef-1234")).toBe("Block party");
+
+    expect(sliceTailLines("L1\nL2\nL3\n", 2)).toBe("L2\nL3\n");
+    expect(sliceTailLines("L1\nL2\nL3", 2)).toBe("L2\nL3");
+    expect(sliceTailLines("L1\nL2\n", 5)).toBe("L1\nL2\n");
+  });
+
+  it("caps capture via terminal.format max_bytes, honors source: 'visible' via terminal.size, and reads bounded tail via blob_read", async () => {
+    const formatCalls: Array<Record<string, unknown>> = [];
+    const blobCalls: Array<Record<string, unknown>> = [];
+    let captureFallbackCount = 0;
+
+    // Build a huge synthetic buffer (~2 MiB) so `format` returns a blob `id` + `total` and `blob_read` seeks straight to the tail.
+    const lineBody = "scrollback-line-".padEnd(100, "x");
+    const totalLines = 20_000;
+    const hugeLines: string[] = [];
+    for (let i = 1; i <= totalLines; i++) {
+      hugeLines.push(`line-${String(i).padStart(5, "0")}:${lineBody}`);
+    }
+    const hugeBuf = Buffer.from(`${hugeLines.join("\n")}\n`, "utf8");
+    const vtLines = Array.from({ length: 12 }, (_, idx) => `\x1b[32mrow-${idx + 1}\x1b[0m`);
+    const vtContent = `${vtLines.join("\n")}\n`;
+
+    let scenario: "single-vt" | "huge-blob" | "huge-blob-no-total" | "multibyte-chunked" | "fallback" = "single-vt";
+    const utf8Text = "你好世界-line-1\n🚀表情符号-line-2\n最終行-line-3\n";
+    const utf8Buf = Buffer.from(utf8Text, "utf8");
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "capture-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-1",
+                  layers: [{ blocks: [{ block_id: "block:b-1", label: "shell", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          const rawArg = rest[rest.indexOf("-b") + 3];
+          const parsedArg = rawArg ? (JSON.parse(rawArg) as Record<string, unknown>) : {};
+          if (method === "size") {
+            return {
+              stdout: JSON.stringify({
+                columns: 120,
+                rows: 4,
+                cell_width_px: 10,
+                cell_height_px: 20,
+                owner: null,
+                desired: [],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "format") {
+            formatCalls.push(parsedArg);
+            expect(typeof parsedArg.max_bytes).toBe("number");
+            expect(parsedArg.max_bytes).toBe(REX_FORMAT_MAX_BYTES);
+            expect((parsedArg.max_bytes as number) <= 983_040).toBe(true);
+            if (scenario === "fallback") {
+              throw Object.assign(new Error("method_not_found"), {
+                code: 3,
+                stderr: 'netapi: no handler for method "com.superlogical.terminal.format" (status=404 code=method_not_found)',
+              });
+            }
+            if (scenario === "single-vt") {
+              return { stdout: JSON.stringify({ content: vtContent, eof: true, total: Buffer.byteLength(vtContent, "utf8") }), stderr: "" };
+            }
+            if (scenario === "huge-blob") {
+              const firstSlice = hugeBuf.subarray(0, REX_FORMAT_MAX_BYTES).toString("utf8");
+              return { stdout: JSON.stringify({ content: firstSlice, id: 7, total: hugeBuf.length, eof: false }), stderr: "" };
+            }
+            if (scenario === "huge-blob-no-total") {
+              // Simulate an older server omitting `total` and `eof` in `format`, returning only `id`.
+              const firstSlice = hugeBuf.subarray(0, 1024).toString("utf8");
+              return { stdout: JSON.stringify({ content: firstSlice, id: 8 }), stderr: "" };
+            }
+            // multibyte-chunked: split UTF-8 buffer across small chunks to verify byte-offset advancement.
+            const firstPart = utf8Buf.subarray(0, 12).toString("utf8"); // "你好世界" (12 UTF-8 bytes, 4 UTF-16 chars)
+            return { stdout: JSON.stringify({ content: firstPart, id: 9, total: utf8Buf.length, eof: false }), stderr: "" };
+          }
+          if (method === "blob_read") {
+            blobCalls.push(parsedArg);
+            const id = parsedArg.id as number;
+            const offset = (parsedArg.offset as number) ?? 0;
+            if (id === 9) {
+              const nextEnd = Math.min(utf8Buf.length, offset + 18);
+              // Snap to valid UTF-8 boundary (don't split inside a multi-byte char)
+              let end = nextEnd;
+              while (end < utf8Buf.length && (utf8Buf[end]! & 0xc0) === 0x80) end += 1;
+              const data = utf8Buf.subarray(offset, end).toString("utf8");
+              return {
+                stdout: JSON.stringify({ id, data, total: utf8Buf.length, eof: end >= utf8Buf.length }),
+                stderr: "",
+              };
+            }
+            const maxBytes = Math.min((parsedArg.max_bytes as number) || REX_FORMAT_MAX_BYTES, REX_FORMAT_MAX_BYTES);
+            const end = Math.min(hugeBuf.length, offset + maxBytes);
+            const data = hugeBuf.subarray(offset, end).toString("utf8");
+            return {
+              stdout: JSON.stringify({ id, data, total: hugeBuf.length, eof: end >= hugeBuf.length }),
+              stderr: "",
+            };
+          }
+        }
+        if (rest[0] === "capture") {
+          captureFallbackCount += 1;
+          return { stdout: "fallback-1\nfallback-2\nfallback-3\nfallback-4\nfallback-5\n", stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // 1. Single-reply `format` (vt) with `source: "visible"` slices strictly to `size.rows` (4) and preserves ANSI.
+    const visibleVt = PaneReadResultSchema.parse(
+      await client.readPane("rex:block:b-1", { source: "visible", stripAnsi: false }),
+    );
+    expect(visibleVt.read.text).toBe("\x1b[32mrow-9\x1b[0m\n\x1b[32mrow-10\x1b[0m\n\x1b[32mrow-11\x1b[0m\n\x1b[32mrow-12\x1b[0m\n");
+    expect(formatCalls.at(-1)).toMatchObject({ format: "vt", trim: true, max_bytes: REX_FORMAT_MAX_BYTES });
+    expect(blobCalls).toHaveLength(0);
+    expect(captureFallbackCount).toBe(0);
+
+    // 2. `source: "visible"` with `lines: 2` (< rows=4) and `stripAnsi: true` returns 2 stripped lines.
+    const visibleLimited = PaneReadResultSchema.parse(
+      await client.readPane("rex:block:b-1", { source: "visible", lines: 2, stripAnsi: true }),
+    );
+    expect(visibleLimited.read.text).toBe("row-11\nrow-12\n");
+
+    // 3. Huge ~2 MiB scrollback with `source: "visible"`: jumps straight to tail in 1 `blob_read` call (never streaming 2 MiB!).
+    scenario = "huge-blob";
+    blobCalls.length = 0;
+    const hugeVisible = PaneReadResultSchema.parse(
+      await client.readPane("rex:block:b-1", { source: "visible", stripAnsi: true }),
+    );
+    expect(blobCalls.length).toBeLessThanOrEqual(2);
+    expect((blobCalls[0]?.offset as number)).toBeGreaterThan(hugeBuf.length - 300_000);
+    expect(hugeVisible.read.text.trimEnd().split("\n")).toEqual([
+      `line-19997:${lineBody}`,
+      `line-19998:${lineBody}`,
+      `line-19999:${lineBody}`,
+      `line-20000:${lineBody}`,
+    ]);
+
+    // 4. Older server omitting `total` & `eof` on `format` still discovers `total` on first `blob_read` and jumps to tail.
+    scenario = "huge-blob-no-total";
+    blobCalls.length = 0;
+    const hugeNoTotal = PaneReadResultSchema.parse(
+      await client.readPane("rex:block:b-1", { source: "recent-unwrapped", lines: 2, stripAnsi: true }),
+    );
+    expect(formatCalls.at(-1)).toMatchObject({ format: "text", trim: true, unwrap: true, max_bytes: REX_FORMAT_MAX_BYTES });
+    expect(blobCalls.length).toBeLessThanOrEqual(4);
+    expect(hugeNoTotal.read.text.trimEnd().split("\n")).toEqual([
+      `line-19999:${lineBody}`,
+      `line-20000:${lineBody}`,
+    ]);
+
+    // 5. Multi-byte UTF-8 chunked `blob_read` advances offset by UTF-8 byte length (not UTF-16 `.length`).
+    scenario = "multibyte-chunked";
+    blobCalls.length = 0;
+    const utf8Read = PaneReadResultSchema.parse(await client.readPane("rex:block:b-1", { stripAnsi: true }));
+    expect(utf8Read.read.text).toBe(utf8Text);
+    expect(blobCalls[0]?.offset).toBe(12);
+
+    // 6. Fallback to `rex capture` when `block call format` returns `method_not_found`.
+    scenario = "fallback";
+    const fallbackRead = PaneReadResultSchema.parse(
+      await client.readPane("rex:block:b-1", { source: "visible", stripAnsi: true }),
+    );
+    expect(captureFallbackCount).toBe(1);
+    expect(fallbackRead.read.text).toBe("fallback-2\nfallback-3\nfallback-4\nfallback-5\n");
+  });
+
+  it("refuses writes on password-input mode (echo: false, canonical: true), allows raw-mode TUIs and Windows not_found, and respects modes (screen, bracketed_paste)", async () => {
+    let currentInputMode: unknown = { echo: false, canonical: true, signals: true };
+    let inputModeError: Error | null = null;
+    let currentModes: unknown = {
+      screen: "alternate",
+      modes: [{ name: "bracketed_paste", number: 2004, set: true }],
+    };
+    let fgIsShell = false;
+    const screen = "Ready\n> input\n";
+    const screenHash = hashGuardedScreen(screen);
+    const writeCalls: Array<{ args: string[]; stdin?: string }> = [];
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "modes-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args, opts) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-1",
+                  layers: [{ blocks: [{ block_id: "block:b-1", label: "shell", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: fgIsShell ? [] : [{ app: "claude", state: "idle" }] }), stderr: "" };
+          }
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 4000, name: "zsh" },
+                foreground: fgIsShell
+                  ? { pid: 4000, name: "zsh", argv0: "-zsh", cwd: "/repo" }
+                  : { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "input_mode") {
+            if (inputModeError) throw inputModeError;
+            return { stdout: JSON.stringify(currentInputMode), stderr: "" };
+          }
+          if (method === "modes") {
+            return { stdout: JSON.stringify(currentModes), stderr: "" };
+          }
+          if (method === "format") {
+            return { stdout: JSON.stringify({ content: screen, eof: true }), stderr: "" };
+          }
+          if (method === "size") {
+            return { stdout: JSON.stringify({ columns: 100, rows: 30 }), stderr: "" };
+          }
+        }
+        if ((rest[0] === "api" && rest.includes("block.event")) || rest[0] === "send" || rest[0] === "send-key") {
+          writeCalls.push({ args: [...rest], stdin: opts?.stdin });
+          return { stdout: "{}", stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // 1. Password prompt (`echo: false, canonical: true`): refuse agentPrompt, sendText (literal & bracketed), guardedSendKeys, startAgent.
+    await expect(client.agentPrompt({ target: "rex:block:b-1", text: "secret-leak" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: expect.stringMatching(/password input|echo disabled/i),
+    });
+    await expect(client.sendText("rex:block:b-1", "literal", {}, false)).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: expect.stringMatching(/password input|echo disabled/i),
+    });
+    await expect(client.sendText("rex:block:b-1", "bracketed", {}, true)).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: expect.stringMatching(/password input|echo disabled/i),
+    });
+    const guardedRefused = GuardedSendKeysResultSchema.parse(
+      await client.guardedSendKeys("rex:block:b-1", screenHash, ["enter"], {
+        expectedPid: 4100,
+        markPromptSubmitted: true,
+      }),
+    );
+    expect(guardedRefused).toMatchObject({
+      type: "rejected",
+      mode: "best-effort",
+      code: "unavailable",
+      message: expect.stringMatching(/password input|echo disabled/i),
+    });
+    expect(writeCalls).toEqual([]);
+
+    // startAgent on shell block waiting for password (`echo: false, canonical: true`) -> agent_not_ready, zero writes.
+    fgIsShell = true;
+    await expect(client.startAgent({ kind: "claude", paneId: "rex:block:b-1", name: "w1" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: expect.stringMatching(/password input|echo disabled/i),
+    });
+    expect(writeCalls).toEqual([]);
+
+    // Raw paneSendKeys still works so a user/caller can send Ctrl+C or Escape to cancel a password prompt.
+    await client.paneSendKeys("rex:block:b-1", ["ctrl+c"]);
+    expect(writeCalls).toEqual([{ args: ["send-key", "-s", "session:s-1", "-b", "block:b-1", "ctrl+c"], stdin: undefined }]);
+    writeCalls.length = 0;
+
+    // 2. startAgent on shell block stuck in alternate screen -> agent_pane_busy, zero writes.
+    currentInputMode = { echo: true, canonical: true, signals: true };
+    currentModes = { screen: "alternate", modes: [] };
+    await expect(client.startAgent({ kind: "claude", paneId: "rex:block:b-1", name: "w1" })).rejects.toMatchObject({
+      code: "agent_pane_busy",
+      message: expect.stringMatching(/alternate screen/i),
+    });
+    expect(writeCalls).toEqual([]);
+
+    // 3. Raw-mode fullscreen TUI agent (`echo: false, canonical: false`, `screen: "alternate"`, `bracketed_paste: true`) -> ALLOWED!
+    fgIsShell = false;
+    currentInputMode = { echo: false, canonical: false, signals: false };
+    currentModes = {
+      screen: "alternate",
+      modes: [{ name: "bracketed_paste", number: 2004, set: true }],
+    };
+    await expect(client.agentPrompt({ target: "rex:block:b-1", text: "line 1\nline 2", expectedPid: 4100 })).resolves.toMatchObject({
+      type: "agent_prompted",
+    });
+    expect(writeCalls.map((c) => c.args[0])).toEqual(["api", "send-key"]);
+    writeCalls.length = 0;
+
+    const guardedOk = GuardedSendKeysResultSchema.parse(
+      await client.guardedSendKeys("rex:block:b-1", screenHash, ["enter"], { expectedPid: 4100 }),
+    );
+    expect(guardedOk).toEqual({ type: "ok", mode: "best-effort" });
+    expect(writeCalls).toHaveLength(1);
+    writeCalls.length = 0;
+
+    // 4. `input_mode` returning `not_found` (Windows / older server) falls back gracefully without blocking writes.
+    inputModeError = Object.assign(new Error("not_found"), {
+      code: 3,
+      stderr: "Error: input_mode not supported on Windows (code=not_found)",
+    });
+    await expect(client.sendText("rex:block:b-1", "hello", {}, false)).resolves.toEqual({ type: "ok" });
+    expect(writeCalls).toEqual([{ args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: "hello" }]);
+    writeCalls.length = 0;
+    inputModeError = null;
+
+    // 5. `bracketed_paste: false`: single-line paste/prompt uses literal `rex send`; multi-line refuses cleanly!
+    currentModes = {
+      screen: "primary",
+      modes: [{ name: "bracketed_paste", number: 2004, set: false }],
+    };
+    await expect(client.sendText("rex:block:b-1", "single-line", {}, true)).resolves.toEqual({ type: "ok" });
+    expect(writeCalls).toEqual([{ args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: "single-line" }]);
+    writeCalls.length = 0;
+
+    await expect(client.agentPrompt({ target: "rex:block:b-1", text: "single prompt" })).resolves.toMatchObject({
+      type: "agent_prompted",
+    });
+    expect(writeCalls).toEqual([
+      { args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: "single prompt" },
+      { args: ["send-key", "-s", "session:s-1", "-b", "block:b-1", "enter"], stdin: undefined },
+    ]);
+    writeCalls.length = 0;
+
+    await expect(client.sendText("rex:block:b-1", "line1\nline2", {}, true)).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: expect.stringMatching(/bracketed paste/i),
+    });
+    await expect(client.agentPrompt({ target: "rex:block:b-1", text: "line1\nline2" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: expect.stringMatching(/bracketed paste/i),
+    });
+    expect(writeCalls).toEqual([]);
+  });
+
+  it("runs tui-prompt.ts split paste -> verify -> guarded-Enter with expected_pid end-to-end on RexClient", async () => {
+    const emptyBox = [
+      "Claude Code v2.1",
+      "",
+      "────────────────────────────────────────────────",
+      "❯ ",
+      "────────────────────────────────────────────────",
+      "  ? for shortcuts",
+    ].join("\n");
+    let visibleScreen = emptyBox;
+    let liveFgPid = 4100;
+    let inputMode: unknown = { echo: false, canonical: false, signals: false };
+    let mutateAfterPaste = false;
+    const ops: string[] = [];
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "tui-prompt-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args, opts) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-1",
+                  layers: [{ blocks: [{ block_id: "block:b-1", label: "shell", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
+          }
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 4000, name: "zsh" },
+                foreground: { pid: liveFgPid, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "input_mode") return { stdout: JSON.stringify(inputMode), stderr: "" };
+          if (method === "modes") {
+            return {
+              stdout: JSON.stringify({
+                screen: "alternate",
+                modes: [{ name: "bracketed_paste", number: 2004, set: true }],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "size") return { stdout: JSON.stringify({ columns: 100, rows: 10 }), stderr: "" };
+          if (method === "format") {
+            // Prepend scrollback lines to prove `source: "visible"` slices strictly to the viewport (`rows: 10`).
+            const withScrollback = `old-scrollback-1\nold-scrollback-2\nold-scrollback-3\nold-scrollback-4\nold-scrollback-5\n${visibleScreen}\n`;
+            const out = { stdout: JSON.stringify({ content: withScrollback, eof: true }), stderr: "" };
+            if (mutateAfterPaste && visibleScreen.includes("❯ fix bug")) {
+              // Simulate screen changing between post-paste read and guardedSendKeys re-read.
+              visibleScreen = `${visibleScreen}\n[unexpected popup]`;
+              mutateAfterPaste = false;
+            }
+            return out;
+          }
+        }
+        if (rest[0] === "send") {
+          ops.push(`send:${opts?.stdin ?? ""}`);
+          visibleScreen = emptyBox.replace("❯ ", `❯ ${opts?.stdin ?? ""}`);
+          return { stdout: "", stderr: "" };
+        }
+        if (rest[0] === "api" && rest.includes("block.event")) {
+          const payload = JSON.parse(rest[rest.indexOf("block.event") + 1]!) as { event: { payload: { text: string } } };
+          ops.push(`paste:${payload.event.payload.text}`);
+          visibleScreen = emptyBox.replace("❯ ", `❯ ${payload.event.payload.text}`);
+          return { stdout: "{}", stderr: "" };
+        }
+        if (rest[0] === "send-key") {
+          ops.push(`key:${rest.slice(5).join(",")}`);
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    expect(client.capabilities("rex:block:b-1")).toMatchObject({
+      ansiScreenRead: true,
+      guardedWrite: "best-effort",
+    });
+
+    const makeCtx = () => ({
+      clientMessageId: "msg-rex-1",
+      delivery: "auto" as const,
+      promptSettleMs: 0,
+      capabilities: (paneId?: string) => client.capabilities(paneId),
+      signal: new AbortController().signal,
+      request: ((method, params, opts) => client.request(method, params, opts)) as Parameters<
+        typeof claudeAdapter.submitPrompt
+      >[2]["request"],
+    });
+    const makeTarget = (pid = 4100) => ({
+      pid,
+      ref: null,
+      instanceId: `inst-${pid}`,
+      paneId: "rex:block:b-1",
+      terminalId: "rex:block:b-1",
+      agentKind: "claude",
+      pane: {
+        paneId: "rex:block:b-1",
+        terminalId: "rex:block:b-1",
+        process: {
+          pane_id: "rex:block:b-1",
+          shell_pid: 4000,
+          foreground_process_group_id: pid,
+          tty: null,
+          foreground_processes: [],
+        },
+      },
+    });
+
+    // 1. Happy path: split paste -> verify -> guarded Enter succeeds.
+    const ok = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
+    expect(ok).toEqual({ type: "accepted" });
+    expect(ops).toEqual(["send:fix bug", "key:enter"]);
+
+    // 2. PID changed before write -> refused cleanly (`rejected`), zero writes.
+    ops.length = 0;
+    visibleScreen = emptyBox;
+    liveFgPid = 4999;
+    const pidMismatch = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
+    expect(pidMismatch).toMatchObject({ type: "rejected" });
+    expect(ops).toEqual([]);
+
+    // 3. Screen drifts after paste before guarded Enter -> `written_not_submitted`, Enter NOT sent.
+    liveFgPid = 4100;
+    visibleScreen = emptyBox;
+    mutateAfterPaste = true;
+    const drifted = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
+    expect(drifted).toMatchObject({ type: "written_not_submitted" });
+    expect(ops).toEqual(["send:fix bug"]);
+
+    // 4. Password prompt (`echo: false, canonical: true`) -> refused cleanly (`rejected`), zero writes.
+    ops.length = 0;
+    visibleScreen = emptyBox;
+    inputMode = { echo: false, canonical: true, signals: true };
+    const passwordRefused = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
+    expect(passwordRefused).toMatchObject({ type: "rejected" });
+    expect(ops).toEqual([]);
+  });
+
+  it("persists agent.rename via session.set_block_label across RexClient reloads, clears default labels on null, and adopts external renames", async () => {
+    let persistedLabel = "shell";
+    const setLabelPayloads: Array<Record<string, unknown>> = [];
+
+    const makeExecRex = () => async (args: readonly string[]) => {
+      const rest = args.filter((arg) => arg !== "--autostart=false");
+      if (rest[0] === "ls") {
+        return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+      }
+      if (rest[0] === "window" && rest[1] === "ls") {
+        return {
+          stdout: JSON.stringify({
+            windows: [
+              {
+                window_id: "window:w-1",
+                label: "W1",
+                focused_block_id: "block:89abcdef-1234",
+                layers: [
+                  {
+                    blocks: [
+                      {
+                        block_id: "block:89abcdef-1234",
+                        label: persistedLabel,
+                        creator_name: "com.superlogical.terminal",
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (rest[0] === "block" && rest[1] === "call") {
+        const method = rest[rest.indexOf("-b") + 2]!;
+        if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
+        if (method === "title") return { stdout: JSON.stringify({ title: "Claude" }), stderr: "" };
+        if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+        if (method === "program_status") {
+          return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
+        }
+        if (method === "process") {
+          return {
+            stdout: JSON.stringify({
+              child: { pid: 4000, name: "zsh" },
+              foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" },
+            }),
+            stderr: "",
+          };
+        }
+      }
+      if (rest[0] === "api" && rest[1] === "call" && rest[4] === "session.set_block_label") {
+        const payload = JSON.parse(rest[5]!) as { session_id: string; block_id: string; label: string };
+        setLabelPayloads.push(payload);
+        const trimmed = payload.label.trim();
+        // Per Rex schema: empty label restores a default like `Block 89abcdef`.
+        persistedLabel = trimmed ? trimmed : "Block 89abcdef";
+        return { stdout: JSON.stringify({ revision: setLabelPayloads.length }), stderr: "" };
+      }
+      return { stdout: "{}", stderr: "" };
+    };
+
+    const client1 = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "rename-hooks-1"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: makeExecRex(),
+    });
+
+    // Initial default `"shell"` label maps to `name: null`.
+    const initial = AgentInfoResultSchema.parse(await client1.agentGet("rex:block:89abcdef-1234"));
+    expect(initial.agent.name).toBeNull();
+
+    // Control chars and >128 chars are rejected with `invalid_params` before calling Rex.
+    await expect(client1.renameAgent("rex:block:89abcdef-1234", "bad\x07name")).rejects.toMatchObject({
+      code: "invalid_params",
+    });
+    await expect(client1.renameAgent("rex:block:89abcdef-1234", "x".repeat(129))).rejects.toMatchObject({
+      code: "invalid_params",
+    });
+    expect(setLabelPayloads).toEqual([]);
+
+    // Rename persists via `session.set_block_label`.
+    const renamed = AgentInfoResultSchema.parse(await client1.renameAgent("rex:block:89abcdef-1234", "  reviewer  "));
+    expect(renamed.agent.name).toBe("reviewer");
+    expect(setLabelPayloads).toEqual([
+      { session_id: "session:s-1", block_id: "block:89abcdef-1234", label: "reviewer" },
+    ]);
+    client1.dispose();
+
+    // Fresh `RexClient` instance (simulating plugin reload with empty in-memory maps) still sees `"reviewer"`.
+    const client2 = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "rename-hooks-2"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: makeExecRex(),
+    });
+    const reloaded = AgentInfoResultSchema.parse(await client2.agentGet("reviewer"));
+    expect(reloaded.agent.pane_id).toBe("rex:block:89abcdef-1234");
+    expect(reloaded.agent.name).toBe("reviewer");
+
+    // External rename in Rex GUI (without going through client2.renameAgent) is adopted on next refresh.
+    persistedLabel = "architect";
+    const external = AgentInfoResultSchema.parse(await client2.agentGet("rex:block:89abcdef-1234"));
+    expect(external.agent.name).toBe("architect");
+
+    // Clearing label (`name: null`) calls `session.set_block_label` with `label: ""`, restoring `"Block 89abcdef"` -> `name: null`.
+    const cleared = AgentInfoResultSchema.parse(await client2.renameAgent("rex:block:89abcdef-1234", null));
+    expect(cleared.agent.name).toBeNull();
+    expect(setLabelPayloads.at(-1)).toEqual({
+      session_id: "session:s-1",
+      block_id: "block:89abcdef-1234",
+      label: "",
+    });
+    expect(persistedLabel).toBe("Block 89abcdef");
+    client2.dispose();
+
+    // Another fresh `RexClient` reload confirms cleared `"Block 89abcdef"` still maps to `name: null`.
+    const client3 = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "rename-hooks-3"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: makeExecRex(),
+    });
+    const afterClear = AgentInfoResultSchema.parse(await client3.agentGet("rex:block:89abcdef-1234"));
+    expect(afterClear.agent.name).toBeNull();
+    client3.dispose();
+  });
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {
