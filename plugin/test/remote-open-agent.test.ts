@@ -64,6 +64,13 @@ interface RemoteHostsState {
   readonly refreshRemote: (serverId?: string) => void;
   readonly markMissingPlugin: (serverId: string) => void;
   readonly recordOptimisticBind: (serverId: string, localTerminalId: string, remoteAgentId: string, harness: string) => void;
+  readonly availableHosts?: readonly RemoteHostSummary[];
+  readonly aliases?: Readonly<Record<string, string>>;
+  readonly canEditAliases?: boolean;
+  readonly savingAliases?: boolean;
+  readonly aliasSaveError?: string | null;
+  readonly setAlias?: (machine: string, serverId: string) => Promise<boolean>;
+  readonly removeAlias?: (machine: string) => Promise<boolean>;
 }
 
 interface TestNavigation {
@@ -264,6 +271,7 @@ function mountHook<T>(renderFn: () => T): {
 let activeQueryClient: QueryClient;
 let sdkMode: "modern" | "undefined-exports" | "throwing-getter" | "useHosts-throws" = "modern";
 let mockHosts: readonly RemoteHostSummary[] = [];
+let mockSettingsState: Record<string, unknown> | null = null;
 let mockRemoteClients = new Map<string, MockRemoteClient>();
 const getPaseoClientSpy = vi.fn((serverId: string) => {
   const client = mockRemoteClients.get(serverId);
@@ -343,6 +351,10 @@ vi.mock("@getpaseo/plugin/client", () => ({
       throw new Error('[vitest] No "getPaseoClient" export is defined on the "@getpaseo/plugin/client" mock');
     }
     return getPaseoClientSpy;
+  },
+  get useSettings() {
+    if (!mockSettingsState) return undefined;
+    return () => mockSettingsState;
   },
 }));
 
@@ -568,6 +580,7 @@ beforeEach(() => {
   mockPlatformOS = undefined;
   sdkMode = "modern";
   mockHosts = [];
+  mockSettingsState = null;
   mockRemoteClients = new Map();
   lastUseQueriesInput = null;
   getPaseoClientSpy.mockClear();
@@ -2364,5 +2377,139 @@ describe("useOpenAgent", () => {
       remotePeer.dispose();
       unregisterRpc();
     }
+  });
+
+  it("honors remoteHostAliases in useRemoteHosts + useOpenAgent across herdr-core & Rex, validates setAlias/removeAlias, and keeps memo stability (#248)", async () => {
+    const { useRemoteHosts, useOpenAgent } = await loadHooks();
+    const saveMock = vi.fn(async (nextValues: Record<string, unknown>, _revision: string) => {
+      if (mockSettingsState) {
+        mockSettingsState = { ...mockSettingsState, revision: "rev-next", values: nextValues };
+      }
+      return true;
+    });
+    mockSettingsState = {
+      status: "ready",
+      revision: "rev-1",
+      saving: false,
+      saveError: null,
+      values: {
+        backendMode: "auto",
+        defaultLaunchBackend: "auto",
+        herdrCoreSocketPath: "",
+        rexBin: "",
+        enablePi: true,
+        enableClaude: true,
+        enableCodex: true,
+        enableAgy: true,
+        compactTimeline: true,
+        notificationsEnabled: true,
+        remoteHostAliases: {
+          homelab: "srv_box",
+          "yue@100.112.26.64": "srv_box",
+          ghost: "srv_deleted",
+          selfAlias: "srv_local",
+        },
+      },
+      save: saveMock,
+      reload: vi.fn(),
+      reset: vi.fn(),
+    };
+    mockHosts = [
+      { serverId: "srv_local", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_box", label: "My Home Server", status: "online" },
+      { serverId: "srv_ghost_label", label: "ghost", status: "online" },
+    ];
+    const remoteClient = makeMockRemoteClient({
+      entries: [makeRemoteAgentEntry({ id: "remote-hc-chat", terminalId: "hc:t3" })],
+      providers: [{ provider: "mux-agy", available: true }],
+      createdAgentId: "remote-rex-bound",
+    });
+    mockRemoteClients.set("srv_box", remoteClient);
+
+    const hcPane = makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3" });
+    const rexPane = makeAgent({
+      backend: "rex",
+      terminalId: "rex:yue@100.112.26.64/block:b-1",
+      paneId: "rex:yue@100.112.26.64/block:b-1",
+      attach: null,
+      attachCommand: "",
+    });
+    const ghostPane = makeAgent({ terminalId: "hc:ghost/t9", paneId: "hc:ghost/t9" });
+    const selfAliasPane = makeAgent({ terminalId: "hc:selfAlias/t10", paneId: "hc:selfAlias/t10" });
+    const workspaces = [makeWorkspace([hcPane, rexPane, ghostPane, selfAliasPane])];
+    const navigation = makeNavigation();
+    const onChanged = vi.fn();
+
+    const hook = trackMount(() => {
+      const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+      const openAgent = useOpenAgent(navigation, onChanged, remoteHosts);
+      return { remoteHosts, openAgent };
+    });
+
+    await vi.waitFor(() => {
+      expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+      expect(hook.current.remoteHosts.byMachine.get("yue@100.112.26.64")?.kind).toBe("ready");
+    });
+
+    // Missing alias ("ghost" -> "srv_deleted") does NOT fall back to exact label match ("srv_ghost_label").
+    expect(hook.current.remoteHosts.byMachine.get("ghost")).toEqual({ kind: "unmatched" });
+    // Self-host alias ("selfAlias" -> "srv_local") is rejected as unmatched.
+    expect(hook.current.remoteHosts.byMachine.get("selfAlias")).toEqual({ kind: "unmatched" });
+    // Both backends share one deduplicated probe against `srv_box`.
+    expect(remoteClient.agents.list).toHaveBeenCalledTimes(1);
+    // `availableHosts` excludes `srv_local`.
+    expect(hook.current.remoteHosts.availableHosts?.map((h) => h.serverId)).toEqual(["srv_box", "srv_ghost_label"]);
+
+    // Memo stability holds across re-renders with fresh array/object clones.
+    const beforeRerender = hook.current.remoteHosts;
+    mockHosts = mockHosts.map((h) => ({ ...h }));
+    mockSettingsState = {
+      ...mockSettingsState,
+      values: {
+        ...(mockSettingsState.values as Record<string, unknown>),
+        remoteHostAliases: {
+          "yue@100.112.26.64": "srv_box",
+          homelab: "srv_box",
+          ghost: "srv_deleted",
+          selfAlias: "srv_local",
+        },
+      },
+    };
+    hook.rerender();
+    expect(Object.is(beforeRerender, hook.current.remoteHosts)).toBe(true);
+
+    // Opening aliased herdr-core pane navigates to the bound chat on `srv_box` and keeps `hc:homelab/t3` for seen sync.
+    hook.current.openAgent.open(hcPane, "HC agent");
+    expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "remote-hc-chat", serverId: "srv_box" });
+    expect(mockPaneSeenRpc).toHaveBeenCalledWith({ terminalId: "hc:homelab/t3" });
+
+    // Attaching aliased Rex pane binds on `srv_box` using restored local ID `rex:block:b-1`.
+    hook.current.openAgent.open(rexPane, "Rex agent");
+    await vi.waitFor(() => {
+      expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "remote-rex-bound", serverId: "srv_box" });
+    });
+    expect(mockPaneSeenRpc).toHaveBeenCalledWith({ terminalId: "rex:yue@100.112.26.64/block:b-1" });
+
+    // setAlias rejects current host and unknown host without calling settings.save.
+    expect(await hook.current.remoteHosts.setAlias!("ghost", "srv_local")).toBe(false);
+    expect(await hook.current.remoteHosts.setAlias!("ghost", "srv_nope")).toBe(false);
+    expect(saveMock).not.toHaveBeenCalled();
+
+    // setAlias persists a valid non-current serverId with revision.
+    expect(await hook.current.remoteHosts.setAlias!("ghost", "srv_box")).toBe(true);
+    expect(saveMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        remoteHostAliases: expect.objectContaining({ ghost: "srv_box", homelab: "srv_box" }),
+      }),
+      "rev-1",
+    );
+    hook.rerender();
+    expect(hook.current.remoteHosts.byMachine.get("ghost")?.kind).toBe("ready");
+
+    // removeAlias removes the entry and saves.
+    expect(await hook.current.remoteHosts.removeAlias!("ghost")).toBe(true);
+    hook.rerender();
+    // With alias removed, exact label match ("ghost" -> srv_ghost_label) applies again.
+    expect(hook.current.remoteHosts.byMachine.get("ghost")?.kind).not.toBe("unmatched");
   });
 });
