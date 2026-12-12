@@ -237,10 +237,10 @@ it("does not mark recovery ready before delayed validation and transcript reconc
   let release!: () => void;
   let block = false;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  let push!: (event: SubscriptionEventEnvelope) => void;
   const queue: SubscriptionEventEnvelope[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
+  const push = (event: SubscriptionEventEnvelope) => { queue.push(event); wake?.(); };
   const { session, events, delivered } = await setup({
     connectivityNoticeDelayMs: 0,
     listAgents: async () => { if (block) await gate; return [native]; },
@@ -256,7 +256,6 @@ it("does not mark recovery ready before delayed validation and transcript reconc
       close() { closed = true; wake?.(); },
     }),
   });
-  push = (event) => { queue.push(event); wake?.(); };
   push({ event: "observer.disconnected", data: undefined });
   await vi.waitFor(() => expect(session.state.connected).toBe(false));
   block = true;

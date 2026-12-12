@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBackend, type FakeHandler, type FakeRequest } from "./fake-backend.js";
 import { SocketBackendClient } from "./support/socket-backend-client.js";
-import { type SubscriptionEventEnvelope, type BackendSubscription } from "../server/backend/types.js";
+import type { SubscriptionEventEnvelope, BackendSubscription } from "../server/backend/types.js";
 
 const AGENT = {
   terminal_id: "term-1",

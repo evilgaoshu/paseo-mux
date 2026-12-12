@@ -409,8 +409,8 @@ describe("SharedObserverHub (#18-5)", () => {
   it("TmuxClient shares 1 polling loop across N sessions, filters per pane, and stops polling when last session closes", async () => {
     const SEP = TMUX_FIELD_SEP;
     let listPanesCalls = 0;
-    let pane1Cmd = "claude";
-    let pane2Cmd = "claude";
+    const pane1Cmd = "claude";
+    const pane2Cmd = "claude";
     let pane1Title = "Claude idle";
     let pane2Title = "Claude idle";
 

@@ -50,7 +50,7 @@ function iso(value: unknown): string | undefined {
 export function parsePiHeader(line: string): PiSessionHeader | undefined {
   const row = parseRow(line);
   // Pi migrates legacy files on open. Only v3 has the persisted contract used here.
-  if (!row || row.type !== "session" || row.version !== 3) return undefined;
+  if (row?.type !== "session" || row.version !== 3) return undefined;
   const { id, cwd, parentSession } = row;
   const timestamp = typeof row.timestamp === "string" ? iso(row.timestamp) : undefined;
   if (typeof id !== "string" || !id.trim() || id.length > 512 || !timestamp ||

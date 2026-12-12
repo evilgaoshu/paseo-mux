@@ -385,7 +385,7 @@ export class HerdrCoreAgents {
         DEFAULT_REQUEST_TIMEOUT_MS,
         options.signal,
       )) as HcTerminal | null;
-      if (!term || !term.address || term.state === "finished") {
+      if (!term?.address || term.state === "finished") {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);

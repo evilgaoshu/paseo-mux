@@ -943,7 +943,7 @@ export class MuxHarnessSession {
     const isRemote = remoteHost !== null || procIdentity?.remote === true || procIdentity?.host != null;
     const effectiveRemoteHost = procIdentity?.host ?? remoteHost;
     if (isRemote) {
-      if (!procIdentity || !procIdentity.supported || !procIdentity.remote || !effectiveRemoteHost || !procIdentity.instanceId) {
+      if (!procIdentity?.supported || !procIdentity.remote || !effectiveRemoteHost || !procIdentity.instanceId) {
         return freezeRemote(effectiveRemoteHost ?? "unknown", procIdentity?.reason);
       }
       if (procIdentity.pid !== pid) {

@@ -8,7 +8,7 @@ import { bindingOf, persistenceOf } from "../server/binding.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { ModelCache } from "../server/config.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
-import type { HarnessAdapter, TranscriptSnapshot, TranscriptUsage } from "../server/harness/types.js";
+import type { HarnessAdapter, TranscriptUsage } from "../server/harness/types.js";
 import { observePiBranch, parsePiTranscript, piModelContextWindow } from "../server/harness/pi/transcript.js";
 import { listPiCommands } from "../server/harness/pi/commands.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
@@ -99,7 +99,7 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
     const transcript = new FakeTranscript();
     transcript.model = "google/gemini-4-neon-high";
     transcript.thinkingLevel = "high";
-    let currentUsage: TranscriptUsage | undefined = {
+    const currentUsage: TranscriptUsage | undefined = {
       inputTokens: 5865,
       cachedInputTokens: 114633,
       outputTokens: 1200,

@@ -31,7 +31,7 @@ export function extractCodexQuotaFromLines(lines: readonly string[], nowMs = Dat
 
   for (let i = lines.length - 1; i >= 0; i--) {
     const raw = lines[i];
-    if (!raw || !raw.includes("rate_limits")) continue;
+    if (!raw?.includes("rate_limits")) continue;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -42,7 +42,7 @@ export function extractCodexQuotaFromLines(lines: readonly string[], nowMs = Dat
     const entry = parsed as Record<string, unknown>;
     if (entry.type !== "event_msg") continue;
     const payload = entry.payload && typeof entry.payload === "object" ? (entry.payload as Record<string, unknown>) : null;
-    if (!payload || payload.type !== "token_count") continue;
+    if (payload?.type !== "token_count") continue;
     const rateLimits =
       payload.rate_limits && typeof payload.rate_limits === "object"
         ? (payload.rate_limits as Record<string, unknown>)

@@ -259,7 +259,7 @@ export function createDeterministicTuiReplayDriver(script: ReplayScript, opts: D
 
   const applyIncomingKeys = (keys: readonly string[]) => {
     const nextStep = script.steps[stepIndex + 1];
-    if (!nextStep || !nextStep.expectKeys || nextStep.expectKeys.length === 0) return;
+    if (!nextStep?.expectKeys || nextStep.expectKeys.length === 0) return;
 
     const dropLimit = nextStep.dropKeyCount ?? 0;
     if (droppedForNext < dropLimit) {

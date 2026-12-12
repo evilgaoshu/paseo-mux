@@ -445,7 +445,7 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
             const live = ov.workspaces
               .flatMap((w) => w.tabs.flatMap((t) => t.agents))
               .find((a) => a.terminalId === terminalId);
-            if (!live || live.status !== "idle") return undefined;
+            if (live?.status !== "idle") return undefined;
             return screen;
           },
           5_000,

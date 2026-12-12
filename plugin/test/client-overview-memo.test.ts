@@ -1,3 +1,4 @@
+import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_SECTIONS,
@@ -8,211 +9,16 @@ import {
 } from "../client/ui/overview-stability.js";
 import { groupedSections, type FlatAgent, type OverviewSort, type PaneSection } from "../client/view.js";
 import { overviewAgentSchema, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+import { act, findHost, renderTree, spyMemoComponent, type MountedTree } from "./support/react-test-harness.js";
 
 /**
  * Memo-stability and skew dead-band test suite for Issue #154 (Sub-item 1):
  * mounts real `MuxOverviewScreen` -> `FlatList` -> `React.memo(WorkspaceSection)` -> `React.memo(PaneRow)` ->
- * `React.memo(PaneRowContent)` with per-instance hooks and shallow-prop memo bailout, proving that unchanged 10 s
- * polls with network/event-loop skew jitter do not re-render sections or rows, partial updates only re-render the
- * affected section and changed row, and clock drift exceeding the dead band updates `skewMs`.
+ * `React.memo(PaneRowContent)` through `react-test-renderer` (real React Fiber, hooks, effects, and `React.memo`
+ * shallow-prop bailout), proving that unchanged 10 s polls with network/event-loop skew jitter do not re-render
+ * sections or rows, partial updates only re-render the affected section and changed row, and clock drift exceeding
+ * the dead band updates `skewMs`.
  */
-
-interface EffectSlot {
-  deps: readonly unknown[] | undefined;
-  effect: () => (() => void) | void;
-  cleanup?: (() => void) | void;
-}
-
-interface ComponentInstance {
-  type: unknown;
-  props: Record<string, unknown>;
-  states: unknown[];
-  refs: Array<{ current: unknown }>;
-  memos: Array<{ deps: readonly unknown[]; value: unknown }>;
-  effects: EffectSlot[];
-  children: Map<string, ComponentInstance>;
-  output: unknown;
-  renderCount: number;
-  unmounted: boolean;
-}
-
-let activeInstance: ComponentInstance | null = null;
-let stateIdx = 0;
-let refIdx = 0;
-let memoIdx = 0;
-let effectIdx = 0;
-let pendingEffects: number[] = [];
-
-function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
-  if (!prev || !next || prev.length !== next.length) return true;
-  return next.some((v, i) => !Object.is(v, prev[i]));
-}
-
-function shallowEqual(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  return keysA.every((k) => Object.is(a[k], b[k]));
-}
-
-interface ElementNode {
-  type: unknown;
-  key?: string | number | null;
-  props?: Record<string, unknown>;
-}
-
-const MEMO_TYPE = Symbol.for("react.memo");
-const FRAGMENT_TYPE = Symbol.for("react.fragment");
-
-function isComponentType(type: unknown): boolean {
-  if (typeof type === "function") return true;
-  return Boolean(type && typeof type === "object" && (type as { $$typeof?: symbol }).$$typeof === MEMO_TYPE);
-}
-
-function renderComponentFn(type: unknown): (props: Record<string, unknown>) => unknown {
-  if (typeof type === "function") return type as (props: Record<string, unknown>) => unknown;
-  return (type as { type: (props: Record<string, unknown>) => unknown }).type;
-}
-
-function unmountInstance(inst: ComponentInstance): void {
-  if (inst.unmounted) return;
-  inst.unmounted = true;
-  for (const child of inst.children.values()) unmountInstance(child);
-  inst.children.clear();
-  for (const slot of inst.effects) slot.cleanup?.();
-  inst.effects = [];
-}
-
-function reconcileNode(node: unknown, parent: ComponentInstance, path: string, seen: Set<string>): void {
-  if (!node || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (let index = 0; index < node.length; index++) {
-      reconcileNode(node[index], parent, `${path}[${index}]`, seen);
-    }
-    return;
-  }
-  const el = node as ElementNode;
-  if (!("type" in el)) return;
-  const key = el.key != null ? `${path}:${String(el.key)}` : path;
-  if (isComponentType(el.type)) {
-    seen.add(key);
-    const props = el.props ?? {};
-    const existing = parent.children.get(key);
-    if (existing && existing.type === el.type) {
-      const isMemo = typeof el.type === "object" && (el.type as { $$typeof?: symbol }).$$typeof === MEMO_TYPE;
-      if (isMemo && shallowEqual(existing.props, props)) return;
-      existing.props = props;
-      renderInstance(existing);
-    } else {
-      if (existing) unmountInstance(existing);
-      const child: ComponentInstance = {
-        type: el.type,
-        props,
-        states: [],
-        refs: [],
-        memos: [],
-        effects: [],
-        children: new Map(),
-        output: null,
-        renderCount: 0,
-        unmounted: false,
-      };
-      parent.children.set(key, child);
-      renderInstance(child);
-    }
-    return;
-  }
-  if (el.type === "FlatList" && el.props) {
-    const data = (el.props.data ?? []) as readonly unknown[];
-    const renderItem = el.props.renderItem as (info: { item: unknown; index: number }) => unknown;
-    const keyExtractor = el.props.keyExtractor as ((item: unknown, index: number) => string) | undefined;
-    if (el.props.ListHeaderComponent) {
-      reconcileNode(el.props.ListHeaderComponent, parent, `${key}.header`, seen);
-    }
-    if (data.length === 0) {
-      if (el.props.ListEmptyComponent) {
-        reconcileNode(el.props.ListEmptyComponent, parent, `${key}.empty`, seen);
-      }
-    } else {
-      for (let index = 0; index < data.length; index++) {
-        const item = data[index];
-        const cellKey = keyExtractor ? keyExtractor(item, index) : String(index);
-        reconcileNode(renderItem({ item, index }), parent, `${key}.cell:${cellKey}`, seen);
-      }
-    }
-    return;
-  }
-  if (el.type === FRAGMENT_TYPE || typeof el.type === "string") {
-    if (el.props && "children" in el.props) {
-      reconcileNode(el.props.children, parent, `${key}.c`, seen);
-    }
-  }
-}
-
-function renderInstance(inst: ComponentInstance): void {
-  if (inst.unmounted) return;
-  const prevActive = activeInstance;
-  const prevState = stateIdx;
-  const prevRef = refIdx;
-  const prevMemo = memoIdx;
-  const prevEffect = effectIdx;
-  const prevPending = pendingEffects;
-
-  activeInstance = inst;
-  stateIdx = 0;
-  refIdx = 0;
-  memoIdx = 0;
-  effectIdx = 0;
-  pendingEffects = [];
-
-  inst.renderCount++;
-  const output = renderComponentFn(inst.type)(inst.props);
-  inst.output = output;
-  const toRun = pendingEffects;
-
-  activeInstance = prevActive;
-  stateIdx = prevState;
-  refIdx = prevRef;
-  memoIdx = prevMemo;
-  effectIdx = prevEffect;
-  pendingEffects = prevPending;
-
-  const seen = new Set<string>();
-  reconcileNode(output, inst, "r", seen);
-  for (const [key, child] of inst.children) {
-    if (!seen.has(key)) {
-      unmountInstance(child);
-      inst.children.delete(key);
-    }
-  }
-
-  for (const idx of toRun) {
-    const slot = inst.effects[idx]!;
-    slot.cleanup?.();
-    slot.cleanup = slot.effect();
-  }
-}
-
-function findInstances(root: ComponentInstance, targetType: unknown, out: ComponentInstance[] = []): ComponentInstance[] {
-  if (root.type === targetType) out.push(root);
-  for (const child of root.children.values()) findInstances(child, targetType, out);
-  return out;
-}
-
-function findFlatListProps(node: unknown): Record<string, unknown> | null {
-  if (!node || typeof node !== "object") return null;
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const found = findFlatListProps(child);
-      if (found) return found;
-    }
-    return null;
-  }
-  const el = node as ElementNode;
-  if (el.type === "FlatList" && el.props) return el.props;
-  if (el.props && "children" in el.props) return findFlatListProps(el.props.children);
-  return null;
-}
 
 let mockOverviewState: {
   query: { data?: Record<string, unknown>; error?: unknown; dataUpdatedAt: number };
@@ -239,68 +45,26 @@ const stableToast = { show: vi.fn(), error: vi.fn() };
 const stablePaseo = { workspaces: { open: vi.fn() } };
 const stableNavigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
 
-vi.mock("react", async () => {
-  const actual = await vi.importActual<typeof import("react")>("react");
-  return {
-    ...actual,
-    useState: <T,>(init: T | (() => T)) => {
-      const inst = activeInstance!;
-      const idx = stateIdx++;
-      if (!(idx in inst.states)) {
-        inst.states[idx] = typeof init === "function" ? (init as () => T)() : init;
-      }
-      const setState = (next: T | ((prev: T) => T)) => {
-        if (inst.unmounted) return;
-        const prev = inst.states[idx] as T;
-        const value = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-        if (Object.is(prev, value)) return;
-        inst.states[idx] = value;
-        renderInstance(inst);
-      };
-      return [inst.states[idx] as T, setState] as const;
-    },
-    useRef: <T,>(init: T) => {
-      const inst = activeInstance!;
-      const idx = refIdx++;
-      if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
-      return inst.refs[idx] as { current: T };
-    },
-    useMemo: <T,>(factory: () => T, deps: readonly unknown[]) => {
-      const inst = activeInstance!;
-      const idx = memoIdx++;
-      const prev = inst.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        const value = factory();
-        inst.memos[idx] = { deps, value };
-        return value;
-      }
-      return prev.value as T;
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps: readonly unknown[]) => {
-      const inst = activeInstance!;
-      const idx = memoIdx++;
-      const prev = inst.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        inst.memos[idx] = { deps, value: fn };
-        return fn;
-      }
-      return prev.value as T;
-    },
-    useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
-      const inst = activeInstance!;
-      const idx = effectIdx++;
-      const prev = inst.effects[idx];
-      if (!prev) {
-        inst.effects[idx] = { deps, effect };
-        pendingEffects.push(idx);
-      } else if (deps === undefined || depsChanged(prev.deps, deps)) {
-        prev.deps = deps;
-        prev.effect = effect;
-        pendingEffects.push(idx);
-      }
-    },
-  };
-});
+function MockFlatList(props: {
+  data?: readonly unknown[];
+  renderItem: (info: { item: unknown; index: number }) => React.ReactNode;
+  keyExtractor?: (item: unknown, index: number) => string;
+  ListHeaderComponent?: React.ReactNode;
+  ListEmptyComponent?: React.ReactNode;
+}) {
+  const items = props.data ?? [];
+  return React.createElement(
+    "FlatList",
+    props,
+    props.ListHeaderComponent ?? null,
+    items.length === 0
+      ? (props.ListEmptyComponent ?? null)
+      : items.map((item, index) => {
+          const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+          return React.createElement(React.Fragment, { key }, props.renderItem({ item, index }));
+        }),
+  );
+}
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios", select: <T,>(spec: { ios?: T; default?: T }) => spec.ios ?? spec.default },
@@ -316,7 +80,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
-  FlatList: "FlatList",
+  FlatList: MockFlatList,
   Icon: "Icon",
   ProviderIcon: undefined,
   ScrollView: "ScrollView",
@@ -346,12 +110,12 @@ const BackendsSheetStub = vi.fn(() => null);
 const SortSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 
 vi.mock("../client/ui/pane-sheet.js", () => ({
-  PaneSheet: PaneSheetStub,
-  ClosePaneSheet: ClosePaneSheetStub,
+  PaneSheet: (props: Record<string, unknown>) => PaneSheetStub(props),
+  ClosePaneSheet: () => ClosePaneSheetStub(),
 }));
-vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet: NewSheetStub }));
-vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet: BackendsSheetStub }));
-vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet: SortSheetStub }));
+vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet: () => NewSheetStub() }));
+vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet: () => BackendsSheetStub() }));
+vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet: (props: Record<string, unknown>) => SortSheetStub(props) }));
 
 const THEME = {
   colors: {
@@ -451,11 +215,12 @@ function makeWorkspaces(overrides?: {
   ];
 }
 
-let mountedRoot: ComponentInstance | null = null;
+let mountedTree: MountedTree | null = null;
+const activeSpies: Array<{ restore(): void }> = [];
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mountedRoot = null;
+  mountedTree = null;
   mockRemoteHostsState = {
     supported: false,
     currentServerId: null,
@@ -467,8 +232,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (mountedRoot) unmountInstance(mountedRoot);
-  mountedRoot = null;
+  mountedTree?.unmount();
+  mountedTree = null;
+  while (activeSpies.length > 0) activeSpies.pop()?.restore();
 });
 
 describe("overview-stability pure helpers", () => {
@@ -580,40 +346,77 @@ describe("overview-stability pure helpers", () => {
   });
 });
 
+function TrackedOverview({
+  Screen,
+  screenProps,
+  onRender,
+}: {
+  Screen: React.ComponentType<Record<string, unknown>>;
+  screenProps: Record<string, unknown>;
+  onRender: () => void;
+}) {
+  onRender();
+  return React.createElement(Screen, screenProps);
+}
+
 describe("MuxOverviewScreen memo stability across polls (Issue #154 Sub-item 1)", () => {
   async function mountOverview() {
     const overviewPath = "../client/overview.js";
     const wsPath = "../client/ui/workspace-section.js";
     const rowPath = "../client/ui/pane-row.js";
     const [{ MuxOverviewScreen }, { WorkspaceSection }, { PaneRow, PaneRowContent }] = await Promise.all([
-      import(overviewPath) as Promise<{ MuxOverviewScreen: (props: Record<string, unknown>) => unknown }>,
-      import(wsPath) as Promise<{ WorkspaceSection: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown } }>,
-      import(rowPath) as Promise<{
-        PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
-        PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
-      }>,
+      import(overviewPath) as Promise<{ MuxOverviewScreen: React.ComponentType<Record<string, unknown>> }>,
+      import(wsPath) as Promise<{ WorkspaceSection: unknown }>,
+      import(rowPath) as Promise<{ PaneRow: unknown; PaneRowContent: unknown }>,
     ]);
 
+    const sectionSpy = spyMemoComponent<{ section: PaneSection; skewMs: number }>(
+      WorkspaceSection,
+      (props) => props.section.title ?? props.section.workspace.id,
+    );
+    const rowSpy = spyMemoComponent<{ item: FlatAgent; skewMs: number }>(
+      PaneRow,
+      (props) => props.item.agent.terminalId,
+    );
+    const contentSpy = spyMemoComponent<{ item: FlatAgent; skewMs: number }>(
+      PaneRowContent,
+      (props) => props.item.agent.terminalId,
+    );
+    activeSpies.push(sectionSpy, rowSpy, contentSpy);
+
+    let rootRenderCount = 0;
     const rootProps = {
       theme: THEME,
       layout: { compact: false },
       navigation: stableNavigation,
     };
-
-    const root: ComponentInstance = {
-      type: MuxOverviewScreen,
-      props: rootProps,
-      states: [],
-      refs: [],
-      memos: [],
-      effects: [],
-      children: new Map(),
-      output: null,
-      renderCount: 0,
-      unmounted: false,
+    const onRender = () => {
+      rootRenderCount++;
     };
-    mountedRoot = root;
-    return { root, WorkspaceSection, PaneRow, PaneRowContent };
+
+    const render = () => {
+      const el = React.createElement(TrackedOverview, {
+        Screen: MuxOverviewScreen,
+        screenProps: rootProps,
+        onRender,
+      });
+      if (!mountedTree) {
+        mountedTree = renderTree(el);
+      } else {
+        mountedTree.rerender(el);
+      }
+    };
+
+    const flatListProps = () => findHost(mountedTree!.root, "FlatList").props as Record<string, unknown>;
+
+    return {
+      render,
+      rootRenderCount: () => rootRenderCount,
+      flatListProps,
+      sectionSpy,
+      rowSpy,
+      contentSpy,
+    };
   }
 
   function setPoll(opts: {
@@ -639,76 +442,71 @@ describe("MuxOverviewScreen memo stability across polls (Issue #154 Sub-item 1)"
   }
 
   it("skips WorkspaceSection and PaneRow re-renders on unchanged polls with skew jitter, and updates when skew drifts past the dead band", async () => {
-    const { root, WorkspaceSection, PaneRow, PaneRowContent } = await mountOverview();
+    const { render, rootRenderCount, flatListProps, sectionSpy, rowSpy, contentSpy } = await mountOverview();
 
     // Initial poll: skew = +5000 ms.
     setPoll({ dataUpdatedAt: BASE_TIME, rawSkewMs: 5000, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
-    const sections = findInstances(root, WorkspaceSection);
-    const rows = findInstances(root, PaneRow);
-    const contents = findInstances(root, PaneRowContent);
-    expect(sections).toHaveLength(2);
-    expect(rows).toHaveLength(3);
-    expect(contents).toHaveLength(3);
+    expect(sectionSpy.keys()).toEqual(["alpha", "beta"]);
+    expect(rowSpy.keys()).toEqual(["hc:t1", "hc:t2", "tmux:t3"]);
+    expect(contentSpy.keys()).toEqual(["hc:t1", "hc:t2", "tmux:t3"]);
 
-    const initialListProps = findFlatListProps(root.output)!;
-    expect(sections[0]!.props.skewMs).toBe(5000);
-    expect(sections[1]!.props.skewMs).toBe(5000);
+    const initialListProps = flatListProps();
+    expect(sectionSpy.lastProps("alpha")?.skewMs).toBe(5000);
+    expect(sectionSpy.lastProps("beta")?.skewMs).toBe(5000);
     expect(PaneSheetStub).toHaveBeenLastCalledWith(expect.objectContaining({ skewMs: 5000 }));
 
     // Poll 2 (+10 s): fresh cloned workspaces with identical data, +37 ms jitter (raw skew 5037 ms).
     setPoll({ dataUpdatedAt: BASE_TIME + 10_000, rawSkewMs: 5037, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
     // Poll 3 (+20 s): fresh cloned workspaces with identical data, -480 ms jitter (raw skew 4520 ms).
     setPoll({ dataUpdatedAt: BASE_TIME + 20_000, rawSkewMs: 4520, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
-    expect(root.renderCount).toBe(3);
-    for (const sec of sections) expect(sec.renderCount).toBe(1);
-    for (const row of rows) expect(row.renderCount).toBe(1);
-    for (const content of contents) expect(content.renderCount).toBe(1);
+    expect(rootRenderCount()).toBe(3);
+    for (const key of sectionSpy.keys()) expect(sectionSpy.count(key)).toBe(1);
+    for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(1);
+    for (const key of contentSpy.keys()) expect(contentSpy.count(key)).toBe(1);
 
-    const afterJitterListProps = findFlatListProps(root.output)!;
+    const afterJitterListProps = flatListProps();
     expect(afterJitterListProps.data).toBe(initialListProps.data);
     expect(afterJitterListProps.renderItem).toBe(initialListProps.renderItem);
 
     // Poll 4 (+30 s): clock steps by +1500 ms (raw skew 6500 ms > 5000 + 1000) -> updates skewMs and re-renders.
     setPoll({ dataUpdatedAt: BASE_TIME + 30_000, rawSkewMs: 6500, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
-    for (const sec of sections) {
-      expect(sec.renderCount).toBe(2);
-      expect(sec.props.skewMs).toBe(6500);
+    for (const key of sectionSpy.keys()) {
+      expect(sectionSpy.count(key)).toBe(2);
+      expect(sectionSpy.lastProps(key)?.skewMs).toBe(6500);
     }
-    for (const row of rows) {
-      expect(row.renderCount).toBe(2);
-      expect(row.props.skewMs).toBe(6500);
+    for (const key of rowSpy.keys()) {
+      expect(rowSpy.count(key)).toBe(2);
+      expect(rowSpy.lastProps(key)?.skewMs).toBe(6500);
     }
     expect(PaneSheetStub).toHaveBeenLastCalledWith(expect.objectContaining({ skewMs: 6500 }));
 
     // Poll 5 (+40 s): ±30 ms jitter around the new 6500 ms baseline -> zero additional re-renders.
     setPoll({ dataUpdatedAt: BASE_TIME + 40_000, rawSkewMs: 6470, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
-    for (const sec of sections) expect(sec.renderCount).toBe(2);
-    for (const row of rows) expect(row.renderCount).toBe(2);
+    for (const key of sectionSpy.keys()) expect(sectionSpy.count(key)).toBe(2);
+    for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(2);
   });
 
   it("re-renders only the affected section and changed PaneRow on a partial poll update", async () => {
-    const { root, WorkspaceSection, PaneRow } = await mountOverview();
+    const { render, sectionSpy, rowSpy } = await mountOverview();
 
     setPoll({ dataUpdatedAt: BASE_TIME, rawSkewMs: 120, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
-    const sections = findInstances(root, WorkspaceSection);
-    const alphaSection = sections.find((s) => (s.props.section as PaneSection).title === "alpha")!;
-    const betaSection = sections.find((s) => (s.props.section as PaneSection).title === "beta")!;
-    const rows = findInstances(root, PaneRow);
-    const alphaRow1 = rows.find((r) => (r.props.item as FlatAgent).agent.terminalId === "hc:t1")!;
-    const alphaRow2 = rows.find((r) => (r.props.item as FlatAgent).agent.terminalId === "hc:t2")!;
-    const betaRow = rows.find((r) => (r.props.item as FlatAgent).agent.terminalId === "tmux:t3")!;
+    expect(sectionSpy.count("alpha")).toBe(1);
+    expect(sectionSpy.count("beta")).toBe(1);
+    expect(rowSpy.count("hc:t1")).toBe(1);
+    expect(rowSpy.count("hc:t2")).toBe(1);
+    expect(rowSpy.count("tmux:t3")).toBe(1);
 
     // Poll 2: only hc:t2 title changes (order stays identical so `first` stays unchanged) + 25 ms skew jitter.
     setPoll({
@@ -716,41 +514,46 @@ describe("MuxOverviewScreen memo stability across polls (Issue #154 Sub-item 1)"
       rawSkewMs: 145,
       workspaces: makeWorkspaces({ a2: { title: "Alpha 2 updated" } }),
     });
-    renderInstance(root);
+    render();
 
-    expect(alphaSection.renderCount).toBe(2);
-    expect(betaSection.renderCount).toBe(1); // untouched section skipped!
-    expect(alphaRow1.renderCount).toBe(1); // untouched sibling row skipped!
-    expect(alphaRow2.renderCount).toBe(2); // changed row updated!
-    expect(betaRow.renderCount).toBe(1);
+    expect(sectionSpy.count("alpha")).toBe(2);
+    expect(sectionSpy.count("beta")).toBe(1); // untouched section skipped!
+    expect(rowSpy.count("hc:t1")).toBe(1); // untouched sibling row skipped!
+    expect(rowSpy.count("hc:t2")).toBe(2); // changed row updated!
+    expect(rowSpy.count("tmux:t3")).toBe(1);
   });
 
   it("keeps sections and rows memoized across 10 s polls under activity grouping when no pane changes bucket", async () => {
-    const { root, WorkspaceSection, PaneRow } = await mountOverview();
+    const { render, flatListProps, sectionSpy, rowSpy } = await mountOverview();
 
     setPoll({ dataUpdatedAt: BASE_TIME, rawSkewMs: 0, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
     // Switch grouping to activity via SortSheet's onChange callback.
     const lastSortProps = SortSheetStub.mock.calls.at(-1)?.[0] as { onChange: (sort: OverviewSort) => void };
-    lastSortProps.onChange({ by: "activity", dir: "desc" });
+    sectionSpy.reset();
+    rowSpy.reset();
+    act(() => {
+      lastSortProps.onChange({ by: "activity", dir: "desc" });
+    });
 
-    const sectionsAfterSort = findInstances(root, WorkspaceSection);
-    const rowsAfterSort = findInstances(root, PaneRow);
-    expect(sectionsAfterSort).toHaveLength(1); // all 3 panes are in "Active now"
-    expect(rowsAfterSort).toHaveLength(3);
+    const activitySectionKeys = sectionSpy.keys();
+    const activityRowKeys = rowSpy.keys();
+    expect(activitySectionKeys).toHaveLength(1); // all 3 panes are in "Active now"
+    expect(activityRowKeys).toHaveLength(3);
 
-    const sectionRenderCountBefore = sectionsAfterSort[0]!.renderCount;
-    const rowRenderCountsBefore = rowsAfterSort.map((r) => r.renderCount);
-    const listPropsBefore = findFlatListProps(root.output)!;
+    const sectionKey = activitySectionKeys[0]!;
+    const sectionRenderCountBefore = sectionSpy.count(sectionKey);
+    const rowRenderCountsBefore = activityRowKeys.map((k) => rowSpy.count(k));
+    const listPropsBefore = flatListProps();
 
     // Next 10 s poll: serverNow advances 10 s (so referenceNowMs advances) with +18 ms skew jitter; all panes remain "Active now".
     setPoll({ dataUpdatedAt: BASE_TIME + 10_000, rawSkewMs: 18, workspaces: makeWorkspaces() });
-    renderInstance(root);
+    render();
 
-    expect(sectionsAfterSort[0]!.renderCount).toBe(sectionRenderCountBefore);
-    expect(rowsAfterSort.map((r) => r.renderCount)).toEqual(rowRenderCountsBefore);
-    const listPropsAfter = findFlatListProps(root.output)!;
+    expect(sectionSpy.count(sectionKey)).toBe(sectionRenderCountBefore);
+    expect(activityRowKeys.map((k) => rowSpy.count(k))).toEqual(rowRenderCountsBefore);
+    const listPropsAfter = flatListProps();
     expect(listPropsAfter.data).toBe(listPropsBefore.data);
     expect(listPropsAfter.renderItem).toBe(listPropsBefore.renderItem);
   });

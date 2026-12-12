@@ -443,7 +443,7 @@ export interface CacheInfo {
  * contains "claude" can sit behind a proxy with other caching, so it gets no estimate.
  */
 export function cacheInfo(model: string | null, summary: TranscriptSummary, oneHourProven = false): CacheInfo | null {
-  if (!model || !model.startsWith("anthropic/")) return null;
+  if (!model?.startsWith("anthropic/")) return null;
   return {
     provider: "anthropic",
     anchorAt: lastRequestAt(summary),
