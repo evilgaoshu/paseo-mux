@@ -61,8 +61,8 @@ export interface TranscriptRead {
 export type TranscriptLineFolder = (previous: TranscriptSummary, lines: Iterable<string>) => TranscriptSummary;
 
 /** One backend request on a pinned connection/daemon (the session deps' `request`). */
-export type { BackendRequestFn } from "../backend/pane-backend.js";
-import type { BackendRequestFn } from "../backend/pane-backend.js";
+export type { BackendCapabilities, BackendRequestFn } from "../backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "../backend/pane-backend.js";
 
 /**
  * Per-session pinned view of one backend pane. Never another daemon's: `request` is the connection the session
@@ -328,6 +328,8 @@ export interface PromptDeliveryContext {
   expectedAttachmentPaths?: readonly string[];
   /** Tests: override settle delay between pasting prompt text and verifying the terminal screen before Enter. */
   promptSettleMs?: number;
+  /** Backend capabilities for the target pane (`PaneBackendClient.capabilities`). Absent on minimal test harnesses. */
+  capabilities?: (paneId?: string) => BackendCapabilities;
   signal: AbortSignal;
   request: BackendRequestFn;
 }

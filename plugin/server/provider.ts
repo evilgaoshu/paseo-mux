@@ -487,7 +487,16 @@ export function createMuxProvider(
                 hooks.resetInPane ??
                 (!hooks.launch
                   ? (cfg: typeof input.config, orig: ResetOrigin, sig: AbortSignal) =>
-                      resetAgentInPane({ request: deps.request }, adapter, cfg, orig, sig)
+                      resetAgentInPane(
+                        {
+                          request: deps.request,
+                          ...(deps.capabilities ? { capabilities: deps.capabilities } : {}),
+                        },
+                        adapter,
+                        cfg,
+                        orig,
+                        sig,
+                      )
                   : null);
               let eligibleOrigin: z.infer<typeof OriginOptionSchema> | null = null;
               if (

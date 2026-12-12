@@ -1888,3 +1888,340 @@ describe("resolveHerdrCoreSocketPath", () => {
     ).toBe("/run/user/1000/herdr-core/work.sock");
   });
 });
+
+describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () => {
+  let fake: FakeHerdrCore;
+  let tempDir: string;
+
+  beforeEach(async () => {
+    fake = await FakeHerdrCore.create();
+    tempDir = await mkdtemp(join(tmpdir(), "hc-remote-ws-"));
+  });
+
+  afterEach(async () => {
+    await fake.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("separates local and remote terminals in the same space/tab into distinct workspaces and tabs with isolated labels", async () => {
+    const rawSpaceHash = "sp0123456789abcdef";
+    const rawTabHash = "tb0123456789abcdef";
+    fake
+      .on("doc.get", () => ({
+        value: {
+          spaces: [{ id: "default", name: "Local Default", tabs: [{ id: "main", name: "Local Main" }] }],
+        },
+      }))
+      .on("terminal.list", () => ({
+        terminals: [
+          {
+            address: "t1",
+            pid: 100,
+            cwd: "/Users/alice/local-app",
+            state: "live",
+            turn: 1,
+            labels: { "herdr.space": "default", "herdr.tab": "main" },
+            status: { app: "claude-code", state: "idle" },
+            foreground: { pid: 101, name: "claude", argv: ["claude"], cwd: "/Users/alice/local-app" },
+          },
+          {
+            address: "homelab/t3",
+            pid: 200,
+            cwd: "/home/alice/remote-app",
+            state: "live",
+            turn: 2,
+            labels: { "herdr.space": "default", "herdr.tab": "main" },
+            status: { app: "claude-code", state: "working" },
+            foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/home/alice/remote-app" },
+          },
+          {
+            address: "de/t4",
+            pid: 300,
+            cwd: "/srv/de-app",
+            state: "live",
+            turn: 0,
+            labels: {},
+            status: null,
+            foreground: { pid: 300, name: "zsh", argv: ["-zsh"], cwd: "/srv/de-app" },
+          },
+          {
+            address: "t2",
+            pid: 400,
+            cwd: "/Users/alice/local-hash",
+            state: "live",
+            turn: 0,
+            labels: { "herdr.space": rawSpaceHash, "herdr.tab": rawTabHash, where: "Local Hash / Tab L" },
+            status: null,
+            foreground: { pid: 400, name: "zsh", argv: ["-zsh"], cwd: "/Users/alice/local-hash" },
+          },
+          {
+            address: "homelab/t5",
+            pid: 500,
+            cwd: "/home/alice/remote-hash",
+            state: "live",
+            turn: 0,
+            labels: { "herdr.space": rawSpaceHash, "herdr.tab": rawTabHash, where: "Remote Hash / Tab R" },
+            status: null,
+            foreground: { pid: 500, name: "zsh", argv: ["-zsh"], cwd: "/home/alice/remote-hash" },
+          },
+        ],
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+    const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+
+    // Local workspace IDs stay unchanged; remote terminals get hc:<machine>/ws:<spaceId>
+    const wsById = new Map(workspaces.workspaces.map((w) => [w.workspace_id, w]));
+    expect([...wsById.keys()].sort()).toEqual([
+      "hc:de/ws:default",
+      "hc:homelab/ws:default",
+      `hc:homelab/ws:${rawSpaceHash}`,
+      "hc:ws:default",
+      `hc:ws:${rawSpaceHash}`,
+    ]);
+    expect(wsById.get("hc:ws:default")).toMatchObject({
+      label: "Local Default",
+      pane_count: 1,
+      active_tab_id: "hc:tab:default:main",
+      agent_status: "idle",
+    });
+    expect(wsById.get("hc:homelab/ws:default")).toMatchObject({
+      label: "default",
+      pane_count: 1,
+      active_tab_id: "hc:homelab/tab:default:main",
+      agent_status: "working",
+    });
+    expect(wsById.get("hc:de/ws:default")).toMatchObject({
+      label: "default",
+      pane_count: 1,
+      active_tab_id: "hc:de/tab:default:main",
+      agent_status: "unknown",
+    });
+    // `where` labels stay isolated per machine even when raw space/tab hashes match
+    expect(wsById.get(`hc:ws:${rawSpaceHash}`)?.label).toBe("Local Hash");
+    expect(wsById.get(`hc:homelab/ws:${rawSpaceHash}`)?.label).toBe("Remote Hash");
+
+    const tabById = new Map(tabs.tabs.map((t) => [t.tab_id, t]));
+    expect(tabById.get("hc:tab:default:main")).toMatchObject({ workspace_id: "hc:ws:default", label: "Local Main", pane_count: 1 });
+    expect(tabById.get("hc:homelab/tab:default:main")).toMatchObject({ workspace_id: "hc:homelab/ws:default", pane_count: 1 });
+    expect(tabById.get("hc:de/tab:default:main")).toMatchObject({ workspace_id: "hc:de/ws:default", pane_count: 1 });
+    expect(tabById.get(`hc:tab:${rawSpaceHash}:${rawTabHash}`)?.label).toBe("Tab L");
+    expect(tabById.get(`hc:homelab/tab:${rawSpaceHash}:${rawTabHash}`)?.label).toBe("Tab R");
+
+    expect(panes.panes.find((p) => p.pane_id === "hc:t1")).toMatchObject({
+      workspace_id: "hc:ws:default",
+      tab_id: "hc:tab:default:main",
+    });
+    expect(panes.panes.find((p) => p.pane_id === "hc:homelab/t3")).toMatchObject({
+      workspace_id: "hc:homelab/ws:default",
+      tab_id: "hc:homelab/tab:default:main",
+    });
+    expect(agents.agents.find((a) => a.pane_id === "hc:homelab/t3")).toMatchObject({
+      workspace_id: "hc:homelab/ws:default",
+      tab_id: "hc:homelab/tab:default:main",
+    });
+  });
+
+  it("routes tab.create and agent.start to the machine encoded in workspace_id, and keeps local/old IDs local", async () => {
+    let nextNum = 10;
+    const killed: string[] = [];
+    let forceBadRemoteAddress = false;
+    fake
+      .on("terminal.run", (p) => {
+        const machine = typeof p.on === "string" ? p.on : null;
+        const addr = machine && !forceBadRemoteAddress ? `${machine}/t${nextNum++}` : `t${nextNum++}`;
+        const labels = (p.labels as Record<string, string>) ?? {};
+        return {
+          address: addr,
+          pid: 600 + nextNum,
+          cwd: typeof p.cwd === "string" ? p.cwd : machine ? `/home/alice` : "/Users/alice",
+          state: "live",
+          turn: 0,
+          labels,
+          status: null,
+          foreground: { pid: 700 + nextNum, name: "zsh", argv: ["-zsh"], cwd: typeof p.cwd === "string" ? p.cwd : "/home/alice" },
+        };
+      })
+      .on("terminal.kill", (p) => {
+        killed.push(String(p.terminal));
+        return { ok: true };
+      })
+      .on("terminal.get", (p) => {
+        if (p.terminal === "homelab/t50") {
+          return {
+            address: "homelab/t50",
+            pid: 900,
+            cwd: "/home/alice/repo",
+            state: "live",
+            turn: 0,
+            labels: { "herdr.space": "repo", "herdr.tab": "tb-init" },
+            status: null,
+            foreground: { pid: 900, name: "zsh", argv: ["-zsh"], cwd: "/home/alice/repo" },
+          };
+        }
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.label", () => ({ ok: true }))
+      .on("terminal.send", () => ({ turn: 1, started: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+
+    // 1. Remote workspace tab.create passes `on: "homelab"` and returns remote workspace/tab/pane IDs
+    const remoteTab = TabCreatedResultSchema.parse(
+      await client.request("tab.create", { workspace_id: "hc:homelab/ws:default" }),
+    );
+    expect(remoteTab.tab.workspace_id).toBe("hc:homelab/ws:default");
+    expect(remoteTab.tab.tab_id).toMatch(/^hc:homelab\/tab:default:tb[0-9a-f]{32}$/);
+    expect(remoteTab.root_pane).toMatchObject({
+      pane_id: "hc:homelab/t10",
+      terminal_id: "hc:homelab/t10",
+      workspace_id: "hc:homelab/ws:default",
+      tab_id: remoteTab.tab.tab_id,
+    });
+    const remoteRun = fake.calls.filter((c) => c.method === "terminal.run").at(-1);
+    expect(remoteRun?.params).toMatchObject({
+      on: "homelab",
+      keep: true,
+      outlive_parent: true,
+      labels: { "herdr.space": "default", "herdr.tab": expect.stringMatching(/^tb[0-9a-f]{32}$/) },
+    });
+
+    // 2. Local workspace tab.create (and legacy bare spaceId) omits `on`
+    const localTab = TabCreatedResultSchema.parse(
+      await client.request("tab.create", { workspace_id: "hc:ws:default", cwd: "/Users/alice/repo" }),
+    );
+    expect(localTab.tab.workspace_id).toBe("hc:ws:default");
+    expect(localTab.tab.tab_id).toMatch(/^hc:tab:default:tb[0-9a-f]{32}$/);
+    expect(localTab.root_pane.pane_id).toBe("hc:t11");
+    const localRun = fake.calls.filter((c) => c.method === "terminal.run").at(-1);
+    expect(localRun?.params).not.toHaveProperty("on");
+
+    const bareTab = TabCreatedResultSchema.parse(await client.request("tab.create", { workspace_id: "default" }));
+    expect(bareTab.tab.workspace_id).toBe("hc:ws:default");
+    expect(fake.calls.filter((c) => c.method === "terminal.run").at(-1)?.params).not.toHaveProperty("on");
+
+    // 3. Invalid remote workspace ID fails with invalid_params and zero terminal.run calls
+    const runCountBeforeInvalid = fake.calls.filter((c) => c.method === "terminal.run").length;
+    await expect(client.request("tab.create", { workspace_id: "hc:../bad/ws:default" })).rejects.toMatchObject({
+      code: "invalid_params",
+    });
+    await expect(client.request("tab.create", { workspace_id: "hc:a/b/ws:default" })).rejects.toMatchObject({
+      code: "invalid_params",
+    });
+    expect(fake.calls.filter((c) => c.method === "terminal.run")).toHaveLength(runCountBeforeInvalid);
+
+    // 4. If daemon ignores `on` and returns a local address, clean up the stray terminal and throw
+    forceBadRemoteAddress = true;
+    await expect(client.request("tab.create", { workspace_id: "hc:homelab/ws:default" })).rejects.toMatchObject({
+      code: "hc_error",
+    });
+    expect(killed).toContain("t13");
+    forceBadRemoteAddress = false;
+
+    // 5. agent.start without pane_id routes `on` from remote workspace_id and rejects mismatched machines
+    const remoteAgent = AgentStartedResultSchema.parse(
+      await client.request("agent.start", {
+        kind: "claude",
+        name: "rem-claude",
+        workspace_id: "hc:homelab/ws:repo",
+        cwd: "/home/alice/repo",
+      }),
+    );
+    expect(remoteAgent.agent).toMatchObject({
+      pane_id: "hc:homelab/t14",
+      workspace_id: "hc:homelab/ws:repo",
+      tab_id: "hc:homelab/tab:repo:main",
+    });
+    expect(fake.calls.filter((c) => c.method === "terminal.run").at(-1)?.params).toMatchObject({ on: "homelab" });
+
+    await expect(
+      client.request("agent.start", {
+        kind: "claude",
+        workspace_id: "hc:ws:repo",
+        tab_id: "hc:homelab/tab:repo:main",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+
+    // 6. agent.start in-place with remote pane_id returns remote workspace_id and tab_id
+    const inPlaceRemote = AgentStartedResultSchema.parse(
+      await client.request("agent.start", { kind: "claude", pane_id: "hc:homelab/t50" }),
+    );
+    expect(inPlaceRemote.agent).toMatchObject({
+      pane_id: "hc:homelab/t50",
+      workspace_id: "hc:homelab/ws:repo",
+      tab_id: "hc:homelab/tab:repo:tb-init",
+    });
+  });
+
+  it("isolates workspace.close and tab.close by machine so local closes never kill remote terminals and vice versa", async () => {
+    const live = [
+      { address: "t1", state: "live", labels: { "herdr.space": "default", "herdr.tab": "main" } },
+      { address: "homelab/t2", state: "live", labels: { "herdr.space": "default", "herdr.tab": "main" } },
+      { address: "de/t3", state: "live", labels: { "herdr.space": "default", "herdr.tab": "main" } },
+    ];
+    const killed: string[] = [];
+    fake
+      .on("terminal.list", () => ({ terminals: live }))
+      .on("terminal.kill", (p) => {
+        killed.push(String(p.terminal));
+        return { ok: true };
+      });
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+
+    await client.request("workspace.close", { workspace_id: "hc:ws:default" });
+    expect(killed).toEqual(["t1"]);
+
+    killed.length = 0;
+    await client.request("workspace.close", { workspace_id: "hc:homelab/ws:default" });
+    expect(killed).toEqual(["homelab/t2"]);
+
+    killed.length = 0;
+    await client.request("tab.close", { tab_id: "hc:tab:default:main" });
+    expect(killed).toEqual(["t1"]);
+
+    killed.length = 0;
+    await client.request("tab.close", { tab_id: "hc:de/tab:default:main" });
+    expect(killed).toEqual(["de/t3"]);
+  });
+
+  it("emits remote workspace_id on observer finished events for remote terminals", async () => {
+    fake.on("events.subscribe", () => ({
+      seq: 1,
+      terminals: [
+        {
+          address: "homelab/t9",
+          pid: 901,
+          cwd: "/home/alice/repo",
+          state: "live",
+          turn: 1,
+          labels: { "herdr.space": "default", "herdr.tab": "main" },
+          status: { app: "claude-code", state: "idle" },
+          foreground: { pid: 902, name: "claude", argv: ["claude"], cwd: "/home/alice/repo" },
+        },
+      ],
+    }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const sub = client.subscribe([{ type: "pane.agent_detected" }]);
+    const iter = sub[Symbol.asyncIterator]();
+
+    const connected = await iter.next();
+    expect(connected.value?.event).toBe("observer.connected");
+
+    fake.pushNotification("event", { seq: 2, terminal: "homelab/t9", type: "finished", data: {} });
+    const ev = await iter.next();
+    expect(ev.value).toMatchObject({
+      event: "pane.agent_detected",
+      data: {
+        pane_id: "hc:homelab/t9",
+        workspace_id: "hc:homelab/ws:default",
+        released: true,
+      },
+    });
+    sub.close();
+  });
+});

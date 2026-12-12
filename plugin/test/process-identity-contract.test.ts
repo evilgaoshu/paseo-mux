@@ -66,12 +66,16 @@ const REMOTE_CAPABLE: BackendCapabilities = {
   closePane: false,
   processIdentity: { local: true, remote: true },
   guardedWrite: "best-effort",
+  terminalAttach: false,
+  ansiScreenRead: false,
 };
 
 const LOCAL_ONLY_CAPABLE: BackendCapabilities = {
   closePane: false,
   processIdentity: { local: true, remote: false },
   guardedWrite: "best-effort",
+  terminalAttach: false,
+  ansiScreenRead: false,
 };
 
 describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity contract", () => {
@@ -85,16 +89,22 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
       });
       expect(rex.capabilities()).toEqual({
         closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
+        terminalAttach: false,
+        ansiScreenRead: true,
       });
       expect(tmux.capabilities()).toEqual({
         closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
       });
 
       const remoteCapableRex: PaneBackendClient = {
@@ -102,6 +112,8 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
           closePane: true,
           processIdentity: { local: true, remote: true },
           guardedWrite: "atomic",
+          terminalAttach: false,
+          ansiScreenRead: true,
         }),
         request: mockBackendRequest(async () => ({ type: "ok" })),
         ping: async () => ({ type: "pong", version: "1.0.1", protocol: 1 }),
@@ -121,16 +133,22 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
       });
       expect(composite.capabilities("rex:host-a/block:b1")).toEqual({
         closePane: true,
         processIdentity: { local: true, remote: true },
         guardedWrite: "atomic",
+        terminalAttach: false,
+        ansiScreenRead: true,
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
         closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
       });
 
       // Aggregate capability across enabled backends
@@ -138,6 +156,8 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         closePane: true,
         processIdentity: { local: true, remote: true },
         guardedWrite: "atomic",
+        terminalAttach: true,
+        ansiScreenRead: true,
       });
 
       // Disabled backend returns conservative none capabilities for its paneId
@@ -146,11 +166,15 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         closePane: false,
         processIdentity: { local: false, remote: false },
         guardedWrite: "none",
+        terminalAttach: false,
+        ansiScreenRead: false,
       });
       expect(tmuxOnly.capabilities()).toEqual({
         closePane: true,
         processIdentity: { local: true, remote: false },
         guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
       });
     });
   });

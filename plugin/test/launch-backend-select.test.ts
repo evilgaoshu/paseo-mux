@@ -332,7 +332,7 @@ describe("Issue #163 CompositeBackendClient targeted routing", () => {
     expect(hc.calls).toEqual([]);
   });
 
-  it("preserves auto workspace.create fallback order (herdr-core -> rex -> tmux) when backend is omitted", async () => {
+  it("prefers attachable backends for auto workspace.create (herdr-core -> tmux -> rex) when backend is omitted", async () => {
     const hc = makeMockBackend({
       idPrefix: "hc",
       onRequest: (method) => {
@@ -341,7 +341,14 @@ describe("Issue #163 CompositeBackendClient targeted routing", () => {
       },
     });
     const rex = makeMockBackend({ idPrefix: "rex" });
-    const tmux = makeMockBackend({ idPrefix: "tmux" });
+    let failTmux = false;
+    const tmux = makeMockBackend({
+      idPrefix: "tmux",
+      onRequest: (method) => {
+        if (method === "workspace.create" && failTmux) throw new Error("tmux down");
+        return undefined;
+      },
+    });
     const composite = createCompositeBackend({
       mode: "auto",
       herdrCore: hc.client,
@@ -349,11 +356,18 @@ describe("Issue #163 CompositeBackendClient targeted routing", () => {
       tmux: tmux.client,
     });
 
+    // herdr-core fails -> prefers attachable tmux before unattachable rex
     const created = await composite.request("workspace.create", { cwd: CWD, label: "proj", focus: false });
-    expect(created.workspace.workspace_id).toBe("rex:ws:1");
+    expect(created.workspace.workspace_id).toBe("tmux:ws:1");
     expect(hc.calls.map((c) => c.method)).toEqual(["workspace.create"]);
+    expect(tmux.calls.map((c) => c.method)).toEqual(["workspace.create"]);
+    expect(rex.calls).toEqual([]);
+
+    // When both attachable backends (herdr-core and tmux) fail -> falls back to rex
+    failTmux = true;
+    const rexFallback = await composite.request("workspace.create", { cwd: CWD, label: "proj", focus: false });
+    expect(rexFallback.workspace.workspace_id).toBe("rex:ws:1");
     expect(rex.calls.map((c) => c.method)).toEqual(["workspace.create"]);
-    expect(tmux.calls).toEqual([]);
   });
 });
 

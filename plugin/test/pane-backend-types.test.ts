@@ -130,7 +130,13 @@ const SAMPLE_RESULTS: BackendResults = {
 function makeTypedBackend(withClosePane = true): PaneBackend {
   const backend: PaneBackend = {
     request: (method, params, options) => dispatchBackendRequest(backend, "test", method, params, options),
-    capabilities: () => ({ closePane: withClosePane, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" }),
+    capabilities: () => ({
+      closePane: withClosePane,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+      terminalAttach: false,
+      ansiScreenRead: false,
+    }),
     ping: vi.fn(async () => SAMPLE_RESULTS.ping),
     integrationList: vi.fn(async () => SAMPLE_RESULTS["integration.list"]),
     listWorkspaces: vi.fn(async () => SAMPLE_RESULTS["workspace.list"]),

@@ -32,14 +32,20 @@ import {
   hcAttachArgs,
   hcAttachCommand,
   HC_ID_PREFIX,
+  hcMachineOfAddress,
   isHerdrCoreId,
   isRemoteHcAddress,
+  isValidHcMachine,
   parseHcPaneId,
   parseHcTabId,
+  parseHcTabTarget,
   parseHcWorkspaceId,
+  parseHcWorkspaceTarget,
   toHcPaneId,
   toHcTabId,
   toHcWorkspaceId,
+  type HcTabTarget,
+  type HcWorkspaceTarget,
 } from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS } from "./transport.js";
 import { HcAddressState, resolveHerdrCoreConfig, type HerdrCoreClientOptions, type HerdrCoreConfig } from "./core.js";
@@ -66,14 +72,20 @@ export {
   hcAttachArgs,
   hcAttachCommand,
   HC_ID_PREFIX,
+  hcMachineOfAddress,
   isHerdrCoreId,
   isRemoteHcAddress,
+  isValidHcMachine,
   parseHcPaneId,
   parseHcTabId,
+  parseHcTabTarget,
   parseHcWorkspaceId,
+  parseHcWorkspaceTarget,
   toHcPaneId,
   toHcTabId,
   toHcWorkspaceId,
+  type HcTabTarget,
+  type HcWorkspaceTarget,
 };
 
 export interface HerdrCoreStatusInfo {
@@ -120,6 +132,9 @@ export class HerdrCoreClient implements PaneBackend {
       closePane: true,
       processIdentity: { local: true, remote: false },
       guardedWrite: "best-effort",
+      terminalAttach: true,
+      // `terminal.read` returns plain text without ANSI styling (#140), so herdr-core keeps its non-ANSI `agent.prompt` path.
+      ansiScreenRead: false,
     };
   }
 

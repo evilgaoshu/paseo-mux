@@ -144,7 +144,11 @@ export function registerWorkspaceCreateRpc(server: Pick<PluginServerContext, "ha
     return {
       workspaceId: created.workspace.workspace_id, label: name, cwd: real,
       paneId: created.root_pane.pane_id, terminalId: created.root_pane.terminal_id,
-      attach: await attach.terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id }),
+      attach: await attach.terminalAttachFor(
+        created.root_pane.terminal_id,
+        { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id },
+        active.capabilities?.(created.root_pane.terminal_id),
+      ),
     };
   });
 }
@@ -162,7 +166,11 @@ export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle"
       paneId: created.root_pane.pane_id,
       terminalId: created.root_pane.terminal_id,
       cwd: created.root_pane.cwd ?? created.root_pane.foreground_cwd ?? null,
-      attach: await attach.terminalAttachFor(created.root_pane.terminal_id, { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id }),
+      attach: await attach.terminalAttachFor(
+        created.root_pane.terminal_id,
+        { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id },
+        active.capabilities?.(created.root_pane.terminal_id),
+      ),
     };
   });
 }

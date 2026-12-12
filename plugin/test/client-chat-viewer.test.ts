@@ -130,6 +130,7 @@ let mockArchivedAt: string | null = null;
 let mockForeground = true;
 let mockPlatformOS = "web";
 let mockOverviewCache: unknown = undefined;
+let mockPaseoOverride: Record<string, unknown> | null = null;
 const mockAgentSelections: unknown[] = [];
 const mockUseAppForeground = vi.fn(() => mockForeground);
 const mockMarkSeen = vi.fn(async (_input: Record<string, unknown>) => ({ cleared: true }));
@@ -206,7 +207,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
     if (selector) mockAgentSelections.push(selected);
     return selected;
   },
-  usePaseo: () => ({}),
+  usePaseo: () => mockPaseoOverride ?? {},
   useRpc: () => mockMarkSeen,
 }));
 
@@ -334,6 +335,7 @@ beforeEach(() => {
   mockForeground = true;
   mockPlatformOS = "web";
   mockOverviewCache = undefined;
+  mockPaseoOverride = null;
   mockAgentSelections.length = 0;
   mockUseAppForeground.mockClear();
   mockCancelQueries.mockClear();
@@ -897,6 +899,43 @@ describe("viewed-agent overview mask", () => {
     const fresh = overview();
     expect(maskViewedAgents(fresh, viewedAgentIds())).toBe(fresh);
   });
+
+  it("hides finishedUnseen for viewed remote terminals via maskViewedAgents", async () => {
+    const hooksPath = "../client/ui/hooks.js";
+    const viewedPath = "../client/viewed-agents.js";
+    const { maskViewedAgents } = (await import(hooksPath)) as {
+      maskViewedAgents: <T>(data: T, viewed: ReadonlySet<string>, viewedTerminals?: ReadonlySet<string>) => T;
+    };
+    const { markTerminalViewed, viewedTerminalIds } = (await import(viewedPath)) as {
+      markTerminalViewed: (terminalId: string) => () => void;
+      viewedTerminalIds: () => ReadonlySet<string>;
+    };
+    const overview = {
+      workspaces: [
+        {
+          tabs: [
+            {
+              agents: [
+                makeAgent("hc:homelab/t3", { finishedUnseen: true, paseoAgentId: null }),
+                makeAgent("hc:homelab/t4", { finishedUnseen: true, paseoAgentId: null }),
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const release = markTerminalViewed("hc:homelab/t3");
+    try {
+      const masked = maskViewedAgents(overview, new Set(), viewedTerminalIds());
+      expect(masked.workspaces[0]!.tabs[0]!.agents[0]!.finishedUnseen).toBe(false);
+      expect(masked.workspaces[0]!.tabs[0]!.agents[1]!.finishedUnseen).toBe(true);
+      expect(maskViewedAgents(masked, new Set(), viewedTerminalIds())).toBe(masked);
+    } finally {
+      release();
+    }
+    expect(maskViewedAgents(overview, new Set(), viewedTerminalIds())).toBe(overview);
+  });
 });
 
 describe("clearFinishedUnseenInOverview", () => {
@@ -932,5 +971,152 @@ describe("clearFinishedUnseenInOverview", () => {
     // Clearing by paseoAgentId also works.
     const byAgent = clearFinishedUnseenInOverview(byTerminal, { agentId: "a2" });
     expect(byAgent.workspaces[0]!.tabs[0]!.agents[1]!.finishedUnseen).toBe(false);
+  });
+});
+
+describe("MuxChatViewer cross-host lease forwarding (#154)", () => {
+  it("forwards active lease heartbeats, settled transitions, and blur/idle/unmount releases to peer local observer without extra timers or local double-renewal", async () => {
+    const crossHostPath = "../client/cross-host-viewer.js";
+    const { createCrossHostViewerParticipant } = (await import(crossHostPath)) as {
+      createCrossHostViewerParticipant: () => {
+        registerRpc: (fn: (input: Record<string, unknown>) => Promise<unknown>) => () => void;
+        syncRemoteHostMappings: (mappings: {
+          currentServerId?: string | null;
+          machinesByServerId: ReadonlyMap<string, ReadonlySet<string>>;
+          backendsByMachine: ReadonlyMap<string, ReadonlySet<"herdr-core" | "rex" | "tmux">>;
+          agentToRemoteTerminalId: ReadonlyMap<string, string>;
+        }) => void;
+        dispose: () => void;
+      };
+    };
+
+    const localObserver = createCrossHostViewerParticipant();
+    const localRpc = vi.fn(async (_input: Record<string, unknown>) => ({ cleared: true }));
+    const unregisterLocal = localObserver.registerRpc(localRpc);
+    localObserver.syncRemoteHostMappings({
+      currentServerId: "srv_local",
+      machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+      backendsByMachine: new Map([["homelab", new Set<"herdr-core">(["herdr-core"])]]),
+      agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-42", "hc:homelab/t3"]]),
+    });
+
+    const subscribers = new Set<(update: { kind: string; agent?: Record<string, unknown> }) => void>();
+    let currentSnap: Record<string, unknown> = {
+      id: "remote-chat-42",
+      provider: "mux-claude",
+      status: "running",
+      metadata: { mux: { version: 1, terminalId: "hc:t3", harness: "claude" } },
+    };
+    mockPaseoOverride = {
+      agents: {
+        ref: () => ({
+          current: () => currentSnap,
+          subscribe: (fn: (update: { kind: string; agent?: Record<string, unknown> }) => void) => {
+            subscribers.add(fn);
+            return () => subscribers.delete(fn);
+          },
+        }),
+      },
+    };
+
+    try {
+      await withFocusWindow(true, async (win) => {
+        const modPath = "../client/chat-viewer.js";
+        const { CHAT_VIEWER_RENEW_MS, CHAT_VIEWER_IDLE_MS, MuxChatViewer } = (await import(modPath)) as {
+          CHAT_VIEWER_RENEW_MS: number;
+          CHAT_VIEWER_IDLE_MS: number;
+          MuxChatViewer: (props: Record<string, unknown>) => unknown;
+        };
+        const remoteProps = {
+          agentId: "remote-chat-42",
+          workspaceId: "ws-remote",
+          host: { id: "srv_homelab", label: "homelab" },
+        };
+
+        // Mount on focused window: both remote daemon and local observer acquire lease, with no extra timers.
+        renderComponent(MuxChatViewer, remoteProps);
+        expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+        expect(localRpc).toHaveBeenCalledTimes(1);
+        expect(localRpc.mock.calls[0]![0]).toMatchObject({
+          terminalId: "hc:homelab/t3",
+          viewing: true,
+          seq: 1,
+        });
+        expect(localRpc.mock.calls[0]![0]).not.toHaveProperty("settled");
+        expect(vi.getTimerCount()).toBe(2);
+
+        // 20s renewal renews both remote and local observer leases.
+        vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS);
+        expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+        expect(localRpc).toHaveBeenCalledTimes(2);
+        expect(localRpc.mock.calls[1]![0]).toMatchObject({
+          terminalId: "hc:homelab/t3",
+          viewing: true,
+          seq: 2,
+        });
+
+        // Remote agent finishes while user is actively viewing: local observer receives `settled: true`.
+        currentSnap = { ...currentSnap, status: "idle" };
+        for (const fn of subscribers) fn({ kind: "upsert", agent: currentSnap });
+        expect(localRpc).toHaveBeenCalledTimes(3);
+        expect(localRpc.mock.calls[2]![0]).toMatchObject({
+          terminalId: "hc:homelab/t3",
+          viewing: true,
+          settled: true,
+          seq: 3,
+        });
+
+        // Blur stops both remote and local observer leases immediately.
+        win.setFocus(false);
+        win.dispatch("blur");
+        renderComponent(MuxChatViewer, remoteProps);
+        expect(localRpc).toHaveBeenCalledTimes(4);
+        expect(localRpc.mock.calls[3]![0]).toMatchObject({
+          terminalId: "hc:homelab/t3",
+          viewing: false,
+          seq: 4,
+        });
+        vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
+        expect(localRpc).toHaveBeenCalledTimes(4);
+
+        // Focus re-acquires both leases.
+        win.setFocus(true);
+        win.dispatch("focus");
+        renderComponent(MuxChatViewer, remoteProps);
+        expect(localRpc).toHaveBeenCalledTimes(5);
+        expect(localRpc.mock.calls[4]![0]).toMatchObject({
+          terminalId: "hc:homelab/t3",
+          viewing: true,
+          settled: true,
+          seq: 5,
+        });
+
+        // 5-min idle releases both leases and leaves 0 timers.
+        vi.advanceTimersByTime(CHAT_VIEWER_IDLE_MS);
+        renderComponent(MuxChatViewer, remoteProps);
+        expect(localRpc.mock.calls.at(-1)![0]).toMatchObject({
+          terminalId: "hc:homelab/t3",
+          viewing: false,
+        });
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Switching to a local chat on srv_local must NOT trigger any forwarded RPC on localObserver.
+        const beforeLocalChat = localRpc.mock.calls.length;
+        win.dispatch("keydown");
+        renderComponent(MuxChatViewer, {
+          agentId: "local-chat-1",
+          workspaceId: "ws-local",
+          host: { id: "srv_local", label: "Mac" },
+        });
+        vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS);
+        expect(localRpc).toHaveBeenCalledTimes(beforeLocalChat);
+
+        resetHookRuntime();
+        expect(subscribers.size).toBe(0);
+      });
+    } finally {
+      unregisterLocal();
+      localObserver.dispose();
+    }
   });
 });

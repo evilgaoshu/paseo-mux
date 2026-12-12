@@ -1,5 +1,4 @@
 import { sleep } from "../backend/async.js";
-import { isTmuxBackendId } from "../backend/composite.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import type { BackendRequestFn } from "../backend/pane-backend.js";
 import {
@@ -40,7 +39,7 @@ export interface TuiPromptOptions {
   readonly harness: GuardedPromptHarnessId;
   readonly label: string;
   readonly nativeKind: string;
-  /** Settle delay between pasting text and re-reading the visible screen before Enter on tmux (default 120ms). */
+  /** Settle delay between pasting text and re-reading the visible screen before Enter on ANSI-capable backends (default 120ms). */
   readonly defaultSettleMs?: number;
 }
 
@@ -67,17 +66,17 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Why the tmux pre-write occupant check refused to write: `process_changed` when the foreground process is no longer `target.pid`. */
+/** Why the pre-write occupant check refused to write: `process_changed` when the foreground process is no longer `target.pid`. */
 type OccupantCheckFailure = { readonly code: "process_changed" | "unavailable"; readonly message: string };
 
 /**
- * Re-verifies the bound occupant immediately before writing text on tmux (both the split path and the
- * `agent.prompt` fallback used for steer / unrecognised boxes): the pane must still host a ready (not
- * `launch_pending`), unblocked agent of `nativeKind`, and its foreground process group must still be
- * `target.pid`. Reads only; never writes. Any failure to verify counts as unsafe.
+ * Re-verifies the bound occupant immediately before writing text on ANSI-capable split-verify backends (both
+ * the split path and the `agent.prompt` fallback used for steer / unrecognised boxes): the pane must still host
+ * a ready (not `launch_pending`), unblocked agent of `nativeKind`, and its foreground process group must still
+ * be `target.pid`. Reads only; never writes. Any failure to verify counts as unsafe.
  *
  * With `checkProcess` the PID is read here (live `pane.process_info`); the `agent.prompt` fallback skips that read and
- * passes `expected_pid` instead, so tmux checks the PID inside the same call that writes.
+ * passes `expected_pid` instead, so the backend checks the PID inside the same call that writes.
  */
 async function verifyOccupantBeforeWrite(
   request: BackendRequestFn,
@@ -147,19 +146,20 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
- * (c) Pre-write occupant check (all tmux writes, before either the split path or the `agent.prompt`
- *     fallback): re-verifies `agent.get` (not blocked / `launch_pending` and still `nativeKind`) and
- *     live `pane.process_info` (foreground process group still `target.pid`), refusing without writing
- *     (`rejected`, or `written_not_submitted` when images were already pasted).
- * (d) Split paste -> verify -> guarded Enter (tmux backend for non-steer prompts when the input box was
- *     recognised): writes text without Enter, settles, re-reads and verifies the input box holds the
- *     exact text (with strict attachment-only prefixes when images were pasted) and no completion popup
- *     or bash mode opened, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste
- *     screen hash and foreground PID (marking the prompt submitted on `ok`). Refusals return
- *     `written_not_submitted` without pressing Enter. tmux steer and a tmux box that was not recognised
- *     still run (a), (b), and (c), then `agent.prompt`; herdr-core (atomic `terminal.send`) and Rex
- *     (its own `agent.prompt` paste-delay-Enter path) use (a) and (b), then `agent.prompt`, whose Enter
- *     is not verified.
+ * (c) Pre-write occupant check (backends whose capabilities declare `ansiScreenRead` + `guardedWrite`,
+ *     i.e. tmux and Rex, before either the split path or the `agent.prompt` fallback): re-verifies
+ *     `agent.get` (not blocked / `launch_pending` and still `nativeKind`) and live `pane.process_info`
+ *     (foreground process group still `target.pid`), refusing without writing (`rejected`, or
+ *     `written_not_submitted` when images were already pasted).
+ * (d) Split paste -> verify -> guarded Enter (backends with `ansiScreenRead` + `guardedWrite` for
+ *     non-steer prompts when the input box was recognised): writes text without Enter, settles, re-reads
+ *     and verifies the input box holds the exact text (with strict attachment-only prefixes when images
+ *     were pasted) and no completion popup or bash mode opened, then submits Enter via
+ *     `pane.guarded_send_keys` pinned to the post-paste screen hash and foreground PID (marking the
+ *     prompt submitted on `ok`). Refusals return `written_not_submitted` without pressing Enter. Steer
+ *     and an unrecognised box on those backends still run (a), (b), and (c), then `agent.prompt`;
+ *     non-ANSI backends such as `herdr-core` (`ansiScreenRead: false`, atomic `terminal.send`) use (a)
+ *     and (b), then `agent.prompt` with `expected_pid`.
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
@@ -208,13 +208,14 @@ export function createTuiPromptSupport(
     },
 
     async submitPrompt(target, text, ctx): Promise<PromptDelivery> {
-      const isTmux = isTmuxBackendId(target.paneId);
+      const caps = ctx.capabilities?.(target.paneId);
+      const supportsSplitVerify = Boolean(caps?.ansiScreenRead && caps.guardedWrite !== "none");
       const isSteer = ctx.delivery === "steer";
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
-      // so full-screen-hash `pane.guarded_send_keys` causes false `screen_changed` refusals; route tmux
-      // steer through (a) + (b) + `agent.prompt({ allowWorking: true, expected_pid })` instead.
-      const usesSplitVerify = isTmux && !isSteer;
+      // so full-screen-hash `pane.guarded_send_keys` causes false `screen_changed` refusals; route steer
+      // through (a) + (b) + `agent.prompt({ allowWorking: true, expected_pid })` instead.
+      const usesSplitVerify = supportsSplitVerify && !isSteer;
 
       if (ctx.signal.aborted) {
         return hasAttachments
@@ -241,9 +242,9 @@ export function createTuiPromptSupport(
       let shouldRunSplitVerify = false;
 
       if (hasAttachments) {
-        // Images were already pasted after `checkPromptInput` ran. On non-tmux (or tmux steer), skip the
-        // pre-send draft check so we do not re-reject and strand the pasted images (tmux still runs the
-        // pre-write occupant check below before delegating to `agent.prompt`).
+        // Images were already pasted after `checkPromptInput` ran. Without split verification (or on steer),
+        // skip the pre-send draft check so we do not re-reject and strand the pasted images (capable backends
+        // still run the pre-write occupant check below before delegating to `agent.prompt`).
         if (usesSplitVerify) {
           const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
           if (ctx.signal.aborted) {
@@ -286,8 +287,8 @@ export function createTuiPromptSupport(
           };
         }
 
-        // (c) Lexical pre-check on ALL backends (including tmux with an empty input box) so prompts
-        //     ending in `@word` or starting with `!` are refused cleanly before anything is written.
+        // (c) Lexical pre-check on ALL backends (including ANSI-capable backends with an empty input box)
+        //     so prompts ending in `@word` or starting with `!` are refused cleanly before anything is written.
         const hazard = checkLexicalPromptHazard(options.harness, text);
         if (hazard) {
           return {
@@ -296,17 +297,17 @@ export function createTuiPromptSupport(
           };
         }
 
-        // On tmux, run split paste -> verify -> guarded Enter when the box was empty OR when the
-        // box chrome was recognised with unstyled single-line text (e.g. NO_COLOR): a placeholder
-        // is replaced by the pasted text and passes verification, whereas a real leftover draft
-        // concatenates and is caught by post-paste mismatch without sending Enter.
+        // On ANSI-capable backends, run split paste -> verify -> guarded Enter when the box was empty OR when
+        // the box chrome was recognised with unstyled single-line text (e.g. NO_COLOR): a placeholder is
+        // replaced by the pasted text and passes verification, whereas a real leftover draft concatenates
+        // and is caught by post-paste mismatch without sending Enter.
         shouldRunSplitVerify =
           usesSplitVerify &&
           (preParsed.kind === "empty" || (preParsed.kind === "unknown" && preParsed.boxRecognised === true));
       }
 
-      // (c) Pre-write occupant check on tmux (both split path and `agent.prompt` fallback for steer / unrecognised box).
-      if (isTmux) {
+      // (c) Pre-write occupant check on split-verify-capable backends (both split path and `agent.prompt` fallback for steer / unrecognised box).
+      if (supportsSplitVerify) {
         if (ctx.signal.aborted) {
           return hasAttachments
             ? {
@@ -329,7 +330,7 @@ export function createTuiPromptSupport(
         if (occupantFailure) return refuseOccupant(occupantFailure, hasAttachments);
       }
 
-      // (d) Split paste -> verify -> guarded Enter on tmux.
+      // (d) Split paste -> verify -> guarded Enter on ANSI-capable backends (e.g. tmux, Rex).
       if (shouldRunSplitVerify) {
         const pastedSubject = hasAttachments ? "images_and_text" : "text";
         const pastedUncertainPrefix = hasAttachments ? "Images and prompt text were" : "Prompt text was";
@@ -402,7 +403,7 @@ export function createTuiPromptSupport(
               pane_id: target.paneId,
               keys: ["enter"],
               expected_screen_hash: expectedScreenHash,
-              expected_pid: target.pid,
+              ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
               screen: { source: "visible", strip_ansi: true },
               mark_prompt_submitted: true,
             },
@@ -430,7 +431,7 @@ export function createTuiPromptSupport(
         }
       }
 
-      // Non-tmux backends, tmux steer, or tmux fallback when the input box could not be recognised: use `agent.prompt`.
+      // Non-ANSI backends (e.g. herdr-core), steer, or fallback when the input box could not be recognised: use `agent.prompt`.
       const expectation = {
         terminalId: target.terminalId,
         sessionRef: target.ref,

@@ -543,6 +543,11 @@ export const muxPaneSeenRpc = defineRpc({
     viewerId: z.string().min(1).max(64).optional(),
     /** Per-viewer counter, increasing with every message; lets the daemon drop a lease message handled out of order. */
     seq: z.number().int().nonnegative().optional(),
+    /**
+     * Optional hint from a cross-host viewer that the remote chat is currently idle/settled while being viewed,
+     * allowing an observer daemon whose `statePoll` paused to advance a stale `working` baseline without firing a false dot.
+     */
+    settled: z.boolean().optional(),
   }),
   output: z.object({
     cleared: z.boolean(),

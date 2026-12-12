@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
-import { useAgent, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
+import { useAgent, usePaseo, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
+import { boundTerminalIdOf, remoteHostOf, type RemoteAgentSnapshot } from "../shared/remote.js";
 import { muxPaneSeenRpc } from "../shared/rpc.js";
+import { publishCrossHostView, releaseCrossHostView, setLocalHostId } from "./cross-host-viewer.js";
 import { useAppForeground } from "./ui/hooks.js";
 import {
   isWindowFocused,
@@ -43,27 +45,104 @@ function createViewerId(): string {
 const selectIsLiveMuxAgent = (agent: { provider: string; archivedAt?: string | null }): boolean =>
   typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
+interface AgentRefSnapshot extends RemoteAgentSnapshot {
+  readonly status?: string | null;
+}
+
+function localTerminalIdFromSnapshot(snapshot: AgentRefSnapshot | null | undefined): string | null {
+  const tid = boundTerminalIdOf(snapshot);
+  return tid && remoteHostOf(tid) === null ? tid : null;
+}
+
 /**
  * Inner viewer mounted only for unarchived `mux-*` chats. Keeps foreground/window-focus
  * listeners, viewed-agent marks, and `mux.pane.seen` RPCs off non-Mux and archived chats.
  */
-function MuxChatViewerActive({ agentId }: { agentId: string }) {
+function MuxChatViewerActive({
+  agentId,
+  host,
+}: {
+  agentId: string;
+  host?: { readonly id: string; readonly label?: string };
+}) {
   const foreground = useAppForeground();
   const attended = useWindowAttention(foreground);
   const markSeen = useRpc(muxPaneSeenRpc);
+  const paseo = usePaseo();
   const viewerIdRef = useRef<string | null>(null);
   if (viewerIdRef.current === null) viewerIdRef.current = createViewerId();
   /** Numbers this viewer's messages so the daemon applies them in order (an acquire and a release can overtake). */
   const seqRef = useRef(0);
+  const paseoRef = useRef(paseo);
+  paseoRef.current = paseo;
+  const hostLabelRef = useRef<string | null>(host?.label ?? null);
+  hostLabelRef.current = host?.label ?? null;
 
+  const hostId = host?.id ?? "";
   const active = foreground && attended;
 
   useEffect(() => {
+    if (hostId) setLocalHostId(hostId);
     if (!active) return;
     // The overview masks `finishedUnseen` for viewed agents at read time, so no stale overview response
     // (one computed before the daemon handled `mux.pane.seen`) can bring the badge back while the chat is open.
     const releaseViewed = markAgentViewed(agentId);
     const viewerId = viewerIdRef.current!;
+
+    let localTerminalId: string | null = null;
+    let settled = false;
+    let unsubscribeAgent: (() => void) | null = null;
+
+    const publishRemote = (kind: "heartbeat" | "update") => {
+      if (!hostId) return;
+      publishCrossHostView(kind, {
+        hostId,
+        hostLabel: hostLabelRef.current,
+        agentId,
+        localTerminalId,
+        viewerId,
+        settled,
+      });
+    };
+
+    const applySnapshot = (snapshot: AgentRefSnapshot | null | undefined, notify: boolean) => {
+      if (!snapshot) return;
+      const nextTid = localTerminalIdFromSnapshot(snapshot);
+      const nextSettled = snapshot.status === "idle";
+      const tidChanged = nextTid !== null && nextTid !== localTerminalId;
+      const becameSettled = nextSettled && !settled;
+      if (tidChanged) localTerminalId = nextTid;
+      settled = nextSettled;
+      if (!notify) return;
+      if (becameSettled) publishRemote("heartbeat");
+      else if (tidChanged) publishRemote("update");
+    };
+
+    try {
+      const ref = (
+        paseoRef.current as {
+          agents?: {
+            ref?: (id: string) => {
+              current?: () => AgentRefSnapshot | null;
+              subscribe?: (fn: (update: { kind?: string; agent?: AgentRefSnapshot }) => void) => () => void;
+            };
+          };
+        } | null
+      )?.agents?.ref?.(agentId);
+      if (typeof ref?.current === "function") {
+        applySnapshot(ref.current(), false);
+      }
+      if (typeof ref?.subscribe === "function") {
+        unsubscribeAgent = ref.subscribe((update) => {
+          if (update?.kind === "upsert" && update.agent) {
+            applySnapshot(update.agent, true);
+          }
+        });
+      }
+    } catch {
+      // Best-effort snapshot/subscription: cross-host mapping still works via remote-open / useRemoteHosts.
+    }
+
     const send = (viewing: boolean) => {
       seqRef.current += 1;
       try {
@@ -71,15 +150,24 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
       } catch {
         // Older daemons without `mux.pane.seen`: ignore cleanly.
       }
+      if (viewing) {
+        publishRemote("heartbeat");
+      }
     };
     send(true);
     const timer = setInterval(() => send(true), CHAT_VIEWER_RENEW_MS);
     return () => {
       clearInterval(timer);
+      try {
+        unsubscribeAgent?.();
+      } catch {
+        // Ignore teardown errors from host subscriptions.
+      }
       releaseViewed();
+      if (hostId) releaseCrossHostView(agentId, viewerId);
       send(false);
     };
-  }, [active, agentId, markSeen]);
+  }, [active, agentId, markSeen, hostId]);
 
   return null;
 }
@@ -91,8 +179,8 @@ function MuxChatViewerActive({ agentId }: { agentId: string }) {
  * active-viewer lease so completions while the user is already viewing the chat are not marked
  * unseen. Releases the lease on unmount, blur, idle, or when the app moves to the background.
  */
-export function MuxChatViewer({ agentId }: PluginComposerPillItemProps) {
+export function MuxChatViewer({ agentId, host }: PluginComposerPillItemProps) {
   const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
   if (!agentId || !isLiveMuxAgent) return null;
-  return <MuxChatViewerActive agentId={agentId} />;
+  return <MuxChatViewerActive agentId={agentId} host={host} />;
 }

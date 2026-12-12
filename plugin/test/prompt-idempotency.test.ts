@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
@@ -97,6 +98,7 @@ interface RigOptions {
   submitPrompt?: HarnessAdapter["submitPrompt"];
   promptResultCacheSize?: number;
   promptSettleMs?: number;
+  capabilities?: (paneId?: string) => BackendCapabilities;
   agentOverrides?: Partial<AgentInfo>;
   onRequest?: (method: string, params?: Record<string, unknown>) => Promise<unknown> | undefined;
   listAgents?: () => Promise<AgentInfo[]>;
@@ -136,6 +138,7 @@ async function setupRig(opts: RigOptions = {}) {
     imagePasteSettleMs: 0,
     ...(opts.promptSettleMs !== undefined ? { promptSettleMs: opts.promptSettleMs } : {}),
     ...(opts.promptResultCacheSize !== undefined ? { promptResultCacheSize: opts.promptResultCacheSize } : {}),
+    ...(opts.capabilities ? { capabilities: opts.capabilities } : {}),
     listAgents: opts.listAgents ?? (async () => [structuredClone(agent)]),
     request: mockBackendRequest(async (method, params) => {
       sentReqs.push({ method, params });
@@ -972,6 +975,13 @@ describe("ProviderError.code delivery-safety classification", () => {
         tab_id: "tmux:tab:@0",
       },
       promptSettleMs: 0,
+      capabilities: () => ({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
+      }),
       submitPrompt: tuiDelivery.submitPrompt,
       onRequest: async (method) => {
         if (method === "pane.read") {

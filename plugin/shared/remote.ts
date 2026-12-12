@@ -5,16 +5,18 @@ const SAFE_REX_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 const SAFE_REX_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /**
- * The remote host/machine a pane or workspace runs on, or null for a local pane or another backend:
- * - `herdr-core`: `hc:<machine>/<addr>` -> `<machine>` (local terminals are bare `hc:<addr>`).
+ * The remote host/machine a pane, tab, or workspace runs on, or null for a local ID or another backend:
+ * - `herdr-core`: `hc:<machine>/<addr>`, `hc:<machine>/ws:<space>`, or `hc:<machine>/tab:<space>:<tab>` -> `<machine>`
+ *   (local IDs are `hc:<addr>`, `hc:ws:<space>`, `hc:tab:<space>:<tab>`).
  * - `rex`: `rex:<host>/<typed-id>` (e.g. `rex:yue@100.112.26.64/block:<uuid>`) -> `<host>` (local blocks are `rex:block:<uuid>`).
  *
- * Shared so the screen and the daemon agree on which panes are remote.
+ * Shared so the screen and the daemon agree on which panes and workspaces are remote.
  */
 export function remoteHostOf(terminalId: string): string | null {
   let raw: string;
   if (terminalId.startsWith("hc:")) {
     raw = terminalId.slice(3);
+    if (raw.startsWith("ws:") || raw.startsWith("tab:")) return null;
   } else if (terminalId.startsWith("rex:")) {
     raw = terminalId.slice(4);
   } else {
@@ -57,6 +59,34 @@ export function localTerminalIdOnRemote(id: string): string | null {
     const uuid = rest.slice("block:".length);
     if (uuid.includes("..") || !SAFE_REX_PART_RE.test(uuid)) return null;
     return `rex:${rest}`;
+  }
+  return null;
+}
+
+/**
+ * Build the remote-prefixed terminal ID that another host's backend uses for `localTerminalId` on `machine`:
+ * - `herdr-core`: `("homelab", "hc:t3")` -> `"hc:homelab/t3"`
+ * - `rex`: `("yue@100.112.26.64", "rex:block:<uuid>")` -> `"rex:yue@100.112.26.64/block:<uuid>"`
+ *
+ * Inverse of {@link localTerminalIdOnRemote}. Returns `null` for `tmux`, already-remote IDs, or unsafe segments.
+ */
+export function remoteTerminalIdFor(machine: string, localTerminalId: string): string | null {
+  if (typeof machine !== "string" || typeof localTerminalId !== "string") return null;
+  if (!machine || machine.includes("/") || machine.includes("..")) return null;
+  if (localTerminalId.startsWith("hc:")) {
+    const addr = localTerminalId.slice(3);
+    if (!addr || addr.includes("/") || addr.includes("..")) return null;
+    if (!SAFE_HC_SEGMENT_RE.test(machine) || !SAFE_HC_SEGMENT_RE.test(addr)) return null;
+    const combined = `${machine}/${addr}`;
+    if (combined.length > 130) return null;
+    return `hc:${combined}`;
+  }
+  if (localTerminalId.startsWith("rex:")) {
+    const rest = localTerminalId.slice(4);
+    if (!rest.startsWith("block:") || rest.includes("/")) return null;
+    const uuid = rest.slice("block:".length);
+    if (!uuid || uuid.includes("..") || !SAFE_REX_HOST_RE.test(machine) || !SAFE_REX_PART_RE.test(uuid)) return null;
+    return `rex:${machine}/${rest}`;
   }
   return null;
 }
@@ -216,6 +246,13 @@ function metadataBinding(agent: RemoteAgentSnapshot): DecodedMetadata | null {
   if (!harness) return null;
   const outcome = mux.outcome === "active" || mux.outcome === "readonly" ? mux.outcome : null;
   return { terminalId: mux.terminalId, harness, sessionRef: asSessionRef(mux.sessionRef), outcome };
+}
+
+/** The chat's bound terminal ID (`persistence` preferred, falling back to `metadata.mux`), or null when unknown. */
+export function boundTerminalIdOf(agent: RemoteAgentSnapshot | null | undefined): string | null {
+  if (!agent) return null;
+  const binding = persistedBinding(agent) ?? metadataBinding(agent);
+  return binding?.terminalId ?? null;
 }
 
 /** The chat's binding: persistence is authoritative; `metadata.mux` adds the outcome, or stands in when persistence is unreadable. */

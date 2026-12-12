@@ -16,10 +16,11 @@ import type {
   WorkspaceListResult,
 } from "../backend/protocol.js";
 import {
+  hcMachineOfAddress,
   isRemoteHcAddress,
   parseHcPaneId,
-  parseHcTabId,
-  parseHcWorkspaceId,
+  parseHcTabTarget,
+  parseHcWorkspaceTarget,
   toHcPaneId,
   toHcTabId,
   toHcWorkspaceId,
@@ -109,34 +110,41 @@ export class HerdrCoreSnapshots {
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
     const [spaces, { panes, whereLabels }] = await Promise.all([this.fetchSpaces(options), this.buildSnapshot(options)]);
-    const bySpaceId = new Map<string, { explicitLabel?: string; tabIds: Set<string>; panes: PaneInfo[] }>();
+    const byWorkspaceId = new Map<
+      string,
+      { spaceId: string; explicitLabel?: string; tabIds: Set<string>; panes: PaneInfo[] }
+    >();
 
     for (const space of spaces) {
-      bySpaceId.set(space.id, {
+      const wsId = toHcWorkspaceId(space.id);
+      byWorkspaceId.set(wsId, {
+        spaceId: space.id,
         explicitLabel: cleanHcLabel(space.name),
         tabIds: new Set((space.tabs ?? []).map((t) => toHcTabId(space.id, t.id))),
         panes: [],
       });
     }
     for (const pane of panes) {
-      const spaceId = parseHcWorkspaceId(pane.workspace_id) ?? DEFAULT_SPACE_ID;
-      let bucket = bySpaceId.get(spaceId);
+      const parsed = parseHcWorkspaceTarget(pane.workspace_id);
+      const spaceId = parsed?.spaceId ?? DEFAULT_SPACE_ID;
+      const wsId = parsed ? toHcWorkspaceId(parsed.spaceId, parsed.machine) : toHcWorkspaceId(DEFAULT_SPACE_ID);
+      let bucket = byWorkspaceId.get(wsId);
       if (!bucket) {
-        bucket = { explicitLabel: cleanHcLabel(spaceId), tabIds: new Set(), panes: [] };
-        bySpaceId.set(spaceId, bucket);
+        bucket = { spaceId, explicitLabel: cleanHcLabel(spaceId), tabIds: new Set(), panes: [] };
+        byWorkspaceId.set(wsId, bucket);
       }
       bucket.tabIds.add(pane.tab_id);
       bucket.panes.push(pane);
     }
 
-    const workspaces = [...bySpaceId.entries()].map(([spaceId, bucket], idx) => ({
-      workspace_id: toHcWorkspaceId(spaceId),
+    const workspaces = [...byWorkspaceId.entries()].map(([workspaceId, bucket], idx) => ({
+      workspace_id: workspaceId,
       number: idx + 1,
       label:
         bucket.explicitLabel ??
-        whereLabels.spaces.get(spaceId) ??
+        whereLabels.spaces.get(workspaceId) ??
         folderLabelFromPanes(bucket.panes) ??
-        (isRawHcHashId(spaceId) ? "" : spaceId),
+        (isRawHcHashId(bucket.spaceId) ? "" : bucket.spaceId),
       focused: bucket.panes.some((p) => p.focused),
       pane_count: bucket.panes.length,
       tab_count: bucket.tabIds.size || 1,
@@ -160,7 +168,7 @@ export class HerdrCoreSnapshots {
     for (const pane of panes) {
       let bucket = tabMeta.get(pane.tab_id);
       if (!bucket) {
-        const parsed = parseHcTabId(pane.tab_id);
+        const parsed = parseHcTabTarget(pane.tab_id);
         const rawTabId = parsed?.tabId ?? pane.tab_id;
         bucket = { workspaceId: pane.workspace_id, rawTabId, explicitLabel: cleanHcLabel(rawTabId), panes: [] };
         tabMeta.set(pane.tab_id, bucket);
@@ -305,9 +313,8 @@ export class HerdrCoreSnapshots {
       terminalsByPaneId.set(mapped.pane.pane_id, term);
       if (mapped.agent) agents.push(mapped.agent);
       const parsedWhere = parseHcWhereLabel(term.labels?.where);
-      const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
-      if (parsedWhere.spaceLabel && !spaces.has(spaceId)) {
-        spaces.set(spaceId, parsedWhere.spaceLabel);
+      if (parsedWhere.spaceLabel && !spaces.has(mapped.pane.workspace_id)) {
+        spaces.set(mapped.pane.workspace_id, parsedWhere.spaceLabel);
       }
       if (parsedWhere.tabLabel && !tabs.has(mapped.pane.tab_id)) {
         tabs.set(mapped.pane.tab_id, parsedWhere.tabLabel);
@@ -325,10 +332,11 @@ export class HerdrCoreSnapshots {
 
   async mapTerminal(term: HcTerminal): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
     const paneId = toHcPaneId(term.address);
+    const machine = hcMachineOfAddress(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
     const tabRawId = term.labels?.["herdr.tab"]?.trim() || DEFAULT_TAB_ID;
-    const workspaceId = toHcWorkspaceId(spaceId);
-    const tabId = toHcTabId(spaceId, tabRawId);
+    const workspaceId = toHcWorkspaceId(spaceId, machine);
+    const tabId = toHcTabId(spaceId, tabRawId, machine);
 
     const proc = buildProcessInfo(term, null);
     const probes = this.config.getProbes();

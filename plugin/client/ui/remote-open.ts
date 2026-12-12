@@ -4,6 +4,7 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import * as reactQuery from "@tanstack/react-query";
 import { muxChatReadyRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
+import { recordOpenedRemoteChat } from "../cross-host-viewer.js";
 import { cancelPendingTerminalFocus } from "../terminal-focus.js";
 import {
   errorMessage,
@@ -210,6 +211,7 @@ export function useOpenAgent(
         const harness = agent.provider?.startsWith("mux-") ? agent.provider.slice(4) : "";
         remoteHosts?.recordOptimisticBind(plan.serverId, plan.localTerminalId, agentId, harness, agent.sessionRef);
         remoteHosts?.refreshRemote(plan.serverId);
+        recordOpenedRemoteChat(plan.serverId, agentId, agent.terminalId);
         // The "finished, unseen" state of a remote pane lives in this daemon (keyed by its remote terminal id).
         markPaneSeen({ terminalId: agent.terminalId });
         onChanged();
@@ -236,6 +238,7 @@ export function useOpenAgent(
         const { actions, target } = crossHost;
         if (actions.openAgent === "open") {
           if (actions.serverId && actions.remoteAgentId) {
+            recordOpenedRemoteChat(actions.serverId, actions.remoteAgentId, agent.terminalId);
             markPaneSeen({ terminalId: agent.terminalId });
             openRemoteAgentSafely(navigation, actions.remoteAgentId, actions.serverId, toast);
             return;

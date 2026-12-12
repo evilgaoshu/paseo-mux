@@ -12,6 +12,7 @@ import {
   compareMuxOrder,
   filterCounts,
   flattenOverview,
+  groupedSections,
   hostCounts,
   indexOverview,
   LOCAL_HOST,
@@ -702,5 +703,114 @@ describe("single-pass overview index", () => {
       expect(indexed, `seed ${seed}`).toEqual(new Set(index.items));
       expect([...indexed].every((item) => index.items.includes(item)), `seed ${seed}`).toBe(true);
     }
+  });
+});
+
+describe("herdr-core remote workspace grouping and compatibility (issue #154 Fix A)", () => {
+  it("keeps local and remote herdr-core workspaces in the same default space distinct and targets the right workspace on +", () => {
+    const localWs: OverviewWorkspace = {
+      backend: "herdr-core",
+      workspaceId: "hc:ws:default",
+      number: 1,
+      label: "default",
+      focused: false,
+      cwd: "/Users/alice/repo/paseo-mux",
+      status: "idle",
+      tabs: [
+        {
+          tabId: "hc:tab:default:main",
+          number: 1,
+          label: "main",
+          focused: false,
+          status: "idle",
+          agents: [agent("hc:t1", { paneId: "hc:t1", cwd: "/Users/alice/repo/paseo-mux" })],
+        },
+      ],
+    };
+    const remoteWs: OverviewWorkspace = {
+      backend: "herdr-core",
+      workspaceId: "hc:homelab/ws:default",
+      number: 2,
+      label: "default",
+      focused: false,
+      cwd: "/home/alice/repo/paseo-mux",
+      status: "working",
+      tabs: [
+        {
+          tabId: "hc:homelab/tab:default:main",
+          number: 1,
+          label: "main",
+          focused: false,
+          status: "working",
+          agents: [agent("hc:homelab/t3", { paneId: "hc:homelab/t3", status: "working", cwd: "/home/alice/repo/paseo-mux" })],
+        },
+      ],
+    };
+
+    expect(workspaceMachines(localWs)).toEqual([]);
+    expect(workspaceHosts(localWs)).toEqual([LOCAL_HOST]);
+    expect(workspaceMachines(remoteWs)).toEqual(["homelab"]);
+    expect(workspaceHosts(remoteWs)).toEqual(["homelab"]);
+    expect(availableHosts([remoteWs, localWs])).toEqual([LOCAL_HOST, "homelab"]);
+
+    const legacySections = paneSections([remoteWs, localWs], "all", "");
+    expect(legacySections.map((s) => s.workspace.id)).toEqual(["hc:ws:default", "hc:homelab/ws:default"]);
+    expect(legacySections[0]!.hosts).toEqual([LOCAL_HOST]);
+    expect(legacySections[1]!.hosts).toEqual(["homelab"]);
+
+    // Under Project grouping with host filter, "+" targets the matching machine's workspace ID
+    const remoteProjectSections = groupedSections([localWs, remoteWs], "all", "", "homelab", "all", { by: "project" });
+    expect(remoteProjectSections).toHaveLength(1);
+    expect(remoteProjectSections[0]!.newWorkspaceId).toBe("hc:homelab/ws:default");
+    expect(remoteProjectSections[0]!.hosts).toEqual(["homelab"]);
+
+    const localProjectSections = groupedSections([localWs, remoteWs], "all", "", LOCAL_HOST, "all", { by: "project" });
+    expect(localProjectSections).toHaveLength(1);
+    expect(localProjectSections[0]!.newWorkspaceId).toBe("hc:ws:default");
+    expect(localProjectSections[0]!.hosts).toEqual([LOCAL_HOST]);
+  });
+
+  it("classifies empty remote workspaces by workspaceId host and remains backwards-compatible with legacy hc:ws:<space> mixed workspaces", () => {
+    const emptyRemote: OverviewWorkspace = {
+      backend: "herdr-core",
+      workspaceId: "hc:homelab/ws:default",
+      number: 1,
+      label: "default",
+      focused: false,
+      cwd: null,
+      status: "unknown",
+      tabs: [],
+    };
+    expect(workspaceMachines(emptyRemote)).toEqual(["homelab"]);
+    expect(workspaceHosts(emptyRemote)).toEqual(["homelab"]);
+    expect(availableHosts([emptyRemote])).toEqual(["homelab"]);
+    expect(groupedSections([emptyRemote], "all", "", LOCAL_HOST, "all", { by: "project" })).toEqual([]);
+    const shownForRemote = groupedSections([emptyRemote], "all", "", "homelab", "all", { by: "project" });
+    expect(shownForRemote).toHaveLength(1);
+    expect(shownForRemote[0]!.newWorkspaceId).toBe("hc:homelab/ws:default");
+    expect(shownForRemote[0]!.remoteMachines).toEqual(["homelab"]);
+
+    // Legacy daemon payload: remote pane inside un-prefixed `hc:ws:default`
+    const legacyMixed: OverviewWorkspace = {
+      backend: "herdr-core",
+      workspaceId: "hc:ws:default",
+      number: 2,
+      label: "default",
+      focused: false,
+      cwd: "/Users/alice/repo",
+      status: "idle",
+      tabs: [
+        {
+          tabId: "hc:tab:default:main",
+          number: 1,
+          label: "main",
+          focused: false,
+          status: "idle",
+          agents: [agent("hc:t1", { paneId: "hc:t1" }), agent("hc:homelab/t3", { paneId: "hc:homelab/t3" })],
+        },
+      ],
+    };
+    expect(workspaceMachines(legacyMixed)).toEqual(["homelab"]);
+    expect(workspaceHosts(legacyMixed)).toEqual([LOCAL_HOST, "homelab"]);
   });
 });

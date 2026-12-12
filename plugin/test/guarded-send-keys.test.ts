@@ -291,9 +291,27 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       const hc = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
       cleanups.push(() => hc.dispose());
 
-      expect(tmux.client.capabilities("tmux:%1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
-      expect(rex.client.capabilities("rex:block:b1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
-      expect(hc.capabilities("hc:t1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
+      expect(tmux.client.capabilities("tmux:%1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
+      });
+      expect(rex.client.capabilities("rex:block:b1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: false,
+        ansiScreenRead: true,
+      });
+      expect(hc.capabilities("hc:t1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
+      });
 
       expect(tmux.client.capabilities().guardedWrite).toBe("best-effort");
       expect(rex.client.capabilities().guardedWrite).toBe("best-effort");
@@ -320,10 +338,22 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       });
 
       const atomicClient = new SocketBackendClient(fake.socketPath, {
-        capabilities: { closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "atomic" },
+        capabilities: {
+          closePane: false,
+          processIdentity: { local: true, remote: false },
+          guardedWrite: "atomic",
+          terminalAttach: true,
+          ansiScreenRead: false,
+        },
       });
 
-      expect(atomicClient.capabilities("hc:t1")).toEqual({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "atomic" });
+      expect(atomicClient.capabilities("hc:t1")).toEqual({
+        closePane: false,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "atomic",
+        terminalAttach: true,
+        ansiScreenRead: false,
+      });
 
       // Matching hash -> ok with mode: "atomic"
       const okRes = await atomicClient.guardedSendKeys("hc:t1", hashGuardedScreen(serverScreen), ["enter"]);
@@ -437,9 +467,27 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         tmux: tmux.client,
       });
 
-      expect(composite.capabilities("hc:t1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
-      expect(composite.capabilities("rex:block:b1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
-      expect(composite.capabilities("tmux:%1")).toEqual({ closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" });
+      expect(composite.capabilities("hc:t1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
+      });
+      expect(composite.capabilities("rex:block:b1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: false,
+        ansiScreenRead: true,
+      });
+      expect(composite.capabilities("tmux:%1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
+      });
 
       // Mutate tmux screen -> composite.guardedSendKeys rejects without writing to ANY backend
       const staleTmuxHash = hashGuardedScreen("tmux original screen");

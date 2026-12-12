@@ -547,6 +547,7 @@ export class PromptController {
         clientMessageId: prompt.clientMessageId,
         delivery: prompt.delivery,
         ...(session.deps.promptSettleMs !== undefined ? { promptSettleMs: session.deps.promptSettleMs } : {}),
+        ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
         signal: session.signal,
         request: session.deps.request,
       };

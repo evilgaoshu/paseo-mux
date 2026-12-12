@@ -81,7 +81,7 @@ export function isFinishedUnseen(agent: Pick<OverviewAgent, "plain" | "status"> 
   return !agent.plain && Boolean(agent.finishedUnseen) && (agent.status === "idle" || agent.status === "done");
 }
 
-const RAW_HASH_ID_RE = /^(?:sp|tb|hc:ws:sp|hc:tab:)[0-9a-f]{12,}$/i;
+const RAW_HASH_ID_RE = /^(?:sp|tb|hc:(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/)?(?:ws:sp|tab:))[0-9a-f]{12,}$/i;
 
 /**
  * The workspace as the backend names it; its number when it has no human name (or only a raw hash id). A bare number

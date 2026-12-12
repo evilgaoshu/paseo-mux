@@ -8,7 +8,9 @@ import type { BackendKind, OverviewWorkspace } from "../../shared/rpc.js";
 import { remotePollServerIds, type BackendFilter, type HostFilter } from "../view.js";
 import {
   errorMessage,
+  localTerminalIdOnRemote,
   OVERVIEW_STALE_MS,
+  pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   resolveRemoteHost,
@@ -21,6 +23,7 @@ import {
   type RemoteHostSummary,
   type RemoteHostTargetState,
 } from "../helpers.js";
+import { setLocalHostId, syncRemoteHostMappings } from "../cross-host-viewer.js";
 import {
   OVERVIEW_RETRY_COUNT,
   overviewRefetchInterval,
@@ -540,6 +543,7 @@ export function useRemoteHosts(
   currentServerId?: string | null,
   hostFilter: HostFilter = "all",
   backendFilter: BackendFilter = "all",
+  overviewLoaded = true,
 ): RemoteHostsState {
   const normalizedCurrentServerId = currentServerId ?? null;
   const foreground = useAppForeground();
@@ -776,6 +780,46 @@ export function useRemoteHosts(
     prevByMachineRef.current = stabilized;
     return stabilized;
   }, [supported, machines, resolutions, queryResults, missingPluginAt, optimisticBinds]);
+
+  useEffect(() => {
+    if (normalizedCurrentServerId) setLocalHostId(normalizedCurrentServerId);
+    if (!supported || !overviewLoaded) return;
+    const machinesByServerId = new Map<string, Set<string>>();
+    for (const [machine, resolved] of resolutions.byMachine) {
+      if (resolved.status !== "matched") continue;
+      let set = machinesByServerId.get(resolved.host.serverId);
+      if (!set) {
+        set = new Set();
+        machinesByServerId.set(resolved.host.serverId, set);
+      }
+      set.add(machine);
+    }
+    const agentToRemoteTerminalId = new Map<string, string>();
+    const remoteTerminalToOwnerAgentId = new Map<string, string>();
+    for (const workspace of workspaces) {
+      for (const tab of workspace.tabs) {
+        for (const agent of tab.agents) {
+          const machine = remoteHostOf(agent.terminalId);
+          if (!machine) continue;
+          const status = byMachine.get(machine);
+          if (status?.kind !== "ready") continue;
+          const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
+          if (!localTerminalId) continue;
+          const bound = pickRemoteBoundChat(status.target.boundAgents?.get(localTerminalId), agent);
+          if (!bound) continue;
+          agentToRemoteTerminalId.set(`${status.serverId}\0${bound.agentId}`, agent.terminalId);
+          remoteTerminalToOwnerAgentId.set(agent.terminalId, bound.agentId);
+        }
+      }
+    }
+    syncRemoteHostMappings({
+      currentServerId: normalizedCurrentServerId,
+      machinesByServerId,
+      backendsByMachine,
+      agentToRemoteTerminalId,
+      remoteTerminalToOwnerAgentId,
+    });
+  }, [supported, overviewLoaded, normalizedCurrentServerId, resolutions, backendsByMachine, workspaces, byMachine]);
 
   const refreshRemote = useCallback(
     (serverId?: string) => {

@@ -19,7 +19,7 @@ import {
   type CompanionAction,
 } from "../helpers.js";
 import type { Navigation } from "./styles.js";
-import { useViewedAgentIds } from "../viewed-agents.js";
+import { useViewedAgentIds, useViewedTerminalIds } from "../viewed-agents.js";
 import {
   clearFinishedUnseenInOverview,
   OVERVIEW_RETRY_COUNT,
@@ -97,10 +97,11 @@ export function useOverview() {
   const attended = useWindowAttention(foreground);
   const activePolling = foreground && attended;
   const viewed = useViewedAgentIds();
-  // A new `select` per change of the viewed set makes TanStack re-run it on the cached data; the same set keeps it memoized.
+  const viewedTerminals = useViewedTerminalIds();
+  // A new `select` per change of the viewed sets makes TanStack re-run it on the cached data; the same sets keep it memoized.
   const select = useMemo(
-    () => (data: Awaited<ReturnType<typeof fetchOverview>>) => maskViewedAgents(data, viewed),
-    [viewed],
+    () => (data: Awaited<ReturnType<typeof fetchOverview>>) => maskViewedAgents(data, viewed, viewedTerminals),
+    [viewed, viewedTerminals],
   );
   const query = useQuery({
     ...overviewQueryOptions(foreground, attended),
@@ -137,10 +138,17 @@ export function useOverview() {
   return { query, refresh, refreshing: manual };
 }
 
-/** Hides `finishedUnseen` for every agent in `viewed` (chats open and focused on this client); returns `data` itself when nothing changes. */
-export function maskViewedAgents<T extends OverviewCache | undefined>(data: T, viewed: ReadonlySet<string>): T {
+/** Hides `finishedUnseen` for every agent in `viewed` and every terminal in `viewedTerminals` (chats open and focused on this client); returns `data` itself when nothing changes. */
+export function maskViewedAgents<T extends OverviewCache | undefined>(
+  data: T,
+  viewed: ReadonlySet<string>,
+  viewedTerminals?: ReadonlySet<string>,
+): T {
   let out = data;
   for (const agentId of viewed) out = clearFinishedUnseenInOverview(out, { agentId });
+  if (viewedTerminals) {
+    for (const terminalId of viewedTerminals) out = clearFinishedUnseenInOverview(out, { terminalId });
+  }
   return out;
 }
 

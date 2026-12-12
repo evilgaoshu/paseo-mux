@@ -4,7 +4,13 @@ import { dispatchBackendRequest, type BackendMethod, type PaneBackend } from "..
 function backend(overrides: Partial<PaneBackend> = {}): PaneBackend {
   const ok = vi.fn(async () => ({ ok: true }));
   return {
-    capabilities: vi.fn(() => ({ closePane: false, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" as const })),
+    capabilities: vi.fn(() => ({
+      closePane: false,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort" as const,
+      terminalAttach: false,
+      ansiScreenRead: false,
+    })),
     ping: ok, integrationList: ok, listWorkspaces: ok, createWorkspace: ok, closeWorkspace: ok, listTabs: ok,
     createTab: ok, closeTab: ok, listPanes: ok, paneProcessInfo: ok, inspectProcessIdentity: ok, readPane: ok, paneSendKeys: ok,
     guardedSendKeys: vi.fn(async () => ({ type: "ok" as const, mode: "best-effort" as const })),

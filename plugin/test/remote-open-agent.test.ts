@@ -2295,4 +2295,74 @@ describe("useOpenAgent", () => {
     });
     expect(mockToast.error).toHaveBeenCalled();
   });
+
+  it("keeps renewing the local daemon lease via cross-host bridge after opening a remote chat even after MuxOverviewScreen unmounts (#154)", async () => {
+    const { useOpenAgent, useRemoteHosts } = await loadHooks();
+    const { createCrossHostViewerParticipant, registerCrossHostViewerRpc } = await import("../client/cross-host-viewer.js");
+
+    mockHosts = [{ serverId: "srv_homelab", label: "homelab", status: "online" }];
+    mockRemoteClients.set(
+      "srv_homelab",
+      makeMockRemoteClient({
+        entries: [makeRemoteAgentEntry({ id: "remote-chat-55", terminalId: "hc:t3" })],
+      }),
+    );
+
+    const pane = makeAgent({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3", finishedUnseen: true });
+    const workspaces = [makeWorkspace([pane])];
+    const navigation = makeNavigation();
+    const onChanged = vi.fn();
+
+    const localBridgeRpc = vi.fn(async () => ({ cleared: true }));
+    const unregisterRpc = registerCrossHostViewerRpc(localBridgeRpc);
+    const remotePeer = createCrossHostViewerParticipant();
+
+    try {
+      const hook = trackMount(() => {
+        const remoteHosts = useRemoteHosts(workspaces, "srv_local");
+        const openAgent = useOpenAgent(navigation, onChanged, remoteHosts);
+        return { remoteHosts, openAgent };
+      });
+
+      await vi.waitFor(() => {
+        expect(hook.current.remoteHosts.byMachine.get("homelab")?.kind).toBe("ready");
+      });
+
+      hook.current.openAgent.open(pane, "Quipu worker");
+      expect(navigation.openAgent).toHaveBeenCalledWith({ agentId: "remote-chat-55", serverId: "srv_homelab" });
+
+      // Simulate navigating away from MuxOverviewScreen to the remote chat tab (unmounts useRemoteHosts / useOpenAgent).
+      hook.unmount();
+
+      // Remote host's MuxChatViewer mounts and sends active heartbeats (even before localTerminalId is known).
+      remotePeer.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-55",
+        localTerminalId: null,
+        viewerId: "v-remote-55",
+        settled: false,
+      });
+      expect(localBridgeRpc).toHaveBeenCalledTimes(1);
+      expect(localBridgeRpc).toHaveBeenLastCalledWith({
+        terminalId: "hc:homelab/t3",
+        viewing: true,
+        viewerId: "xh-v-remote-55",
+        seq: 1,
+      });
+
+      // Remote host releases on blur/close -> local daemon lease is released cleanly.
+      remotePeer.releaseView("remote-chat-55", "v-remote-55");
+      expect(localBridgeRpc).toHaveBeenCalledTimes(2);
+      expect(localBridgeRpc).toHaveBeenLastCalledWith({
+        terminalId: "hc:homelab/t3",
+        viewing: false,
+        viewerId: "xh-v-remote-55",
+        seq: 2,
+      });
+    } finally {
+      remotePeer.dispose();
+      unregisterRpc();
+    }
+  });
 });

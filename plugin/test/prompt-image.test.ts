@@ -853,6 +853,8 @@ describe("structured ProviderContent attachments in prompts", () => {
         closePane: false,
         processIdentity: { local: true, remote: true },
         guardedWrite: "best-effort" as const,
+        terminalAttach: false,
+        ansiScreenRead: false,
       }),
       request: mockBackendRequest(async (method) => {
         if (method === "pane.process_info") {

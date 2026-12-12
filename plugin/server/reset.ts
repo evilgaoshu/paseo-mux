@@ -6,7 +6,13 @@ import { remoteHostOf } from "../shared/remote.js";
 import { supportsApprovals } from "./approvals.js";
 import { sleep as defaultSleep } from "./backend/async.js";
 import { attachHint, readHint } from "./backend/attach.js";
-import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } from "./backend/pane-backend.js";
+import type {
+  BackendCapabilities,
+  BackendMethod,
+  BackendParams,
+  BackendRequestFn,
+  BackendResults,
+} from "./backend/pane-backend.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
@@ -38,6 +44,8 @@ export interface ResetOrigin {
 
 export interface ResetInPaneDeps {
   request: BackendRequestFn;
+  /** Backend capabilities for the target pane(s). */
+  capabilities?: (paneId?: string) => BackendCapabilities;
   /** Default: `process.kill`. */
   signal?(pid: number, sig: NodeJS.Signals): void;
   now?: () => number;
@@ -293,6 +301,7 @@ export async function resetAgentInPane(
       const promptCtx: PromptDeliveryContext = {
         clientMessageId: `mux-reset:${randomBytes(6).toString("hex")}`,
         delivery: "auto",
+        ...(deps.capabilities ? { capabilities: deps.capabilities } : {}),
         signal,
         request: deps.request,
       };

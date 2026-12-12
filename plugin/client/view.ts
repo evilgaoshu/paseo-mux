@@ -244,12 +244,14 @@ export interface PaneSection {
   hosts: string[];
 }
 
-/** Machines that a workspace's remote `herdr-core` panes run on, in the order the backend lists them; empty when all are local. */
+/** Machines that a workspace's remote `herdr-core` / `rex` panes (or remote workspace ID) run on; empty when all are local. */
 export function workspaceMachines(workspace: OverviewWorkspace): string[] {
-  return [...new Set(workspace.tabs.flatMap((tab) => tab.agents.flatMap((agent) => remoteHostOf(agent.terminalId) ?? [])))];
+  const fromPanes = workspace.tabs.flatMap((tab) => tab.agents.flatMap((agent) => remoteHostOf(agent.terminalId) ?? []));
+  const wsHost = remoteHostOf(workspace.workspaceId);
+  return [...new Set(wsHost ? [...fromPanes, wsHost] : fromPanes)];
 }
 
-/** Distinct hosts present in a workspace (local first if present, else remote machines; empty workspaces belong to `"local"`). */
+/** Distinct hosts present in a workspace (local first if present, else remote machines; empty workspaces inherit their workspace ID host or `"local"`). */
 export function workspaceHosts(workspace: OverviewWorkspace): string[] {
   const seen = new Set<string>();
   let hasLocal = false;
@@ -264,7 +266,7 @@ export function workspaceHosts(workspace: OverviewWorkspace): string[] {
       }
     }
   }
-  if (!hasLocal && remotes.length === 0) return [LOCAL_HOST];
+  if (!hasLocal && remotes.length === 0) return [remoteHostOf(workspace.workspaceId) ?? LOCAL_HOST];
   return hasLocal ? [LOCAL_HOST, ...remotes] : remotes;
 }
 

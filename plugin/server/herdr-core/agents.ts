@@ -17,7 +17,16 @@ import type {
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
 import { isPlainShellForeground } from "../shell.js";
-import { isHerdrCoreId, parseHcPaneId, parseHcTabId, parseHcWorkspaceId, toHcPaneId, toHcTabId, toHcWorkspaceId } from "./ids.js";
+import {
+  hcMachineOfAddress,
+  isHerdrCoreId,
+  parseHcPaneId,
+  parseHcTabTarget,
+  parseHcWorkspaceTarget,
+  toHcPaneId,
+  toHcTabId,
+  toHcWorkspaceId,
+} from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, HC_SEND_TIMEOUT_MS } from "./transport.js";
 import {
   buildProcessInfo,
@@ -96,10 +105,14 @@ export class HerdrCoreAgents {
   }
 
   async closeWorkspace(workspaceId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const spaceId = parseHcWorkspaceId(workspaceId);
-    if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${workspaceId}`);
+    const target = parseHcWorkspaceTarget(workspaceId);
+    if (!target) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${workspaceId}`);
     const terminals = await this.snapshots.fetchLiveTerminals(options);
-    const matching = terminals.filter((t) => (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === spaceId);
+    const matching = terminals.filter(
+      (t) =>
+        hcMachineOfAddress(t.address) === target.machine &&
+        (t.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID) === target.spaceId,
+    );
     for (const term of matching) {
       await this.rpc.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
         () => undefined,
@@ -114,13 +127,17 @@ export class HerdrCoreAgents {
     params: { workspaceId?: string; cwd?: string; label?: string },
     options: RequestOptions = {},
   ): Promise<TabCreatedResult> {
-    const spaceId = params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : DEFAULT_SPACE_ID;
-    if (!spaceId) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
+    const target = params.workspaceId
+      ? parseHcWorkspaceTarget(params.workspaceId)
+      : { machine: null, spaceId: DEFAULT_SPACE_ID };
+    if (!target) throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
+    const { machine, spaceId } = target;
     const tabRawId = generateHcTabId();
 
     const term = (await this.rpc.rpcCall(
       "terminal.run",
       {
+        ...(machine ? { on: machine } : {}),
         ...(params.cwd ? { cwd: params.cwd } : {}),
         keep: true,
         outlive_parent: true,
@@ -130,8 +147,22 @@ export class HerdrCoreAgents {
       options.signal,
     )) as HcTerminal;
 
-    const wsId = toHcWorkspaceId(spaceId);
-    const fullTabId = toHcTabId(spaceId, tabRawId);
+    const spawnedMachine = hcMachineOfAddress(term.address);
+    if (machine !== null && spawnedMachine !== machine) {
+      if (term?.address) {
+        await this.rpc.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
+          () => undefined,
+        );
+      }
+      throw new BackendError(
+        "hc_error",
+        `herdr-core terminal.run on ${machine} returned unexpected address: ${term?.address ?? "<missing>"}`,
+      );
+    }
+
+    const effectiveMachine = spawnedMachine ?? machine;
+    const wsId = toHcWorkspaceId(spaceId, effectiveMachine);
+    const fullTabId = toHcTabId(spaceId, tabRawId, effectiveMachine);
     const paneId = toHcPaneId(term.address);
     const cwd = term.cwd ?? params.cwd ?? null;
     this.snapshots.invalidate();
@@ -150,13 +181,14 @@ export class HerdrCoreAgents {
   }
 
   async closeTab(tabId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const parsed = parseHcTabId(tabId);
+    const parsed = parseHcTabTarget(tabId);
     if (!parsed) throw new BackendError("invalid_params", `Invalid herdr-core tab_id: ${tabId}`);
     const terminals = await this.snapshots.fetchLiveTerminals(options);
     const matching = terminals.filter(
       (t) =>
-        (t.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID) === parsed.spaceId &&
-        (t.labels?.["herdr.tab"] ?? DEFAULT_TAB_ID) === parsed.tabId,
+        hcMachineOfAddress(t.address) === parsed.machine &&
+        (t.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID) === parsed.spaceId &&
+        (t.labels?.["herdr.tab"]?.trim() || DEFAULT_TAB_ID) === parsed.tabId,
     );
     for (const term of matching) {
       await this.rpc.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
@@ -362,13 +394,17 @@ export class HerdrCoreAgents {
       }
 
       const agentName = params.name?.trim() || `${params.kind}-${addr}`;
+      const machine = hcMachineOfAddress(addr);
+      const parsedWorkspace = params.workspaceId ? parseHcWorkspaceTarget(params.workspaceId) : null;
+      const parsedTab = params.tabId ? parseHcTabTarget(params.tabId) : null;
       const spaceId =
         term.labels?.["herdr.space"]?.trim() ||
-        (params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : null) ||
+        (parsedWorkspace && parsedWorkspace.machine === machine ? parsedWorkspace.spaceId : null) ||
+        (parsedTab && parsedTab.machine === machine ? parsedTab.spaceId : null) ||
         DEFAULT_SPACE_ID;
       const tabRawId =
         term.labels?.["herdr.tab"]?.trim() ||
-        (params.tabId ? parseHcTabId(params.tabId)?.tabId : null) ||
+        (parsedTab && parsedTab.machine === machine ? parsedTab.tabId : null) ||
         DEFAULT_TAB_ID;
       await this.rpc.rpcCall(
         "terminal.label",
@@ -401,8 +437,8 @@ export class HerdrCoreAgents {
         state_labels: {},
         tokens: {},
         agent_session: null,
-        workspace_id: toHcWorkspaceId(spaceId),
-        tab_id: toHcTabId(spaceId, tabRawId),
+        workspace_id: toHcWorkspaceId(spaceId, machine),
+        tab_id: toHcTabId(spaceId, tabRawId, machine),
         pane_id: paneId,
         focused: false,
         launch_pending: true,
@@ -416,8 +452,22 @@ export class HerdrCoreAgents {
       return { type: "agent_started", agent };
     }
 
-    const parsedTab = params.tabId ? parseHcTabId(params.tabId) : null;
-    const spaceId = parsedTab?.spaceId ?? (params.workspaceId ? parseHcWorkspaceId(params.workspaceId) : null) ?? DEFAULT_SPACE_ID;
+    const parsedTab = params.tabId ? parseHcTabTarget(params.tabId) : null;
+    if (params.tabId && !parsedTab) {
+      throw new BackendError("invalid_params", `Invalid herdr-core tab_id: ${params.tabId}`);
+    }
+    const parsedWorkspace = params.workspaceId ? parseHcWorkspaceTarget(params.workspaceId) : null;
+    if (params.workspaceId && !parsedWorkspace) {
+      throw new BackendError("invalid_params", `Invalid herdr-core workspace_id: ${params.workspaceId}`);
+    }
+    if (parsedTab && parsedWorkspace && parsedTab.machine !== parsedWorkspace.machine) {
+      throw new BackendError(
+        "invalid_params",
+        `Mismatched herdr-core target machines between workspace_id (${params.workspaceId}) and tab_id (${params.tabId})`,
+      );
+    }
+    const machine = parsedTab?.machine ?? parsedWorkspace?.machine ?? null;
+    const spaceId = parsedTab?.spaceId ?? parsedWorkspace?.spaceId ?? DEFAULT_SPACE_ID;
     const tabRawId = parsedTab?.tabId ?? DEFAULT_TAB_ID;
     const labels: Record<string, string> = { "herdr.space": spaceId, "herdr.tab": tabRawId };
     if (params.name) labels["paseo.name"] = params.name;
@@ -425,6 +475,7 @@ export class HerdrCoreAgents {
     const term = (await this.rpc.rpcCall(
       "terminal.run",
       {
+        ...(machine ? { on: machine } : {}),
         argv,
         ...(params.cwd ? { cwd: params.cwd } : {}),
         ...(params.name ? { name: params.name } : {}),
@@ -437,6 +488,19 @@ export class HerdrCoreAgents {
       options.signal,
     )) as HcTerminal;
 
+    const spawnedMachine = hcMachineOfAddress(term.address);
+    if (machine !== null && spawnedMachine !== machine) {
+      if (term?.address) {
+        await this.rpc.rpcCall("terminal.kill", { terminal: term.address }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal).catch(
+          () => undefined,
+        );
+      }
+      throw new BackendError(
+        "hc_error",
+        `herdr-core terminal.run on ${machine} returned unexpected address: ${term?.address ?? "<missing>"}`,
+      );
+    }
+
     const mapped = await this.snapshots.mapTerminal(term);
     if (!mapped.agent) {
       this.addresses.pendingLaunches.set(term.address, {
@@ -446,6 +510,7 @@ export class HerdrCoreAgents {
       });
     }
     this.snapshots.invalidate();
+    const effectiveMachine = spawnedMachine ?? machine;
     const agent: AgentInfo = mapped.agent ?? {
       terminal_id: toHcPaneId(term.address),
       name: params.name ?? term.name ?? null,
@@ -459,8 +524,8 @@ export class HerdrCoreAgents {
       state_labels: {},
       tokens: {},
       agent_session: null,
-      workspace_id: toHcWorkspaceId(spaceId),
-      tab_id: toHcTabId(spaceId, tabRawId),
+      workspace_id: toHcWorkspaceId(spaceId, effectiveMachine),
+      tab_id: toHcTabId(spaceId, tabRawId, effectiveMachine),
       pane_id: toHcPaneId(term.address),
       focused: false,
       launch_pending: true,

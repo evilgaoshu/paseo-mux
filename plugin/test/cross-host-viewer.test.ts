@@ -1,0 +1,604 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createCrossHostViewerParticipant,
+  type CrossHostPaneSeenInput,
+  type CrossHostViewerParticipant,
+} from "../client/cross-host-viewer.js";
+import { markTerminalViewed, viewedTerminalIds } from "../client/viewed-agents.js";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
+import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "../server/rpc-pane-seen.js";
+import type { ManagementContext } from "../server/rpc-context.js";
+import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
+import { boundTerminalIdOf, localTerminalIdOnRemote, remoteTerminalIdFor } from "../shared/remote.js";
+import { muxPaneSeenRpc, type BackendKind } from "../shared/rpc.js";
+
+const createdParticipants: CrossHostViewerParticipant[] = [];
+
+function createParticipant(markViewed?: (terminalId: string) => () => void): CrossHostViewerParticipant {
+  const participant = createCrossHostViewerParticipant(markViewed ? { markViewed } : undefined);
+  createdParticipants.push(participant);
+  return participant;
+}
+
+afterEach(() => {
+  while (createdParticipants.length > 0) {
+    createdParticipants.pop()!.dispose();
+  }
+});
+
+function createLocalDaemonPaneSeenHarness(initialClock = 1_000_000) {
+  let clock = initialClock;
+  const finishedUnseen = new FinishedUnseenStore({ now: () => clock });
+  const handlers = new Map<string, (input: unknown, ctx: { paseo: unknown }) => Promise<unknown>>();
+  const server = {
+    handle: (rpc: { name: string }, handler: (input: unknown, ctx: { paseo: unknown }) => Promise<unknown>) => {
+      handlers.set(rpc.name, handler);
+    },
+  };
+  const ctx = {
+    deps: { harnesses: [] },
+    finishedUnseen,
+    agentIdToTerminalId: new Map<string, string>(),
+    terminalIdToAgentId: new Map<string, string>(),
+    paneSeenCache: createPaneSeenNegativeCache(() => clock),
+  } as unknown as ManagementContext;
+
+  registerPaneSeenRpc(server as never, ctx);
+
+  const calls: CrossHostPaneSeenInput[] = [];
+  const callPaneSeen = async (input: CrossHostPaneSeenInput) => {
+    calls.push(input);
+    const parsed = muxPaneSeenRpc.input.parse(input);
+    const raw = await handlers.get(muxPaneSeenRpc.name)!(parsed, { paseo: {} });
+    return muxPaneSeenRpc.output.parse(raw);
+  };
+
+  return {
+    finishedUnseen,
+    calls,
+    callPaneSeen,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    now: () => clock,
+  };
+}
+
+describe("remoteTerminalIdFor and boundTerminalIdOf", () => {
+  it("round-trips valid herdr-core and Rex remote terminal IDs and rejects tmux, workspace, and unsafe IDs", () => {
+    expect(remoteTerminalIdFor("homelab", "hc:t3")).toBe("hc:homelab/t3");
+    expect(localTerminalIdOnRemote(remoteTerminalIdFor("homelab", "hc:t3")!)).toBe("hc:t3");
+
+    const rexRemote = remoteTerminalIdFor("yue@100.112.26.64", "rex:block:550e8400-e29b-41d4-a716-446655440000");
+    expect(rexRemote).toBe("rex:yue@100.112.26.64/block:550e8400-e29b-41d4-a716-446655440000");
+    expect(localTerminalIdOnRemote(rexRemote!)).toBe("rex:block:550e8400-e29b-41d4-a716-446655440000");
+
+    // Non-remoteable, already-remote, workspace/tab, or unsafe values must return null.
+    expect(remoteTerminalIdFor("homelab", "tmux:%2")).toBeNull();
+    expect(remoteTerminalIdFor("homelab", "hc:other/t3")).toBeNull();
+    expect(remoteTerminalIdFor("homelab", "rex:other/block:b1")).toBeNull();
+    expect(remoteTerminalIdFor("homelab", "hc:ws:sp1")).toBeNull();
+    expect(remoteTerminalIdFor("homelab", "hc:tab:sp1:t1")).toBeNull();
+    expect(remoteTerminalIdFor("homelab", "rex:session:s1")).toBeNull();
+    expect(remoteTerminalIdFor("homelab", "rex:window:w1")).toBeNull();
+    expect(remoteTerminalIdFor("../evil", "hc:t3")).toBeNull();
+    expect(remoteTerminalIdFor("Homelab Server", "hc:t3")).toBeNull();
+    expect(remoteTerminalIdFor("", "hc:t3")).toBeNull();
+    expect(remoteTerminalIdFor("a".repeat(80), `hc:${"b".repeat(60)}`)).toBeNull();
+  });
+
+  it("extracts bound terminalId from persistence (preferred) or metadata.mux", () => {
+    expect(
+      boundTerminalIdOf({
+        id: "agent-1",
+        provider: "mux-claude",
+        persistence: {
+          metadata: {
+            pluginProviderPersistence: {
+              version: 1,
+              data: { terminalId: "hc:t3", harness: "claude" },
+            },
+          },
+        },
+        metadata: {
+          [MUX_METADATA_KEY]: {
+            version: MUX_METADATA_VERSION,
+            terminalId: "hc:stale",
+            harness: "claude",
+          },
+        },
+      }),
+    ).toBe("hc:t3");
+
+    expect(
+      boundTerminalIdOf({
+        id: "agent-2",
+        provider: "mux-agy",
+        persistence: {
+          sessionId: `plugin:${JSON.stringify({ version: 1, data: { terminalId: "rex:block:b-9", harness: "agy" } })}`,
+        },
+      }),
+    ).toBe("rex:block:b-9");
+
+    expect(
+      boundTerminalIdOf({
+        id: "agent-3",
+        provider: "mux-pi",
+        metadata: {
+          [MUX_METADATA_KEY]: {
+            version: MUX_METADATA_VERSION,
+            terminalId: "hc:t7",
+            harness: "pi",
+          },
+        },
+      }),
+    ).toBe("hc:t7");
+
+    expect(boundTerminalIdOf({ id: "agent-4", provider: "claude" })).toBeNull();
+    expect(boundTerminalIdOf(null)).toBeNull();
+  });
+});
+
+describe("cross-host viewer lease bridge (#154)", () => {
+  it("renews local daemon viewer lease for remote herdr-core pane, suppresses finishedUnseen while reading, and releases cleanly", async () => {
+    const localDaemon = createLocalDaemonPaneSeenHarness();
+    const viewedLocally = new Set<string>();
+    const markViewed = (tid: string) => {
+      viewedLocally.add(tid);
+      return () => {
+        viewedLocally.delete(tid);
+      };
+    };
+
+    // Host A (local observer) tracks remote pane `hc:homelab/t3`.
+    const hostA = createParticipant(markViewed);
+    const unregisterA = hostA.registerRpc(localDaemon.callPaneSeen);
+    hostA.syncRemoteHostMappings({
+      currentServerId: "srv_local",
+      machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+      backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+      agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-42", "hc:homelab/t3"]]),
+      remoteTerminalToOwnerAgentId: new Map([["hc:homelab/t3", "remote-chat-42"]]),
+    });
+
+    // Seed an initial unseen completion on Host A before user opens the remote chat.
+    const ref = { kind: "id" as const, value: "sess-1" };
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "working",
+      completionSeq: 1,
+    });
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "idle",
+      completionSeq: 2,
+    });
+    expect(localDaemon.finishedUnseen.isUnseen("hc:homelab/t3", ref)).toBe(true);
+
+    // Host B (remote host) mounts MuxChatViewer for `remote-chat-42`.
+    const hostB = createParticipant();
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-42",
+      localTerminalId: "hc:t3",
+      viewerId: "v-1-abc",
+      settled: true,
+    });
+    await Promise.resolve();
+
+    expect(localDaemon.calls).toEqual([
+      {
+        terminalId: "hc:homelab/t3",
+        viewing: true,
+        viewerId: "xh-v-1-abc",
+        seq: 1,
+        settled: true,
+      },
+    ]);
+    expect(viewedLocally.has("hc:homelab/t3")).toBe(true);
+    expect(localDaemon.finishedUnseen.isUnseen("hc:homelab/t3", ref)).toBe(false);
+    expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t3")).toBe(true);
+
+    // Next turn finishes 20s later while user is still reading the remote chat -> renewed lease suppresses green dot!
+    localDaemon.advance(20_000);
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-42",
+      localTerminalId: "hc:t3",
+      viewerId: "v-1-abc",
+      settled: false,
+    });
+    await Promise.resolve();
+    expect(localDaemon.calls.at(-1)).toEqual({
+      terminalId: "hc:homelab/t3",
+      viewing: true,
+      viewerId: "xh-v-1-abc",
+      seq: 2,
+    });
+
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "working",
+      completionSeq: 2,
+    });
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "idle",
+      completionSeq: 3,
+    });
+    expect(localDaemon.finishedUnseen.isUnseen("hc:homelab/t3", ref)).toBe(false);
+
+    // User blurs/switches away -> Host B releases view -> Host A releases lease immediately.
+    hostB.releaseView("remote-chat-42", "v-1-abc");
+    await Promise.resolve();
+    expect(localDaemon.calls.at(-1)).toEqual({
+      terminalId: "hc:homelab/t3",
+      viewing: false,
+      viewerId: "xh-v-1-abc",
+      seq: 3,
+    });
+    expect(viewedLocally.has("hc:homelab/t3")).toBe(false);
+    expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t3")).toBe(false);
+
+    // A turn finishing AFTER the user left DOES light up the local green dot.
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "working",
+      completionSeq: 3,
+    });
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "idle",
+      completionSeq: 4,
+    });
+    expect(localDaemon.finishedUnseen.isUnseen("hc:homelab/t3", ref)).toBe(true);
+
+    unregisterA();
+  });
+
+  it("renews local daemon viewer lease for remote Rex panes (rex:<host>/block:<uuid>)", async () => {
+    const localDaemon = createLocalDaemonPaneSeenHarness();
+    const remoteTid = "rex:yue@100.112.26.64/block:550e8400-e29b-41d4-a716-446655440000";
+    const localTid = "rex:block:550e8400-e29b-41d4-a716-446655440000";
+
+    const hostA = createParticipant();
+    hostA.registerRpc(localDaemon.callPaneSeen);
+    hostA.syncRemoteHostMappings({
+      currentServerId: "srv_local",
+      machinesByServerId: new Map([["srv_rex", new Set(["yue@100.112.26.64"])]]),
+      backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["yue@100.112.26.64", new Set(["rex"])]]),
+      agentToRemoteTerminalId: new Map(),
+    });
+
+    const hostB = createParticipant();
+    hostB.publishView("heartbeat", {
+      hostId: "srv_rex",
+      hostLabel: "yue@100.112.26.64",
+      agentId: "rex-chat-1",
+      localTerminalId: localTid,
+      viewerId: "v-rex",
+      settled: false,
+    });
+    await Promise.resolve();
+
+    expect(localDaemon.calls).toEqual([
+      {
+        terminalId: remoteTid,
+        viewing: true,
+        viewerId: "xh-v-rex",
+        seq: 1,
+      },
+    ]);
+    expect(localDaemon.finishedUnseen.isViewing(remoteTid)).toBe(true);
+
+    hostB.releaseView("rex-chat-1", "v-rex");
+    await Promise.resolve();
+    expect(localDaemon.calls.at(-1)).toEqual({
+      terminalId: remoteTid,
+      viewing: false,
+      viewerId: "xh-v-rex",
+      seq: 2,
+    });
+    expect(localDaemon.finishedUnseen.isViewing(remoteTid)).toBe(false);
+  });
+
+  it("never double-renews local chats (same instance or same hostId) and skips unrelated hosts and tmux chats", async () => {
+    const localRpc = vi.fn(async () => ({ cleared: true }));
+    const unrelatedHostRpc = vi.fn(async () => ({ cleared: true }));
+
+    const hostA = createParticipant();
+    hostA.registerRpc(localRpc);
+    hostA.setLocalHostId("srv_local");
+
+    // Host C has overview knowledge of only local panes (no remote panes from srv_homelab).
+    const hostC = createParticipant();
+    hostC.registerRpc(unrelatedHostRpc);
+    hostC.syncRemoteHostMappings({
+      currentServerId: "srv_gpu",
+      machinesByServerId: new Map(),
+      backendsByMachine: new Map(),
+      agentToRemoteTerminalId: new Map(),
+    });
+
+    // Local chat on Host A -> Host A must NOT forward to itself.
+    hostA.publishView("heartbeat", {
+      hostId: "srv_local",
+      hostLabel: "Mac",
+      agentId: "local-chat-1",
+      localTerminalId: "hc:t1",
+      viewerId: "v-local",
+      settled: true,
+    });
+    expect(localRpc).not.toHaveBeenCalled();
+
+    // Even a separate participant with the same hostId must not echo back to Host A.
+    const sameHostCopy = createParticipant();
+    sameHostCopy.publishView("heartbeat", {
+      hostId: "srv_local",
+      hostLabel: "Mac",
+      agentId: "local-chat-2",
+      localTerminalId: "hc:t2",
+      viewerId: "v-local-2",
+      settled: true,
+    });
+    expect(localRpc).not.toHaveBeenCalled();
+
+    // Remote tmux chat on Host B -> neither Host A nor Host C forwards (tmux has no remote panes).
+    const hostB = createParticipant();
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-tmux-1",
+      localTerminalId: "tmux:%2",
+      viewerId: "v-tmux",
+      settled: false,
+    });
+    expect(localRpc).not.toHaveBeenCalled();
+    expect(unrelatedHostRpc).not.toHaveBeenCalled();
+
+    // Remote herdr-core chat on Host B -> unrelated Host C still receives 0 RPCs.
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-hc-1",
+      localTerminalId: "hc:t9",
+      viewerId: "v-hc",
+      settled: false,
+    });
+    expect(unrelatedHostRpc).not.toHaveBeenCalled();
+  });
+
+  it("advances a stale working baseline when remote chat settles while viewed after statePoll paused, but preserves working when user leaves early", async () => {
+    const localDaemon = createLocalDaemonPaneSeenHarness();
+    const hostA = createParticipant();
+    hostA.registerRpc(localDaemon.callPaneSeen);
+    hostA.syncRemoteHostMappings({
+      currentServerId: "srv_local",
+      machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+      backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+      agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-1", "hc:homelab/t3"]]),
+    });
+
+    const ref = { kind: "id" as const, value: "sess-a" };
+    // Host A saw `working`, then user switched to Host B's chat and Host A's statePoll later stopped.
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "working",
+      completionSeq: 1,
+    });
+
+    const hostB = createParticipant();
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-1",
+      localTerminalId: "hc:t3",
+      viewerId: "v-1",
+      settled: false,
+    });
+    await Promise.resolve();
+
+    // Remote turn finishes while user is actively viewing -> Host B emits settled: true.
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-1",
+      localTerminalId: "hc:t3",
+      viewerId: "v-1",
+      settled: true,
+    });
+    await Promise.resolve();
+
+    // User leaves remote chat and returns to Host A's overview (first observation since `working`).
+    hostB.releaseView("remote-chat-1", "v-1");
+    await Promise.resolve();
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "idle",
+      completionSeq: 2,
+    });
+    expect(localDaemon.finishedUnseen.isUnseen("hc:homelab/t3", ref)).toBe(false);
+
+    // Now test leaving while STILL running (settled: false): green dot MUST fire when turn finishes later.
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "working",
+      completionSeq: 2,
+    });
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-1",
+      localTerminalId: "hc:t3",
+      viewerId: "v-2",
+      settled: false,
+    });
+    await Promise.resolve();
+    hostB.releaseView("remote-chat-1", "v-2");
+    await Promise.resolve();
+
+    localDaemon.finishedUnseen.observePane({
+      terminalId: "hc:homelab/t3",
+      sessionRef: ref,
+      status: "idle",
+      completionSeq: 3,
+    });
+    expect(localDaemon.finishedUnseen.isUnseen("hc:homelab/t3", ref)).toBe(true);
+  });
+
+  it("resolves immediately via recordOpenedRemoteChat before localTerminalId is known and sends no duplicate RPC on update", () => {
+    const localRpc = vi.fn(async () => ({ cleared: true }));
+    const hostA = createParticipant();
+    hostA.registerRpc(localRpc);
+    hostA.setLocalHostId("srv_local");
+    hostA.recordOpenedRemoteChat("srv_homelab", "newly-bound-99", "hc:homelab/t3");
+
+    const hostB = createParticipant();
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "newly-bound-99",
+      localTerminalId: null,
+      viewerId: "v-bind",
+      settled: false,
+    });
+    expect(localRpc).toHaveBeenCalledTimes(1);
+    expect(localRpc).toHaveBeenLastCalledWith({
+      terminalId: "hc:homelab/t3",
+      viewing: true,
+      viewerId: "xh-v-bind",
+      seq: 1,
+    });
+
+    // Later metadata/persistence arrives with localTerminalId: already leased -> no duplicate RPC.
+    hostB.publishView("update", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "newly-bound-99",
+      localTerminalId: "hc:t3",
+      viewerId: "v-bind",
+      settled: false,
+    });
+    expect(localRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses label fallback before overview loads and reconciles cleanly when overview maps a different machine name", () => {
+    const localRpc = vi.fn(async (_input: CrossHostPaneSeenInput) => ({ cleared: true }));
+    const hostA = createParticipant();
+    hostA.registerRpc(localRpc);
+    hostA.setLocalHostId("srv_local");
+
+    const hostB = createParticipant();
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "Homelab",
+      agentId: "remote-chat-1",
+      localTerminalId: "hc:t3",
+      viewerId: "v-fallback",
+      settled: false,
+    });
+    expect(localRpc).toHaveBeenCalledTimes(1);
+    expect(localRpc).toHaveBeenLastCalledWith({
+      terminalId: "hc:Homelab/t3",
+      viewing: true,
+      viewerId: "xh-v-fallback",
+      seq: 1,
+    });
+
+    // Overview loads on Host A and reveals the backend actually names this host by serverId `srv_homelab`.
+    hostA.syncRemoteHostMappings({
+      currentServerId: "srv_local",
+      machinesByServerId: new Map([["srv_homelab", new Set(["srv_homelab"])]]),
+      backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["srv_homelab", new Set(["herdr-core"])]]),
+      agentToRemoteTerminalId: new Map(),
+    });
+    expect(localRpc).toHaveBeenCalledTimes(3);
+    expect(localRpc.mock.calls[1]![0]).toEqual({
+      terminalId: "hc:Homelab/t3",
+      viewing: false,
+      viewerId: "xh-v-fallback",
+      seq: 2,
+    });
+    expect(localRpc.mock.calls[2]![0]).toEqual({
+      terminalId: "hc:srv_homelab/t3",
+      viewing: true,
+      viewerId: "xh-v-fallback",
+      seq: 3,
+    });
+  });
+
+  it("refuses to lease a remote pane whose reconciled owner on Host A is a different chat, and releases on peer dispose", () => {
+    const localRpc = vi.fn(async () => ({ cleared: true }));
+    const hostA = createParticipant();
+    hostA.registerRpc(localRpc);
+    hostA.syncRemoteHostMappings({
+      currentServerId: "srv_local",
+      machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+      backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+      agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-new", "hc:homelab/t3"]]),
+      remoteTerminalToOwnerAgentId: new Map([["hc:homelab/t3", "remote-chat-new"]]),
+    });
+
+    const hostB = createParticipant();
+    // Viewing an older frozen chat for the same pane must NOT lease `hc:homelab/t3`.
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-old",
+      localTerminalId: "hc:t3",
+      viewerId: "v-old",
+      settled: true,
+    });
+    expect(localRpc).not.toHaveBeenCalled();
+
+    // Viewing the actual owner chat DOES lease it, and disposing Host B releases it cleanly.
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-new",
+      localTerminalId: "hc:t3",
+      viewerId: "v-new",
+      settled: false,
+    });
+    expect(localRpc).toHaveBeenCalledTimes(1);
+    expect(localRpc).toHaveBeenLastCalledWith({
+      terminalId: "hc:homelab/t3",
+      viewing: true,
+      viewerId: "xh-v-new",
+      seq: 1,
+    });
+
+    hostB.dispose();
+    expect(localRpc).toHaveBeenCalledTimes(2);
+    expect(localRpc).toHaveBeenLastCalledWith({
+      terminalId: "hc:homelab/t3",
+      viewing: false,
+      viewerId: "xh-v-new",
+      seq: 2,
+    });
+  });
+
+  it("reference-counts nested viewers in viewedTerminalIds and cleans up on idempotent release", () => {
+    const r1 = markTerminalViewed("hc:homelab/t3");
+    const r2 = markTerminalViewed("hc:homelab/t3");
+    expect(viewedTerminalIds().has("hc:homelab/t3")).toBe(true);
+
+    r1();
+    r1(); // idempotent
+    expect(viewedTerminalIds().has("hc:homelab/t3")).toBe(true);
+
+    r2();
+    expect(viewedTerminalIds().has("hc:homelab/t3")).toBe(false);
+  });
+});

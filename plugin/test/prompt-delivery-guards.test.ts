@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createCompositeBackend } from "../server/backend/composite.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
@@ -11,9 +13,44 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import type { HarnessAdapter, PromptDelivery, PromptDeliveryContext } from "../server/harness/types.js";
+import { createHerdrCoreClient } from "../server/herdr-core/client.js";
+import { createRexClient } from "../server/rex/client.js";
 import { MuxHarnessSession } from "../server/session.js";
+import { createTmuxClient } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+
+const TMUX_CAPABILITIES: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: true,
+  ansiScreenRead: true,
+};
+
+const REX_CAPABILITIES: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: false,
+  ansiScreenRead: true,
+};
+
+const HC_CAPABILITIES: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: true,
+  ansiScreenRead: false,
+};
+
+const tmuxCaps = (): BackendCapabilities => TMUX_CAPABILITIES;
+
+function capabilitiesForPane(paneId?: string): BackendCapabilities {
+  if (paneId?.startsWith("hc:")) return HC_CAPABILITIES;
+  if (paneId?.startsWith("rex:")) return REX_CAPABILITIES;
+  return TMUX_CAPABILITIES;
+}
 
 const TINY_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X7cAAAAASUVORK5CYII=";
@@ -536,6 +573,7 @@ describe("pre-send draft / mode / completion-menu check (a) across backends and 
     const session = new MuxHarnessSession("sess-img-mixed", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
+      capabilities: tmuxCaps,
       imagePasteSettleMs: 0,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method, params) => {
@@ -640,15 +678,16 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
       if (bangRes.type === "rejected") expect(bangRes.message).toContain('starts with "!"');
       expect(bangCalls).toEqual(["pane.read"]);
 
-      // /command -> allowed, falls through to agent.prompt (tmux still runs live occupant check first)
-      const isTmux = paneId.startsWith("tmux:");
+      // /command -> allowed, falls through to agent.prompt (ANSI-capable backends still run live occupant check first)
+      const hasSplitCaps = capabilitiesForPane(paneId).ansiScreenRead;
       const cmdCalls: string[] = [];
       const cmdRes = await claudeAdapter.submitPrompt(target, "/compact", {
         signal: new AbortController().signal,
+        capabilities: capabilitiesForPane,
         request: mockBackendRequest(async (method) => {
           cmdCalls.push(method);
-          if (isTmux) {
-            const occupant = occupantReply(method);
+          if (hasSplitCaps) {
+            const occupant = occupantReply(method, { agent: { pane_id: paneId, terminal_id: paneId } });
             if (occupant !== undefined) return occupant;
           }
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
@@ -673,15 +712,16 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
       });
       expect(cmdRes).toEqual({ type: "accepted" });
       expect(cmdCalls).toEqual(
-        isTmux ? ["pane.read", "agent.get", "agent.prompt"] : ["pane.read", "agent.prompt"],
+        hasSplitCaps ? ["pane.read", "agent.get", "agent.prompt"] : ["pane.read", "agent.prompt"],
       );
 
       // Email -> allowed
       const emailRes = await claudeAdapter.submitPrompt(target, "contact dev@example.com", {
         signal: new AbortController().signal,
+        capabilities: capabilitiesForPane,
         request: mockBackendRequest(async (method) => {
-          if (isTmux) {
-            const occupant = occupantReply(method);
+          if (hasSplitCaps) {
+            const occupant = occupantReply(method, { agent: { pane_id: paneId, terminal_id: paneId } });
             if (occupant !== undefined) return occupant;
           }
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: unrecognisedScreen } };
@@ -740,6 +780,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method, params) => {
         calls.push({ method, params });
@@ -787,6 +828,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method, params) => {
         const occupant = occupantReply(method);
@@ -846,6 +888,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     const popupCalls: string[] = [];
     const popupResult = await claudeAdapter.submitPrompt(makeTarget(), "open picker", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         popupCalls.push(method);
@@ -873,6 +916,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     const bashCalls: string[] = [];
     const bashResult = await claudeAdapter.submitPrompt(makeTarget(), "run shell", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         bashCalls.push(method);
@@ -912,6 +956,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), "/cost", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -934,6 +979,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
   it("returns written_not_submitted (never rejected) if follow-up send_text fails after images were pasted (Point 4) or if leftover draft precedes text (Point 2)", async () => {
     const errRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       hasPastedAttachments: true,
       expectedAttachmentPaths: ["/tmp/img.png"],
@@ -955,6 +1001,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     let readCount = 0;
     const leftoverRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       hasPastedAttachments: true,
       expectedAttachmentPaths: ["/tmp/img.png"],
@@ -1014,6 +1061,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     let readCount1 = 0;
     const okRes = await claudeAdapter.submitPrompt(makeTarget(), "hello world", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method);
@@ -1036,6 +1084,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     let readCount2 = 0;
     const mismatchRes = await claudeAdapter.submitPrompt(makeTarget(), "hello world", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method);
@@ -1063,6 +1112,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run tests", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -1110,6 +1160,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
       const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
         signal: new AbortController().signal,
+        capabilities: tmuxCaps,
         promptSettleMs: 0,
         request: mockBackendRequest(async (method) => {
           const occupant = occupantReply(method);
@@ -1139,6 +1190,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method);
@@ -1167,6 +1219,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
   it("returns rejected when pane.send_text throws a definite pre-write BackendError", async () => {
     const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method);
@@ -1368,6 +1421,7 @@ describe("regression tests for review P1/P2 fixes", () => {
     const session = new MuxHarnessSession("sess-tmux-img-unk", bindingOf(agent, adapter), {
       adapter,
       listAgents: async () => [agent],
+      capabilities: tmuxCaps,
       imagePasteSettleMs: 0,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method, params) => {
@@ -1463,6 +1517,7 @@ describe("regression tests for review P1/P2 fixes", () => {
       const calls: string[] = [];
       const res = await claudeAdapter.submitPrompt(makeTarget(), "follow up", {
         signal: new AbortController().signal,
+        capabilities: tmuxCaps,
         hasPastedAttachments: true,
         promptSettleMs: 0,
         request: mockBackendRequest(async (method) => {
@@ -1507,6 +1562,7 @@ describe("regression tests for review P1/P2 fixes", () => {
     const okRes = await claudeAdapter.submitPrompt(target, "focus on unit tests", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       request: mockBackendRequest(async (method, params) => {
         calls.push({ method, params });
         const occupant = occupantReply(method, { agent: { agent_status: "working" } });
@@ -1587,6 +1643,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
     const calls: string[] = [];
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -1629,6 +1686,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
     const calls: string[] = [];
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -1660,6 +1718,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
       const calls: string[] = [];
       const result = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
         signal: new AbortController().signal,
+        capabilities: tmuxCaps,
         promptSettleMs: 0,
         hasPastedAttachments: true,
         expectedAttachmentPaths: ["/tmp/img.png"],
@@ -1682,6 +1741,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
     const calls: string[] = [];
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
       signal: ctrl.signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -1703,6 +1763,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
     const calls: string[] = [];
     const result = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), "Fix the build", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -1756,6 +1817,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
         const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
           ...(mode.delivery ? { delivery: mode.delivery } : {}),
           signal: new AbortController().signal,
+          capabilities: tmuxCaps,
           promptSettleMs: 0,
           request: mockBackendRequest(async (method) => {
             calls.push(method);
@@ -1780,6 +1842,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
         const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
           ...(mode.delivery ? { delivery: mode.delivery } : {}),
           signal: new AbortController().signal,
+          capabilities: tmuxCaps,
           promptSettleMs: 0,
           request: mockBackendRequest(async (method, params) => {
             calls.push({ method, params });
@@ -1817,6 +1880,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
         const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
           ...(mode.delivery ? { delivery: mode.delivery } : {}),
           signal: new AbortController().signal,
+          capabilities: tmuxCaps,
           promptSettleMs: 0,
           request: mockBackendRequest(async (method) => {
             calls.push(method);
@@ -1863,6 +1927,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
           const result = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
             ...(mode.delivery ? { delivery: mode.delivery } : {}),
             signal: new AbortController().signal,
+            capabilities: tmuxCaps,
             promptSettleMs: 0,
             hasPastedAttachments: true,
             expectedAttachmentPaths: ["/tmp/img.png"],
@@ -1891,6 +1956,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
           const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
             ...(mode.delivery ? { delivery: mode.delivery } : {}),
             signal: ctrl.signal,
+            capabilities: tmuxCaps,
             promptSettleMs: 0,
             hasPastedAttachments,
             request: mockBackendRequest(async (method) => {
@@ -1927,6 +1993,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
     const rejected = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), "focus on lint", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       request: mockBackendRequest(async (method) => {
         rejectCalls.push(method);
         const occupant = occupantReply(method, { agent: { agent: "claude", agent_status: "working" } });
@@ -1942,6 +2009,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
     const accepted = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), "focus on lint", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       request: mockBackendRequest(async (method) => {
         okCalls.push(method);
         const occupant = occupantReply(method, { agent: { agent: "codex", agent_status: "working" } });
@@ -1976,6 +2044,7 @@ describe("tmux fallback path (steer & unrecognised box): live occupant check bef
     const result = await claudeAdapter.submitPrompt(makeTarget({ paneId: "hc:t1", terminalId: "hc:t1" }), "focus on tests", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: () => HC_CAPABILITIES,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
         if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: CLAUDE_EMPTY_SCREEN } };
@@ -2021,6 +2090,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const calls: string[] = [];
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -2044,6 +2114,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const calls: string[] = [];
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
       signal: ctrl.signal,
+      capabilities: tmuxCaps,
       // Far longer than the test timeout: only the abort can end the settle delay.
       promptSettleMs: 60_000,
       request: mockBackendRequest(async (method) => {
@@ -2072,6 +2143,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const calls: string[] = [];
     const result = await claudeAdapter.submitPrompt(makeTarget(), "Run the tests", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -2104,6 +2176,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const steerRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       hasPastedAttachments: true,
       expectedAttachmentPaths: ["/tmp/img.png"],
       request: mockBackendRequest(async (method, params) => {
@@ -2128,6 +2201,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const unknownCalls: string[] = [];
     const unknownRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       hasPastedAttachments: true,
       expectedAttachmentPaths: ["/tmp/img.png"],
@@ -2150,6 +2224,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const uncertainRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       hasPastedAttachments: true,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method, { agent: { agent_status: "working" } });
@@ -2163,6 +2238,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const plainRes = await claudeAdapter.submitPrompt(makeTarget(), "focus on tests", {
       delivery: "steer",
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method, { agent: { agent_status: "working" } });
         if (occupant !== undefined) return occupant;
@@ -2197,6 +2273,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       const guardedCalls: Array<Record<string, unknown> | undefined> = [];
       const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
         signal: new AbortController().signal,
+        capabilities: tmuxCaps,
         promptSettleMs: 0,
         request: mockBackendRequest(async (method, params) => {
           const occupant = occupantReply(method);
@@ -2229,6 +2306,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     expect(brokenBox).not.toBe(wrappedBox);
     const mismatch = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         const occupant = occupantReply(method);
@@ -2263,6 +2341,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
         signal: new AbortController().signal,
+        capabilities: tmuxCaps,
         promptSettleMs: 0,
         request: mockBackendRequest(async (method, params) => {
           calls.push({ method, params });
@@ -2316,6 +2395,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
 
     const result = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), promptText, {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method) => {
         calls.push(method);
@@ -2349,6 +2429,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       request: mockBackendRequest(async (method, params) => {
         const occupant = occupantReply(method);
@@ -2447,6 +2528,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     let readCount = 0;
     const screenChangedRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       hasPastedAttachments: true,
       expectedAttachmentPaths: ["/tmp/img.png"],
@@ -2479,6 +2561,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     let readCount2 = 0;
     const uncertainRes = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
       signal: new AbortController().signal,
+      capabilities: tmuxCaps,
       promptSettleMs: 0,
       hasPastedAttachments: true,
       expectedAttachmentPaths: ["/tmp/img.png"],
@@ -2543,6 +2626,321 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
         { target: paneId, text: "run checks", expected_pid: 8888 },
         { target: paneId, text: "describe image", expected_pid: 8888 },
       ]);
+    }
+  });
+});
+
+describe("capabilities-driven post-paste verification across tmux, Rex, and herdr-core (#154)", () => {
+  it("runs split paste -> verify -> guarded Enter on tmux and Rex using real backend capabilities, and keeps herdr-core on agent.prompt", async () => {
+    const hcClient = createHerdrCoreClient({ socketPath: "/tmp/unused-hc.sock", home: "/tmp", env: {} });
+    const rexClient = createRexClient({ execRex: async () => ({ stdout: "", stderr: "" }) });
+    const tmuxClient = createTmuxClient({ execTmux: async () => ({ stdout: "", stderr: "" }) });
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: hcClient,
+      rex: rexClient,
+      tmux: tmuxClient,
+    });
+
+    expect(composite.capabilities("tmux:%1").ansiScreenRead).toBe(true);
+    expect(composite.capabilities("rex:block:b1").ansiScreenRead).toBe(true);
+    expect(composite.capabilities("hc:t1").ansiScreenRead).toBe(false);
+
+    const promptText = "Verify capabilities-driven prompt delivery";
+    const postScreen = claudeScreenWith(`❯ ${promptText}`);
+
+    // Both tmux and Rex have ansiScreenRead: true -> run full split paste -> verify -> guarded Enter with expected_pid.
+    for (const paneId of ["tmux:%1", "rex:block:b1"] as const) {
+      let readCount = 0;
+      const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const result = await claudeAdapter.submitPrompt(
+        makeTarget({ paneId, terminalId: paneId, pid: 5555 }),
+        promptText,
+        {
+          signal: new AbortController().signal,
+          capabilities: (id) => composite.capabilities(id),
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method, params) => {
+            calls.push({ method, params });
+            const occupant = occupantReply(method, {
+              pid: 5555,
+              agent: { pane_id: paneId, terminal_id: paneId, agent: "claude" },
+            });
+            if (occupant !== undefined) return occupant;
+            if (method === "pane.read") {
+              readCount += 1;
+              return {
+                type: "pane_read",
+                read: { pane_id: paneId, text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+              };
+            }
+            if (method === "pane.send_text") return { type: "ok" };
+            if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+            throw new Error(`unexpected ${paneId} call: ${method}`);
+          }),
+        },
+      );
+
+      expect(result).toEqual({ type: "accepted" });
+      expect(calls).toEqual([
+        { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: false } },
+        { method: "agent.get", params: { target: paneId } },
+        { method: "pane.process_info", params: { pane_id: paneId } },
+        { method: "pane.send_text", params: { pane_id: paneId, text: promptText, bracketed: false } },
+        { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: true } },
+        {
+          method: "pane.guarded_send_keys",
+          params: {
+            pane_id: paneId,
+            keys: ["enter"],
+            expected_screen_hash: hashGuardedScreen(postScreen),
+            expected_pid: 5555,
+            screen: { source: "visible", strip_ansi: true },
+            mark_prompt_submitted: true,
+          },
+        },
+      ]);
+    }
+
+    // Rex withholds Enter (`written_not_submitted`) when post-paste screen opens a completion popup.
+    {
+      let readCount = 0;
+      const calls: string[] = [];
+      const result = await claudeAdapter.submitPrompt(
+        makeTarget({ paneId: "rex:block:b1", terminalId: "rex:block:b1", pid: 5555 }),
+        "open picker",
+        {
+          signal: new AbortController().signal,
+          capabilities: (id) => composite.capabilities(id),
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method) => {
+            calls.push(method);
+            const occupant = occupantReply(method, {
+              pid: 5555,
+              agent: { pane_id: "rex:block:b1", terminal_id: "rex:block:b1", agent: "claude" },
+            });
+            if (occupant !== undefined) return occupant;
+            if (method === "pane.read") {
+              readCount += 1;
+              return {
+                type: "pane_read",
+                read: { pane_id: "rex:block:b1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : CLAUDE_COMPLETION_SCREEN },
+              };
+            }
+            if (method === "pane.send_text") return { type: "ok" };
+            throw new Error(`Enter must not be sent on Rex popup: ${method}`);
+          }),
+        },
+      );
+      expect(result).toEqual({
+        type: "written_not_submitted",
+        message:
+          "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
+      });
+      expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+    }
+
+    // herdr-core declares ansiScreenRead: false -> skips split verify and uses agent.prompt with expected_pid.
+    {
+      const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const result = await claudeAdapter.submitPrompt(
+        makeTarget({ paneId: "hc:t1", terminalId: "hc:t1", pid: 5555 }),
+        promptText,
+        {
+          signal: new AbortController().signal,
+          capabilities: (id) => composite.capabilities(id),
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method, params) => {
+            calls.push({ method, params });
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: CLAUDE_EMPTY_SCREEN } };
+            if (method === "agent.prompt") {
+              return {
+                type: "agent_prompted",
+                agent: makeAgent({
+                  pane_id: "hc:t1",
+                  terminal_id: "hc:t1",
+                  agent: "claude",
+                  agent_session: {
+                    source: "herdr:claude",
+                    agent: "claude",
+                    kind: "id",
+                    value: "12345678-1234-1234-1234-1234567890ab",
+                  },
+                }),
+              };
+            }
+            throw new Error(`unexpected hc call: ${method}`);
+          }),
+        },
+      );
+
+      expect(result).toEqual({ type: "accepted" });
+      expect(calls).toEqual([
+        { method: "pane.read", params: { pane_id: "hc:t1", source: "visible", strip_ansi: false } },
+        { method: "agent.prompt", params: { target: "hc:t1", text: promptText, expected_pid: 5555 } },
+      ]);
+    }
+  });
+
+  it("drives split verification strictly from capabilities rather than paneId prefixes", async () => {
+    const promptText = "Capability check";
+    const postScreen = claudeScreenWith(`❯ ${promptText}`);
+
+    // A tmux: pane whose capabilities disable ansiScreenRead skips split verify and uses agent.prompt.
+    const tmuxDisabledCalls: string[] = [];
+    const tmuxDisabled = await claudeAdapter.submitPrompt(
+      makeTarget({ paneId: "tmux:%9", terminalId: "tmux:%9", pid: 7001 }),
+      promptText,
+      {
+        signal: new AbortController().signal,
+        capabilities: () => ({ ...TMUX_CAPABILITIES, ansiScreenRead: false }),
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          tmuxDisabledCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%9", text: CLAUDE_EMPTY_SCREEN } };
+          if (method === "agent.prompt") {
+            return {
+              type: "agent_prompted",
+              agent: makeAgent({
+                pane_id: "tmux:%9",
+                terminal_id: "tmux:%9",
+                agent: "claude",
+                agent_session: {
+                  source: "herdr:claude",
+                  agent: "claude",
+                  kind: "id",
+                  value: "12345678-1234-1234-1234-1234567890ab",
+                },
+              }),
+            };
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      },
+    );
+    expect(tmuxDisabled).toEqual({ type: "accepted" });
+    expect(tmuxDisabledCalls).toEqual(["pane.read", "agent.prompt"]);
+
+    // An hc: pane whose capabilities declare ansiScreenRead: true DOES run split paste -> verify -> guarded Enter.
+    let readCount = 0;
+    const hcEnabledCalls: string[] = [];
+    const hcEnabled = await claudeAdapter.submitPrompt(
+      makeTarget({ paneId: "hc:custom", terminalId: "hc:custom", pid: 7002 }),
+      promptText,
+      {
+        signal: new AbortController().signal,
+        capabilities: () => ({ ...HC_CAPABILITIES, ansiScreenRead: true }),
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          hcEnabledCalls.push(method);
+          const occupant = occupantReply(method, {
+            pid: 7002,
+            agent: { pane_id: "hc:custom", terminal_id: "hc:custom", agent: "claude" },
+          });
+          if (occupant !== undefined) return occupant;
+          if (method === "pane.read") {
+            readCount += 1;
+            return {
+              type: "pane_read",
+              read: { pane_id: "hc:custom", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+            };
+          }
+          if (method === "pane.send_text") return { type: "ok" };
+          if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      },
+    );
+    expect(hcEnabled).toEqual({ type: "accepted" });
+    expect(hcEnabledCalls).toEqual([
+      "pane.read",
+      "agent.get",
+      "pane.process_info",
+      "pane.send_text",
+      "pane.read",
+      "pane.guarded_send_keys",
+    ]);
+  });
+
+  it("forwards SessionDeps.capabilities into submitPrompt so Rex panes get split verify in MuxHarnessSession", async () => {
+    const transcript = new FakeTranscript();
+    const agent = makeAgent({
+      pane_id: "rex:block:b42",
+      terminal_id: "rex:block:b42",
+      workspace_id: "rex:session:s1",
+      tab_id: "rex:window:w1",
+      agent: "claude",
+      agent_session: {
+        source: "rex:claude",
+        agent: "claude",
+        kind: "id",
+        value: "12345678-1234-1234-1234-1234567890ab",
+      },
+    });
+    const promptText = "Check rex session wiring";
+    let screen = CLAUDE_EMPTY_SCREEN;
+    const calls: string[] = [];
+    const adapter: HarnessAdapter = {
+      ...makeFakeAdapter(transcript),
+      id: "claude",
+      label: "Claude Code",
+      nativeKinds: ["claude"],
+      checkPromptInput: claudeAdapter.checkPromptInput,
+      submitPrompt: claudeAdapter.submitPrompt,
+    };
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-rex-split", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      capabilities: () => REX_CAPABILITIES,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        calls.push(method);
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "rex:block:b42",
+              foreground_process_group_id: 77,
+              tty: "/dev/pts/4",
+              foreground_processes: [{ pid: 77, name: "fake" }],
+            },
+          };
+        }
+        if (method === "agent.get") return { type: "agent_info", agent };
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "rex:block:b42", text: screen } };
+        if (method === "pane.send_text") {
+          screen = claudeScreenWith(`❯ ${String(params?.text ?? "")}`);
+          return { type: "ok" };
+        }
+        if (method === "pane.guarded_send_keys") {
+          expect(params?.expected_pid).toBe(77);
+          expect(params?.mark_prompt_submitted).toBe(true);
+          return { type: "ok", mode: "best-effort" };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (e) => events.push(e),
+    });
+
+    try {
+      await session.open(BASE_CONFIG, "skip");
+      calls.length = 0;
+      await session.prompt({
+        clientMessageId: "rex-split-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: promptText }] },
+      });
+
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "rex-split-1"),
+      ).toMatchObject({ result: { type: "turn" } });
+      expect(calls).toContain("pane.send_text");
+      expect(calls).toContain("pane.guarded_send_keys");
+      expect(calls).not.toContain("agent.prompt");
+    } finally {
+      session.close();
     }
   });
 });
