@@ -7,7 +7,10 @@ import { muxQuotaRefreshRpc } from "../shared/rpc.js";
 // The screens pull in react-native, which can't load under Node; only the contribution ids matter here.
 vi.mock("../client/overview", () => ({ MuxOverviewScreen: () => null }));
 vi.mock("../client/settings", () => ({ MuxSettings: () => null }));
-vi.mock("../client/sidebar", () => ({ MuxSidebarItem: () => null }));
+vi.mock("../client/sidebar", () => ({
+  MuxSidebarItem: () => null,
+  MuxWorkspaceRowBadge: () => null,
+}));
 vi.mock("../client/chat-viewer", () => ({ MuxChatViewer: () => null }));
 vi.mock("../client/pending-steers-pill", () => ({ MuxPendingSteersPill: () => null }));
 vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
@@ -23,23 +26,57 @@ vi.mock("../client/home", () => ({
 const PASEO_ID = /^[a-z][a-z0-9-]*$/;
 
 describe("client contributions", () => {
-  it("uses only ids and timeline renderer kinds that Paseo's loader accepts, and wires the quota refresh command", async () => {
+  it("uses only ids and timeline renderer kinds that Paseo's loader accepts, and wires actions, keybindings, badges, notifications, and quota refresh", async () => {
     const ids: string[] = [];
+    const callOrder: string[] = [];
+    const actions: Array<{ id?: string; title?: string; context?: string; run?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
+    const keybindings: Array<{ action?: string; combo?: string; id?: string; when?: { scope?: string } }> = [];
     const pillItems: Array<{ id?: string; title?: string; Component?: unknown }> = [];
-    const commands: Array<{ id?: string; onSelect?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
+    const workspaceBadges: Array<{ id?: string; title?: string; icon?: string; Component?: unknown }> = [];
+    const notificationHandlers: unknown[] = [];
+    const commands: Array<{ id?: string; action?: string; keywords?: readonly string[]; onSelect?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
     const slashCommands: Array<{ name?: string; context?: string; onSubmit?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown>; args: string }) => Promise<void> | void }> = [];
     const client = new Proxy({}, {
-      get: (_target, method: string) => (contribution: { id?: string; kind?: string; name?: string; title?: string; context?: string; Component?: unknown; onSelect?: (ctx: never) => Promise<void> | void; onSubmit?: (ctx: never) => Promise<void> | void }) => {
-        ids.push(
-          method === "addTimelineRenderer"
-            ? contribution.kind ?? ""
-            : method === "addSlashCommand"
-              ? contribution.name ?? ""
-              : contribution.id ?? "",
-        );
-        if (method === "addCommandCenterItem") commands.push(contribution as (typeof commands)[number]);
-        if (method === "addSlashCommand") slashCommands.push(contribution as (typeof slashCommands)[number]);
-        if (method === "addComposerPillItem") pillItems.push(contribution);
+      get: (_target, method: string) => (contribution: unknown) => {
+        callOrder.push(method);
+        if (method === "onNotificationOpen") {
+          notificationHandlers.push(contribution);
+          return () => {};
+        }
+        const entry = contribution as {
+          id?: string;
+          kind?: string;
+          name?: string;
+          action?: string;
+          title?: string;
+          icon?: string;
+          context?: string;
+          combo?: string;
+          when?: { scope?: string };
+          Component?: unknown;
+          run?: (ctx: never) => Promise<void> | void;
+          onSelect?: (ctx: never) => Promise<void> | void;
+          onSubmit?: (ctx: never) => Promise<void> | void;
+        };
+        if (method === "addKeybinding") {
+          ids.push(entry.id ?? entry.action ?? "");
+          keybindings.push(entry);
+          return () => {};
+        }
+        if (method !== "workspaceLayout" && method !== "rpc") {
+          ids.push(
+            method === "addTimelineRenderer"
+              ? entry.kind ?? ""
+              : method === "addSlashCommand"
+                ? entry.name ?? ""
+                : entry.id ?? "",
+          );
+        }
+        if (method === "addAction") actions.push(entry as (typeof actions)[number]);
+        if (method === "addCommandCenterItem") commands.push(entry as (typeof commands)[number]);
+        if (method === "addSlashCommand") slashCommands.push(entry as (typeof slashCommands)[number]);
+        if (method === "addComposerPillItem") pillItems.push(entry);
+        if (method === "addWorkspaceRowBadgeItem") workspaceBadges.push(entry);
         return () => {};
       },
     });
@@ -49,6 +86,41 @@ describe("client contributions", () => {
     const cleanup = contribute(client as never);
     expect(ids.length).toBeGreaterThan(0);
     expect(ids.filter((id) => !PASEO_ID.test(id))).toEqual([]);
+
+    // Actions must be registered before keybindings and action-backed Command Center items.
+    const lastActionIdx = callOrder.lastIndexOf("addAction");
+    const firstKeybindingIdx = callOrder.indexOf("addKeybinding");
+    const firstCommandIdx = callOrder.indexOf("addCommandCenterItem");
+    expect(lastActionIdx).toBeGreaterThanOrEqual(0);
+    expect(firstKeybindingIdx).toBeGreaterThan(lastActionIdx);
+    expect(firstCommandIdx).toBeGreaterThan(lastActionIdx);
+
+    expect(actions.map((a) => a.id)).toEqual([
+      "open-mux",
+      "jump-next-blocked",
+      "refresh-overview",
+      "refresh-quota",
+    ]);
+    expect(keybindings).toEqual([
+      { action: "open-mux", combo: "Mod+Shift+M" },
+      { action: "jump-next-blocked", combo: "Mod+Shift+J" },
+      { action: "refresh-overview", combo: "R", when: { scope: "mux-overview" } },
+      { action: "refresh-quota", combo: "Mod+Shift+U" },
+    ]);
+    expect(commands.filter((c) => c.action).map((c) => ({ id: c.id, action: c.action }))).toEqual([
+      { id: "open-mux", action: "open-mux" },
+      { id: "mux-next-blocked", action: "jump-next-blocked" },
+      { id: "mux-refresh", action: "refresh-overview" },
+      { id: "mux-refresh-agy-quota", action: "refresh-quota" },
+    ]);
+    expect(commands.find((c) => c.id === "mux-settings")).toBeDefined();
+
+    expect(workspaceBadges).toEqual([
+      { id: "mux-attention", title: "Mux agents", icon: "SquareTerminal", Component: expect.any(Function) },
+    ]);
+    expect(notificationHandlers).toHaveLength(1);
+    expect(typeof notificationHandlers[0]).toBe("function");
+
     expect(pillItems).toEqual([
       { id: "mux-home", title: "Mux", Component: expect.any(Function) },
       { id: "mux-model", title: "Model", Component: expect.any(Function) },
@@ -57,10 +129,10 @@ describe("client contributions", () => {
       { id: "mux-pending-steers", title: "Queued", Component: expect.any(Function) },
     ]);
 
-    const quotaCommand = commands.find((cmd) => cmd.id === "mux-refresh-agy-quota");
-    expect(quotaCommand).toBeDefined();
+    const quotaAction = actions.find((a) => a.id === "refresh-quota");
+    expect(quotaAction).toBeDefined();
     const rpc = vi.fn(async () => ({}));
-    await quotaCommand!.onSelect!({ rpc });
+    await quotaAction!.run!({ rpc });
     expect(rpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
 
     const slashQuota = slashCommands.find((cmd) => cmd.name === "refresh-quota");
@@ -71,13 +143,26 @@ describe("client contributions", () => {
     cleanup();
   });
 
-  it("skips addComposerPillItem, addSlashCommand, and workspaceLayout cleanly on older Paseo hosts", async () => {
+  it("degrades cleanly on older Paseo 0.19.x hosts without newer contribution APIs", async () => {
     const methods: string[] = [];
+    const commands: Array<{ id?: string; onSelect?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
+    const omitted = new Set([
+      "addComposerPillItem",
+      "addSlashCommand",
+      "workspaceLayout",
+      "addAction",
+      "addKeybinding",
+      "addWorkspaceRowBadgeItem",
+      "onNotificationOpen",
+    ]);
     const client = new Proxy({}, {
       get: (_target, method: string) => {
-        if (method === "addComposerPillItem" || method === "addSlashCommand" || method === "workspaceLayout") return undefined;
-        return () => {
+        if (omitted.has(method)) return undefined;
+        return (contribution: unknown) => {
           methods.push(method);
+          if (method === "addCommandCenterItem") {
+            commands.push(contribution as (typeof commands)[number]);
+          }
           return () => {};
         };
       },
@@ -85,9 +170,14 @@ describe("client contributions", () => {
     const entry = "../index.client.js";
     const { default: contribute } = await import(entry) as { default: (client: never) => () => void };
     const cleanup = contribute(client as never);
-    expect(methods).not.toContain("addComposerPillItem");
-    expect(methods).not.toContain("addSlashCommand");
-    expect(methods).not.toContain("workspaceLayout");
+    for (const absent of omitted) {
+      expect(methods).not.toContain(absent);
+    }
+    const quotaCommand = commands.find((cmd) => cmd.id === "mux-refresh-agy-quota");
+    expect(quotaCommand?.onSelect).toBeTypeOf("function");
+    const rpc = vi.fn(async () => ({}));
+    await quotaCommand!.onSelect!({ rpc });
+    expect(rpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
     expect(() => cleanup()).not.toThrow();
   });
 

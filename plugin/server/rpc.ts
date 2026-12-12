@@ -4,6 +4,7 @@ import type { HarnessHostContext } from "./harness/types.js";
 import { createResolver } from "./harness/resolve.js";
 import { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import { FinishedUnseenStore } from "./finished-unseen.js";
+import { createMuxNotifier } from "./notifications.js";
 import { PendingSteerStore } from "./pending-steers.js";
 import { muxPendingSteersRpc, muxPendingSteersSub, type PendingSteersSnapshot } from "../shared/pending-steers.js";
 import { createAttachCommands } from "./rpc-attach.js";
@@ -43,6 +44,10 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const transcripts = deps.transcripts ?? new TranscriptSummaryCache();
   const stamper = new StateStamper();
   const finishedUnseen = deps.finishedUnseen ?? new FinishedUnseenStore({ now });
+  const notifier = createMuxNotifier({
+    send: deps.notifications?.send?.bind(deps.notifications),
+    isViewing: (terminalId, paseoAgentId) => finishedUnseen.isViewing(terminalId, paseoAgentId),
+  });
   const pendingSteers = deps.pendingSteers ?? new PendingSteerStore();
   const activeSteerSubscriptions = new Set<() => void>();
   const agentIdToTerminalId = new Map<string, string>();
@@ -62,12 +67,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     enabledMap,
     stamper,
     finishedUnseen,
+    notifier,
     pendingSteers,
     agentIdToTerminalId,
     terminalIdToAgentId,
     backend,
     attach: createAttachCommands(deps, now),
-    statePoll: createStatePoller({ deps, now, backend, stamper, finishedUnseen, terminalIdToAgentId, isStopped }),
+    statePoll: createStatePoller({ deps, now, backend, resolver, stamper, finishedUnseen, notifier, terminalIdToAgentId, isStopped }),
     paneSeenCache: createPaneSeenNegativeCache(now),
     reconnects: createReconnector({ deps, now, isStopped }),
     probes: createStatusProbes({ deps, resolver, now, home, hostContext, transcripts }),

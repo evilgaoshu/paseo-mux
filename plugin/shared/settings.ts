@@ -38,6 +38,8 @@ export const muxSettings = defineSettings({
     enableAgy: z.boolean().default(true),
     /** On: collapse consecutive thinking, shell, and read steps into one expandable row. File edits keep native cards. */
     compactTimeline: z.boolean().default(true),
+    /** On: send Paseo native notifications when a Mux agent becomes blocked or finishes a turn while unseen. */
+    notificationsEnabled: z.boolean().default(true),
   }).transform(({ enablePi, enableOmp, ...values }) => ({
     ...values,
     enablePi: enablePi ?? (enableOmp !== false),

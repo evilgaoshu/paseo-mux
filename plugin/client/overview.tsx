@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, RefreshControl, Text, View } from "react-native";
+import * as pluginClient from "@getpaseo/plugin/client";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { FlatList, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
+import { parseOverviewParams } from "./notifications.js";
+import {
+  ACTION_JUMP_NEXT_BLOCKED,
+  ACTION_REFRESH_OVERVIEW,
+  consumeJumpNonce,
+  lastJumpedBlockedTerminalId,
+  OVERVIEW_ACTION_SCOPE,
+  pickNextBlocked,
+  recordJumpedBlockedTerminalId,
+} from "./shortcuts.js";
+import { viewedAgentIds, viewedTerminalIds } from "./viewed-agents.js";
 import {
   availableBackends,
   availableHosts,
@@ -29,6 +42,7 @@ import {
   type PaneSection,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
+import * as overviewHooks from "./ui/hooks.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
@@ -47,6 +61,43 @@ type Sheet =
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
+function optionalExport<M extends object, K extends keyof M>(mod: M, key: K): M[K] | undefined {
+  return key in mod ? mod[key] : undefined;
+}
+
+function useOptionalToast() {
+  const hook = optionalExport(PaseoUi, "useToast");
+  return typeof hook === "function" ? hook() : null;
+}
+
+function useOptionalOpenAgent(
+  navigation: PluginScreenProps["navigation"],
+  onChanged: () => void,
+  remoteHosts: ReturnType<typeof useRemoteHosts>,
+) {
+  const hook = optionalExport(overviewHooks, "useOpenAgent");
+  return typeof hook === "function" ? hook(navigation, onChanged, remoteHosts) : null;
+}
+
+function useOptionalMarkPaneSeen() {
+  const hook = optionalExport(overviewHooks, "useMarkPaneSeen");
+  return typeof hook === "function" ? hook() : null;
+}
+
+function useOptionalActionScope(name: string) {
+  const hook = optionalExport(pluginClient, "useActionScope");
+  return typeof hook === "function" ? hook(name) : undefined;
+}
+
+function useOptionalActionHandler(
+  action: string,
+  handler: pluginClient.PluginActionHandler,
+  options?: pluginClient.PluginActionHandlerOptions,
+) {
+  const hook = optionalExport(pluginClient, "useActionHandler");
+  if (typeof hook === "function") hook(action, handler, options);
+}
+
 /** A section's stable list key: keeps its cell (and scroll place) across refetches and filter changes. */
 function sectionKey(section: PaneSection): string {
   return section.key ?? section.workspace.id;
@@ -63,7 +114,7 @@ function SectionGap() {
  * the list itself carries no toggles. Everything above the sections is the list's header; the sections are its virtualized
  * cells, so a large overview only mounts the workspaces near the viewport.
  */
-export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScreenProps) {
+export function MuxOverviewScreen({ host, theme, layout, navigation, params }: PluginScreenProps) {
   const compact = layout.compact;
   const styles = useStyles(theme, compact);
   const { query, refresh, refreshing } = useOverview();
@@ -76,6 +127,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const [backendFilter, setBackendFilter] = useState<BackendFilter>("all");
   const [search, setSearch] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
+  const [focusedTerminalId, setFocusedTerminalId] = useState<string | null>(null);
   const [sort, setSort] = useState<OverviewSort>(DEFAULT_OVERVIEW_SORT);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -184,10 +236,98 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   }, [replacingCompanion]);
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
-  const clear = useCallback(() => { setFilter("all"); setHostFilter("all"); setBackendFilter("all"); setSearch(""); }, []);
+  const clear = useCallback(() => {
+    setFilter("all");
+    setHostFilter("all");
+    setBackendFilter("all");
+    setSearch("");
+    setFocusedTerminalId(null);
+  }, []);
   const clearSearch = useCallback(() => setSearch(""), []);
   const handleSearchFocus = useCallback(() => setSearchFocused(true), []);
   const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
+
+  // Guard optional 0.20+ hooks so older hosts and lightweight unit-test mocks stay compatible.
+  const toast = useOptionalToast();
+  const openAgentHandle = useOptionalOpenAgent(navigation, refresh, remoteHosts);
+  const markPaneSeen = useOptionalMarkPaneSeen();
+
+  const handleJumpNextBlocked = useCallback(() => {
+    if (blocked.length === 0) {
+      toast?.show("No blocked Mux panes", { variant: "info" });
+      return;
+    }
+    const target = pickNextBlocked(
+      blocked,
+      lastJumpedBlockedTerminalId(),
+      viewedAgentIds(),
+      viewedTerminalIds(),
+    );
+    if (!target) return;
+    recordJumpedBlockedTerminalId(target.agent.terminalId);
+    const remoteMachine = remoteHostOf(target.agent.terminalId);
+    const remoteStatus = remoteMachine ? remoteHosts.byMachine.get(remoteMachine) : undefined;
+    const actions = rowActions(target.agent, {
+      canNavigate: Boolean(navigation),
+      remoteTarget: remoteStatus?.kind === "ready" ? remoteStatus.target : null,
+      remoteLoading: remoteStatus?.kind === "loading",
+      currentServerId: remoteHosts.currentServerId,
+    });
+    if (actions.openAgent && navigation && openAgentHandle) {
+      openAgentHandle.open(target.agent, agentLabel(target.agent));
+      return;
+    }
+    setFilter("blocked");
+    setHostFilter("all");
+    setBackendFilter("all");
+    setSearch("");
+    setFocusedTerminalId(target.agent.terminalId);
+  }, [blocked, toast, remoteHosts, navigation, openAgentHandle]);
+
+  const actionScope = useOptionalActionScope(OVERVIEW_ACTION_SCOPE);
+  const actionHandlerOptions = actionScope !== undefined ? { scope: actionScope } : undefined;
+  useOptionalActionHandler(ACTION_REFRESH_OVERVIEW, () => {
+    refreshAll();
+  }, actionHandlerOptions);
+  useOptionalActionHandler(ACTION_JUMP_NEXT_BLOCKED, handleJumpNextBlocked, actionHandlerOptions);
+
+  const appliedParamsKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const parsed = parseOverviewParams(params);
+    if (!parsed.filter && !parsed.focus && !parsed.openAgentId && !parsed.jump) {
+      appliedParamsKeyRef.current = null;
+      return;
+    }
+    const paramsKey = JSON.stringify([parsed.filter ?? "", parsed.focus ?? "", parsed.openAgentId ?? "", parsed.jump ?? ""]);
+    if (appliedParamsKeyRef.current === paramsKey) return;
+    appliedParamsKeyRef.current = paramsKey;
+
+    if (parsed.filter) {
+      setFilter(parsed.filter);
+    }
+    if (parsed.focus) {
+      setHostFilter("all");
+      setBackendFilter("all");
+      setSearch("");
+      setFocusedTerminalId(parsed.focus);
+    }
+    if (parsed.openAgentId && parsed.jump && navigation && consumeJumpNonce(parsed.jump)) {
+      if (parsed.focus && markPaneSeen) {
+        markPaneSeen({ terminalId: parsed.focus });
+      }
+      try {
+        navigation.openAgent({ agentId: parsed.openAgentId });
+      } catch {
+        // Leave the overview focused on the pane if direct navigation fails.
+      }
+    }
+  }, [params, navigation, markPaneSeen]);
+
+  const focusedItem = useMemo(
+    () => (focusedTerminalId ? items.find((item) => item.agent.terminalId === focusedTerminalId) ?? null : null),
+    [focusedTerminalId, items],
+  );
+  const Shortcut = optionalExport(PaseoUi, "Shortcut");
 
   // A new function whenever anything a section shows changes, which is also what tells the (pure) list to re-render its
   // mounted cells; the memoized WorkspaceSection then skips the sections whose props are unchanged.
@@ -235,6 +375,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
           </Pressable>
         </View>
         <IconButton icon={refreshing ? "LoaderCircle" : "RefreshCw"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
+        {!compact && Shortcut ? <Shortcut action={ACTION_REFRESH_OVERVIEW} /> : null}
         {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
       </View>
 
@@ -302,9 +443,34 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
       {data?.chatError ? <Banner tone="warning" styles={styles} theme={theme}>{`Couldn't check which agents already have a Paseo chat: ${data.chatError}`}</Banner> : null}
+      {focusedItem ? (
+        <Banner
+          tone={focusedItem.agent.status === "blocked" ? "warning" : "accent"}
+          title={`Focused: ${agentLabel(focusedItem.agent)}`}
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button label="Details" onPress={() => openPane(focusedItem)} styles={styles} />
+              <Button kind="outline" label="Dismiss" onPress={() => setFocusedTerminalId(null)} styles={styles} />
+            </>
+          )}
+        />
+      ) : null}
       {blocked.length > 0 && filter !== "blocked" ? (
-        <Banner tone="warning" title={blocked.length === 1 ? "1 agent needs you" : `${blocked.length} agents need you`} styles={styles} theme={theme}
-          action={<Button label="Show" onPress={() => { setFilter("blocked"); setHostFilter("all"); setBackendFilter("all"); }} styles={styles} />}>
+        <Banner
+          tone="warning"
+          title={blocked.length === 1 ? "1 agent needs you" : `${blocked.length} agents need you`}
+          styles={styles}
+          theme={theme}
+          action={(
+            <>
+              <Button label="Show" onPress={() => { setFilter("blocked"); setHostFilter("all"); setBackendFilter("all"); }} styles={styles} />
+              <Button label="Next" onPress={handleJumpNextBlocked} styles={styles} />
+              {!compact && Shortcut ? <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} /> : null}
+            </>
+          )}
+        >
           {blocked.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (blocked.length > 3 ? ", …" : "")}
         </Banner>
       ) : null}
