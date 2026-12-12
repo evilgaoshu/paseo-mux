@@ -1,6 +1,6 @@
 import { createSocketProvider, registerSocketRpcs } from "./support/socket-backend.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { capabilitiesFor } from "../server/session.js";
@@ -130,7 +130,7 @@ describe("session.can_stop_runtime", () => {
         type: "session.can_stop_runtime",
         requestId,
         sessionId,
-      } as unknown as ProviderInput);
+      });
       await vi.waitFor(() =>
         expect(rawEvents.some((e) => e.type === "session.can_stop_runtime" && e.requestId === requestId)).toBe(true),
       );
