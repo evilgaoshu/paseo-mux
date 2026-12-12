@@ -704,12 +704,17 @@ export class MuxHarnessSession {
     }
     await this.publishCommands(this.state.binding.cwd || config.cwd);
     if (this.isAborted) return;
-    this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
-    if (this.state.outcome === "active") {
+    const active = this.state.outcome === "active";
+    if (active) {
       this.state.connected = true;
-      // Before the live loop: it must know whether approvals are on when it first sees a blocked agent.
+      // Before `session.ready`: Paseo replays what a session emits while opening, but then copies the pending permissions
+      // and subscribes a few awaits later, so a card sent right after ready can fall in between and never show.
+      // Also before the live loop: it must know whether approvals are on when it first sees a blocked agent.
       await this.approvals.initialPoll();
       if (this.isAborted) return;
+    }
+    this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
+    if (active) {
       // Live loop's initial reconcile emits `session.usage` / `session.metrics` after `session.ready`,
       // once Paseo's AgentManager has attached its live subscriber.
       this.live.start();
