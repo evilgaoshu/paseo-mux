@@ -27,6 +27,7 @@ See the table in [USAGE.md](USAGE.md#read-only-chats). In short: open the agent 
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
 | Pi has a terminal draft … / Pi is showing a dialog … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). … | Nothing was written. Clear or send the draft in the terminal, or install/reload the Pi input companion for exact draft and dialog protection. |
 | Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo. | Nothing was written. Clear or send the draft in the terminal, then send again. *(Note: on `herdr-core`, `terminal.read` returns plain text without ANSI color, so single-line drafts cannot be distinguished from placeholder hints and are not caught; multi-line drafts, bash mode, and open menus are still refused.)* |
 | Terminal input is in shell/bash mode ("…"); exit shell mode or clear it in the terminal before sending from Paseo. / Terminal input is in shell/bash mode; exit shell mode in the terminal before sending from Paseo. | Nothing was written. Exit shell/bash mode or clear the input in the terminal, then send again. |
 | Terminal input has an open completion menu ("…"); dismiss or clear it in the terminal before sending from Paseo. / Terminal input has an open completion menu; dismiss it in the terminal before sending from Paseo. | Nothing was written. Dismiss the completion menu or clear the input in the terminal, then send again. |
@@ -57,11 +58,11 @@ Hooks are optional; without them Mux matches transcripts by process and folder. 
 
 ## Agent is read-only
 
-Shown as **read-only** on the Mux screen. For Pi, the running process hasn't loaded the current input companion.
+On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without exact dialog guards, native abort, or live model/thinking controls. A row shows **read-only** when a loaded companion fails handshake (for example outdated) or pane validation fails.
 
 1. Make sure the companion is current ([below](#pi-input-companion)).
-2. Run `/reload` in Pi, then reopen the agent from the Mux screen. An already-open chat stays read-only.
-3. Or, on an idle agent, open **⋯** and choose **Restart to enable input**.
+2. Run `/reload` in Pi (or click **Reload** in the row's **⋯** sheet when idle), then reopen the agent from the Mux screen. An already-open chat stays in its previous mode.
+3. Or, on an idle local agent, open **⋯** and choose **Restart to enable companion** / **Restart to enable input**.
 
 ## Pi input companion
 
@@ -104,7 +105,7 @@ Installing from a directory (`paseo plugin install /path`) skips this step; run 
 | The terminal backend started the pane in … instead of … | Check the folder's permissions; Mux closed what it created |
 | … exited right after starting. Last pane output: … | Run the agent in that folder yourself to see why |
 | … is turned off in the Mux plugin settings | Turn the agent back on in settings |
-| Pi input companion is not installed / outdated | See [Pi input companion](#pi-input-companion) |
+| Pi input companion is not installed / outdated | See [Pi input companion](#pi-input-companion) *(only blocks launch on backends without fallback; `herdr-core`, `Rex`, and `tmux` launch Pi in degraded fallback when the companion is absent)* |
 
 A failed launch names what it created and the backend command to inspect it.
 
@@ -113,6 +114,21 @@ A failed launch names what it created and the backend command to inspect it.
 ## Open in terminal is missing
 
 The button runs the backend's own attach command (`herdr-core attach`, `tmux attach-session … ; select-pane`). It is hidden when the daemon can't find that CLI on its `PATH`. Rex blocks can't be attached from a terminal; use the Rex app.
+
+## Remote host chats can't attach
+
+Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`rex:<host>/block:…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by exact host label.
+
+| Message | Fix |
+|---|---|
+| No online Paseo host named `<machine>` matched. … | Connect the remote machine's Paseo daemon in Paseo, and set its **host label** (or `serverId`) to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
+| Multiple Paseo hosts match `<machine>`, so Mux won't guess … | Rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
+| Paseo host `<label>` is offline … | Bring that host online in Paseo. |
+| Paseo host `<label>` is online, but paseo-mux is not installed on it yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin`) and enable plugins there. |
+| paseo-mux on Paseo host `<label>` has no terminal backend available … | Ensure `herdr-core`, `rex`, or `tmux` is running and reachable by the remote Paseo daemon's user. |
+| Chat attached on the other host. Its history can take a few seconds to appear. | Normal on the first cross-host attach: Paseo's cross-host client cannot call `mux.chat.ready` directly, so the remote daemon flushes replayed history after its 5 s fallback delay. |
+
+When checking **⋯** details or diagnostics, note that remote workspace/tab IDs include their machine/host prefix (`hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`, `rex:<host>/session:<uuid>`, `rex:<host>/window:<uuid>`). Remote panes cannot be restarted or closed from the local daemon.
 
 ## Uninstall
 

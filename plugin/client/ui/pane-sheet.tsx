@@ -592,9 +592,9 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
             <Text style={styles.noticeRowText} selectable>
               {localPi
                 ? (idle
-                  ? "Companion not active for this process — reload to enable draft guard & model switch"
+                  ? "Companion not active for this process — reload to enable exact draft/dialog guards & model switch"
                   : "Companion not active yet — run /reload in Pi or wait until idle")
-                : "Remote Pi uses backend input (no draft guard or live model switching)"}
+                : "Remote Pi uses backend input (best-effort screen draft check only; no dialog guard or live model switching)"}
             </Text>
           </View>
           {localPi && idle ? (
