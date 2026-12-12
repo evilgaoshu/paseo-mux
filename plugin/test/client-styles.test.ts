@@ -188,7 +188,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     });
   });
 
-  it("enforces >= 44pt touch targets on Chip and footnoteButton, and truncates long Chip/Badge/PaneRow labels", async () => {
+  it("enforces >= 44pt touch targets on Chip, and truncates long Chip/Badge/PaneRow labels", async () => {
     const { HIT, useStyles } = await loadStyles();
     const { Badge, Chip } = await loadPrimitives();
 
@@ -237,10 +237,6 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     expect(compactStyles.paneTitle).toMatchObject({ flexShrink: 1, minWidth: 0 });
     expect(compactStyles.paneHarness).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
     expect(compactStyles.paneHostBadge).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
-
-    // Hidden-terminal footnote button meets 44pt minimum touch height.
-    expect(compactStyles.footnoteButton).toMatchObject({ minHeight: HIT, justifyContent: "center" });
-    expect(wideStyles.footnoteButton).toMatchObject({ minHeight: HIT, justifyContent: "center" });
   });
 
   it("renders StatusIcon with 12pt Lucide icons and BackendIcon with valid 12pt Paseo inline SVGs", async () => {

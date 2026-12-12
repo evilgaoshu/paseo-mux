@@ -726,6 +726,25 @@ esac
     await openMuxOverview(desktopPage, "e2e-ws");
     await desktopPage.screenshot({ path: shot("03-overview-1280.png") });
 
+    // `Status: All` lists every pane, plain terminals included: its count is the sum of the other chips, and a search finds
+    // the plain shell without switching to the Terminals chip (#192).
+    const statusCounts = await desktopPage.evaluate<Record<string, number>>(
+      `Object.fromEntries([...document.querySelectorAll("[role='tablist'][aria-label='Status'] [role='tab']")].map((el) => {
+        const text = (el.innerText || "").replace(/\\s+/g, " ").trim();
+        const match = /^(.*?) ?(\\d+)$/.exec(text);
+        return match ? [match[1], Number(match[2])] : [text, NaN];
+      }))`,
+    );
+    const { All: allCount, ...bucketCounts } = statusCounts;
+    expect(bucketCounts.Terminals).toBe(1);
+    expect(allCount).toBe(Object.values(bucketCounts).reduce((sum, count) => sum + count, 0));
+    const searchBox = desktopPage.getByLabel("Search panes");
+    await searchBox.fill(shellPaneId);
+    await desktopPage.getByText("Antigravity", { exact: true }).first().waitFor({ state: "detached", timeout: 5_000 });
+    expect(await desktopPage.getByText("Shell", { exact: true }).first().isVisible()).toBe(true);
+    await searchBox.fill("");
+    await desktopPage.getByText("Antigravity", { exact: true }).first().waitFor({ state: "visible", timeout: 5_000 });
+
     const openTermBtn = desktopPage.locator("button, [role='button']").filter({ hasText: /^Open terminal$/ }).last();
     await openTermBtn.waitFor({ state: "visible", timeout: 10_000 });
     await openTermBtn.click();
