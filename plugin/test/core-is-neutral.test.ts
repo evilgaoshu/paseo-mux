@@ -283,7 +283,12 @@ describe("neutral core", () => {
       .map((name) => join(serverDir, name));
     const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts", "tui-approvals.ts"]
       .map((name) => join(harnessDir, name));
-    const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles];
+    const kitDir = join(harnessDir, "kit");
+    const harnessKitFiles = (await readdir(kitDir))
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => join(kitDir, name));
+    expect(harnessKitFiles.length, "expected .ts files under server/harness/kit").toBeGreaterThan(0);
+    const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles, ...harnessKitFiles];
 
     const forbiddenPatterns = [
       /from\s+["'][^"']*harness\/(?:pi|claude|codex|agy)\b/,
@@ -336,7 +341,12 @@ describe("neutral core", () => {
       .map((name) => join(serverDir, name));
     const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts", "tui-approvals.ts"]
       .map((name) => join(harnessDir, name));
-    const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles];
+    const kitDir = join(harnessDir, "kit");
+    const harnessKitFiles = (await readdir(kitDir))
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => join(kitDir, name));
+    expect(harnessKitFiles.length, "expected .ts files under server/harness/kit").toBeGreaterThan(0);
+    const checkedFiles = [join(pluginRoot, "index.server.ts"), ...serverFiles, ...harnessCoreFiles, ...harnessKitFiles];
 
     for (const file of checkedFiles) {
       const source = await readFile(file, "utf8");

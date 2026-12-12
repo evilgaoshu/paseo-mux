@@ -1,5 +1,6 @@
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -40,24 +41,19 @@ export interface AgyTranscriptLocator extends TranscriptLocator {
 }
 
 const AGY_BINARY_NAMES = new Set(["agy", "antigravity", "antigravity-cli"]);
-const programName = (value: string | null | undefined): string => (value ?? "").replace(/^.*\//, "").replace(/^-/, "");
+const AGY_EXCLUDED_SUBCOMMANDS = new Set(["acp"]);
 
 /**
  * Identify a live Antigravity CLI TUI process as the pane's foreground group leader.
  * Rejects `agy acp` / non-interactive subcommands and rejects shells/multiplexers.
  */
-export function isAgyProcess(proc: PaneProcessInfo): boolean {
-  const leaderId = proc.foreground_process_group_id;
-  if (!leaderId) return false;
-  const leader = proc.foreground_processes.find((candidate) => candidate.pid === leaderId);
-  if (!leader) return false;
-  const names = [programName(leader.name), programName(leader.argv0), programName(leader.argv?.[0])];
-  if (!names.some((name) => AGY_BINARY_NAMES.has(name))) return false;
-  // Exclude headless ACP mode from being treated as an interactive backend TUI pane.
-  const firstSubcommand = leader.argv?.slice(1).find((arg) => !arg.startsWith("-"));
-  if (firstSubcommand === "acp") return false;
-  return true;
-}
+export const isAgyProcess: (proc: PaneProcessInfo) => boolean = createProcessMatcher({
+  basenameStyle: "slash-then-dash",
+  binaryNames: AGY_BINARY_NAMES,
+  directNameMatch: "any-of-name-argv0-argv",
+  excludedSubcommands: AGY_EXCLUDED_SUBCOMMANDS,
+  leaderLookup: "find",
+});
 
 /** Build `agy` resume arguments from a native session ref; refuses unsafe/malformed IDs. */
 export function agyResumeArgs(ref: AgentSessionRef): string[] {

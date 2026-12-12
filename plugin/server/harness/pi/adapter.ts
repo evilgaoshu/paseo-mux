@@ -7,6 +7,7 @@ import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
+import { createProcessMatcher } from "../kit/process-match.js";
 import { StatWatch, type StatPollResult, type StatWatchOptions } from "../../stat-watch.js";
 import type {
   HarnessAdapter,
@@ -618,28 +619,27 @@ async function officialForkRefs(pane: PaneObservation, signal?: AbortSignal): Pr
 }
 
 const NODE_NAMES = new Set(["node", "nodejs"]);
+const PI_BINARY_NAMES = new Set(["pi"]);
 /** An installed `pi` link, or the package's CLI entry point. */
 const PI_ENTRY = /(?:^|\/)(?:pi|pi-coding-agent\/dist\/(?:bundle\/)?cli\.js)$/;
-const baseName = (value: string) => value.slice(value.lastIndexOf("/") + 1);
+const PI_EXCLUDED_ARGV_TOKENS = new Set(["--mode"]);
 
 /**
  * Pi 1.7.0 is a Node script that titles itself `pi`: macOS then reports name `node` with argv0 `pi`, Linux name `pi`.
  * Before the title is set it is `node <pi entry point>`. Only the foreground group leader counts, and the companion
  * handshake still has to prove the session before anything is sent.
  */
-export function isPiProcess(info: PaneProcessInfo): boolean {
-  const leader = info.foreground_process_group_id;
-  if (!leader) return false;
-  return info.foreground_processes.some((process) => {
-    if (process.pid !== leader) return false;
-    const argv0 = baseName(process.argv0 || process.argv?.[0] || "");
-    if (argv0 === "pi" || (process.name === "pi" && !argv0)) return true;
-    if (!NODE_NAMES.has(argv0 || process.name)) return false;
-    // The script is the first argument that is not a Node option; RPC mode is never a pane's TUI.
-    const script = process.argv?.slice(1).find((arg) => !arg.startsWith("-"));
-    return script !== undefined && PI_ENTRY.test(script) && !process.argv?.includes("--mode");
-  });
-}
+export const isPiProcess: (info: PaneProcessInfo) => boolean = createProcessMatcher({
+  basenameStyle: "slash-only",
+  binaryNames: PI_BINARY_NAMES,
+  directNameMatch: "argv0-or-fallback-name",
+  normalizeProcName: false,
+  interpreter: {
+    names: NODE_NAMES,
+    scriptPattern: PI_ENTRY,
+    excludedArgvTokens: PI_EXCLUDED_ARGV_TOKENS,
+  },
+});
 
 const BACKEND_INSTANCE_PREFIX = "backend:";
 
