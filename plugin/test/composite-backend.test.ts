@@ -1123,13 +1123,13 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       }),
     });
 
-    await composite.request("pane.send_text", { pane_id: "hc:t1", text: "/tmp/a.png", bracketed: true });
-    await composite.request("pane.send_text", { pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true });
-    await composite.request("pane.send_text", { pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true });
+    await composite.request("pane.send_text", { pane_id: "hc:t1", text: "/tmp/a.png", bracketed: true, expected_pid: 101 });
+    await composite.request("pane.send_text", { pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true, expected_pid: 202 });
+    await composite.request("pane.send_text", { pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true, expected_pid: 303 });
 
-    expect(seen.hc).toEqual({ pane_id: "hc:t1", text: "/tmp/a.png", bracketed: true });
-    expect(seen.rex).toEqual({ pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true });
-    expect(seen.tmux).toEqual({ pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true });
+    expect(seen.hc).toEqual({ pane_id: "hc:t1", text: "/tmp/a.png", bracketed: true, expected_pid: 101 });
+    expect(seen.rex).toEqual({ pane_id: "rex:b1", text: "/tmp/a.png", bracketed: true, expected_pid: 202 });
+    expect(seen.tmux).toEqual({ pane_id: "tmux:%0", text: "/tmp/a.png", bracketed: true, expected_pid: 303 });
   });
 
   it("never deduplicates panes on different hosts even when PID matches and tty is null", async () => {

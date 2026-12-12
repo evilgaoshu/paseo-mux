@@ -1835,4 +1835,109 @@ describe("TmuxClient (mocked tmux runner)", () => {
     const resetCmd = calls.find((c) => c[0] === "send-keys" && c[1] === "-l");
     expect(resetCmd?.[5]).toBe("env 'PASEO_MUX_TMUX_PANE=%7' 'codex' '--no-daemon' '--model' 'gpt-5.4'");
   });
+
+  it("enforces live expected_pid in pane.send_text (match, mismatch, read failure, and invalid_params write zero bytes)", async () => {
+    const calls: string[][] = [];
+    const inspectOptions: Array<{ fresh?: boolean } | undefined> = [];
+    let liveFgPid: number | null = 4040;
+    let failInspect = false;
+
+    const client = createTmuxClient({
+      execTmux: async (args) => {
+        calls.push([...args]);
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%2`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/2`, `claude`, `claude`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed, opts) => {
+        inspectOptions.push(opts);
+        if (failInspect) throw new Error("ps scan failed");
+        return {
+          pane_id: seed.paneId,
+          shell_pid: 100,
+          foreground_process_group_id: liveFgPid,
+          tty: seed.paneTty,
+          foreground_processes:
+            liveFgPid !== null
+              ? [{ pid: liveFgPid, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }]
+              : [],
+        };
+      },
+    });
+    const writeCalls = () =>
+      calls.filter((c) => c[0] === "set-buffer" || c[0] === "paste-buffer" || c[0] === "send-keys");
+
+    // Seed snapshot cache with PID 4040 to prove send_text does a fresh read instead of using cache.
+    await client.listPanes();
+    inspectOptions.length = 0;
+
+    // 1. Matching live PID writes cleanly (both bracketed and literal) using `{ fresh: true }`.
+    await client.request("pane.send_text", {
+      pane_id: "tmux:%2",
+      text: "/tmp/img.png",
+      bracketed: true,
+      expected_pid: 4040,
+    });
+    await client.request("pane.send_text", {
+      pane_id: "tmux:%2",
+      text: "hello",
+      bracketed: false,
+      expected_pid: 4040,
+    });
+    expect(inspectOptions).toEqual([{ fresh: true }, { fresh: true }]);
+    expect(writeCalls().map((c) => c[0])).toEqual(["set-buffer", "paste-buffer", "send-keys"]);
+
+    // 2. Mismatched live PID rejects with `process_changed` and writes zero bytes.
+    const writesBeforeMismatch = writeCalls().length;
+    liveFgPid = 9999;
+    await expect(
+      client.request("pane.send_text", {
+        pane_id: "tmux:%2",
+        text: "/tmp/img2.png",
+        bracketed: true,
+        expected_pid: 4040,
+      }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    await expect(
+      client.request("pane.send_text", {
+        pane_id: "tmux:%2",
+        text: "no-write",
+        bracketed: false,
+        expected_pid: 4040,
+      }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    expect(writeCalls().length).toBe(writesBeforeMismatch);
+
+    // 3. Process inspection returning null PID or throwing rejects and writes zero bytes.
+    liveFgPid = null;
+    await expect(
+      client.request("pane.send_text", {
+        pane_id: "tmux:%2",
+        text: "/tmp/null.png",
+        bracketed: true,
+        expected_pid: 4040,
+      }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    failInspect = true;
+    await expect(
+      client.request("pane.send_text", {
+        pane_id: "tmux:%2",
+        text: "/tmp/err.png",
+        bracketed: true,
+        expected_pid: 4040,
+      }),
+    ).rejects.toThrow("ps scan failed");
+    expect(writeCalls().length).toBe(writesBeforeMismatch);
+
+    // 4. Invalid expected_pid rejects with `invalid_params` before any write.
+    failInspect = false;
+    await expect(
+      client.sendText("tmux:%2", "/tmp/bad.png", { expectedPid: 0 }, true),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    expect(writeCalls().length).toBe(writesBeforeMismatch);
+  });
 });

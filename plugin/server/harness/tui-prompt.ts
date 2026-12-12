@@ -8,7 +8,7 @@ import {
   PaneReadResultSchema,
 } from "../backend/protocol.js";
 import { findDisallowedControlChar } from "../backend/shell-quote.js";
-import { BackendError } from "../backend/types.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
 import { classifyPromptDelivery } from "../prompt.js";
 import {
   checkLexicalPromptHazard,
@@ -24,16 +24,6 @@ import type { HarnessAdapter, InputTarget, PromptDelivery } from "./types.js";
 
 const DEFAULT_PROMPT_SETTLE_MS = 120;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
-
-const DEFINITE_PRE_WRITE_ERRORS = new Set([
-  "empty_agent_prompt",
-  "agent_not_found",
-  "agent_not_ready",
-  "agent_blocked",
-  "invalid_params",
-  "ambiguous_agent_target",
-  "pane_not_found",
-]);
 
 export interface TuiPromptOptions {
   readonly harness: GuardedPromptHarnessId;
@@ -338,10 +328,18 @@ export function createTuiPromptSupport(
           await ctx.request(
             "pane.send_text",
             // Bracketed-paste CR/LF (avoid premature Enter) and Tab (avoid Tab completion / mode toggles).
-            { pane_id: target.paneId, text, bracketed: /[\r\n\t]/.test(text) },
+            {
+              pane_id: target.paneId,
+              text,
+              bracketed: /[\r\n\t]/.test(text),
+              ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
+            },
             { signal: ctx.signal },
           );
         } catch (error) {
+          if (error instanceof BackendError && error.code === "process_changed") {
+            return refuseOccupant({ code: "process_changed", message: error.message }, hasAttachments);
+          }
           if (hasAttachments) {
             return {
               type: "written_not_submitted",

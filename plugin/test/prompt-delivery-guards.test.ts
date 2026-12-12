@@ -804,7 +804,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: false } },
       { method: "agent.get", params: { target: "tmux:%1" } },
       { method: "pane.process_info", params: { pane_id: "tmux:%1" } },
-      { method: "pane.send_text", params: { pane_id: "tmux:%1", text: promptText, bracketed: false } },
+      { method: "pane.send_text", params: { pane_id: "tmux:%1", text: promptText, bracketed: false, expected_pid: 4242 } },
       { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: true } },
       {
         method: "pane.guarded_send_keys",
@@ -850,7 +850,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     });
 
     expect(result).toEqual({ type: "accepted" });
-    expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true }]);
+    expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true, expected_pid: 4242 }]);
   });
 
   it("refuses trailing @word and leading ! BEFORE writing even on tmux with an empty input box (Point 7)", async () => {
@@ -1051,6 +1051,49 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       type: "written_not_submitted",
       message:
         "Attached images are sitting in the terminal input, unsent — the follow-up prompt could not be sent: agent hc:t1 is blocked. Submit or clear them in the terminal.",
+    });
+
+    // `pane.send_text` enforcing `expected_pid` -> `process_changed` classifies as `rejected` (not_written)
+    // without attachments, and `written_not_submitted` when images were already pasted; never presses Enter.
+    const sendTextChangedPlain = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        if (method === "pane.send_text") {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+    expect(sendTextChangedPlain).toEqual({
+      type: "rejected",
+      message: "The foreground process in the terminal changed; input was not sent",
+    });
+
+    const sendTextChangedPostImage = await claudeAdapter.submitPrompt(makeTarget(), "describe image", {
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_EMPTY_SCREEN } };
+        if (method === "pane.send_text") {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+        throw new Error(`Enter must not be sent: ${method}`);
+      }),
+    });
+    expect(sendTextChangedPostImage).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
     });
   });
 
@@ -2295,7 +2338,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       });
 
       expect(result).toEqual({ type: "accepted" });
-      expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: false }]);
+      expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: false, expected_pid: 4242 }]);
       expect(guardedCalls).toHaveLength(1);
       expect(guardedCalls[0]?.expected_screen_hash).toBe(hashGuardedScreen(postScreen));
     }
@@ -2365,6 +2408,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       pane_id: "tmux:%1",
       text: promptText,
       bracketed: true,
+      expected_pid: 4242,
     });
     expect(overflow.calls.some((c) => c.method === "pane.guarded_send_keys")).toBe(false);
 
@@ -2451,7 +2495,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     });
 
     expect(result).toEqual({ type: "accepted" });
-    expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true }]);
+    expect(sendTextCalls).toEqual([{ pane_id: "tmux:%1", text: promptText, bracketed: true, expected_pid: 4242 }]);
   });
 
   it("rejects non-whitespace C0/DEL control characters before writing on all paths and uses images-only wording when images are already pasted", async () => {
@@ -2686,7 +2730,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
         { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: false } },
         { method: "agent.get", params: { target: paneId } },
         { method: "pane.process_info", params: { pane_id: paneId } },
-        { method: "pane.send_text", params: { pane_id: paneId, text: promptText, bracketed: false } },
+        { method: "pane.send_text", params: { pane_id: paneId, text: promptText, bracketed: false, expected_pid: 5555 } },
         { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: true } },
         {
           method: "pane.guarded_send_keys",
