@@ -228,7 +228,7 @@ export class TmuxPaneIo {
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     const extraArgs = params.args ?? [];
-    const argv = mapAgentExecutable(params.kind, extraArgs, { backendLabel: "tmux" });
+    const argv = mapAgentExecutable(params.kind, extraArgs, { backendLabel: "tmux", codexNoDaemon: true });
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f\u0080-\u009f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }

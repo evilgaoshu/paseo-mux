@@ -46,7 +46,7 @@ export function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
 export interface MapAgentExecutableOptions {
   /** Backend name used in `unsupported_agent_kind` error messages (e.g. `"tmux"`, `"herdr-core"`, `"Rex"`). */
   backendLabel?: string;
-  /** Prepend `--no-daemon` for Codex unless already present (required by `herdr-core`). */
+  /** Prepend `--no-daemon` for Codex unless already present before `--` (defaults to `true`). */
   codexNoDaemon?: boolean;
   /** Accept trimmed/lowercased aliases (`claude-code`, `antigravity`, `antigravity-cli`). */
   allowAliases?: boolean;
@@ -66,8 +66,10 @@ export function mapAgentExecutable(
       if (options.allowAliases) return ["claude", ...extraArgs];
       break;
     case "codex":
-      if (options.codexNoDaemon) {
-        return extraArgs.includes("--no-daemon") ? ["codex", ...extraArgs] : ["codex", "--no-daemon", ...extraArgs];
+      if (options.codexNoDaemon !== false) {
+        const separatorIdx = extraArgs.indexOf("--");
+        const flagArgs = separatorIdx === -1 ? extraArgs : extraArgs.slice(0, separatorIdx);
+        return flagArgs.includes("--no-daemon") ? ["codex", ...extraArgs] : ["codex", "--no-daemon", ...extraArgs];
       }
       return ["codex", ...extraArgs];
     case "agy":

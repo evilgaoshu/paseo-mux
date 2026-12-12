@@ -544,6 +544,7 @@ describe("RexClient (mocked execRex runner)", () => {
       "--json",
       "--",
       "codex",
+      "--no-daemon",
       "-m",
       "gpt-5",
     ]);
@@ -3815,6 +3816,111 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         remoteSessions: 3,
         remoteBlocks: 0,
       });
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("passes --no-daemon when launching codex in-place or via rex run without duplicating it (#246)", async () => {
+    const sent: Array<{ args: readonly string[]; stdin?: string }> = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "codex-nodaemon-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args, opts) => {
+        sent.push({ args: [...args], stdin: opts?.stdin });
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              active_window_id: "window:w-1",
+              windows: [{ window_id: "window:w-1", label: "main", focused_block_id: "block:b-shell" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [
+                {
+                  block_id: "block:b-shell",
+                  window_id: "window:w-1",
+                  creator_name: "com.superlogical.terminal",
+                  label: "zsh",
+                  placement: "placed",
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest.find((t) => t === "process" || t === "program_status" || t === "pwd" || t === "title" || t === "input_mode" || t === "modes");
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 900, name: "zsh" },
+                foreground: { pid: 900, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "program_status") return { stdout: JSON.stringify({ state: "idle" }), stderr: "" };
+          if (method === "pwd") return { stdout: "/repo\n", stderr: "" };
+          if (method === "title") return { stdout: "zsh\n", stderr: "" };
+          if (method === "input_mode") return { stdout: JSON.stringify({ mode: "normal" }), stderr: "" };
+          if (method === "modes") return { stdout: JSON.stringify({ screen: "normal", bracketed_paste: true }), stderr: "" };
+        }
+        if (rest[0] === "run") {
+          return { stdout: JSON.stringify({ window_id: "window:w-2", block_id: "block:b-codex" }), stderr: "" };
+        }
+        return { stdout: JSON.stringify({ ok: true }), stderr: "" };
+      },
+    });
+    try {
+      // 1. In-place launch inside existing shell block -> prepends --no-daemon
+      await client.request("agent.start", {
+        name: "cx-1",
+        kind: "codex",
+        pane_id: "rex:block:b-shell",
+        args: ["--model", "gpt-5.4"],
+      });
+      const inPlaceSend = sent.find((c) => c.args.includes("send") && c.stdin !== undefined);
+      expect(inPlaceSend?.stdin).toBe("codex --no-daemon --model gpt-5.4");
+
+      // 2. In-place relaunch/reset where args already include --no-daemon -> no duplicate
+      sent.length = 0;
+      await client.request("agent.start", {
+        name: "cx-2",
+        kind: "codex",
+        pane_id: "rex:block:b-shell",
+        args: ["--no-daemon", "--model", "gpt-5.4"],
+      });
+      const dedupSend = sent.find((c) => c.args.includes("send") && c.stdin !== undefined);
+      expect(dedupSend?.stdin).toBe("codex --no-daemon --model gpt-5.4");
+
+      // 3. Direct `rex run` with already-present --no-daemon -> no duplicate
+      sent.length = 0;
+      await client.request("agent.start", {
+        name: "cx-3",
+        kind: "codex",
+        workspace_id: "rex:session:s-1",
+        cwd: "/repo",
+        args: ["--no-daemon", "resume", "sess-1"],
+      });
+      const runCall = sent.find((c) => c.args.includes("run"));
+      expect(runCall?.args.slice(runCall.args.indexOf("--") + 1)).toEqual([
+        "codex",
+        "--no-daemon",
+        "resume",
+        "sess-1",
+      ]);
     } finally {
       client.dispose();
     }
