@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   EXPECTED_SUITES,
@@ -367,5 +368,68 @@ describe("nightly-compat-issue", () => {
       { number: 42, title: ISSUE_TITLE, body: ISSUE_MARKER },
     ]);
     expect(found?.number).toBe(42);
+  });
+
+  it("includes rex-smoke in EXPECTED_SUITES and fails report + issue reconciliation when rex-smoke fails or is missing (#251)", async () => {
+    expect(EXPECTED_SUITES).toContain("rex-smoke");
+
+    const failedRex = makePassingReport("24", "v24.11.0");
+    failedRex.steps["rex-smoke"] = "failure";
+    expect(isReportPassing(failedRex)).toBe(false);
+
+    const missingRex = makePassingReport("24", "v24.11.0");
+    delete missingRex.steps["rex-smoke"];
+    expect(isReportPassing(missingRex)).toBe(false);
+
+    const { fetchImpl, calls } = createMockFetch((call) => {
+      if (call.method === "GET") return { body: [] };
+      if (call.method === "POST" && call.url.endsWith("/issues")) {
+        return { status: 201, body: { number: 512, title: ISSUE_TITLE } };
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.url}`);
+    });
+
+    const result = await reconcileCompatIssue({
+      owner: "evilgaoshu",
+      repo: "paseo-mux",
+      token: "test-token",
+      reports: [failedRex, makePassingReport("26", "v26.15.0")],
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/2001",
+      runId: "2001",
+      sha: "abcdef1234567890",
+      timestamp: "2026-12-15T04:23:00.000Z",
+      fetchImpl,
+    });
+
+    expect(result).toEqual({ action: "created", issueNumber: 512, allPassed: false });
+    const payload = calls[1]!.body as { title: string; body: string };
+    expect(payload.body).toContain("| rex-smoke |");
+    expect(payload.body).toContain("rex-smoke=failure");
+  });
+
+  it("keeps ci-nightly-compat.yml in sync with scripts/read-compat.mjs and EXPECTED_SUITES (#251)", async () => {
+    const workflowPath = fileURLToPath(new URL("../../.github/workflows/ci-nightly-compat.yml", import.meta.url));
+    const yaml = await readFile(workflowPath, "utf8");
+
+    // Reads herdr-core and Rex baselines dynamically from server/compat.ts via scripts/read-compat.mjs.
+    expect(yaml).toContain("node scripts/read-compat.mjs herdrCore.version");
+    expect(yaml).toContain("node scripts/read-compat.mjs herdrCore.linuxX64Sha256");
+    expect(yaml).toContain("node scripts/read-compat.mjs rex.commit");
+    expect(yaml).toContain("node scripts/read-compat.mjs rex.linuxAmd64Sha256");
+    expect(yaml).not.toMatch(/HERDR_CORE_VERSION:/);
+    expect(yaml).not.toMatch(/HERDR_CORE_SHA256_LINUX_X86_64:/);
+    expect(yaml).not.toMatch(/REX_COMMIT:/);
+    expect(yaml).not.toMatch(/REX_SHA256_LINUX_AMD64:/);
+    expect(yaml).not.toMatch(/Install herdr-core \d+\.\d+/);
+    expect(yaml).not.toMatch(/Install Rex \d+\.\d+/);
+
+    // Runs test:rex-smoke under PASEO_MUX_E2E_REQUIRED=1 and wires every EXPECTED_SUITES entry into the report.
+    expect(yaml).toMatch(/id:\s*rex_smoke[\s\S]*PASEO_MUX_E2E_REQUIRED:\s*"1"[\s\S]*run:\s*npm run test:rex-smoke/);
+    expect(yaml).toMatch(/STEP_REX_SMOKE:\s*\$\{\{\s*steps\.rex_smoke\.outcome\s*\}\}/);
+    for (const suite of EXPECTED_SUITES) {
+      expect(yaml, `compat report must include suite ${suite}`).toMatch(
+        new RegExp(`(?:"${suite}"|${suite})\\s*:`),
+      );
+    }
   });
 });

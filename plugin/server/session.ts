@@ -407,7 +407,7 @@ export class MuxHarnessSession {
     const store = this.deps.pendingSteers;
     const agentId = this.paseoAgentId;
     if (!store || !agentId) return;
-    if (this.state.pendingSteers.length === 0) {
+    if (this.isAborted || this.state.outcome !== "active" || this.state.pendingSteers.length === 0) {
       store.clear(agentId, this);
       return;
     }
@@ -826,11 +826,12 @@ export class MuxHarnessSession {
     this.approvals.close();
     this.state.generation++;
     this.live.stop();
-    this.state.reader?.close();
-    this.state.reader = null;
     this.state.pending = null;
     this.clearPendingSteers();
     this.state.tracker.close();
+    const reader = this.state.reader;
+    this.state.reader = null;
+    reader?.close();
   }
 
   /**

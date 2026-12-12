@@ -58,7 +58,13 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     send: deps.notifications?.send?.bind(deps.notifications),
     isViewing: (terminalId, paseoAgentId) => finishedUnseen.isViewing(terminalId, paseoAgentId),
   });
-  const pendingSteers = deps.pendingSteers ?? new PendingSteerStore();
+  const pendingSteers =
+    deps.pendingSteers ??
+    new PendingSteerStore(
+      deps.openSessions
+        ? { isActive: (agentId, owner) => deps.openSessions!.hasActive(agentId, owner) }
+        : undefined,
+    );
   const activeSteerSubscriptions = new Set<() => void>();
   const agentIdToTerminalId = new Map<string, string>();
   const terminalIdToAgentId = new Map<string, string>();
