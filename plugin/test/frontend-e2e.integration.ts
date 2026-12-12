@@ -519,6 +519,31 @@ esac
     const p3 = await call(muxPaneCreateRpc, { workspaceId: tmuxWorkspaceId });
     shellPaneId = p3.terminalId;
 
+    // Seed a zero-LLM Claude Code transcript so `E2E Trust Approval` reports a concrete runtime model (`claude-opus-4-6`)
+    // for declarative `mux-model` pill + read-only popover verification (#194/#195).
+    const claudeSessionsDir = join(root, "h", ".claude", "sessions");
+    const claudeProjectDir = join(root, "h", ".claude", "projects", workDir.replace(/[^A-Za-z0-9]/g, "-"));
+    await mkdir(claudeSessionsDir, { recursive: true });
+    await mkdir(claudeProjectDir, { recursive: true });
+    const claudeSessionId = "e2e-claude-session-1";
+    await writeFile(
+      join(claudeProjectDir, `${claudeSessionId}.jsonl`),
+      `${JSON.stringify({
+        type: "assistant",
+        uuid: "a1",
+        parentUuid: null,
+        timestamp: "2026-10-01T10:00:01.000Z",
+        message: {
+          id: "msg-e2e-1",
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: [{ type: "text", text: "Ready." }],
+          stop_reason: "end_turn",
+        },
+      })}\n`,
+      "utf8",
+    );
+
     // Launch zero-LLM process stubs in panes 0, 1, 2 (argv0 sets detected harness without calling any real CLI/LLM).
     await tmux(["send-keys", "-t", agyPaneId.slice("tmux:".length), "bash -c 'exec -a agy /bin/sleep 300'", "Enter"]);
     await tmux(["send-keys", "-t", piPaneId.slice("tmux:".length), "bash -c 'exec -a pi /bin/sleep 300'", "Enter"]);
@@ -528,7 +553,7 @@ esac
       "send-keys",
       "-t",
       claudeTrustPaneId.slice("tmux:".length),
-      `bash -c 'printf "\\033[2J\\033[H"; cat "${trustScreenCopy}"; exec -a claude /bin/sleep 300'`,
+      `bash -c 'printf "{\\"pid\\":%s,\\"sessionId\\":\\"${claudeSessionId}\\"}\\n" "$$" > "${claudeSessionsDir}/$$.json"; printf "\\033[2J\\033[H"; cat "${trustScreenCopy}"; exec -a claude /bin/sleep 300'`,
       "Enter",
     ]);
 
@@ -653,6 +678,10 @@ esac
       },
       10_000,
     );
+
+    // Declarative Mux composer pills must NOT appear on non-Mux / New Workspace draft composers (#194).
+    expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-home").count()).toBe(0);
+    expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
   }, 90_000);
 
   it("shows /swarm in composer autocomplete for both start-of-line `/sw` and mid-line `hello /sw` (PR #169)", async () => {
@@ -663,6 +692,12 @@ esac
     const agyTab = desktopPage.getByTestId(`workspace-tab-agent_${agyAgentId}`);
     await agyTab.waitFor({ state: "visible", timeout: 15_000 });
     await agyTab.click();
+
+    // Declarative `mux-home` pill renders on live Mux chats; `mux-model` stays hidden on `native-default` (#194).
+    const agyHomePill = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-home");
+    await agyHomePill.waitFor({ state: "visible", timeout: 15_000 });
+    expect((await agyHomePill.innerText()).trim()).toBe("Mux");
+    expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
 
     const composer = desktopPage.locator("textarea").first();
     await composer.waitFor({ state: "visible", timeout: 15_000 });
@@ -719,11 +754,39 @@ esac
       );
     });
     await desktopPage.screenshot({ path: shot("02-tui-approval-card-1280.png") });
+
+    // Verify declarative `mux-home` and `mux-model` pills on the Mux Claude chat (#194/#195):
+    // `mux-model` sits after `mux-home`, renders with NO dropdown chevron SVG, and opens a read-only info popover.
+    const homePill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible");
+    const modelPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible");
+    await homePill.waitFor({ state: "visible", timeout: 15_000 });
+    await modelPill.waitFor({ state: "visible", timeout: 15_000 });
+    expect((await modelPill.innerText()).trim()).toBe("claude-opus-4-6");
+    const homeBox = await homePill.boundingBox();
+    const modelBox = await modelPill.boundingBox();
+    expect(homeBox).not.toBeNull();
+    expect(modelBox).not.toBeNull();
+    expect(modelBox!.x).toBeGreaterThan(homeBox!.x);
+    expect(await modelPill.locator("svg").count()).toBe(1);
+
+    await modelPill.click();
+    const modelPopover = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model-popover");
+    await modelPopover.waitFor({ state: "visible", timeout: 10_000 });
+    const popoverText = await modelPopover.innerText();
+    expect(popoverText).toContain("Active model");
+    expect(popoverText).toContain("claude-opus-4-6");
+    expect(popoverText).toContain("Use Paseo's model picker to change models.");
+    expect(await modelPopover.locator("[aria-disabled='true'], [role='menuitem']").count()).toBe(0);
+    await desktopPage.keyboard.press("Escape");
+    await modelPopover.waitFor({ state: "detached", timeout: 10_000 });
   }, 60_000);
 
   it("switches to active `paseo/terminal` tab and displays `.xterm` when clicking Open terminal on a workspace with an existing chat tab (PR #175)", async () => {
-    // Workspace `work` already has mounted chat tabs (`E2E Agy Chat`, `E2E Trust Approval`).
-    await openMuxOverview(desktopPage, "e2e-ws");
+    // Clicking the declarative `mux-home` composer pill opens Mux overview directly (#194).
+    const homePill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible");
+    await homePill.waitFor({ state: "visible", timeout: 10_000 });
+    await homePill.click();
+    await desktopPage.getByText("e2e-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
     await desktopPage.screenshot({ path: shot("03-overview-1280.png") });
 
     // `Status: All` lists every pane, plain terminals included: its count is the sum of the other chips, and a search finds
