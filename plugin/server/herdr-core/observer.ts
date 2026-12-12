@@ -9,7 +9,14 @@ import {
 } from "../backend/types.js";
 import { toHcPaneId, toHcWorkspaceId } from "./ids.js";
 import { type JsonRpcResponse, mapHcRpcError } from "./transport.js";
-import { DEFAULT_SPACE_ID, type HcStatus, type HcTerminal, mapHcStatusState } from "./parse.js";
+import {
+  buildProcessInfo,
+  DEFAULT_SPACE_ID,
+  detectHcAgentKind,
+  type HcStatus,
+  type HcTerminal,
+  mapHcStatusState,
+} from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreSnapshots } from "./snapshot.js";
 
@@ -349,7 +356,7 @@ export class HerdrCoreObserver {
     if (kind === "finished" || kind === "removed" || kind === "lost") {
       knownTerminals.delete(addr);
       this.addresses.prune(addr);
-      const prevKind = prev ? this.config.getProbes().mapAppHint(prev.status?.app) : null;
+      const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
       const spaceId = prev?.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID;
       return prevKind
         ? [
@@ -408,7 +415,7 @@ export class HerdrCoreObserver {
     knownTerminals.set(addr, nextTerm);
 
     const mapped = await this.snapshots.mapTerminal(nextTerm);
-    const prevKind = prev ? this.config.getProbes().mapAppHint(prev.status?.app) : null;
+    const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
     const prevStatus = mapHcStatusState(prev?.status);
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;

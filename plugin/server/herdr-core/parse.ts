@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
+import { isShellProcess } from "../shell.js";
 import { toHcPaneId } from "./ids.js";
 
 export const DEFAULT_SPACE_ID = "default";
@@ -160,7 +161,77 @@ export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProc
   };
 }
 
+const SHELL_VALUE_OPTIONS = new Set([
+  "-o",
+  "+o",
+  "-O",
+  "+O",
+  "--rcfile",
+  "--init-file",
+  "--init-command",
+  "-C",
+  "--config",
+  "--env-config",
+]);
+const SHELL_COMMAND_SHORT_FLAG_RE = /^-[A-Za-z]*c[A-Za-z]*$/;
+
+/**
+ * True when the foreground process group is a plain interactive shell rather than a shell wrapper
+ * (`sh -c ...`, `bash wrapper.sh`, or a shell group containing a non-shell child process).
+ */
+export function isPlainShellForeground(
+  proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes">,
+): boolean {
+  const pgid = proc.foreground_process_group_id;
+  if (!pgid) return false;
+  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
+  if (!leader || !isShellProcess(leader)) return false;
+  if (proc.foreground_processes.some((p) => p.pid !== leader.pid && !isShellProcess(p))) {
+    return false;
+  }
+  const rawArgv =
+    leader.argv && leader.argv.length > 0
+      ? leader.argv
+      : leader.cmdline?.trim()
+        ? leader.cmdline.trim().split(/\s+/)
+        : [];
+  const args = rawArgv.slice(1);
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (afterDoubleDash) {
+      return false;
+    }
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    const lower = arg.toLowerCase();
+    if (
+      SHELL_COMMAND_SHORT_FLAG_RE.test(arg) ||
+      lower === "--command" ||
+      lower === "-command" ||
+      lower === "-file" ||
+      lower.startsWith("--command=") ||
+      lower.startsWith("-command=") ||
+      lower.startsWith("-file=")
+    ) {
+      return false;
+    }
+    if (SHELL_VALUE_OPTIONS.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") || arg.startsWith("+")) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo, probes: AgentProbeTable): string | null {
+  if (isPlainShellForeground(proc)) return null;
   const fromApp = probes.mapAppHint(term.status?.app);
   if (fromApp) return fromApp;
   return probes.detectFromProcess(proc);

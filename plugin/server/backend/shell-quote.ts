@@ -17,10 +17,10 @@ export function sanitizeBracketedText(text: string): string {
   return text.replace(/\x1b\[20[01]~|\0/g, "");
 }
 
-/** Non-whitespace C0 control characters (`0x00..0x1f` excluding `\t`, `\n`, `\r`) and DEL (`0x7f`). */
-export const DISALLOWED_CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+/** Non-whitespace C0 control characters (`0x00..0x1f` excluding `\t`, `\n`, `\r`), DEL (`0x7f`), and 8-bit C1 controls (`U+0080..U+009F`). */
+export const DISALLOWED_CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]/;
 
-/** Return the first disallowed C0/DEL control character code point in `text`, or `null` when clean. */
+/** Return the first disallowed C0/DEL/C1 control character code point in `text`, or `null` when clean. */
 export function findDisallowedControlChar(text: string): number | null {
   const match = text.match(DISALLOWED_CONTROL_CHAR_RE);
   return match ? match[0]!.charCodeAt(0) : null;

@@ -30,7 +30,7 @@ export interface AgentProbeTable {
   readonly entries: readonly AgentProcessProbe[];
   /** Detect which registered agent kind occupies `proc`, or `null` if none match. */
   detectFromProcess(proc: PaneProcessInfo): string | null;
-  /** Normalize an OSC/status `app` string to a canonical agent kind (or lowercased passthrough if unknown). */
+  /** Normalize an OSC/status `app` string to a registered canonical agent kind, or `null` if unknown. */
   mapAppHint(app: string | null | undefined): string | null;
   /** True when a probe entry for `kind` provides a local PID session reader. */
   hasPidSessionReader(kind: string): boolean;
@@ -66,7 +66,7 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
     mapAppHint(app: string | null | undefined): string | null {
       const normalized = app?.trim().toLowerCase();
       if (!normalized) return null;
-      return hintToKind.get(normalized) ?? normalized;
+      return hintToKind.get(normalized) ?? null;
     },
     hasPidSessionReader(kind: string): boolean {
       return typeof byKind.get(kind)?.readPidSessionId === "function";

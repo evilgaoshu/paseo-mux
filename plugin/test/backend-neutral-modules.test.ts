@@ -19,6 +19,8 @@ import {
   sanitizeSessionPath,
 } from "../server/backend/session-ref.js";
 import {
+  DISALLOWED_CONTROL_CHAR_RE,
+  findDisallowedControlChar,
   mapAgentExecutable,
   posixQuote,
   posixSingleQuote,
@@ -70,6 +72,29 @@ describe("shared neutral backend modules (#25 F)", () => {
     it("strips bracketed paste markers, NUL bytes, and ANSI sequences", () => {
       expect(sanitizeBracketedText("a\x1b[200~b\x1b[201~c\0d")).toBe("abcd");
       expect(stripAnsi("\u001b]0;title\u0007\u001b[32mhello\u001b[0m")).toBe("hello");
+    });
+
+    it("rejects non-whitespace C0, DEL, and 8-bit C1 controls while allowing whitespace and UTF-8 text", () => {
+      for (const [label, sample, code] of [
+        ["NUL", "a\x00b", 0x00],
+        ["BEL", "a\x07b", 0x07],
+        ["ESC", "a\x1bb", 0x1b],
+        ["US", "a\x1fb", 0x1f],
+        ["DEL", "a\x7fb", 0x7f],
+        ["C1 U+0080", "a\u0080b", 0x80],
+        ["C1 DCS U+0090", "a\u0090b", 0x90],
+        ["C1 CSI U+009B", "a\u009b201~b", 0x9b],
+        ["C1 OSC U+009D", "a\u009d0;title\u009cb", 0x9d],
+        ["C1 APC U+009F", "a\u009fb", 0x9f],
+      ] as const) {
+        expect(DISALLOWED_CONTROL_CHAR_RE.test(sample), label).toBe(true);
+        expect(findDisallowedControlChar(sample), label).toBe(code);
+      }
+
+      for (const clean of ["hello world", "line1\nline2\r\n\tindented", "café\u00a0你好 🚀"]) {
+        expect(DISALLOWED_CONTROL_CHAR_RE.test(clean), clean).toBe(false);
+        expect(findDisallowedControlChar(clean), clean).toBeNull();
+      }
     });
 
     it("rolls up agent statuses with blocked > working > done > idle > unknown priority", () => {
@@ -250,16 +275,29 @@ describe("shared neutral backend modules (#25 F)", () => {
   });
 
   describe("agent-probes.ts & session-ref.ts", () => {
-    it("builds default probe table from harness registry skipping 'any' fallback", () => {
+    it("builds default probe table from harness registry skipping 'any' fallback and rejects unknown app hints", () => {
       const table = buildAgentProbeTable(harnesses);
       expect(table.entries.map((e) => e.kind)).toEqual(["pi", "claude", "codex", "agy"]);
       expect(table.mapAppHint("Antigravity-CLI")).toBe("agy");
       expect(table.mapAppHint("claude-code")).toBe("claude");
-      expect(table.mapAppHint("opencode")).toBe("opencode");
+      expect(table.mapAppHint("opencode")).toBeNull();
+      expect(table.mapAppHint("bash")).toBeNull();
+      expect(table.mapAppHint("forged-app")).toBeNull();
       expect(table.mapAppHint("   ")).toBeNull();
       expect(table.hasPidSessionReader("claude")).toBe(true);
       expect(table.hasPidSessionReader("agy")).toBe(true);
       expect(table.hasPidSessionReader("pi")).toBe(false);
+
+      const customTable = createAgentProbeTable([
+        {
+          kind: "custom-agent",
+          appHints: ["Custom-Alias"],
+          isProcess: () => false,
+        },
+      ]);
+      expect(customTable.mapAppHint("custom-agent")).toBe("custom-agent");
+      expect(customTable.mapAppHint("custom-alias")).toBe("custom-agent");
+      expect(customTable.mapAppHint("unregistered")).toBeNull();
     });
 
     it("resolves layered session refs in strict order and honors injected probes + local/remote gating", async () => {
