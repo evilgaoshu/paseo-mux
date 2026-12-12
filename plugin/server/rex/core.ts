@@ -16,6 +16,7 @@ import {
   DEFAULT_REX_TIMEOUT_MS,
   defaultExecRex,
   defaultReadProcArgv,
+  defaultReadProcTty,
   expandHomePath,
   REMOTE_REX_TIMEOUT_MS,
   resolveRexBin,
@@ -52,8 +53,10 @@ export interface RexClientOptions {
   debounceMs?: number;
   /** Delay between paste event and Enter key on `agent.prompt` (default 80ms). */
   promptEnterDelayMs?: number;
-  /** Optional `/proc/<pid>/cmdline` argv enricher (injectable for deterministic tests). */
+  /** Optional local argv enricher (`/proc/<pid>/cmdline` on Linux, `sharedPsTableCache` on macOS/POSIX; injectable for tests). */
   readProcArgv?: (pid: number) => Promise<string[] | null>;
+  /** Optional local TTY resolver (`/proc/<pid>/fd/0` on Linux, `sharedPsTableCache` on macOS/POSIX; injectable for tests). */
+  readProcTty?: (pid: number) => Promise<string | null>;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
   /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
@@ -190,6 +193,7 @@ export interface RexCoreConfig {
   readonly debounceMs: number;
   readonly promptEnterDelayMs: number;
   readonly readProcArgv: (pid: number) => Promise<string[] | null>;
+  readonly readProcTty: (pid: number) => Promise<string | null>;
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
   /** The injected probe table, else the registered default (resolved on every call). */
   getProbes(): AgentProbeTable;
@@ -219,6 +223,7 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     debounceMs: options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS,
     promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
     readProcArgv: options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv),
+    readProcTty: options.readProcTty ?? (injectedRunner ? async () => null : defaultReadProcTty),
     readProcessInstanceId: options.readProcessInstanceId,
     getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
   };
