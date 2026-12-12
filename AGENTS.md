@@ -51,7 +51,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 **Approvals**
 - Allow sends keys only when the live dialog is the one on the card and the cursor is on a one-time yes; the workspace-trust answer is the one exception. Anything unrecognised, cut off or ambiguous refuses with zero keys sent.
 - Send keys through `pane.guarded_send_keys` with the screen hash and PID. The `approval_dialog` hash may ignore spinners and text outside the dialog, never the question, command, options or cursor.
-- The box-border patterns exist in both `server/harness/approval-options.ts` and `server/backend/guarded-write.ts` because of the import ban. Change both.
+- The box-border patterns exist twice, in `server/harness/approval-options.ts` and in the approval code under `server/backend/`, because backend files cannot import harness ones. Change both.
 
 **Identity and dedup**
 - A process is PID plus start time (`processInstanceId`), not PID alone. Never look up a remote pane's PID in the local process table.
