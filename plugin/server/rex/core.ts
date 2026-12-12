@@ -282,10 +282,23 @@ export class RexBlockRegistry {
   readonly revisionByBlock = new Map<string, number>();
   readonly blockStates = new RexBlockStateTracker();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
+  /**
+   * Foreground PID for which this Rex block has already observed a live OSC 7577 resume record or an explicit
+   * `program_resume_changed` event. Lets `resolveBlockSessionRef` distinguish cold-start `[]` (keep launch `argv`)
+   * from post-`/new` `[]` (suppress stale launch `argv`).
+   */
+  readonly liveResumePidByBlock = new Map<string, number>();
 
   /** Every per-block store; all are keyed by Rex pane id. */
   private stores(): ReadonlyArray<{ keys(): Iterable<string>; delete(key: string): boolean; clear(): void }> {
-    return [this.customNames, this.customNameBaseLabel, this.revisionByBlock, this.blockStates, this.pendingLaunches];
+    return [
+      this.customNames,
+      this.customNameBaseLabel,
+      this.revisionByBlock,
+      this.blockStates,
+      this.pendingLaunches,
+      this.liveResumePidByBlock,
+    ];
   }
 
   private dropKeys(shouldDrop: (key: string) => boolean): void {

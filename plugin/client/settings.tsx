@@ -31,6 +31,7 @@ import {
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
 import { Banner, Button } from "./ui/primitives.js";
 import { paletteFor, useStyles } from "./ui/styles.js";
+import { useRegisterToast } from "./ui/toast-hook.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
@@ -527,7 +528,7 @@ function MuxSettingsForm({
           <SettingsInput
             key={`rex-bin:${activeDraft.syncKey}`}
             label="Rex binary path"
-            hint="Optional path to the rex CLI. Empty uses rex on PATH. Mux never starts a Rex server."
+            hint="Optional path to the rex CLI. Empty checks PATH and standard install locations (such as Rex.app and ~/.local/bin/rex). Mux never starts a Rex server."
             initialValue={activeDraft.rexBin}
             placeholder="auto"
             disabled={settings.saving}
@@ -695,6 +696,7 @@ function MuxSettingsForm({
 }
 
 export function MuxSettings({ host, theme, layout }: PluginSurfaceProps) {
+  useRegisterToast();
   const settings = useSettings(muxSettings);
   const compact = layout?.compact ?? false;
   const styles = useStyles(theme, compact);

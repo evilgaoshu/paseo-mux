@@ -16,6 +16,7 @@ import {
   resolveLayeredSessionRef,
   sanitizeSessionId,
   sanitizeSessionPath,
+  type LiveResumeOutcome,
 } from "../backend/session-ref.js";
 import { parseHcPaneId, sanitizeHcAddrFilename } from "./ids.js";
 
@@ -124,6 +125,7 @@ interface PersistedTerminalsCache {
   path: string;
   mtimeMs: number;
   size: number;
+  ino: number;
   terminals: Record<string, Record<string, unknown>>;
 }
 
@@ -140,7 +142,8 @@ async function readPersistedTerminals(
       persistedCache &&
       persistedCache.path === filePath &&
       persistedCache.mtimeMs === stat.mtimeMs &&
-      persistedCache.size === stat.size
+      persistedCache.size === stat.size &&
+      persistedCache.ino === stat.ino
     ) {
       return persistedCache.terminals;
     }
@@ -148,29 +151,120 @@ async function readPersistedTerminals(
     const rawTerms = parsed?.terminals;
     if (!rawTerms || typeof rawTerms !== "object" || Array.isArray(rawTerms)) return null;
     const terminals = rawTerms as Record<string, Record<string, unknown>>;
-    persistedCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, terminals };
+    persistedCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, terminals };
     return terminals;
   } catch {
     return null;
   }
 }
 
-function argvFromResumeWordEntry(entry: unknown): string[] | null {
+type ParsedHcResumeWord =
+  | { readonly kind: "argv"; readonly argv: string[] }
+  | { readonly kind: "cleared" }
+  | { readonly kind: "stale" }
+  | { readonly kind: "absent" };
+
+function parseHcResumeWordEntry(entry: unknown, expectedPid: number | null): ParsedHcResumeWord {
   if (Array.isArray(entry) && entry.every((item) => typeof item === "string")) {
-    return entry as string[];
+    return entry.length === 0 ? { kind: "cleared" } : { kind: "argv", argv: entry as string[] };
   }
-  if (!entry || typeof entry !== "object") return null;
+  if (!entry || typeof entry !== "object") return { kind: "absent" };
   const obj = entry as Record<string, unknown>;
-  const nested = obj.record && typeof obj.record === "object" ? (obj.record as Record<string, unknown>).argv : obj.argv;
-  if (Array.isArray(nested) && nested.every((item) => typeof item === "string")) {
-    return nested as string[];
+  // An explicit `record: null` means the live process emitted an empty OSC 7577 clear (e.g. Codex `/new`).
+  if ("record" in obj && obj.record === null) {
+    return { kind: "cleared" };
   }
-  return null;
+  const recObj =
+    obj.record && typeof obj.record === "object" && !Array.isArray(obj.record)
+      ? (obj.record as Record<string, unknown>)
+      : obj;
+  // `herdr-core` tracks owner `(pid, start)` liveness via `gone_since`; a non-null timestamp marks an exited/reused process.
+  if (recObj.gone_since !== undefined && recObj.gone_since !== null) {
+    return { kind: "stale" };
+  }
+  const owner =
+    recObj.owner && typeof recObj.owner === "object" && !Array.isArray(recObj.owner)
+      ? (recObj.owner as Record<string, unknown>)
+      : null;
+  if (owner && typeof owner.pid === "number" && expectedPid !== null && owner.pid !== expectedPid) {
+    return { kind: "stale" };
+  }
+  const nested = recObj.argv;
+  if (Array.isArray(nested) && nested.every((item) => typeof item === "string")) {
+    return nested.length === 0 ? { kind: "cleared" } : { kind: "argv", argv: nested as string[] };
+  }
+  return { kind: "absent" };
 }
 
 /**
- * Layer 4: Read-only fallback reading `herdr-core`'s persisted `terminals.json` OSC 7577 `resume.words`
- * (e.g. `pi --session <id|path>` keyed by PID).
+ * Inspect `herdr-core`'s persisted `terminals.json` OSC 7577 `resume.words` for the current foreground PID.
+ *
+ * Safety invariants:
+ * - Local-only: remote addresses (`machine/addr`) always return `{ kind: "absent" }`.
+ * - When `foregroundPid !== null`, inspect ONLY `words[String(foregroundPid)]` — never fall through to other PIDs'
+ *   records left behind by exited processes or cleared by `/new`.
+ * - Reject entries with `gone_since != null` or mismatched `owner.pid` (`herdr-core`'s `owner.start` uses platform
+ *   boot ticks/mach time rather than `ps lstart`, so `herdr-core`'s own `gone_since` + exact PID guard PID reuse).
+ * - Return `{ kind: "cleared" }` when `words[foregroundPid].record === null` (or `argv: []`) so stale launch-time
+ *   `argv` (`codex resume <old>`) is suppressed after in-process `/new`.
+ */
+export async function readHcPersistedResumeState(
+  address: string,
+  agentKind: string,
+  foregroundPid: number | null,
+  opts: HcSessionResolveOptions = {},
+): Promise<LiveResumeOutcome> {
+  const parsedAddr = parseHcPaneId(address);
+  if (!parsedAddr || parsedAddr.includes("/") || !DEFAULT_HOOK_AGENTS.has(agentKind)) {
+    return { kind: "absent" };
+  }
+  const terminals = await readPersistedTerminals(opts);
+  if (!terminals) return { kind: "absent" };
+
+  const entry = terminals[parsedAddr] ?? Object.values(terminals).find((t) => t?.address === parsedAddr);
+  if (!entry || typeof entry !== "object") return { kind: "absent" };
+  const resume = entry.resume as Record<string, unknown> | null | undefined;
+  const words = resume?.words;
+  if (!words || typeof words !== "object") return { kind: "absent" };
+
+  if (Array.isArray(words)) {
+    const parsed = parseHcResumeWordEntry(words, foregroundPid);
+    if (parsed.kind === "cleared") return { kind: "cleared" };
+    if (parsed.kind !== "argv") return { kind: "absent" };
+    const ref = extractSessionRefFromArgv(agentKind, parsed.argv);
+    return ref ? { kind: "ref", info: { source: `hc:${agentKind}`, agent: agentKind, ...ref } } : { kind: "absent" };
+  }
+
+  const map = words as Record<string, unknown>;
+  if (foregroundPid !== null) {
+    const key = String(foregroundPid);
+    if (!Object.hasOwn(map, key)) return { kind: "absent" };
+    const parsed = parseHcResumeWordEntry(map[key], foregroundPid);
+    if (parsed.kind === "cleared") return { kind: "cleared" };
+    if (parsed.kind !== "argv") return { kind: "absent" };
+    const ref = extractSessionRefFromArgv(agentKind, parsed.argv);
+    return ref ? { kind: "ref", info: { source: `hc:${agentKind}`, agent: agentKind, ...ref } } : { kind: "absent" };
+  }
+
+  // Without a foreground PID, accept only when live non-gone entries agree on a single session ref; never guess.
+  let unique: AgentSessionInfo | null = null;
+  for (const val of Object.values(map)) {
+    const parsed = parseHcResumeWordEntry(val, null);
+    if (parsed.kind !== "argv") continue;
+    const ref = extractSessionRefFromArgv(agentKind, parsed.argv);
+    if (!ref) continue;
+    if (!unique) {
+      unique = { source: `hc:${agentKind}`, agent: agentKind, ...ref };
+    } else if (unique.kind !== ref.kind || unique.value !== ref.value) {
+      return { kind: "ambiguous" };
+    }
+  }
+  return unique ? { kind: "ref", info: unique } : { kind: "absent" };
+}
+
+/**
+ * Read-only lookup of `herdr-core`'s persisted `terminals.json` OSC 7577 `resume.words`
+ * (e.g. `codex resume <id>` or `pi --session <id|path>` keyed by live foreground PID).
  */
 export async function readHcPersistedResumeRef(
   address: string,
@@ -178,54 +272,16 @@ export async function readHcPersistedResumeRef(
   foregroundPid: number | null,
   opts: HcSessionResolveOptions = {},
 ): Promise<AgentSessionInfo | null> {
-  const parsedAddr = parseHcPaneId(address);
-  if (!parsedAddr || parsedAddr.includes("/") || !DEFAULT_HOOK_AGENTS.has(agentKind)) return null;
-  const terminals = await readPersistedTerminals(opts);
-  if (!terminals) return null;
-
-  const entry = terminals[parsedAddr] ?? Object.values(terminals).find((t) => t?.address === parsedAddr);
-  if (!entry || typeof entry !== "object") return null;
-  const resume = entry.resume as Record<string, unknown> | null | undefined;
-  const words = resume?.words;
-  if (!words || typeof words !== "object") return null;
-
-  const candidates: Array<{ time: number; argv: string[] }> = [];
-  if (Array.isArray(words)) {
-    const argv = argvFromResumeWordEntry(words);
-    if (argv) candidates.push({ time: 0, argv });
-  } else {
-    const map = words as Record<string, unknown>;
-    if (foregroundPid !== null && Object.hasOwn(map, String(foregroundPid))) {
-      const exact = argvFromResumeWordEntry(map[String(foregroundPid)]);
-      if (exact) {
-        const ref = extractSessionRefFromArgv(agentKind, exact);
-        if (ref) return { source: `hc:${agentKind}`, agent: agentKind, ...ref };
-      }
-    }
-    for (const val of Object.values(map)) {
-      const argv = argvFromResumeWordEntry(val);
-      if (!argv) continue;
-      const time = val && typeof val === "object" && typeof (val as Record<string, unknown>).time === "number"
-        ? ((val as Record<string, unknown>).time as number)
-        : 0;
-      candidates.push({ time, argv });
-    }
-  }
-
-  candidates.sort((a, b) => b.time - a.time);
-  for (const candidate of candidates) {
-    const ref = extractSessionRefFromArgv(agentKind, candidate.argv);
-    if (ref) return { source: `hc:${agentKind}`, agent: agentKind, ...ref };
-  }
-  return null;
+  const outcome = await readHcPersistedResumeState(address, agentKind, foregroundPid, opts);
+  return outcome.kind === "ref" ? outcome.info : null;
 }
 
 /**
  * Resolve `AgentSessionInfo | null` for a `herdr-core` terminal via ordered layers:
  *  1. Hook file (`~/.local/state/paseo-mux/hc-sessions/addr-<addr>.json`) — local only
- *  2. CLI resume flags in `terminal.foreground.argv`
- *  3. Injected native PID session readers from `AgentProbeTable` — local only
- *  4. Read-only `herdr-core` persisted `terminals.json` OSC 7577 `resume.words` — local only
+ *  2. Live PID-matched `herdr-core` persisted `terminals.json` OSC 7577 `resume.words` — local only
+ *  3. CLI resume flags in `terminal.foreground.argv` (suppressed if OSC 7577 explicitly cleared for this PID)
+ *  4. Injected native PID session readers from `AgentProbeTable` — local only
  */
 export async function resolveHcSessionRef(
   input: {
@@ -245,11 +301,11 @@ export async function resolveHcSessionRef(
     pidSourcePrefix: "herdr-core",
     isLocal,
     readHook: (livePids) => readHcSessionHook(input.address, input.agentKind, opts, livePids),
+    readLiveResume: () => readHcPersistedResumeState(input.address, input.agentKind, input.foregroundPid, opts),
+    liveResumeLocalOnly: true,
     foregroundArgv: input.foregroundArgv,
     pid: input.foregroundPid,
     pidContext: { home: opts.home, env: opts.env, procRoot: opts.procRoot },
     probes: opts.probes,
-    readFallback: () => readHcPersistedResumeRef(input.address, input.agentKind, input.foregroundPid, opts),
-    fallbackLocalOnly: true,
   });
 }

@@ -27,7 +27,7 @@ export const muxSettings = defineSettings({
     defaultLaunchBackend: z.enum(LAUNCH_BACKENDS).default("auto"),
     /** Optional explicit Unix socket path for `herdr-core` (`hc`); empty uses `HC_SOCKET`, `${XDG_RUNTIME_DIR}/herdr-core/<session>.sock`, or `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<session>/<session>.sock`. */
     herdrCoreSocketPath: z.string().default(""),
-    /** Optional explicit path to the `rex` binary; empty uses `PATH`. */
+    /** Optional explicit path to the `rex` binary; empty checks `PATH` and standard install locations (e.g. `Rex.app`, `~/.local/bin/rex`). */
     rexBin: z.string().default(""),
     /** Off: no new Pi discovery, import or launch. Open chats stay observable and can finish or stop. */
     enablePi: z.boolean().optional(),

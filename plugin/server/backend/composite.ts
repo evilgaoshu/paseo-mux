@@ -725,6 +725,10 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
             ? caps.hcVersion.trim()
             : pong.version;
         let terminals: number;
+        let remoteTerminals: number | undefined;
+        if (typeof caps?.remoteTerminals === "number" && Number.isFinite(caps.remoteTerminals) && caps.remoteTerminals >= 0) {
+          remoteTerminals = Math.floor(caps.remoteTerminals);
+        }
         if (typeof caps?.liveTerminals === "number" && Number.isFinite(caps.liveTerminals)) {
           terminals = caps.liveTerminals;
         } else if (typeof caps?.terminals === "number" && Number.isFinite(caps.terminals)) {
@@ -732,12 +736,26 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         } else {
           try {
             const panes = PaneListResultSchema.parse(await herdrCore.request("pane.list", {}, reqOptions));
-            terminals = panes.panes.length;
+            let localCount = 0;
+            let remoteCount = 0;
+            for (const pane of panes.panes) {
+              if (remoteHostOf(pane.pane_id) !== null) remoteCount += 1;
+              else localCount += 1;
+            }
+            terminals = localCount;
+            if (remoteTerminals === undefined) remoteTerminals = remoteCount;
           } catch {
             terminals = 0;
           }
         }
-        return { enabled: true, available: true, version, terminals, error: null };
+        return {
+          enabled: true,
+          available: true,
+          version,
+          terminals,
+          ...(remoteTerminals !== undefined ? { remoteTerminals } : {}),
+          error: null,
+        };
       } catch (error) {
         return { enabled: true, available: false, version: null, terminals: 0, error: errorMessage(error) };
       }
@@ -752,17 +770,35 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
           ? caps.rexVersion.trim()
           : pong.version;
         let sessions: number;
+        let remoteSessions: number | undefined;
+        if (typeof caps?.remoteSessions === "number" && Number.isFinite(caps.remoteSessions) && caps.remoteSessions >= 0) {
+          remoteSessions = Math.floor(caps.remoteSessions);
+        }
         if (typeof caps?.sessions === "number" && Number.isFinite(caps.sessions)) {
           sessions = caps.sessions;
         } else {
           try {
             const ws = WorkspaceListResultSchema.parse(await rex.request("workspace.list", {}, reqOptions));
-            sessions = ws.workspaces.length;
+            let localCount = 0;
+            let remoteCount = 0;
+            for (const workspace of ws.workspaces) {
+              if (remoteHostOf(workspace.workspace_id) !== null) remoteCount += 1;
+              else localCount += 1;
+            }
+            sessions = localCount;
+            if (remoteSessions === undefined && remoteCount > 0) remoteSessions = remoteCount;
           } catch {
             sessions = 0;
           }
         }
-        return { enabled: true, available: true, version, sessions, error: null };
+        return {
+          enabled: true,
+          available: true,
+          version,
+          sessions,
+          ...(remoteSessions !== undefined ? { remoteSessions } : {}),
+          error: null,
+        };
       } catch (error) {
         return { enabled: true, available: false, version: null, sessions: 0, error: errorMessage(error) };
       }

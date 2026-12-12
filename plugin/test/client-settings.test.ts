@@ -815,6 +815,17 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     const applyAfterExternal = collectElements(afterExternalBump, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
     expect(applyAfterExternal.props?.disabled).toBe(true);
   });
+
+  it("describes both PATH and standard install locations in the Rex binary path hint (QA-25)", async () => {
+    const tree = await renderSettings();
+    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const hint = String(rexInput.props?.hint ?? "");
+    expect(hint).toContain("PATH");
+    expect(hint).toContain("standard install locations");
+    expect(hint).toContain("Rex.app");
+    expect(hint).toContain("~/.local/bin/rex");
+    expect(hint).not.toContain("Empty uses rex on PATH.");
+  });
 });
 
 describe("MuxSettings Remote host aliases (#248)", () => {

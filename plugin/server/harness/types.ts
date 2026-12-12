@@ -410,6 +410,12 @@ export interface HarnessAdapter {
   readonly binding: BindingMode;
   /** When `agent_session` arrives for a `native-ref` binding; defaults to `"immediate"`. */
   readonly sessionRefTiming?: SessionRefTiming;
+  /**
+   * Optional warning notice emitted once when a `sessionRefTiming: "lazy"` session finishes a turn while its
+   * native session reference is still unresolved (so transcript replies cannot be displayed in chat).
+   * Dismissed automatically if a native session reference is later adopted.
+   */
+  readonly unresolvedSessionNotice?: { readonly title: string; readonly description: string };
   /** How a session learns that a native turn ended. */
   readonly turnEvidence: TurnEvidence;
   /** Directories this adapter's session files may live under (used to confine overview transcript reads). */
