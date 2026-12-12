@@ -1,5 +1,22 @@
-import type { PaseoSessionApi } from "./host.js";
+import type { AgentMetadataPatch, PaseoSessionApi } from "./host.js";
 import { MUX_METADATA_KEY, type MuxAgentMetadata } from "../shared/contracts.js";
+
+function toMetadataPatchValue(payload: MuxAgentMetadata): AgentMetadataPatch[string] {
+  const out: Record<string, AgentMetadataPatch[string]> = {
+    version: payload.version,
+    backend: payload.backend,
+    terminalId: payload.terminalId,
+    paneId: payload.paneId,
+    workspaceId: payload.workspaceId,
+    harness: payload.harness,
+    outcome: payload.outcome,
+    sessionRef: payload.sessionRef,
+  };
+  if (payload.canConfigureModel !== undefined) {
+    out.canConfigureModel = payload.canConfigureModel;
+  }
+  return out;
+}
 
 export const METADATA_RETRY_BASE_MS = 1_000;
 export const METADATA_RETRY_MAX_MS = 30_000;
@@ -98,7 +115,7 @@ export class MetadataMirror {
         this.pending = null;
         return;
       }
-      write = ref.setMetadata({ [MUX_METADATA_KEY]: next.payload });
+      write = ref.setMetadata({ [MUX_METADATA_KEY]: toMetadataPatchValue(next.payload) });
     } catch (error) {
       write = Promise.reject(error);
     }

@@ -189,12 +189,15 @@ export function backendOfTerminalId(terminalId: string): MuxAgentMetadata["backe
 /**
  * Pure builder for the `agent.metadata.mux` payload mirrored onto a Paseo agent.
  * Intentionally excludes live polled runtime state (`inputReady`, working/idle, `canSteer`, `canRestart`).
+ * Optional `canConfigureModel` records whether this validated session supports live model/thinking switching
+ * from Paseo (fixed for the lifetime of a validated active session; flips to `false` on freeze).
  * Returns `null` when `binding.terminalId` does not carry a recognized backend prefix.
  */
 export function buildMuxAgentMetadata(
   binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
   pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
   outcome: MuxAgentMetadata["outcome"],
+  options?: { canConfigureModel?: boolean },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
   if (!backend) return null;
@@ -207,6 +210,7 @@ export function buildMuxAgentMetadata(
     harness: binding.harness,
     outcome,
     sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
+    ...(typeof options?.canConfigureModel === "boolean" ? { canConfigureModel: options.canConfigureModel } : {}),
   };
 }
 
@@ -245,6 +249,7 @@ export class MuxHarnessSession {
   private passiveMetricsBase: ProviderMetric[] | null = null;
   private lastPassiveSnapshot: TranscriptSnapshot | null = null;
   private commandsEmitted = false;
+  private degraded = false;
   private degradedNoticeEmitted = false;
   private unresolvedSessionNoticeEmitted = false;
   /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
@@ -1033,7 +1038,14 @@ export class MuxHarnessSession {
       return null;
     }
     const resolvedTty = nextTty ?? previous?.tty ?? null;
-    const committed = this.commitValidated(agent, process, { pid, tty: resolvedTty, instanceId: identity.instanceId }, seq, effectiveRef);
+    const committed = this.commitValidated(
+      agent,
+      process,
+      { pid, tty: resolvedTty, instanceId: identity.instanceId },
+      seq,
+      effectiveRef,
+      Boolean(identity.degraded),
+    );
     if (committed && identity.degraded && !this.degradedNoticeEmitted) {
       this.degradedNoticeEmitted = true;
       this.emit({
@@ -1060,6 +1072,7 @@ export class MuxHarnessSession {
     occupant: NonNullable<Binding["occupant"]>,
     seq: number,
     discoveredRef?: Binding["sessionRef"],
+    degraded = false,
   ): AgentInfo | null {
     const binding = this.state.binding;
     const previous = binding.occupant;
@@ -1091,6 +1104,7 @@ export class MuxHarnessSession {
     }
     binding.occupant = occupant;
     binding.terminalId = agent.terminal_id;
+    this.degraded = degraded;
     this.state.paneId = agent.pane_id;
     this.state.process = process;
     this.state.status = agent.agent_status;
@@ -1144,13 +1158,33 @@ export class MuxHarnessSession {
     this.syncAgentMetadata();
   }
 
+  /**
+   * True only when this validated session can live-switch model/thinking from Paseo:
+   * active session, adapter implements `configure` + `readConfig`, local pane, and non-degraded control channel.
+   */
+  private canConfigureModel(): boolean {
+    const { binding, outcome } = this.state;
+    const occupant = binding.occupant;
+    return (
+      outcome === "active" &&
+      supportsConfigure(this.adapter) &&
+      Boolean(occupant) &&
+      !this.degraded &&
+      !occupant!.instanceId.startsWith("backend:") &&
+      remoteHostOf(binding.terminalId) === null &&
+      (!this.state.paneId || remoteHostOf(this.state.paneId) === null)
+    );
+  }
+
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */
   private syncAgentMetadata(): void {
     if (this.isAborted || !this.metadataArmed || !this.paseoAgentId) return;
     // "active" means a validated pane; until one is committed only a freeze has anything to report. (A native-ref
     // session is armed at `session.opened` but validates after it.)
     if (this.state.outcome === "active" && !this.committed) return;
-    const payload = buildMuxAgentMetadata(this.state.binding, this.committed, this.state.outcome);
+    const payload = buildMuxAgentMetadata(this.state.binding, this.committed, this.state.outcome, {
+      canConfigureModel: this.canConfigureModel(),
+    });
     if (payload) this.metadata.update(payload);
   }
 
