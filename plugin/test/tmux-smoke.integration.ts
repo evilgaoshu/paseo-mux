@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  GuardedSendKeysResultSchema,
   PaneListResultSchema,
   PaneProcessInfoResultSchema,
   PaneReadResultSchema,
@@ -14,12 +15,13 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { launchAgent } from "../server/launch.js";
-import { createTmuxClient } from "../server/tmux/client.js";
+import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
 import {
   launchTmuxReplayPane,
   loadRecordedTuiSequence,
@@ -621,6 +623,150 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
       await chmod(noExecDir, 0o700).catch(() => undefined);
       await rm(noExecDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 20_000);
+
+  it("refuses agentPrompt, guardedSendKeys, and sendText while a real tmux pane is in copy-mode without cancelling it, and lets raw paneSendKeys exit copy-mode (#193)", async () => {
+    const fakeClaudeProbes = createAgentProbeTable([
+      {
+        kind: "claude",
+        isProcess: (proc) =>
+          proc.foreground_processes.some(
+            (p) =>
+              p.pid === proc.foreground_process_group_id &&
+              [p.name, p.argv0 ?? "", p.cmdline ?? ""].some(
+                (value) => value.includes("fake-copy-mode-tui.mjs") || /(?:^|\/)node$/.test(value),
+              ),
+          ),
+      },
+    ]);
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-copy-mode"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+      snapshotCacheTtlMs: 0,
+      probes: fakeClaudeProbes,
+    });
+
+    const fakeTuiPath = join(workDir, "fake-copy-mode-tui.mjs");
+    const logPath = join(workDir, "copy-mode-submitted.log");
+    await writeFile(logPath, "", "utf8");
+    await writeFile(
+      fakeTuiPath,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "const logFile = process.argv[2];",
+        'let buf = "";',
+        'const rule = "\\x1b[38;5;244m" + "─".repeat(48) + "\\x1b[39m";',
+        "const render = () => {",
+        '  const inputLine = buf.length === 0 ? "\\x1b[39m❯ \\x1b[2mAsk anything\\x1b[0m" : `\\x1b[39m❯ ${buf}`;',
+        '  process.stdout.write("\\x1b[2J\\x1b[H" + ["Fake Copy-Mode TUI", "", rule, inputLine, rule, "  ? for shortcuts"].join("\\n") + "\\n");',
+        "};",
+        "process.stdin.setRawMode(true);",
+        'process.stdin.setEncoding("utf8");',
+        "render();",
+        'process.stdin.on("data", (chunk) => {',
+        '  const cleaned = chunk.replace(/\\x1b\\[20[01]~/g, "");',
+        "  for (const ch of cleaned) {",
+        '    if (ch === "\\x03") process.exit(0);',
+        '    else if (ch === "\\r" || ch === "\\n") { appendFileSync(logFile, buf + "\\n", "utf8"); buf = ""; }',
+        '    else if (ch >= " ") buf += ch;',
+        "  }",
+        "  render();",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "copy-mode" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const paneId = createdWs.root_pane.pane_id;
+    const rawPaneId = parseTmuxPaneId(paneId)!;
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+
+    const readPaneInMode = async (): Promise<string> => {
+      const { stdout } = await execFileAsync("tmux", ["display-message", "-p", "-t", rawPaneId, "#{pane_in_mode}"], {
+        env: tmuxEnv,
+        timeout: 5000,
+      });
+      return stdout.trim();
+    };
+    const readVisible = async () =>
+      PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi: true })).read.text;
+
+    try {
+      const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(fakeTuiPath)} ${JSON.stringify(logPath)}`;
+      await client.sendText(paneId, cmd, {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+
+      const readyScreen = await waitForOutput(readVisible, "? for shortcuts");
+      expect(readyScreen).toContain("Fake Copy-Mode TUI");
+
+      let fgPid = 0;
+      const pidDeadline = Date.now() + 5000;
+      while (Date.now() < pidDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        const candidate = proc.foreground_process_group_id ?? 0;
+        if (candidate > 0 && candidate !== (proc.shell_pid ?? 0)) {
+          fgPid = candidate;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(fgPid).toBeGreaterThan(0);
+
+      const expectedHash = hashGuardedScreen(await readVisible());
+
+      // Enter real tmux copy-mode on the pane.
+      await execFileAsync("tmux", ["copy-mode", "-t", rawPaneId], { env: tmuxEnv, timeout: 5000 });
+      expect(await readPaneInMode()).toBe("1");
+
+      // 1. agentPrompt refuses with agent_not_ready without cancelling copy-mode or writing input
+      await expect(client.agentPrompt({ target: paneId, text: "blocked prompt" })).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(/copy-mode/i),
+      });
+
+      // 2. guardedSendKeys refuses with rejected even though capture-pane still matches expectedHash
+      const guarded = GuardedSendKeysResultSchema.parse(
+        await client.guardedSendKeys(paneId, expectedHash, ["enter"], { expectedPid: fgPid }),
+      );
+      expect(guarded).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: expect.stringMatching(/copy-mode/i),
+      });
+
+      // 3. sendText (literal & bracketed) refuses with a descriptive Error
+      await expect(client.sendText(paneId, "blocked literal", {}, false)).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(/copy-mode/i),
+      });
+      await expect(client.sendText(paneId, "blocked bracketed", {}, true)).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(/copy-mode/i),
+      });
+
+      // Copy-mode must still be active and zero input delivered to the TUI.
+      expect(await readPaneInMode()).toBe("1");
+      expect(await readFile(logPath, "utf8")).toBe("");
+
+      // 4. Raw paneSendKeys still works so a user can send `q` to exit copy-mode manually.
+      await client.paneSendKeys(paneId, ["q"]);
+      const modeAfterQuit = await waitForOutput(readPaneInMode, "0", 5000);
+      expect(modeAfterQuit).toBe("0");
+
+      // 5. Once copy-mode is exited, agentPrompt delivers cleanly.
+      await client.agentPrompt({ target: paneId, text: "delivered after copy-mode" });
+      const submitted = await waitForOutput(() => readFile(logPath, "utf8"), "delivered after copy-mode");
+      expect(submitted.trim()).toBe("delivered after copy-mode");
+    } finally {
+      await client.closeWorkspace(workspaceId).catch(() => undefined);
+      client.dispose();
     }
   }, 20_000);
 });

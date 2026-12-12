@@ -13,6 +13,16 @@ export interface TmuxPaneProcessesDeps {
   snapshots: TmuxSnapshotStore;
 }
 
+export interface TmuxLiveProcess {
+  proc: PaneProcessInfo;
+  paneCurrentCommand: string;
+  paneInMode: boolean;
+  alternateOn: boolean;
+  paneDead: boolean;
+  width: number;
+  height: number;
+}
+
 /** A pane's foreground process and local process identity: live by default, or from the snapshot cache on request. */
 export class TmuxPaneProcesses {
   private readonly execTmux: TmuxExecFn;
@@ -36,8 +46,11 @@ export class TmuxPaneProcesses {
     return (await this.getLiveProcess(paneId, options)).proc;
   }
 
-  /** {@link getProcessInfo} plus tmux's own live `pane_current_command`, for callers that cross-check the two. */
-  async getLiveProcess(paneId: string, options: RequestOptions = {}): Promise<{ proc: PaneProcessInfo; paneCurrentCommand: string }> {
+  /**
+   * {@link getProcessInfo} plus tmux's own live `pane_current_command` and pane mode/dead/dimension state, for
+   * callers that cross-check pane readiness before writing.
+   */
+  async getLiveProcess(paneId: string, options: RequestOptions = {}): Promise<TmuxLiveProcess> {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
     const rawPanes = await safeRawListPanes(this.execTmux, options);
@@ -53,7 +66,15 @@ export class TmuxPaneProcesses {
       },
       { fresh: true },
     );
-    return { proc, paneCurrentCommand: match.command };
+    return {
+      proc,
+      paneCurrentCommand: match.command,
+      paneInMode: match.paneInMode,
+      alternateOn: match.alternateOn,
+      paneDead: match.paneDead,
+      width: match.width,
+      height: match.height,
+    };
   }
 
   /**

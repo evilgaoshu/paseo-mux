@@ -12,7 +12,7 @@ import { isShellForeground, isShellProcess } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { TmuxProcessInspector } from "./process.js";
-import { isNoServerError, safeRawListPanes, type TmuxExecFn } from "./exec.js";
+import { isNoServerError, safeRawListPanes, tmuxPaneWriteBlockReason, type TmuxExecFn } from "./exec.js";
 import type { TmuxLayout } from "./layout.js";
 import type { TmuxPaneProcesses } from "./pane-process.js";
 import type { TmuxSnapshotStore } from "./snapshot.js";
@@ -161,6 +161,16 @@ export class TmuxPaneIo {
     return { type: "ok" };
   }
 
+  private async assertPaneWritable(paneId: string, rawPane: string, options: RequestOptions): Promise<void> {
+    const rawPanes = await safeRawListPanes(this.execTmux, options);
+    const pane = rawPanes.find((p) => p.id === rawPane);
+    if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
+    const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(pane.id), pane);
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
+  }
+
   async sendText(
     paneId: string,
     text: string,
@@ -181,6 +191,7 @@ export class TmuxPaneIo {
           "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
         );
       }
+      await this.assertPaneWritable(paneId, rawPane, options);
       const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
       await this.execTmux(["set-buffer", "-b", bufName, "--", safeText], { signal: options.signal });
       try {
@@ -198,6 +209,7 @@ export class TmuxPaneIo {
         "Literal pane text must not contain control characters; use pane.send_keys for keys",
       );
     }
+    await this.assertPaneWritable(paneId, rawPane, options);
     await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
     this.snapshots.invalidate();
     return { type: "ok" };
@@ -235,6 +247,11 @@ export class TmuxPaneIo {
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const pane = rawPanes.find((p) => p.id === rawPane);
     if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
+
+    const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(pane.id), pane);
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
 
     const proc = await this.inspectProcess(
       {
@@ -331,9 +348,17 @@ export class TmuxPaneIo {
       throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
-    // Re-verify foreground occupant right before writing so we never type a prompt into a shell.
+    // Re-verify foreground occupant and pane mode right before writing so we never type a prompt into a shell,
+    // copy-mode, or dead pane.
     const probes = this.getProbes();
-    const { proc, paneCurrentCommand } = await this.processes.getLiveProcess(agent.pane_id, options);
+    const { proc, paneCurrentCommand, paneInMode, paneDead } = await this.processes.getLiveProcess(
+      agent.pane_id,
+      options,
+    );
+    const blockReason = tmuxPaneWriteBlockReason(agent.pane_id, { paneInMode, paneDead });
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
     // tmux reads `pane_current_command` from the tty's foreground group at this very moment: a shell there means the
     // agent has exited, whatever the process scan says.
     if (isShellProcess({ name: paneCurrentCommand })) {
