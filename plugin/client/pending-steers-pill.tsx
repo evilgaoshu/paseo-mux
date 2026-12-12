@@ -39,6 +39,8 @@ const selectIsLiveMuxAgent = (agent: { provider: string; archivedAt?: string | n
   typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
 type UseSubscriptionFn = typeof PaseoClient.useSubscription;
+type UseAgentFn = typeof PaseoClient.useAgent;
+type UseWorkspaceFn = typeof PaseoClient.useWorkspace;
 type UsePaseoFn = typeof PaseoClient.usePaseo;
 type UseRpcFn = typeof PaseoClient.useRpc;
 type UseToastFn = typeof PaseoUi.useToast;
@@ -48,6 +50,16 @@ type SuggestFoldersFn = (input: { query: string }) => Promise<{ resolved: string
 
 function getUseSubscription(): UseSubscriptionFn | undefined {
   const candidate = (PaseoClient as Partial<typeof PaseoClient>).useSubscription;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+function getUseAgent(): UseAgentFn | undefined {
+  const candidate = (PaseoClient as Partial<typeof PaseoClient>).useAgent;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+function getUseWorkspace(): UseWorkspaceFn | undefined {
+  const candidate = (PaseoClient as Partial<typeof PaseoClient>).useWorkspace;
   return typeof candidate === "function" ? candidate : undefined;
 }
 
@@ -71,9 +83,21 @@ function getCopyText(): CopyTextFn | undefined {
   return typeof candidate === "function" ? candidate : undefined;
 }
 
+const noopUseAgent = (_agentId: string): AgentRefSnapshot | null => null;
+const noopUseWorkspace = (_workspaceId: string): { readonly cwd?: string | null } | null => null;
 const noopUsePaseo = (): PluginPaseoApi | null => null;
 const noopUseRpc = (): null => null;
 const noopUseToast = (): ToastApi | null => null;
+
+function useOptionalAgent(agentId: string): AgentRefSnapshot | null {
+  const hook = getUseAgent();
+  return (hook ? hook(agentId) : noopUseAgent(agentId)) as AgentRefSnapshot | null;
+}
+
+function useOptionalWorkspace(workspaceId: string): { readonly cwd?: string | null } | null {
+  const hook = getUseWorkspace();
+  return (hook ? hook(workspaceId) : noopUseWorkspace(workspaceId)) as { readonly cwd?: string | null } | null;
+}
 
 function useOptionalPaseo(): PluginPaseoApi | null {
   const hook = getUsePaseo() ?? noopUsePaseo;
@@ -186,8 +210,18 @@ function readBoundTerminalContext(
   paseo: PluginPaseoApi | null,
   agentId: string,
   workspaceId: string,
+  liveAgent?: AgentRefSnapshot | null,
+  liveWorkspace?: { readonly cwd?: string | null } | null,
 ): { readonly terminalId: string | null; readonly cwd: string | null } {
-  if (!paseo) return { terminalId: null, cwd: null };
+  const hookTerminalId = boundTerminalIdOf(liveAgent);
+  const hookAgentCwd =
+    typeof liveAgent?.cwd === "string" && liveAgent.cwd.trim() ? liveAgent.cwd.trim() : null;
+  const hookWorkspaceCwd =
+    typeof liveWorkspace?.cwd === "string" && liveWorkspace.cwd.trim() ? liveWorkspace.cwd.trim() : null;
+  if (hookTerminalId) {
+    return { terminalId: hookTerminalId, cwd: hookAgentCwd ?? hookWorkspaceCwd };
+  }
+  if (!paseo) return { terminalId: null, cwd: hookAgentCwd ?? hookWorkspaceCwd };
   let agentSnapshot: AgentRefSnapshot | null = null;
   try {
     const ref = (
@@ -203,22 +237,24 @@ function readBoundTerminalContext(
   }
   const terminalId = boundTerminalIdOf(agentSnapshot);
   const agentCwd =
-    typeof agentSnapshot?.cwd === "string" && agentSnapshot.cwd.trim() ? agentSnapshot.cwd.trim() : null;
+    typeof agentSnapshot?.cwd === "string" && agentSnapshot.cwd.trim() ? agentSnapshot.cwd.trim() : hookAgentCwd;
   if (agentCwd) return { terminalId, cwd: agentCwd };
 
-  let workspaceCwd: string | null = null;
-  try {
-    const wsRef = (
-      paseo as {
-        workspaces?: {
-          ref?: (id: string) => { current?: () => { cwd?: string | null } | null };
-        };
-      }
-    )?.workspaces?.ref?.(workspaceId);
-    const wsSnap = typeof wsRef?.current === "function" ? wsRef.current() : null;
-    workspaceCwd = typeof wsSnap?.cwd === "string" && wsSnap.cwd.trim() ? wsSnap.cwd.trim() : null;
-  } catch {
-    workspaceCwd = null;
+  let workspaceCwd: string | null = hookWorkspaceCwd;
+  if (!workspaceCwd) {
+    try {
+      const wsRef = (
+        paseo as {
+          workspaces?: {
+            ref?: (id: string) => { current?: () => { cwd?: string | null } | null };
+          };
+        }
+      )?.workspaces?.ref?.(workspaceId);
+      const wsSnap = typeof wsRef?.current === "function" ? wsRef.current() : null;
+      workspaceCwd = typeof wsSnap?.cwd === "string" && wsSnap.cwd.trim() ? wsSnap.cwd.trim() : null;
+    } catch {
+      workspaceCwd = null;
+    }
   }
   return { terminalId, cwd: workspaceCwd };
 }
@@ -299,6 +335,8 @@ export function PendingSteersPopover({
   openScreen,
 }: PluginComposerPillPopoverProps) {
   const snapshot = usePendingSteersStoreSnapshot(agentId);
+  const liveAgent = useOptionalAgent(agentId);
+  const liveWorkspace = useOptionalWorkspace(workspaceId);
   const paseo = useOptionalPaseo();
   const suggestFolders = useOptionalSuggestFolders();
   const toast = useOptionalToast();
@@ -322,7 +360,7 @@ export function PendingSteersPopover({
   const headerText = formatPendingSteersHeader(items.length, harnessLabel);
   const monoFont = monoFontFamily();
 
-  const boundContext = readBoundTerminalContext(paseo, agentId, workspaceId);
+  const boundContext = readBoundTerminalContext(paseo, agentId, workspaceId, liveAgent, liveWorkspace);
   const terminalAction = resolvePendingSteersTerminalAction({
     terminalId: boundContext.terminalId,
     cwd: boundContext.cwd,

@@ -30,6 +30,25 @@ import {
   type OverviewTab,
   type OverviewWorkspace,
 } from "../shared/rpc.js";
+import {
+  assertDaemonLogClean,
+  assertPluginLogsClean,
+  auditDaemonLogFiles,
+  type DaemonLogGateOptions,
+  formatLogViolations,
+} from "./support/e2e-log-gate.js";
+
+const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
+  allowlist: [
+    {
+      id: "intentional_negative_routing_errors",
+      pattern:
+        /^(?=.*Error handling message)(?=.*(?:backend is disabled under backendMode=|conflicts with requested backend)).*$/,
+      reason:
+        "Tests intentionally exercise conflicting backend options and disabled-backend creation requests and assert rejection.",
+    },
+  ],
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -406,7 +425,16 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       }
     }
 
-    // 4. Delete sandbox directory and confirm removal.
+    // 4. Audit flushed daemon.log + daemon.out after daemon exit and before deleting sandbox directory.
+    if (paseoHome) {
+      const logViolations = await auditDaemonLogFiles(
+        { paseoHome, daemonOutPath: daemonLog },
+        DAEMON_LOG_GATE_OPTIONS,
+      );
+      if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
+    }
+
+    // 5. Delete sandbox directory and confirm removal.
     if (root) {
       await rm(root, { recursive: true, force: true });
       if (existsSync(root)) problems.push(`sandbox ${root} was not removed`);
@@ -686,10 +714,7 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
   }, 60_000);
 
   it("logged no uncaught errors or schema failures", async () => {
-    const logs = await client.getPluginLogs(PLUGIN_ID);
-    expect(logs.some((entry) => entry.message.includes("Plugin ready"))).toBe(true);
-    const bad = logs.filter((entry) =>
-      entry.stream === "stderr" || /uncaught|unhandled|ZodError|TypeError|ReferenceError|SyntaxError|Plugin failed/i.test(entry.message));
-    expect(bad).toEqual([]);
+    assertPluginLogsClean(await client.getPluginLogs(PLUGIN_ID));
+    await assertDaemonLogClean({ paseoHome, daemonOutPath: daemonLog }, DAEMON_LOG_GATE_OPTIONS);
   }, 30_000);
 });
