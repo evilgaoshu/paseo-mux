@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { overviewAgentSchema } from "../shared/rpc.js";
 import { clockText, clockTextMs, cacheColdAtMs, classifyCache, cacheText, stateDurationText, tickIntervalMs } from "../client/time.js";
-import { detailLines, rowTexts, rowTickIntervalMs } from "../client/row.js";
+import { detailLines, formatBlockingSubprocess, rowTexts, rowTickIntervalMs } from "../client/row.js";
 import type { FlatAgent } from "../client/view.js";
 import { agentLabel } from "../client/helpers.js";
 
@@ -379,5 +379,39 @@ describe("finished-unseen wording", () => {
     const plainRow = rowTexts(plain({ finishedUnseen: true }), "zsh", NOW, { compact: true, grouped: true });
     expect(plainRow.place).toBe("Shell · one");
     expect(plainRow.speech).not.toContain("finished, unseen");
+  });
+
+  it("formats and displays blockingSubprocess hints on Working panes only, preserving alert priority", () => {
+    expect(formatBlockingSubprocess({ command: "npm test", elapsedSec: 42 })).toBe("npm test · 42s");
+    expect(formatBlockingSubprocess({ command: "cargo build", elapsedSec: 135 })).toBe("cargo build · 2m 15s");
+    expect(formatBlockingSubprocess({ command: "make", elapsedSec: 3660 })).toBe("make · 1h 1m");
+    expect(formatBlockingSubprocess({ command: "sleep", elapsedSec: null })).toBe("sleep");
+    expect(formatBlockingSubprocess(null)).toBeNull();
+
+    const working = item({
+      status: "working",
+      blockingSubprocess: { command: "npm test", elapsedSec: 42 },
+    });
+    expect(rowTexts(working, "Fix tests", NOW, { compact: false, grouped: true }).times).toBe("npm test · 42s");
+    expect(rowTexts(working, "Fix tests", NOW, { compact: true, grouped: true }).times).toBe("npm test · 42s");
+    expect(rowTexts(working, "Fix tests", NOW, { compact: false, grouped: true, expanded: true }).times).toContain("npm test · 42s");
+    expect(detailLines(working, NOW)).toContainEqual({ label: "Running", value: "npm test · 42s" });
+
+    // Idle and plain panes never display a blockingSubprocess hint.
+    const idle = item({
+      status: "idle",
+      blockingSubprocess: { command: "npm test", elapsedSec: 42 },
+    });
+    expect(rowTexts(idle, "Fix tests", NOW, { compact: false, grouped: true }).times).not.toContain("npm test");
+    expect(detailLines(idle, NOW).some((line) => line.label === "Running")).toBe(false);
+
+    // Input alerts (degraded/read-only) still win compact line-2 priority over the subprocess hint.
+    const degradedWorking = item({
+      status: "working",
+      inputMode: "degraded",
+      inputReady: false,
+      blockingSubprocess: { command: "npm test", elapsedSec: 42 },
+    });
+    expect(rowTexts(degradedWorking, "Fix tests", NOW, { compact: false, grouped: true }).times).toBe("degraded (fallback)");
   });
 });

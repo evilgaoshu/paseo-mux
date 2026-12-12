@@ -27,6 +27,7 @@ import { type Browser, type BrowserContext, chromium, type Page } from "playwrig
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { UPSTREAM_BASELINES } from "../server/compat.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -39,8 +40,7 @@ const TRUST_FIXTURE_PATH = join(PLUGIN_DIR, "test", "fixtures", "tui", "claude",
 const SCREENSHOT_DIR = resolve(
   process.env.PASEO_MUX_E2E_SCREENSHOT_DIR?.trim() || join(PLUGIN_DIR, "test-results", "e2e-frontend-screenshots"),
 );
-// TODO(#215): read from plugin/server/compat.ts once landed
-const PINNED_PASEO_VERSION = process.env.PASEO_MUX_E2E_PASEO_VERSION?.trim() || "0.21.1";
+const PINNED_PASEO_VERSION = process.env.PASEO_MUX_E2E_PASEO_VERSION?.trim() || UPSTREAM_BASELINES.paseo.version;
 const PASEO_BIN = process.env.PASEO_MUX_E2E_PASEO_BIN?.trim() || "paseo";
 const STRICT_VERSION = process.env.PASEO_MUX_E2E_STRICT_VERSION === "1";
 const REQUIRED = process.env.PASEO_MUX_E2E_REQUIRED === "1";
@@ -357,7 +357,7 @@ describe.skipIf(!runnable)("real Paseo frontend Playwright E2E (test:e2e:fronten
   }
 
   beforeAll(async () => {
-    // Version alignment check against the pinned CI baseline (`@getpaseo/cli@0.21.1`).
+    // Version alignment check against the pinned CI baseline (`UPSTREAM_BASELINES.paseo.version` in `server/compat.ts`).
     if (paseoVersion && paseoVersion !== PINNED_PASEO_VERSION) {
       const message = `Paseo CLI version mismatch: running ${paseoVersion} (${PASEO_BIN}), pinned baseline is ${PINNED_PASEO_VERSION}. Set PASEO_MUX_E2E_PASEO_BIN or PASEO_WEB_UI_DIST_DIR to align.`;
       if (STRICT_VERSION) throw new Error(message);

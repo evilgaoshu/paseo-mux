@@ -351,6 +351,8 @@ export interface CliVersionProbeSpec {
   readonly args: readonly string[];
   /** Optional fallback argument vectors tried only when `args` yields no version. */
   readonly fallbackArgs?: readonly (readonly string[])[];
+  /** Verified minimum CLI version baseline used for non-blocking compatibility warnings. */
+  readonly verifiedBaseline?: string;
 }
 
 export interface HarnessAdapter {

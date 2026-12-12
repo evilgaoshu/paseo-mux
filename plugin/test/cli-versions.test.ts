@@ -78,10 +78,11 @@ describe("probeCliVersions", () => {
     ]);
   });
 
-  it("probes backend and adapter-declared agent CLIs in parallel with expected args and REX_AUTOSTART=0", async () => {
+  it("probes paseo, backend, and adapter-declared agent CLIs in parallel with expected args and REX_AUTOSTART=0", async () => {
     const seen: CliVersionTarget[] = [];
     const gates: Array<() => void> = [];
     const versions: Record<string, string | null> = {
+      paseo: "0.20.3\n",
       herdrCore: "hc 0.1.23\n",
       rex: "rex 1.0.1\ncommit: abc123\n",
       tmux: "tmux 3.5a\n",
@@ -95,7 +96,7 @@ describe("probeCliVersions", () => {
       seen.push(target);
       await new Promise<void>((resolve) => {
         gates.push(resolve);
-        if (gates.length === 7) {
+        if (gates.length === 8) {
           for (const release of gates) release();
         }
       });
@@ -110,6 +111,7 @@ describe("probeCliVersions", () => {
     });
 
     expect(seen.map((t) => [t.id, t.command, t.args])).toEqual([
+      ["paseo", "paseo", ["--version"]],
       ["herdrCore", "herdr-core", ["--version"]],
       ["rex", "rex", ["--autostart=false", "version"]],
       ["tmux", "tmux", ["-V"]],
@@ -120,6 +122,7 @@ describe("probeCliVersions", () => {
     ]);
     expect(seen.find((t) => t.id === "rex")?.extraEnv).toEqual({ REX_AUTOSTART: "0" });
     expect(result).toEqual({
+      paseo: "0.20.3",
       backends: {
         herdrCore: "hc 0.1.23",
         rex: "rex 1.0.1",
@@ -157,8 +160,9 @@ describe("probeCliVersions", () => {
       run,
     });
 
-    expect(seen).toEqual(["herdrCore", "rex", "tmux", "claude", "pi"]);
+    expect(seen).toEqual(["paseo", "herdrCore", "rex", "tmux", "claude", "pi"]);
     expect(res).toEqual({
+      paseo: "paseo 1.0.0",
       backends: {
         herdrCore: "herdrCore 1.0.0",
         rex: "rex 1.0.0",
@@ -214,55 +218,57 @@ describe("probeCliVersions", () => {
       run,
     };
 
-    // Concurrent calls share one in-flight probe (herdrCore, rex[version + --version fallback], tmux, pi = 5 runner calls).
+    // Concurrent calls share one in-flight probe (paseo, herdrCore, rex[version + --version fallback], tmux, pi = 6 runner calls).
     const [a, b] = await Promise.all([probeCliVersions(opts), probeCliVersions(opts)]);
-    expect(calls).toBe(5);
+    expect(calls).toBe(6);
     expect(a.backends.herdrCore).toBe("hc 0.1.1");
     expect(b.backends.herdrCore).toBe("hc 0.1.1");
 
     // Mutating returned object does not corrupt cache.
     a.backends.herdrCore = "mutated";
+    a.paseo = "mutated";
     const c = await probeCliVersions(opts);
-    expect(calls).toBe(5);
+    expect(calls).toBe(6);
     expect(c.backends.herdrCore).toBe("hc 0.1.1");
+    expect(c.paseo).toBeNull();
 
     // Different rexBin or PATH uses a separate cache key.
     await probeCliVersions({ ...opts, rexBin: "/opt/rex" });
-    expect(calls).toBe(10);
+    expect(calls).toBe(12);
 
     // Advancing within TTL still hits cache.
     clock += 59_999;
     versionNum = 2;
     const withinTtl = await probeCliVersions(opts);
-    expect(calls).toBe(10);
+    expect(calls).toBe(12);
     expect(withinTtl.backends.herdrCore).toBe("hc 0.1.1");
 
     // Advancing past TTL triggers a fresh probe.
     clock += 1;
     const expired = await probeCliVersions(opts);
-    expect(calls).toBe(15);
+    expect(calls).toBe(18);
     expect(expired.backends.herdrCore).toBe("hc 0.1.2");
 
     // force: true bypasses and refreshes cache.
     versionNum = 3;
     const forced = await probeCliVersions({ ...opts, force: true });
-    expect(calls).toBe(20);
+    expect(calls).toBe(24);
     expect(forced.backends.herdrCore).toBe("hc 0.1.3");
     const afterForce = await probeCliVersions(opts);
-    expect(calls).toBe(20);
+    expect(calls).toBe(24);
     expect(afterForce.backends.herdrCore).toBe("hc 0.1.3");
 
     // clearCliVersionsCache resets cache immediately.
     versionNum = 4;
     clearCliVersionsCache();
     const afterClear = await probeCliVersions(opts);
-    expect(calls).toBe(25);
+    expect(calls).toBe(30);
     expect(afterClear.backends.herdrCore).toBe("hc 0.1.4");
 
     // ttlMs: 0 bypasses cache every time.
     versionNum = 5;
     const uncached = await probeCliVersions({ ...opts, ttlMs: 0 });
-    expect(calls).toBe(30);
+    expect(calls).toBe(36);
     expect(uncached.backends.herdrCore).toBe("hc 0.1.5");
   });
 
@@ -315,6 +321,7 @@ describe("probeCliVersions", () => {
     });
 
     expect(res).toEqual({
+      paseo: null,
       backends: { herdrCore: null, rex: null, tmux: "tmux 3.8" },
       agents: { pi: "~/.local/bin/pi 1.8.0" },
     });
@@ -324,6 +331,7 @@ describe("probeCliVersions", () => {
     setDefaultCliVersionRunner(async (target) => (target.id === "tmux" ? "tmux 3.9" : null));
     const res = await probeCliVersions({ env: { PATH: "/usr/bin" }, home: "/Users/bob" });
     expect(res).toEqual({
+      paseo: null,
       backends: { herdrCore: null, rex: null, tmux: "tmux 3.9" },
       agents: {},
     });
@@ -333,6 +341,7 @@ describe("probeCliVersions", () => {
 describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
   it("captures stdout, falls back to stderr, closes stdin immediately, and passes --autostart=false + REX_AUTOSTART=0", async () => {
     const binDir = await makeTempDir();
+    await writeExecScript(binDir, "paseo", 'printf "0.20.3\\n"');
     await writeExecScript(binDir, "herdr-core", 'printf "hc 0.1.23\\n"');
     // Mimics real Superlogical `rex 1.0.1` which supports `rex --autostart=false version` and rejects `--version` with exit 2:
     await writeExecScript(
@@ -363,6 +372,7 @@ describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
     });
 
     expect(res).toEqual({
+      paseo: "0.20.3",
       backends: {
         herdrCore: "hc 0.1.23",
         rex: "rex 1.0.1 autostart=0",

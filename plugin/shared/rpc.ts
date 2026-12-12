@@ -17,6 +17,15 @@ export type PaneAgentStatus = z.infer<typeof agentStatusSchema>;
 export const inputModeSchema = z.enum(["companion", "degraded", "readonly"]);
 export type InputMode = z.infer<typeof inputModeSchema>;
 
+/** Display-only summary of the longest-running descendant subprocess under a local agent PID. */
+export const blockingSubprocessSchema = z.object({
+  /** Short sanitized command label (e.g. `npm test`), never raw paths or secrets. */
+  command: z.string().min(1).max(80),
+  /** Elapsed wall-clock runtime in seconds, or null when unavailable. */
+  elapsedSec: z.number().int().nonnegative().nullable(),
+});
+export type BlockingSubprocess = z.infer<typeof blockingSubprocessSchema>;
+
 export const backendKindSchema = z.enum(["herdr-core", "tmux", "rex"]);
 export type BackendKind = z.infer<typeof backendKindSchema>;
 
@@ -166,6 +175,8 @@ export const overviewAgentSchema = z.object({
    * when the backend didn't say.
    */
   sessionRef: z.object({ kind: z.string(), value: z.string() }).nullable().default(null),
+  /** Display-only longest-running descendant subprocess for a local Working agent; never used for control decisions. */
+  blockingSubprocess: blockingSubprocessSchema.nullable().default(null),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 
@@ -274,6 +285,7 @@ export const muxOverviewRpc = defineRpc({
  * so bug reports still include installed CLI versions when a backend server is stopped or unreachable.
  */
 export const cliVersionsSchema = z.object({
+  paseo: z.string().nullable().optional(),
   backends: z.object({
     herdrCore: z.string().nullable(),
     rex: z.string().nullable(),
@@ -282,6 +294,22 @@ export const cliVersionsSchema = z.object({
   agents: z.record(z.string(), z.string().nullable()),
 });
 export type CliVersions = z.infer<typeof cliVersionsSchema>;
+
+export const compatWarningReasonSchema = z.enum(["older", "major-mismatch", "unparsable"]);
+export type CompatWarningReason = z.infer<typeof compatWarningReasonSchema>;
+
+/** Non-blocking upstream dependency version drift warning surfaced in `mux.diagnostics`. */
+export const compatWarningSchema = z.object({
+  /** Dependency identifier (`"herdrCore"`, `"rex"`, `"tmux"`, `"paseo"`, or an adapter id). */
+  dependency: z.string().min(1).max(64),
+  /** Verified baseline version maintained in `server/compat.ts` or the adapter declaration. */
+  baseline: z.string().min(1).max(40),
+  /** Sanitized detected version string. */
+  detected: z.string().min(1).max(120),
+  reason: compatWarningReasonSchema,
+  message: z.string().min(1).max(240),
+});
+export type CompatWarning = z.infer<typeof compatWarningSchema>;
 
 /**
  * Everything a bug report needs from the daemon side, and nothing else: no prompts, titles, folders,
@@ -310,10 +338,13 @@ export const diagnosticsSchema = z.object({
   backends: backendsHealthSchema.optional(),
   /** Installed backend & agent CLI versions (`--version` / `-V`), independent of live daemon connectivity. */
   cliVersions: cliVersionsSchema.optional(),
+  /** Non-blocking compatibility warnings when detected upstream versions drift from verified baselines. */
+  compatWarnings: z.array(compatWarningSchema).optional(),
   agents: z.array(z.object({
     paneId: z.string(),
     inputReady: z.boolean().nullable(),
     inputMode: inputModeSchema.nullable().optional(),
+    blockingSubprocess: blockingSubprocessSchema.optional(),
   })),
   counts: z.object({
     agents: z.number().int(),
