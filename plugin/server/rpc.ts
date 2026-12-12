@@ -10,7 +10,7 @@ import { muxPendingSteersRpc, muxPendingSteersSub, type PendingSteersSnapshot } 
 import { createAttachCommands } from "./rpc-attach.js";
 import { createActiveBackendResolver } from "./rpc-backend.js";
 import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
-import { registerDiagnosticsRpc, registerOverviewRpc } from "./rpc-overview.js";
+import { registerDiagnosticsRpc, registerOverviewRpc, registerRexStatusRpc } from "./rpc-overview.js";
 import { createOverviewSubscriptionHub, type OverviewSubscriptionHub } from "./rpc-overview-sub.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "./rpc-pane-seen.js";
 import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCloseRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
@@ -124,6 +124,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerOverviewRpc(server, ctx);
   overviewHub = createOverviewSubscriptionHub(server, ctx, { isStopped });
   registerDiagnosticsRpc(server, ctx);
+  registerRexStatusRpc(server, ctx);
   registerDuplicatesArchiveRpc(server, ctx);
   registerAgentRestartRpc(server, ctx);
   registerChatReadyRpc(server, ctx);

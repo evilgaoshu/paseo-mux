@@ -1,5 +1,6 @@
 import { memo, useCallback } from "react";
 import { Text, View } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection, type SectionNewTarget } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
@@ -139,12 +140,13 @@ function remoteWorkspaceFootnote(
  * host badge, harness icon + name, backend badge, or activity bucket label), its panes as rows with non-redundant
  * row badges, remote host footnote, and "+" when grouped by project.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, hideRemoteFootnote = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
   multiBackend?: boolean;
   canEnablePiInput?: boolean;
+  hideRemoteFootnote?: boolean;
   remoteHosts?: RemoteHostsState | null;
   compact: boolean;
   theme: Theme;
@@ -165,7 +167,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   const supportsRemoteHosts = sectionBackends.some((backend) => backend === "herdr-core" || backend === "rex");
   // A section with a local pane is badged local, naming its remote machines too: "local, homelab".
   const isRemote = !hosts.includes(LOCAL_HOST);
-  const footnote = remoteWorkspaceFootnote(remoteMachines, isRemote, supportsRemoteHosts, remoteHosts);
+  const footnote = hideRemoteFootnote ? null : remoteWorkspaceFootnote(remoteMachines, isRemote, supportsRemoteHosts, remoteHosts);
   const showProjectHost = groupBy === "project" && (remoteMachines.length > 0 || multiHost);
   const showNew = Boolean(navigation) && groupBy === "project";
   const targetWorkspaceId = "newWorkspaceId" in section ? (section.newWorkspaceId ?? null) : workspace.id;
@@ -268,7 +270,15 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
         {items.length === 0 ? (
           <View style={[styles.footnote, styles.row, { borderTopWidth: 0 }]}>
             <Text style={[styles.muted, styles.grow]}>No agents running here.</Text>
-            {showNew ? <RowButton label="Open terminal" accessibilityLabel={`Open a terminal in ${title}`} onPress={handleNew} styles={styles} /> : null}
+            {showNew ? (
+              <RowButton
+                icon={<Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />}
+                label="Terminal"
+                accessibilityLabel={`Terminal in ${title}`}
+                onPress={handleNew}
+                styles={styles}
+              />
+            ) : null}
           </View>
         ) : null}
         {items.map((item, index) => (

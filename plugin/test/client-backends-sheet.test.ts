@@ -8,6 +8,7 @@ vi.mock("react", async () => {
   return {
     ...actual,
     useCallback: <T,>(fn: T) => fn,
+    useState: <T,>(init: T | (() => T)) => [typeof init === "function" ? (init as () => T)() : init, vi.fn()] as const,
   };
 });
 
@@ -29,10 +30,12 @@ const ErrorText = ({ error }: { error?: string | null }) =>
 const SheetSection = ({ children }: { children?: unknown }) => children;
 const BackendIcon = "BackendIcon";
 const Badge = "Badge";
+const Button = "Button";
 
 vi.mock("../client/ui/primitives.js", () => ({
   BackendIcon,
   Badge,
+  Button,
   ErrorText,
   SheetSection,
 }));
@@ -117,9 +120,13 @@ async function loadBackendsSheet() {
   return (await import(modPath)) as {
     BackendsSheet: (props: Record<string, unknown>) => ElementNode;
     backendModeLabel: (mode: BackendsHealth["mode"]) => string;
-    backendStatusRows: (backends: BackendsHealth | undefined) => Array<{
+    backendStatusRows: (
+      backends: BackendsHealth | undefined,
+      workspaces?: readonly unknown[],
+    ) => Array<{
       backend: string;
       label: string;
+      version: string | null;
       statusLabel: string;
       tone: string;
       detail: string | null;
@@ -149,14 +156,16 @@ describe("BackendsSheet", () => {
       {
         backend: "herdr-core",
         label: "herdr-core",
+        version: "0.2.0",
         statusLabel: "Connected",
         tone: "success",
-        detail: "0.2.0 · 1 terminal",
+        detail: "1 terminal",
         isError: false,
       },
       {
         backend: "rex",
         label: "Rex",
+        version: null,
         statusLabel: "Unavailable",
         tone: "danger",
         detail: "socket not found",
@@ -165,6 +174,7 @@ describe("BackendsSheet", () => {
       {
         backend: "tmux",
         label: "tmux",
+        version: null,
         statusLabel: "Disabled",
         tone: "muted",
         detail: null,
@@ -173,32 +183,99 @@ describe("BackendsSheet", () => {
     ]);
   });
 
-  it("renders structured per-backend rows with BackendIcon, semantic Badges, selectable metadata, and the Mux settings hint", async () => {
+  it("renders structured per-backend rows with unified local + remote Overview counts, zero duplicate header versions, and Open Mux settings button", async () => {
     const { BackendsSheet } = await loadBackendsSheet();
+    const mkPane = (terminalId: string, backend: "herdr-core" | "rex" | "tmux") => ({
+      backend,
+      terminalId,
+      paneId: terminalId,
+      name: null,
+      title: "Agent",
+      kind: "claude",
+      harness: "Claude Code",
+      provider: "mux-claude",
+      status: "idle",
+      cwd: "/repo",
+      paseoAgentId: null,
+      duplicateChatIds: [],
+      attachCommand: "",
+      attach: null,
+      inputReady: true,
+      inputMode: null,
+      canRestart: false,
+      paneNumber: 1,
+      paneLabel: null,
+      plain: false,
+      program: null,
+      isShell: false,
+      lastActivityAt: null,
+      lastActivitySource: null,
+      stateChangedAt: null,
+      stateChangedExact: false,
+      stateChangeSeq: 0,
+      sessionStartedAt: null,
+      lastAssistantAt: null,
+      model: null,
+      cache: null,
+      finishedUnseen: false,
+      sessionRef: null,
+      blockingSubprocess: null,
+    });
+    const workspaces = [
+      {
+        backend: "herdr-core",
+        workspaceId: "hc:w1",
+        number: 1,
+        label: "local-ws",
+        focused: true,
+        cwd: "/repo",
+        status: "idle",
+        tabs: [
+          { tabId: "hc:t1", number: 1, label: "t1", focused: true, status: "idle", agents: [mkPane("hc:a1", "herdr-core"), mkPane("hc:homelab/a2", "herdr-core"), mkPane("hc:homelab/a3", "herdr-core")] },
+        ],
+      },
+      {
+        backend: "tmux",
+        workspaceId: "tmux:ws:$0",
+        number: 2,
+        label: "mux",
+        focused: false,
+        cwd: "/repo",
+        status: "idle",
+        tabs: [
+          { tabId: "tmux:w0", number: 1, label: "sh", focused: false, status: "idle", agents: [mkPane("tmux:%1", "tmux")] },
+        ],
+      },
+    ];
+    const openSettings = vi.fn();
+    const onClose = vi.fn();
 
     const tree = expand(
       BackendsSheet({
         open: true,
-        onClose: vi.fn(),
-        connection: { status: "connected", version: "0.2.0" },
+        onClose,
+        connection: { status: "connected", version: "herdr-core 0.2.0 · tmux 3.4" },
         backends: {
           mode: "auto",
-          herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 2, error: null },
+          herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, error: null },
           rex: { enabled: false, available: false, version: null, sessions: 0, error: null },
           tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
         },
+        workspaces,
+        navigation: { openAgent: vi.fn(), openWorkspace: vi.fn(), openSettings },
         styles,
       }),
     );
 
     const text = textContent(tree);
-    expect(text).toContain("Connected · 0.2.0");
+    expect(text).toContain("Backends · 4 panes");
+    expect(text).not.toContain("Connected · herdr-core 0.2.0 · tmux 3.4");
     expect(text).toContain("Backend mode: Auto (herdr-core + Rex + tmux)");
-    expect(text).toContain("herdr-core");
-    expect(text).toContain("0.2.0 · 2 terminals");
+    expect(text).toContain("herdr-core0.2.0");
+    expect(text).toContain("3 panes · 1 local · 2 remote");
     expect(text).toContain("Rex");
-    expect(text).toContain("tmux");
-    expect(text).toContain("3.4 · 1 session");
+    expect(text).toContain("tmux3.4");
+    expect(text).toContain("1 pane · local");
     expect(text).toContain("Settings → Plugins → Mux");
     expect(text).not.toContain("Settings → Plugins → paseo-mux");
 
@@ -217,8 +294,17 @@ describe("BackendsSheet", () => {
       tree,
       (el) => el.type === "Text" && el.props?.selectable === true,
     ).map(textContent);
-    expect(selectableTexts).toContain("0.2.0 · 2 terminals");
-    expect(selectableTexts).toContain("3.4 · 1 session");
+    expect(selectableTexts).toContain("3 panes · 1 local · 2 remote");
+    expect(selectableTexts).toContain("1 pane · local");
+
+    const openSettingsBtn = collectElements(
+      tree,
+      (el) => el.type === "Button" && el.props?.label === "Open Mux settings",
+    )[0];
+    expect(openSettingsBtn).toBeDefined();
+    (openSettingsBtn!.props!.onPress as () => void)();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(openSettings).toHaveBeenCalledExactlyOnceWith("mux");
   });
 
   it("renders unavailable connection errors, per-backend error details, and uses theme colors when theme is provided", async () => {
@@ -266,10 +352,10 @@ describe("BackendsSheet", () => {
       rex: { enabled: true, available: true, version: "1.0.1", sessions: 2, remoteSessions: 5, error: null },
       tmux: { enabled: true, available: true, version: "3.4", sessions: 3, error: null },
     });
-    expect(withRemote.map((row) => ({ backend: row.backend, detail: row.detail }))).toEqual([
-      { backend: "herdr-core", detail: "0.2.0 · 7 terminals (+17 remote)" },
-      { backend: "rex", detail: "1.0.1 · 2 sessions (+5 remote)" },
-      { backend: "tmux", detail: "3.4 · 3 sessions" },
+    expect(withRemote.map((row) => ({ backend: row.backend, version: row.version, detail: row.detail }))).toEqual([
+      { backend: "herdr-core", version: "0.2.0", detail: "7 terminals (+17 remote)" },
+      { backend: "rex", version: "1.0.1", detail: "2 sessions (+5 remote)" },
+      { backend: "tmux", version: "3.4", detail: "3 sessions" },
     ]);
 
     const zeroOrUnknownRemote = backendStatusRows({
@@ -278,10 +364,10 @@ describe("BackendsSheet", () => {
       rex: { enabled: true, available: true, version: "1.0.1", sessions: 1, error: null },
       tmux: { enabled: true, available: true, version: "3.4", sessions: 0, error: null },
     });
-    expect(zeroOrUnknownRemote.map((row) => ({ backend: row.backend, detail: row.detail }))).toEqual([
-      { backend: "herdr-core", detail: "0.2.0 · 1 terminal" },
-      { backend: "rex", detail: "1.0.1 · 1 session" },
-      { backend: "tmux", detail: "3.4 · 0 sessions" },
+    expect(zeroOrUnknownRemote.map((row) => ({ backend: row.backend, version: row.version, detail: row.detail }))).toEqual([
+      { backend: "herdr-core", version: "0.2.0", detail: "1 terminal" },
+      { backend: "rex", version: "1.0.1", detail: "1 session" },
+      { backend: "tmux", version: "3.4", detail: "0 sessions" },
     ]);
   });
 });

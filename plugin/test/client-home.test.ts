@@ -432,6 +432,9 @@ interface MockAgentSnapshot {
   archivedAt?: string | null;
   lastError?: string | null;
   runtimeInfo?: { model?: string | null; thinkingOptionId?: string | null } | null;
+  cwd?: string | null;
+  title?: string | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
 }
 
 interface MockFullAgent extends MockAgentSnapshot {
@@ -564,6 +567,9 @@ vi.mock("react-native", () => ({
   View: "View",
 }));
 
+const mockOverviewRpc = vi.fn(async (_input?: unknown): Promise<unknown> => ({ workspaces: [] }));
+const mockFoldersSuggestRpc = vi.fn(async (_input?: unknown): Promise<unknown> => ({ resolved: "/home/me", entries: [] }));
+
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: (agentId: string, selector?: (agent: MockAgentSnapshot) => unknown) => {
     const snap = mockAgentSnapshots.get(agentId) ?? null;
@@ -571,7 +577,11 @@ vi.mock("@getpaseo/plugin/client", () => ({
     return selector ? selector(snap) : snap;
   },
   usePaseo: () => mockPaseoInstance,
-  useRpc: (_contract: unknown) => (mockRpcSupported ? mockReconnectRpc : undefined),
+  useRpc: (contract?: { name?: string }) => {
+    if (contract?.name === "mux.overview") return mockOverviewRpc;
+    if (contract?.name === "mux.folders.suggest") return mockFoldersSuggestRpc;
+    return mockRpcSupported ? mockReconnectRpc : undefined;
+  },
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
@@ -608,6 +618,7 @@ async function loadHomeModule() {
     formatReconnectSkipReason: (reason: unknown) => string;
     needsReconnect: (agent: { status?: string | null; lastError?: string | null } | null | undefined) => boolean;
     MuxHomePill: (props: Record<string, unknown>) => unknown;
+    MuxTerminalPill: (props: Record<string, unknown>) => unknown;
     MuxModelPill: (props: Record<string, unknown>) => unknown;
     MuxModelPopover: (props: Record<string, unknown>) => unknown;
     MuxReconnectPill: (props: Record<string, unknown>) => unknown;
@@ -758,6 +769,7 @@ describe("Declarative Mux composer pills", () => {
       workspaceId: "ws-1",
       status: "idle",
       runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" },
+      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
     });
     mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
     renderInstance(root);
@@ -767,8 +779,8 @@ describe("Declarative Mux composer pills", () => {
     expect(pill1.type).toBe("ComposerPill");
     expect(pill1.props).toMatchObject({
       icon: "Cpu",
-      label: "claude-op… · high",
-      title: "Active model: claude-opus-4-6 · high",
+      label: "Live: cla… · high",
+      title: "Live: claude-opus-4-6 · high",
       onPress: expect.any(Function),
     });
     // Must NOT carry a menu or disabled items.
@@ -792,11 +804,13 @@ describe("Declarative Mux composer pills", () => {
       openScreen,
     });
     const popoverTexts = collectText(renderInstance(popoverRoot));
-    expect(popoverTexts).toContain("Active model");
+    expect(popoverTexts).toContain("Live terminal session");
     expect(popoverTexts).toContain("Model");
     expect(popoverTexts).toContain("anthropic/claude-opus-4-6");
     expect(popoverTexts).toContain("Thinking");
     expect(popoverTexts).toContain("high");
+    expect(popoverTexts).toContain("Pane");
+    expect(popoverTexts).toContain("tmux:%0 · local");
     expect(popoverTexts.some((t) => /model picker/i.test(t))).toBe(true);
 
     // Model already ending with `-high` does not duplicate suffix, and clearing thinking updates popover live.
@@ -806,13 +820,14 @@ describe("Declarative Mux composer pills", () => {
       workspaceId: "ws-1",
       status: "idle",
       runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: "high" },
+      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
     });
     mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
     renderInstance(root);
     await flushMicrotasks();
     expect((renderInstance(root) as ElementNode).props).toMatchObject({
-      label: "gemini-4-ne…-high",
-      title: "Active model: gemini-4-neon-high",
+      label: "Live: gemin…-high",
+      title: "Live: gemini-4-neon-high",
     });
 
     mockFullAgents.set("mux-a", {
@@ -821,13 +836,14 @@ describe("Declarative Mux composer pills", () => {
       workspaceId: "ws-1",
       status: "idle",
       runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null },
+      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
     });
     mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
     renderInstance(root);
     await flushMicrotasks();
     expect((renderInstance(root) as ElementNode).props).toMatchObject({
-      label: "gemini-4-neon-hi…",
-      title: "Active model: gemini-4-neon-high",
+      label: "Live: gemini-4-n…",
+      title: "Live: gemini-4-neon-high",
     });
     const updatedPopoverTexts = collectText(renderInstance(popoverRoot));
     expect(updatedPopoverTexts).toContain("google/gemini-4-neon-high");
@@ -869,12 +885,58 @@ describe("Declarative Mux composer pills", () => {
     // Render with fetched runtimeInfo -> triggers catalog refresh for mux-pi's unlisted model.
     const pill = renderInstance(modelRoot) as ElementNode;
     expect(pill.props).toMatchObject({
-      label: "claude… · medium",
-      title: "Active model: claude-sonnet-4-6 · medium",
+      label: "Live: c… · medium",
+      title: "Live: claude-sonnet-4-6 · medium",
     });
     await flushMicrotasks();
     expect(mockProvidersRefresh).toHaveBeenCalledExactlyOnceWith({ providers: ["mux-pi"] });
     expect(renderInstance(reconnectRoot)).toBeNull();
+  });
+
+  it("renders MuxTerminalPill only for terminalAttach-capable backends (hiding Rex) and opens terminal", async () => {
+    const { MuxTerminalPill } = await loadHomeModule();
+    expect(typeof MuxTerminalPill).toBe("function");
+
+    // Rex chat hides the Terminal pill (`terminalAttach === false`).
+    mockAgentSnapshots.set("rex-a", {
+      id: "rex-a",
+      provider: "mux-codex",
+      workspaceId: "ws-1",
+      status: "idle",
+      cwd: "/repo",
+      metadata: { mux: { backend: "rex", terminalId: "rex:block:b1", paneId: "rex:block:b1", workspaceId: "rex:ws:1" } },
+    });
+    expect(renderInstance(createInstance(MuxTerminalPill, makePillProps({ agentId: "rex-a" })))).toBeNull();
+
+    // tmux / herdr-core live chat renders Terminal ComposerPill.
+    const termCreate = vi.fn(async () => ({ id: "paseo-term-1" }));
+    const openWs = vi.fn(async () => ({ id: "ws-1", terminals: { create: termCreate } }));
+    mockPaseoInstance = { ...makeMockPaseo(), workspaces: { open: openWs } } as never;
+    mockAgentSnapshots.set("tmux-a", {
+      id: "tmux-a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      cwd: "/repo",
+      title: "Fix tests",
+      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
+    });
+    const pill = renderInstance(createInstance(MuxTerminalPill, makePillProps({ agentId: "tmux-a" }))) as ElementNode;
+    expect(pill).not.toBeNull();
+    expect(pill.props).toMatchObject({
+      icon: "Terminal",
+      label: "Terminal",
+      title: "Terminal (tmux:%0 · local)",
+    });
+
+    (pill.props!.onPress as () => void)();
+    await flushMicrotasks();
+    expect(openWs).toHaveBeenCalledWith("/repo");
+    expect(termCreate).toHaveBeenCalledWith({
+      name: "tmux: Fix tests",
+      command: "tmux",
+      args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%0"],
+    });
   });
 
   it("shows MuxReconnectPill on error or closed+lastError, auto-reconnects once, and handles manual loading/failure/retry", async () => {
@@ -1175,9 +1237,10 @@ describe("Declarative Mux composer pills", () => {
     const pill = renderInstance(root) as ElementNode;
     expect(pill.type).toBe("ComposerPill");
     expect(pill.props).toMatchObject({
-      label: truncated,
-      title: "Active model: claude-opus-4-6-20260514-experimental-long · high",
+      label: `Live: ${formatRuntimeModelBadge(longWithThinking, MAX_RUNTIME_MODEL_BADGE_LENGTH - "Live: ".length)}`,
+      title: "Live: claude-opus-4-6-20260514-experimental-long · high",
     });
+    expect(String(pill.props?.label ?? "").length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
   });
 
   it("gates useMuxAgentDetail and Pi catalog refresh on foreground state across AppState & visibilityState with cooldown on foreground catch-up (#251)", async () => {

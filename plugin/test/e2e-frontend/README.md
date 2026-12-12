@@ -50,7 +50,7 @@ Locally the suite skips cleanly if `paseo`, `tmux`, `herdr-core`, or Chromium is
 
 Gating assertions rely strictly on DOM state and `boundingBox()` geometry across both `1280×800` desktop and `390×844` mobile viewports (screenshots are review artifacts only, uploaded in CI):
 
-1. **Workspace `Open terminal` focus (PR #175)**: on a workspace with an existing mounted chat tab, clicking `Open terminal` switches the active tab to `workspace-tab-terminal_*` (`aria-selected="true"`) and renders a visible `.xterm` terminal.
+1. **Workspace `Terminal` focus (PR #175, updated #263)**: on a workspace with an existing mounted chat tab, clicking `Terminal` switches the active tab to `workspace-tab-terminal_*` (`aria-selected="true"`) and renders a visible `.xterm` terminal.
 2. **Composer `/sw` & `hello /sw` autocomplete (PR #169)**: typing `/sw` at start-of-line and `hello /sw` mid-line in a bound `mux-agy` chat both surface `/swarm` (`kind: "skill"`).
 3. **`+ New` Backend selector, inline `×` close, & cold-start model/thinking selectors (PR #166, PR #167, PR #178)**:
    - Selecting an existing workspace in `+ New` keeps `BACKEND` (`Auto` / `herdr-core` / `tmux`) visible and switchable.
@@ -60,7 +60,7 @@ Gating assertions rely strictly on DOM state and `boundingBox()` geometry across
    - `PaneSheet` action buttons span the sheet container width (`width >= 390 - 64`), labels stay centered without overflow or right-drift, and document `scrollWidth <= 390`.
    - On a local Pi pane without companion installed, at most one companion/fallback notice renders on the same sheet (no duplicate warning banners).
 5. **Mobile touch viewports (`iPhone 15 Pro` 393×852 + `Pixel 7` 412×915, `hasTouch: true, isMobile: true`, Issue #192 — `test/frontend-e2e-mobile.integration.ts`)**:
-   - Overview `Needs you` banner, `Status` + `Backend` filter chip rows, header actions, and compact row `⋯` buttons stay within viewport with zero horizontal overflow (`scrollWidth <= viewportWidth`).
+   - Overview `Needs you` banner, single-row `Status` filter chip row (`FilterSheet` for `Host` + `Backend`), header actions, and compact row `⋯` buttons stay within viewport with zero horizontal overflow (`scrollWidth <= viewportWidth`).
    - `BackendsSheet`, `NewSheet` (bottom primary submit button scrollable and hit-testable inside viewport), and `PaneSheet` (including in-sheet `Close pane` confirmation; compact rows hide inline `×` and move close confirmation into `PaneSheet`) fit within mobile screen height.
    - Chat approval card (`[Allow]` / `[Deny]`) and Composer `Mux` + `Queued (1)` pills (driven via deterministic zero-token `fake-claude.cjs` held turn + steer) are clickable on narrow viewports without overflow.
    - Touch scrolling and mobile `Refresh` toolbar button dispatch fresh `mux.overview` WebSocket RPCs and reflect live pane changes. (Note: `react-native-web` stubs `RefreshControl` as a plain `<View>` discarding `onRefresh`, so native pull-to-refresh only runs on iOS `UIRefreshControl` / Android `SwipeRefreshLayout`; RN-level `RefreshControl.props.onRefresh` wiring is unit-tested in `test/client-overview.test.ts`.)

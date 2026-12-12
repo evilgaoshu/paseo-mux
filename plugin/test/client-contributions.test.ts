@@ -18,6 +18,7 @@ vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
 vi.mock("../client/activity-group-row", () => ({ ActivityGroupRow: () => null }));
 vi.mock("../client/home", () => ({
   MuxHomePill: () => null,
+  MuxTerminalPill: () => null,
   MuxModelPill: () => null,
   MuxReconnectPill: () => null,
 }));
@@ -124,10 +125,11 @@ describe("client contributions", () => {
 
     expect(pillItems).toEqual([
       { id: "mux-home", title: "Mux", Component: expect.any(Function) },
-      { id: "mux-model", title: "Model", Component: expect.any(Function) },
+      { id: "mux-terminal", title: "Terminal", Component: expect.any(Function) },
       { id: "mux-reconnect", title: "Reconnect", Component: expect.any(Function) },
-      { id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) },
       { id: "mux-pending-steers", title: "Queued", Component: expect.any(Function) },
+      { id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) },
+      { id: "mux-model", title: "Model", Component: expect.any(Function) },
     ]);
 
     const quotaAction = actions.find((a) => a.id === "refresh-quota");

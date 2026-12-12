@@ -105,14 +105,15 @@ vi.mock("react-native", () => ({
   Platform: { OS: "web", select: <T,>(spec: { web?: T; default?: T }) => spec.web ?? spec.default },
   Pressable: "Pressable",
   RefreshControl: "RefreshControl",
+  ScrollView: "ScrollView",
   Text: "Text",
   View: "View",
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   FlatList: "FlatList",
+  Icon: "Icon",
   Loading: "Loading",
-  ScrollView: "ScrollView",
   TextInput: "TextInput",
 }));
 
@@ -159,6 +160,7 @@ const PaneSheet = () => null;
 const ClosePaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
+const FilterSheet = () => null;
 const SortSheet = () => null;
 const RemoteHostAliasSheet = () => null;
 
@@ -168,6 +170,7 @@ vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
+vi.mock("../client/ui/filter-sheet.js", () => ({ FilterSheet }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet }));
 vi.mock("../client/ui/remote-host-alias-picker.js", () => ({ RemoteHostAliasSheet }));
 
@@ -384,7 +387,7 @@ describe("MuxOverviewScreen banners", () => {
     }
   });
 
-  it("renders backend status as a dot Badge and unified pill filter chips across Status and Host", async () => {
+  it("renders backend status as a dot Badge, single-row Status pills, and passes Host/Backend options to FilterSheet", async () => {
     const tree = await renderOverview({
       connection: { status: "connected", version: "0.1.0", autoStarted: false },
       piEnabled: true,
@@ -400,7 +403,7 @@ describe("MuxOverviewScreen banners", () => {
     expect(badges[0]!.props).toMatchObject({ dot: true, tone: "success", label: "Connected" });
 
     const chips = collectElements(tree, (el) => el.type === Chip);
-    expect(chips.length).toBeGreaterThanOrEqual(5);
+    expect(chips.length).toBeGreaterThanOrEqual(3);
     for (const chip of chips) {
       expect(chip.props?.shape).toBeUndefined();
       const icon = chip.props?.icon as ElementNode | undefined;
@@ -409,9 +412,12 @@ describe("MuxOverviewScreen banners", () => {
         expect(icon.props?.color).toBe(expectedColor);
       }
     }
+
+    const filterSheet = collectElements(tree, (el) => el.type === FilterSheet)[0]!;
+    expect(filterSheet.props?.hosts).toEqual(["local", "homelab"]);
   });
 
-  it("renders 12pt Status, Host, and Backend filter chip icons with semantic Status coloring and iconless All chips", async () => {
+  it("renders 12pt Status chip icons cleanly and surfaces active Host/Backend filters as Filter · N trigger and dismissible pills", async () => {
     const data = {
       connection: { status: "connected", version: "0.1.0", autoStarted: false },
       backends: {
@@ -452,16 +458,16 @@ describe("MuxOverviewScreen banners", () => {
       ],
     };
 
-    const rowChips = (tree: unknown, label: "Status" | "Host" | "Backend") => {
-      const row = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === label)[0];
+    const rowChips = (tree: unknown) => {
+      const row = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Status")[0];
       expect(row).toBeDefined();
       return collectElements(row, (el) => el.type === Chip);
     };
 
     const initial = await renderOverview(data);
 
-    // Status row: All is iconless; all 5 statuses use 12pt StatusIcon with semantic unselected colors.
-    const statusChips = rowChips(initial, "Status");
+    // Inline row is Status only: All is iconless; all 5 statuses use 12pt StatusIcon with semantic unselected colors.
+    const statusChips = rowChips(initial);
     expect(statusChips.map((c) => c.props?.label)).toEqual(["All", "Needs you", "Finished", "Working", "Idle", "Terminals"]);
     expect(statusChips[0]!.props?.icon).toBeUndefined();
     const expectedUnselectedStatus = [
@@ -480,49 +486,45 @@ describe("MuxOverviewScreen banners", () => {
 
     // Selecting each Status chip switches its icon color to accent while leaving All iconless.
     for (const [label, filter] of expectedUnselectedStatus) {
-      const target = rowChips(initial, "Status").find((c) => c.props?.label === label)!;
+      const target = rowChips(initial).find((c) => c.props?.label === label)!;
       (target.props!.onPress as () => void)();
       const next = await renderOverview(data);
-      const selectedChip = rowChips(next, "Status").find((c) => c.props?.label === label)!;
+      const selectedChip = rowChips(next).find((c) => c.props?.label === label)!;
       expect(selectedChip.props?.selected).toBe(true);
       expect((selectedChip.props?.icon as ElementNode | undefined)?.props).toEqual({ filter, color: "accent", size: 12 });
     }
     // Reset status filter back to All.
-    (rowChips(initial, "Status")[0]!.props!.onPress as () => void)();
+    (rowChips(initial)[0]!.props!.onPress as () => void)();
     const afterReset = await renderOverview(data);
 
-    // Host row: All is iconless; local and remote keep untouched 12pt HostIcon.
-    const hostChips = rowChips(afterReset, "Host");
-    expect(hostChips[0]!.props?.label).toBe("All");
-    expect(hostChips[0]!.props?.icon).toBeUndefined();
-    expect((hostChips[1]!.props?.icon as ElementNode | undefined)?.type).toBe(HostIcon);
-    expect((hostChips[1]!.props?.icon as ElementNode | undefined)?.props).toEqual({ remote: false, color: theme.colors.foregroundMuted, size: 12 });
-    expect((hostChips[2]!.props?.icon as ElementNode | undefined)?.type).toBe(HostIcon);
-    expect((hostChips[2]!.props?.icon as ElementNode | undefined)?.props).toEqual({ remote: true, color: theme.colors.foregroundMuted, size: 12 });
+    // Filter trigger opens FilterSheet, passes Host + Backend lists, and reflects active filter counts + dismissible pills.
+    const filterSheet = collectElements(afterReset, (el) => el.type === FilterSheet)[0]!;
+    expect(filterSheet.props?.hosts).toEqual(["local", "homelab"]);
+    expect(filterSheet.props?.backends).toEqual(["herdr-core", "rex", "tmux"]);
+    const trigger = collectElements(afterReset, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Filter panes")[0]!;
+    (trigger.props!.onPress as () => void)();
+    let filtered = await renderOverview(data);
+    expect(collectElements(filtered, (el) => el.type === FilterSheet)[0]!.props?.open).toBe(true);
 
-    // Backend row: All is iconless; all 3 backends use 12pt BackendIcon (muted unselected, accent selected).
-    const backendChips = rowChips(afterReset, "Backend");
-    expect(backendChips.map((c) => c.props?.label)).toEqual(["All", "herdr-core", "Rex", "tmux"]);
-    expect(backendChips[0]!.props?.icon).toBeUndefined();
-    const expectedBackends = [
-      ["herdr-core", "herdr-core"],
-      ["Rex", "rex"],
-      ["tmux", "tmux"],
-    ] as const;
-    for (const [label, backend] of expectedBackends) {
-      const chip = backendChips.find((c) => c.props?.label === label)!;
-      const icon = chip.props?.icon as ElementNode | undefined;
-      expect(icon?.type).toBe(BackendIcon);
-      expect(icon?.props).toEqual({ backend, color: theme.colors.foregroundMuted, size: 12 });
-    }
-    for (const [label, backend] of expectedBackends) {
-      const chip = rowChips(afterReset, "Backend").find((c) => c.props?.label === label)!;
-      (chip.props!.onPress as () => void)();
-      const next = await renderOverview(data);
-      const selectedChip = rowChips(next, "Backend").find((c) => c.props?.label === label)!;
-      expect(selectedChip.props?.selected).toBe(true);
-      expect((selectedChip.props?.icon as ElementNode | undefined)?.props).toEqual({ backend, color: "accent", size: 12 });
-    }
+    (filterSheet.props!.onChangeHost as (host: string) => void)("homelab");
+    (filterSheet.props!.onChangeBackend as (backend: string) => void)("herdr-core");
+    filtered = await renderOverview(data);
+    const activeTrigger = collectElements(
+      filtered,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Filter panes ("),
+    )[0]!;
+    expect(activeTrigger.props?.accessibilityLabel).toBe("Filter panes (2 active)");
+
+    const clearHostBtn = collectElements(filtered, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear host filter: homelab")[0]!;
+    const clearBackendBtn = collectElements(
+      filtered,
+      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear backend filter: herdr-core",
+    )[0]!;
+    (clearHostBtn.props!.onPress as () => void)();
+    filtered = await renderOverview(data);
+    expect(collectElements(filtered, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear host filter: homelab")).toEqual([]);
+    expect(collectElements(filtered, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Filter panes (1 active)")).toHaveLength(1);
+    (clearBackendBtn.props!.onPress as () => void)();
   });
 
   it("stops showing stale Connected and shows warning status + Retry action when overview refresh fails", async () => {
@@ -567,7 +569,9 @@ describe("MuxOverviewScreen banners", () => {
       { refresh, refreshing: true },
     );
 
-    expect(collectElements(tree, (el) => el.type === "ScrollView")).toEqual([]);
+    // Single-row horizontal ScrollView is limited to the inline status strip; the list itself stays an unnested FlatList.
+    expect(collectElements(tree, (el) => el.type === "ScrollView" && collectElements(el, (c) => c.type === "FlatList").length > 0)).toEqual([]);
+    expect(overviewList(tree).type).toBe("FlatList");
     const refreshControl = overviewList(tree).props?.refreshControl as ElementNode | undefined;
     expect(refreshControl?.type).toBe("RefreshControl");
     expect(refreshControl?.props?.refreshing).toBe(true);
@@ -636,8 +640,8 @@ describe("MuxOverviewScreen banners", () => {
     });
 
     const tablists = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityRole === "tablist");
-    expect(tablists).toHaveLength(3);
-    expect(tablists.map((el) => el.props?.accessibilityLabel)).toEqual(["Status", "Host", "Backend"]);
+    expect(tablists).toHaveLength(1);
+    expect(tablists.map((el) => el.props?.accessibilityLabel)).toEqual(["Status"]);
 
     for (const tablist of tablists) {
       const chips = collectElements(tablist, (el) => el.type === Chip);
@@ -884,25 +888,24 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     expect(refreshRemote).toHaveBeenCalledTimes(1);
   });
 
-  it("scopes remote host polling to the active Host filter chip", async () => {
+  it("scopes remote host polling to the active Host filter selected via FilterSheet", async () => {
     const data = {
       connection: { status: "connected", version: "0.1.0", autoStarted: false },
       piEnabled: true,
       chatError: null,
       workspaces: workspaceWith([piAgent("hc:t1"), piAgent("hc:homelab/t2"), piAgent("hc:sgcc/t3")]),
     };
-    const hostChip = (tree: unknown, label: string) =>
-      collectElements(tree, (el) => el.type === Chip && el.props?.label === label && el.props?.icon !== undefined)[0];
+    const filterSheetOf = (tree: unknown) => collectElements(tree, (el) => el.type === FilterSheet)[0]!;
     const lastHostFilter = () => useRemoteHostsSpy.mock.calls.at(-1)?.[2];
 
     let tree = await renderOverview(data);
     expect(lastHostFilter()).toBe("all");
 
-    (hostChip(tree, "local")?.props?.onPress as (() => void) | undefined)?.();
+    (filterSheetOf(tree).props!.onChangeHost as (host: string) => void)("local");
     tree = await renderOverview(data);
     expect(lastHostFilter()).toBe("local");
 
-    (hostChip(tree, "sgcc")?.props?.onPress as (() => void) | undefined)?.();
+    (filterSheetOf(tree).props!.onChangeHost as (host: string) => void)("sgcc");
     tree = await renderOverview(data);
     expect(lastHostFilter()).toBe("sgcc");
 
@@ -911,7 +914,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     expect(lastHostFilter()).toBe("all");
   });
 
-  it("scopes remote host polling to the active Backend filter chip, and keeps the refresh button re-probing in scope", async () => {
+  it("scopes remote host polling to the active Backend filter in FilterSheet, and keeps the refresh button re-probing in scope", async () => {
     const refresh = vi.fn();
     const refreshRemote = vi.fn();
     mockRemoteHostsState = { ...mockRemoteHostsState, refreshRemote };
@@ -937,10 +940,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
         },
       ],
     };
-    const backendChip = (tree: unknown, label: string) => {
-      const tablist = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Backend")[0];
-      return collectElements(tablist, (el) => el.type === Chip && el.props?.label === label)[0];
-    };
+    const filterSheetOf = (tree: unknown) => collectElements(tree, (el) => el.type === FilterSheet)[0]!;
     const lastScope = () => useRemoteHostsSpy.mock.calls.at(-1)?.slice(2);
     const render = () => renderOverview(data, undefined, { refresh });
 
@@ -948,7 +948,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     expect(lastScope()).toEqual(["all", "all"]);
 
     // tmux and Rex hide every remote (herdr-core) pane, and the screen passes the filter on so nothing remote polls.
-    (backendChip(tree, "tmux")?.props?.onPress as (() => void) | undefined)?.();
+    (filterSheetOf(tree).props!.onChangeBackend as (backend: string) => void)("tmux");
     tree = await render();
     expect(lastScope()).toEqual(["all", "tmux"]);
     expect(collectElements(tree, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { workspace: { id: string } }).workspace.id)).toEqual([
@@ -959,16 +959,16 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(refreshRemote).toHaveBeenCalledTimes(1);
 
-    (backendChip(tree, "Rex")?.props?.onPress as (() => void) | undefined)?.();
+    (filterSheetOf(tree).props!.onChangeBackend as (backend: string) => void)("rex");
     tree = await render();
     expect(lastScope()).toEqual(["all", "rex"]);
 
-    (backendChip(tree, "herdr-core")?.props?.onPress as (() => void) | undefined)?.();
+    (filterSheetOf(tree).props!.onChangeBackend as (backend: string) => void)("herdr-core");
     tree = await render();
     expect(lastScope()).toEqual(["all", "herdr-core"]);
 
     // A backend filter the daemon no longer offers falls back to "all", and so does polling.
-    (backendChip(tree, "tmux")?.props?.onPress as (() => void) | undefined)?.();
+    (filterSheetOf(tree).props!.onChangeBackend as (backend: string) => void)("tmux");
     await render();
     expect(lastScope()).toEqual(["all", "tmux"]);
     await renderOverview({
@@ -1509,9 +1509,9 @@ describe("MuxOverviewScreen virtualized list", () => {
     };
 
     const initial = await renderOverview(data);
-    // Defaults to project ascending: alpha, then merged paseo-mux.
+    // Defaults to project ascending with local/matched groups before unmatched remote hosts (homelab is unmatched here).
     const initialSections = collectElements(initial, (el) => el.type === WorkspaceSection);
-    expect(initialSections.map((el) => (el.props!.section as { title?: string }).title)).toEqual(["alpha", "paseo-mux"]);
+    expect(initialSections.map((el) => (el.props!.section as { title?: string }).title)).toEqual(["paseo-mux", "alpha"]);
     expect(initialSections[0]!.props?.multiBackend).toBe(true);
 
     // Desktop (non-compact) trigger shows sort icon, visible dimension label, and direction icon.
@@ -1679,10 +1679,9 @@ describe("MuxOverviewScreen virtualized list", () => {
     let tree = await renderOverview(data, { host });
     const workingChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "Working")[0]!;
     (workingChip.props!.onPress as () => void)();
-    const homelabChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "homelab")[0]!;
-    (homelabChip.props!.onPress as () => void)();
-    const hcChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "herdr-core")[0]!;
-    (hcChip.props!.onPress as () => void)();
+    const filterSheet = collectElements(tree, (el) => el.type === FilterSheet)[0]!;
+    (filterSheet.props!.onChangeHost as (host: string) => void)("homelab");
+    (filterSheet.props!.onChangeBackend as (backend: string) => void)("herdr-core");
     const searchInput = collectElements(tree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!;
     (searchInput.props!.onChangeText as (v: string) => void)("Homelab");
     const sortSheet = collectElements(tree, (el) => el.type === SortSheet)[0]!;
@@ -1695,8 +1694,11 @@ describe("MuxOverviewScreen virtualized list", () => {
     // Data arrives: all 5 controls remain restored.
     tree = await renderOverview(data, { host });
     expect(collectElements(tree, (el) => el.type === Chip && el.props?.label === "Working")[0]!.props?.selected).toBe(true);
-    expect(collectElements(tree, (el) => el.type === Chip && el.props?.label === "homelab")[0]!.props?.selected).toBe(true);
-    expect(collectElements(tree, (el) => el.type === Chip && el.props?.label === "herdr-core")[0]!.props?.selected).toBe(true);
+    const restoredFilterSheet = collectElements(tree, (el) => el.type === FilterSheet)[0]!;
+    expect(restoredFilterSheet.props?.hostFilter).toBe("homelab");
+    expect(restoredFilterSheet.props?.backendFilter).toBe("herdr-core");
+    expect(collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear host filter: homelab")).toHaveLength(1);
+    expect(collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear backend filter: herdr-core")).toHaveLength(1);
     expect(collectElements(tree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!.props?.value).toBe("Homelab");
     const sortTrigger = collectElements(
       tree,
@@ -1718,10 +1720,10 @@ describe("MuxOverviewScreen virtualized list", () => {
     // Even if homelab returns later, the vanished filters were reset rather than silently re-engaging.
     resetHooks();
     const afterReturn = await renderOverview(data, { host });
-    const hostRow = collectElements(afterReturn, (el) => el.props?.accessibilityLabel === "Host")[0]!;
-    expect(collectElements(hostRow, (el) => el.type === Chip && el.props?.label === "All")[0]!.props?.selected).toBe(true);
-    const backendRow = collectElements(afterReturn, (el) => el.props?.accessibilityLabel === "Backend")[0]!;
-    expect(collectElements(backendRow, (el) => el.type === Chip && el.props?.label === "All")[0]!.props?.selected).toBe(true);
+    const afterReturnFilterSheet = collectElements(afterReturn, (el) => el.type === FilterSheet)[0]!;
+    expect(afterReturnFilterSheet.props?.hostFilter).toBe("all");
+    expect(afterReturnFilterSheet.props?.backendFilter).toBe("all");
+    expect(collectElements(afterReturn, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Filter panes")).toHaveLength(1);
     // Still preserves valid filter, search, and sort.
     expect(collectElements(afterReturn, (el) => el.type === Chip && el.props?.label === "Working")[0]!.props?.selected).toBe(true);
     expect(collectElements(afterReturn, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!.props?.value).toBe("Homelab");
@@ -1939,6 +1941,65 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(collectElements(activityHeader, (el) => el.type === GroupByIcon && el.props?.groupBy === "activity")).toHaveLength(1);
     expect(collectElements(activity.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(activity.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: false });
+  });
+
+  it("coalesces repeated unresolved remote host footnotes into one host-level Banner below sections and enables hideRemoteFootnote", async () => {
+    mockRemoteHostsState = {
+      ...mockRemoteHostsState,
+      supported: true,
+      currentServerId: "local-1",
+      byMachine: new Map([
+        [
+          "homelab",
+          {
+            kind: "unmatched",
+          },
+        ],
+      ]),
+    };
+
+    const tree = await renderOverview({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: [
+        ...workspaceWith([piAgent("hc:local-1", { cwd: "/Users/yue/Repo/local-proj" })]),
+        {
+          workspaceId: "hc:homelab/ws:2",
+          number: 2,
+          label: "remote-a",
+          focused: false,
+          cwd: "/home/u/remote-a",
+          status: "idle",
+          backend: "herdr-core",
+          tabs: [{ tabId: "t2", number: 1, label: "t2", focused: false, status: "idle", agents: [piAgent("hc:homelab/r1", { cwd: "/home/u/remote-a" })] }],
+        },
+        {
+          workspaceId: "hc:homelab/ws:3",
+          number: 3,
+          label: "remote-b",
+          focused: false,
+          cwd: "/home/u/remote-b",
+          status: "idle",
+          backend: "herdr-core",
+          tabs: [{ tabId: "t3", number: 1, label: "t3", focused: false, status: "idle", agents: [piAgent("hc:homelab/r2", { cwd: "/home/u/remote-b" })] }],
+        },
+      ],
+    });
+
+    const sectionEls = collectElements(tree, (el) => el.type === WorkspaceSection);
+    expect(sectionEls).toHaveLength(3);
+    for (const sectionEl of sectionEls) {
+      expect(sectionEl.props?.hideRemoteFootnote).toBe(true);
+    }
+
+    const footerBanners = collectElements(overviewList(tree).props?.ListFooterComponent, (el) => el.type === Banner);
+    expect(footerBanners).toHaveLength(1);
+    expect(footerBanners[0]!.props?.title).toBe("homelab · 2 unmatched panes");
+    expect(footerBanners[0]!.props?.tone).toBe("warning");
+    expect(footerBanners[0]!.props?.children).toBe("Set up Paseo and paseo-mux on this machine to attach chats.");
+    expect(collectElements(footerBanners[0]!.props?.action, (el) => el.type === Button && el.props?.label === "Map to Paseo host")).toHaveLength(1);
+    expect(collectElements(footerBanners[0]!.props?.action, (el) => el.type === Button && el.props?.label === "Copy setup command")).toHaveLength(1);
   });
 
   it("wraps WorkspaceSection project header with 3 backends and never hardcodes flexShrink: 0 on backend badges (#251)", async () => {

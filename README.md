@@ -69,19 +69,19 @@ All screenshots below are live captures from Paseo running `paseo-mux`.
 
 ### 1. Mux Overview — Every Agent & Terminal in One Dashboard
 
-Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to its full Paseo **Chat** (`Open chat` / `Attach chat`), and `tmux` / `herdr-core` rows also offer their live **Terminal** (`Open terminal`), while plain `tmux` / `herdr-core` shells open directly as Paseo terminals.
+Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to its full Paseo **Chat** (attaching automatically on demand if no chat exists yet), and `tmux` / `herdr-core` rows also offer their live **Terminal**, while plain `tmux` / `herdr-core` shells open directly as Paseo terminals.
 
-![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Open chat + Open terminal actions](docs/images/showcase-desktop-mux.png)
+![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Chat + Terminal actions](docs/images/showcase-desktop-mux.png)
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
-Click **Open chat** / **Attach chat** to open a running multiplexer agent as a full Paseo chat with its conversation history, tool calls, file links, `[Allow]`/`[Deny]` approval cards, images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry.
+Click **Chat** on any agent row to open a running multiplexer agent as a full Paseo chat with its conversation history, tool calls, file links, `[Allow]`/`[Deny]` approval cards, images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
 
 ![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
 
 ### 3. Live Terminal — Same Process, Zero Context Switch
 
-Click **Open terminal** (or switch to the sibling terminal tab) to interact directly with the **exact same live `tmux` / `herdr-core` pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. *(Rex blocks have no interactive CLI attach command; use the Rex app for direct terminal access.)*
+Click **Terminal** on a row (or in the chat composer / sibling terminal tab) to interact directly with the **exact same live `tmux` / `herdr-core` pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. *(Rex blocks have no interactive CLI attach command; use the Rex app for direct terminal access.)*
 
 ![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical reply in Claude Code TUI](docs/images/showcase-desktop-terminal.png)
 
@@ -98,8 +98,8 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Workflow | What you can do in Paseo |
 |---|---|
 | **Full Agent Chats** | Attach to running agents (loading prior conversation history) or launch fresh ones via **+ New**. Stream full transcripts with tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer `[Allow]`/`[Deny]` approval cards, inspect context & quota telemetry, and switch Pi models/thinking live. |
-| **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (`Open terminal`) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. *(Rex blocks are GUI-managed and don't support CLI terminal attach.)* |
-| **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view; group & sort by **Project** (default), **Host**, **Agent**, **Backend**, or **Activity**; and filter by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach), and **Backend**. |
+| **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (**Terminal** on the row or composer) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. *(Rex blocks are GUI-managed and don't support CLI terminal attach.)* |
+| **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view; group & sort by **Project** (default, local and matched hosts first), **Host**, **Agent**, **Backend**, or **Activity**; filter inline by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), or open **Filter** for **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach) and **Backend**. |
 | **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out, sidebar/workspace attention badges, and optional native notifications; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
 
 ---

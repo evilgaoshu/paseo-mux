@@ -10,10 +10,20 @@ import {
 } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { ComposerPill, Icon } from "@getpaseo/plugin/client/ui";
-import { muxChatReconnectRpc, type ReconnectSkipReason } from "../shared/rpc.js";
+import {
+  backendKindSchema,
+  backendSupportsTerminalAttach,
+  muxChatReconnectRpc,
+  muxFoldersSuggestRpc,
+  muxOverviewRpc,
+  type BackendKind,
+  type ReconnectSkipReason,
+} from "../shared/rpc.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
+import { openMuxTerminal, type AttachSpec, type ResolveHome } from "./actions.js";
+import { backendLabel, errorMessage, localTerminalIdOnRemote, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
+import { focusWorkspaceTerminal } from "./terminal-focus.js";
 import { isForegroundState, useAppForeground } from "./ui/base-hooks.js";
 import { monoFontFamily, SPACE } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
@@ -138,13 +148,23 @@ export function needsReconnect(
 const selectIsLiveMuxAgent = (agent: { readonly provider: string; readonly archivedAt?: string | null }): boolean =>
   typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
+export interface MuxBindingMeta {
+  readonly backend: BackendKind;
+  readonly terminalId: string;
+  readonly paneId: string | null;
+  readonly workspaceId: string | null;
+}
+
 interface AgentSnapshotLike {
   readonly id?: string;
   readonly provider: string;
   readonly status?: string | null;
   readonly archivedAt?: string | null;
   readonly lastError?: string | null;
+  readonly title?: string | null;
+  readonly cwd?: string | null;
   readonly runtimeInfo?: RuntimeModelInfo | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
 }
 
 interface MuxAgentDetail {
@@ -153,7 +173,10 @@ interface MuxAgentDetail {
   readonly status: string | null;
   readonly archivedAt: string | null;
   readonly lastError: string | null;
+  readonly title: string | null;
+  readonly cwd: string | null;
   readonly runtimeInfo: RuntimeModelInfo | null;
+  readonly muxMeta: MuxBindingMeta | null;
 }
 
 interface AgentDetailEntry {
@@ -185,6 +208,31 @@ function getCatalogFollower(paseo: PluginPaseoApi): ReturnType<typeof createCata
   return follower;
 }
 
+function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
+  if (!metadata || typeof metadata !== "object" || !("mux" in metadata)) return null;
+  const mux = (metadata as { mux?: unknown }).mux;
+  if (!mux || typeof mux !== "object") return null;
+  const record = mux as { backend?: unknown; terminalId?: unknown; paneId?: unknown; workspaceId?: unknown };
+  const parsedBackend = backendKindSchema.safeParse(record.backend);
+  if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
+  return {
+    backend: parsedBackend.data,
+    terminalId: record.terminalId.trim(),
+    paneId: typeof record.paneId === "string" && record.paneId.trim() ? record.paneId.trim() : null,
+    workspaceId: typeof record.workspaceId === "string" && record.workspaceId.trim() ? record.workspaceId.trim() : null,
+  };
+}
+
+/** Concise terminal pane + host context formatted for `MuxModelPopover` (e.g. `tmux:%0 · local`). */
+export function formatMuxPaneContext(meta: Pick<MuxBindingMeta, "terminalId">): string {
+  const remoteHost = remoteHostOf(meta.terminalId);
+  const localId = localTerminalIdOnRemote(meta.terminalId);
+  const colon = meta.terminalId.indexOf(":");
+  const prefix = colon >= 0 ? meta.terminalId.slice(0, colon + 1) : "";
+  const shortId = remoteHost && localId ? `${prefix}${localId}` : meta.terminalId;
+  return `${shortId} · ${remoteHost ?? "local"}`;
+}
+
 function toMuxAgentDetail(agentId: string, raw: AgentSnapshotLike | null | undefined): MuxAgentDetail | null {
   if (!raw || typeof raw.provider !== "string") return null;
   const runtimeInfo = raw.runtimeInfo
@@ -199,7 +247,10 @@ function toMuxAgentDetail(agentId: string, raw: AgentSnapshotLike | null | undef
     status: raw.status ?? null,
     archivedAt: raw.archivedAt ?? null,
     lastError: raw.lastError ?? null,
+    title: typeof raw.title === "string" ? raw.title : null,
+    cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
     runtimeInfo,
+    muxMeta: parseMuxBindingMeta(raw.metadata),
   };
 }
 
@@ -212,8 +263,14 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     a.status === b.status &&
     a.archivedAt === b.archivedAt &&
     a.lastError === b.lastError &&
+    a.title === b.title &&
+    a.cwd === b.cwd &&
     (a.runtimeInfo?.model ?? null) === (b.runtimeInfo?.model ?? null) &&
-    (a.runtimeInfo?.thinkingOptionId ?? null) === (b.runtimeInfo?.thinkingOptionId ?? null)
+    (a.runtimeInfo?.thinkingOptionId ?? null) === (b.runtimeInfo?.thinkingOptionId ?? null) &&
+    (a.muxMeta?.backend ?? null) === (b.muxMeta?.backend ?? null) &&
+    (a.muxMeta?.terminalId ?? null) === (b.muxMeta?.terminalId ?? null) &&
+    (a.muxMeta?.paneId ?? null) === (b.muxMeta?.paneId ?? null) &&
+    (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null)
   );
 }
 
@@ -387,8 +444,8 @@ function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
     prevForegroundRef.current = foreground;
     if (!foreground) return;
     if (!snapshot || !selectIsLiveMuxAgent(snapshot)) return;
-    // Skip redundant refresh if a future host already supplies both fields on `useAgent`.
-    if (snapshot.runtimeInfo !== undefined && snapshot.lastError !== undefined) return;
+    // Skip redundant refresh only when the snapshot already supplied all live detail fields.
+    if (snapshot.runtimeInfo !== undefined && snapshot.lastError !== undefined && snapshot.metadata !== undefined) return;
     if (!wasForeground) {
       // Returned to foreground: perform one catch-up refresh, guarded by cooldown.
       requestAgentDetailRefresh(agentId, paseo, snapshot, {
@@ -404,14 +461,19 @@ function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
   const activeFetched = fetched && fetched.agentId === agentId ? fetched : null;
   const archivedAt = snapshot.archivedAt ?? activeFetched?.archivedAt ?? null;
   if (archivedAt) return null;
+  const snapshotMeta = parseMuxBindingMeta(snapshot.metadata);
+  const snapshotCwd = typeof snapshot.cwd === "string" && snapshot.cwd.trim() ? snapshot.cwd.trim() : null;
   return {
     agentId,
     provider: snapshot.provider,
     status: snapshot.status ?? activeFetched?.status ?? null,
     archivedAt: null,
     lastError: snapshot.lastError !== undefined ? (snapshot.lastError ?? null) : (activeFetched?.lastError ?? null),
+    title: snapshot.title !== undefined ? (snapshot.title ?? null) : (activeFetched?.title ?? null),
+    cwd: snapshotCwd ?? activeFetched?.cwd ?? null,
     runtimeInfo:
       snapshot.runtimeInfo !== undefined ? (snapshot.runtimeInfo ?? null) : (activeFetched?.runtimeInfo ?? null),
+    muxMeta: snapshotMeta ?? activeFetched?.muxMeta ?? null,
   };
 }
 
@@ -437,9 +499,86 @@ export function MuxHomePill({ agentId, workspaceId, openScreen }: PluginComposer
   );
 }
 
+function MuxTerminalPillActive({ agentId }: { agentId: string }) {
+  const detail = useMuxAgentDetail(agentId);
+  const paseo = usePaseo();
+  const fetchOverview = useRpc(muxOverviewRpc);
+  const suggestFolders = useRpc(muxFoldersSuggestRpc);
+  const toast = useOptionalToast();
+  const [opening, setOpening] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const muxMeta = detail?.muxMeta ?? null;
+  const cwd = detail?.cwd ?? null;
+  const supported = Boolean(muxMeta && backendSupportsTerminalAttach(muxMeta.backend));
+
+  const handlePress = useCallback(async () => {
+    if (opening || !muxMeta || !backendSupportsTerminalAttach(muxMeta.backend) || !paseo) return;
+    setOpening(true);
+    try {
+      const overview = await Promise.resolve(fetchOverview({ noAutoStart: true })).catch(() => null);
+      const matched = overview?.workspaces
+        .flatMap((ws) => ws.tabs.flatMap((tab) => tab.agents))
+        .find((entry) => entry.terminalId === muxMeta.terminalId);
+      const resolvedAttach: AttachSpec | null = matched?.attach ?? null;
+      const resolvedCwd = cwd ?? matched?.cwd ?? null;
+      const paneTitle = detail?.title?.trim() || muxMeta.terminalId;
+      const resolveHome: ResolveHome = async (folder) => (await suggestFolders({ query: folder })).resolved;
+      const opened = await openMuxTerminal(
+        paseo,
+        {
+          cwd: resolvedCwd,
+          attach: resolvedAttach,
+          name: `${backendLabel(muxMeta.backend)}: ${paneTitle}`,
+          terminalId: muxMeta.terminalId,
+          workspaceId: muxMeta.workspaceId ?? undefined,
+        },
+        resolveHome,
+      );
+      focusWorkspaceTerminal(opened.workspaceId, opened.terminalId);
+    } catch (error) {
+      toast?.error(errorMessage(error));
+    } finally {
+      if (mountedRef.current) setOpening(false);
+    }
+  }, [opening, muxMeta, paseo, fetchOverview, cwd, detail?.title, suggestFolders, toast]);
+
+  if (!supported || !muxMeta) return null;
+  // Require either a local folder or a remote target (openMuxTerminal resolves `~` locally for remotes).
+  if (!cwd && !remoteHostOf(muxMeta.terminalId)) return null;
+
+  return (
+    <ComposerPill
+      icon="Terminal"
+      label={opening ? "Opening…" : "Terminal"}
+      title={opening ? "Terminal (opening…)" : `Terminal (${formatMuxPaneContext(muxMeta)})`}
+      disabled={opening}
+      onPress={() => void handlePress()}
+    />
+  );
+}
+
 /**
- * Read-only model & thinking info popover opened from `MuxModelPill`.
- * Displays the full model id and thinking level without looking like a picker or disabled menu.
+ * Composer pill opening or focusing the bound pane's interactive Paseo terminal tab directly from its chat.
+ * Visible only on live Mux chats whose backend supports `terminalAttach` (e.g. `herdr-core`, `tmux`; hidden on Rex).
+ * Exported as a plain function component (never `React.memo`).
+ */
+export function MuxTerminalPill({ agentId, workspaceId }: PluginComposerPillItemProps) {
+  const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
+  if (!agentId || !workspaceId || !isLiveMuxAgent) return null;
+  return <MuxTerminalPillActive agentId={agentId} />;
+}
+
+/**
+ * Read-only model, thinking, and terminal pane context popover opened from `MuxModelPill`.
+ * Displays full details without looking like a picker or disabled menu.
  */
 export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverProps) {
   const detail = useMuxAgentDetail(agentId);
@@ -447,6 +586,7 @@ export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverPro
   const monoFont = monoFontFamily();
   const model = detail?.runtimeInfo?.model?.trim() || null;
   const thinking = detail?.runtimeInfo?.thinkingOptionId?.trim() || null;
+  const paneContext = detail?.muxMeta ? formatMuxPaneContext(detail.muxMeta) : null;
 
   return (
     <View
@@ -463,11 +603,11 @@ export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverPro
           numberOfLines={1}
           style={{ color: c.foreground, fontSize: 14, fontWeight: "600", flex: 1, minWidth: 0 }}
         >
-          Active model
+          Live terminal session
         </Text>
       </View>
 
-      {model ? (
+      {model || paneContext ? (
         <View
           style={{
             backgroundColor: c.surface1,
@@ -479,28 +619,54 @@ export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverPro
             gap: SPACE.sm,
           }}
         >
-          <View style={{ gap: 2 }}>
-            <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-              Model
-            </Text>
-            <Text
-              selectable
-              style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
-            >
-              {model}
-            </Text>
-          </View>
-          {thinking ? (
-            <View style={{ gap: 2, borderTopWidth: 1, borderTopColor: c.border, paddingTop: SPACE.sm }}>
+          {model ? (
+            <View style={{ gap: 2 }}>
               <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                Thinking
+                Model
               </Text>
               <Text
                 selectable
                 style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
               >
-                {thinking}
+                {model}
               </Text>
+            </View>
+          ) : null}
+          {thinking || paneContext ? (
+            <View
+              style={{
+                flexDirection: thinking && paneContext ? "row" : "column",
+                justifyContent: "space-between",
+                gap: SPACE.md,
+                ...(model ? { borderTopWidth: 1, borderTopColor: c.border, paddingTop: SPACE.sm } : {}),
+              }}
+            >
+              {thinking ? (
+                <View style={{ gap: 2, flexShrink: 1 }}>
+                  <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    Thinking
+                  </Text>
+                  <Text
+                    selectable
+                    style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
+                  >
+                    {thinking}
+                  </Text>
+                </View>
+              ) : null}
+              {paneContext ? (
+                <View style={{ gap: 2, flexShrink: 1, ...(thinking ? { alignItems: "flex-end" } : {}) }}>
+                  <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    Pane
+                  </Text>
+                  <Text
+                    selectable
+                    style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
+                  >
+                    {paneContext}
+                  </Text>
+                </View>
+              ) : null}
             </View>
           ) : null}
         </View>
@@ -511,7 +677,7 @@ export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverPro
       )}
 
       <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-        Reported by the active terminal session. Use Paseo&apos;s model picker to change models.
+        Reported by the live TUI. Use Paseo’s model picker below to change models.
       </Text>
     </View>
   );
@@ -539,15 +705,20 @@ function MuxModelPillActive({
     openPopover(MuxModelPopover);
   }, [openPopover]);
 
+  const LIVE_MODEL_PREFIX = "Live: ";
   const fullModelLabel = formatRuntimeModelFullLabel(detail?.runtimeInfo);
-  const modelLabel = formatRuntimeModelBadge(detail?.runtimeInfo);
+  const modelLabel = formatRuntimeModelBadge(
+    detail?.runtimeInfo,
+    Math.max(1, MAX_RUNTIME_MODEL_BADGE_LENGTH - LIVE_MODEL_PREFIX.length),
+  );
   if (!modelLabel || !fullModelLabel) return null;
 
+  const pillLabel = `${LIVE_MODEL_PREFIX}${modelLabel}`;
   return (
     <ComposerPill
       icon="Cpu"
-      label={modelLabel}
-      title={`Active model: ${fullModelLabel}`}
+      label={pillLabel}
+      title={`Live: ${fullModelLabel}`}
       onPress={handlePress}
     />
   );

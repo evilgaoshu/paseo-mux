@@ -3,9 +3,11 @@
  * row in one can be matched to the other.
  */
 
-/** Terminal titles carry the harness prompt glyph ("π > Fix tests"); drop it. */
+/** Terminal titles carry harness prompt or status glyphs ("π > Fix tests", "π - task", "✳ Fix bug", Braille spinners); drop them. */
 export function cleanTitle(title: string | null | undefined): string | undefined {
-  const cleaned = title?.replace(/^\S{1,2}\s*>\s*/, "").trim();
+  const cleaned = title
+    ?.replace(/^(?:\S{1,2}\s*>\s*|[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s*(?:[-–—>]\s*)?|[π◎∞λ]\s*[-–—>]\s*)/, "")
+    .trim();
   return cleaned || undefined;
 }
 

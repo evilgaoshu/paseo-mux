@@ -1,8 +1,9 @@
 import { isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxDiagnosticsRpc, muxOverviewRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
+import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
@@ -91,9 +92,10 @@ export async function buildOverviewSnapshot(
     // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
     const agents = mergePlainPanes(rawAgents, panes);
     const isPlain = (agent: AgentInfo) => !agent.agent;
+    const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
     const hasRexPane = agents.some((agent) => backendKindOfId(agent.terminal_id) === "rex");
     const [programs, rexPath] = await Promise.all([
-      probes.readPrograms(active.req, agents.filter(isPlain)),
+      probes.readPrograms(active.req, agents.filter(isPlain), processCache),
       hasRexPane && (deps.rexClient || deps.findRex) ? attach.findRexBinary(rexBin) : Promise.resolve(null),
     ]);
     const rexBinCommand = rexPath && isAbsolute(rexPath) ? shellQuoteArg(rexPath) : "rex";
@@ -113,7 +115,6 @@ export async function buildOverviewSnapshot(
       return Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session);
     };
     const restartCandidates = agents.filter(isRestartEligible);
-    const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
     const [inputReady, blockingSubprocesses, restartProcesses] = await Promise.all([
       probes.readInputReady(active.req, agents, reconciled, enabled, processCache),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
@@ -126,6 +127,9 @@ export async function buildOverviewSnapshot(
         }),
       ).then((entries) => new Map(entries)),
     ]);
+    const cachedProcesses = new Map(
+      await Promise.all([...processCache.entries()].map(async ([paneId, pending]): Promise<[string, PaneProcessInfo | null]> => [paneId, await pending])),
+    );
     const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
       const owner = ownerAdapter(reconciled, agent, resolver);
       // A pane with no agent has no session file: nothing is read for it.
@@ -261,6 +265,17 @@ export async function buildOverviewSnapshot(
             const tmuxArgs = isTmux
               ? attach.tmuxArgsFor(agent.terminal_id, { workspaceId: agent.workspace_id, tabId: agent.tab_id })
               : null;
+            const processInfo = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
+            const sampledPid = processInfo
+              ? (processInfo.foreground_process_group_id && processInfo.foreground_process_group_id > 0
+                  ? processInfo.foreground_process_group_id
+                  : processInfo.foreground_processes[0]?.pid && processInfo.foreground_processes[0].pid > 0
+                    ? processInfo.foreground_processes[0].pid
+                    : processInfo.shell_pid && processInfo.shell_pid > 0
+                      ? processInfo.shell_pid
+                      : null)
+              : null;
+            const sampledTty = processInfo?.tty?.trim() ? processInfo.tty.trim().slice(0, 120) : null;
             return {
               ...(backendKind ? { backend: backendKind } : {}),
               terminalId: agent.terminal_id,
@@ -315,6 +330,8 @@ export async function buildOverviewSnapshot(
               blockingSubprocess: !plain && agent.agent_status === "working"
                 ? (blockingSubprocesses.get(agent.terminal_id) ?? null)
                 : null,
+              ...(sampledPid ? { pid: sampledPid } : {}),
+              ...(sampledTty ? { tty: sampledTty } : {}),
             };
           }),
         }));
@@ -379,6 +396,19 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
       lastRequiresAttention: ctx.lastRequiresAttention,
     }),
   );
+}
+
+export function registerRexStatusRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, home } = ctx;
+  server.handle(muxRexStatusRpc, async () => {
+    const { rexBin } = await deps.readSettings();
+    return probeRexBinaryStatus({
+      env: deps.env,
+      home: home(),
+      rexBin,
+      ...(deps.findRex ? { findRex: deps.findRex } : {}),
+    });
+  });
 }
 
 export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {

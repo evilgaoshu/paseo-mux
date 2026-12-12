@@ -14,7 +14,7 @@ import {
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxCompanionRpc, muxRexStatusRpc, type PaseoUsageGuard, type RexStatus } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
 import { syncRemoteHostAliases } from "./cross-host-viewer.js";
 import {
@@ -123,6 +123,7 @@ function PiCompanion({ theme, compact }: { theme: PluginSurfaceProps["theme"]; c
   const fetchStatus = useRpc(muxCompanionRpc);
   const status = useQuery({ queryKey: PI_COMPANION_QUERY_KEY, queryFn: () => fetchStatus({ action: "status" }) });
   const install = useInstallCompanion();
+
   const styles = useStyles(theme, compact);
   const palette = paletteFor(theme);
   const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
@@ -320,6 +321,26 @@ function MuxSettingsForm({
     if (activeDraft !== draft) setDraft(activeDraft);
   }, [activeDraft, draft]);
 
+  const [rexStatus, setRexStatus] = useState<RexStatus | null>(null);
+  const fetchRexStatus = useRpc(muxRexStatusRpc);
+  const refreshRexStatus = useCallback((isCancelled?: () => boolean) => {
+    void Promise.resolve(fetchRexStatus({})).then(
+      (res) => {
+        if (!isCancelled?.() && res && typeof res === "object" && "resolvedPath" in res) {
+          setRexStatus(res as RexStatus);
+        }
+      },
+      () => undefined,
+    );
+  }, [fetchRexStatus]);
+  useEffect(() => {
+    let cancelled = false;
+    refreshRexStatus(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshRexStatus]);
+
   const styles = useStyles(theme, compact);
   const palette = paletteFor(theme);
   const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
@@ -470,7 +491,8 @@ function MuxSettingsForm({
       rebaseFromRevision: null,
     }));
     await settings.reload();
-  }, [settings]);
+    refreshRexStatus();
+  }, [settings, refreshRexStatus]);
   const save = useCallback(async () => {
     if (activeDraft.revision !== settings.revision) return;
     const nextHerdrCoreSocket = activeDraft.herdrCoreSocket.trim();
@@ -491,8 +513,9 @@ function MuxSettingsForm({
         rebaseFromRevision: activeDraft.revision,
       }));
       afterSave();
+      refreshRexStatus();
     }
-  }, [settings, activeDraft, afterSave]);
+  }, [settings, activeDraft, afterSave, refreshRexStatus]);
 
   return (
     <>
@@ -528,25 +551,29 @@ function MuxSettingsForm({
           <SettingsInput
             key={`rex-bin:${activeDraft.syncKey}`}
             label="Rex binary path"
-            hint="Optional path to the rex CLI. Empty checks PATH and standard install locations (such as Rex.app and ~/.local/bin/rex). Mux never starts a Rex server."
+            hint={
+              rexStatus?.resolvedPath
+                ? `Optional path to the rex CLI. Empty auto-discovers PATH, ~/.local/bin/rex, and macOS Rex Server.app. Mux never starts a Rex server. Detected: ${rexStatus.resolvedPath}${rexStatus.version ? ` (${rexStatus.version})` : ""}`
+                : "Optional path to the rex CLI. Empty auto-discovers PATH, ~/.local/bin/rex, and macOS Rex Server.app. Mux never starts a Rex server."
+            }
             initialValue={activeDraft.rexBin}
             placeholder="auto"
             disabled={settings.saving}
             onChangeText={changeRexBin}
           />
-          <SettingsAction
-            label="Apply paths"
-            hint={
-              draftStale
-                ? "Settings changed elsewhere. Reload the latest values before saving."
-                : pathsChanged
-                  ? "The socket and binary paths above take effect when saved."
-                  : "No unsaved changes."
-            }
-            actionLabel={settings.saving ? "Saving…" : "Save"}
-            disabled={settings.saving || !pathsChanged || draftStale}
-            onPress={save}
-          />
+          {pathsChanged || draftStale ? (
+            <SettingsAction
+              label="Apply paths"
+              hint={
+                draftStale
+                  ? "Settings changed elsewhere. Reload the latest values before saving."
+                  : "The socket and binary paths above take effect when saved."
+              }
+              actionLabel={settings.saving ? "Saving…" : "Save"}
+              disabled={settings.saving || !pathsChanged || draftStale}
+              onPress={save}
+            />
+          ) : null}
         </SettingsCard>
         {draftStale ? (
           <Banner
@@ -699,6 +726,7 @@ export function MuxSettings({ host, theme, layout }: PluginSurfaceProps) {
   useRegisterToast();
   const settings = useSettings(muxSettings);
   const compact = layout?.compact ?? false;
+
   const styles = useStyles(theme, compact);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   if (settings.status === "loading") {

@@ -153,7 +153,12 @@ describe("panes with no agent", () => {
   it("the inline details name the program and never invents agent facts", () => {
     const lines = detailLines(plain(), NOW);
     expect(lines).toContainEqual({ label: "Running", value: "zsh (shell)" });
-    expect(lines.map((line) => line.label)).toEqual(["Running", "Folder", "Pane", "Terminal"]);
+    expect(lines.map((line) => line.label)).toEqual(["Running", "Folder", "Pane ID", "Terminal"]);
+
+    const sameIds = detailLines(plain({ terminalId: "rex:block:1", paneId: "rex:block:1", pid: 24216, tty: "/dev/ttys017" }), NOW);
+    expect(sameIds).toContainEqual({ label: "Process", value: "PID 24216 · /dev/ttys017" });
+    expect(sameIds).toContainEqual({ label: "Pane ID", value: "rex:block:1" });
+    expect(sameIds.some((line) => line.label === "Terminal")).toBe(false);
   });
   it("the label falls back to the program name", () => {
     expect(agentLabel({ title: null, name: null, kind: null, terminalId: "t-1", program: "zsh" })).toBe("zsh");
@@ -486,17 +491,17 @@ describe("finished-unseen wording", () => {
 });
 
 describe("detailLines Pane/Terminal deduplication (QA-25)", () => {
-  it("shows only one Pane line when paneId and terminalId are identical across herdr-core, Rex, and tmux", () => {
+  it("shows only one Pane ID line when paneId and terminalId are identical across herdr-core, Rex, and tmux", () => {
     for (const id of ["hc:t1", "hc:homelab/t3", "rex:block:b1", "rex:box/block:b2", "tmux:%1"]) {
       const lines = detailLines(item({ paneId: id, terminalId: id }, id), NOW);
-      expect(lines.filter((l) => l.label === "Pane")).toEqual([{ label: "Pane", value: id }]);
+      expect(lines.filter((l) => l.label === "Pane ID")).toEqual([{ label: "Pane ID", value: id }]);
       expect(lines.filter((l) => l.label === "Terminal")).toEqual([]);
     }
   });
 
-  it("keeps both Pane and Terminal lines when paneId and terminalId differ", () => {
+  it("keeps both Pane ID and Terminal lines when paneId and terminalId differ", () => {
     const lines = detailLines(item({ paneId: "p1", terminalId: "t1" }, "t1"), NOW);
-    expect(lines.filter((l) => l.label === "Pane")).toEqual([{ label: "Pane", value: "p1" }]);
+    expect(lines.filter((l) => l.label === "Pane ID")).toEqual([{ label: "Pane ID", value: "p1" }]);
     expect(lines.filter((l) => l.label === "Terminal")).toEqual([{ label: "Terminal", value: "t1" }]);
   });
 });

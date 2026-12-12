@@ -929,40 +929,53 @@ esac
     });
     await desktopPage.screenshot({ path: shot("02-tui-approval-card-1280.png") });
 
-    // Verify declarative `mux-home` and `mux-model` pills on the Mux Claude chat (#194/#195):
-    // `mux-model` sits after `mux-home`, renders with NO dropdown chevron SVG, and opens a read-only info popover.
+    // Verify declarative `mux-home`, `mux-terminal`, and `mux-model` pills on the Mux Claude chat (#194/#195/#263):
+    // `mux-terminal` and `mux-model` sit after `mux-home`, `mux-model` has `Live:` prefix and opens a rich info popover.
     const homePill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible");
+    const terminalPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-terminal']:visible");
     const modelPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible");
     await homePill.waitFor({ state: "visible", timeout: 15_000 });
+    await terminalPill.waitFor({ state: "visible", timeout: 15_000 });
     await modelPill.waitFor({ state: "visible", timeout: 15_000 });
     // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-    expect((await modelPill.innerText()).trim()).toBe("claude-opus-4-6");
+    expect((await terminalPill.innerText()).trim()).toBe("Terminal");
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+    expect((await modelPill.innerText()).trim()).toBe("Live: claude-opu…");
+    expect(await modelPill.getAttribute("aria-label")).toBe("Live: claude-opus-4-6");
     const homeBox = await homePill.boundingBox();
+    const terminalBox = await terminalPill.boundingBox();
     const modelBox = await modelPill.boundingBox();
     expect(homeBox).not.toBeNull();
+    expect(terminalBox).not.toBeNull();
     expect(modelBox).not.toBeNull();
-    expect(modelBox!.x).toBeGreaterThan(homeBox!.x);
+    expect(terminalBox!.x).toBeGreaterThan(homeBox!.x);
+    expect(modelBox!.x).toBeGreaterThan(terminalBox!.x);
     expect(await modelPill.locator("svg").count()).toBe(1);
 
     await modelPill.click();
     const modelPopover = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model-popover");
-    await modelPopover.waitFor({ state: "visible", timeout: 10_000 });
-    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-    const popoverText = await modelPopover.innerText();
-    expect(popoverText).toContain("Active model");
-    expect(popoverText).toContain("claude-opus-4-6");
-    expect(popoverText).toContain("Use Paseo's model picker to change models.");
-    expect(await modelPopover.locator("[aria-disabled='true'], [role='menuitem']").count()).toBe(0);
-    await desktopPage.keyboard.press("Escape");
-    await modelPopover.waitFor({ state: "detached", timeout: 10_000 });
+    try {
+      await modelPopover.waitFor({ state: "visible", timeout: 10_000 });
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+      const popoverText = await modelPopover.innerText();
+      expect(popoverText).toContain("Live terminal session");
+      expect(popoverText).toContain("claude-opus-4-6");
+      expect(popoverText).toContain("Pane");
+      expect(popoverText).toContain("Use Paseo’s model picker below to change models.");
+      expect(await modelPopover.locator("[aria-disabled='true'], [role='menuitem']").count()).toBe(0);
+    } finally {
+      await desktopPage.keyboard.press("Escape").catch(() => {});
+      await modelPopover.waitFor({ state: "detached", timeout: 10_000 }).catch(() => {});
+    }
   }, 60_000);
 
-  it("switches to active `paseo/terminal` tab and displays `.xterm` when clicking Open terminal on a workspace with an existing chat tab (PR #175)", async () => {
+  it("switches to active `paseo/terminal` tab and displays `.xterm` when clicking Terminal on a workspace with an existing chat tab (PR #175)", async () => {
     // Clicking the declarative `mux-home` composer pill opens Mux overview directly (#194).
     const homePill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible");
     await homePill.waitFor({ state: "visible", timeout: 10_000 });
     await homePill.click();
     await desktopPage.getByText("e2e-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
+    await desktopPage.waitForTimeout(300);
     await desktopPage.screenshot({ path: shot("03-overview-1280.png") });
 
     // `Status: All` lists every pane, plain terminals included: its count is the sum of the other chips, and a search finds
@@ -984,7 +997,7 @@ esac
     await searchBox.fill("");
     await desktopPage.getByText("Antigravity", { exact: true }).first().waitFor({ state: "visible", timeout: 5_000 });
 
-    const openTermBtn = desktopPage.locator("button, [role='button']").filter({ hasText: /^Open terminal$/ }).last();
+    const openTermBtn = desktopPage.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).last();
     await openTermBtn.waitFor({ state: "visible", timeout: 10_000 });
     await openTermBtn.click();
 
@@ -1016,7 +1029,7 @@ esac
     const dialog = desktopPage.locator("[role='dialog']").first();
     await dialog.waitFor({ state: "visible", timeout: 10_000 });
 
-    await dialog.locator("button, [role='button']").filter({ hasText: "e2e-ws" }).first().click();
+    await dialog.locator("button, [role='button'], [role='radio']").filter({ hasText: "e2e-ws" }).first().click();
     await waitFor(
       "Backend selector visible for existing workspace in NewSheet",
       async () => {
@@ -1036,16 +1049,18 @@ esac
       },
       10_000,
     );
+    await desktopPage.waitForTimeout(300);
     await desktopPage.screenshot({ path: shot("04-new-sheet-1280.png") });
     await desktopPage.keyboard.press("Escape");
     await dialog.waitFor({ state: "detached", timeout: 10_000 });
 
-    // 2. Inline `×` on a pane row opens ONLY the standalone Close confirmation dialog (never full PaneSheet).
+    // 2. Inline `×` on a pane row reveals on row hover/focus and opens ONLY the standalone Close confirmation dialog (never full PaneSheet).
     const closeRowBtn = desktopPage
       .locator("button[aria-label^='Close '], [role='button'][aria-label^='Close ']")
       .filter({ hasNotText: /menu/i })
       .last();
     await closeRowBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await closeRowBtn.hover();
     await closeRowBtn.click();
 
     await waitFor(
@@ -1644,7 +1659,7 @@ esac
     await dialog.waitFor({ state: "visible", timeout: 10_000 });
 
     await dialog.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).first().click();
-    await dialog.locator("button, [role='button']").filter({ hasText: /^New folder…$/ }).first().click();
+    await dialog.locator("button, [role='button'], [role='radio']").filter({ hasText: /^New folder…$/ }).first().click();
     const badFolder = join(root, "does-not-exist-e2e");
     const folderInput = dialog.getByLabel("Folder", { exact: true });
     await folderInput.waitFor({ state: "visible", timeout: 10_000 });
@@ -1721,11 +1736,28 @@ esac
     const resetStatusTabs = await readTabs("Status");
     expect(resetStatusTabs.find((tab) => tab.label.startsWith("All"))?.ariaSelected).toBe("true");
 
-    // Also verify Backend filter tabs when multiple backends are visible.
+    // Also verify FilterSheet Host (radiogroup) & Backend (tablist) + active dismissible pill in the single-row header.
+    const filterTrigger = desktopPage.locator("[aria-label='Filter panes']:visible").first();
+    await filterTrigger.waitFor({ state: "visible", timeout: 10_000 });
+    await filterTrigger.click();
+    const filterDialog = desktopPage.locator("[role='dialog']:visible").first();
+    await filterDialog.waitFor({ state: "visible", timeout: 10_000 });
+    await filterDialog.locator("[role='radiogroup'][aria-label='Host']").waitFor({ state: "visible", timeout: 10_000 });
     const backendTabs = await readTabs("Backend");
     if (backendTabs.length >= 2) {
       expect(backendTabs.find((tab) => tab.label.startsWith("All"))?.ariaSelected).toBe("true");
       expect(backendTabs.some((tab) => !tab.label.startsWith("All") && tab.ariaSelected === "false")).toBe(true);
+      await filterDialog.locator("[role='tablist'][aria-label='Backend'] [role='tab']").filter({ hasText: "tmux" }).first().click();
+      await filterDialog.locator("button, [role='button']").filter({ hasText: /^Done$/ }).first().click();
+      await filterDialog.waitFor({ state: "detached", timeout: 10_000 });
+      const clearBackendPill = desktopPage.locator("[aria-label='Clear backend filter: tmux']:visible").first();
+      await clearBackendPill.waitFor({ state: "visible", timeout: 10_000 });
+      await desktopPage.locator("[aria-label='Filter panes (1 active)']:visible").first().waitFor({ state: "visible", timeout: 10_000 });
+      await clearBackendPill.click();
+      await filterTrigger.waitFor({ state: "visible", timeout: 10_000 });
+    } else {
+      await filterDialog.locator("button, [role='button']").filter({ hasText: /^Done$/ }).first().click();
+      await filterDialog.waitFor({ state: "detached", timeout: 10_000 });
     }
 
     // 2. SortSheet: verify real DOM role='radio' + aria-checked and Order role='tab' + aria-selected,

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, RefreshControl, Text, View } from "react-native";
+import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
-import { FlatList, Loading, TextInput } from "@getpaseo/plugin/client/ui";
+import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, backendOf, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { parseOverviewParams } from "./notifications.js";
 import { getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
 import {
@@ -42,12 +42,13 @@ import {
   type SectionNewTarget,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
+import { FilterSheet } from "./ui/filter-sheet.js";
 import * as overviewHooks from "./ui/hooks.js";
-import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
+import { useCopyText, useInstallCompanion, useOverview, useRemoteHosts, type RemoteHostsState } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
-import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { Badge, Banner, Button, Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { RemoteHostAliasSheet } from "./ui/remote-host-alias-picker.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type WebPressableState } from "./ui/styles.js";
@@ -59,6 +60,7 @@ type Sheet =
   | { kind: "close"; item: FlatAgent }
   | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
+  | { kind: "filter" }
   | { kind: "sort" }
   | { kind: "map-host"; machine: string };
 
@@ -126,6 +128,124 @@ function SectionGap() {
   return <View style={{ height: SPACE.lg }} />;
 }
 
+interface RemoteHostBannerItem {
+  readonly machine: string;
+  readonly count: number;
+  readonly tone: "warning" | "muted";
+  readonly title: string;
+  readonly text: string;
+  readonly showCopySetup: boolean;
+  readonly canMapHost?: boolean;
+}
+
+/** Converge duplicate per-section setup footnotes into at most one host-level Banner per unresolved remote machine. */
+function remoteHostBannerItems(
+  sections: readonly PaneSection[],
+  remoteHosts: RemoteHostsState,
+): RemoteHostBannerItem[] {
+  const countsByMachine = new Map<string, number>();
+  for (const section of sections) {
+    const legacyBackend = backendOf({ backend: section.workspace.backend, workspaceId: section.workspace.id });
+    const sectionBackends = section.backends ?? (legacyBackend ? [legacyBackend] : []);
+    if (!sectionBackends.some((backend) => backend === "herdr-core" || backend === "rex")) continue;
+    let countedItem = false;
+    for (const item of section.items) {
+      const machine = remoteHostOf(item.agent.terminalId);
+      if (!machine) continue;
+      countsByMachine.set(machine, (countsByMachine.get(machine) ?? 0) + 1);
+      countedItem = true;
+    }
+    if (!countedItem) {
+      for (const machine of section.remoteMachines) {
+        if (!countsByMachine.has(machine)) countsByMachine.set(machine, 0);
+      }
+    }
+  }
+  const out: RemoteHostBannerItem[] = [];
+  for (const machine of [...countsByMachine.keys()].sort((a, b) => a.localeCompare(b))) {
+    const count = countsByMachine.get(machine) ?? 0;
+    const paneSuffix = count > 0 ? ` (${count} ${count === 1 ? "pane" : "panes"})` : "";
+    if (!remoteHosts.supported) {
+      out.push({
+        machine,
+        count,
+        tone: "warning",
+        title: count > 0 ? `${machine} · ${count} unmatched ${count === 1 ? "pane" : "panes"}` : `${machine} · remote host`,
+        text: "Set up Paseo and paseo-mux on this machine to attach chats.",
+        showCopySetup: true,
+      });
+      continue;
+    }
+    const status = remoteHosts.byMachine.get(machine);
+    if (!status || status.kind === "ready" || status.kind === "loading") continue;
+    switch (status.kind) {
+      case "unmatched":
+        out.push({
+          machine,
+          count,
+          tone: "warning",
+          title: count > 0 ? `${machine} · ${count} unmatched ${count === 1 ? "pane" : "panes"}` : `${machine} · unmatched host`,
+          text: "Set up Paseo and paseo-mux on this machine to attach chats.",
+          showCopySetup: true,
+          canMapHost: true,
+        });
+        break;
+      case "missing-plugin":
+        out.push({
+          machine,
+          count,
+          tone: "warning",
+          title: `${machine} · install paseo-mux${paneSuffix}`,
+          text: `Paseo is connected (${status.hostLabel}), but the paseo-mux plugin is not installed there.`,
+          showCopySetup: true,
+        });
+        break;
+      case "offline":
+        out.push({
+          machine,
+          count,
+          tone: "muted",
+          title: `${status.hostLabel} is offline in Paseo${paneSuffix}`,
+          text: `Connect ${status.hostLabel} in Paseo to attach or open chats for panes on ${machine}.`,
+          showCopySetup: false,
+        });
+        break;
+      case "ambiguous":
+        out.push({
+          machine,
+          count,
+          tone: "warning",
+          title: `Multiple Paseo hosts match ${machine}${paneSuffix}`,
+          text: "Keep a single matching Paseo host so Mux knows where to attach chats.",
+          showCopySetup: false,
+          canMapHost: true,
+        });
+        break;
+      case "query-error":
+        out.push({
+          machine,
+          count,
+          tone: "warning",
+          title: `Couldn't load chats from ${status.hostLabel}${paneSuffix}`,
+          text: status.error,
+          showCopySetup: false,
+        });
+        break;
+      case "no-backend":
+        out.push({
+          machine,
+          count,
+          tone: "warning",
+          title: `paseo-mux on ${status.hostLabel} has no terminal backend${paneSuffix}`,
+          text: "Enable or start a terminal backend on the remote host to attach chats.",
+          showCopySetup: false,
+        });
+        break;
+    }
+  }
+  return out;
+}
+
 /**
  * The Mux screen. Top to bottom: the toolbar (backend status, refresh, + New); anything that needs attention; search
  * and filter chips; then one section per backend workspace. A row's tap does the obvious thing and "⋯" holds the rest, so
@@ -190,7 +310,9 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setSheet({ kind: "new", workspaceId, target: target ?? null });
   }, []);
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
+  const openFilter = useCallback(() => setSheet({ kind: "filter" }), []);
   const openMapHost = useCallback((machine: string) => setSheet({ kind: "map-host", machine }), []);
+  const copyText = useCopyText();
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
   // chips and visible sections only filter that, and `items` is the same flat list (in the overview's order).
@@ -261,16 +383,35 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     return snapshotNow !== undefined ? Math.max(snapshotNow, liveNow) : liveNow;
   }, [activeSort.by, data?.serverNow, query.dataUpdatedAt, activityTick, skew]);
   const prevSectionsRef = useRef<readonly PaneSection[]>(EMPTY_SECTIONS);
+  const unmatchedHosts = useMemo(() => {
+    const unmatched = new Set<string>();
+    for (const machine of hosts) {
+      if (machine === LOCAL_HOST) continue;
+      if (!remoteHosts.supported || remoteHosts.byMachine.get(machine)?.kind === "unmatched") {
+        unmatched.add(machine);
+      }
+    }
+    return unmatched;
+  }, [hosts, remoteHosts]);
   const sections = useMemo(() => {
-    const next = groupedSectionsOf(index, filter, search, activeHost, activeBackend, activeSort, { referenceNowMs });
+    const next = groupedSectionsOf(index, filter, search, activeHost, activeBackend, activeSort, {
+      referenceNowMs,
+      unmatchedHosts,
+    });
     const stabilized = stabilizeSections(prevSectionsRef.current, next);
     prevSectionsRef.current = stabilized;
     return stabilized;
-  }, [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs]);
+  }, [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs, unmatchedHosts]);
+  const remoteBanners = useMemo(
+    () => remoteHostBannerItems(sections, remoteHosts),
+    [sections, remoteHosts],
+  );
   const activeSortOption = overviewGroupOption(activeSort.by);
   const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
   const isCustomSort = activeSort.by !== DEFAULT_OVERVIEW_SORT.by || activeSort.dir !== DEFAULT_OVERVIEW_SORT.dir;
   const sortIconColor = compact && isCustomSort ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
+  const activeFilterCount = (activeHost !== "all" ? 1 : 0) + (activeBackend !== "all" ? 1 : 0);
+  const filterIconColor = activeFilterCount > 0 ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({
@@ -413,6 +554,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         multiHost={multiHost}
         multiBackend={multiBackend}
         canEnablePiInput={canEnablePiInput}
+        hideRemoteFootnote
         remoteHosts={remoteHosts}
         compact={compact}
         theme={theme}
@@ -577,6 +719,35 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
             </View>
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel={activeFilterCount > 0 ? `Filter panes (${activeFilterCount} active)` : "Filter panes"}
+              accessibilityHint="Opens Host and Backend filters"
+              onPress={openFilter}
+              style={({ pressed, hovered, focused }: WebPressableState) => [
+                styles.sortTrigger,
+                activeFilterCount > 0 && styles.filterTriggerActive,
+                hovered && styles.controlHovered,
+                focused && styles.focused,
+                pressed && styles.pressed,
+              ]}
+            >
+              <View accessibilityElementsHidden importantForAccessibility="no">
+                <Icon name="SlidersHorizontal" size={14} color={filterIconColor} />
+              </View>
+              {compact ? (
+                activeFilterCount > 0 ? (
+                  <Text style={styles.filterTriggerTextActive} numberOfLines={1}>{activeFilterCount}</Text>
+                ) : null
+              ) : (
+                <Text
+                  style={activeFilterCount > 0 ? styles.filterTriggerTextActive : styles.sortTriggerText}
+                  numberOfLines={1}
+                >
+                  {activeFilterCount > 0 ? `Filter · ${activeFilterCount}` : "Filter"}
+                </Text>
+              )}
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
               accessibilityLabel={`Sort and group: ${activeSortOption.label}, ${activeSortDirectionLabel}`}
               accessibilityHint="Opens grouping and sort options"
               onPress={openSort}
@@ -596,97 +767,73 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
               </View>
             </Pressable>
           </View>
-          <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Status">
-            <Text style={styles.filterLabel}>Status</Text>
-            {visibleFilters.map(({ id, label }) => {
-              const selected = filter === id;
-              const iconTone = statusFilterIconTone(id);
-              const iconColor = selected
-                ? toneColor(theme, "accent")
-                : iconTone && iconTone !== "muted"
-                  ? toneColor(theme, iconTone)
-                  : theme.colors.foregroundMuted;
-              return (
-                <Chip
-                  key={id}
-                  label={label}
-                  count={counts[id]}
-                  selected={selected}
-                  tone={id === "blocked" ? "warning" : id === "finished" ? "success" : undefined}
-                  icon={id === "all" ? undefined : <StatusIcon filter={id} color={iconColor} size={12} />}
-                  onPress={() => setFilter(id)}
-                  accessibilityRole="tab"
-                  styles={styles}
-                  theme={theme}
-                />
-              );
-            })}
-          </View>
-          {multiHost ? (
-            <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Host">
-              <Text style={styles.filterLabel}>Host</Text>
-              <Chip
-                key="all"
-                label="All"
-                count={perHostCounts.all ?? 0}
-                selected={activeHost === "all"}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.filterRowSingle}
+          >
+            <View style={styles.filterRowSingle} accessibilityRole="tablist" accessibilityLabel="Status">
+              {visibleFilters.map(({ id, label }) => {
+                const selected = filter === id;
+                const iconTone = statusFilterIconTone(id);
+                const iconColor = selected
+                  ? toneColor(theme, "accent")
+                  : iconTone && iconTone !== "muted"
+                    ? toneColor(theme, iconTone)
+                    : theme.colors.foregroundMuted;
+                return (
+                  <Chip
+                    key={id}
+                    label={label}
+                    count={counts[id]}
+                    selected={selected}
+                    tone={id === "blocked" ? "warning" : id === "finished" ? "success" : undefined}
+                    icon={id === "all" ? undefined : <StatusIcon filter={id} color={iconColor} size={12} />}
+                    onPress={() => setFilter(id)}
+                    accessibilityRole="tab"
+                    styles={styles}
+                    theme={theme}
+                  />
+                );
+              })}
+            </View>
+            {activeHost !== "all" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Clear host filter: ${activeHost}`}
                 onPress={() => setHostFilter("all")}
-                accessibilityRole="tab"
-                styles={styles}
-                theme={theme}
-              />
-              {hosts.map((host) => {
-                const remote = host !== LOCAL_HOST;
-                const selected = activeHost === host;
-                const iconColor = selected ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
-                return (
-                  <Chip
-                    key={host}
-                    label={host}
-                    count={perHostCounts[host] ?? 0}
-                    selected={selected}
-                    icon={<HostIcon remote={remote} color={iconColor} size={12} />}
-                    onPress={() => setHostFilter(host)}
-                    accessibilityRole="tab"
-                    styles={styles}
-                    theme={theme}
-                  />
-                );
-              })}
-            </View>
-          ) : null}
-          {multiBackend ? (
-            <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Backend">
-              <Text style={styles.filterLabel}>Backend</Text>
-              <Chip
-                key="all"
-                label="All"
-                count={perBackendCounts.all ?? 0}
-                selected={activeBackend === "all"}
+                style={({ pressed, hovered, focused }: WebPressableState) => [
+                  styles.chipOn,
+                  hovered && styles.hovered,
+                  focused && styles.focused,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.chipTextOn} numberOfLines={1}>{`Host: ${activeHost}`}</Text>
+                <View accessibilityElementsHidden importantForAccessibility="no">
+                  <Icon name="X" size={12} color={toneColor(theme, "accent")} />
+                </View>
+              </Pressable>
+            ) : null}
+            {activeBackend !== "all" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
                 onPress={() => setBackendFilter("all")}
-                accessibilityRole="tab"
-                styles={styles}
-                theme={theme}
-              />
-              {backends.map((backend) => {
-                const selected = activeBackend === backend;
-                const iconColor = selected ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
-                return (
-                  <Chip
-                    key={backend}
-                    label={backendLabel(backend)}
-                    count={perBackendCounts[backend] ?? 0}
-                    selected={selected}
-                    icon={<BackendIcon backend={backend} color={iconColor} size={12} />}
-                    onPress={() => setBackendFilter(backend)}
-                    accessibilityRole="tab"
-                    styles={styles}
-                    theme={theme}
-                  />
-                );
-              })}
-            </View>
-          ) : null}
+                style={({ pressed, hovered, focused }: WebPressableState) => [
+                  styles.chipOn,
+                  hovered && styles.hovered,
+                  focused && styles.focused,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.chipTextOn} numberOfLines={1}>{`Backend: ${backendLabel(activeBackend)}`}</Text>
+                <View accessibilityElementsHidden importantForAccessibility="no">
+                  <Icon name="X" size={12} color={toneColor(theme, "accent")} />
+                </View>
+              </Pressable>
+            ) : null}
+          </ScrollView>
         </View>
       ) : null}
     </View>
@@ -710,6 +857,46 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     </View>
   ) : null;
 
+  const footer = remoteBanners.length > 0 ? (
+    <View style={[styles.stack, { marginTop: sections.length > 0 ? SPACE.lg : 0 }]}>
+      {remoteBanners.map((banner) => (
+        <Banner
+          key={banner.machine}
+          tone={banner.tone}
+          title={banner.title}
+          styles={styles}
+          theme={theme}
+          action={
+            banner.canMapHost || banner.showCopySetup ? (
+              <View style={styles.wrap}>
+                {banner.canMapHost ? (
+                  <Button
+                    kind="secondary"
+                    label="Map to Paseo host"
+                    accessibilityLabel={`Map ${banner.machine} to Paseo host`}
+                    onPress={() => openMapHost(banner.machine)}
+                    styles={styles}
+                  />
+                ) : null}
+                {banner.showCopySetup ? (
+                  <Button
+                    kind="secondary"
+                    label="Copy setup command"
+                    accessibilityLabel={`Copy setup command for ${banner.machine}`}
+                    onPress={() => void copyText(PASEO_MUX_INSTALL_COMMAND)}
+                    styles={styles}
+                  />
+                ) : null}
+              </View>
+            ) : undefined
+          }
+        >
+          {banner.text}
+        </Banner>
+      ))}
+    </View>
+  ) : null;
+
   return (
     <View style={styles.screen}>
       {activeSort.by === "activity" ? <ActivityBucketClock onTick={setActivityTick} /> : null}
@@ -722,6 +909,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         ItemSeparatorComponent={SectionGap}
         ListHeaderComponent={header}
         ListEmptyComponent={emptyState}
+        ListFooterComponent={footer}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         refreshControl={
@@ -769,6 +957,27 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         onClose={closeSheet}
         connection={data?.connection ?? null}
         backends={data?.backends}
+        workspaces={workspaces}
+        navigation={navigation}
+        theme={theme}
+        styles={styles}
+      />
+      <FilterSheet
+        open={sheet?.kind === "filter"}
+        hostFilter={activeHost}
+        backendFilter={activeBackend}
+        hosts={hosts}
+        backends={backends}
+        hostCounts={perHostCounts}
+        backendCounts={perBackendCounts}
+        unmatchedHosts={unmatchedHosts}
+        onChangeHost={setHostFilter}
+        onChangeBackend={setBackendFilter}
+        onClearAll={() => {
+          setHostFilter("all");
+          setBackendFilter("all");
+        }}
+        onClose={closeSheet}
         theme={theme}
         styles={styles}
       />

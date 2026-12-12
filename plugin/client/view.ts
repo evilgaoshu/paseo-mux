@@ -484,6 +484,8 @@ export function filterCountsOf(
 export interface GroupSectionsOptions {
   /** Reference timestamp (ms) for activity recency buckets (derived from `serverNow` / `dataUpdatedAt`; never `Date.now()` on ticks). */
   referenceNowMs?: number;
+  /** Remote machine names whose panes are currently unmatched to any Paseo host (pushed below local/matched sections in default project sort). */
+  unmatchedHosts?: ReadonlySet<string>;
 }
 
 const ACTIVITY_NOW_MS = 15 * 60_000;
@@ -544,6 +546,8 @@ interface GroupDescriptor {
   /** Primary ordering tier; groups with `alwaysLast` remain at the bottom in both asc and desc. */
   tier: number;
   alwaysLast: boolean;
+  /** 0 = local or matched Paseo host; 1 = unmatched-only remote host(s). Used by default `project` sort. */
+  unmatchedTier?: number;
   /** Secondary sort string (for alphabetical dimensions). */
   sortText: string;
   /** Numeric rank within tier (for canonical backend/activity dimensions). */
@@ -657,6 +661,10 @@ function groupDescriptorForPane(pane: IndexedPane, by: OverviewGroupBy, referenc
 }
 
 function compareGroupDescriptors(a: GroupDescriptor, b: GroupDescriptor, by: OverviewGroupBy, dir: SortDirection): number {
+  if (by === "project") {
+    const unmatchedDiff = (a.unmatchedTier ?? 0) - (b.unmatchedTier ?? 0);
+    if (unmatchedDiff !== 0) return unmatchedDiff;
+  }
   if (a.alwaysLast !== b.alwaysLast) return Number(a.alwaysLast) - Number(b.alwaysLast);
   if (a.alwaysLast && b.alwaysLast) {
     return compareText(a.sortText, b.sortText) || a.sortRank - b.sortRank;
@@ -855,7 +863,15 @@ export function groupedSectionsOf(
     }
   }
 
+  const unmatchedHosts = options?.unmatchedHosts;
   const matchedPanes = new Set(matchingPanesOf(index, filter, query, hostFilter, backendFilter).map((entry) => entry.pane));
+  if (by === "project" && unmatchedHosts && unmatchedHosts.size > 0) {
+    for (const bucket of buckets.values()) {
+      const bucketHosts = orderedHosts(bucket.entries.map((entry) => entry.pane), [...bucket.workspaces.values()]).hosts;
+      bucket.descriptor.unmatchedTier =
+        bucketHosts.length > 0 && bucketHosts.every((host) => host !== LOCAL_HOST && unmatchedHosts.has(host)) ? 1 : 0;
+    }
+  }
   const orderedBuckets = [...buckets.values()].sort((a, b) => compareGroupDescriptors(a.descriptor, b.descriptor, by, dir));
   const sections: PaneSection[] = [];
   for (const bucket of orderedBuckets) {

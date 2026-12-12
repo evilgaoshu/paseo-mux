@@ -26,7 +26,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
-import { muxOverviewRpc, muxPaneCreateRpc, muxPaneSeenRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { muxOverviewRpc, muxPaneCreateRpc, muxPaneSeenRpc, muxWorkspaceCreateRpc, type MuxOverview } from "../shared/rpc.js";
 import { UPSTREAM_BASELINES } from "../server/compat.js";
 import { loadRecordedTuiSequence, TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
 import {
@@ -277,6 +277,33 @@ async function readPageText(page: Page): Promise<string> {
 interface WsRpcCounter {
   readonly count: (rpcName: string) => number;
   readonly matching: (rpcName: string) => string[];
+  /** Newest overview snapshots pushed to this page (oldest first), reduced to each agent pane's status and unseen flag. */
+  readonly overviewPushes: () => readonly OverviewPushSummary[];
+}
+
+interface OverviewPushSummary {
+  readonly at: string;
+  readonly panes: readonly string[];
+}
+
+const MAX_OVERVIEW_PUSH_SUMMARIES = 12;
+
+function summarizeOverviewPanes(overview: Pick<MuxOverview, "workspaces">): string[] {
+  return overview.workspaces
+    .flatMap((w) => w.tabs.flatMap((t) => t.agents))
+    .filter((a) => !a.plain)
+    .map((a) => `${a.terminalId} ${a.kind} ${a.status}${a.finishedUnseen ? " UNSEEN" : ""}`);
+}
+
+/** Finds the overview snapshot inside a received `plugin.rpc.event` frame, wherever the host nests it. */
+function findPushedOverview(value: unknown, depth = 0): MuxOverview | null {
+  if (!value || typeof value !== "object" || depth > 6) return null;
+  if ("connection" in value && "workspaces" in value && Array.isArray(value.workspaces)) return value as MuxOverview;
+  for (const child of Object.values(value)) {
+    const found = findPushedOverview(child, depth + 1);
+    if (found) return found;
+  }
+  return null;
 }
 
 async function preparePage(
@@ -287,11 +314,23 @@ async function preparePage(
 ): Promise<{ page: Page; wsCounter: WsRpcCounter }> {
   const page = await context.newPage();
   const sentFrames: string[] = [];
+  const overviewPushes: OverviewPushSummary[] = [];
   browserLogs.attachPage(page, pageLabel);
   page.on("websocket", (ws) => {
     ws.on("framesent", (frame) => {
       if (typeof frame.payload === "string") {
         sentFrames.push(frame.payload);
+      }
+    });
+    ws.on("framereceived", (frame) => {
+      if (typeof frame.payload !== "string" || !frame.payload.includes("plugin.rpc.event")) return;
+      try {
+        const overview = findPushedOverview(JSON.parse(frame.payload));
+        if (!overview) return;
+        overviewPushes.push({ at: new Date().toISOString(), panes: summarizeOverviewPanes(overview) });
+        if (overviewPushes.length > MAX_OVERVIEW_PUSH_SUMMARIES) overviewPushes.shift();
+      } catch {
+        // Diagnostics only: an unparsable frame must never fail the test.
       }
     });
   });
@@ -316,6 +355,7 @@ async function preparePage(
     wsCounter: {
       count: (rpcName: string) => sentFrames.filter((payload) => payload.includes(rpcName)).length,
       matching: (rpcName: string) => sentFrames.filter((payload) => payload.includes(rpcName)),
+      overviewPushes: () => overviewPushes,
     },
   };
 }
@@ -391,7 +431,18 @@ async function inspectMobileOverviewGeometry(page: Page): Promise<OverviewGeomet
     for (const tab of document.querySelectorAll("[role='tablist'] [role='tab']")) {
       const r = tab.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
-      if (r.left < -1 || r.right > vw + 1) {
+      let scroller = tab.parentElement;
+      while (scroller && scroller !== document.body) {
+        const ox = getComputedStyle(scroller).overflowX;
+        if (ox === "auto" || ox === "scroll") break;
+        scroller = scroller.parentElement;
+      }
+      if (scroller && scroller !== document.body) {
+        const sr = scroller.getBoundingClientRect();
+        if (sr.left < -1 || sr.right > vw + 1 || r.width > sr.width + 1) {
+          clippedTabs.push({ label: (tab.innerText || "").trim(), left: Math.round(r.left), right: Math.round(r.right) });
+        }
+      } else if (r.left < -1 || r.right > vw + 1) {
         clippedTabs.push({ label: (tab.innerText || "").trim(), left: Math.round(r.left), right: Math.round(r.right) });
       }
     }
@@ -626,15 +677,15 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await openMuxOverview(page, "mob-ws");
       // Wait for both tmux and herdr-core workspaces + Needs you banner to settle.
       await page.getByText("1 agent needs you", { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
-      await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "visible", timeout: 15_000 });
+      await page.locator("[aria-label='Filter panes']").first().waitFor({ state: "visible", timeout: 15_000 });
       await page.waitForTimeout(250);
       await page.screenshot({ path: shot(opts.overviewShot) });
 
-      // 1. Overview geometry: Needs you banner, Status + Backend filter chip rows, zero horizontal overflow, unclipped buttons.
+      // 1. Overview geometry: Needs you banner, single-row Status filter chip row + FilterSheet, zero horizontal overflow, unclipped buttons.
       const geom = await inspectMobileOverviewGeometry(page);
       expect(geom.viewportWidth, `${profile.name} viewportWidth`).toBe(width);
       expect(geom.docScrollWidth, `${profile.name} overview horizontal overflow`).toBeLessThanOrEqual(width);
-      expect(geom.tablistLabels, `${profile.name} filter rows`).toEqual(expect.arrayContaining(["Status", "Backend"]));
+      expect(geom.tablistLabels, `${profile.name} filter rows`).toEqual(["Status"]);
       expect(geom.clippedTabs, `${profile.name} clipped filter chips`).toEqual([]);
       expect(geom.clippedButtons, `${profile.name} clipped overview buttons`).toEqual([]);
       expect(geom.needsYouBanner, `${profile.name} Needs you banner`).not.toBeNull();
@@ -642,6 +693,14 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(geom.needsYouBanner!.right).toBeLessThanOrEqual(width + 1);
       expect(geom.needsYouBanner!.top).toBeGreaterThanOrEqual(0);
       expect(geom.needsYouBanner!.bottom).toBeLessThanOrEqual(height);
+
+      // 1b. FilterSheet opens cleanly on mobile and renders Host + Backend filters without horizontal overflow.
+      await page.locator("[aria-label='Filter panes']").first().tap();
+      await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "visible", timeout: 10_000 });
+      await page.waitForTimeout(200);
+      expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
+      await page.locator("button, [role='button']").filter({ hasText: /^Done$/ }).last().tap();
+      await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "detached", timeout: 10_000 });
 
       // 2. Touch interaction + explicit Refresh RPC check (on iPhone 15 Pro).
       // Note on React Native Web RefreshControl: Paseo's Expo Web bundle uses `react-native-web`'s `RefreshControl`,
@@ -726,7 +785,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await newBtn.tap();
       await page.getByText("New folder…", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
       // Pick existing workspace `mob-ws` so Run + In + Backend + Name + primary submit button all render (tallest layout).
-      const wsChip = page.locator("button, [role='button']").filter({ hasText: /mob-ws/ }).last();
+      const wsChip = page.locator("[role='radiogroup'] [role='radio']").filter({ hasText: /mob-ws/ }).last();
       await wsChip.waitFor({ state: "visible", timeout: 10_000 });
       await wsChip.tap();
       await page.waitForTimeout(250);
@@ -1440,8 +1499,9 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
       const pillText = (await modelPill.innerText()).trim();
       expect(pillText.length, "truncated model pill label length").toBeLessThanOrEqual(17);
+      expect(pillText, "truncated model pill has Live: prefix").toMatch(/^Live: /);
       expect(pillText, "truncated model pill preserves thinking suffix").toMatch(/… · high$/);
-      expect(await modelPill.getAttribute("aria-label")).toBe(`Active model: ${longExpectedFull}`);
+      expect(await modelPill.getAttribute("aria-label")).toBe(`Live: ${longExpectedFull}`);
       // Verify the truncated label actually fits inside Paseo's 160px ComposerPill without host CSS clipping off ` · high`.
       const pillOverflow = await page.evaluate<{ scrollW: number; clientW: number } | null>(`(() => {
         const el = document.querySelector("[data-testid='plugin-composer-pill-paseo-mux-mux-model']");
@@ -1571,6 +1631,29 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         15_000,
       );
 
+      // Names the row that kept its dot and separates "never marked seen" (serverPanes), "push never arrived"
+      // (overviewPushes) and "arrived but not rendered" (dotRows still set after a clean push).
+      const failWithDotDiagnostics = async (error: unknown, page: Page, ws: WsRpcCounter, screenshot: string): Promise<never> => {
+        const pushes = [...ws.overviewPushes()];
+        const dotRows = await page
+          .evaluate<string[]>(
+            `[...document.querySelectorAll("[data-testid='mux-unseen-dot']")].map((el) => el.closest("[aria-label]")?.getAttribute("aria-label") || "(unlabelled row)")`,
+          )
+          .catch((e) => [`(unreadable: ${String(e)})`]);
+        await page.screenshot({ path: shot(screenshot) }).catch(() => {});
+        const overview = await call(muxOverviewRpc, {}).catch(() => null);
+        throw new Error(
+          `${(error as Error).message}\n` +
+            `failedAt=${new Date().toISOString()} fakeClaude=${fakeClaudePaneId} approval=${approvalPaneId} pi=${piPaneId}\n` +
+            `dotRows=${JSON.stringify(dotRows)}\n` +
+            `serverPanes=${JSON.stringify(overview ? summarizeOverviewPanes(overview) : null)}\n` +
+            `overviewPushes=${pushes.map((p) => `\n  ${p.at} ${JSON.stringify(p.panes)}`).join("") || "(none)"}\n` +
+            `overviewSubs=${JSON.stringify(ws.matching("mux.overview.subscribe"))}\n` +
+            `desktopViewingSubs=${JSON.stringify(desktopWs.matching("mux.pane.viewing"))}\n` +
+            `mobileViewingSubs=${JSON.stringify(mobileWs.matching("mux.pane.viewing"))}`,
+        );
+      };
+
       // --- Part B: Finished Unread Green Dot Bidirectional Sync (Mobile -> Desktop, then Desktop -> Mobile) ---
       // Put BOTH Desktop and Mobile on Mux Overview and start from a clean `seen` baseline (0 unseen dots).
       await call(muxPaneSeenRpc, { terminalId: fakeClaudePaneId });
@@ -1677,20 +1760,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         async () => ((await desktopPage.getByTestId("mux-unseen-dot").count()) === 0 ? true : undefined),
         25_000,
         100,
-      ).catch(async (error) => {
-        const overview = await call(muxOverviewRpc, {}).catch(() => null);
-        const fakeRow = overview?.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === fakeClaudePaneId);
-        const dotRows = await desktopPage.evaluate<string[]>(
-          `[...document.querySelectorAll("[data-testid='mux-unseen-dot']")].map((el) => (el.parentElement?.innerText || "").trim())`,
-        );
-        throw new Error(
-          `${(error as Error).message}\n` +
-            `serverFakeRow=${JSON.stringify({ status: fakeRow?.status, finishedUnseen: fakeRow?.finishedUnseen })}\n` +
-            `desktopDotRows=${JSON.stringify(dotRows)}\n` +
-            `desktopOverviewSubs=${JSON.stringify(desktopWs.matching("mux.overview.subscribe"))}\n` +
-            `mobileViewingSubs=${JSON.stringify(mobileWs.matching("mux.pane.viewing"))}`,
-        );
-      });
+      ).catch((error) => failWithDotDiagnostics(error, desktopPage, desktopWs, "21-dual-sync-desktop-dot-stuck.png"));
       const desktopClearElapsedMs = Date.now() - mobileOpenedAt;
       expect(
         desktopClearElapsedMs,
@@ -1748,7 +1818,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         async () => ((await mobilePage.getByTestId("mux-unseen-dot").count()) === 0 ? true : undefined),
         25_000,
         100,
-      );
+      ).catch((error) => failWithDotDiagnostics(error, mobilePage, mobileWs, "22-dual-sync-mobile-dot-stuck.png"));
       const mobileClearElapsedMs = Date.now() - desktopOpenedAt;
       expect(
         mobileClearElapsedMs,

@@ -78,6 +78,7 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios", select: <T,>(spec: { ios?: T; default?: T }) => spec.ios ?? spec.default },
   Pressable: "Pressable",
   RefreshControl: "RefreshControl",
+  ScrollView: "ScrollView",
   Text: "Text",
   View: "View",
 }));
@@ -118,6 +119,7 @@ const PaneSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 const ClosePaneSheetStub = vi.fn(() => null);
 const NewSheetStub = vi.fn(() => null);
 const BackendsSheetStub = vi.fn(() => null);
+const FilterSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 const SortSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 const RemoteHostAliasSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 
@@ -127,6 +129,7 @@ vi.mock("../client/ui/pane-sheet.js", () => ({
 }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet: () => NewSheetStub() }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet: () => BackendsSheetStub() }));
+vi.mock("../client/ui/filter-sheet.js", () => ({ FilterSheet: (props: Record<string, unknown>) => FilterSheetStub(props) }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet: (props: Record<string, unknown>) => SortSheetStub(props) }));
 vi.mock("../client/ui/remote-host-alias-picker.js", () => ({
   RemoteHostAliasSheet: (props: Record<string, unknown>) => RemoteHostAliasSheetStub(props),

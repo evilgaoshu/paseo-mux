@@ -1,15 +1,20 @@
-import { memo, useCallback, type ReactNode } from "react";
+import { memo, useCallback, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { agentLabel, backendLabel, deriveProject, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import { paneBackend, type FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenAgentInFlight, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
-import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
+import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
+
+function prefersVisibleRowActions(): boolean {
+  const g = globalThis as { matchMedia?: (query: string) => { matches?: boolean } };
+  return typeof g.matchMedia === "function" && Boolean(g.matchMedia("(hover: none)")?.matches);
+}
 
 /**
  * Non-breaking spaces keep `·` surrounded by whitespace inside flex-row `<Text numberOfLines={1}>` items on RN-Web,
@@ -190,6 +195,11 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     },
   });
   const busy = opening || terminal.isPending || importInstead.isPending;
+  const [rowHovered, setRowHovered] = useState(false);
+  const [closeFocused, setCloseFocused] = useState(false);
+  const rowCloseDimmed = !rowHovered && !closeFocused && !prefersVisibleRowActions();
+  const handleRowPointerEnter = useCallback(() => setRowHovered(true), []);
+  const handleRowPointerLeave = useCallback(() => setRowHovered(false), []);
   const openTerminal = terminal.mutate;
   const press = useCallback(() => {
     if (busy) return;
@@ -200,6 +210,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const enableInputButton = showEnableInput ? (
     <RowButton
       key="enable-input"
+      icon={<Icon name="Zap" size={12} color={toneColor(theme, "warning")} />}
       label="Enable input"
       accessibilityLabel={`Enable input for ${label}`}
       warn
@@ -211,9 +222,10 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const chatButton = !compact && actions.openAgent ? (
     <RowButton
       key="chat"
-      label={opening ? "Opening…" : actions.openAgent === "bind" ? "Attach chat" : "Open chat"}
-      accessibilityLabel={`${actions.openAgent === "bind" ? "Attach a chat to" : "Open chat for"} ${label}`}
-      on={primary === "openAgent"}
+      icon={<Icon name="MessageSquare" size={12} color={toneColor(theme, "accent")} />}
+      label={opening ? "Opening…" : "Chat"}
+      accessibilityLabel={`${opening ? "Opening " : ""}Chat for ${label}`}
+      on
       disabled={busy}
       onPress={() => open(agent, label)}
       styles={styles}
@@ -222,9 +234,9 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const terminalButton = !compact && actions.openTerminal ? (
     <RowButton
       key="terminal"
-      label={terminal.isPending ? "Opening…" : "Open terminal"}
-      accessibilityLabel={`Open ${label} in a terminal`}
-      on={primary === "openTerminal"}
+      icon={<Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />}
+      label={terminal.isPending ? "Opening…" : "Terminal"}
+      accessibilityLabel={`${terminal.isPending ? "Opening " : ""}Terminal for ${label}`}
       disabled={busy}
       onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id })}
       styles={styles}
@@ -234,9 +246,18 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
-  // On compact phones `HarnessBadge` already identifies the harness; hide the redundant text label so the title has room.
+  // On compact phones `HarnessBadge` already identifies the harness; hide the redundant text label so the title has room,
+  // and omit redundant agent label when the cleaned title already names the agent or harness.
   const harnessLabel = compact || hideRowHarness ? null : (harnessBadgeSpec(agent)?.label ?? null);
-  const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
+  const normalizedTitle = title.trim().toLowerCase();
+  const normalizedKind = agent.kind?.trim().toLowerCase() ?? "";
+  const normalizedHarness = harnessLabel?.trim().toLowerCase() ?? "";
+  const harness =
+    harnessLabel &&
+    normalizedHarness !== normalizedTitle &&
+    normalizedTitle !== normalizedKind
+      ? harnessLabel
+      : null;
   const rowProject = showRowProject ? deriveProject(item.workspace, agent.cwd).name : null;
   const rowHost = showRowHost && remoteMachine ? remoteMachine : null;
   const rowBackend = showRowBackend ? paneBackend(agent, item.workspace) : null;
@@ -277,17 +298,45 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
         : primary === "remoteLoading"
           ? "Checking the remote host for its chat"
           : undefined;
+  const cornerDot: { tone: "accent" | "success" | "warning"; testID?: string } | null = agent.plain
+    ? null
+    : finishedUnseen
+      ? { tone: "success", testID: "mux-unseen-dot" }
+      : agent.status === "blocked"
+        ? { tone: "warning" }
+        : agent.status === "working"
+          ? { tone: "accent" }
+          : agent.inputMode === "degraded" || agent.inputMode === "readonly" || agent.inputReady === false
+            ? { tone: "warning" }
+            : null;
+  const cornerDotStyle = cornerDot
+    ? cornerDot.tone === "success"
+      ? styles.cornerDotSuccess
+      : cornerDot.tone === "warning"
+        ? styles.cornerDotWarning
+        : styles.cornerDotAccent
+    : null;
   const leading = (
-    <>
-      <StatusGlyph status={agent.status} plain={agent.plain} styles={styles} theme={theme} />
-      <HarnessBadge agent={agent} styles={styles} theme={theme} />
-    </>
+    <View style={styles.leadingBadgeWrap} accessibilityElementsHidden importantForAccessibility="no">
+      {agent.plain ? (
+        <View style={styles.harnessBadge}>
+          <Icon name="Terminal" size={14} color={theme.colors.foregroundMuted} />
+        </View>
+      ) : (
+        <HarnessBadge agent={agent} styles={styles} theme={theme} />
+      )}
+      {cornerDot ? (
+        <View
+          style={[styles.cornerDot, cornerDotStyle]}
+          testID={cornerDot.testID}
+          accessibilityElementsHidden
+          importantForAccessibility="no"
+        />
+      ) : null}
+    </View>
   );
   const titleRow = (
     <View style={styles.paneTitleRow}>
-      {finishedUnseen ? (
-        <View style={styles.unseenDot} testID="mux-unseen-dot" accessibilityElementsHidden importantForAccessibility="no" />
-      ) : null}
       <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
       {line1Harness ? <Text style={styles.paneHarness} numberOfLines={1}>{line1Harness}</Text> : null}
       {line1Project ? <Badge label={line1Project} size="xs" styles={styles} style={styles.paneMetaBadge} /> : null}
@@ -306,7 +355,11 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
 
   return (
     <View style={first ? undefined : styles.paneRowDivider}>
-      <View style={styles.paneRow}>
+      <View
+        style={styles.paneRow}
+        onPointerEnter={handleRowPointerEnter}
+        onPointerLeave={handleRowPointerLeave}
+      >
         <PaneRowContent
           item={item}
           label={label}
@@ -328,7 +381,15 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
         />
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
         {!compact && actions.closePane && onClosePane ? (
-          <IconButton icon="X" label={`Close ${label}`} disabled={busy} onPress={() => onClosePane(item)} styles={styles} />
+          <IconButton
+            icon="X"
+            label={`Close ${label}`}
+            disabled={busy}
+            dimmed={rowCloseDimmed}
+            onFocusChange={setCloseFocused}
+            onPress={() => onClosePane(item)}
+            styles={styles}
+          />
         ) : null}
         <IconButton icon="Ellipsis" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>

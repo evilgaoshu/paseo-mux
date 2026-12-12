@@ -96,6 +96,8 @@ vi.mock("react", async () => {
 });
 
 vi.mock("react-native", () => ({
+  Pressable: "Pressable",
+  ScrollView: "ScrollView",
   Text: "Text",
   View: "View",
 }));
@@ -118,6 +120,7 @@ const Modal = Object.assign(({ children }: { children?: unknown }) => children, 
 const TextInput = () => null;
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
   Modal,
   TextInput,
   useToast: () => mockToast,
@@ -191,6 +194,10 @@ function collectElements(node: unknown, predicate: (el: ElementNode) => boolean,
 
 const theme = {
   colors: {
+    surface0: "#111111",
+    surface1: "#1a1a1a",
+    surface2: "#222222",
+    border: "#333333",
     foreground: "#fff",
     foregroundMuted: "#999",
     accent: "#09f",
@@ -669,10 +676,16 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       defaultLaunchBackend: "tmux",
     });
 
-    // Multi-backend mode labels workspace chips with their owning backend.
+    // Multi-backend mode renders workspaces inside a SortSheet-style radiogroup card with abbreviated cwd & owning backend.
     const inSection = collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
-    const inChips = collectElements(inSection, (el) => el.type === Chip);
-    expect(inChips.map((c) => c.props?.label)).toEqual(["main · herdr-core", "New folder…"]);
+    const inRadios = collectElements(inSection, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
+    expect(inRadios.map((r) => r.props?.accessibilityLabel)).toEqual([
+      expect.stringContaining("main, herdr-core"),
+      "New folder…",
+    ]);
+    expect(inRadios[0]!.props?.accessibilityState).toMatchObject({ checked: true });
+    // FolderField stays hidden when an existing workspace is selected.
+    expect(collectElements(sheet.tree, (el) => el.type === FolderField)).toEqual([]);
 
     // Backend selector stays visible for local workspaces with a folder and defaults to the workspace's backend (not defaultLaunchBackend).
     const backendSections = collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend");
@@ -828,11 +841,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       backends,
       defaultLaunchBackend: "herdr-core",
     });
-    const wsChip = collectElements(
+    const wsRadio = collectElements(
       collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
-      (el) => el.type === Chip && el.props?.label === "paseo-mux · tmux",
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel ?? "").includes("paseo-mux, tmux"),
     )[0]!;
-    (wsChip.props!.onPress as () => void)();
+    (wsRadio.props!.onPress as () => void)();
 
     // Selecting the tmux workspace without an explicit backend pick keeps Backend visible and highlights tmux.
     const onWs = await renderNewSheet({
@@ -852,12 +865,12 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       ["tmux", true],
     ]);
 
-    // Switching back to "New folder…" restores defaultLaunchBackend ("herdr-core").
-    const newFolderChip = collectElements(
+    // Switching back to "New folder…" restores defaultLaunchBackend ("herdr-core") and expands FolderField without raw backticks.
+    const newFolderRadio = collectElements(
       collectElements(onWs.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
-      (el) => el.type === Chip && el.props?.label === "New folder…",
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && el.props?.accessibilityLabel === "New folder…",
     )[0]!;
-    (newFolderChip.props!.onPress as () => void)();
+    (newFolderRadio.props!.onPress as () => void)();
     const backToFolder = await renderNewSheet({
       instance,
       initialWorkspaceId: null,
@@ -865,6 +878,13 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       backends,
       defaultLaunchBackend: "herdr-core",
     });
+    expect(collectElements(backToFolder.tree, (el) => el.type === FolderField)).toHaveLength(1);
+    const inText = collectElements(
+      collectElements(backToFolder.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
+      (el) => el.type === "Text",
+    ).map((t) => String(t.props?.children ?? "")).join("");
+    expect(inText).not.toContain("`~`");
+    expect(inText).toContain("~");
     const folderBackendChips = collectElements(
       collectElements(backToFolder.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
       (el) => el.type === Chip,
@@ -873,11 +893,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     // Explicitly pick herdr-core, then select the tmux workspace: explicit backend choice stays active.
     (folderBackendChips.find((c) => c.props?.label === "herdr-core")!.props!.onPress as () => void)();
-    const wsChipAgain = collectElements(
+    const wsRadioAgain = collectElements(
       collectElements(backToFolder.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0],
-      (el) => el.type === Chip && el.props?.label === "paseo-mux · tmux",
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel ?? "").includes("paseo-mux, tmux"),
     )[0]!;
-    (wsChipAgain.props!.onPress as () => void)();
+    (wsRadioAgain.props!.onPress as () => void)();
     const explicitOnWs = await renderNewSheet({
       instance,
       initialWorkspaceId: null,
@@ -1184,8 +1204,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     // Picking one of the remote workspaces enables Start for that workspace.
     const inSection = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
-    const boxAChip = collectElements(inSection, (el) => el.type === Chip && String(el.props?.label ?? "").includes("box-a"))[0]!;
-    (boxAChip.props!.onPress as () => void)();
+    const boxARadio = collectElements(inSection, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel ?? "").includes("box-a"))[0]!;
+    (boxARadio.props!.onPress as () => void)();
     const picked = await renderNewSheet({
       instance,
       initialWorkspaceId: null,
@@ -1202,8 +1222,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     expect(pickedStart.props?.label).toBe("Open terminal in api");
 
     // Switching explicitly to "New folder…" still has sharedFolder prefilled.
-    const newFolderChip = collectElements(picked.tree, (el) => el.type === Chip && el.props?.label === "New folder…")[0]!;
-    (newFolderChip.props!.onPress as () => void)();
+    const newFolderRadio = collectElements(picked.tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && el.props?.accessibilityLabel === "New folder…")[0]!;
+    (newFolderRadio.props!.onPress as () => void)();
     const switchedToFolder = await renderNewSheet({
       instance,
       initialWorkspaceId: null,
@@ -1218,12 +1238,17 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     expect(collectElements(switchedToFolder.tree, (el) => el.type === FolderField)[0]!.props?.value).toBe("/srv/api");
   });
 
-  it("supports searching and collapsing workspaces when 10+ workspaces exist, keeping the selected workspace pinned", async () => {
+  it("supports searching within the scrollable SortSheet-style card, disambiguates duplicate workspace names by home path, and blocks Rex + Terminal (#249 QA-17)", async () => {
     const manyWorkspaces = Array.from({ length: 10 }, (_, idx) => ({
       id: `ws-${idx + 1}`,
       number: idx + 1,
-      label: `project-${idx + 1}`,
-      cwd: `/repo/project-${idx + 1}`,
+      label: idx < 2 ? "paseo-mux" : `project-${idx + 1}`,
+      cwd:
+        idx === 0
+          ? "/Users/yue/Repo/paseo-mux"
+          : idx === 1
+            ? "/Users/yue/Repo/paseo-mux/.worktrees/ui"
+            : `/repo/project-${idx + 1}`,
       backend: "herdr-core" as const,
       remoteMachines: [],
     }));
@@ -1238,23 +1263,15 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const filterInput = collectElements(inSection, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Filter workspaces")[0];
     expect(filterInput).toBeDefined();
 
-    // Collapsed by default to 6 workspaces (+ "New folder…"), with ws-10 pinned and selected.
-    const initialChips = collectElements(inSection, (el) => el.type === Chip);
-    expect(initialChips).toHaveLength(7);
-    expect(initialChips.some((c) => c.props?.label === "project-10" && c.props?.selected === true)).toBe(true);
-
-    // Expanding shows all 10 workspaces + "New folder…" and toggles the button to "Show fewer workspaces".
-    const expandBtn = collectElements(inSection, (el) => el.type === Button && el.props?.label === "Show all 10 workspaces")[0]!;
-    (expandBtn.props!.onPress as () => void)();
-    const expanded = await renderNewSheet({
-      instance,
-      initialWorkspaceId: "ws-10",
-      workspaces: manyWorkspaces,
-    });
-    const expandedIn = collectElements(expanded.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
-    expect(collectElements(expandedIn, (el) => el.type === Chip)).toHaveLength(11);
-    const collapseBtn = collectElements(expandedIn, (el) => el.type === Button && el.props?.label === "Show fewer workspaces")[0]!;
-    (collapseBtn.props!.onPress as () => void)();
+    // Renders inside a bounded ScrollView radiogroup without collapsing chips, disambiguating same-named workspaces with ~/... paths.
+    const scrollView = collectElements(inSection, (el) => el.type === "ScrollView")[0]!;
+    expect(scrollView).toBeDefined();
+    const radios = collectElements(inSection, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
+    expect(radios).toHaveLength(11);
+    expect(radios[0]!.props?.accessibilityLabel).toContain("~/Repo/paseo-mux");
+    expect(radios[1]!.props?.accessibilityLabel).toContain("~/Repo/paseo-mux/.worktrees/ui");
+    expect(radios[9]!.props?.accessibilityState).toMatchObject({ checked: true });
+    expect(radios[10]!.props?.accessibilityLabel).toBe("New folder…");
 
     // Filtering narrows the list immediately by label/cwd.
     (filterInput!.props!.onChangeText as (v: string) => void)("project-7");
@@ -1264,8 +1281,10 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       workspaces: manyWorkspaces,
     });
     const filteredIn = collectElements(filtered.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
-    expect(collectElements(filteredIn, (el) => el.type === Chip).map((c) => c.props?.label)).toEqual([
-      "project-7",
+    expect(
+      collectElements(filteredIn, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio").map((r) => r.props?.accessibilityLabel),
+    ).toEqual([
+      expect.stringContaining("project-7"),
       "New folder…",
     ]);
 
@@ -1277,18 +1296,55 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       workspaces: manyWorkspaces,
     });
     const emptyIn = collectElements(empty.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
-    expect(collectElements(emptyIn, (el) => el.type === Chip).map((c) => c.props?.label)).toEqual(["New folder…"]);
+    expect(
+      collectElements(emptyIn, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio").map((r) => r.props?.accessibilityLabel),
+    ).toEqual(["New folder…"]);
+
+    // Remote Rex workspace + Terminal disables submit with a clear warning (QA-17).
+    const rexInstance = createHookInstance();
+    const rexSheet = await renderNewSheet({
+      instance: rexInstance,
+      initialWorkspaceId: "rex:100.112.26.64/ws:1",
+      workspaces: [
+        {
+          id: "rex:100.112.26.64/ws:1",
+          number: 1,
+          label: "remote-rex",
+          cwd: "/srv/app",
+          backend: "rex" as const,
+          remoteMachines: ["100.112.26.64"],
+        },
+      ],
+      backends: {
+        mode: "auto",
+        herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, error: null },
+        rex: { enabled: true, available: true, version: "1.0.1", sessions: 1, error: null },
+        tmux: { enabled: false, available: false, version: null, sessions: 0, error: null },
+      },
+    });
+    const rexSubmit = collectElements(rexSheet.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(rexSubmit.props?.disabled).toBe(true);
+    const rexAlert = collectElements(rexSheet.tree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
+    expect(rexAlert.props?.children).toContain("Rex panes cannot attach interactively in Paseo");
   });
 
   it("omits raw Markdown backticks from the folder hint text (QA-17)", async () => {
     const rendered = await renderNewSheet({ initialWorkspaceId: null });
-    const texts = collectElements(rendered.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
-    const hint = texts.find((t) => t.includes("is expanded on the daemon host"));
-    expect(hint).toBe("A new workspace opens in this folder. ~ is expanded on the daemon host.");
+    const flattenText = (node: unknown): string => {
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(flattenText).join("");
+      if (node && typeof node === "object" && "props" in node) {
+        return flattenText((node as ElementNode).props?.children);
+      }
+      return "";
+    };
+    const texts = collectElements(rendered.tree, (el) => el.type === "Text").map(flattenText);
+    const hint = texts.find((t) => t.includes("expands on the daemon host"));
+    expect(hint).toBe("A new workspace opens in this folder. ~ expands on the daemon host.");
     expect(hint).not.toContain("`");
   });
 
-  it("keeps Terminal creation enabled on remote and local Rex with accurate Rex copy, while leaving remote herdr-core and tmux unchanged (QA-17)", async () => {
+  it("blocks Terminal creation on remote and local Rex with a clear alert while leaving remote herdr-core and tmux enabled (QA-17, #263)", async () => {
     const mixedWorkspaces = [
       { id: "rex:homelab/session:s1", number: 1, label: "remote-rex", cwd: "/srv/app", backend: "rex" as const, remoteMachines: ["homelab"] },
       { id: "rex:session:s2", number: 2, label: "local-rex", cwd: "/local/app", backend: "rex" as const, remoteMachines: [] },
@@ -1302,7 +1358,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
     };
 
-    // 1. Remote Rex workspace -> defaults to Terminal, button stays enabled with accurate "Create pane" label & Rex hint.
+    // 1. Remote Rex workspace -> defaults to Terminal, submit disabled with clear non-attachable alert.
     const remoteRex = await renderNewSheet({
       instance: createHookInstance(),
       initialWorkspaceId: "rex:homelab/session:s1",
@@ -1310,30 +1366,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       backends,
     });
     const remoteRexBtn = collectElements(remoteRex.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
-    expect(remoteRexBtn.props?.disabled).toBe(false);
-    expect(remoteRexBtn.props?.label).toBe("Create pane in remote-rex");
-    const remoteRexTexts = collectElements(remoteRex.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
-    expect(remoteRexTexts.some((t) => t.includes("Creates a new terminal pane in Rex on homelab") && t.includes("Rex app"))).toBe(true);
-    expect(remoteRexTexts.some((t) => t.includes("opened here as a terminal"))).toBe(false);
+    expect(remoteRexBtn.props?.disabled).toBe(true);
+    const remoteRexAlert = collectElements(remoteRex.tree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
+    expect(remoteRexAlert.props?.children).toContain("Rex panes cannot attach interactively in Paseo");
 
-    // Invoking mutation creates the remote Rex pane and returns the Rex info note (never tries openMuxTerminal).
-    mockCreatePaneRpc.mockResolvedValueOnce({
-      workspaceId: "rex:homelab/session:s1",
-      tabId: "rex:homelab/window:w9",
-      paneId: "rex:homelab/block:b9",
-      terminalId: "rex:homelab/block:b9",
-      cwd: null,
-      attach: null,
-    });
-    const mutationFn = capturedMutations.at(-1)!.mutationFn as () => Promise<{ agentId: null; note: string | null }>;
-    const created = await mutationFn();
-    expect(mockCreatePaneRpc).toHaveBeenCalledExactlyOnceWith({ workspaceId: "rex:homelab/session:s1" });
-    expect(created).toEqual({
-      agentId: null,
-      note: "Created a new pane in remote-rex. Rex panes can't be attached in Paseo — open it in the Rex app.",
-    });
-
-    // 2. Local Rex workspace + Terminal -> accurate local Rex hint and "Create pane" button.
+    // 2. Local Rex workspace + Terminal -> submit disabled with clear alert.
     const localRexInst = createHookInstance();
     const localRexFirst = await renderNewSheet({
       instance: localRexInst,
@@ -1350,10 +1387,9 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       backends,
     });
     const localRexBtn = collectElements(localRex.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
-    expect(localRexBtn.props?.disabled).toBe(false);
-    expect(localRexBtn.props?.label).toBe("Create pane in local-rex");
-    const localRexTexts = collectElements(localRex.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
-    expect(localRexTexts.some((t) => t.startsWith("Creates a new terminal pane in Rex.") && t.includes("Rex app"))).toBe(true);
+    expect(localRexBtn.props?.disabled).toBe(true);
+    const localRexAlert = collectElements(localRex.tree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
+    expect(localRexAlert.props?.children).toContain("Rex panes cannot attach interactively in Paseo");
 
     // 3. Remote herdr-core workspace -> untouched: still opens here as a terminal ("Open terminal in remote-hc").
     const remoteHc = await renderNewSheet({
