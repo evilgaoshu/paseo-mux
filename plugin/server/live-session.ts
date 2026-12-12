@@ -1,6 +1,7 @@
 import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
+import { recordSubmittedMessage } from "./binding.js";
 import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
@@ -485,7 +486,7 @@ export class LiveSession {
           state.binding.submittedMessages[item.id] === undefined,
       );
       if (matched) {
-        state.binding.submittedMessages[matched.id] = steer.clientMessageId;
+        recordSubmittedMessage(state.binding, matched.id, steer.clientMessageId);
         persistedSteer = true;
       } else {
         remainingSteers.push(steer);
@@ -560,8 +561,7 @@ export class LiveSession {
     if (this.statusEvidence) {
       if (session.adapter.turnEvidence === "transcript") {
         const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
-        if (user && state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
-          state.binding.submittedMessages[user.id] = pending.clientMessageId;
+        if (user && recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
           session.persist();
         }
       }
@@ -569,8 +569,7 @@ export class LiveSession {
     }
     const user = snapshot.items.find((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id) && item.text === pending.text);
     if (user) {
-      if (state.binding.submittedMessages[user.id] !== pending.clientMessageId) {
-        state.binding.submittedMessages[user.id] = pending.clientMessageId;
+      if (recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
         session.persist();
       }
       state.tracker.acceptPending();
