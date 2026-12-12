@@ -383,9 +383,15 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       'process.stdout.write("\\x1b]0;hc-smoke-obs\\x07");\n',
       "utf8",
     );
+    // Keep the foreground process alive while asserting live OSC 7501 status events:
+    // exiting back to the plain shell causes stale OSC 7501 status to be suppressed.
     await writeFile(
       join(workDir, "emit-status.mjs"),
-      'process.stdout.write("\\x1b]7501;app=claude:state=working\\x1b\\\\");\n',
+      [
+        'process.stdout.write("\\x1b]7501;app=claude:state=working\\x1b\\\\");',
+        'process.on("SIGINT", () => process.exit(0));',
+        "setTimeout(() => process.exit(0), 15_000);",
+      ].join("\n") + "\n",
       "utf8",
     );
     const sub = client.subscribe([{ type: "pane.updated" }, { type: "pane.agent_status_changed" }]);
@@ -438,6 +444,7 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       );
       expect(subscriptionEventSchema.parse(statusUpdatedEv).event).toBe("pane.updated");
     } finally {
+      await client.paneSendKeys(rootPaneId, ["ctrl+c"]).catch(() => undefined);
       sub.close();
     }
 
