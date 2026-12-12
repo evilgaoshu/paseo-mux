@@ -66,6 +66,7 @@ export class TmuxLayout {
       "#{window_id}",
       "#{pane_id}",
       "#{pane_current_path}",
+      "#{session_path}",
     ].join(TMUX_FIELD_SEP);
 
     let lastError: unknown;
@@ -75,14 +76,17 @@ export class TmuxLayout {
       if (params.cwd) args.push("-c", params.cwd);
       try {
         const { stdout } = await this.execTmux(args, { signal: options.signal });
-        const [sessionId, windowId, rawPaneId, reportedCwd] = stdout.replace(/\r?\n$/, "").split(TMUX_FIELD_SEP);
+        const [sessionId, windowId, rawPaneId, reportedCwd, sessionPath] = stdout.replace(/\r?\n$/, "").split(TMUX_FIELD_SEP);
         if (!sessionId || !windowId || !rawPaneId) {
           throw new BackendError("tmux_error", `Unexpected tmux new-session output: ${stdout.trim()}`);
         }
         const workspaceId = toTmuxWorkspaceId(sessionId);
         const tabId = toTmuxTabId(windowId);
         const paneId = toTmuxPaneId(rawPaneId);
-        const cwd = reportedCwd || params.cwd || null;
+        // `pane_current_path` in `-P` output can be sampled before the newly forked pane shell completes `chdir`,
+        // returning the tmux server's own cwd (or empty). Prefer `session_path`, which tmux sets synchronously on
+        // the new session, while falling back to `reportedCwd` for 4-field outputs and fallback stubs.
+        const cwd = sessionPath || reportedCwd || params.cwd || null;
         this.snapshots.invalidate();
         return {
           type: "workspace_created",
