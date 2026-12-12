@@ -9,7 +9,7 @@ The Mux screen or a provider status lists each enabled backend with its error, f
 | Backend | Check, as the daemon's user |
 |---|---|
 | herdr-core | `hc` is running and its socket exists (setting, else `HC_SOCKET`, else `${XDG_RUNTIME_DIR}/herdr-core/${HC_SESSION:-default}.sock`, else `${XDG_STATE_HOME:-~/.local/state}/herdr-core/${HC_SESSION:-default}/${HC_SESSION:-default}.sock`) |
-| Rex | `rex --autostart=false status` succeeds. Mux never starts Rex. |
+| Rex | `rex --autostart=false server status` succeeds. Mux never starts Rex. |
 | tmux | `tmux ls` works and `tmux` is on the daemon's `PATH` |
 
 The daemon uses its own environment, not your shell's. "Lost connection to the terminal backend" in a chat is not a freeze: input resumes when the backend answers.
@@ -143,7 +143,7 @@ Then `/reload` or restart Pi. Agents keep running; they only lose the Paseo side
 
 Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues> with:
 
-1. **Settings → Plugins → paseo-mux → Diagnostics → Copy diagnostics**. It holds versions, backend and companion state and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
+1. **Settings → Plugins → Mux → Diagnostics → Copy diagnostics**. It holds versions, backend and companion state and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
 2. What you did, what you expected, and the exact message.
 3. `paseo plugin logs paseo-mux` and the relevant part of `$PASEO_HOME/daemon.log`.
 4. Paseo, backend and agent versions, and your **Backend mode**.
