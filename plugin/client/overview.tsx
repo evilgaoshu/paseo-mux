@@ -7,6 +7,7 @@ import { FlatList, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { parseOverviewParams } from "./notifications.js";
+import { getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
 import {
   ACTION_JUMP_NEXT_BLOCKED,
   ACTION_REFRESH_OVERVIEW,
@@ -24,12 +25,10 @@ import {
   blockedAgents,
   chipCounts,
   DEFAULT_OVERVIEW_SORT,
-  filterCounts,
+  filterCountsOf,
   groupedSectionsOf,
   indexOverview,
   LOCAL_HOST,
-  matchesBackend,
-  matchesHost,
   overviewGroupOption,
   PANE_FILTERS,
   parseTimestampMs,
@@ -40,6 +39,7 @@ import {
   type OverviewSort,
   type PaneFilter,
   type PaneSection,
+  type SectionNewTarget,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import * as overviewHooks from "./ui/hooks.js";
@@ -55,7 +55,7 @@ import { WorkspaceSection } from "./ui/workspace-section.js";
 type Sheet =
   | { kind: "pane"; item: FlatAgent }
   | { kind: "close"; item: FlatAgent }
-  | { kind: "new"; workspaceId: string | null }
+  | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
   | { kind: "sort" };
 
@@ -122,18 +122,55 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const workspaces = data?.workspaces ?? NO_WORKSPACES;
   const connected = data?.connection.status === "connected";
 
-  const [filter, setFilter] = useState<PaneFilter>("all");
-  const [hostFilter, setHostFilter] = useState<HostFilter>("all");
-  const [backendFilter, setBackendFilter] = useState<BackendFilter>("all");
-  const [search, setSearch] = useState("");
+  const hostId = host?.id ?? null;
+  const initialPersisted = useMemo(() => getOverviewState(hostId), [hostId]);
+  const [filter, setFilterState] = useState<PaneFilter>(() => initialPersisted.filter);
+  const [hostFilter, setHostFilterState] = useState<HostFilter>(() => initialPersisted.hostFilter);
+  const [backendFilter, setBackendFilterState] = useState<BackendFilter>(() => initialPersisted.backendFilter);
+  const [search, setSearchState] = useState<string>(() => initialPersisted.search);
   const [searchFocused, setSearchFocused] = useState(false);
   const [focusedTerminalId, setFocusedTerminalId] = useState<string | null>(null);
-  const [sort, setSort] = useState<OverviewSort>(DEFAULT_OVERVIEW_SORT);
+  const [sort, setSortState] = useState<OverviewSort>(() => initialPersisted.sort);
+  const lastHostIdRef = useRef<string | null>(hostId);
+  useEffect(() => {
+    if (lastHostIdRef.current === hostId) return;
+    lastHostIdRef.current = hostId;
+    const saved = getOverviewState(hostId);
+    setFilterState(saved.filter);
+    setHostFilterState(saved.hostFilter);
+    setBackendFilterState(saved.backendFilter);
+    setSearchState(saved.search);
+    setSortState(saved.sort);
+  }, [hostId]);
+
+  const setFilter = useCallback((next: PaneFilter) => {
+    setFilterState(next);
+    setOverviewState(hostId, { filter: next });
+  }, [hostId]);
+  const setHostFilter = useCallback((next: HostFilter) => {
+    setHostFilterState(next);
+    setOverviewState(hostId, { hostFilter: next });
+  }, [hostId]);
+  const setBackendFilter = useCallback((next: BackendFilter) => {
+    setBackendFilterState(next);
+    setOverviewState(hostId, { backendFilter: next });
+  }, [hostId]);
+  const setSearch = useCallback((next: string) => {
+    setSearchState(next);
+    setOverviewState(hostId, { search: next });
+  }, [hostId]);
+  const setSort = useCallback((next: OverviewSort) => {
+    setSortState(next);
+    setOverviewState(hostId, { sort: next });
+  }, [hostId]);
+
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
   const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "close", item }), []);
-  const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
+  const openNew = useCallback((workspaceId: string | null, target?: SectionNewTarget | null) => {
+    setSheet({ kind: "new", workspaceId, target: target ?? null });
+  }, []);
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
@@ -146,9 +183,24 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const backends = useMemo(() => availableBackends(workspaces, data?.backends), [workspaces, data?.backends]);
   const activeBackend: BackendFilter = backendFilter === "all" || backends.includes(backendFilter) ? backendFilter : "all";
   const multiBackend = backends.length > 1;
+  const hasData = Boolean(data);
+  useEffect(() => {
+    if (!hasData) return;
+    const current = { filter, hostFilter, backendFilter, search, sort };
+    const reconciled = reconcileOverviewState(current, hosts, backends);
+    if (reconciled === current) return;
+    if (reconciled.hostFilter !== hostFilter) {
+      setHostFilterState(reconciled.hostFilter);
+      setOverviewState(hostId, { hostFilter: reconciled.hostFilter });
+    }
+    if (reconciled.backendFilter !== backendFilter) {
+      setBackendFilterState(reconciled.backendFilter);
+      setOverviewState(hostId, { backendFilter: reconciled.backendFilter });
+    }
+  }, [hasData, filter, hostFilter, backendFilter, search, sort, hosts, backends, hostId]);
   // Remote hosts poll only within the Host and Backend filters: none under "local", just the chosen one under a remote
   // host, none under tmux, and only machines with panes on the chosen backend under herdr-core or Rex.
-  const remoteHosts = useRemoteHosts(workspaces, host?.id ?? null, activeHost, activeBackend, Boolean(data));
+  const remoteHosts = useRemoteHosts(workspaces, hostId, activeHost, activeBackend, hasData);
   const refreshRemote = remoteHosts.refreshRemote;
   // The refresh button and Retry re-probe the remote hosts in those filters too (a host out of scope is only marked stale,
   // and refetches once back in scope). A row or sheet action (`onChanged`) refreshes only this daemon's overview: a
@@ -157,11 +209,10 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     refresh();
     refreshRemote();
   }, [refresh, refreshRemote]);
-  const scopedItems = useMemo(
-    () => items.filter((item) => matchesHost(item.agent, activeHost) && matchesBackend(item.agent, activeBackend, item.workspace)),
-    [items, activeHost, activeBackend],
+  const counts = useMemo(
+    () => filterCountsOf(index, activeHost, activeBackend),
+    [index, activeHost, activeBackend],
   );
-  const counts = useMemo(() => filterCounts(scopedItems), [scopedItems]);
   const chips = useMemo(
     () => chipCounts(index, hosts, backends, filter, activeHost, activeBackend),
     [index, hosts, backends, filter, activeHost, activeBackend],
@@ -242,8 +293,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setBackendFilter("all");
     setSearch("");
     setFocusedTerminalId(null);
-  }, []);
-  const clearSearch = useCallback(() => setSearch(""), []);
+  }, [setFilter, setHostFilter, setBackendFilter, setSearch]);
+  const clearSearch = useCallback(() => setSearch(""), [setSearch]);
   const handleSearchFocus = useCallback(() => setSearchFocused(true), []);
   const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
 
@@ -282,7 +333,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setBackendFilter("all");
     setSearch("");
     setFocusedTerminalId(target.agent.terminalId);
-  }, [blocked, toast, remoteHosts, navigation, openAgentHandle]);
+  }, [blocked, toast, remoteHosts, navigation, openAgentHandle, setFilter, setHostFilter, setBackendFilter, setSearch]);
 
   const actionScope = useOptionalActionScope(OVERVIEW_ACTION_SCOPE);
   const actionHandlerOptions = actionScope !== undefined ? { scope: actionScope } : undefined;
@@ -321,7 +372,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         // Leave the overview focused on the pane if direct navigation fails.
       }
     }
-  }, [params, navigation, markPaneSeen]);
+  }, [params, navigation, markPaneSeen, setFilter, setHostFilter, setBackendFilter, setSearch]);
 
   const focusedItem = useMemo(
     () => (focusedTerminalId ? items.find((item) => item.agent.terminalId === focusedTerminalId) ?? null : null),
@@ -677,6 +728,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
       <NewSheet
         open={sheet?.kind === "new"}
         initialWorkspaceId={sheet?.kind === "new" ? sheet.workspaceId : null}
+        initialTarget={sheet?.kind === "new" ? (sheet.target ?? null) : null}
         workspaces={workspaceList}
         launchAgents={launchAgents}
         backends={data?.backends}
@@ -692,6 +744,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         onClose={closeSheet}
         connection={data?.connection ?? null}
         backends={data?.backends}
+        theme={theme}
         styles={styles}
       />
       <SortSheet

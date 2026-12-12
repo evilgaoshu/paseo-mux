@@ -459,7 +459,13 @@ export function useStyles(theme: Theme, compact: boolean) {
         outlineOffset: 0,
       },
       list: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, marginTop: SPACE.xs, maxHeight: compact ? 220 : 280 },
-      option: { paddingHorizontal: SPACE.md, paddingVertical: compact ? SPACE.md : SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
+      option: {
+        paddingHorizontal: SPACE.md,
+        paddingVertical: compact ? SPACE.md : SPACE.sm,
+        ...(compact ? { minHeight: HIT, justifyContent: "center" as const } : {}),
+        borderTopColor: c.border,
+        borderTopWidth: 1,
+      },
       optionHovered: { backgroundColor: p.hoverSurface },
       optionFocused: {
         backgroundColor: p.hoverSurface,

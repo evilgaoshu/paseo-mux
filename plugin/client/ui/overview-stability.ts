@@ -114,7 +114,8 @@ function sameSection(a: PaneSection, b: PaneSection, nextItems: readonly FlatAge
     sameOptionalStringArray(a.backends, b.backends) &&
     sameOptionalStringArray(a.remoteMachines, b.remoteMachines) &&
     sameOptionalStringArray(a.hosts, b.hosts) &&
-    deepEqual(a.agentBadge, b.agentBadge)
+    deepEqual(a.agentBadge, b.agentBadge) &&
+    deepEqual(a.newTarget, b.newTarget)
   );
 }
 
