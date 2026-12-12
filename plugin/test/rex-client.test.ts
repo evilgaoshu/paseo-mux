@@ -3736,6 +3736,89 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     expect(afterClear.agent.name).toBeNull();
     client3.dispose();
   });
+
+  it("rexStatus() and ping() keep sessions/blocks local-only and expose cached remoteSessions separately without issuing SSH calls (QA-19)", async () => {
+    const calls: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "status-hooks"),
+      env: {},
+      includeRemoteHosts: true,
+      localCacheTtlMs: 30_000,
+      remoteCacheTtlMs: 30_000,
+      hostListCacheTtlMs: 30_000,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        calls.push([...args]);
+        if (args.includes("version")) return { stdout: JSON.stringify({ version: "1.0.1" }), stderr: "" };
+        if (args.includes("server") && args.includes("status")) {
+          return { stdout: JSON.stringify({ version: "1.0.1", sessions: 2, blocks: 5 }), stderr: "" };
+        }
+        if (args.includes("hosts") && args.includes("list")) {
+          return { stdout: JSON.stringify({ hosts: [{ label: "box-a" }] }), stderr: "" };
+        }
+        const hostIdx = args.indexOf("-S");
+        const host = hostIdx >= 0 ? args[hostIdx + 1] : null;
+        if (args.includes("ls") && !args.includes("window") && !args.includes("block")) {
+          if (host === "box-a") {
+            return {
+              stdout: JSON.stringify([
+                { id: "session:rs-1", label: "remote-1" },
+                { id: "session:rs-2", label: "remote-2" },
+                { id: "session:rs-3", label: "remote-3" },
+              ]),
+              stderr: "",
+            };
+          }
+          return {
+            stdout: JSON.stringify([
+              { id: "session:ls-1", label: "local-1" },
+              { id: "session:ls-2", label: "local-2" },
+            ]),
+            stderr: "",
+          };
+        }
+        if (args.includes("window") && args.includes("ls")) {
+          return { stdout: JSON.stringify([]), stderr: "" };
+        }
+        if (args.includes("block") && args.includes("ls")) {
+          return { stdout: JSON.stringify([]), stderr: "" };
+        }
+        return { stdout: JSON.stringify({}), stderr: "" };
+      },
+    });
+    try {
+      // 1. Cold (no remote snapshots cached yet): remoteSessions is omitted (unknown), sessions is local-only (2).
+      const cold = await client.rexStatus();
+      expect(cold.sessions).toBe(2);
+      expect(cold.blocks).toBe(5);
+      expect(cold.remoteSessions).toBeUndefined();
+      expect(cold.remoteBlocks).toBeUndefined();
+
+      // 2. Populate remote host cache via listWorkspaces().
+      await client.listWorkspaces();
+      calls.length = 0;
+
+      // 3. Warm: rexStatus() & ping() keep local sessions=2, expose remoteSessions=3 separately, and make zero `-S` SSH calls!
+      const warm = await client.rexStatus();
+      expect(warm.sessions).toBe(2);
+      expect(warm.blocks).toBe(5);
+      expect(warm.remoteSessions).toBe(3);
+      expect(warm.remoteBlocks).toBe(0);
+      expect(calls.filter((c) => c.includes("-S"))).toEqual([]);
+
+      const pong = PingResultSchema.parse(await client.ping());
+      expect(pong.capabilities).toMatchObject({
+        backend: "rex",
+        sessions: 2,
+        blocks: 5,
+        remoteSessions: 3,
+        remoteBlocks: 0,
+      });
+    } finally {
+      client.dispose();
+    }
+  });
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {

@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxDiagnosticsRpc, muxOverviewRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
 import { sessionRefOf } from "./binding.js";
@@ -34,7 +35,7 @@ export async function buildOverviewSnapshot(
   } = ctx;
 
   await finishedUnseen.load();
-  const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
+  const { piEnabled, backendMode, defaultLaunchBackend, rexBin, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
   const notificationsEnabled = notificationsSetting ?? true;
   if (renewPollLease) await statePoll.ensure();
   const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
@@ -79,7 +80,12 @@ export async function buildOverviewSnapshot(
     // Plain shells and other programs are listed too (`agent: null`); they carry no agent facts.
     const agents = mergePlainPanes(rawAgents, panes);
     const isPlain = (agent: AgentInfo) => !agent.agent;
-    const programs = await probes.readPrograms(active.req, agents.filter(isPlain));
+    const hasRexPane = agents.some((agent) => backendKindOfId(agent.terminal_id) === "rex");
+    const [programs, rexPath] = await Promise.all([
+      probes.readPrograms(active.req, agents.filter(isPlain)),
+      hasRexPane && (deps.rexClient || deps.findRex) ? attach.findRexBinary(rexBin) : Promise.resolve(null),
+    ]);
+    const rexBinCommand = rexPath && isAbsolute(rexPath) ? shellQuoteArg(rexPath) : "rex";
     const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
     const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
     const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
@@ -244,7 +250,7 @@ export async function buildOverviewSnapshot(
               attachCommand: isHc && hcArgs
                 ? ["herdr-core", ...hcArgs.map(shellQuoteArg)].join(" ")
                 : isRex && rexArgs
-                  ? ["rex", ...rexArgs.map(shellQuoteArg)].join(" ")
+                  ? [rexBinCommand, ...rexArgs.map(shellQuoteArg)].join(" ")
                   : isTmux && tmuxArgs
                     ? ["tmux", ...tmuxArgs.map(shellQuoteArg)].join(" ")
                     : "",
@@ -294,7 +300,42 @@ export async function buildOverviewSnapshot(
         tabs: overviewTabs,
       };
     });
-    return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(active.backends ? { backends: active.backends } : {}), ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
+    let overviewBackends = active.backends;
+    if (overviewBackends) {
+      let nextHc = overviewBackends.herdrCore;
+      if (
+        nextHc?.available &&
+        (paneListing.succeededBackends === "all" || paneListing.succeededBackends.has("herdr-core"))
+      ) {
+        let remoteHcTerminals = 0;
+        for (const pane of panes) {
+          if (backendKindOfId(pane.pane_id) === "herdr-core" && remoteHostOf(pane.pane_id) !== null) {
+            remoteHcTerminals += 1;
+          }
+        }
+        nextHc = { ...nextHc, remoteTerminals: remoteHcTerminals };
+      }
+      let nextRex = overviewBackends.rex;
+      if (nextRex?.available) {
+        let remoteRexSessions = 0;
+        for (const ws of workspaces) {
+          if (backendKindOfId(ws.workspace_id) === "rex" && remoteHostOf(ws.workspace_id) !== null) {
+            remoteRexSessions += 1;
+          }
+        }
+        if (remoteRexSessions > 0 || nextRex.remoteSessions !== undefined) {
+          nextRex = { ...nextRex, remoteSessions: remoteRexSessions };
+        }
+      }
+      if (nextHc !== overviewBackends.herdrCore || nextRex !== overviewBackends.rex) {
+        overviewBackends = {
+          ...overviewBackends,
+          ...(nextHc ? { herdrCore: nextHc } : {}),
+          ...(nextRex ? { rex: nextRex } : {}),
+        };
+      }
+    }
+    return { piEnabled, enabledHarnesses, connection: { status: "connected" as const, version: active.version }, companion, companions, paseoUsageGuard, ...(overviewBackends ? { backends: overviewBackends } : {}), ...(defaultLaunchBackend ? { defaultLaunchBackend } : {}), workspaces: out, chatError, serverNow: new Date(now()).toISOString(), ...(deps.statePollMs ? { statePollMs: deps.statePollMs } : {}) };
   } catch (error) {
     return unavailable(error, active.backends);
   }

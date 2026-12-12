@@ -2224,4 +2224,43 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
     });
     sub.close();
   });
+
+  it("hcStatus() and ping() keep liveTerminals local-only and expose cached remoteTerminals separately without extra RPCs (QA-19)", async () => {
+    fake
+      .on("server.status", () => ({ version: "0.2.0", live: 7 }))
+      .on("terminal.list", () => ({
+        terminals: [
+          { address: "t1", pid: 100, cwd: "/repo", state: "live", labels: {} },
+          { address: "homelab/t1", pid: 201, cwd: "/srv/a", state: "live", labels: {} },
+          { address: "homelab/t2", pid: 202, cwd: "/srv/b", state: "live", labels: {} },
+          { address: "de/t3", pid: 203, cwd: "/srv/c", state: "live", labels: {} },
+        ],
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    try {
+      // 1. Cold (no cached snapshot): remoteTerminals is omitted (unknown), not 0.
+      const cold = await client.hcStatus();
+      expect(cold.liveTerminals).toBe(7);
+      expect(cold.remoteTerminals).toBeUndefined();
+
+      // 2. Populate snapshot cache via listPanes().
+      await client.listPanes();
+      const listCallsBefore = fake.calls.filter((c) => c.method === "terminal.list").length;
+
+      // 3. Warm: hcStatus() & ping() expose remoteTerminals=3 from cache with zero additional terminal.list RPCs.
+      const warm = await client.hcStatus();
+      expect(warm.liveTerminals).toBe(7);
+      expect(warm.remoteTerminals).toBe(3);
+      const pong = PingResultSchema.parse(await client.ping());
+      expect(pong.capabilities).toMatchObject({
+        backend: "herdr-core",
+        liveTerminals: 7,
+        remoteTerminals: 3,
+      });
+      expect(fake.calls.filter((c) => c.method === "terminal.list").length).toBe(listCallsBefore);
+    } finally {
+      client.dispose();
+    }
+  });
 });

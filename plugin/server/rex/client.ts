@@ -166,8 +166,14 @@ export interface RexStatusInfo {
   installed: boolean;
   running: boolean;
   version: string | null;
+  /** Local Rex session count. */
   sessions: number;
+  /** Local Rex block count. */
   blocks: number;
+  /** Cached remote Rex session count across already-cached remote hosts; omitted when unknown. */
+  remoteSessions?: number;
+  /** Cached remote Rex block count across already-cached remote hosts; omitted when unknown. */
+  remoteBlocks?: number;
   diagnostic?: string;
 }
 
@@ -294,19 +300,26 @@ export class RexClient implements PaneBackend {
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
       const localSessions = reportedSessions === undefined ? (await this.snapshots.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
       const localBlocks = reportedBlocks === undefined ? (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length : reportedBlocks;
-      let cachedRemoteSessions = 0;
-      let cachedRemoteBlocks = 0;
-      for (const snap of this.snapshots.cachedRemoteSnapshots()) {
-        cachedRemoteSessions += snap.sessions.length;
-        cachedRemoteBlocks += snap.blocks.length;
+      const remoteSnaps = this.snapshots.cachedRemoteSnapshots();
+      let remoteSessions: number | undefined;
+      let remoteBlocks: number | undefined;
+      if (remoteSnaps.length > 0) {
+        remoteSessions = 0;
+        remoteBlocks = 0;
+        for (const snap of remoteSnaps) {
+          remoteSessions += snap.sessions.length;
+          remoteBlocks += snap.blocks.length;
+        }
       }
       this.snapshots.warmRemoteHostsInBackground();
       return {
         installed: true,
         running: true,
         version: asString(statusObj?.rex_version)?.trim() || asString(statusObj?.version)?.trim() || version,
-        sessions: localSessions + cachedRemoteSessions,
-        blocks: localBlocks + cachedRemoteBlocks,
+        sessions: localSessions,
+        blocks: localBlocks,
+        ...(remoteSessions !== undefined ? { remoteSessions } : {}),
+        ...(remoteBlocks !== undefined ? { remoteBlocks } : {}),
       };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
@@ -348,6 +361,8 @@ export class RexClient implements PaneBackend {
         running: status.running,
         sessions: status.sessions,
         blocks: status.blocks,
+        ...(status.remoteSessions !== undefined ? { remoteSessions: status.remoteSessions } : {}),
+        ...(status.remoteBlocks !== undefined ? { remoteBlocks: status.remoteBlocks } : {}),
       },
     };
   }

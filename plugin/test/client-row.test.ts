@@ -484,3 +484,19 @@ describe("finished-unseen wording", () => {
     expect(rowTexts(degradedWorking, "Fix tests", NOW, { compact: false, grouped: true }).times).toBe("degraded (fallback)");
   });
 });
+
+describe("detailLines Pane/Terminal deduplication (QA-25)", () => {
+  it("shows only one Pane line when paneId and terminalId are identical across herdr-core, Rex, and tmux", () => {
+    for (const id of ["hc:t1", "hc:homelab/t3", "rex:block:b1", "rex:box/block:b2", "tmux:%1"]) {
+      const lines = detailLines(item({ paneId: id, terminalId: id }, id), NOW);
+      expect(lines.filter((l) => l.label === "Pane")).toEqual([{ label: "Pane", value: id }]);
+      expect(lines.filter((l) => l.label === "Terminal")).toEqual([]);
+    }
+  });
+
+  it("keeps both Pane and Terminal lines when paneId and terminalId differ", () => {
+    const lines = detailLines(item({ paneId: "p1", terminalId: "t1" }, "t1"), NOW);
+    expect(lines.filter((l) => l.label === "Pane")).toEqual([{ label: "Pane", value: "p1" }]);
+    expect(lines.filter((l) => l.label === "Terminal")).toEqual([{ label: "Terminal", value: "t1" }]);
+  });
+});
