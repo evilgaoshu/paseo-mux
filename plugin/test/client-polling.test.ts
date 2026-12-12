@@ -541,7 +541,7 @@ describe("overview polling interval & background pause", () => {
   });
 });
 
-describe("WorkspaceSection memoization and hidden-terminal touch target", () => {
+describe("WorkspaceSection memoization", () => {
   function sampleAgent(id: string): OverviewAgent {
     return overviewAgentSchema.parse({
       terminalId: id,
@@ -581,7 +581,7 @@ describe("WorkspaceSection memoization and hidden-terminal touch target", () => 
     return out;
   }
 
-  it("wraps WorkspaceSection in React.memo, passes skewMs to PaneRow without calling rowTexts, and keeps hidden-terminal row >= 44pt", async () => {
+  it("wraps WorkspaceSection in React.memo, passes skewMs to PaneRow without calling rowTexts", async () => {
     const modPath = "../client/ui/workspace-section.js";
     const { WorkspaceSection } = (await import(modPath)) as {
       WorkspaceSection: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
@@ -590,7 +590,6 @@ describe("WorkspaceSection memoization and hidden-terminal touch target", () => 
     expect(WorkspaceSection.$$typeof).toBe(Symbol.for("react.memo"));
 
     const styles = {
-      footnoteButton: { minHeight: 44, justifyContent: "center", borderTopWidth: 1, paddingVertical: 8 },
       pressed: { opacity: 0.85 },
       section: {},
       sectionHeader: {},
@@ -615,7 +614,6 @@ describe("WorkspaceSection memoization and hidden-terminal touch target", () => 
           tabPanes: 1,
         },
       ],
-      hiddenTerminals: 2,
       remoteMachines: [],
       hosts: ["local"],
     };
@@ -631,7 +629,6 @@ describe("WorkspaceSection memoization and hidden-terminal touch target", () => 
       onChanged: () => {},
       onMore: () => {},
       onNew: () => {},
-      onShowTerminals: () => {},
     };
 
     const tree = renderHook(() => WorkspaceSection.type(baseProps));
@@ -642,18 +639,5 @@ describe("WorkspaceSection memoization and hidden-terminal touch target", () => 
     expect(paneRows).toHaveLength(1);
     expect(paneRows[0]!.props?.skewMs).toBe(2500);
     expect("nowMs" in (paneRows[0]!.props ?? {})).toBe(false);
-
-    // Hidden-terminal button uses footnoteButton (>= 44pt) + pressed state, both with and without agent rows.
-    const hiddenBtn = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Show 2 terminals")[0];
-    expect(hiddenBtn).toBeDefined();
-    const styleFn = hiddenBtn!.props?.style as (state: { pressed: boolean }) => unknown[];
-    expect(styleFn({ pressed: false })).toEqual([styles.footnoteButton, false, false]);
-    expect(styleFn({ pressed: true })).toEqual([styles.footnoteButton, false, styles.pressed]);
-
-    const emptyItemsTree = renderHook(() => WorkspaceSection.type({ ...baseProps, section: { ...section, items: [] } }));
-    const emptyHiddenBtn = collectElements(emptyItemsTree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Show 2 terminals")[0];
-    const emptyStyleFn = emptyHiddenBtn!.props?.style as (state: { pressed: boolean }) => unknown[];
-    // Strips borderTopWidth without collapsing paddingTop / minHeight.
-    expect(emptyStyleFn({ pressed: false })).toEqual([styles.footnoteButton, { borderTopWidth: 0 }, false]);
   });
 });

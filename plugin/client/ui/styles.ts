@@ -319,14 +319,6 @@ export function useStyles(theme: Theme, compact: boolean) {
       harnessGlyph: { fontSize: 14, fontWeight: "700" as const, lineHeight: 16 },
       rowNote: { paddingHorizontal: SPACE.md, paddingBottom: SPACE.sm, gap: SPACE.xs },
       footnote: { paddingHorizontal: SPACE.md, paddingVertical: SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
-      footnoteButton: {
-        paddingHorizontal: SPACE.md,
-        paddingVertical: SPACE.sm,
-        minHeight: HIT,
-        justifyContent: "center" as const,
-        borderTopColor: c.border,
-        borderTopWidth: 1,
-      },
       empty: { padding: SPACE.lg, alignItems: "center" as const, gap: SPACE.sm },
 
       // Sheets

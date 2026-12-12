@@ -95,7 +95,7 @@ export function compareMuxOrder(a: FlatAgent, b: FlatAgent): number {
     || a.agent.terminalId.localeCompare(b.agent.terminalId);
 }
 
-/** The filter chips, in display order. `all` is every agent; plain panes (no agent) appear only under `terminals`. */
+/** The filter chips, in display order. `all` is every pane, plain ones (no agent) included; `terminals` is just the plain ones. */
 export type PaneFilter = "all" | "blocked" | "finished" | "working" | "idle" | "terminals";
 export const PANE_FILTERS: readonly { id: PaneFilter; label: string }[] = [
   { id: "all", label: "All" },
@@ -116,13 +116,13 @@ export function bucketOf(agent: Pick<OverviewAgent, "plain" | "status"> & { fini
 }
 
 export function matchesFilter(agent: Pick<OverviewAgent, "plain" | "status"> & { finishedUnseen?: boolean }, filter: PaneFilter): boolean {
-  return filter === "all" ? !agent.plain : bucketOf(agent) === filter;
+  return filter === "all" || bucketOf(agent) === filter;
 }
 
 export function filterCounts(items: readonly FlatAgent[]): Record<PaneFilter, number> {
   const counts: Record<PaneFilter, number> = { all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 0 };
   for (const { agent } of items) {
-    if (!agent.plain) counts.all++;
+    counts.all++;
     const bucket = bucketOf(agent);
     if (bucket) counts[bucket]++;
   }
@@ -238,8 +238,6 @@ export interface PaneSection {
   /** Backend represented by this section when `groupBy === "backend"` (null if unknown). */
   backendKind?: BackendKind | null;
   items: FlatAgent[];
-  /** Plain panes in this section that the `all` filter hides; shown as a count so an all-terminal section isn't blank. */
-  hiddenTerminals: number;
   /** Machines that this section's remote `herdr-core` / `rex` panes run on, including panes the filter hides. */
   remoteMachines: string[];
   /** Distinct hosts represented by this section's panes (`"local"` when empty or local-only). */
@@ -398,7 +396,7 @@ function inScope(pane: IndexedPane, hostFilter: HostFilter, backendFilter: Backe
 
 /** `matchesFilter` on the precomputed bucket. */
 function inBucket(pane: IndexedPane, filter: PaneFilter): boolean {
-  return filter === "all" ? !pane.item.agent.plain : pane.bucket === filter;
+  return filter === "all" || pane.bucket === filter;
 }
 
 export interface GroupSectionsOptions {
@@ -692,11 +690,7 @@ export function groupedSectionsOf(
     return bucket;
   };
 
-  let anyMatchedAgent = false;
   for (const { pane, ws } of inScopePanes) {
-    if (inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query))) {
-      anyMatchedAgent = true;
-    }
     const descriptor = groupDescriptorForPane(pane, by, referenceNowMs);
     const bucket = ensureBucket(descriptor);
     bucket.panes.push(pane);
@@ -728,21 +722,11 @@ export function groupedSectionsOf(
   const sections: PaneSection[] = [];
   for (const bucket of orderedBuckets) {
     const { descriptor, panes, workspaces, hasEmptyWorkspace } = bucket;
-    const matched = panes.filter((pane) => inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)));
-    const plainMatching = panes.filter((pane) => pane.item.agent.plain && (!searching || matchesQuery(pane.item, query)));
-    // Under `project`/`host`/`backend`, an all-terminal group falls back to showing its plain terminals under `all`.
-    // Under `agent` and `activity`, plain terminals stay collapsed behind `hiddenTerminals` when agents exist elsewhere,
-    // and only expand directly if the overview has no agents at all (or the user picked the `Terminals` chip).
-    const allowPlainFallback =
-      showEmpty &&
-      matched.length === 0 &&
-      (by === "project" || by === "host" || by === "backend" || !anyMatchedAgent);
-    const fallbackTerminals = allowPlainFallback ? plainMatching : [];
-    const shown = (matched.length > 0 ? matched : fallbackTerminals).sort((a, b) => compareGroupPanes(a, b, by, dir));
-    const hiddenTerminals = filter === "all" && fallbackTerminals.length === 0 ? plainMatching.length : 0;
+    const shown = panes
+      .filter((pane) => inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)))
+      .sort((a, b) => compareGroupPanes(a, b, by, dir));
     const keepEmptyProject = by === "project" && showEmpty && hasEmptyWorkspace;
-    const keepCollapsedTerminals = showEmpty && hiddenTerminals > 0;
-    if (shown.length === 0 && !keepEmptyProject && !keepCollapsedTerminals) continue;
+    if (shown.length === 0 && !keepEmptyProject) continue;
 
     const allWs = [...workspaces.values()];
     const localWs = allWs.filter((ws) => ws.hosts.includes(LOCAL_HOST));
@@ -768,7 +752,6 @@ export function groupedSectionsOf(
       ...(by === "agent" ? { agentBadge: descriptor.agentBadge ?? null } : {}),
       ...(by === "backend" ? { backendKind: descriptor.backendKind ?? null } : {}),
       items: shown.map((pane) => pane.item),
-      hiddenTerminals,
       remoteMachines,
       hosts,
     });
@@ -809,20 +792,15 @@ export function paneSectionsOf(
   const showEmpty = filter === "all" && !searching;
   const sections: PaneSection[] = [];
   for (const { workspace, panes, remoteMachines, hosts, backends, isEmpty } of index.workspaces) {
-    const own = panes.filter((pane) => inScope(pane, hostFilter, backendFilter));
-    const matched = own.filter((pane) => inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)));
-    const fallbackTerminals = showEmpty && matched.length === 0 ? own.filter((pane) => pane.item.agent.plain) : [];
-    const shown = matched.length > 0 ? matched : fallbackTerminals;
+    const shown = panes.filter(
+      (pane) => inScope(pane, hostFilter, backendFilter) && inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)),
+    );
     const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
     const backendMatches = backendFilter === "all" || backends.includes(backendFilter);
     if (shown.length === 0 && !(showEmpty && isEmpty && hostMatches && backendMatches)) continue;
     sections.push({
       workspace,
       items: shown.map((pane) => pane.item),
-      hiddenTerminals:
-        filter === "all" && fallbackTerminals.length === 0
-          ? own.filter((pane) => pane.item.agent.plain && (!searching || matchesQuery(pane.item, query))).length
-          : 0,
       remoteMachines,
       hosts,
     });
@@ -849,31 +827,10 @@ export interface ChipCounts {
   backends: Record<string, number>;
 }
 
-/** A workspace's rows under one chip: those passing the status filter, and the plain terminals it falls back to. */
-interface Tally {
-  matched: number;
-  plain: number;
-}
-
-function addTally(tally: Tally, counted: boolean): void {
-  if (counted) tally.matched++;
-  else tally.plain++;
-}
-
-function addTallyAt(tallies: Map<string, Tally>, key: string, counted: boolean): void {
-  let tally = tallies.get(key);
-  if (!tally) {
-    tally = { matched: 0, plain: 0 };
-    tallies.set(key, tally);
-  }
-  addTally(tally, counted);
-}
-
 /**
  * How many rows each Host chip (under `filter` and `backendFilter`) and each Backend chip (under `filter` and `hostFilter`)
- * would list, plus `"all"` for each: exactly the rows `paneSectionsOf` returns with no search when that chip is chosen, so
- * a chip whose workspaces show only their plain terminals counts those rows too. One pass over the index covers every
- * chip, where calling `paneSectionsOf` per chip would filter every workspace once per chip.
+ * would list, plus `"all"` for each: exactly the rows `paneSectionsOf` returns with no search when that chip is chosen. One
+ * pass over the index covers every chip, where calling `paneSectionsOf` per chip would filter every workspace once per chip.
  */
 export function chipCounts(
   index: OverviewIndex,
@@ -883,35 +840,22 @@ export function chipCounts(
   hostFilter: HostFilter = "all",
   backendFilter: BackendFilter = "all",
 ): ChipCounts {
-  // Counts ignore the search, so a workspace with no row passing the status filter falls back to its plain terminals
-  // exactly when the filter is `all` (see `paneSectionsOf`). Under `all` no plain pane passes the filter itself.
-  const fallback = filter === "all";
-  const rows = (tally: Tally) => (tally.matched > 0 ? tally.matched : fallback ? tally.plain : 0);
   const hostRows = new Map<string, number>();
   const backendRows = new Map<string, number>();
   let hostAll = 0;
   let backendAll = 0;
   for (const workspace of index.workspaces) {
-    const byHost = new Map<string, Tally>();
-    const byBackend = new Map<string, Tally>();
-    const hostTotal: Tally = { matched: 0, plain: 0 };
-    const backendTotal: Tally = { matched: 0, plain: 0 };
     for (const pane of workspace.panes) {
-      const counted = inBucket(pane, filter);
-      if (!counted && !(fallback && pane.item.agent.plain)) continue;
+      if (!inBucket(pane, filter)) continue;
       if (backendFilter === "all" || pane.backend === backendFilter) {
-        addTallyAt(byHost, pane.host, counted);
-        addTally(hostTotal, counted);
+        hostRows.set(pane.host, (hostRows.get(pane.host) ?? 0) + 1);
+        hostAll++;
       }
       if (hostFilter === "all" || pane.host === hostFilter) {
-        if (pane.backend) addTallyAt(byBackend, pane.backend, counted);
-        addTally(backendTotal, counted);
+        if (pane.backend) backendRows.set(pane.backend, (backendRows.get(pane.backend) ?? 0) + 1);
+        backendAll++;
       }
     }
-    hostAll += rows(hostTotal);
-    backendAll += rows(backendTotal);
-    for (const [host, tally] of byHost) hostRows.set(host, (hostRows.get(host) ?? 0) + rows(tally));
-    for (const [backend, tally] of byBackend) backendRows.set(backend, (backendRows.get(backend) ?? 0) + rows(tally));
   }
   return {
     hosts: Object.fromEntries([["all", hostAll], ...hosts.map((host) => [host, hostRows.get(host) ?? 0])]),
