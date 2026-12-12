@@ -102,6 +102,8 @@ npm test            # vitest
 
 CI runs both on Node 22 and 24; `plugin/package.json` requires Node `^22.13.0 || >=24.3.0`, the floor set by react-native 0.86 and metro. To try a working copy: `paseo plugin install /abs/path/to/plugin`, install the Pi companion from the Mux screen if you use Pi, then watch `paseo plugin logs paseo-mux`.
 
+`.github/workflows/ci-macos.yml` runs typecheck and unit tests plus the real tmux, Rex (`npm run test:rex-smoke`) and herdr-core (`npm run test:herdr-core-smoke`) smoke tests on `macos-latest` (arm64), with the same pinned Rex 1.0.1 and herdr-core 0.1.23 releases as Linux CI. On macOS the plugin fills tty and argv from a shared `ps` table instead of `/proc`, so the smokes compare each pane's process-info and identity tty with what the pane's own `tty` prints and check a foreground process's full argv; a null tty there once disabled cross-backend dedup without any error. It is not a merge gate: pull requests run it only when they touch server, shared, script, config or platform-sensitive test paths, and every push to `main` and a nightly run cover the rest.
+
 ### Daemon end-to-end gate (`npm run test:e2e:daemon`)
 
 Unit tests run the TypeScript sources; they cannot see how Paseo bundles and loads the plugin. `test/daemon-e2e.integration.ts` starts a real `paseo daemon run` on a Unix socket, installs this directory with `installDirectoryPlugin`, and drives it through `@getpaseo/client` against a real tmux server. It uses no LLM and needs `paseo` (`npm i -g @getpaseo/cli`) and `tmux` on `PATH`; without them it skips, unless `PASEO_MUX_E2E_REQUIRED=1` (set in CI) turns the skip into a failure. It checks:

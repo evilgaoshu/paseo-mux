@@ -19,12 +19,13 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 | `lint`, `typecheck`, `test` | Node only | yes (typecheck and test on Node 22 and 24) |
 | `test:tmux-smoke` | `tmux` | yes |
 | `test:herdr-core-smoke` | `herdr-core` | yes |
+| `test:rex-smoke` | Superlogical `rex` | yes |
 | `test:e2e:daemon` | `paseo`, `tmux`; `herdr-core` for its cases | yes |
 | `test:e2e:frontend` | `paseo`, `tmux`, `herdr-core`, Playwright Chromium | yes |
 | `test:e2e:real-cli` | `paseo`, `tmux`, the real agent CLIs | no, opt-in |
 
-- The herdr-core and e2e suites **skip** when a tool is missing, and a skip is not a pass. For the e2e suites, `PASEO_MUX_E2E_REQUIRED=1` turns a skip into a failure.
-- `.github/workflows/ci-macos.yml` (unit tests and tmux smoke) is not a merge gate and only runs on PRs that touch certain paths. `npm audit` is advisory.
+- The herdr-core, Rex and e2e suites **skip** when a tool is missing, and a skip is not a pass. `PASEO_MUX_E2E_REQUIRED=1` (set in CI) turns a skip into a failure.
+- `.github/workflows/ci-macos.yml` (unit tests and the real tmux, Rex and herdr-core smokes on arm64) is not a merge gate and only runs on PRs that touch certain paths. `npm audit` is advisory.
 - Unit tests do not see how Paseo bundles the plugin. Run `test:e2e:daemon` after changing entry points, imports or registered components.
 
 ## Hard constraints

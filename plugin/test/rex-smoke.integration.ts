@@ -19,6 +19,7 @@ import {
 } from "../server/backend/protocol.js";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createRexClient, parseRexVersionJson, REX_BLOCK_EVENT_ARGV_MAX_BYTES, type RexClient } from "../server/rex/client.js";
+import { parseRexPaneId, parseRexWorkspaceId } from "../server/rex/ids.js";
 
 /**
  * Real Superlogical `rex` integration smoke (`npm run test:rex-smoke`).
@@ -117,6 +118,15 @@ const RECV_PASTE_SCRIPT = [
   'process.stdout.write("\\x1b[?2004hPASTE_READY\\n");',
 ].join("\n");
 
+/** Foreground process with a known argv that stays up until Ctrl-C (or the session's SIGHUP). */
+const HOLD_SCRIPT = [
+  'const timer = setTimeout(() => process.exit(0), 30000);',
+  'process.on("SIGINT", () => { clearTimeout(timer); process.exit(0); });',
+  'process.stdout.write("HOLD_READY\\n");',
+].join("\n");
+
+const ARGV_MARKER = "PASEO_REX_ARGV_MARKER";
+
 describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
   let rexRoot: string;
   let workDir: string;
@@ -159,6 +169,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     );
     await symlink(process.execPath, join(workDir, "node-bin"));
     await writeFile(join(workDir, "recv-paste.mjs"), RECV_PASTE_SCRIPT, "utf8");
+    await writeFile(join(workDir, "hold.mjs"), HOLD_SCRIPT, "utf8");
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) {
@@ -335,17 +346,37 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     });
     expect(await waitForText(secondPaneId, "GOT_PASTE:", 15_000)).toContain(`GOT_PASTE:LEN=${bigLength},UNIFORM=1`);
 
-    // 8. Real OS process inspection (`block call process`) and process identity
+    // 8. Real OS process inspection (`block call process`) and process identity.
+    // Rex's `process` payload carries no tty and only argv0, so both come from the plugin's own local lookup (`/proc`
+    // on Linux, the shared `ps` table on macOS). A null tty silently disables cross-backend dedup
+    // (`sameProcessIdentity` needs one on both sides), so compare it with what the pane's own `tty` prints.
+    await runInPane(rootPaneId, "printf 'PASEO_REX_%s=%s\\n' TTY \"$(tty)\"");
+    const ttyMatch = /PASEO_REX_TTY=(\/dev\/\S+)/.exec(await waitForText(rootPaneId, "PASEO_REX_TTY=/dev/"));
+    if (!ttyMatch) throw new Error("the Rex pane's shell did not print its tty");
+    const paneTty = ttyMatch[1]!;
+
     const proc = await waitFor(
       async () => PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId)),
       (p) => p.process_info.foreground_process_group_id === p.process_info.shell_pid,
       5000,
     );
+    if (proc.process_info.foreground_process_group_id !== proc.process_info.shell_pid) {
+      // Show what Rex itself reported so a platform-specific payload shape is visible in the CI log.
+      const sessionId = parseRexWorkspaceId(workspaceId);
+      const blockId = parseRexPaneId(rootPaneId);
+      const raw = await rexJson(["block", "call", "-s", `${sessionId}`, "-b", `${blockId}`, "process"]).catch(
+        (error: unknown) => String(error),
+      );
+      throw new Error(
+        `shell never became the foreground of the idle pane: ${JSON.stringify(proc.process_info)}; raw: ${JSON.stringify(raw)}`,
+      );
+    }
     expect(proc.process_info.pane_id).toBe(rootPaneId);
     const shellPid = proc.process_info.shell_pid;
     if (typeof shellPid !== "number") throw new Error("rex `block call process` returned no shell pid");
     expect(shellPid).toBeGreaterThan(0);
     expect(proc.process_info.foreground_process_group_id).toBe(shellPid);
+    expect(proc.process_info.tty).toBe(paneTty);
     expect(isPidAlive(shellPid)).toBe(true);
     trackedPids.add(shellPid);
 
@@ -354,6 +385,37 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     expect(identity.remote).toBe(false);
     expect(identity.pid).toBe(proc.process_info.foreground_process_group_id);
     expect(identity.instanceId).toBeTruthy();
+    expect(identity.tty).toBe(paneTty);
+
+    // 8b. A non-shell foreground process: its full argv (agent detection reads it) and the pane tty.
+    await runInPane(rootPaneId, `./node-bin hold.mjs ${ARGV_MARKER}`);
+    expect(await waitForText(rootPaneId, "HOLD_READY")).toContain("HOLD_READY");
+    const held = await waitFor(
+      async () => PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId)),
+      (p) => p.process_info.foreground_processes[0]?.argv?.includes(ARGV_MARKER) === true,
+      5000,
+    );
+    const heldFg = held.process_info.foreground_processes[0];
+    if (!heldFg) throw new Error(`no foreground process while hold.mjs runs: ${JSON.stringify(held.process_info)}`);
+    trackedPids.add(heldFg.pid);
+    expect(heldFg.pid).not.toBe(shellPid);
+    expect(held.process_info.foreground_process_group_id).toBe(heldFg.pid);
+    expect(heldFg.argv).toEqual(expect.arrayContaining(["hold.mjs", ARGV_MARKER]));
+    expect(heldFg.cmdline).toContain(ARGV_MARKER);
+    expect(held.process_info.tty).toBe(paneTty);
+
+    const heldIdentity = PaneProcessIdentityResultSchema.parse(await client.inspectProcessIdentity(rootPaneId));
+    expect(heldIdentity).toMatchObject({ supported: true, remote: false, pid: heldFg.pid, tty: paneTty });
+    expect(heldIdentity.instanceId).toBeTruthy();
+    expect(heldIdentity.instanceId).not.toBe(identity.instanceId);
+
+    expect(OkResultSchema.parse(await client.paneSendKeys(rootPaneId, ["ctrl+c"]))).toEqual({ type: "ok" });
+    const backToShell = await waitFor(
+      async () => PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId)),
+      (p) => p.process_info.foreground_process_group_id === shellPid,
+      5000,
+    );
+    expect(backToShell.process_info.foreground_process_group_id).toBe(shellPid);
 
     // 9. Observer (`rex events --all --json`): connect, then a block in a new window is pushed as `pane.updated`
     // (the Rex observer reports a newly seen pane as `pane.updated`; it has no added/removed events).

@@ -248,6 +248,8 @@ node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # 重新录制并
 node scripts/capture-tui-fixtures.mjs --diff                   # 在隔离 tmux 中重新抓取真实 Agent TUI fixtures
 ```
 
+Linux CI 会运行以上除 fixture 脚本外的全部测试。macOS CI（`ci-macos.yml`，arm64，不是合并门禁）运行单元测试以及 tmux、Rex、herdr-core 冒烟测试。
+
 </details>
 
 ---
