@@ -5,7 +5,7 @@ import { MuxSidebarItem } from "./client/sidebar";
 import { MuxChatViewer } from "./client/chat-viewer";
 import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
-import { registerMuxHome } from "./client/home";
+import { MuxHomePill, MuxModelPill, MuxReconnectPill } from "./client/home";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
 import { ActivityGroupRow } from "./client/activity-group-row";
 import { DecisionRow } from "./client/decision-row";
@@ -31,7 +31,6 @@ export default function contribute(client: PluginClientContext) {
       context: "global",
       onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID }),
     }),
-    registerMuxHome(client),
     client.addTimelineRenderer({ kind: DECISION_ROW_KIND, version: DECISION_ROW_VERSION, schema: DecisionRowSchema, Component: DecisionRow }),
     client.addTimelineRenderer({ kind: ACTIVITY_GROUP_KIND, version: ACTIVITY_GROUP_VERSION, schema: ActivityGroupDataSchema, Component: ActivityGroupRow }),
     client.addCommandCenterItem({
@@ -64,7 +63,11 @@ export default function contribute(client: PluginClientContext) {
       },
     }));
   }
+  // Keep runtime guard: Paseo 0.19.x apps strip unknown `requirements.app` and still pass `requirements.paseo >= 0.19.0`.
   if (typeof client.addComposerPillItem === "function") {
+    cleanups.push(client.addComposerPillItem({ id: "mux-home", title: "Mux", Component: MuxHomePill }));
+    cleanups.push(client.addComposerPillItem({ id: "mux-model", title: "Model", Component: MuxModelPill }));
+    cleanups.push(client.addComposerPillItem({ id: "mux-reconnect", title: "Reconnect", Component: MuxReconnectPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
     cleanups.push(client.addComposerPillItem({ id: "mux-pending-steers", title: "Queued", Component: MuxPendingSteersPill }));
   }

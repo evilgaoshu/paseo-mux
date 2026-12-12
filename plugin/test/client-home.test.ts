@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PluginTheme } from "@getpaseo/plugin";
 import { bindMuxChat, createMuxTerminal, launchMuxAgent, openMuxTerminal, openNewPane } from "../client/actions.js";
 import { availableLaunchAgents } from "../client/helpers.js";
-import { OBSERVE_RETRY_MAX_MS, registerMuxHome } from "../client/home.js";
+import type { ThemeColors } from "../client/ui/theme-colors.js";
 import { createPaseoApi } from "@getpaseo/client";
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 
@@ -241,543 +242,694 @@ describe("bindMuxChat", () => {
   });
 });
 
-function home() {
-  let observer: { snapshot(input: any): void; update(input: any): void };
-  const subscribe = vi.fn((value: typeof observer) => { observer = value; });
-  const list = vi.fn(async (_options: unknown) => ({ subscription: { subscribe } }));
-  const buttons: { remove: ReturnType<typeof vi.fn>; input: any }[] = [];
-  const addComposerPill = vi.fn((input: any) => {
-    const remove = vi.fn();
-    buttons.push({ input, remove });
-    return { update: vi.fn(), remove };
+type EffectEntry = {
+  deps: readonly unknown[] | undefined;
+  cleanup?: (() => void) | void;
+  effect: () => (() => void) | void;
+};
+
+interface ComponentInstance {
+  type: (props: Record<string, unknown>) => unknown;
+  props: Record<string, unknown>;
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  memos: Array<{ deps: readonly unknown[] | undefined; value: unknown }>;
+  effects: EffectEntry[];
+  child: ComponentInstance | null;
+  unmounted: boolean;
+}
+
+interface ElementNode {
+  type: unknown;
+  props?: Record<string, unknown>;
+}
+
+let activeInstance: ComponentInstance | null = null;
+let stateIdx = 0;
+let refIdx = 0;
+let memoIdx = 0;
+let effectIdx = 0;
+let pendingEffects: number[] = [];
+
+const mountedRoots = new Set<ComponentInstance>();
+
+function unmountInstance(inst: ComponentInstance | null): void {
+  if (!inst || inst.unmounted) return;
+  inst.unmounted = true;
+  unmountInstance(inst.child);
+  inst.child = null;
+  for (const entry of inst.effects) entry.cleanup?.();
+  inst.effects = [];
+  mountedRoots.delete(inst);
+}
+
+function createInstance(
+  type: (props: Record<string, unknown>) => unknown,
+  props: Record<string, unknown>,
+): ComponentInstance {
+  const inst: ComponentInstance = {
+    type,
+    props,
+    states: [],
+    refs: [],
+    memos: [],
+    effects: [],
+    child: null,
+    unmounted: false,
+  };
+  mountedRoots.add(inst);
+  return inst;
+}
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return next.some((v, i) => !Object.is(v, prev[i]));
+}
+
+function renderInstance(inst: ComponentInstance): unknown {
+  const prevActive = activeInstance;
+  const prevState = stateIdx;
+  const prevRef = refIdx;
+  const prevMemo = memoIdx;
+  const prevEffect = effectIdx;
+  const prevPending = pendingEffects;
+
+  activeInstance = inst;
+  stateIdx = 0;
+  refIdx = 0;
+  memoIdx = 0;
+  effectIdx = 0;
+  pendingEffects = [];
+
+  const result = inst.type(inst.props);
+  const toRun = pendingEffects;
+
+  activeInstance = prevActive;
+  stateIdx = prevState;
+  refIdx = prevRef;
+  memoIdx = prevMemo;
+  effectIdx = prevEffect;
+  pendingEffects = prevPending;
+
+  let leaf: unknown = result;
+  if (
+    result &&
+    typeof result === "object" &&
+    "type" in result &&
+    typeof (result as { type: unknown }).type === "function"
+  ) {
+    const el = result as { type: (props: Record<string, unknown>) => unknown; props?: Record<string, unknown> };
+    const nextProps = el.props ?? {};
+    if (inst.child && inst.child.type === el.type) {
+      inst.child.props = nextProps;
+    } else {
+      unmountInstance(inst.child);
+      inst.child = {
+        type: el.type,
+        props: nextProps,
+        states: [],
+        refs: [],
+        memos: [],
+        effects: [],
+        child: null,
+        unmounted: false,
+      };
+    }
+    leaf = renderInstance(inst.child);
+  } else if (inst.child) {
+    unmountInstance(inst.child);
+    inst.child = null;
+  }
+
+  for (const idx of toRun) {
+    const entry = inst.effects[idx]!;
+    entry.cleanup?.();
+    entry.cleanup = entry.effect();
+  }
+
+  return leaf;
+}
+
+function resetAllMounted(): void {
+  for (const root of [...mountedRoots]) unmountInstance(root);
+  mountedRoots.clear();
+  activeInstance = null;
+  stateIdx = 0;
+  refIdx = 0;
+  memoIdx = 0;
+  effectIdx = 0;
+  pendingEffects = [];
+}
+
+function collectElements(
+  node: unknown,
+  predicate: (el: ElementNode) => boolean,
+  out: ElementNode[] = [],
+): ElementNode[] {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, out);
+    return out;
+  }
+  const el = node as ElementNode;
+  if ("type" in el) {
+    if (predicate(el)) out.push(el);
+    if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+  }
+  return out;
+}
+
+function collectText(node: unknown): string[] {
+  return collectElements(node, (el) => el.type === "Text").map((el) => {
+    const children = el.props?.children;
+    if (typeof children === "string" || typeof children === "number") return String(children);
+    if (Array.isArray(children)) {
+      return children.filter((c) => typeof c === "string" || typeof c === "number").join("");
+    }
+    return "";
   });
-  const openScreen = vi.fn();
-  const cleanup = registerMuxHome({ paseo: { agents: { list } }, addComposerPill, openScreen } as never);
-  return { list, subscribe, buttons, addComposerPill, openScreen, cleanup,
-    snapshot: (agents: object[], pageInfo = { hasMore: false, nextCursor: null as string | null }) => observer.snapshot({ entries: agents.map((agent) => ({ agent })), pageInfo }),
-    update: (payload: object) => observer.update({ type: "agent_update", payload }),
+}
+
+interface MockAgentSnapshot {
+  id: string;
+  provider: string;
+  workspaceId?: string | null;
+  status?: string | null;
+  archivedAt?: string | null;
+  lastError?: string | null;
+  runtimeInfo?: { model?: string | null; thinkingOptionId?: string | null } | null;
+}
+
+interface MockFullAgent extends MockAgentSnapshot {
+  lastError?: string | null;
+  runtimeInfo?: { model?: string | null; thinkingOptionId?: string | null } | null;
+}
+
+const mockAgentSnapshots = new Map<string, MockAgentSnapshot | null>();
+const mockFullAgents = new Map<string, MockFullAgent | null>();
+const mockAgentUpdateHandlers = new Map<string, Set<(update: { kind: string; agent?: MockFullAgent; agentId?: string }) => void>>();
+
+const mockAgentsList = vi.fn();
+const mockAgentRefresh = vi.fn(async (agentId: string) => {
+  const full = mockFullAgents.get(agentId) ?? null;
+  return full ? { agent: full } : null;
+});
+const mockAgentReload = vi.fn(async (_agentId: string) => ({}));
+const mockProvidersListModels = vi.fn(async (_provider: string) => ({ models: [{ id: "native-default" }] }));
+const mockProvidersRefresh = vi.fn(async (_opts: unknown) => ({}));
+const mockReconnectRpc = vi.fn(async (_input: unknown): Promise<unknown> => ({ reconnected: [], skipped: [] }));
+let mockRpcSupported = true;
+let mockPaseoInstance: Record<string, unknown>;
+
+function makeMockPaseo() {
+  return {
+    agents: {
+      list: mockAgentsList,
+      ref: (agentId: string) => ({
+        id: agentId,
+        current: () => null,
+        refresh: () => mockAgentRefresh(agentId),
+        reload: () => mockAgentReload(agentId),
+        subscribe: (handler: (update: { kind: string; agent?: MockFullAgent; agentId?: string }) => void) => {
+          let set = mockAgentUpdateHandlers.get(agentId);
+          if (!set) {
+            set = new Set();
+            mockAgentUpdateHandlers.set(agentId, set);
+          }
+          set.add(handler);
+          return () => {
+            set?.delete(handler);
+          };
+        },
+      }),
+    },
+    providers: {
+      listModels: mockProvidersListModels,
+      refresh: mockProvidersRefresh,
+    },
   };
 }
-const agent = (id: string, extra: object = {}) => ({ id, provider: "mux-pi", workspaceId: "w1", archivedAt: null, ...extra });
 
-describe("The backend home buttons", () => {
-  it("only adds buttons to the backend chats and opens the global home", async () => {
-    const h = home();
-    await vi.waitFor(() => expect(h.subscribe).toHaveBeenCalledOnce());
-    h.snapshot([agent("a"), agent("b", { provider: "codex" }), agent("c", { archivedAt: "today" }), agent("d", { workspaceId: null })]);
-    expect(h.addComposerPill).toHaveBeenCalledOnce();
-    expect(h.buttons[0].input).toMatchObject({ agentId: "a", workspaceId: "w1" });
-    h.buttons[0].input.button.behavior.onPress();
-    expect(h.openScreen).toHaveBeenCalledExactlyOnceWith({ screenId: "mux-overview" });
-    h.cleanup();
+mockPaseoInstance = makeMockPaseo();
+
+vi.mock("react", async () => {
+  const actual = await vi.importActual<typeof import("react")>("react");
+  return {
+    ...actual,
+    useState: <T,>(init: T | (() => T)) => {
+      const inst = activeInstance!;
+      const idx = stateIdx++;
+      if (!(idx in inst.states)) {
+        inst.states[idx] = typeof init === "function" ? (init as () => T)() : init;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        if (inst.unmounted) return;
+        inst.states[idx] =
+          typeof next === "function" ? (next as (prev: T) => T)(inst.states[idx] as T) : next;
+      };
+      return [inst.states[idx] as T, setState] as const;
+    },
+    useRef: <T,>(init: T) => {
+      const inst = activeInstance!;
+      const idx = refIdx++;
+      if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
+      return inst.refs[idx] as { current: T };
+    },
+    useMemo: <T,>(factory: () => T, deps?: readonly unknown[]) => {
+      const inst = activeInstance!;
+      const idx = memoIdx++;
+      const prev = inst.memos[idx];
+      if (!prev || deps === undefined || depsChanged(prev.deps, deps)) {
+        const value = factory();
+        inst.memos[idx] = { deps, value };
+        return value;
+      }
+      return prev.value as T;
+    },
+    useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
+      const inst = activeInstance!;
+      const idx = effectIdx++;
+      const prev = inst.effects[idx];
+      if (!prev) {
+        inst.effects[idx] = { deps, effect };
+        pendingEffects.push(idx);
+      } else if (deps === undefined || depsChanged(prev.deps, deps)) {
+        prev.deps = deps;
+        prev.effect = effect;
+        pendingEffects.push(idx);
+      }
+    },
+    useCallback: <T,>(fn: T) => fn,
+  };
+});
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "web", select: (opts: { default?: string }) => opts.default ?? "monospace" },
+  Text: "Text",
+  View: "View",
+}));
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  useAgent: (agentId: string, selector?: (agent: MockAgentSnapshot) => unknown) => {
+    const snap = mockAgentSnapshots.get(agentId) ?? null;
+    if (!snap) return null;
+    return selector ? selector(snap) : snap;
+  },
+  usePaseo: () => mockPaseoInstance,
+  useRpc: (_contract: unknown) => (mockRpcSupported ? mockReconnectRpc : undefined),
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  ComposerPill: "ComposerPill",
+  Icon: "Icon",
+}));
+
+const DARK_COLORS: ThemeColors = {
+  surface0: "#181B1A",
+  surface1: "#1E2120",
+  surface2: "#272A29",
+  border: "#252B2A",
+  foreground: "#fafafa",
+  foregroundMuted: "#A1A5A4",
+  accent: "#20744A",
+  accentForeground: "#ffffff",
+  statusSuccess: "#6cb17b",
+  statusWarning: "#c09664",
+  statusDanger: "#d8847b",
+};
+
+const darkTheme = { colors: DARK_COLORS } as unknown as PluginTheme;
+
+async function loadHomeModule() {
+  // Computed specifier: server tsconfig checks tests without JSX; Vitest resolves the .tsx at run time.
+  const modPath = "../client/home.js";
+  return (await import(modPath)) as {
+    formatRuntimeModelBadge: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined) => string | null;
+    needsReconnect: (agent: { status?: string | null; lastError?: string | null } | null | undefined) => boolean;
+    MuxHomePill: (props: Record<string, unknown>) => unknown;
+    MuxModelPill: (props: Record<string, unknown>) => unknown;
+    MuxModelPopover: (props: Record<string, unknown>) => unknown;
+    MuxReconnectPill: (props: Record<string, unknown>) => unknown;
+  };
+}
+
+function makePillProps(overrides: Record<string, unknown> = {}) {
+  return {
+    agentId: "agent-1",
+    workspaceId: "ws-1",
+    theme: darkTheme,
+    host: { id: "local", label: "Local" },
+    layout: { compact: false, platform: "web" },
+    openScreen: vi.fn(),
+    openPopover: vi.fn(),
+    ...overrides,
+  };
+}
+
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+};
+
+describe("Declarative Mux composer pills", () => {
+  beforeEach(() => {
+    resetAllMounted();
+    mockAgentSnapshots.clear();
+    mockFullAgents.clear();
+    mockAgentUpdateHandlers.clear();
+    mockAgentsList.mockClear();
+    mockAgentRefresh.mockClear();
+    mockAgentReload.mockClear();
+    mockProvidersListModels.mockClear();
+    mockProvidersRefresh.mockClear();
+    mockReconnectRpc.mockReset();
+    mockReconnectRpc.mockResolvedValue({ reconnected: [], skipped: [] });
+    mockRpcSupported = true;
+    mockPaseoInstance = makeMockPaseo();
   });
-  it("handles moves, archive, deletion, reconnect and cleanup without duplicate registrations", async () => {
-    const h = home();
-    await vi.waitFor(() => expect(h.subscribe).toHaveBeenCalledOnce());
-    h.snapshot([agent("a")]);
-    h.update({ kind: "upsert", agent: agent("a") });
-    expect(h.addComposerPill).toHaveBeenCalledTimes(1);
-    h.update({ kind: "upsert", agent: agent("a", { workspaceId: "w2" }) });
-    expect(h.buttons[0].remove).toHaveBeenCalledOnce();
-    expect(h.buttons[1].input.workspaceId).toBe("w2");
-    h.snapshot([agent("b")]);
-    expect(h.buttons[1].remove).toHaveBeenCalledOnce();
-    h.update({ kind: "remove", agentId: "b" });
-    expect(h.buttons[2].remove).toHaveBeenCalledOnce();
-    h.update({ kind: "upsert", agent: agent("c") });
-    h.update({ kind: "upsert", agent: agent("c", { archivedAt: "today" }) });
-    expect(h.buttons[3].remove).toHaveBeenCalledOnce();
-    h.update({ kind: "upsert", agent: agent("d") });
-    h.cleanup();
-    expect((h.list.mock.calls[0][0] as { signal: AbortSignal }).signal.aborted).toBe(true);
-    expect(h.buttons[4].remove).toHaveBeenCalledOnce();
-    h.update({ kind: "upsert", agent: agent("e") });
-    expect(h.addComposerPill).toHaveBeenCalledTimes(5);
-    h.cleanup();
-    expect(h.buttons[4].remove).toHaveBeenCalledOnce();
+
+  afterEach(() => {
+    resetAllMounted();
   });
-  it("does not register a late subscription after cleanup", async () => {
-    const h = home();
-    h.cleanup();
-    await Promise.resolve();
-    expect(h.subscribe).not.toHaveBeenCalled();
+
+  it("formats runtime model badges and reconnect predicates with exact rules", async () => {
+    const { formatRuntimeModelBadge, needsReconnect } = await loadHomeModule();
+    expect(formatRuntimeModelBadge(null)).toBeNull();
+    expect(formatRuntimeModelBadge({ model: "" })).toBeNull();
+    expect(formatRuntimeModelBadge({ model: "native-default", thinkingOptionId: "high" })).toBeNull();
+    expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" })).toBe("claude-opus-4-6 · high");
+    expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "off" })).toBe("claude-opus-4-6");
+    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-high", thinkingOptionId: "high" })).toBe("gemini-4-neon-high");
+    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-HIGH", thinkingOptionId: "high" })).toBe("gemini-4-neon-HIGH");
+
+    expect(needsReconnect(null)).toBe(false);
+    expect(needsReconnect({ status: "idle", lastError: "old error" })).toBe(false);
+    expect(needsReconnect({ status: "error", lastError: null })).toBe(true);
+    expect(needsReconnect({ status: "closed", lastError: null })).toBe(false);
+    expect(needsReconnect({ status: "closed", lastError: "Provider connection closed" })).toBe(true);
   });
-  it("includes older pages while respecting a newer archive update", async () => {
-    const h = home();
-    await vi.waitFor(() => expect(h.subscribe).toHaveBeenCalledOnce());
-    h.list.mockResolvedValueOnce({ entries: [{ agent: agent("older") }, { agent: agent("archived") }], pageInfo: { hasMore: false, nextCursor: null } } as never);
-    h.snapshot([agent("a")], { hasMore: true, nextCursor: "page-2" });
-    h.update({ kind: "upsert", agent: agent("archived", { archivedAt: "today" }) });
-    await vi.waitFor(() => expect(h.addComposerPill).toHaveBeenCalledTimes(2));
-    expect(h.buttons.map((b) => b.input.agentId)).toEqual(["a", "older"]);
-    h.cleanup();
-  });
-  it("auto-reconnects on snapshot/error and shows a Reconnect composer pill while in error status", async () => {
-    let observer!: { snapshot(input: any): void; update(input: any): void };
-    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
-    const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    const rpc = vi.fn(async (_def?: { name?: string }, _input?: unknown) => ({ reconnected: [], skipped: [] }));
-    const buttons: { remove: ReturnType<typeof vi.fn>; input: any }[] = [];
-    const addComposerPill = vi.fn((input: any) => {
-      const remove = vi.fn();
-      buttons.push({ input, remove });
-      return { update: vi.fn(), remove };
+
+  it("renders MuxHomePill only for unarchived Mux chats and opens OVERVIEW_SCREEN_ID", async () => {
+    const { MuxHomePill } = await loadHomeModule();
+    expect(typeof MuxHomePill).toBe("function");
+
+    // Live Mux chat renders Home pill and opens mux-overview on press.
+    mockAgentSnapshots.set("mux-1", { id: "mux-1", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    const openScreen = vi.fn();
+    const muxRoot = createInstance(MuxHomePill, makePillProps({ agentId: "mux-1", openScreen }));
+    const pill = renderInstance(muxRoot) as ElementNode;
+    expect(pill).not.toBeNull();
+    expect(pill.type).toBe("ComposerPill");
+    expect(pill.props).toMatchObject({
+      icon: "House",
+      label: "Mux",
+      title: "Open Mux home",
+      onPress: expect.any(Function),
     });
-    const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
-    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+    (pill.props!.onPress as () => void)();
+    expect(openScreen).toHaveBeenCalledExactlyOnceWith({ screenId: "mux-overview" });
 
-    observer.snapshot({
-      entries: [{ agent: agent("a", { status: "idle" }) }],
-      pageInfo: { hasMore: false, nextCursor: null },
-    });
-    expect(rpc).toHaveBeenCalledTimes(1);
-    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "mux.chat.reconnect" }), {});
-    expect(buttons.map((b) => b.input.id)).toEqual(["mux-home"]);
+    // Non-Mux native chat renders null.
+    mockAgentSnapshots.set("native-1", { id: "native-1", provider: "codex", workspaceId: "ws-1", status: "idle" });
+    const nativeRoot = createInstance(MuxHomePill, makePillProps({ agentId: "native-1" }));
+    expect(renderInstance(nativeRoot)).toBeNull();
 
-    // Transition to error -> triggers targeted reconnect + adds Reconnect pill
-    observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "error" }) } });
-    expect(rpc).toHaveBeenCalledTimes(2);
-    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "mux.chat.reconnect" }), { agentId: "a" });
-    const reconnectButton = buttons.find((b) => b.input.id === "mux-reconnect");
-    expect(reconnectButton).toBeDefined();
+    // Archived Mux chat renders null.
+    mockAgentSnapshots.set("arch-1", { id: "arch-1", provider: "mux-pi", workspaceId: "ws-1", archivedAt: "2026-12-12T00:00:00Z" });
+    const archivedRoot = createInstance(MuxHomePill, makePillProps({ agentId: "arch-1" }));
+    expect(renderInstance(archivedRoot)).toBeNull();
 
-    // Clicking Reconnect invokes targeted mux.chat.reconnect with force: true
-    reconnectButton!.input.button.behavior.onPress();
-    expect(rpc).toHaveBeenCalledTimes(3);
-    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "mux.chat.reconnect" }), { agentId: "a", force: true });
+    // Missing snapshot or empty workspaceId renders null.
+    const missingRoot = createInstance(MuxHomePill, makePillProps({ agentId: "missing-1" }));
+    expect(renderInstance(missingRoot)).toBeNull();
+    const noWsRoot = createInstance(MuxHomePill, makePillProps({ agentId: "mux-1", workspaceId: "" }));
+    expect(renderInstance(noWsRoot)).toBeNull();
 
-    // Recovery back to idle removes the Reconnect pill while keeping the backend home pill
-    observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "idle", lastError: null }) } });
-    expect(reconnectButton!.remove).toHaveBeenCalledOnce();
-
-    // Paseo 0.19+ Provider connection closed sets status="closed" + lastError -> triggers reconnect + pill
-    observer.update({
-      type: "agent_update",
-      payload: { kind: "upsert", agent: agent("a", { status: "closed", lastError: "Provider connection closed" }) },
-    });
-    expect(rpc).toHaveBeenCalledTimes(4);
-    expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({ name: "mux.chat.reconnect" }), { agentId: "a" });
-    expect(buttons.filter((b) => b.input.id === "mux-reconnect")).toHaveLength(2);
-    cleanup();
-  });
-  it("shows a compact read-only model/thinking composer pill when runtimeInfo.model is reported", async () => {
-    const h = home();
-    await vi.waitFor(() => expect(h.subscribe).toHaveBeenCalledOnce());
-    // native-default does not show a redundant badge
-    h.snapshot([agent("a", { runtimeInfo: { model: "native-default", thinkingOptionId: null } })]);
-    expect(h.buttons.map((b) => b.input.id)).toEqual(["mux-home"]);
-
-    // Concrete model + thinking shows a compact badge
-    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" } }) });
-    const modelPill1 = h.buttons.find((b) => b.input.id === "mux-model");
-    expect(modelPill1?.input.button.label).toBe("claude-opus-4-6 · high");
-    // Tapping it shows the full id and thinking level as read-only entries; it never navigates away (#21).
-    expect(modelPill1?.input.button.behavior).toMatchObject({
-      kind: "menu",
-      items: [
-        { kind: "item", id: "model", title: "Model: anthropic/claude-opus-4-6", disabled: true },
-        { kind: "item", id: "thinking", title: "Thinking: high", disabled: true },
-      ],
-    });
-    for (const item of modelPill1!.input.button.behavior.items) item.behavior.onPress();
-    expect(h.openScreen).not.toHaveBeenCalled();
-
-    // Model already ending with -high does not duplicate suffix
-    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: "high" } }) });
-    expect(modelPill1!.remove).toHaveBeenCalledOnce();
-    const modelPill2 = h.buttons.filter((b) => b.input.id === "mux-model").at(-1);
-    expect(modelPill2?.input.button.label).toBe("gemini-4-neon-high");
-
-    // Same compact label but a different thinking level: the details menu is refreshed, not left stale
-    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null } }) });
-    expect(modelPill2!.remove).toHaveBeenCalledOnce();
-    const modelPill3 = h.buttons.filter((b) => b.input.id === "mux-model").at(-1);
-    expect(modelPill3?.input.button.label).toBe("gemini-4-neon-high");
-    expect(modelPill3?.input.button.behavior.items.map((item: { id: string }) => item.id)).toEqual(["model"]);
-
-    // An unchanged update does not re-register the pill
-    const pillCount = h.buttons.length;
-    h.update({ kind: "upsert", agent: agent("a", { runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null } }) });
-    expect(h.buttons.length).toBe(pillCount);
-
-    // Archiving removes both home and model pills
-    h.update({ kind: "upsert", agent: agent("a", { archivedAt: "today", runtimeInfo: { model: "google/gemini-4-neon-high" } }) });
-    expect(modelPill3!.remove).toHaveBeenCalledOnce();
-    h.cleanup();
+    expect(mockAgentsList).not.toHaveBeenCalled();
   });
 
-  it("does not register a standalone Quota composer pill on mux-agy chats and never auto-invokes quota refresh", async () => {
-    let observer!: { snapshot(input: any): void; update(input: any): void };
-    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
-    const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    const rpc = vi.fn(async (_def?: { name?: string }, _input?: unknown) => ({ reconnected: [], skipped: [] }));
-    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
-    const addComposerPill = vi.fn((input: any) => {
-      const remove = vi.fn();
-      const update = vi.fn();
-      buttons.push({ input, remove, update });
-      return { update, remove };
-    });
-    const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
-    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+  it("renders MuxModelPill with no dropdown/picker look, opens read-only MuxModelPopover, and never scans agents.list", async () => {
+    const { MuxModelPill } = await loadHomeModule();
+    expect(typeof MuxModelPill).toBe("function");
 
-    observer.snapshot({
-      entries: [
-        { agent: agent("agy-1", { provider: "mux-agy", runtimeInfo: { model: "google/gemini-4-neon-high" } }) },
-        { agent: agent("claude-1", { provider: "mux-claude" }) },
-      ],
-      pageInfo: { hasMore: false, nextCursor: null },
-    });
+    // Non-Mux chat renders null without fetching anything.
+    mockAgentSnapshots.set("native-1", { id: "native-1", provider: "claude", workspaceId: "ws-1", status: "idle" });
+    const nativeRoot = createInstance(MuxModelPill, makePillProps({ agentId: "native-1" }));
+    expect(renderInstance(nativeRoot)).toBeNull();
+    expect(mockAgentRefresh).not.toHaveBeenCalled();
 
-    // Quota lives inside Paseo's Context Window metrics, not as a standalone composer pill.
-    expect(buttons.filter((b) => b.input.agentId === "agy-1").map((b) => b.input.id)).toEqual([
-      "mux-home",
-      "mux-model",
-    ]);
-    expect(buttons.some((b) => b.input.id === "mux-quota")).toBe(false);
-    expect(rpc.mock.calls.some((call) => (call[0] as { name?: string } | undefined)?.name?.startsWith("mux.quota.refresh"))).toBe(false);
-    cleanup();
+    // Live Mux chat: Paseo 0.20/0.21 `useAgent` omits `runtimeInfo`, so `ref.refresh()` fetches this single agent.
+    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    mockFullAgents.set("mux-a", {
+      id: "mux-a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "native-default", thinkingOptionId: null },
+    });
+    const openScreen = vi.fn();
+    const openPopover = vi.fn();
+    const root = createInstance(MuxModelPill, makePillProps({ agentId: "mux-a", openScreen, openPopover }));
+    expect(renderInstance(root)).toBeNull();
+    await flushMicrotasks();
+    expect(mockAgentRefresh).toHaveBeenCalledExactlyOnceWith("mux-a");
+    expect(mockAgentsList).not.toHaveBeenCalled();
+    // native-default hides the badge.
+    expect(renderInstance(root)).toBeNull();
+
+    // Agent updates with concrete model + thinking (new snapshot object triggers single-agent refresh).
+    mockFullAgents.set("mux-a", {
+      id: "mux-a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" },
+    });
+    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    renderInstance(root);
+    await flushMicrotasks();
+    const pill1 = renderInstance(root) as ElementNode;
+    expect(pill1).not.toBeNull();
+    expect(pill1.type).toBe("ComposerPill");
+    expect(pill1.props).toMatchObject({
+      icon: "Cpu",
+      label: "claude-opus-4-6 · high",
+      title: "Active model: claude-opus-4-6 · high",
+      onPress: expect.any(Function),
+    });
+    // Must NOT carry a menu or disabled items.
+    expect(pill1.props).not.toHaveProperty("behavior");
+    expect(pill1.props).not.toHaveProperty("items");
+
+    // Tapping opens read-only popover and never navigates away.
+    (pill1.props!.onPress as () => void)();
+    expect(openScreen).not.toHaveBeenCalled();
+    expect(openPopover).toHaveBeenCalledTimes(1);
+    const PopoverComponent = openPopover.mock.calls[0]![0] as (p: Record<string, unknown>) => unknown;
+    expect(typeof PopoverComponent).toBe("function");
+
+    const popoverRoot = createInstance(PopoverComponent, {
+      agentId: "mux-a",
+      workspaceId: "ws-1",
+      theme: darkTheme,
+      host: { id: "local", label: "Local" },
+      layout: { compact: false, platform: "web" },
+      close: vi.fn(),
+      openScreen,
+    });
+    const popoverTexts = collectText(renderInstance(popoverRoot));
+    expect(popoverTexts).toContain("Active model");
+    expect(popoverTexts).toContain("Model");
+    expect(popoverTexts).toContain("anthropic/claude-opus-4-6");
+    expect(popoverTexts).toContain("Thinking");
+    expect(popoverTexts).toContain("high");
+    expect(popoverTexts.some((t) => /model picker/i.test(t))).toBe(true);
+
+    // Model already ending with `-high` does not duplicate suffix, and clearing thinking updates popover live.
+    mockFullAgents.set("mux-a", {
+      id: "mux-a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: "high" },
+    });
+    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    renderInstance(root);
+    await flushMicrotasks();
+    expect((renderInstance(root) as ElementNode).props).toMatchObject({ label: "gemini-4-neon-high" });
+
+    mockFullAgents.set("mux-a", {
+      id: "mux-a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null },
+    });
+    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    renderInstance(root);
+    await flushMicrotasks();
+    expect((renderInstance(root) as ElementNode).props).toMatchObject({ label: "gemini-4-neon-high" });
+    const updatedPopoverTexts = collectText(renderInstance(popoverRoot));
+    expect(updatedPopoverTexts).toContain("google/gemini-4-neon-high");
+    expect(updatedPopoverTexts).not.toContain("Thinking");
+
+    // Archiving removes the model pill cleanly.
+    mockAgentSnapshots.set("mux-a", {
+      id: "mux-a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      archivedAt: "2026-12-12T00:00:00Z",
+    });
+    expect(renderInstance(root)).toBeNull();
   });
 
-  it("diffs snapshots in place without flickering unchanged pills and prunes missing agents", async () => {
-    const h = home();
-    await vi.waitFor(() => expect(h.subscribe).toHaveBeenCalledOnce());
-    h.snapshot([
-      agent("a", { runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" } }),
-      agent("b"),
-    ]);
-    expect(h.addComposerPill).toHaveBeenCalledTimes(3); // a home, a model, b home
+  it("deduplicates single-agent refresh across MuxModelPill and MuxReconnectPill and refreshes Pi catalog on mux-pi", async () => {
+    const { MuxModelPill, MuxReconnectPill } = await loadHomeModule();
+    const sharedSnapshot: MockAgentSnapshot = { id: "pi-1", provider: "mux-pi", workspaceId: "ws-1", status: "idle" };
+    mockAgentSnapshots.set("pi-1", sharedSnapshot);
+    mockFullAgents.set("pi-1", {
+      id: "pi-1",
+      provider: "mux-pi",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: "medium" },
+    });
 
-    // Re-receiving a snapshot with agent "a" unchanged keeps its pills without remove/re-add, and prunes "b".
-    h.snapshot([
-      agent("a", { runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" } }),
-    ]);
-    expect(h.addComposerPill).toHaveBeenCalledTimes(3);
-    expect(h.buttons[0]!.remove).not.toHaveBeenCalled();
-    expect(h.buttons[1]!.remove).not.toHaveBeenCalled();
-    expect(h.buttons[2]!.remove).toHaveBeenCalledOnce();
-    h.cleanup();
+    const modelRoot = createInstance(MuxModelPill, makePillProps({ agentId: "pi-1" }));
+    const reconnectRoot = createInstance(MuxReconnectPill, makePillProps({ agentId: "pi-1" }));
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+
+    // Both pills share one single-agent refresh for the same snapshot.
+    expect(mockAgentRefresh).toHaveBeenCalledExactlyOnceWith("pi-1");
+    expect(mockAgentsList).not.toHaveBeenCalled();
+
+    // Render with fetched runtimeInfo -> triggers catalog refresh for mux-pi's unlisted model.
+    const pill = renderInstance(modelRoot) as ElementNode;
+    expect(pill.props).toMatchObject({ label: "claude-sonnet-4-6 · medium" });
+    await flushMicrotasks();
+    expect(mockProvidersRefresh).toHaveBeenCalledExactlyOnceWith({ providers: ["mux-pi"] });
+    expect(renderInstance(reconnectRoot)).toBeNull();
   });
 
-  it("shows loading and failure notice on Reconnect pill when manual reconnect fails, and allows retry", async () => {
-    let observer!: { snapshot(input: any): void; update(input: any): void };
-    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
-    const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    const rpc = vi.fn()
-      .mockResolvedValueOnce({ reconnected: [], skipped: [] }) // initial error auto-reconnect
-      .mockRejectedValueOnce(new Error("daemon unreachable")) // first manual click fails
-      .mockResolvedValueOnce({ reconnected: ["a"], skipped: [] }); // retry succeeds
-    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
-    const addComposerPill = vi.fn((input: any) => {
-      const remove = vi.fn();
-      const update = vi.fn();
-      buttons.push({ input, remove, update });
-      return { update, remove };
-    });
+  it("shows MuxReconnectPill on error or closed+lastError, auto-reconnects once, and handles manual loading/failure/retry", async () => {
+    const { MuxReconnectPill } = await loadHomeModule();
+    expect(typeof MuxReconnectPill).toBe("function");
+
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
-      await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+      // Healthy Mux chat renders null and does not call reconnect RPC.
+      mockAgentSnapshots.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "idle" });
+      mockFullAgents.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "idle", lastError: null });
+      const root = createInstance(MuxReconnectPill, makePillProps({ agentId: "a" }));
+      expect(renderInstance(root)).toBeNull();
+      await flushMicrotasks();
+      expect(mockReconnectRpc).not.toHaveBeenCalled();
 
-      observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "error" }) } });
-      const reconnectButton = buttons.find((b) => b.input.id === "mux-reconnect")!;
-      expect(reconnectButton).toBeDefined();
+      // Transition to error -> shows Reconnect pill and fires non-forced auto-reconnect once.
+      mockReconnectRpc
+        .mockResolvedValueOnce({ reconnected: [], skipped: [] }) // auto-reconnect
+        .mockRejectedValueOnce(new Error("daemon unreachable")) // first manual click rejects
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"] }) // second manual click skipped
+        .mockResolvedValueOnce({ reconnected: ["a"], skipped: [] }); // third manual click succeeds
 
-      // First manual press -> shows loading, then failure notice with error message
-      reconnectButton.input.button.behavior.onPress();
-      expect(reconnectButton.update).toHaveBeenNthCalledWith(1, {
+      mockAgentSnapshots.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "error" });
+      mockFullAgents.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "error", lastError: null });
+      const errPill = renderInstance(root) as ElementNode;
+      expect(errPill).not.toBeNull();
+      expect(errPill.type).toBe("ComposerPill");
+      expect(errPill.props).toMatchObject({
+        icon: "RefreshCw",
+        label: "Reconnect",
+        title: "Reconnect Mux chat",
+        disabled: false,
+      });
+      expect(mockReconnectRpc).toHaveBeenCalledTimes(1);
+      expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "a" });
+
+      // Re-rendering while still in error does not spam auto-reconnect.
+      renderInstance(root);
+      expect(mockReconnectRpc).toHaveBeenCalledTimes(1);
+
+      // 1st manual press -> immediate loading state, then rejection failure notice.
+      (errPill.props!.onPress as () => void)();
+      expect(mockReconnectRpc).toHaveBeenCalledTimes(2);
+      expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "a", force: true });
+      const loadingPill = renderInstance(root) as ElementNode;
+      expect(loadingPill.props).toMatchObject({
         label: "Reconnecting…",
         title: "Reconnecting Mux chat…",
         disabled: true,
       });
-      await vi.waitFor(() => {
-        expect(reconnectButton.update).toHaveBeenNthCalledWith(2, {
-          label: "Reconnect failed",
-          title: "Reconnect failed: daemon unreachable. Tap to retry.",
-          disabled: false,
-        });
+      await flushMicrotasks();
+      const failedPill = renderInstance(root) as ElementNode;
+      expect(failedPill.props).toMatchObject({
+        label: "Reconnect failed",
+        title: "Reconnect failed: daemon unreachable. Tap to retry.",
+        disabled: false,
       });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("daemon unreachable"));
 
-      // Second manual press -> succeeds and restores normal Reconnect label
-      reconnectButton.input.button.behavior.onPress();
-      await vi.waitFor(() => {
-        expect(reconnectButton.update).toHaveBeenLastCalledWith({
-          label: "Reconnect",
-          title: "Reconnect Mux chat",
-          disabled: false,
-        });
-      });
-      cleanup();
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it("treats resolved { reconnected: [], skipped: [agentId] } from manual Reconnect as a failure notice", async () => {
-    let observer!: { snapshot(input: any): void; update(input: any): void };
-    const subscribe = vi.fn((value: typeof observer) => { observer = value; });
-    const list = vi.fn(async () => ({ subscription: { subscribe } }));
-    const rpc = vi.fn()
-      .mockResolvedValueOnce({ reconnected: [], skipped: [] }) // initial error auto-reconnect
-      .mockResolvedValueOnce({ reconnected: [], skipped: ["a"] }); // manual reconnect skipped (backend/pane unavailable)
-    const buttons: { remove: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; input: any }[] = [];
-    const addComposerPill = vi.fn((input: any) => {
-      const remove = vi.fn();
-      const update = vi.fn();
-      buttons.push({ input, remove, update });
-      return { update, remove };
-    });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const cleanup = registerMuxHome({ paseo: { agents: { list } }, rpc, addComposerPill, openScreen: vi.fn() } as never);
-      await vi.waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
-
-      observer.update({ type: "agent_update", payload: { kind: "upsert", agent: agent("a", { status: "error" }) } });
-      const reconnectButton = buttons.find((b) => b.input.id === "mux-reconnect")!;
-      expect(reconnectButton).toBeDefined();
-
-      reconnectButton.input.button.behavior.onPress();
-      expect(reconnectButton.update).toHaveBeenNthCalledWith(1, {
-        label: "Reconnecting…",
-        title: "Reconnecting Mux chat…",
-        disabled: true,
-      });
-      await vi.waitFor(() => {
-        expect(reconnectButton.update).toHaveBeenNthCalledWith(2, {
-          label: "Reconnect failed",
-          title: "Reconnect failed: backend or pane is unavailable. Tap to retry.",
-          disabled: false,
-        });
+      // 2nd manual press -> resolved `{ reconnected: [], skipped: ["a"] }` treated as failure notice.
+      (failedPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const skippedPill = renderInstance(root) as ElementNode;
+      expect(skippedPill.props).toMatchObject({
+        label: "Reconnect failed",
+        title: "Reconnect failed: backend or pane is unavailable. Tap to retry.",
+        disabled: false,
       });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("backend or pane is unavailable"));
-      cleanup();
+
+      // 3rd manual press -> succeeds and restores normal Reconnect label.
+      (skippedPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const restoredPill = renderInstance(root) as ElementNode;
+      expect(restoredPill.props).toMatchObject({
+        label: "Reconnect",
+        title: "Reconnect Mux chat",
+        disabled: false,
+      });
+
+      // Recovery back to idle hides the pill.
+      mockAgentSnapshots.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "idle" });
+      mockFullAgents.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "idle", lastError: null });
+      expect(renderInstance(root)).toBeNull();
+
+      // Paseo 0.19+ Provider connection closed sets status="closed" + lastError (fetched via ref.refresh) -> shows pill & auto-reconnects.
+      mockReconnectRpc.mockResolvedValueOnce({ reconnected: [], skipped: [] });
+      mockAgentSnapshots.set("a", { id: "a", provider: "mux-pi", workspaceId: "ws-1", status: "closed" });
+      mockFullAgents.set("a", {
+        id: "a",
+        provider: "mux-pi",
+        workspaceId: "ws-1",
+        status: "closed",
+        lastError: "Provider connection closed",
+      });
+      // Before refresh resolves, lastError is unknown -> null.
+      expect(renderInstance(root)).toBeNull();
+      await flushMicrotasks();
+      // After refresh resolves with lastError -> Reconnect pill appears and auto-reconnects.
+      const closedPill = renderInstance(root) as ElementNode;
+      expect(closedPill).not.toBeNull();
+      expect(closedPill.props).toMatchObject({ label: "Reconnect" });
+      expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "a" });
     } finally {
       warn.mockRestore();
     }
   });
-});
 
-/** A live agent-list subscription whose observer the test drives. */
-function liveSubscription() {
-  let observer: { snapshot(input: any): void; update(input: any): void; error?(error: unknown): void } | undefined;
-  const subscribe = vi.fn((value: NonNullable<typeof observer>) => { observer = value; });
-  const release = vi.fn(async () => {});
-  return {
-    subscription: { subscribe, release },
-    subscribe,
-    release,
-    snapshot: (agents: object[], pageInfo = { hasMore: false, nextCursor: null as string | null }) =>
-      observer!.snapshot({ entries: agents.map((value) => ({ agent: value })), pageInfo }),
-    error: () => observer!.error?.(new Error("resync failed")),
-  };
-}
-
-function observedHome(list: (options: any) => Promise<unknown>) {
-  const buttons: { remove: ReturnType<typeof vi.fn>; input: any }[] = [];
-  const addComposerPill = vi.fn((input: any) => {
-    const remove = vi.fn();
-    buttons.push({ input, remove });
-    return { update: vi.fn(), remove };
-  });
-  const cleanup = registerMuxHome({ paseo: { agents: { list } }, addComposerPill, openScreen: vi.fn() } as never);
-  return { buttons, addComposerPill, cleanup };
-}
-
-const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
-
-describe("Observing chats for the home buttons", () => {
-  let warn: MockInstance<typeof console.warn>;
-  let info: MockInstance<typeof console.info>;
-  beforeEach(() => {
-    vi.useFakeTimers();
-    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    info = vi.spyOn(console, "info").mockImplementation(() => {});
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-    warn.mockRestore();
-    info.mockRestore();
-  });
-
-  /** Advances fake time to the next agents.list call and returns how long that took. */
-  const nextCallDelay = async (list: { mock: { calls: unknown[] } }) => {
-    const calls = list.mock.calls.length;
-    let waited = 0;
-    while (list.mock.calls.length === calls) {
-      await vi.advanceTimersByTimeAsync(500);
-      waited += 500;
-    }
-    return waited;
-  };
-
-  it("retries the first agents.list after a failure, with backoff, and then shows the pills", async () => {
-    const live = liveSubscription();
-    const list = vi.fn()
-      .mockRejectedValueOnce(new Error("daemon unreachable"))
-      .mockResolvedValue({ subscription: live.subscription });
-    const h = observedHome(list);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(list).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledExactlyOnceWith("[mux] Could not observe chats for home buttons; retrying");
-
-    await vi.advanceTimersByTimeAsync(999);
-    expect(list).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(list).toHaveBeenCalledTimes(2);
-    expect(list.mock.calls[1][0]).toMatchObject({ page: { limit: 200 }, subscribe: {} });
-    expect(live.subscribe).toHaveBeenCalledOnce();
-
-    live.snapshot([agent("a")]);
-    expect(h.buttons.map((b) => [b.input.id, b.input.agentId])).toEqual([["mux-home", "a"]]);
-    expect(info).toHaveBeenCalledExactlyOnceWith("[mux] Observing chats for home buttons again");
-    h.cleanup();
-  });
-
-  it("keeps retrying at the 30s cap until dispose, warning once", async () => {
-    const list = vi.fn(async () => { throw new Error("daemon unreachable"); });
-    const h = observedHome(list);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(list).toHaveBeenCalledTimes(1);
-    const delays: number[] = [];
-    for (let i = 0; i < 9; i++) delays.push(await nextCallDelay(list));
-    expect(delays).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, OBSERVE_RETRY_MAX_MS, OBSERVE_RETRY_MAX_MS, OBSERVE_RETRY_MAX_MS, OBSERVE_RETRY_MAX_MS]);
-    expect(list).toHaveBeenCalledTimes(10);
-
-    // An hour later it is still trying, once per cap, and has warned only for the first failure.
-    await vi.advanceTimersByTimeAsync(60 * 60_000);
-    expect(list).toHaveBeenCalledTimes(10 + (60 * 60_000) / OBSERVE_RETRY_MAX_MS);
-    expect(warn).toHaveBeenCalledExactlyOnceWith("[mux] Could not observe chats for home buttons; retrying");
-    expect(info).not.toHaveBeenCalled();
-
-    // Dispose while waiting at the cap: the pending retry is cancelled and nothing else runs.
-    const calls = list.mock.calls.length;
-    expect(vi.getTimerCount()).toBe(1);
-    h.cleanup();
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(list).toHaveBeenCalledTimes(calls);
-  });
-
-  it("does not retry after dispose, whether the attempt is in flight or a retry is scheduled", async () => {
-    // Disposed while the first attempt is still in flight.
-    let rejectFirst!: (error: Error) => void;
-    const inFlight = vi.fn(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
-    const first = observedHome(inFlight);
-    first.cleanup();
-    rejectFirst(new Error("aborted"));
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(inFlight).toHaveBeenCalledOnce();
-    expect(vi.getTimerCount()).toBe(0);
-
-    // Disposed while a retry is waiting for its delay.
-    const failing = vi.fn(async () => { throw new Error("daemon unreachable"); });
-    const second = observedHome(failing);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(vi.getTimerCount()).toBe(1);
-    second.cleanup();
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(failing).toHaveBeenCalledOnce();
-  });
-
-  it("never runs two observations at once and re-observes once when the live subscription fails", async () => {
-    const live = liveSubscription();
-    const next = liveSubscription();
-    let resolveFirst!: (value: unknown) => void;
-    const list = vi.fn()
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
-      .mockResolvedValueOnce({ subscription: next.subscription });
-    const h = observedHome(list);
-    // A slow first attempt is never stacked with another one.
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(list).toHaveBeenCalledOnce();
-
-    resolveFirst({ subscription: live.subscription });
-    await vi.advanceTimersByTimeAsync(0);
-    live.snapshot([agent("a")]);
-    expect(h.addComposerPill).toHaveBeenCalledOnce();
-    // While the subscription is live, nothing else is started.
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(list).toHaveBeenCalledOnce();
-
-    // A failed resync kills the subscription: release it and observe again, once, however often it reports.
-    live.error();
-    live.error();
-    expect(live.release).toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(list).toHaveBeenCalledTimes(2);
-    expect(next.subscribe).toHaveBeenCalledOnce();
-
-    // The fresh snapshot keeps the existing pill instead of duplicating it.
-    next.snapshot([agent("a")]);
-    expect(h.addComposerPill).toHaveBeenCalledOnce();
-    expect(h.buttons[0].remove).not.toHaveBeenCalled();
-    h.cleanup();
-  });
-});
-
-describe("The reconnect re-fetch of older chats", () => {
-  type Page = { entries: { agent: object }[]; pageInfo: { hasMore: boolean; nextCursor: string | null } };
-  type ListOptions = { subscribe?: object; page: { cursor?: string } };
-
-  it("pages the whole directory once, then pages a reconnect snapshot only until held pills are accounted for", async () => {
-    const live = liveSubscription();
-    const pages: Record<string, Page> = {
-      p2: { entries: [{ agent: agent("older") }, { agent: agent("x", { provider: "codex" }) }], pageInfo: { hasMore: true, nextCursor: "p3" } },
-      p3: { entries: [{ agent: agent("y", { provider: "codex" }) }], pageInfo: { hasMore: false, nextCursor: null } },
-    };
-    const list = vi.fn(async (options: ListOptions) =>
-      options.subscribe ? { subscription: live.subscription } : pages[options.page.cursor!]!);
-    const cursors = () => list.mock.calls.map(([options]) => options.page.cursor).filter(Boolean);
-    const h = observedHome(list);
-    await vi.waitFor(() => expect(live.subscribe).toHaveBeenCalledOnce());
-    const more = { hasMore: true, nextCursor: "p2" };
-
-    // First snapshot: the whole directory is paged so older chats get their pills.
-    live.snapshot([agent("a")], more);
-    await vi.waitFor(() => expect(cursors()).toEqual(["p2", "p3"]));
-    expect(h.buttons.map((b) => b.input.agentId)).toEqual(["a", "older"]);
-
-    // Reconnect, every held pill on the first page: no older page is fetched.
-    live.snapshot([agent("a"), agent("older")], more);
-    await flush();
-    expect(cursors()).toEqual(["p2", "p3"]);
-
-    // Reconnect, a held pill only on page 2: paging stops there instead of reading page 3.
-    live.snapshot([agent("a")], more);
-    await vi.waitFor(() => expect(cursors()).toEqual(["p2", "p3", "p2"]));
-    await flush();
-    expect(cursors()).toEqual(["p2", "p3", "p2"]);
-    expect(h.buttons[1].remove).not.toHaveBeenCalled();
-
-    // Reconnect, a held chat gone from the server: the scan runs to the end and prunes its pill.
-    pages.p2 = { entries: [{ agent: agent("x", { provider: "codex" }) }], pageInfo: { hasMore: true, nextCursor: "p3" } };
-    live.snapshot([agent("a")], more);
-    await vi.waitFor(() => expect(h.buttons[1].remove).toHaveBeenCalledOnce());
-    expect(cursors()).toEqual(["p2", "p3", "p2", "p2", "p3"]);
-    expect(h.buttons[0].remove).not.toHaveBeenCalled();
-    expect(h.addComposerPill).toHaveBeenCalledTimes(2);
-    h.cleanup();
-  });
-
-  it("pages the whole directory again when the first scan was superseded before it finished", async () => {
-    const live = liveSubscription();
-    let releasePage!: () => void;
-    const list = vi.fn(async (options: ListOptions): Promise<unknown> => {
-      if (options.subscribe) return { subscription: live.subscription };
-      if (list.mock.calls.length === 2) await new Promise<void>((resolve) => { releasePage = resolve; });
-      return { entries: [{ agent: agent("older") }], pageInfo: { hasMore: false, nextCursor: null } } satisfies Page;
-    });
-    const h = observedHome(list);
-    await vi.waitFor(() => expect(live.subscribe).toHaveBeenCalledOnce());
-    live.snapshot([agent("a")], { hasMore: true, nextCursor: "p2" });
-    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
-    // The reconnect snapshot lands before the first scan finished: it still pages for older chats.
-    live.snapshot([agent("a")], { hasMore: true, nextCursor: "p2" });
-    releasePage();
-    await vi.waitFor(() => expect(h.buttons.map((b) => b.input.agentId)).toEqual(["a", "older"]));
-    expect(list).toHaveBeenCalledTimes(3);
-    h.cleanup();
+  it("falls back to paseo.agents.ref(agentId).reload() when reconnect RPC is unavailable", async () => {
+    const { MuxReconnectPill } = await loadHomeModule();
+    mockRpcSupported = false;
+    mockAgentSnapshots.set("a", { id: "a", provider: "mux-claude", workspaceId: "ws-1", status: "error" });
+    mockFullAgents.set("a", { id: "a", provider: "mux-claude", workspaceId: "ws-1", status: "error", lastError: null });
+    const root = createInstance(MuxReconnectPill, makePillProps({ agentId: "a" }));
+    const pill = renderInstance(root) as ElementNode;
+    expect(pill).not.toBeNull();
+    expect(mockAgentReload).toHaveBeenCalledExactlyOnceWith("a");
+    (pill.props!.onPress as () => void)();
+    expect(mockAgentReload).toHaveBeenCalledTimes(2);
   });
 });

@@ -12,7 +12,11 @@ vi.mock("../client/chat-viewer", () => ({ MuxChatViewer: () => null }));
 vi.mock("../client/pending-steers-pill", () => ({ MuxPendingSteersPill: () => null }));
 vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
 vi.mock("../client/activity-group-row", () => ({ ActivityGroupRow: () => null }));
-vi.mock("../client/home", () => ({ registerMuxHome: () => () => {} }));
+vi.mock("../client/home", () => ({
+  MuxHomePill: () => null,
+  MuxModelPill: () => null,
+  MuxReconnectPill: () => null,
+}));
 
 // Paseo's client loader (packages/app/src/plugins/evaluate.ts) rejects any id or renderer kind outside this pattern,
 // and a rejection fails the whole plugin ("Invalid timeline renderer kind: mux.decision").
@@ -46,6 +50,9 @@ describe("client contributions", () => {
     expect(ids.length).toBeGreaterThan(0);
     expect(ids.filter((id) => !PASEO_ID.test(id))).toEqual([]);
     expect(pillItems).toEqual([
+      { id: "mux-home", title: "Mux", Component: expect.any(Function) },
+      { id: "mux-model", title: "Model", Component: expect.any(Function) },
+      { id: "mux-reconnect", title: "Reconnect", Component: expect.any(Function) },
       { id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) },
       { id: "mux-pending-steers", title: "Queued", Component: expect.any(Function) },
     ]);
