@@ -249,13 +249,18 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
 /** Per-block bookkeeping: custom names, revisions, status sequence counters and pending launches. */
 export class RexBlockRegistry {
   readonly customNames = new Map<string, string | null>();
+  /**
+   * The raw Rex `block.label` observed when `customNames` was set locally, so a subsequent external rename in Rex
+   * (where `block.label` changes to a different value) takes precedence instead of being shadowed indefinitely.
+   */
+  readonly customNameBaseLabel = new Map<string, string>();
   readonly revisionByBlock = new Map<string, number>();
   readonly blockStates = new RexBlockStateTracker();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
 
   /** Every per-block store; all are keyed by Rex pane id. */
   private stores(): ReadonlyArray<{ keys(): Iterable<string>; delete(key: string): boolean; clear(): void }> {
-    return [this.customNames, this.revisionByBlock, this.blockStates, this.pendingLaunches];
+    return [this.customNames, this.customNameBaseLabel, this.revisionByBlock, this.blockStates, this.pendingLaunches];
   }
 
   private dropKeys(shouldDrop: (key: string) => boolean): void {

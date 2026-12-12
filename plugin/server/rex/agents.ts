@@ -27,11 +27,29 @@ import {
   toRexTabId,
   toRexWorkspaceId,
 } from "./ids.js";
-import { CAPTURE_MAX_BUFFER_BYTES, DEFAULT_CAPTURE_MAX_LINES } from "./transport.js";
-import { asRecord, asString, mapRexKeyName, parseJsonSafe } from "./parse.js";
+import {
+  CAPTURE_MAX_BUFFER_BYTES,
+  DEFAULT_CAPTURE_MAX_LINES,
+  DEFAULT_VISIBLE_MAX_LINES,
+  REX_BLOB_READ_MAX_CHUNKS,
+  REX_CAPTURE_TAIL_WINDOW_BYTES,
+  REX_FORMAT_MAX_BYTES,
+  REX_VISIBLE_TAIL_WINDOW_BYTES,
+} from "./transport.js";
+import {
+  asRecord,
+  asString,
+  mapRexKeyName,
+  parseJsonSafe,
+  parseRexBlobReadPayload,
+  parseRexFormatPayload,
+  rexPaneWriteBlockReason,
+  sliceTailLines,
+  type RawRexBlock,
+} from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-import type { RexInspector } from "./session-resolve.js";
+import { isRexBlockNotFoundError, type RexInspector } from "./session-resolve.js";
 
 /** Workspace/tab/pane writes and agent interaction of `RexClient`. */
 export class RexAgents {
@@ -196,6 +214,7 @@ export class RexAgents {
     });
     const closedPaneId = toRexPaneId(block.id, block.host);
     this.blocks.customNames.delete(closedPaneId);
+    this.blocks.customNameBaseLabel.delete(closedPaneId);
     this.blocks.revisionByBlock.delete(closedPaneId);
     this.blocks.pendingLaunches.delete(closedPaneId);
     this.snapshots.invalidateHostCache(block.host, { structural: true });
@@ -205,24 +224,147 @@ export class RexAgents {
     return { type: "ok" };
   }
 
+  /**
+   * Read terminal content via `com.superlogical.terminal.format` with bounded `max_bytes`, following
+   * `blob_read` over only the trailing window when a huge scrollback buffer overflows one reply.
+   * Returns `null` when the server/mock does not support `block call format` so the caller can fall back to `rex capture`.
+   */
+  private async captureViaFormat(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    params: { format: "text" | "vt"; unwrap: boolean; isVisible: boolean },
+    options: RequestOptions,
+  ): Promise<string | null> {
+    const formatArgs: Record<string, unknown> = {
+      format: params.format,
+      trim: true,
+      max_bytes: REX_FORMAT_MAX_BYTES,
+    };
+    if (params.unwrap) formatArgs.unwrap = true;
+
+    let stdout: string;
+    try {
+      ({ stdout } = await this.transport.runServerFor(
+        block.host,
+        ["block", "call", "-s", block.sessionId, "-b", block.id, "format", JSON.stringify(formatArgs)],
+        { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
+      ));
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "aborted") throw error;
+      return null;
+    }
+
+    const reply = parseRexFormatPayload(parseJsonSafe(stdout));
+    if (!reply) return null;
+    // Per schema: `id` is set only when more output remains (`eof` may be absent on older servers).
+    if (reply.id === null || reply.eof === true) {
+      return reply.content;
+    }
+
+    const tailWindowBytes = params.isVisible ? REX_VISIBLE_TAIL_WINDOW_BYTES : REX_CAPTURE_TAIL_WINDOW_BYTES;
+    const initialBytes = Buffer.byteLength(reply.content, "utf8");
+    let chunks: string[] = [];
+    let offset = initialBytes;
+    let skippedPrefix = false;
+
+    if (reply.total !== null && reply.total > tailWindowBytes) {
+      const tailStart = Math.max(initialBytes, reply.total - tailWindowBytes);
+      if (tailStart > initialBytes) {
+        offset = tailStart;
+        skippedPrefix = true;
+      } else {
+        chunks = [reply.content];
+      }
+    } else {
+      chunks = [reply.content];
+    }
+
+    for (let iter = 0; iter < REX_BLOB_READ_MAX_CHUNKS; iter++) {
+      let blobStdout: string;
+      try {
+        ({ stdout: blobStdout } = await this.transport.runServerFor(
+          block.host,
+          [
+            "block",
+            "call",
+            "-s",
+            block.sessionId,
+            "-b",
+            block.id,
+            "blob_read",
+            JSON.stringify({ id: reply.id, offset, max_bytes: REX_FORMAT_MAX_BYTES }),
+          ],
+          { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
+        ));
+      } catch (error) {
+        if (error instanceof BackendError && error.code === "aborted") throw error;
+        break;
+      }
+
+      const chunk = parseRexBlobReadPayload(parseJsonSafe(blobStdout));
+      if (!chunk) break;
+      const chunkBytes = Buffer.byteLength(chunk.data, "utf8");
+      if (!skippedPrefix && chunk.total > tailWindowBytes && offset + chunkBytes < chunk.total - tailWindowBytes) {
+        // Older server omitted `total` in `format`: now that `blob_read` reported it, jump straight to the tail.
+        offset = Math.max(offset + chunkBytes, chunk.total - tailWindowBytes);
+        chunks = [];
+        skippedPrefix = true;
+        continue;
+      }
+      if (chunkBytes > 0) {
+        chunks.push(chunk.data);
+        offset += chunkBytes;
+      }
+      if (chunk.eof || offset >= chunk.total || chunkBytes === 0) {
+        break;
+      }
+    }
+
+    let combined = chunks.length > 0 ? chunks.join("") : reply.content;
+    if (skippedPrefix && chunks.length > 0) {
+      // Drop the potentially truncated first line (mid-UTF-8 or mid-ANSI escape sequence) after seeking into the tail.
+      const firstNl = combined.indexOf("\n");
+      if (firstNl !== -1) {
+        combined = combined.slice(firstNl + 1);
+      }
+    }
+    return combined;
+  }
+
   async readPane(
     paneId: string,
     params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
     options: RequestOptions = {},
   ): Promise<PaneReadResult> {
     const block = await this.inspector.resolveBlockTarget(paneId, options);
-    const format = params.stripAnsi === false ? "vt" : "text";
-    const { stdout } = await this.transport.runServerFor(
-      block.host,
-      ["capture", "-s", block.sessionId, "-b", block.id, `--format=${format}`, "--trim"],
-      { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
-    );
-    const cleaned = params.stripAnsi === false ? stdout : stripAnsi(stdout);
-    const requestedLines = params.lines && params.lines > 0
-      ? Math.min(params.lines, DEFAULT_CAPTURE_MAX_LINES)
-      : DEFAULT_CAPTURE_MAX_LINES;
-    const allLines = cleaned.split("\n");
-    const sliced = allLines.length > requestedLines ? allLines.slice(-requestedLines).join("\n") : cleaned;
+    const format: "text" | "vt" = params.stripAnsi === false ? "vt" : "text";
+    const isVisible = params.source === "visible";
+    const unwrap = params.source === "recent-unwrapped";
+
+    const [formatted, size] = await Promise.all([
+      this.captureViaFormat(block, { format, unwrap, isVisible }, options),
+      isVisible ? this.inspector.inspectBlockSize(block, options) : Promise.resolve(null),
+    ]);
+
+    let rawText = formatted;
+    if (rawText === null) {
+      const captureArgs = ["capture", "-s", block.sessionId, "-b", block.id, `--format=${format}`, "--trim"];
+      if (unwrap) captureArgs.push("--unwrap");
+      const { stdout } = await this.transport.runServerFor(block.host, captureArgs, {
+        signal: options.signal,
+        maxBuffer: CAPTURE_MAX_BUFFER_BYTES,
+      });
+      rawText = stdout;
+    }
+
+    const cleaned = params.stripAnsi === false ? rawText : stripAnsi(rawText);
+    const maxLines = isVisible
+      ? params.lines && params.lines > 0
+        ? Math.min(params.lines, size?.rows ?? DEFAULT_VISIBLE_MAX_LINES, DEFAULT_CAPTURE_MAX_LINES)
+        : Math.min(size?.rows ?? DEFAULT_VISIBLE_MAX_LINES, DEFAULT_CAPTURE_MAX_LINES)
+      : params.lines && params.lines > 0
+        ? Math.min(params.lines, DEFAULT_CAPTURE_MAX_LINES)
+        : DEFAULT_CAPTURE_MAX_LINES;
+    const sliced = sliceTailLines(cleaned, maxLines);
     return {
       type: "pane_read",
       read: {
@@ -268,6 +410,26 @@ export class RexAgents {
         );
       }
       const block = await this.inspector.resolveBlockTarget(paneId, options);
+      const nsPaneId = toRexPaneId(block.id, block.host);
+      const { inputMode, modes } = await this.inspector.inspectWriteState(block, options);
+      const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
+      if (blockReason) {
+        throw new BackendError("agent_not_ready", blockReason);
+      }
+      if (modes?.bracketedPaste === false) {
+        if (/[\r\n]/.test(safeText)) {
+          throw new BackendError(
+            "agent_not_ready",
+            `Rex pane ${nsPaneId} does not have bracketed paste enabled; multi-line paste was not sent`,
+          );
+        }
+        await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
+          stdin: safeText,
+          signal: options.signal,
+        });
+        this.snapshots.invalidateHostCache(block.host);
+        return { type: "ok" };
+      }
       // `block.event` with `type: "paste"` delivers a genuine bracketed paste (without Enter) when the TUI enables mode 2004.
       const eventJson = JSON.stringify({
         block_id: block.id,
@@ -284,6 +446,11 @@ export class RexAgents {
       );
     }
     const block = await this.inspector.resolveBlockTarget(paneId, options);
+    const inputMode = await this.inspector.inspectInputMode(block, options);
+    const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id, block.host), inputMode);
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
     // `rex send` sends exact UTF-8 text from stdin without adding a newline.
     await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
       stdin: text,
@@ -338,10 +505,37 @@ export class RexAgents {
 
   async renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
     const { agent } = await this.agentGet(target, options);
-    const parsed = parseRexPaneTarget(agent.pane_id);
     const trimmed = name?.trim() || null;
+    if (trimmed !== null) {
+      if (/[\x00-\x1f\x7f]/.test(trimmed) || DISALLOWED_CONTROL_CHAR_RE.test(trimmed)) {
+        throw new BackendError("invalid_params", "Rex block label must not contain control characters");
+      }
+      if (trimmed.length > 128) {
+        throw new BackendError("invalid_params", "Rex block label must be at most 128 characters");
+      }
+    }
+    const block = await this.inspector.resolveBlockTarget(agent.pane_id, options);
+    const payload = JSON.stringify({
+      session_id: block.sessionId,
+      block_id: block.id,
+      label: trimmed ?? "",
+    });
+    try {
+      await this.transport.runServerFor(
+        block.host,
+        ["api", "call", "-s", block.sessionId, "session.set_block_label", payload],
+        { signal: options.signal },
+      );
+    } catch (error) {
+      if (error instanceof BackendError) throw error;
+      if (isRexBlockNotFoundError(error)) {
+        throw new BackendError("agent_not_found", `Rex agent not found: ${target}`);
+      }
+      throw error;
+    }
     this.blocks.customNames.set(agent.pane_id, trimmed);
-    this.snapshots.invalidateHostCache(parsed?.host ?? null);
+    this.blocks.customNameBaseLabel.set(agent.pane_id, block.label);
+    this.snapshots.invalidateHostCache(block.host);
     return { type: "agent_info", agent: { ...agent, name: trimmed, revision: this.blocks.nextRevision(agent.pane_id) } };
   }
 
@@ -370,15 +564,41 @@ export class RexAgents {
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
       const block = await this.inspector.resolveBlockTarget(params.paneId, options);
-      const { pane, proc } = await this.inspector.inspectBlock(block, options);
+      const [{ pane, proc }, writeState] = await Promise.all([
+        this.inspector.inspectBlock(block, options),
+        this.inspector.inspectWriteState(block, options),
+      ]);
+      const paneId = toRexPaneId(block.id, block.host);
       if (pane.agent !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
-      const paneId = toRexPaneId(block.id, block.host);
+      const blockReason = rexPaneWriteBlockReason(paneId, writeState.inputMode);
+      if (blockReason) {
+        throw new BackendError("agent_not_ready", blockReason);
+      }
+      if (writeState.modes?.screen === "alternate") {
+        throw new BackendError(
+          "agent_pane_busy",
+          `Rex block ${params.paneId} is in alternate screen mode and not at an idle shell prompt`,
+        );
+      }
       const wsId = toRexWorkspaceId(block.sessionId, block.host);
       const tabId = toRexTabId(block.windowId, block.host);
       const agentName = params.name?.trim() || `${params.kind}-${block.id}`;
       this.blocks.customNames.set(paneId, agentName);
+      this.blocks.customNameBaseLabel.set(paneId, block.label);
+      if (agentName.length <= 128 && !/[\x00-\x1f\x7f]/.test(agentName) && !DISALLOWED_CONTROL_CHAR_RE.test(agentName)) {
+        const labelPayload = JSON.stringify({
+          session_id: block.sessionId,
+          block_id: block.id,
+          label: agentName,
+        });
+        await this.transport
+          .runServerFor(block.host, ["api", "call", "-s", block.sessionId, "session.set_block_label", labelPayload], {
+            signal: options.signal,
+          })
+          .catch(() => undefined);
+      }
       const commandLine = argv.map(posixQuote).join(" ");
       await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
         stdin: commandLine,
@@ -515,10 +735,14 @@ export class RexAgents {
     if (agent.agent_status === "working" && !allowWorking) {
       throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
     }
-    // Always re-verify the live foreground process and status right before writing (bypassing snapshot cache)
-    // so a stale snapshot, forged/stale OSC 7501 status, exited agent, or PID change never types into a shell.
+    // Always re-verify the live foreground process, status, input_mode, and terminal modes right before writing
+    // (bypassing snapshot cache) so a stale snapshot, forged/stale OSC 7501 status, exited agent, PID change,
+    // or hidden password prompt never receives prompt text.
     const block = await this.inspector.resolveBlockTarget(agent.pane_id, options, true);
-    const live = await this.inspector.inspectLiveForeground(block, options);
+    const [live, writeState] = await Promise.all([
+      this.inspector.inspectLiveForeground(block, options),
+      this.inspector.inspectWriteState(block, options),
+    ]);
     if (isPlainShellForeground(live.proc) || !live.agentKind || live.agentKind !== agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
@@ -531,11 +755,30 @@ export class RexAgents {
     if (live.status === "working" && !allowWorking) {
       throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
     }
-    const eventJson = JSON.stringify({
-      block_id: block.id,
-      event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
-    });
-    await this.transport.callBlockEvent(block, eventJson, options.signal);
+    const nsPaneId = toRexPaneId(block.id, block.host);
+    const blockReason = rexPaneWriteBlockReason(nsPaneId, writeState.inputMode);
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
+    const safeText = sanitizeBracketedText(params.text);
+    if (writeState.modes?.bracketedPaste === false) {
+      if (/[\r\n]/.test(params.text)) {
+        throw new BackendError(
+          "agent_not_ready",
+          `Rex pane ${nsPaneId} does not have bracketed paste enabled; multi-line prompt was not sent`,
+        );
+      }
+      await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
+        stdin: params.text,
+        signal: options.signal,
+      });
+    } else {
+      const eventJson = JSON.stringify({
+        block_id: block.id,
+        event: { type: "paste", payload: { text: safeText } },
+      });
+      await this.transport.callBlockEvent(block, eventJson, options.signal);
+    }
     await sleep(this.config.promptEnterDelayMs, options.signal);
     await this.transport.runServerFor(block.host, ["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,

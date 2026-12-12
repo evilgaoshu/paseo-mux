@@ -76,7 +76,14 @@ import {
   type RexSpawnFn,
 } from "./observer.js";
 import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
-import { asNumber, asRecord, asString, parseJsonSafe, parseRexVersionJson } from "./parse.js";
+import {
+  asNumber,
+  asRecord,
+  asString,
+  parseJsonSafe,
+  parseRexVersionJson,
+  rexPaneWriteBlockReason,
+} from "./parse.js";
 import {
   RexBlockRegistry,
   RexTransport,
@@ -89,6 +96,11 @@ import { RexInspector } from "./session-resolve.js";
 import { RexAgents } from "./agents.js";
 export {
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
+  REX_BLOB_READ_MAX_CHUNKS,
+  REX_CAPTURE_TAIL_WINDOW_BYTES,
+  REX_FORMAT_MAX_BYTES,
+  REX_VISIBLE_TAIL_WINDOW_BYTES,
+  DEFAULT_VISIBLE_MAX_LINES,
   isRexServerUnreachable,
   defaultRexCandidatePaths,
   resolveRexBin,
@@ -99,8 +111,22 @@ export {
   parseRexVersionJson,
   parseRexHostsJson,
   parseRexFileUrl,
+  parseRexFormatPayload,
+  parseRexBlobReadPayload,
+  parseRexSizePayload,
+  parseRexModesPayload,
+  parseRexInputModePayload,
+  isRexPasswordInputMode,
+  rexPaneWriteBlockReason,
+  rexBlockLabelName,
+  sliceTailLines,
   mapRexProgramStatus,
   mapRexKeyName,
+  type RexFormatPayload,
+  type RexBlobReadPayload,
+  type RexTerminalSize,
+  type RexTerminalModes,
+  type RexInputMode,
 } from "./parse.js";
 export type { RexClientOptions } from "./core.js";
 
@@ -203,7 +229,7 @@ export class RexClient implements PaneBackend {
       guardedWrite: "best-effort",
       // Rex blocks are GUI-managed and have no interactive CLI attach command (`rpc-attach.ts` returns null).
       terminalAttach: false,
-      // `rex capture --format=vt` preserves ANSI/VT attributes when `stripAnsi` is false.
+      // `com.superlogical.terminal.format` (`vt`, fallback `rex capture --format=vt`) preserves ANSI/VT attributes.
       ansiScreenRead: true,
     };
   }
@@ -524,13 +550,51 @@ export class RexClient implements PaneBackend {
     keys: readonly string[],
     options: GuardedSendKeysOptions = {},
   ): Promise<GuardedSendKeysResult> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "guardedSendKeys aborted before verification");
+    }
+    const target = parseRexPaneTarget(paneId);
+    if (!target) {
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: `Invalid Rex pane_id: ${paneId}`,
+      };
+    }
+    const reqOptions: RequestOptions = options.signal ? { signal: options.signal } : {};
+    try {
+      const block = await this.inspector.resolveBlockTarget(paneId, reqOptions);
+      const inputMode = await this.inspector.inspectInputMode(block, reqOptions);
+      const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id, block.host), inputMode);
+      if (blockReason) {
+        return {
+          type: "rejected",
+          mode: "best-effort",
+          code: "unavailable",
+          message: blockReason,
+        };
+      }
+    } catch (error) {
+      if (
+        (error instanceof BackendError && error.code === "aborted") ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
+        throw error;
+      }
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: `Could not verify Rex block state before sending keys: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     const result = await runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
     if (result.type === "ok" && options.markPromptSubmitted) {
       // Same accounting as `agentPrompt` after its Enter: advance the pane's `state_change_seq` and write epoch
       // (without forging `working`) so turn accounting sees the submit and an in-flight inspection cannot undo it.
       // `paneSendKeys` already invalidated the host cache.
-      const target = parseRexPaneTarget(paneId);
-      if (target) this.blocks.blockStates.recordPromptSubmitted(toRexPaneId(target.id, target.host));
+      this.blocks.blockStates.recordPromptSubmitted(toRexPaneId(target.id, target.host));
     }
     return result;
   }

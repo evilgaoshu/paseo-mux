@@ -173,6 +173,175 @@ export function parseJsonSafe(raw: string): unknown {
   }
 }
 
+export interface RexFormatPayload {
+  content: string;
+  /** Set only when more output remains (`blob_read` id). */
+  id: number | null;
+  /** Total byte length of the full formatted output, when reported by the server. */
+  total: number | null;
+  /** True when `content` is the entire output, when reported by the server. */
+  eof: boolean | null;
+}
+
+/** Parse `com.superlogical.terminal.format` JSON output. Returns `null` when `content` is absent. */
+export function parseRexFormatPayload(raw: unknown): RexFormatPayload | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const content = asString(obj.content);
+  if (content === undefined) return null;
+  const rawId = asNumber(obj.id);
+  const id = rawId !== undefined && Number.isInteger(rawId) && rawId >= 0 ? rawId : null;
+  const rawTotal = asNumber(obj.total);
+  const total = rawTotal !== undefined && Number.isInteger(rawTotal) && rawTotal >= 0 ? rawTotal : null;
+  const eof = typeof obj.eof === "boolean" ? obj.eof : null;
+  return { content, id, total, eof };
+}
+
+export interface RexBlobReadPayload {
+  id: number;
+  data: string;
+  total: number;
+  eof: boolean;
+}
+
+/** Parse `com.superlogical.terminal.blob_read` JSON output. Returns `null` when required fields are missing. */
+export function parseRexBlobReadPayload(raw: unknown): RexBlobReadPayload | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asNumber(obj.id);
+  const data = asString(obj.data);
+  const total = asNumber(obj.total);
+  if (
+    id === undefined ||
+    !Number.isInteger(id) ||
+    id < 0 ||
+    data === undefined ||
+    total === undefined ||
+    !Number.isInteger(total) ||
+    total < 0 ||
+    typeof obj.eof !== "boolean"
+  ) {
+    return null;
+  }
+  return { id, data, total, eof: obj.eof };
+}
+
+export interface RexTerminalSize {
+  columns: number;
+  rows: number;
+}
+
+/** Parse `com.superlogical.terminal.size` JSON output. Returns `null` when `rows`/`columns` are missing or invalid. */
+export function parseRexSizePayload(raw: unknown): RexTerminalSize | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const columns = asNumber(obj.columns);
+  const rows = asNumber(obj.rows);
+  if (
+    columns === undefined ||
+    !Number.isInteger(columns) ||
+    columns <= 0 ||
+    rows === undefined ||
+    !Number.isInteger(rows) ||
+    rows <= 0
+  ) {
+    return null;
+  }
+  return { columns, rows };
+}
+
+export interface RexTerminalModes {
+  /** Active screen buffer: `'primary'` or `'alternate'` (any unknown value is normalized to `'primary'` per schema). */
+  screen: "primary" | "alternate";
+  /** DEC private mode 2004 (`bracketed_paste`), or `null` when not reported in `modes`. */
+  bracketedPaste: boolean | null;
+}
+
+/** Parse `com.superlogical.terminal.modes` JSON output. Returns `null` when the payload is absent or unrecognized. */
+export function parseRexModesPayload(raw: unknown): RexTerminalModes | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const rawScreen = asString(obj.screen);
+  if (rawScreen === undefined) return null;
+  const screen: "primary" | "alternate" = rawScreen === "alternate" ? "alternate" : "primary";
+  let bracketedPaste: boolean | null = null;
+  if (Array.isArray(obj.modes)) {
+    for (const item of obj.modes) {
+      const rec = asRecord(item);
+      if (!rec || rec.ansi === true || typeof rec.set !== "boolean") continue;
+      if (rec.name === "bracketed_paste" || rec.number === 2004) {
+        bracketedPaste = rec.set;
+        break;
+      }
+    }
+  }
+  return { screen, bracketedPaste };
+}
+
+export interface RexInputMode {
+  echo: boolean;
+  canonical: boolean | null;
+  signals: boolean | null;
+}
+
+/** Parse `com.superlogical.terminal.input_mode` JSON output. Returns `null` when `echo` is absent (e.g. Windows/older server). */
+export function parseRexInputModePayload(raw: unknown): RexInputMode | null {
+  const obj = asRecord(raw);
+  if (!obj || typeof obj.echo !== "boolean") return null;
+  return {
+    echo: obj.echo,
+    canonical: typeof obj.canonical === "boolean" ? obj.canonical : null,
+    signals: typeof obj.signals === "boolean" ? obj.signals : null,
+  };
+}
+
+/**
+ * True when Rex reports a hidden password-input prompt (`echo: false` with canonical line input enabled).
+ * Raw-mode TUIs (Claude Code, Codex, Pi, vim) disable both `canonical` and `echo` (`canonical: false, echo: false`)
+ * so they can render their own input box; refusing only when `canonical !== false` blocks `sudo`/`ssh`/`passwd`
+ * password prompts without breaking interactive TUI agents.
+ */
+export function isRexPasswordInputMode(mode: RexInputMode | null | undefined): boolean {
+  return Boolean(mode && mode.echo === false && mode.canonical !== false);
+}
+
+/** Human-readable write refusal reason when a Rex block cannot safely accept automated writes, else `null`. */
+export function rexPaneWriteBlockReason(paneId: string, inputMode: RexInputMode | null | undefined): string | null {
+  if (isRexPasswordInputMode(inputMode)) {
+    return `Rex pane ${paneId} is waiting for hidden password input (echo disabled) and cannot accept automated writes`;
+  }
+  return null;
+}
+
+/**
+ * Derive a persisted agent name from a Rex block's native label (`session.set_block_label`).
+ * Filters out Rex's built-in default labels (`""`, `"shell"`, and `"Block <hex-prefix>"` restored by an empty label).
+ */
+export function rexBlockLabelName(label: string | null | undefined, blockId?: string): string | null {
+  const trimmed = label?.trim() ?? "";
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === "shell") return null;
+  if (/^Block\s+[0-9a-f]{6,}$/i.test(trimmed)) return null;
+  if (blockId) {
+    const rawId = blockId.startsWith("block:") ? blockId.slice("block:".length) : blockId;
+    if (rawId && (trimmed === `Block ${rawId}` || trimmed === `Block ${rawId.slice(0, 8)}`)) {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
+/** Slice to the trailing `maxLines` lines while preserving whether `text` ended with a newline (avoiding off-by-one). */
+export function sliceTailLines(text: string, maxLines: number): string {
+  if (maxLines <= 0) return "";
+  const hasTrailingNewline = text.endsWith("\n");
+  const body = hasTrailingNewline ? text.slice(0, -1) : text;
+  const lines = body.split("\n");
+  if (lines.length <= maxLines) return text;
+  const sliced = lines.slice(-maxLines).join("\n");
+  return hasTrailingNewline ? `${sliced}\n` : sliced;
+}
+
 /**
  * Validate `rex version --json` output and reject Debian/Fedora's Perl `(R)?ex` binary collision.
  * Superlogical Rex emits JSON containing `rex_version`, `version`, or `api_version`.
