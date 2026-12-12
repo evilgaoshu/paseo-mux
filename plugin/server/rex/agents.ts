@@ -1,4 +1,5 @@
 import { sleep } from "../backend/async.js";
+import type { SendKeysOptions } from "../backend/pane-backend.js";
 import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type { SendTextOptions } from "../backend/pane-backend.js";
 import type {
@@ -375,8 +376,36 @@ export class RexAgents {
     };
   }
 
-  async paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const block = await this.inspector.resolveBlockTarget(paneId, options);
+  async paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
+    const guarded = Boolean(options.checkWritable || options.expectedPid !== undefined);
+    const block = await this.inspector.resolveBlockTarget(paneId, options, guarded);
+    if (guarded) {
+      const nsPaneId = toRexPaneId(block.id, block.host);
+      if (options.checkWritable && options.expectedPid !== undefined) {
+        const [inputMode, live] = await Promise.all([
+          this.inspector.inspectInputMode(block, options),
+          this.inspector.inspectLiveForeground(block, options),
+        ]);
+        const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
+        if (blockReason) {
+          throw new BackendError("agent_not_ready", blockReason);
+        }
+        if (live.proc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      } else if (options.checkWritable) {
+        const inputMode = await this.inspector.inspectInputMode(block, options);
+        const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
+        if (blockReason) {
+          throw new BackendError("agent_not_ready", blockReason);
+        }
+      } else if (options.expectedPid !== undefined) {
+        const live = await this.inspector.inspectLiveForeground(block, options);
+        if (live.proc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      }
+    }
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
     if (!mapped.length) return { type: "ok" };

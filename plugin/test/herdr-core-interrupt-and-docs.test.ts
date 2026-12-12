@@ -395,7 +395,7 @@ describe("PromptController.interrupt with nativeInterrupt capability (#193)", ()
     await s1.session.interrupt("stop-tmux");
     expect(s1.requests.filter((r) => r.method === "pane.interrupt")).toEqual([]);
     expect(s1.requests.filter((r) => r.method === "pane.send_keys")).toEqual([
-      { method: "pane.send_keys", params: { pane_id: "hc:t7", keys: ["ctrl+c"] } },
+      { method: "pane.send_keys", params: { pane_id: "hc:t7", keys: ["ctrl+c"], check_writable: true, expected_pid: 555 } },
     ]);
 
     const s2 = await setupSession({
@@ -407,7 +407,7 @@ describe("PromptController.interrupt with nativeInterrupt capability (#193)", ()
     await s2.session.interrupt("stop-fallback");
     expect(s2.requests.filter((r) => r.method === "pane.interrupt")).toHaveLength(1);
     expect(s2.requests.filter((r) => r.method === "pane.send_keys")).toEqual([
-      { method: "pane.send_keys", params: { pane_id: "hc:t7", keys: ["ctrl+c"] } },
+      { method: "pane.send_keys", params: { pane_id: "hc:t7", keys: ["ctrl+c"], check_writable: true, expected_pid: 555 } },
     ]);
   });
 

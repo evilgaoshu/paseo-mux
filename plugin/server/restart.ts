@@ -163,6 +163,23 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     throw new RestartError("The pane's foreground process changed before restart; nothing was changed.");
   }
 
+  // Verify the pane can accept automated writes (not in copy-mode, dead, or at a hidden password prompt)
+  // and still has the expected foreground PID BEFORE sending SIGTERM so nothing is killed if relaunch would fail.
+  try {
+    await deps.request("pane.send_keys", {
+      pane_id: target.paneId,
+      keys: [],
+      check_writable: true,
+      expected_pid: pid,
+    });
+  } catch (error) {
+    if (!(error instanceof BackendError && error.code === "unknown_method")) {
+      throw new RestartError(
+        `Pane ${target.paneId} is not writable before restart (${error instanceof Error ? error.message : String(error)}); nothing was changed.`,
+      );
+    }
+  }
+
   kill(pid, "SIGTERM");
   let afterExit = before;
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {
@@ -176,7 +193,12 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   // Only send C-e / C-u when the live foreground is a shell — never send C-c or write into a non-shell process.
   if (isPlainShellForeground(afterExit)) {
     try {
-      await deps.request("pane.send_keys", { pane_id: target.paneId, keys: ["ctrl+e", "ctrl+u"] });
+      await deps.request("pane.send_keys", {
+        pane_id: target.paneId,
+        keys: ["ctrl+e", "ctrl+u"],
+        check_writable: true,
+        ...(afterExit.foreground_process_group_id ? { expected_pid: afterExit.foreground_process_group_id } : {}),
+      });
     } catch (error) {
       throw new RestartError(
         `${adapter.label} stopped, but clearing the shell prompt failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`,
@@ -194,9 +216,10 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
       AgentStartedResultSchema.parse(await deps.request("agent.start", params));
       break;
     } catch (error) {
-      // A timed-out reply does not prove the start failed. Observe the process
-      // below; never send agent.start again after an uncertain outcome.
-      if (!(error instanceof BackendError) || error.code === "timeout" || error.code === "agent_not_ready") {
+      // A timed-out or transport-error reply does not prove the start failed. Observe the process
+      // below; never send agent.start again after an uncertain outcome. Definite pre-write backend
+      // rejections (including `agent_not_ready` for copy-mode / dead / password panes) fail immediately.
+      if (!(error instanceof BackendError) || error.code === "timeout") {
         startError = error;
         break;
       }

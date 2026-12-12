@@ -600,11 +600,21 @@ export function inspectTmuxPaneProcess(
   return createTmuxProcessInspector({ ...overrides, psTableCache })(seed);
 }
 
+const fallbackProcessInfos = new WeakSet<PaneProcessInfo>();
+
+/**
+ * Returns `true` when `info` was synthesized by {@link fallbackProcessInfo} after OS process inspection failed.
+ * Callers gating automated writes must treat such synthesized info as unknown rather than a verified idle shell.
+ */
+export function isFallbackProcessInfo(info: PaneProcessInfo): boolean {
+  return fallbackProcessInfos.has(info);
+}
+
 /** Conservative fallback when OS process inspection is restricted: report pane_pid + pane_current_command. */
 function fallbackProcessInfo(seed: TmuxPaneSeed): PaneProcessInfo {
   const fallbackPid = Number.isSafeInteger(seed.panePid) && seed.panePid > 0 ? seed.panePid : null;
   const cmd = seed.paneCurrentCommand.trim();
-  return {
+  const info: PaneProcessInfo = {
     pane_id: seed.paneId,
     shell_pid: fallbackPid,
     foreground_process_group_id: fallbackPid,
@@ -623,4 +633,6 @@ function fallbackProcessInfo(seed: TmuxPaneSeed): PaneProcessInfo {
           ]
         : [],
   };
+  fallbackProcessInfos.add(info);
+  return info;
 }

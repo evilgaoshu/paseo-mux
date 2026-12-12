@@ -82,7 +82,9 @@ it("status mode: Stop on an uncertain delivery while the pane is working interru
   agent.agent_status = "working";
   agent.state_change_seq = 1;
   await session.interrupt("stop-1");
-  expect(keys()).toEqual([{ method: "pane.send_keys", params: { pane_id: "pane", keys: ["ctrl+c"] } }]);
+  expect(keys()).toEqual([
+    { method: "pane.send_keys", params: { pane_id: "pane", keys: ["ctrl+c"], check_writable: true, expected_pid: 100 } },
+  ]);
   // The pane showing work is the evidence the prompt arrived: the reservation becomes the Paseo turn.
   await session.live.reconcile();
   expect(turns(events).map((t) => t.state)).toEqual(["started"]);
