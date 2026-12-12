@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import * as reactNative from "react-native";
 import { useAgent, usePaseo, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
 import { boundTerminalIdOf, remoteHostOf, type RemoteAgentSnapshot } from "../shared/remote.js";
 import { muxPaneSeenRpc } from "../shared/rpc.js";
@@ -11,6 +12,83 @@ import {
   WINDOW_IDLE_MS,
 } from "./ui/window-focus.js";
 import { markAgentViewed } from "./viewed-agents.js";
+
+interface WebSentinelElement {
+  getClientRects?(): { readonly length: number };
+}
+
+interface WebIntersectionEntry {
+  readonly isIntersecting?: boolean;
+}
+
+interface WebIntersectionObserver {
+  observe(target: WebSentinelElement): void;
+  disconnect(): void;
+}
+
+type WebIntersectionObserverCtor = new (
+  callback: (entries: readonly WebIntersectionEntry[]) => void,
+  options?: { readonly threshold?: number },
+) => WebIntersectionObserver;
+
+function getPlatformOS(): string | undefined {
+  try {
+    const platform = (reactNative as { Platform?: { OS?: string } }).Platform;
+    return typeof platform?.OS === "string" ? platform.OS : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function getViewComponent(): typeof reactNative.View | undefined {
+  try {
+    return "View" in reactNative ? reactNative.View : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function getIntersectionObserverCtor(): WebIntersectionObserverCtor | null {
+  const ctor = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+  return typeof ctor === "function" ? (ctor as WebIntersectionObserverCtor) : null;
+}
+
+function isDomElementVisible(el: WebSentinelElement | null): boolean {
+  if (!el) return false;
+  if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) {
+    return false;
+  }
+  const getComputedStyleFn = (
+    globalThis as { getComputedStyle?: (target: WebSentinelElement) => { readonly visibility?: string } | null }
+  ).getComputedStyle;
+  if (typeof getComputedStyleFn === "function") {
+    try {
+      const style = getComputedStyleFn(el);
+      if (style?.visibility === "hidden" || style?.visibility === "collapse") return false;
+    } catch {
+      // Ignore non-DOM mock objects.
+    }
+  }
+  return true;
+}
+
+const WEB_VISIBILITY_SENTINEL_STYLE = {
+  position: "absolute" as const,
+  width: 1,
+  height: 1,
+  opacity: 0,
+  pointerEvents: "none" as const,
+};
+
+function querySentinelElement(testId: string): WebSentinelElement | null {
+  const doc = (globalThis as { document?: { querySelector?(selector: string): WebSentinelElement | null } }).document;
+  if (typeof doc?.querySelector !== "function") return null;
+  try {
+    return doc.querySelector(`[data-testid="${testId}"]`);
+  } catch {
+    return null;
+  }
+}
 
 /** Renew active-viewer leases well before the server's 45 s TTL expires. */
 export const CHAT_VIEWER_RENEW_MS = 20_000;
@@ -57,6 +135,13 @@ function localTerminalIdFromSnapshot(snapshot: AgentRefSnapshot | null | undefin
 /**
  * Inner viewer mounted only for unarchived `mux-*` chats. Keeps foreground/window-focus
  * listeners, viewed-agent marks, and `mux.pane.seen` RPCs off non-Mux and archived chats.
+ *
+ * On Web/Electron, Paseo keeps inactive workspace tabs and background routes mounted (hidden via
+ * `display: none` and suspended via `react-freeze`), so React state updates and effect cleanups
+ * inside a hidden tab are frozen until the tab becomes visible again. Observing a zero-impact
+ * `position: "absolute"` sentinel with `IntersectionObserver` and acquiring/releasing the lease
+ * imperatively in the observer callback ensures hidden tabs release `viewing: false` immediately
+ * without waiting for a React re-render.
  */
 function MuxChatViewerActive({
   agentId,
@@ -71,6 +156,10 @@ function MuxChatViewerActive({
   const paseo = usePaseo();
   const viewerIdRef = useRef<string | null>(null);
   if (viewerIdRef.current === null) viewerIdRef.current = createViewerId();
+  const sentinelRef = useRef<WebSentinelElement | null>(null);
+  const sentinelTestId = `mux-chat-viewer-${viewerIdRef.current}`;
+  const canObserveWebDom =
+    getPlatformOS() === "web" && getIntersectionObserverCtor() !== null && getViewComponent() !== undefined;
   /** Numbers this viewer's messages so the daemon applies them in order (an acquire and a release can overtake). */
   const seqRef = useRef(0);
   const paseoRef = useRef(paseo);
@@ -84,14 +173,26 @@ function MuxChatViewerActive({
   useEffect(() => {
     if (hostId) setLocalHostId(hostId);
     if (!active) return;
-    // The overview masks `finishedUnseen` for viewed agents at read time, so no stale overview response
-    // (one computed before the daemon handled `mux.pane.seen`) can bring the badge back while the chat is open.
-    const releaseViewed = markAgentViewed(agentId);
-    const viewerId = viewerIdRef.current!;
 
+    const viewerId = viewerIdRef.current!;
+    let holding = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let releaseViewed: (() => void) | null = null;
+    let unsubscribeAgent: (() => void) | null = null;
     let localTerminalId: string | null = null;
     let settled = false;
-    let unsubscribeAgent: (() => void) | null = null;
+
+    const send = (viewing: boolean) => {
+      seqRef.current += 1;
+      try {
+        void Promise.resolve(markSeen({ agentId, viewing, viewerId, seq: seqRef.current })).catch(() => undefined);
+      } catch {
+        // Older daemons without `mux.pane.seen`: ignore cleanly.
+      }
+      if (viewing) {
+        publishRemote("heartbeat");
+      }
+    };
 
     const publishRemote = (kind: "heartbeat" | "update") => {
       if (!hostId) return;
@@ -118,58 +219,117 @@ function MuxChatViewerActive({
       else if (tidChanged) publishRemote("update");
     };
 
-    try {
-      const ref = (
-        paseoRef.current as {
-          agents?: {
-            ref?: (id: string) => {
-              current?: () => AgentRefSnapshot | null;
-              subscribe?: (fn: (update: { kind?: string; agent?: AgentRefSnapshot }) => void) => () => void;
-            };
-          };
-        } | null
-      )?.agents?.ref?.(agentId);
-      if (typeof ref?.current === "function") {
-        applySnapshot(ref.current(), false);
-      }
-      if (typeof ref?.subscribe === "function") {
-        unsubscribeAgent = ref.subscribe((update) => {
-          if (update?.kind === "upsert" && update.agent) {
-            applySnapshot(update.agent, true);
-          }
-        });
-      }
-    } catch {
-      // Best-effort snapshot/subscription: cross-host mapping still works via remote-open / useRemoteHosts.
-    }
+    const acquireLease = (observedEl: WebSentinelElement | null) => {
+      if (holding) return;
+      holding = true;
+      localTerminalId = null;
+      settled = false;
+      // The overview masks `finishedUnseen` for viewed agents at read time, so no stale overview response
+      // (one computed before the daemon handled `mux.pane.seen`) can bring the badge back while the chat is open.
+      releaseViewed = markAgentViewed(agentId);
 
-    const send = (viewing: boolean) => {
-      seqRef.current += 1;
       try {
-        void Promise.resolve(markSeen({ agentId, viewing, viewerId, seq: seqRef.current })).catch(() => undefined);
+        const ref = (
+          paseoRef.current as {
+            agents?: {
+              ref?: (id: string) => {
+                current?: () => AgentRefSnapshot | null;
+                subscribe?: (fn: (update: { kind?: string; agent?: AgentRefSnapshot }) => void) => () => void;
+              };
+            };
+          } | null
+        )?.agents?.ref?.(agentId);
+        if (typeof ref?.current === "function") {
+          applySnapshot(ref.current(), false);
+        }
+        if (typeof ref?.subscribe === "function") {
+          unsubscribeAgent = ref.subscribe((update) => {
+            if (update?.kind === "upsert" && update.agent) {
+              applySnapshot(update.agent, true);
+            }
+          });
+        }
       } catch {
-        // Older daemons without `mux.pane.seen`: ignore cleanly.
+        // Best-effort snapshot/subscription: cross-host mapping still works via remote-open / useRemoteHosts.
       }
-      if (viewing) {
-        publishRemote("heartbeat");
-      }
+
+      send(true);
+      timer = setInterval(() => {
+        if (observedEl && !isDomElementVisible(observedEl)) {
+          releaseLease();
+          return;
+        }
+        send(true);
+      }, CHAT_VIEWER_RENEW_MS);
     };
-    send(true);
-    const timer = setInterval(() => send(true), CHAT_VIEWER_RENEW_MS);
-    return () => {
-      clearInterval(timer);
+
+    const releaseLease = () => {
+      if (!holding) return;
+      holding = false;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
       try {
         unsubscribeAgent?.();
       } catch {
         // Ignore teardown errors from host subscriptions.
       }
-      releaseViewed();
+      unsubscribeAgent = null;
+      releaseViewed?.();
+      releaseViewed = null;
       if (hostId) releaseCrossHostView(agentId, viewerId);
       send(false);
     };
-  }, [active, agentId, markSeen, hostId]);
 
-  return null;
+    let observer: WebIntersectionObserver | null = null;
+    if (canObserveWebDom) {
+      const refEl = sentinelRef.current;
+      const el =
+        refEl && typeof refEl.getClientRects === "function" ? refEl : querySentinelElement(sentinelTestId);
+      const Observer = getIntersectionObserverCtor();
+      if (el && Observer) {
+        if (isDomElementVisible(el)) {
+          acquireLease(el);
+        }
+        observer = new Observer(
+          (entries) => {
+            const entry = entries[entries.length - 1];
+            if (!entry) return;
+            if (Boolean(entry.isIntersecting) && isDomElementVisible(el)) {
+              acquireLease(el);
+            } else {
+              releaseLease();
+            }
+          },
+          { threshold: 0 },
+        );
+        observer.observe(el);
+      } else {
+        acquireLease(null);
+      }
+    } else {
+      acquireLease(null);
+    }
+
+    return () => {
+      observer?.disconnect();
+      releaseLease();
+    };
+  }, [active, agentId, markSeen, hostId, canObserveWebDom, sentinelTestId]);
+
+  if (!canObserveWebDom) return null;
+  const ViewComponent = getViewComponent();
+  if (!ViewComponent) return null;
+  return (
+    <ViewComponent
+      ref={sentinelRef as never}
+      testID={sentinelTestId}
+      style={WEB_VISIBILITY_SENTINEL_STYLE}
+      accessibilityElementsHidden
+      importantForAccessibility="no"
+    />
+  );
 }
 
 /**
@@ -177,7 +337,7 @@ function MuxChatViewerActive({
  * For unarchived `mux-*` chats while the app is in the foreground and the window is focused and not idle,
  * hides `finishedUnseen` for the chat in this client's overview (see `viewed-agents.ts`) and maintains a server-side
  * active-viewer lease so completions while the user is already viewing the chat are not marked
- * unseen. Releases the lease on unmount, blur, idle, or when the app moves to the background.
+ * unseen. Releases the lease on unmount, tab/route hide, blur, idle, or when the app moves to the background.
  */
 export function MuxChatViewer({ agentId, host }: PluginComposerPillItemProps) {
   const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
