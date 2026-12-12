@@ -634,7 +634,6 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
     asNumber(lastAncestor?.pid) ??
     asNumber(obj.shell_pid) ??
     asNumber(obj.pid) ??
-    fgPid ??
     null;
   const tty = canonicalTtyDevicePath(asString(obj.tty) ?? asString(fgRaw?.tty));
 

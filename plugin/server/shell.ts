@@ -38,25 +38,21 @@ const SHELL_OPTION_WITH_ARG = new Set([
 ]);
 
 /**
- * True when the foreground process group is a plain interactive shell rather than a shell wrapper
- * (`sh -c ...`, `bash wrapper.sh`, or a shell group containing a non-shell child process).
+ * True when a single process is a plain interactive shell rather than a shell wrapper
+ * (`sh -c ...`, `bash wrapper.sh`, `fish --command ...`, or a non-shell executable).
  */
-export function isPlainShellForeground(
-  proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes">,
-): boolean {
-  const pgid = proc.foreground_process_group_id;
-  if (!pgid) return false;
-  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
-  if (!leader || !isShellProcess(leader)) return false;
-  if (proc.foreground_processes.some((p) => p.pid !== leader.pid && !isShellProcess(p))) {
-    return false;
-  }
-  const shellName = programName(leader.name);
+export function isPlainShellProcess(process: {
+  name: string;
+  argv?: readonly string[] | null;
+  cmdline?: string | null;
+}): boolean {
+  if (!isShellProcess(process)) return false;
+  const shellName = programName(process.name);
   const rawArgv =
-    leader.argv && leader.argv.length > 0
-      ? leader.argv
-      : leader.cmdline?.trim()
-        ? leader.cmdline.trim().split(/\s+/)
+    process.argv && process.argv.length > 0
+      ? process.argv
+      : process.cmdline?.trim()
+        ? process.cmdline.trim().split(/\s+/)
         : [];
   const args = rawArgv.slice(1);
   let afterDoubleDash = false;
@@ -86,6 +82,23 @@ export function isPlainShellForeground(
     if (arg.startsWith("-") || arg.startsWith("+")) {
       continue;
     }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * True when the foreground process group is a plain interactive shell rather than a shell wrapper
+ * (`sh -c ...`, `bash wrapper.sh`, or a shell group containing a non-shell child process).
+ */
+export function isPlainShellForeground(
+  proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes">,
+): boolean {
+  const pgid = proc.foreground_process_group_id;
+  if (!pgid) return false;
+  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
+  if (!leader || !isPlainShellProcess(leader)) return false;
+  if (proc.foreground_processes.some((p) => p.pid !== leader.pid && !isShellProcess(p))) {
     return false;
   }
   return true;

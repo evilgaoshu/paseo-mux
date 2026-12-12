@@ -21,6 +21,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { launchAgent } from "../server/launch.js";
+import { RestartError, restartAgent } from "../server/restart.js";
 import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
 import {
   launchTmuxReplayPane,
@@ -865,6 +866,150 @@ describe("TmuxClient real tmux integration smoke", () => {
       expect(submitted.trim()).toBe("delivered after copy-mode");
     } finally {
       await client.closeWorkspace(workspaceId).catch(() => undefined);
+      client.dispose();
+    }
+  }, 20_000);
+
+  it("refuses restartAgent on direct-launch and sh -c wrapper tmux panes while keeping the process and pane alive", async () => {
+    const claudeDir = join(workDir, "claude");
+    await mkdir(claudeDir, { recursive: true });
+    const fakeAgentPath = join(claudeDir, "cli.mjs");
+    await writeFile(
+      fakeAgentPath,
+      [
+        'const rule = "─".repeat(60);',
+        'process.stdout.write("\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
+        'process.stdout.write(["Fake Direct Claude", "", rule, "❯ ", rule, "  ? for shortcuts"].join("\\n") + "\\n");',
+        "setInterval(() => {}, 10_000);",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const probes = createAgentProbeTable([
+      {
+        kind: "claude",
+        appHints: ["claude-code"],
+        isProcess: (proc) => claudeAdapter.isOccupant(proc),
+      },
+    ]);
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-direct-restart"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      snapshotCacheTtlMs: 0,
+      probes,
+    });
+
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+    const sessionUuid = "11111111-2222-4333-8444-555555555555";
+    const createdWorkspaces: string[] = [];
+
+    const waitForReadyAgent = async (paneId: string) => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const listed = await client.agentList();
+        const agent = listed.agents.find((a) => a.pane_id === paneId);
+        if (agent && agent.agent === "claude" && agent.agent_status === "idle" && agent.agent_session?.value === sessionUuid) {
+          return agent;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`Timed out waiting for fake claude agent in ${paneId}`);
+    };
+
+    try {
+      // 1. Direct-launch pane (no outer shell): pane_pid === foreground_process_group_id
+      const { stdout: directOut } = await execFileAsync(
+        "tmux",
+        [
+          "new-session",
+          "-d",
+          "-s",
+          "direct-restart",
+          "-c",
+          workDir,
+          "-P",
+          "-F",
+          "#{session_id}\t#{pane_id}",
+          "--",
+          process.execPath,
+          fakeAgentPath,
+          "--resume",
+          sessionUuid,
+        ],
+        { env: tmuxEnv, timeout: 5000 },
+      );
+      const [directWsRaw, directPaneRaw] = directOut.trim().split("\t");
+      const directWsId = `tmux:ws:${directWsRaw}`;
+      const directPaneId = `tmux:${directPaneRaw}`;
+      createdWorkspaces.push(directWsId);
+
+      await waitForReadyAgent(directPaneId);
+      const directProc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(directPaneId)).process_info;
+      expect(directProc.shell_pid).toBeGreaterThan(0);
+      expect(directProc.shell_pid).toBe(directProc.foreground_process_group_id);
+      const directPid = directProc.foreground_process_group_id!;
+
+      const directErr = await restartAgent(
+        { request: client.request.bind(client) },
+        claudeAdapter,
+        { terminalId: directPaneId, paneId: directPaneId },
+      ).catch((e: unknown) => e);
+      expect(directErr).toBeInstanceOf(RestartError);
+      expect(String(directErr)).toMatch(/running directly as the pane's root process.*close the pane/);
+
+      // Process and pane MUST still be alive!
+      expect(() => process.kill(directPid, 0)).not.toThrow();
+      expect((await client.listPanes()).panes.some((p) => p.pane_id === directPaneId)).toBe(true);
+
+      // 2. Wrapper root process (`sh -c 'set -m; ...; true'` enables job control so node owns its own foreground pgrp while sh -c stays root)
+      const shellCmd = `set -m; ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgentPath)} --resume ${sessionUuid}; true`;
+      const { stdout: wrapperOut } = await execFileAsync(
+        "tmux",
+        [
+          "new-session",
+          "-d",
+          "-s",
+          "wrapper-restart",
+          "-c",
+          workDir,
+          "-P",
+          "-F",
+          "#{session_id}\t#{pane_id}",
+          "--",
+          "/bin/sh",
+          "-c",
+          shellCmd,
+        ],
+        { env: tmuxEnv, timeout: 5000 },
+      );
+      const [wrapperWsRaw, wrapperPaneRaw] = wrapperOut.trim().split("\t");
+      const wrapperWsId = `tmux:ws:${wrapperWsRaw}`;
+      const wrapperPaneId = `tmux:${wrapperPaneRaw}`;
+      createdWorkspaces.push(wrapperWsId);
+
+      await waitForReadyAgent(wrapperPaneId);
+      const wrapperProc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(wrapperPaneId)).process_info;
+      expect(wrapperProc.shell_pid).toBeGreaterThan(0);
+      expect(wrapperProc.foreground_process_group_id).toBeGreaterThan(0);
+      expect(wrapperProc.shell_pid).not.toBe(wrapperProc.foreground_process_group_id);
+      const wrapperAgentPid = wrapperProc.foreground_process_group_id!;
+
+      const wrapperErr = await restartAgent(
+        { request: client.request.bind(client) },
+        claudeAdapter,
+        { terminalId: wrapperPaneId, paneId: wrapperPaneId },
+      ).catch((e: unknown) => e);
+      expect(wrapperErr).toBeInstanceOf(RestartError);
+      expect(String(wrapperErr)).toMatch(/root process is not an interactive shell.*close the pane/);
+
+      // Process and pane MUST still be alive!
+      expect(() => process.kill(wrapperAgentPid, 0)).not.toThrow();
+      expect((await client.listPanes()).panes.some((p) => p.pane_id === wrapperPaneId)).toBe(true);
+    } finally {
+      for (const wsId of createdWorkspaces) {
+        await client.closeWorkspace(wsId).catch(() => undefined);
+      }
       client.dispose();
     }
   }, 20_000);
