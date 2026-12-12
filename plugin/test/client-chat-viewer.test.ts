@@ -192,6 +192,7 @@ vi.mock("react", async () => {
 
 vi.mock("react-native", () => ({
   AppState: { currentState: "active", addEventListener: vi.fn() },
+  View: "View",
   Platform: {
     get OS() {
       return mockPlatformOS;
@@ -1117,6 +1118,72 @@ describe("MuxChatViewer cross-host lease forwarding (#154)", () => {
     } finally {
       unregisterLocal();
       localObserver.dispose();
+    }
+  });
+});
+
+describe("MuxChatViewer Web hidden tab / frozen route visibility (#192)", () => {
+  it("imperatively releases viewing:false without re-rendering when IntersectionObserver reports hidden (display:none / react-freeze)", async () => {
+    const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
+    const viewedPath = "../client/viewed-agents.js";
+    const { viewedAgentIds } = (await import(viewedPath)) as { viewedAgentIds: () => ReadonlySet<string> };
+    let visible = true;
+    let observerCallback: ((entries: readonly { isIntersecting: boolean }[]) => void) | null = null;
+    const disconnect = vi.fn();
+    const fakeEl = {
+      getClientRects: () => (visible ? [{ width: 1, height: 1 }] : []),
+    };
+
+    const prevIO = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = class MockIntersectionObserver {
+      constructor(cb: (entries: readonly { isIntersecting: boolean }[]) => void) {
+        observerCallback = cb;
+      }
+      observe() {}
+      disconnect() {
+        disconnect();
+      }
+    };
+    (globalThis as { document?: unknown }).document = {
+      visibilityState: "visible",
+      hasFocus: () => true,
+      querySelector: () => fakeEl,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    try {
+      renderComponent(MuxChatViewer, { agentId: "chat-frozen-1", workspaceId: "ws-1" });
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "chat-frozen-1", viewing: true, seq: 1 });
+      expect(viewedAgentIds().has("chat-frozen-1")).toBe(true);
+      expect(observerCallback).not.toBeNull();
+
+      // Simulate Paseo hiding the tab/route (`display: none` + `<Freeze>`): NO React re-render occurs.
+      visible = false;
+      observerCallback!([{ isIntersecting: false }]);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toMatchObject({ agentId: "chat-frozen-1", viewing: false, seq: 2 });
+      expect(viewedAgentIds().has("chat-frozen-1")).toBe(false);
+
+      // Advancing past multiple 20s renew intervals while hidden must NOT renew viewing:true.
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+
+      // Returning to the chat tab restores visibility and immediately re-acquires viewing:true.
+      visible = true;
+      observerCallback!([{ isIntersecting: true }]);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(3);
+      expect(mockMarkSeen.mock.calls[2]![0]).toMatchObject({ agentId: "chat-frozen-1", viewing: true, seq: 3 });
+      expect(viewedAgentIds().has("chat-frozen-1")).toBe(true);
+
+      resetHookRuntime();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ agentId: "chat-frozen-1", viewing: false, seq: 4 });
+    } finally {
+      (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIO;
+      (globalThis as { document?: unknown }).document = prevDoc;
     }
   });
 });
