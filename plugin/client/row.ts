@@ -184,7 +184,7 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
   if (agent.inputMode === "companion") {
     lines.push({ label: "Input", value: "Companion connected (draft & dialog protection active)" });
   } else if (agent.inputMode === "degraded") {
-    lines.push({ label: "Input", value: "Degraded (backend fallback — no terminal draft/dialog protection or live model switching)" });
+    lines.push({ label: "Input", value: "Degraded (backend fallback — best-effort screen draft check only; no dialog protection, native abort, or live model switching)" });
   } else if (agent.inputMode === "readonly" || agent.inputReady === false) {
     lines.push({ label: "Input", value: "Read-only (no input companion)" });
   }

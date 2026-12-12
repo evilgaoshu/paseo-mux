@@ -4,17 +4,17 @@ Use Paseo on desktop or phone to chat with Claude Code, Codex, Antigravity (`agy
 
 ## Setup
 
-The plugin runs on macOS and Linux hosts with Paseo 0.19.0 or later with plugins enabled, at least one terminal backend (`herdr-core`, `rex`, or `tmux`), and Node on the daemon host. Disable Paseo's built-in daemon usage polling (`"daemon": { "usage": { "enabled": false } }` in `~/.paseo/config.json`) when using consumer subscriptions. See the [setup guide](https://github.com/evilgaoshu/paseo-mux#install) for commands and settings.
+The plugin runs on macOS and Linux hosts with Paseo 0.20.0 or later (app `>= 0.20.0` for composer pills and active-reading unread suppression; daemon `>= 0.19.0`) with plugins enabled, at least one terminal backend (`herdr-core`, `rex`, or `tmux`), and Node on the daemon host. Disable Paseo's built-in daemon usage polling (`"daemon": { "usage": { "enabled": false } }` in `~/.paseo/config.json`) when using consumer subscriptions. See the [setup guide](https://github.com/evilgaoshu/paseo-mux#install) for commands and settings.
 
-Pi agents need a small input companion, an extension Pi loads, before they can take prompts from Paseo. The plugin never installs it by itself: the Mux screen and the plugin's settings show an **Install companion** button that copies the bundled file into Pi's profile under `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR/extensions`). It refuses when Pi isn't set up yet, and leaves a file it didn't write alone unless you choose **Replace file**. Without it, Pi chats are read-only.
+Pi agents support a small optional input companion, an extension Pi loads, for exact terminal draft/dialog guards, native companion abort, and live model/thinking controls. The plugin never installs it by itself: the Mux screen and the plugin's settings show an **Install companion** button that copies the bundled file into Pi's profile under `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR/extensions`). It refuses when Pi isn't set up yet, and leaves a file it didn't write alone unless you choose **Replace file**. Without the companion, Pi panes on `herdr-core`, `Rex`, and `tmux` still accept prompts via degraded backend fallback (with best-effort visible-screen draft checks and `Esc` for Stop, but without dialog protection, native abort, or live model/thinking switching); a Pi chat becomes read-only only if companion handshake or pane validation fails.
 
 ## Chats and terminals
 
 - **Claude Code (Mux)**, **Codex (Mux)**, and **Antigravity (Mux)** tail local JSONL session transcripts, deliver prompts, images, and mid-turn steers through `herdr-core`, Rex, or tmux, send `Esc` for Stop, surface context window and quota telemetry in Context Window (passive local files/hooks for Claude & Codex; manual-only refresh via `/refresh-quota` or Command Center for Antigravity), and show native Paseo `[Allow]`/`[Deny]` cards for blocked TUI confirmations (Allow only confirms a one-time yes, and only for the exact dialog the card shows).
-- **Pi (Mux)** reads Pi's local session transcript and uses the Pi input companion for prompts, model/thinking controls, and Stop (falling back to the active backend when needed).
+- **Pi (Mux)** reads Pi's local session transcript and uses the Pi input companion when loaded for exact draft/dialog guards, live model/thinking controls, and native abort — or falls back to degraded backend delivery (best-effort visible-screen draft checks and `Esc` for Stop) when no companion is active.
 - **Generic (Mux)** shows sampled visible output for other detected agents.
-- The **Mux** screen shows live agents across all active backends grouped by workspace, with search, status filters and a call-out for agents that need you. Tapping a row opens its chat or terminal; **⋯** holds details and secondary actions.
-- Panes with no detected agent are listed and open as Paseo terminals; Mux never types into a plain shell.
+- The **Mux** screen shows live agents across all active backends grouped by workspace, with search, status filters and a call-out for agents that need you. Tapping a row opens its chat or (`herdr-core`/`tmux`) terminal; **⋯** holds details and secondary actions.
+- Panes with no detected agent are listed and, on `herdr-core` and `tmux`, open as Paseo terminals (Rex blocks have no interactive CLI attach command); Mux never types into a plain shell.
 
 ## Data, permissions and limits
 
