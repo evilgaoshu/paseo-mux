@@ -1,9 +1,14 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
-import type { CliVersions, CompanionStatus, InputMode, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, InputMode, PaseoUsageGuard } from "../shared/rpc.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeCliVersions } from "./cli-versions.js";
 import { isShellProcess } from "./shell.js";
-import { type AgentInfo, type AgentSessionRef, PaneProcessInfoResultSchema } from "./backend/protocol.js";
+import {
+  extractAgentRootPid,
+  isDefaultBlockingSubprocessReaderDisabled,
+  readLocalBlockingSubprocess,
+} from "./backend/ps-table-cache.js";
+import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, PaneProcessInfoResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import { type TranscriptSummaryCache, EMPTY_SUMMARY, laterIso, pickLastActivity, type TranscriptSummary } from "./activity.js";
@@ -32,12 +37,23 @@ export interface StatusProbes {
     agents: readonly AgentInfo[],
     reconciled: Map<string, ReconciledTerminal>,
     enabled: (adapterId: string) => boolean,
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
   ): Promise<Map<string, InputMode | null>>;
   /**
    * The foreground program of each pane with no agent (one `pane.process_info` each, bounded). A pane the backend can't read, or one
    * that answers too slowly, has no entry: the row then says "Terminal" instead of a program name.
    */
   readPrograms(req: BackendRequestFn, plain: readonly AgentInfo[]): Promise<Map<string, { name: string; isShell: boolean }>>;
+  /**
+   * Display-only longest-running descendant subprocess for each local agent in `candidates`.
+   * Reuses any `PaneProcessInfo` already fetched in the same RPC call and skips remote panes.
+   */
+  readBlockingSubprocesses(
+    req: BackendRequestFn,
+    candidates: readonly AgentInfo[],
+    knownProcesses?: ReadonlyMap<string, PaneProcessInfo | null>,
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+  ): Promise<Map<string, BlockingSubprocess>>;
   /** Collect companion install status from every adapter that exposes one (failing checks become `unknown`). */
   readCompanions(): Promise<{ companion: CompanionStatus; companions: Record<string, CompanionStatus> }>;
   readUsageGuard(): Promise<PaseoUsageGuard>;
@@ -103,18 +119,41 @@ export function createStatusProbes({
     return null;
   };
 
+  const fetchCachedPaneProcess = (
+    req: BackendRequestFn,
+    paneId: string,
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+  ): Promise<PaneProcessInfo | null> => {
+    const existing = processCache?.get(paneId);
+    if (existing) return existing;
+    const promise = withDeadline(
+      req("pane.process_info", { pane_id: paneId, cached: true }).then(
+        (reply) => {
+          const parsed = PaneProcessInfoResultSchema.parse(reply).process_info;
+          return parsed.pane_id === paneId ? parsed : null;
+        },
+        () => null,
+      ),
+      FACTS_DEADLINE_MS,
+    );
+    processCache?.set(paneId, promise);
+    return promise;
+  };
+
   const readInputReady = async (
     req: BackendRequestFn,
     agents: readonly AgentInfo[],
     reconciled: Map<string, ReconciledTerminal>,
     enabled: (adapterId: string) => boolean,
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
   ): Promise<Map<string, InputMode | null>> =>
     new Map(await Promise.all(agents.map(async (agent): Promise<[string, InputMode | null]> => {
       const adapter = ownerAdapter(reconciled, agent, resolver);
       if (!agent.agent || !adapter?.inputReachable || !enabled(adapter.id)) return [agent.terminal_id, null];
       if ((remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null) return [agent.terminal_id, null];
       try {
-        const process = PaneProcessInfoResultSchema.parse(await req("pane.process_info", { pane_id: agent.pane_id, cached: true })).process_info;
+        const process = await fetchCachedPaneProcess(req, agent.pane_id, processCache);
+        if (!process) return [agent.terminal_id, null];
         const pid = process.foreground_process_group_id;
         return [agent.terminal_id, pid && adapter.isOccupant(process) ? normalizeInputMode(await adapter.inputReachable(pid, { paneId: agent.pane_id, terminalId: agent.terminal_id })) : null];
       } catch {
@@ -135,6 +174,36 @@ export function createStatusProbes({
       const leader = info.foreground_processes.find((candidate) => candidate.pid === info.foreground_process_group_id) ?? info.foreground_processes[0];
       const name = leader?.name?.replace(/^-/, "").trim();
       return name ? [agent.terminal_id, { name: name.slice(0, 80), isShell: isShellProcess({ name: leader!.name }) }] : null;
+    }));
+    return new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null));
+  };
+
+  const readBlockingSubprocesses = async (
+    req: BackendRequestFn,
+    candidates: readonly AgentInfo[],
+    knownProcesses?: ReadonlyMap<string, PaneProcessInfo | null>,
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+  ): Promise<Map<string, BlockingSubprocess>> => {
+    if (!deps.readBlockingSubprocess && isDefaultBlockingSubprocessReaderDisabled()) {
+      return new Map();
+    }
+    const reader = deps.readBlockingSubprocess ?? ((rootPid: number) => readLocalBlockingSubprocess(rootPid));
+    const entries = await Promise.all(candidates.map(async (agent): Promise<[string, BlockingSubprocess] | null> => {
+      if (!agent.agent) return null;
+      // Never look up a remote pane's PID in the local process table.
+      if ((remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null) return null;
+      let info = knownProcesses?.get(agent.terminal_id) ?? null;
+      if (!info && !knownProcesses?.has(agent.terminal_id)) {
+        info = await fetchCachedPaneProcess(req, agent.pane_id, processCache);
+      }
+      const rootPid = extractAgentRootPid(info);
+      if (rootPid === null) return null;
+      try {
+        const found = await withDeadline(reader(rootPid).catch(() => null), FACTS_DEADLINE_MS);
+        return found ? [agent.terminal_id, found] : null;
+      } catch {
+        return null;
+      }
     }));
     return new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null));
   };
@@ -192,5 +261,5 @@ export function createStatusProbes({
     }
   };
 
-  return { readFacts, readInputReady, readPrograms, readCompanions, readUsageGuard, readCliVersions };
+  return { readFacts, readInputReady, readPrograms, readBlockingSubprocesses, readCompanions, readUsageGuard, readCliVersions };
 }

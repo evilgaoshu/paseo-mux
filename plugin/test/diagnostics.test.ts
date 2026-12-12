@@ -61,7 +61,7 @@ it("mux.diagnostics returns the bug-report shape with backend version, companion
     companion: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") },
     companions: { pi: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") } },
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
-    cliVersions: { backends: { herdrCore: null, rex: null, tmux: null }, agents: { pi: null } },
+    cliVersions: { paseo: null, backends: { herdrCore: null, rex: null, tmux: null }, agents: { pi: null } },
     agents: [{ paneId: "p1", inputReady: null, inputMode: null }, { paneId: "p2", inputReady: null, inputMode: null }],
     counts: { agents: 2, inputReady: 0, degraded: 0, readOnly: 0, unknown: 2 },
   });
@@ -289,4 +289,66 @@ it("diagnosticsText is pretty-printed JSON that round-trips", () => {
   const text = diagnosticsText(d);
   expect(text).toContain("\n  \"pluginVersion\": \"1\"");
   expect(JSON.parse(text)).toEqual(d);
+});
+
+it("mux.diagnostics reports blockingSubprocess per local agent and sanitizes control chars/home paths", async () => {
+  fake.reply("agent.list", { type: "agent_list", agents: [agentRow("p1", "pi"), agentRow("p2", "claude")] });
+  fake.reply("pane.process_info", {
+    type: "pane_process_info",
+    process_info: { pane_id: "p1", foreground_process_group_id: 4100, foreground_processes: [{ pid: 4100, name: "pi" }] },
+  });
+  const result = diagnosticsSchema.parse(await setup({
+    readBlockingSubprocess: async (pid) => (pid === 4100 ? { command: "npm test", elapsedSec: 42 } : null),
+  })());
+  expect(result.agents).toEqual([
+    { paneId: "p1", inputReady: false, inputMode: "readonly", blockingSubprocess: { command: "npm test", elapsedSec: 42 } },
+    { paneId: "p2", inputReady: null, inputMode: null },
+  ]);
+
+  const sanitized = buildDiagnostics(homeInput({
+    agents: [
+      {
+        paneId: "p1",
+        inputReady: true,
+        inputMode: "companion",
+        blockingSubprocess: { command: "\u001b[31m/Users/bob/run.sh\u001b[0m", elapsedSec: 17 },
+      },
+      {
+        paneId: "p2",
+        inputReady: null,
+        blockingSubprocess: { command: "   ", elapsedSec: 5 },
+      },
+    ],
+  }));
+  expect(sanitized.agents[0]?.blockingSubprocess).toEqual({ command: "~/run.sh", elapsedSec: 17 });
+  expect(sanitized.agents[1]?.blockingSubprocess).toBeUndefined();
+  expect(JSON.stringify(sanitized)).not.toContain("bob");
+});
+
+it("buildDiagnostics emits non-blocking compatWarnings on drift and omits them when versions match baselines", () => {
+  const clean = buildDiagnostics(homeInput({
+    cliVersions: {
+      paseo: "0.20.3",
+      backends: { herdrCore: "hc 0.1.23", rex: "rex 1.0.1", tmux: "tmux 3.5a" },
+      agents: { pi: "1.8.0" },
+    },
+    agentBaselines: { pi: "1.8.0" },
+  }));
+  expect(clean.compatWarnings).toBeUndefined();
+
+  const drifted = buildDiagnostics(homeInput({
+    cliVersions: {
+      paseo: "0.19.0",
+      backends: { herdrCore: "hc 0.1.20", rex: "rex 2.0.0", tmux: "tmux unknown" },
+      agents: { pi: "1.7.0" },
+    },
+    agentBaselines: { pi: "1.8.0" },
+  }));
+  expect(drifted.compatWarnings?.map((w) => [w.dependency, w.reason])).toEqual([
+    ["paseo", "older"],
+    ["herdrCore", "older"],
+    ["rex", "major-mismatch"],
+    ["tmux", "unparsable"],
+    ["pi", "older"],
+  ]);
 });

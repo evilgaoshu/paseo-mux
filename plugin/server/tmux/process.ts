@@ -74,15 +74,17 @@ const defaultDeps: ProcessInspectDeps = {
   now: monotonicNow,
 };
 
-interface LinuxStatFields {
+export interface LinuxStatFields {
   comm: string;
+  ppid: number;
   pgrp: number;
   tpgid: number;
+  startTimeTicks: number | null;
 }
 
 /**
- * Parse `/proc/<pid>/stat` fields needed for foreground-group discovery:
- * field 2 = (comm), field 3 = state, field 4 = ppid, field 5 = pgrp, field 8 = tpgid.
+ * Parse `/proc/<pid>/stat` fields needed for foreground-group discovery and process-tree/runtime lookup:
+ * field 2 = (comm), field 3 = state, field 4 = ppid, field 5 = pgrp, field 8 = tpgid, field 22 = starttime.
  */
 export function parseLinuxProcStat(stat: string): LinuxStatFields | null {
   const open = stat.indexOf("(");
@@ -90,11 +92,22 @@ export function parseLinuxProcStat(stat: string): LinuxStatFields | null {
   if (open < 0 || close <= open) return null;
   const comm = stat.slice(open + 1, close);
   const fields = stat.slice(close + 1).trim().split(/\s+/);
-  // After comm: index 0 = state(3), 1 = ppid(4), 2 = pgrp(5), 3 = session(6), 4 = tty_nr(7), 5 = tpgid(8)
+  // After comm: index 0 = state(3), 1 = ppid(4), 2 = pgrp(5), 3 = session(6), 4 = tty_nr(7), 5 = tpgid(8), ..., 19 = starttime(22)
+  const ppid = Number(fields[1]);
   const pgrp = Number(fields[2]);
   const tpgid = Number(fields[5]);
-  if (!Number.isSafeInteger(pgrp) || pgrp < 0 || !Number.isSafeInteger(tpgid)) return null;
-  return { comm, pgrp, tpgid };
+  if (!Number.isSafeInteger(ppid) || ppid < 0 || !Number.isSafeInteger(pgrp) || pgrp < 0 || !Number.isSafeInteger(tpgid)) {
+    return null;
+  }
+  const startRaw = fields[19];
+  let startTimeTicks: number | null = null;
+  if (startRaw !== undefined && /^\d+$/.test(startRaw)) {
+    const parsedStart = Number(startRaw);
+    if (Number.isSafeInteger(parsedStart) && parsedStart >= 0) {
+      startTimeTicks = parsedStart;
+    }
+  }
+  return { comm, ppid, pgrp, tpgid, startTimeTicks };
 }
 
 function parseCmdline(raw: string): { argv: string[]; argv0: string | null; cmdline: string | null } {

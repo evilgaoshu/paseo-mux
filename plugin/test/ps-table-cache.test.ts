@@ -5,21 +5,31 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { processInstanceId, type ProcessIdentityDeps } from "../server/backend/process-instance.js";
 import {
   canonicalTtyDevicePath,
+  extractAgentRootPid,
+  findLongestRunningDescendant,
+  formatSubprocessCommand,
+  parsePsEtime,
   parsePsTableOutput,
   PS_TABLE_ARGS,
   PsTableCache,
+  readLocalBlockingSubprocess,
   resolveLocalProcessTty,
+  setDefaultBlockingSubprocessReader,
   sharedPsTableCache,
+  type PsProcessNode,
   type PsTableCacheLike,
 } from "../server/backend/ps-table-cache.js";
 import { defaultResolveTty } from "../server/herdr-core/parse.js";
 import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { inspectPiInput, type PiInputDeps } from "../server/harness/pi/input.js";
-import { createTmuxProcessInspector } from "../server/tmux/process.js";
+import { createTmuxProcessInspector, parseLinuxProcStat } from "../server/tmux/process.js";
 import { cleanupPi, REF, startPi, tempBase } from "./pi-fake.js";
 
-afterEach(cleanupPi);
+afterEach(async () => {
+  setDefaultBlockingSubprocessReader(null);
+  await cleanupPi();
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -34,29 +44,47 @@ function deferred<T>() {
 /** Fake pids in these tables do not exist on the test host; stand in for `kill(pid, 0)`. */
 const alive = () => true;
 
-function psRow(pid: number, lstart: string, opts: { pgid?: number; tpgid?: number; stat?: string; tty?: string; ucomm?: string; args?: string } = {}): string {
+function psRow(
+  pid: number,
+  lstart: string,
+  opts: {
+    ppid?: number;
+    pgid?: number;
+    tpgid?: number;
+    stat?: string;
+    tty?: string;
+    etime?: string;
+    ucomm?: string;
+    args?: string;
+  } = {},
+): string {
+  const ppid = opts.ppid ?? 1;
   const pgid = opts.pgid ?? pid;
   const tpgid = opts.tpgid ?? pgid;
   const stat = opts.stat ?? "S+";
   const tty = opts.tty ?? "s000";
+  const etime = opts.etime ?? "01:00";
   const ucomm = opts.ucomm ?? "pi";
   const args = opts.args ?? `${ucomm} --mode tui`;
-  return `${String(pid).padStart(5)} ${String(pgid).padStart(5)} ${String(tpgid).padStart(5)} ${stat.padEnd(4)} ${tty.padEnd(7)} ${lstart} ${ucomm.padEnd(16)}   ${args}`;
+  return `${String(pid).padStart(5)} ${String(ppid).padStart(5)} ${String(pgid).padStart(5)} ${String(tpgid).padStart(5)} ${stat.padEnd(4)} ${tty.padEnd(7)} ${etime.padStart(11)} ${lstart} ${ucomm.padEnd(16)}   ${args}`;
 }
 
-describe("parsePsTableOutput lstart parsing", () => {
-  it("parses two-digit and space-padded single-digit days, preserves args with spaces, and allows empty args", () => {
+describe("parsePsTableOutput lstart, ppid, and etime parsing", () => {
+  it("parses two-digit and space-padded single-digit days, ppid, etime, preserves args with spaces, and allows empty args", () => {
     const stdout = [
-      "  105   105   105 S+   s000     Thu Oct  3 22:13:44 2026   claude     /Users/x/Library/Application Support/foo/bin/claude --resume abc",
-      "  205   205   205 S+   s001     Thu Oct 30 08:05:09 2026    codex     codex --model gpt-5",
-      "  305   305   305 S+   s002     Sat Nov  7 03:04:05 2026      zsh    ",
-      "    1     1     0 Ss   ??       Thu Nov 12 21:50:59 2026  launchd     /sbin/launchd",
+      "  105   100   105   105 S+   s000          02:15 Thu Oct  3 22:13:44 2026   claude     /Users/x/Library/Application Support/foo/bin/claude --resume abc",
+      "  205   200   205   205 S+   s001       01:02:03 Thu Oct 30 08:05:09 2026    codex     codex --model gpt-5",
+      "  305     1   305   305 S+   s002              - Sat Nov  7 03:04:05 2026      zsh    ",
+      "    1     0     1     0 Ss   ??       2-03:04:05 Thu Nov 12 21:50:59 2026  launchd     /sbin/launchd",
+      "  910   105   910     0 S    ?             00:45 Thu Nov 12 21:51:00 2026    cargo     cargo test --workspace",
     ].join("\n");
 
     const table = parsePsTableOutput(stdout, 1_000);
     expect(table.at).toBe(1_000);
 
     const claude = table.byPid.get(105)!;
+    expect(claude.ppid).toBe(100);
+    expect(claude.elapsedSec).toBe(135);
     expect(claude.lstart).toBe("Thu Oct  3 22:13:44 2026");
     expect(table.lstartByPid.get(105)).toBe("Thu Oct  3 22:13:44 2026");
     expect(claude.process.name).toBe("claude");
@@ -64,37 +92,45 @@ describe("parsePsTableOutput lstart parsing", () => {
     expect(claude.process.argv?.slice(-2)).toEqual(["--resume", "abc"]);
 
     const codex = table.byPid.get(205)!;
+    expect(codex.ppid).toBe(200);
+    expect(codex.elapsedSec).toBe(3723);
     expect(codex.lstart).toBe("Thu Oct 30 08:05:09 2026");
     expect(codex.process.argv).toEqual(["codex", "--model", "gpt-5"]);
 
     const zsh = table.byPid.get(305)!;
+    expect(zsh.ppid).toBe(1);
+    expect(zsh.elapsedSec).toBeNull();
     expect(zsh.lstart).toBe("Sat Nov  7 03:04:05 2026");
     expect(zsh.process.argv).toEqual(["zsh"]);
     expect(zsh.process.cmdline).toBe("zsh");
 
-    // Detached (`??`) processes are excluded from tmux pane indices (`byPid`/`byTty`) but kept in `lstartByPid`.
+    // Detached (`??`/`?`) processes are excluded from tmux pane indices (`byPid`/`byTty`) but kept in `lstartByPid`, `allByPid`, and `childrenByPpid`.
     expect(table.byPid.has(1)).toBe(false);
+    expect(table.byPid.has(910)).toBe(false);
     expect(table.lstartByPid.get(1)).toBe("Thu Nov 12 21:50:59 2026");
+    expect(table.allByPid.get(1)).toMatchObject({ pid: 1, ppid: 0, elapsedSec: 183_845, comm: "launchd" });
+    expect(table.allByPid.get(910)).toMatchObject({ pid: 910, ppid: 105, elapsedSec: 45, comm: "cargo" });
+    expect(table.childrenByPpid.get(105)?.map((n) => n.pid)).toEqual([910]);
   });
 
   it("never takes an identity from a missing, placeholder, or invalid lstart, nor from a date inside args", () => {
     const stdout = [
       // Placeholder `?`: kept for pane inspection, never for identity.
-      "  101   101   101 S+   s000     ?                          claude   claude --resume abc",
+      "  101     1   101   101 S+   s000          00:10 ?                          claude   claude --resume abc",
       // Placeholder `-` followed by a valid-looking date inside args: the date is args, not lstart.
-      "  102   102   102 S+   s000     -                          echo     echo Thu Oct 30 22:13:44 2026",
+      "  102     1   102   102 S+   s000          00:20 -                          echo     echo Thu Oct 30 22:13:44 2026",
       // Missing year
-      "  103   103   103 S+   s000     Thu Oct 30 22:13:44        claude   claude",
+      "  103     1   103   103 S+   s000          00:10 Thu Oct 30 22:13:44        claude   claude",
       // Non-C locale month
-      "  104   104   104 S+   s000     Thu Okt 30 22:13:44 2026   claude   claude",
+      "  104     1   104   104 S+   s000          00:10 Thu Okt 30 22:13:44 2026   claude   claude",
       // Single-digit day missing space padding
-      "  105   105   105 S+   s000     Thu Oct 3 22:13:44 2026    claude   claude",
+      "  105     1   105   105 S+   s000          00:10 Thu Oct 3 22:13:44 2026    claude   claude",
       // Missing lstart column entirely, even when args contain a date
-      "  106   106   106 S+   s000     claude   claude --date Thu Oct 30 22:13:44 2026",
+      "  106     1   106   106 S+   s000          00:10 claude   claude --date Thu Oct 30 22:13:44 2026",
       // Trailing characters glued to year
-      "  107   107   107 S+   s000     Thu Oct 30 22:13:44 2026x  claude   claude",
-      // Valid control line
-      "  200   200   200 S+   s000     Thu Oct  3 22:13:44 2026   pi       pi --mode tui",
+      "  107     1   107   107 S+   s000          00:10 Thu Oct 30 22:13:44 2026x  claude   claude",
+      // Valid control line with `?` etime
+      "  200     1   200   200 S+   s000              ? Thu Oct  3 22:13:44 2026   pi       pi --mode tui",
     ].join("\n");
 
     const table = parsePsTableOutput(stdout);
@@ -102,25 +138,70 @@ describe("parsePsTableOutput lstart parsing", () => {
       expect(table.lstartByPid.has(badPid), `pid ${badPid} should not be in lstartByPid`).toBe(false);
     }
     expect(table.byPid.get(101)?.lstart).toBeNull();
+    expect(table.byPid.get(101)?.elapsedSec).toBe(10);
     expect(table.byPid.get(101)?.process.argv).toEqual(["claude", "--resume", "abc"]);
     expect(table.byPid.get(102)?.process.cmdline).toBe("echo Thu Oct 30 22:13:44 2026");
     for (const droppedPid of [103, 104, 105, 106, 107]) {
       expect(table.byPid.has(droppedPid), `pid ${droppedPid} should not be in byPid`).toBe(false);
     }
     expect(table.byPid.get(200)?.lstart).toBe("Thu Oct  3 22:13:44 2026");
+    expect(table.byPid.get(200)?.elapsedSec).toBeNull();
     expect(table.lstartByPid.get(200)).toBe("Thu Oct  3 22:13:44 2026");
   });
 
   it("keeps a process whose ucomm contains a space in the pane indices and the identity table", () => {
     const lstart = "Thu Oct 30 22:13:44 2026";
     const stdout = [
-      `  700   700   700 Ss+  s000     ${lstart}   zsh            -zsh`,
-      `  710   710   710 S+   s001     ${lstart}   Code Helper    /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper --type=utility`,
+      `  700     1   700   700 Ss+  s000          05:00 ${lstart}   zsh            -zsh`,
+      `  710     1   710   710 S+   s001       01:02:03 ${lstart}   Code Helper    /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper --type=utility`,
     ].join("\n");
     const table = parsePsTableOutput(stdout);
     expect(table.lstartByPid.get(710)).toBe(lstart);
+    expect(table.byPid.get(710)?.elapsedSec).toBe(3723);
     expect(table.byPgrp.get(710)?.map((entry) => entry.pid)).toEqual([710]);
     expect(table.byTty.get("s001")?.map((entry) => entry.pid)).toEqual([710]);
+  });
+
+  it("parses Linux procps ps output with pts/N and ? ttys", () => {
+    const lstart = "Fri Dec 11 10:20:30 2026";
+    const stdout = [
+      ` 1000     1  1000  1001 Ss   pts/2         10:00 ${lstart} bash            -bash`,
+      ` 1001  1000  1001  1001 S+   pts/2         03:10 ${lstart} node            node /usr/local/bin/claude`,
+      ` 1002  1001  1002  1001 S    ?             01:30 ${lstart} pytest          python3 -m pytest tests/foo.py`,
+    ].join("\n");
+    const table = parsePsTableOutput(stdout);
+    expect(table.byPid.get(1001)?.ttyKey).toBe("pts/2");
+    expect(table.byPid.has(1002)).toBe(false);
+    expect(table.childrenByPpid.get(1001)?.[0]).toMatchObject({
+      pid: 1002,
+      ppid: 1001,
+      elapsedSec: 90,
+      comm: "pytest",
+    });
+  });
+});
+
+describe("parsePsEtime", () => {
+  it("parses mm:ss, hh:mm:ss, and dd-hh:mm:ss and rejects placeholders or malformed values", () => {
+    expect(parsePsEtime("00:00")).toBe(0);
+    expect(parsePsEtime("00:05")).toBe(5);
+    expect(parsePsEtime("5:09")).toBe(309);
+    expect(parsePsEtime("59:59")).toBe(3599);
+    expect(parsePsEtime("01:02:03")).toBe(3723);
+    expect(parsePsEtime("23:59:59")).toBe(86399);
+    expect(parsePsEtime("1-00:00:00")).toBe(86400);
+    expect(parsePsEtime("29-18:41:13")).toBe(29 * 86400 + 18 * 3600 + 41 * 60 + 13);
+
+    expect(parsePsEtime("-")).toBeNull();
+    expect(parsePsEtime("?")).toBeNull();
+    expect(parsePsEtime("")).toBeNull();
+    expect(parsePsEtime("   ")).toBeNull();
+    expect(parsePsEtime("12:60")).toBeNull();
+    expect(parsePsEtime("01:60:00")).toBeNull();
+    expect(parsePsEtime("1-24:00:00")).toBeNull();
+    expect(parsePsEtime("1-02:03")).toBeNull();
+    expect(parsePsEtime("-01:00")).toBeNull();
+    expect(parsePsEtime("not-a-time")).toBeNull();
   });
 });
 
@@ -226,6 +307,8 @@ describe("processInstanceId throw-on-failure contract and per-pid fallback", () 
             [10, "?"],
             [11, "  "],
           ]),
+          allByPid: new Map(),
+          childrenByPpid: new Map(),
           at: 1_000,
         },
       }),
@@ -735,5 +818,332 @@ describe("canonicalTtyDevicePath, defaultResolveTty (herdr-core), and Rex ps/pro
     expect(tty).toMatch(/^\/dev\//);
     const argv = await defaultReadProcArgv(sample.pid);
     expect(argv).toEqual(sample.process.argv);
+  });
+});
+
+function procNode(
+  pid: number,
+  ppid: number,
+  comm: string,
+  opts: { stat?: string; elapsedSec?: number | null; argv?: string[]; cmdline?: string } = {},
+): PsProcessNode {
+  const argv = opts.argv ?? [comm];
+  return {
+    pid,
+    ppid,
+    stat: opts.stat ?? "S",
+    elapsedSec: opts.elapsedSec === undefined ? 10 : opts.elapsedSec,
+    comm,
+    argv,
+    cmdline: opts.cmdline ?? argv.join(" "),
+  };
+}
+
+function buildChildrenMap(nodes: readonly PsProcessNode[]): Map<number, PsProcessNode[]> {
+  const map = new Map<number, PsProcessNode[]>();
+  for (const node of nodes) {
+    const list = map.get(node.ppid);
+    if (list) list.push(node);
+    else map.set(node.ppid, [node]);
+  }
+  return map;
+}
+
+function linuxStatLine(
+  pid: number,
+  comm: string,
+  state: string,
+  ppid: number,
+  startTimeTicks: number,
+  pgrp = pid,
+  tpgid = pid,
+): string {
+  // Fields 3..22 after `(comm)`: state(0), ppid(1), pgrp(2), session(3), tty_nr(4), tpgid(5), ..., starttime(19)
+  const fields = Array.from({ length: 22 }, () => "0");
+  fields[0] = state;
+  fields[1] = String(ppid);
+  fields[2] = String(pgrp);
+  fields[3] = String(ppid);
+  fields[4] = "0";
+  fields[5] = String(tpgid);
+  fields[19] = String(startTimeTicks);
+  return `${pid} (${comm}) ${fields.join(" ")}\n`;
+}
+
+describe("formatSubprocessCommand privacy-safe display labels (#215 item 5)", () => {
+  it("keeps executable basename and 1-2 safe subcommand tokens including python -m <module>", () => {
+    expect(formatSubprocessCommand("npm", ["/usr/local/bin/npm", "test"])).toBe("npm test");
+    expect(formatSubprocessCommand("npm", ["npm", "run", "build", "--watch"])).toBe("npm run build");
+    expect(formatSubprocessCommand("npm", ["npm", "run", "test:unit"])).toBe("npm run test:unit");
+    expect(formatSubprocessCommand("cargo", ["cargo", "test", "--workspace"])).toBe("cargo test");
+    expect(formatSubprocessCommand("git", ["git", "push", "origin", "secret-branch"])).toBe("git push");
+    expect(formatSubprocessCommand("docker", ["docker", "compose", "up", "-d"])).toBe("docker compose up");
+    expect(formatSubprocessCommand("python3", ["/opt/bin/python3", "-m", "pytest", "tests/secret.py", "-k", "tok"])).toBe(
+      "python3 -m pytest",
+    );
+    expect(formatSubprocessCommand("node", ["/usr/bin/node", "-m", "my.module", "/secret/arg"])).toBe("node -m my.module");
+  });
+
+  it("strips paths, flags, KEY=VAL, URLs, secrets, ANSI/control chars, and caps at 60 chars", () => {
+    expect(formatSubprocessCommand("sh", ["sh", "-c", "echo supersecret"])).toBe("sh");
+    expect(formatSubprocessCommand("-bash", ["-bash", "secret.sh"])).toBe("bash");
+    expect(formatSubprocessCommand("curl", ["curl", "-H", "Authorization: Bearer tok", "https://api.example.com/v1"])).toBe(
+      "curl",
+    );
+    expect(formatSubprocessCommand("curl", ["curl", "https://secret.internal/api"])).toBe("curl");
+    expect(formatSubprocessCommand("/Users/bob/secret/run.sh", ["/Users/bob/secret/run.sh", "--token=x"])).toBe("run.sh");
+    expect(formatSubprocessCommand("make", ["make", "API_KEY=secret", "all"])).toBe("make");
+    expect(formatSubprocessCommand("pytest", ["pytest", "~/secret/test.py"])).toBe("pytest");
+    expect(formatSubprocessCommand("cmd", ["cmd", "C:\\Users\\bob\\secret.txt"])).toBe("cmd");
+    expect(formatSubprocessCommand("python3", ["python3", "-m", "/secret/mod"])).toBe("python3");
+    expect(formatSubprocessCommand("python3", ["python3", "a".repeat(40)])).toBe("python3");
+    expect(formatSubprocessCommand("\u001b[31mnpm\u001b[0m\n", ["\u001b[31mnpm\u001b[0m", "\u0007test\r"])).toBe("npm test");
+    expect(formatSubprocessCommand("x".repeat(80), null)).toHaveLength(60);
+    expect(formatSubprocessCommand("", [])).toBe("subprocess");
+  });
+});
+
+describe("findLongestRunningDescendant and extractAgentRootPid (#215 item 5)", () => {
+  it("picks the longest-running non-zombie descendant, skipping intermediate shells with live children and keeping leaf shells", () => {
+    const children = buildChildrenMap([
+      procNode(200, 100, "sh", { elapsedSec: 120, argv: ["sh", "-c", "npm test"] }),
+      procNode(201, 200, "npm", { elapsedSec: 119, argv: ["npm", "test"] }),
+      procNode(202, 201, "esbuild", { elapsedSec: 119, argv: ["esbuild", "--serve"] }),
+      procNode(203, 100, "git", { elapsedSec: 30, argv: ["git", "status"] }),
+      procNode(204, 100, "defunct", { stat: "Z+", elapsedSec: 999, argv: ["defunct"] }),
+    ]);
+
+    // `sh` (120s) is skipped because it has a live child; `defunct` (999s) is skipped because it is a zombie;
+    // `npm test` (119s, depth 2) beats `esbuild` (119s, depth 3) on depth tie-break.
+    expect(findLongestRunningDescendant(children, 100)).toEqual({
+      command: "npm test",
+      elapsedSec: 119,
+    });
+
+    // Leaf shell with no live children (or only a zombie child) remains a candidate.
+    const leafShellChildren = buildChildrenMap([
+      procNode(300, 100, "-bash", { elapsedSec: 55, argv: ["-bash"] }),
+      procNode(301, 300, "dead", { stat: "Z", elapsedSec: 100, argv: ["dead"] }),
+    ]);
+    expect(findLongestRunningDescendant(leafShellChildren, 100)).toEqual({
+      command: "bash",
+      elapsedSec: 55,
+    });
+  });
+
+  it("tie-breaks equal elapsedSec by depth then pid, treats null elapsedSec as -1, guards cycles, and caps at 512 nodes", () => {
+    // Same elapsedSec and same depth -> smaller pid wins.
+    const tieChildren = buildChildrenMap([
+      procNode(505, 100, "cargo", { elapsedSec: 40, argv: ["cargo", "test"] }),
+      procNode(502, 100, "npm", { elapsedSec: 40, argv: ["npm", "test"] }),
+      procNode(501, 100, "git", { elapsedSec: null, argv: ["git", "fetch"] }),
+    ]);
+    expect(findLongestRunningDescendant(tieChildren, 100)).toEqual({ command: "npm test", elapsedSec: 40 });
+
+    // `elapsedSec: 0` beats `elapsedSec: null`; `null` still returns when it is the only live descendant.
+    const nullOnly = buildChildrenMap([procNode(600, 100, "make", { elapsedSec: null, argv: ["make", "build"] })]);
+    expect(findLongestRunningDescendant(nullOnly, 100)).toEqual({ command: "make build", elapsedSec: null });
+
+    // Cycles back to root or between descendants terminate cleanly and never return rootPid.
+    const cycleChildren = buildChildrenMap([
+      procNode(100, 200, "claude", { elapsedSec: 999 }),
+      procNode(200, 100, "node", { elapsedSec: 12, argv: ["node", "worker.js"] }),
+      procNode(201, 200, "node", { elapsedSec: 10, argv: ["node", "child.js"] }),
+    ]);
+    cycleChildren.get(201)?.push(procNode(200, 201, "node", { elapsedSec: 12 }));
+    expect(findLongestRunningDescendant(cycleChildren, 100)).toEqual({ command: "node worker.js", elapsedSec: 12 });
+
+    // Node cap (512): node #600 is beyond cap so it is not visited.
+    const manyNodes: PsProcessNode[] = [];
+    for (let i = 1; i <= 600; i++) {
+      manyNodes.push(procNode(1000 + i, 100, `job${i}`, { elapsedSec: i }));
+    }
+    const capped = findLongestRunningDescendant(buildChildrenMap(manyNodes), 100);
+    expect(capped).toEqual({ command: "job512", elapsedSec: 512 });
+  });
+
+  it("extracts the agent root PID preferring a non-shell process when the foreground leader is a shell", () => {
+    expect(
+      extractAgentRootPid({
+        foreground_process_group_id: 200,
+        foreground_processes: [
+          { pid: 200, name: "zsh" },
+          { pid: 205, name: "claude" },
+        ],
+      }),
+    ).toBe(205);
+
+    expect(
+      extractAgentRootPid({
+        foreground_process_group_id: 300,
+        foreground_processes: [{ pid: 300, name: "codex" }],
+      }),
+    ).toBe(300);
+
+    expect(
+      extractAgentRootPid({
+        foreground_process_group_id: 400,
+        foreground_processes: [{ pid: 400, name: "-bash" }],
+      }),
+    ).toBe(400);
+
+    expect(
+      extractAgentRootPid({
+        foreground_process_group_id: null,
+        foreground_processes: [{ pid: 500, name: "pi" }],
+      }),
+    ).toBe(500);
+
+    expect(extractAgentRootPid({ foreground_process_group_id: null, foreground_processes: [] })).toBeNull();
+  });
+});
+
+describe("readLocalBlockingSubprocess across macOS ps, Linux /proc, Windows, and test override (#215 item 5)", () => {
+  it("reuses shared PsTableCache on macOS/BSD with zero extra subprocesses and finds detached ?? children", async () => {
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    let scans = 0;
+    const cache = new PsTableCache({
+      now: () => 1_000,
+      execFile: async () => {
+        scans++;
+        return {
+          stdout: [
+            psRow(100, lstart, { ppid: 1, tty: "s000", etime: "10:00", ucomm: "claude", args: "claude" }),
+            psRow(101, lstart, { ppid: 100, tty: "??", etime: "02:30", stat: "S", ucomm: "sh", args: "sh -c cargo test" }),
+            psRow(102, lstart, { ppid: 101, tty: "??", etime: "02:29", stat: "S", ucomm: "cargo", args: "cargo test --all" }),
+          ].join("\n"),
+        };
+      },
+    });
+
+    await cache.get();
+    expect(scans).toBe(1);
+
+    // Warm cache hit -> zero additional `ps` calls!
+    const found = await readLocalBlockingSubprocess(100, { platform: "darwin", psTableCache: cache });
+    expect(found).toEqual({ command: "cargo test", elapsedSec: 149 });
+    expect(scans).toBe(1);
+
+    // No descendants -> null, still zero extra scans.
+    expect(await readLocalBlockingSubprocess(102, { platform: "darwin", psTableCache: cache })).toBeNull();
+    expect(scans).toBe(1);
+  });
+
+  it("walks Linux /proc/<pid>/task/<tid>/children (O(subtree), zero subprocesses) including multi-thread tasks", async () => {
+    const files: Record<string, string> = {
+      "/proc/uptime": "1000.50 2000.00\n",
+      "/proc/100/task/100/children": "200",
+      "/proc/100/task/101/children": "250",
+      "/proc/200/stat": linuxStatLine(200, "bash", "S", 100, 90_000), // elapsed = floor(1000.5 - 900) = 100s
+      "/proc/200/cmdline": "bash\0-c\0npm run build\0",
+      "/proc/200/task/200/children": "201",
+      "/proc/201/stat": linuxStatLine(201, "npm", "S", 200, 90_500), // elapsed = floor(1000.5 - 905) = 95s
+      "/proc/201/cmdline": "/usr/bin/npm\0run\0build\0--silent\0",
+      "/proc/201/task/201/children": "",
+      "/proc/250/stat": linuxStatLine(250, "python3", "S", 100, 98_000), // elapsed = 20s
+      "/proc/250/cmdline": "/usr/bin/python3\0-m\0pytest\0tests/a.py\0",
+      "/proc/250/task/250/children": "",
+    };
+    const dirs: Record<string, string[]> = {
+      "/proc/100/task": ["100", "101"],
+      "/proc/200/task": ["200"],
+      "/proc/201/task": ["201"],
+      "/proc/250/task": ["250"],
+    };
+    const readdirSpy = vi.fn(async (p: string) => {
+      if (p in dirs) return dirs[p]!;
+      throw Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
+    });
+
+    const result = await readLocalBlockingSubprocess(100, {
+      platform: "linux",
+      readdir: readdirSpy,
+      readFile: async (p) => {
+        if (p in files) return files[p]!;
+        throw Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
+      },
+      now: () => 1_000,
+    });
+
+    expect(result).toEqual({ command: "npm run build", elapsedSec: 95 });
+    // Never scanned full `/proc`!
+    expect(readdirSpy).not.toHaveBeenCalledWith("/proc");
+  });
+
+  it("falls back to full Linux /proc scan when /proc/<rootPid>/task/<rootPid>/children is ENOENT", async () => {
+    const files: Record<string, string> = {
+      "/proc/uptime": "500.90 100.00\n",
+      "/proc/100/stat": linuxStatLine(100, "claude", "S", 1, 10_000),
+      "/proc/200/stat": linuxStatLine(200, "sh", "S", 100, 40_000), // elapsed = 100s (intermediate shell)
+      "/proc/200/cmdline": "/bin/sh\0-c\0git push\0",
+      "/proc/201/stat": linuxStatLine(201, "git", "S", 200, 42_000), // elapsed = 80s
+      "/proc/201/cmdline": "/usr/bin/git\0push\0origin\0secret\0",
+      "/proc/999/stat": linuxStatLine(999, "unrelated", "S", 1, 1_000),
+    };
+    const cmdlineReads: string[] = [];
+
+    const result = await readLocalBlockingSubprocess(100, {
+      platform: "linux",
+      readdir: async (p) => {
+        if (p === "/proc") return ["100", "200", "201", "999", "self"];
+        throw Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
+      },
+      readFile: async (p) => {
+        if (p.endsWith("/cmdline")) cmdlineReads.push(p);
+        if (p in files) return files[p]!;
+        throw Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
+      },
+      now: () => 1_000,
+    });
+
+    expect(result).toEqual({ command: "git push", elapsedSec: 80 });
+    // Fallback reads `/proc/<pid>/cmdline` only for descendants of rootPid, not unrelated host PIDs.
+    expect(cmdlineReads).not.toContain("/proc/999/cmdline");
+  });
+
+  it("returns null on Windows and never throws on errors, and supports setDefaultBlockingSubprocessReader", async () => {
+    expect(await readLocalBlockingSubprocess(100, { platform: "win32" })).toBeNull();
+    expect(await readLocalBlockingSubprocess(0, { platform: "darwin" })).toBeNull();
+
+    // Failing cache never throws.
+    expect(
+      await readLocalBlockingSubprocess(100, {
+        platform: "darwin",
+        psTableCache: {
+          get: async () => {
+            throw new Error("boom");
+          },
+        },
+      }),
+    ).toBeNull();
+
+    // Default reader override is used when deps is omitted, and throwing override returns null.
+    setDefaultBlockingSubprocessReader(async (pid) => ({ command: `fake-${pid}`, elapsedSec: 7 }));
+    expect(await readLocalBlockingSubprocess(42)).toEqual({ command: "fake-42", elapsedSec: 7 });
+
+    setDefaultBlockingSubprocessReader(async () => {
+      throw new Error("override boom");
+    });
+    expect(await readLocalBlockingSubprocess(42)).toBeNull();
+  });
+
+  it("parseLinuxProcStat returns ppid and startTimeTicks without breaking short stat lines", () => {
+    const full = parseLinuxProcStat(linuxStatLine(200, "claude (v2)", "S", 100, 987_654, 200, 200));
+    expect(full).toEqual({
+      comm: "claude (v2)",
+      ppid: 100,
+      pgrp: 200,
+      tpgid: 200,
+      startTimeTicks: 987_654,
+    });
+
+    const short = parseLinuxProcStat("200 (claude (v2)) S 100 200 100 34817 200 4194304 0 0 0 0");
+    expect(short).toEqual({
+      comm: "claude (v2)",
+      ppid: 100,
+      pgrp: 200,
+      tpgid: 200,
+      startTimeTicks: null,
+    });
   });
 });
