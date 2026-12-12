@@ -654,9 +654,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
         env: {},
         execRex: async (args, opts) => {
           rexCalls.push({ args: [...args], stdin: opts?.stdin });
-          if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "0.5.2" }), stderr: "" };
-          const rest = args.slice(1);
+          const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
           const cmd = rest[0];
+          if (cmd === "version") return { stdout: JSON.stringify({ rex_version: "0.5.2" }), stderr: "" };
           if (cmd === "server" && rest[1] === "status") {
             return { stdout: JSON.stringify({ rex_version: "0.5.2", session_count: 1 }), stderr: "" };
           }

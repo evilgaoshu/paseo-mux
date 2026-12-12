@@ -71,6 +71,9 @@ function matchFixtureCase(
 
   // 2. Semantic fallback for dynamic parameters (e.g. caller cwd/label/payload/command args).
   const rest = args[0] === "--autostart=false" ? args.slice(1) : [...args];
+  if (rest[0] === "version" && rest[1] === "--json") {
+    return bundle.byId.get("version-json") ?? null;
+  }
   if (rest[0] === "new") {
     return bundle.byId.get("workspace-create") ?? null;
   }

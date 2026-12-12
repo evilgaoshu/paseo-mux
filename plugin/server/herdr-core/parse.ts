@@ -1,7 +1,7 @@
-import { readlink } from "node:fs/promises";
 import { basename } from "node:path";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
 import { toHcPaneId } from "./ids.js";
 
 export const DEFAULT_SPACE_ID = "default";
@@ -109,14 +109,8 @@ export interface HcSpaceDoc {
   tabs?: Array<{ id: string; name?: string }>;
 }
 
-export async function defaultResolveTty(pid: number): Promise<string | null> {
-  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return null;
-  try {
-    const target = await readlink(`/proc/${pid}/fd/0`);
-    return target.startsWith("/dev/pts/") || target.startsWith("/dev/tty") ? target : null;
-  } catch {
-    return null;
-  }
+export function defaultResolveTty(pid: number, deps?: ResolveLocalTtyDeps): Promise<string | null> {
+  return resolveLocalProcessTty(pid, deps);
 }
 
 /** Normalize `herdr-core` OSC 7501 `status.app` names to canonical backend/paseo-mux agent kinds. */
