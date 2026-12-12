@@ -12,7 +12,7 @@ import type {
 } from "../backend/protocol.js";
 import { isShellForeground } from "../shell.js";
 import { isHerdrCoreId, parseHcPaneId, parseHcTabId, parseHcWorkspaceId, toHcPaneId, toHcTabId, toHcWorkspaceId } from "./ids.js";
-import { DEFAULT_REQUEST_TIMEOUT_MS, PROMPT_REQUEST_TIMEOUT_MS } from "./transport.js";
+import { DEFAULT_REQUEST_TIMEOUT_MS, HC_SEND_TIMEOUT_MS } from "./transport.js";
 import {
   buildProcessInfo,
   DEFAULT_SPACE_ID,
@@ -358,7 +358,7 @@ export class HerdrCoreAgents {
       await this.rpc.rpcCall(
         "terminal.send",
         { terminal: addr, text: commandLine, force: false },
-        PROMPT_REQUEST_TIMEOUT_MS,
+        HC_SEND_TIMEOUT_MS,
         options.signal,
       );
 
@@ -476,7 +476,7 @@ export class HerdrCoreAgents {
     const sendResult = (await this.rpc.rpcCall(
       "terminal.send",
       { terminal: addr, text: params.text, force: false },
-      PROMPT_REQUEST_TIMEOUT_MS,
+      HC_SEND_TIMEOUT_MS,
       options.signal,
     )) as { turn?: number; started?: boolean | null };
     this.snapshots.invalidate();

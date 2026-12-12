@@ -1,3 +1,6 @@
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
@@ -292,6 +295,24 @@ describe("launchAgent", () => {
       const error = await failure(launchAgent({ ...sim.deps(), checkDirectory: undefined }, adapter, config("/definitely/not/here"), new AbortController().signal));
       expect(error.code).toBe("invalid_cwd");
       expect(sim.calls).toEqual([]);
+    });
+
+    it("default directory check rejects a non-enterable (chmod 000) directory", async () => {
+      if (process.getuid?.() === 0) return;
+      const root = await mkdtemp(join(tmpdir(), "launch-noexec-"));
+      const noExec = join(root, "noexec");
+      await mkdir(noExec);
+      await chmod(noExec, 0o000);
+      try {
+        const sim = new Sim();
+        const error = await failure(launchAgent({ ...sim.deps(), checkDirectory: undefined }, adapter, config(noExec), new AbortController().signal));
+        expect(error.code).toBe("invalid_cwd");
+        expect(error.resources).toBeUndefined();
+        expect(sim.calls).toEqual([]);
+      } finally {
+        await chmod(noExec, 0o700).catch(() => undefined);
+        await rm(root, { recursive: true, force: true });
+      }
     });
   });
 
