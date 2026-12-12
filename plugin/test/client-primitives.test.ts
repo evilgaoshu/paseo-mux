@@ -197,4 +197,67 @@ describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", 
       props: { name: "ArrowDown", size: 12, color: "#aaa" },
     });
   });
+
+  it("renders SearchIcon and applies desktop hover/focus styles on Button, RowButton, IconButton, and Chip (suppressing when disabled)", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const primitivesPath = "../client/ui/primitives.js";
+    const { useStyles } = (await import(stylesPath)) as {
+      useStyles: (theme: typeof THEME, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const { Button, Chip, IconButton, RowButton, SearchIcon } = (await import(primitivesPath)) as {
+      Button: (props: Record<string, unknown>) => ElementNode;
+      Chip: (props: Record<string, unknown>) => ElementNode;
+      IconButton: (props: Record<string, unknown>) => ElementNode;
+      RowButton: (props: Record<string, unknown>) => ElementNode;
+      SearchIcon: (props: Record<string, unknown>) => ElementNode;
+    };
+
+    expect(SearchIcon({ color: "#999" })).toMatchObject({
+      type: "Icon",
+      props: { name: "Search", size: 14, color: "#999" },
+    });
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const styles = useStyles(THEME, false);
+    type StyleFn = (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+
+    const btn = Button({ label: "+ New", kind: "primary", onPress: vi.fn(), styles });
+    const btnStyle = btn.props!.style as StyleFn;
+    expect(btnStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([styles.primary, styles.hovered, styles.focused]),
+    );
+    expect(btnStyle({ pressed: true, hovered: false, focused: false })).toEqual(
+      expect.arrayContaining([styles.primary, styles.pressed]),
+    );
+
+    const disabledBtn = Button({ label: "+ New", disabled: true, onPress: vi.fn(), styles });
+    const disabledBtnStyle = disabledBtn.props!.style as StyleFn;
+    expect(disabledBtnStyle({ pressed: true, hovered: true, focused: true })).not.toContain(styles.hovered);
+    expect(disabledBtnStyle({ pressed: true, hovered: true, focused: true })).not.toContain(styles.focused);
+    expect(disabledBtnStyle({ pressed: true, hovered: true, focused: true })).toContain(styles.disabled);
+
+    const rowBtn = RowButton({ label: "Open chat", accessibilityLabel: "Open chat", on: true, onPress: vi.fn(), styles });
+    const rowBtnStyle = rowBtn.props!.style as StyleFn;
+    expect(rowBtnStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([styles.rowButtonOn, styles.hovered, styles.focused]),
+    );
+
+    const iconBtn = IconButton({ icon: "RefreshCw", label: "Refresh", onPress: vi.fn(), styles });
+    const iconBtnStyle = iconBtn.props!.style as StyleFn;
+    expect(iconBtnStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([styles.iconButton, styles.surfaceHovered, styles.focused]),
+    );
+
+    const unselectedChip = Chip({ label: "Idle", selected: false, onPress: vi.fn(), styles, theme: THEME });
+    const unselectedChipStyle = unselectedChip.props!.style as StyleFn;
+    expect(unselectedChipStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([styles.chip, styles.controlHovered, styles.focused]),
+    );
+
+    const selectedChip = Chip({ label: "All", selected: true, onPress: vi.fn(), styles, theme: THEME });
+    const selectedChipStyle = selectedChip.props!.style as StyleFn;
+    expect(selectedChipStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([styles.chipOn, styles.hovered, styles.focused]),
+    );
+  });
 });

@@ -108,10 +108,15 @@ vi.mock("../client/ui/hooks.js", () => ({
   useTick: useTickSpy,
 }));
 
+const mockStyles = new Proxy<Record<string, Record<string, unknown>>>(
+  {},
+  { get: (target, key) => (typeof key === "string" ? (target[key] ??= { __styleKey: key }) : undefined) },
+);
+
 vi.mock("../client/ui/styles.js", () => ({
   SPACE: { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 },
   toneColor: (_theme: unknown, tone: string) => tone,
-  useStyles: () => new Proxy({}, { get: () => ({}) }),
+  useStyles: () => mockStyles,
 }));
 
 const AgentGroupBadge = () => null;
@@ -125,6 +130,7 @@ const HostBadge = () => null;
 const HostIcon = () => null;
 const IconButton = () => null;
 const RowButton = () => null;
+const SearchIcon = () => null;
 const SortDirectionIcon = () => null;
 const SortIcon = () => null;
 const StatusIcon = () => null;
@@ -136,7 +142,7 @@ const NewSheet = () => null;
 const BackendsSheet = () => null;
 const SortSheet = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SortDirectionIcon, SortIcon, StatusIcon }));
+vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
@@ -1197,6 +1203,60 @@ describe("MuxOverviewScreen virtualized list", () => {
     (backendsBtn[0]!.props!.onPress as () => void)();
     const afterOpen = await renderOverview(data);
     expect(collectElements(afterOpen, (el) => el.type === BackendsSheet)[0]!.props?.open).toBe(true);
+  });
+
+  it("renders SearchIcon inside searchBox, toggles searchBoxFocused on input focus/blur, and wires hover/focus on header Pressables", async () => {
+    const data = { connection, piEnabled: true, chatError: null, workspaces: twoWorkspaces() };
+    const unfocusedTree = await renderOverview(data);
+    const header = overviewList(unfocusedTree).props?.ListHeaderComponent as ElementNode;
+
+    const searchInput = collectElements(header, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!;
+    const searchBox = collectElements(
+      header,
+      (el) => el.type === "View" && Array.isArray(el.props?.style) && el.props.style.includes(mockStyles.searchBox),
+    )[0]!;
+    expect(searchBox).toBeDefined();
+    expect(searchBox.props?.style).not.toContain(mockStyles.searchBoxFocused);
+
+    // Decorative SearchIcon sits inside searchBox wrapped in an accessibility-hidden View.
+    const searchIcons = collectElements(searchBox, (el) => el.type === SearchIcon);
+    expect(searchIcons).toHaveLength(1);
+    expect(searchIcons[0]!.props).toMatchObject({ size: 14, color: theme.colors.foregroundMuted });
+
+    // Focusing the search input applies searchBoxFocused and brightens the SearchIcon.
+    (searchInput.props!.onFocus as () => void)();
+    const focusedTree = await renderOverview(data);
+    const focusedHeader = overviewList(focusedTree).props?.ListHeaderComponent as ElementNode;
+    const focusedSearchBox = collectElements(
+      focusedHeader,
+      (el) => el.type === "View" && Array.isArray(el.props?.style) && el.props.style.includes(mockStyles.searchBox),
+    )[0]!;
+    expect(focusedSearchBox.props?.style).toContain(mockStyles.searchBoxFocused);
+    expect(collectElements(focusedSearchBox, (el) => el.type === SearchIcon)[0]!.props?.color).toBe(theme.colors.foreground);
+
+    // Blurring clears searchBoxFocused.
+    const focusedInput = collectElements(focusedHeader, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!;
+    (focusedInput.props!.onBlur as () => void)();
+    const blurredTree = await renderOverview(data);
+    const blurredHeader = overviewList(blurredTree).props?.ListHeaderComponent as ElementNode;
+    const blurredSearchBox = collectElements(
+      blurredHeader,
+      (el) => el.type === "View" && Array.isArray(el.props?.style) && el.props.style.includes(mockStyles.searchBox),
+    )[0]!;
+    expect(blurredSearchBox.props?.style).not.toContain(mockStyles.searchBoxFocused);
+
+    // Backends trigger and sort trigger respond to hovered and focused callbacks.
+    const backendsBtn = collectElements(header, (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"))[0]!;
+    const backendsStyle = backendsBtn.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(backendsStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([mockStyles.backendsLink, mockStyles.hovered, mockStyles.focused]),
+    );
+
+    const sortBtn = collectElements(header, (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"))[0]!;
+    const sortStyle = sortBtn.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(sortStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([mockStyles.sortTrigger, mockStyles.controlHovered, mockStyles.focused]),
+    );
   });
 
   it("keeps the loading, no-workspaces and nothing-matches states as the list's empty component", async () => {

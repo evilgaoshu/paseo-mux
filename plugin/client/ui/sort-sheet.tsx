@@ -9,7 +9,7 @@ import {
   type SortDirection,
 } from "../view.js";
 import { Chip, GroupByIcon, SheetSection } from "./primitives.js";
-import { toneColor, type Styles, type Theme } from "./styles.js";
+import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 /**
  * Paseo-native modal picker for overview grouping & sort direction.
@@ -66,10 +66,12 @@ export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
                   accessibilityState={{ checked: selected }}
                   accessibilityLabel={`${option.label}, ${option.description}`}
                   onPress={() => selectDimension(option.id, option.defaultDir)}
-                  style={({ pressed }) => [
+                  style={({ pressed, hovered, focused }: WebPressableState) => [
                     styles.sortOption,
                     index === 0 && { borderTopWidth: 0 },
                     selected && styles.sortOptionSelected,
+                    hovered && (selected ? styles.hovered : styles.surfaceHovered),
+                    focused && styles.focusedInset,
                     pressed && styles.pressed,
                   ]}
                 >

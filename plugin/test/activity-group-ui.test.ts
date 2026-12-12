@@ -555,4 +555,72 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     )!;
     expect(detailNode.props?.selectable).toBe(true);
   });
+
+  it("applies desktop hover highlight and keyboard focus ring on header and expandable step Pressables, suppressing hover/focus when disabled", async () => {
+    const mod = await loadActivityGroupRowModule();
+    const darkPalette = derivePalette(DARK_COLORS);
+    const renderRow = (data: ActivityGroupData): ElementNode => {
+      stateCursor = 0;
+      const wrapped = mod.ActivityGroupRow({
+        agentId: "agent-1",
+        item: { type: "plugin", kind: ACTIVITY_GROUP_KIND, version: ACTIVITY_GROUP_VERSION, data },
+        theme: darkTheme,
+        timestamp: new Date(),
+        host: { id: "local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+      });
+      return wrapped.type.type(wrapped.props);
+    };
+    const flattenStyle = (entries: unknown): Record<string, unknown> => {
+      if (!Array.isArray(entries)) return (entries as Record<string, unknown>) ?? {};
+      return Object.assign({}, ...entries.filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === "object"));
+    };
+
+    const expandableData: ActivityGroupData = {
+      status: "completed",
+      counts: zeroCounts({ command: 1 }),
+      steps: [makeStep("s1", { detail: "ok" })],
+    };
+    const collapsed = renderRow(expandableData);
+    const header = collectElements(collapsed, (el) => el.type === "Pressable")[0]!;
+    const headerStyleFn = header.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+
+    expect(flattenStyle(headerStyleFn({ pressed: false, hovered: false, focused: false })).backgroundColor).toBeUndefined();
+    expect(flattenStyle(headerStyleFn({ pressed: false, hovered: true, focused: false }))).toMatchObject({
+      backgroundColor: darkPalette.hoverSurface,
+    });
+    expect(flattenStyle(headerStyleFn({ pressed: false, hovered: false, focused: true }))).toMatchObject({
+      outlineWidth: 2,
+      outlineStyle: "solid",
+      outlineColor: darkPalette.borderFocus,
+    });
+    expect(flattenStyle(headerStyleFn({ pressed: true, hovered: true, focused: false }))).toMatchObject({
+      opacity: 0.75,
+    });
+    expect(flattenStyle(headerStyleFn({ pressed: true, hovered: true, focused: false })).backgroundColor).toBeUndefined();
+
+    // Expand to verify step Pressable hover & focus states too.
+    (header.props!.onPress as () => void)();
+    const expanded = renderRow(expandableData);
+    const stepBtn = collectElements(expanded, (el) => el.type === "Pressable")[1]!;
+    const stepStyleFn = stepBtn.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(flattenStyle(stepStyleFn({ pressed: false, hovered: true, focused: false }))).toMatchObject({
+      backgroundColor: darkPalette.hoverSurface,
+    });
+    expect(flattenStyle(stepStyleFn({ pressed: false, hovered: false, focused: true }))).toMatchObject({
+      outlineWidth: 2,
+      outlineStyle: "solid",
+      outlineColor: darkPalette.borderFocus,
+    });
+
+    // Disabled group (no steps, no omittedSteps): hover and focus styles are suppressed.
+    resetHooks();
+    const emptyTree = renderRow({ status: "completed", counts: zeroCounts(), steps: [] });
+    const disabledHeader = collectElements(emptyTree, (el) => el.type === "Pressable")[0]!;
+    expect(disabledHeader.props?.disabled).toBe(true);
+    const disabledStyleFn = disabledHeader.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    const disabledHoveredFocused = flattenStyle(disabledStyleFn({ pressed: false, hovered: true, focused: true }));
+    expect(disabledHoveredFocused.backgroundColor).toBeUndefined();
+    expect(disabledHoveredFocused.outlineWidth).toBeUndefined();
+  });
 });

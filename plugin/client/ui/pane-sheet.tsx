@@ -30,7 +30,7 @@ import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
 import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenAgentInFlight, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
-import type { Navigation, Styles, Theme } from "./styles.js";
+import type { Navigation, Styles, Theme, WebPressableState } from "./styles.js";
 
 interface RemotePaneBannerSpec {
   readonly tone: "accent" | "warning";
@@ -198,7 +198,13 @@ function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }
       disabled={disabled}
       onPress={onToggle}
       hitSlop={{ top: 6, bottom: 6, left: 0, right: 0 }}
-      style={({ pressed }) => [styles.checkboxRow, pressed && !disabled && styles.pressed, disabled && styles.disabled]}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        styles.checkboxRow,
+        hovered && !disabled && styles.surfaceHovered,
+        focused && !disabled && styles.focused,
+        pressed && !disabled && styles.pressed,
+        disabled && styles.disabled,
+      ]}
     >
       <View style={[styles.checkboxBox, checked && styles.checkboxBoxChecked]}>
         {checked ? (

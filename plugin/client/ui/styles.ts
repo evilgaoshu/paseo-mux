@@ -1,11 +1,16 @@
 import { useMemo } from "react";
-import { Platform } from "react-native";
+import { Platform, type PressableStateCallbackType } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { StatusTone } from "../helpers.js";
 import { derivePalette, type DerivedPalette } from "./theme-colors.js";
 
 export type Theme = PluginScreenProps["theme"];
 export type Navigation = PluginScreenProps["navigation"];
+/** React Native Web extends `PressableStateCallbackType` with desktop `hovered` and keyboard `focused` flags. */
+export type WebPressableState = PressableStateCallbackType & {
+  readonly hovered?: boolean;
+  readonly focused?: boolean;
+};
 
 /** Spacing scale and radii aligned with Paseo's native geometry (full-pill buttons, chips, and badges). */
 export const SPACE = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 } as const;
@@ -120,13 +125,27 @@ export function useStyles(theme: Theme, compact: boolean) {
         borderRadius: RADIUS.md,
         minHeight: compact ? HIT : 38,
       },
+      searchBoxFocused: {
+        borderColor: p.borderFocus,
+        outlineColor: p.borderFocus,
+        outlineWidth: 2,
+        outlineStyle: "solid" as const,
+        outlineOffset: 0,
+      },
+      searchIcon: {
+        paddingLeft: SPACE.md,
+        flexShrink: 0,
+      },
       search: {
         flex: 1,
         minWidth: 0,
-        paddingHorizontal: SPACE.md,
+        paddingLeft: SPACE.sm,
+        paddingRight: SPACE.md,
         minHeight: compact ? HIT : 38,
         color: c.foreground,
         fontSize: 14,
+        outlineWidth: 0,
+        outlineColor: "transparent",
       },
       sortTrigger: {
         flexDirection: "row" as const,
@@ -173,6 +192,21 @@ export function useStyles(theme: Theme, compact: boolean) {
       rowButtonTextWarn: { color: p.statusWarning, fontSize: 12, fontWeight: "600" as const },
 
       pressed: { opacity: 0.85 },
+      hovered: { opacity: 0.92 },
+      surfaceHovered: { backgroundColor: p.hoverSurface },
+      controlHovered: { backgroundColor: p.hoverControl },
+      focused: {
+        outlineColor: p.borderFocus,
+        outlineWidth: 2,
+        outlineStyle: "solid" as const,
+        outlineOffset: 1,
+      },
+      focusedInset: {
+        outlineColor: p.borderFocus,
+        outlineWidth: 2,
+        outlineStyle: "solid" as const,
+        outlineOffset: -2,
+      },
       disabled: { opacity: 0.5 },
       iconButton: {
         width: iconSize,
@@ -358,8 +392,23 @@ export function useStyles(theme: Theme, compact: boolean) {
         fontSize: 14,
         alignSelf: "stretch" as const,
       },
+      inputFocused: {
+        borderColor: p.borderFocus,
+        outlineColor: p.borderFocus,
+        outlineWidth: 2,
+        outlineStyle: "solid" as const,
+        outlineOffset: 0,
+      },
       list: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, marginTop: SPACE.xs, maxHeight: compact ? 220 : 280 },
       option: { paddingHorizontal: SPACE.md, paddingVertical: compact ? SPACE.md : SPACE.sm, borderTopColor: c.border, borderTopWidth: 1 },
+      optionHovered: { backgroundColor: p.hoverSurface },
+      optionFocused: {
+        backgroundColor: p.hoverSurface,
+        outlineColor: p.borderFocus,
+        outlineWidth: 2,
+        outlineStyle: "solid" as const,
+        outlineOffset: -2,
+      },
       optionLine: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "space-between" as const, gap: SPACE.sm },
     };
   }, [theme, compact]);

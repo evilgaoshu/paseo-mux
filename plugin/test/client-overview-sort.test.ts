@@ -448,6 +448,13 @@ describe("SortSheet Paseo-native picker", () => {
     expect(collectElements(radios[4], (el) => el.type === "Icon" && el.props?.name === "Check")).toEqual([]);
     expect(collectElements(tree, (el) => el.type === "Text" && el.props?.children === "✓")).toEqual([]);
 
+    // Radio Pressables apply hover and inset focus styles cleanly.
+    type StyleFn = (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    const selectedStyle = (radios[0]!.props!.style as StyleFn)({ pressed: false, hovered: true, focused: true });
+    const unselectedStyle = (radios[4]!.props!.style as StyleFn)({ pressed: false, hovered: true, focused: true });
+    expect(selectedStyle).toEqual(expect.arrayContaining([expect.objectContaining({ opacity: 0.92 }), expect.objectContaining({ outlineWidth: 2, outlineOffset: -2 })]));
+    expect(unselectedStyle).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: expect.any(String) }), expect.objectContaining({ outlineWidth: 2, outlineOffset: -2 })]));
+
     // Tapping Activity switches to activity with its default direction ("desc" = newest first) and closes.
     (radios[4]!.props!.onPress as () => void)();
     expect(onChange).toHaveBeenCalledWith({ by: "activity", dir: "desc" });
