@@ -78,6 +78,9 @@ interface HooksModule {
   useOpenAgentInFlight: (terminalId: string) => boolean;
   OPTIMISTIC_BIND_TTL_MS: number;
   REMOTE_HOST_QUERY_KEY_PREFIX: readonly ["mux", "remote-host"];
+  REMOTE_HOST_REFETCH_MS: number;
+  WINDOW_ATTENTION_CHECK_MS: number;
+  WINDOW_IDLE_MS: number;
   remoteHostQueryKey: (serverId: string) => readonly ["mux", "remote-host", string];
   useRemoteHosts: (
     workspaces: readonly OverviewWorkspace[],
@@ -306,10 +309,17 @@ vi.mock("react", async () => {
   };
 });
 
+let mockPlatformOS: string | undefined = undefined;
+
 vi.mock("react-native", () => ({
   AppState: {
     currentState: "active",
     addEventListener: vi.fn(() => ({ remove: vi.fn() })),
+  },
+  Platform: {
+    get OS() {
+      return mockPlatformOS;
+    },
   },
 }));
 
@@ -555,6 +565,7 @@ function trackMount<T>(renderFn: () => T) {
 
 beforeEach(() => {
   activeQueryClient = new QueryClient();
+  mockPlatformOS = undefined;
   sdkMode = "modern";
   mockHosts = [];
   mockRemoteClients = new Map();
@@ -582,6 +593,8 @@ afterEach(() => {
     mountedCleanups.pop()?.();
   }
   activeQueryClient.clear();
+  Reflect.deleteProperty(globalThis, "document");
+  Reflect.deleteProperty(globalThis, "window");
   vi.useRealTimers();
 });
 
@@ -1274,6 +1287,120 @@ describe("useRemoteHosts", () => {
       { queryKey: remoteHostQueryKey("srv_homelab"), enabled: false },
       { queryKey: remoteHostQueryKey("srv_rexbox"), enabled: false },
     ]);
+  });
+
+  it("pauses remote-host polling when a visible desktop window is blurred or idle, refreshes in-scope hosts immediately on focus return, and preserves RN/mobile fallback (#154)", async () => {
+    vi.useFakeTimers();
+    mockPlatformOS = "web";
+    let hasFocus = true;
+    const winListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    Object.defineProperty(globalThis, "document", {
+      value: {
+        visibilityState: "visible",
+        hasFocus: () => hasFocus,
+        addEventListener: vi.fn((type: string, fn: () => void) => {
+          const set = docListeners.get(type) ?? new Set<() => void>();
+          set.add(fn);
+          docListeners.set(type, set);
+        }),
+        removeEventListener: vi.fn((type: string, fn: () => void) => {
+          docListeners.get(type)?.delete(fn);
+        }),
+      },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        addEventListener: vi.fn((type: string, fn: () => void) => {
+          const set = winListeners.get(type) ?? new Set<() => void>();
+          set.add(fn);
+          winListeners.set(type, set);
+        }),
+        removeEventListener: vi.fn((type: string, fn: () => void) => {
+          winListeners.get(type)?.delete(fn);
+        }),
+      },
+      configurable: true,
+      writable: true,
+    });
+    const dispatchWin = (type: string) => {
+      for (const fn of winListeners.get(type) ?? []) fn();
+    };
+
+    const { REMOTE_HOST_REFETCH_MS, WINDOW_ATTENTION_CHECK_MS, WINDOW_IDLE_MS, useRemoteHosts } = await loadHooks();
+    mockHosts = [
+      { serverId: "srv_local", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_homelab", label: "homelab", status: "online" },
+      { serverId: "srv_sgcc", label: "sgcc", status: "online" },
+    ];
+    const homelab = makeMockRemoteClient({
+      entries: [makeRemoteAgentEntry({ id: "remote-agent-t3", terminalId: "hc:t3" })],
+    });
+    const sgcc = makeMockRemoteClient();
+    mockRemoteClients.set("srv_homelab", homelab);
+    mockRemoteClients.set("srv_sgcc", sgcc);
+    const workspaces = [
+      makeWorkspace([makeAgent({ terminalId: "hc:homelab/t3" }), makeAgent({ terminalId: "hc:sgcc/t6" })]),
+    ];
+
+    // Filter to homelab only so we also verify out-of-scope hosts stay untouched on focus return.
+    const hook = trackMount(() => useRemoteHosts(workspaces, "srv_local", "homelab"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    expect(homelab.agents.list).toHaveBeenCalledTimes(1);
+    expect(sgcc.agents.list).not.toHaveBeenCalled();
+    expect(typeof lastUseQueriesInput?.[0]?.refetchInterval).toBe("function");
+
+    // Blur while visible: periodic polling stops (`refetchInterval: false`), cached status stays rendered, zero polls fire.
+    hasFocus = false;
+    dispatchWin("blur");
+    expect(lastUseQueriesInput?.[0]?.enabled).toBe(true);
+    expect(lastUseQueriesInput?.[0]?.refetchInterval).toBe(false);
+    expect(hook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    await vi.advanceTimersByTimeAsync(REMOTE_HOST_REFETCH_MS * 3);
+    expect(homelab.agents.list).toHaveBeenCalledTimes(1);
+    expect(sgcc.agents.list).not.toHaveBeenCalled();
+
+    // Focus returns: refreshes ONLY in-scope homelab immediately and resumes polling.
+    hasFocus = true;
+    dispatchWin("focus");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(homelab.agents.list).toHaveBeenCalledTimes(2);
+    expect(sgcc.agents.list).not.toHaveBeenCalled();
+    expect(typeof lastUseQueriesInput?.[0]?.refetchInterval).toBe("function");
+
+    // Blur, then focus returns via cross-origin iframe (`hasFocus()` without `window` `focus`): wakes and refreshes.
+    hasFocus = false;
+    dispatchWin("blur");
+    expect(lastUseQueriesInput?.[0]?.refetchInterval).toBe(false);
+    hasFocus = true;
+    await vi.advanceTimersByTimeAsync(WINDOW_ATTENTION_CHECK_MS);
+    expect(homelab.agents.list).toHaveBeenCalledTimes(3);
+    expect(typeof lastUseQueriesInput?.[0]?.refetchInterval).toBe("function");
+
+    // Idle for WINDOW_IDLE_MS pauses remote polling; input wakes and refreshes immediately.
+    await vi.advanceTimersByTimeAsync(WINDOW_IDLE_MS);
+    expect(lastUseQueriesInput?.[0]?.refetchInterval).toBe(false);
+    const countAtIdle = homelab.agents.list.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(REMOTE_HOST_REFETCH_MS * 3);
+    expect(homelab.agents.list).toHaveBeenCalledTimes(countAtIdle);
+
+    dispatchWin("pointerdown");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(homelab.agents.list).toHaveBeenCalledTimes(countAtIdle + 1);
+    expect(typeof lastUseQueriesInput?.[0]?.refetchInterval).toBe("function");
+
+    // Mobile/RN (`Platform.OS === "ios"`) ignores `document.hasFocus() === false` and keeps polling active.
+    hook.unmount();
+    mockPlatformOS = "ios";
+    hasFocus = false;
+    const mobileHook = trackMount(() => useRemoteHosts(workspaces, "srv_local", "homelab"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mobileHook.current.byMachine.get("homelab")?.kind).toBe("ready");
+    expect(lastUseQueriesInput?.[0]?.enabled).toBe(true);
+    expect(typeof lastUseQueriesInput?.[0]?.refetchInterval).toBe("function");
   });
 });
 

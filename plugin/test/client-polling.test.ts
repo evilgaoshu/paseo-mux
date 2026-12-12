@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { environmentManager, focusManager, QueryClient, QueryObserver } from "@tanstack/query-core";
 import { OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS } from "../client/helpers.js";
+import { DEFAULT_STATE_POLL_LEASE_MS } from "../server/rpc-state-poll.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
@@ -121,8 +122,15 @@ vi.mock("react", async () => {
   };
 });
 
+let mockPlatformOS: string | undefined = undefined;
+
 vi.mock("react-native", () => ({
   AppState: appStateMock,
+  Platform: {
+    get OS() {
+      return mockPlatformOS;
+    },
+  },
   Pressable: "Pressable",
   Text: "Text",
   View: "View",
@@ -178,6 +186,7 @@ vi.mock("../client/ui/primitives.js", () => ({
 
 beforeEach(() => {
   resetHookRuntime();
+  mockPlatformOS = undefined;
   appStateListeners.clear();
   appStateMock.currentState = "active";
   appStateMock.addEventListener.mockClear();
@@ -189,6 +198,7 @@ beforeEach(() => {
 afterEach(() => {
   resetHookRuntime();
   Reflect.deleteProperty(globalThis, "document");
+  Reflect.deleteProperty(globalThis, "window");
 });
 
 async function loadHooks() {
@@ -196,9 +206,11 @@ async function loadHooks() {
   const modPath = "../client/ui/hooks.js";
   return (await import(modPath)) as {
     OVERVIEW_ERROR_REFETCH_MAX_MS: number;
+    WINDOW_IDLE_MS: number;
+    WINDOW_ATTENTION_CHECK_MS: number;
     overviewErrorRefetchMs: (consecutiveErrors: number) => number;
     isForegroundState: (appState?: string, visibilityState?: string) => boolean;
-    overviewQueryOptions: (foreground: boolean) => {
+    overviewQueryOptions: (foreground: boolean, active?: boolean) => {
       queryKey: readonly string[];
       enabled: boolean;
       retry: number;
@@ -210,6 +222,7 @@ async function loadHooks() {
       staleTime: number;
     };
     useAppForeground: (enabled?: boolean) => boolean;
+    useWindowAttention: (enabled?: boolean) => boolean;
     useOverview: () => { query: Record<string, unknown>; refresh: () => void; refreshing: boolean };
     useTick: (intervalMs: number | null) => number;
   };
@@ -535,6 +548,212 @@ describe("overview polling interval & background pause", () => {
       expect(appStateListeners.size).toBe(0);
       expect(visibilityListeners.size).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops useOverview polling when a visible desktop window is blurred or idle, refreshes immediately on focus/activity return, and lets the server 60s statePoll lease expire (#154)", async () => {
+    vi.useFakeTimers();
+    try {
+      mockPlatformOS = "web";
+      let hasFocus = true;
+      let visibilityState: "visible" | "hidden" = "visible";
+      const docListeners = new Map<string, Set<() => void>>();
+      const winListeners = new Map<string, Set<() => void>>();
+      const fakeDocument = {
+        get visibilityState() {
+          return visibilityState;
+        },
+        hasFocus: () => hasFocus,
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          const set = docListeners.get(type) ?? new Set<() => void>();
+          set.add(cb);
+          docListeners.set(type, set);
+        }),
+        removeEventListener: vi.fn((type: string, cb: () => void) => {
+          docListeners.get(type)?.delete(cb);
+        }),
+      };
+      const fakeWindow = {
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          const set = winListeners.get(type) ?? new Set<() => void>();
+          set.add(cb);
+          winListeners.set(type, set);
+        }),
+        removeEventListener: vi.fn((type: string, cb: () => void) => {
+          winListeners.get(type)?.delete(cb);
+        }),
+      };
+      Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true, writable: true });
+
+      const dispatchWin = (type: string) => {
+        for (const cb of winListeners.get(type) ?? []) cb();
+      };
+      const dispatchDoc = (type: string) => {
+        for (const cb of docListeners.get(type) ?? []) cb();
+      };
+
+      const { overviewQueryOptions, useOverview, WINDOW_ATTENTION_CHECK_MS, WINDOW_IDLE_MS } = await loadHooks();
+
+      // Focused visible desktop window: enabled and polling at OVERVIEW_REFETCH_MS.
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+      expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+      expect(mockRefetch).not.toHaveBeenCalled();
+
+      // Visible-but-unfocused (blurred) desktop window: stays enabled (initial load & manual refresh still work)
+      // but disables periodic refetchInterval so no overview polls keep renewing the server's 60s statePoll lease.
+      hasFocus = false;
+      dispatchWin("blur");
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: false });
+      expect(mockRefetch).not.toHaveBeenCalled();
+
+      // Focus returns: immediately refreshes (`cancelRefetch: false`) and resumes polling.
+      hasFocus = true;
+      dispatchWin("focus");
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+      expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+      expect(mockRefetch).toHaveBeenCalledTimes(1);
+      expect(mockRefetch).toHaveBeenLastCalledWith({ cancelRefetch: false });
+
+      // Blur again, then focus returns directly into a cross-origin iframe (no `focus` event or outer input):
+      // lightweight visible-only hasFocus() check catches it and refreshes immediately.
+      hasFocus = false;
+      dispatchWin("blur");
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: false });
+
+      hasFocus = true;
+      vi.advanceTimersByTime(WINDOW_ATTENTION_CHECK_MS);
+      renderHook(() => useOverview());
+      expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+      expect(mockRefetch).toHaveBeenCalledTimes(2);
+
+      // Focused but idle for WINDOW_IDLE_MS: polling stops (0 timers), input wakes immediately and refreshes.
+      vi.advanceTimersByTime(WINDOW_IDLE_MS);
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: true, refetchInterval: false });
+      expect(vi.getTimerCount()).toBe(0);
+
+      dispatchWin("keydown");
+      renderHook(() => useOverview());
+      expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+      expect(mockRefetch).toHaveBeenCalledTimes(3);
+
+      // Hidden tab stops polling AND clears attention timers; visibility return with focus refreshes immediately.
+      visibilityState = "hidden";
+      dispatchDoc("visibilitychange");
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
+      expect(vi.getTimerCount()).toBe(0);
+
+      visibilityState = "visible";
+      dispatchDoc("visibilitychange");
+      renderHook(() => useOverview());
+      expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+      expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+      expect(mockRefetch).toHaveBeenCalledTimes(4);
+
+      resetHookRuntime();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Verify with a real TanStack QueryObserver that blurred overview sends zero requests across the server's
+      // 60s `statePoll` lease window so the lease expires cleanly, and refetches immediately when focus returns.
+      const prevIsServer = environmentManager.isServer();
+      const prevFocused = focusManager.isFocused();
+      environmentManager.setIsServer(() => false);
+      focusManager.setFocused(true);
+      const queryClient = new QueryClient();
+      let unsubscribe: (() => void) | undefined;
+      try {
+        let lastOverviewAt = 0;
+        const queryFn = vi.fn(async () => {
+          lastOverviewAt = Date.now();
+          return { ok: true };
+        });
+        const observer = new QueryObserver(queryClient, {
+          ...overviewQueryOptions(true, true),
+          queryFn,
+        });
+        unsubscribe = observer.subscribe(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(queryFn).toHaveBeenCalledTimes(1);
+
+        // Focused: polls every 10s (keeps server lease alive).
+        await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS);
+        expect(queryFn).toHaveBeenCalledTimes(2);
+        expect(Date.now() - lastOverviewAt).toBeLessThan(DEFAULT_STATE_POLL_LEASE_MS);
+
+        // Blurred while visible: `active = false` stops periodic polls for > 60s -> server lease expires cleanly.
+        observer.setOptions({ ...overviewQueryOptions(true, false), queryFn });
+        await vi.advanceTimersByTimeAsync(DEFAULT_STATE_POLL_LEASE_MS + OVERVIEW_REFETCH_MS * 2);
+        expect(queryFn).toHaveBeenCalledTimes(2);
+        expect(Date.now() - lastOverviewAt).toBeGreaterThanOrEqual(DEFAULT_STATE_POLL_LEASE_MS);
+
+        // Focus returns: resume options + immediate refetch (`cancelRefetch: false`).
+        observer.setOptions({ ...overviewQueryOptions(true, true), queryFn });
+        await observer.refetch({ cancelRefetch: false });
+        expect(queryFn).toHaveBeenCalledTimes(3);
+        expect(Date.now() - lastOverviewAt).toBe(0);
+
+        // Normal 10s polling resumes.
+        await vi.advanceTimersByTimeAsync(OVERVIEW_REFETCH_MS);
+        expect(queryFn).toHaveBeenCalledTimes(4);
+      } finally {
+        unsubscribe?.();
+        queryClient.clear();
+        focusManager.setFocused(prevFocused);
+        environmentManager.setIsServer(() => prevIsServer);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps mobile/RN overview polling working without window/document focus APIs and ignores Hermes polyfills (#154)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { useOverview, WINDOW_IDLE_MS } = await loadHooks();
+
+      for (const setup of [
+        { os: "ios", doc: undefined, win: undefined },
+        { os: "android", doc: { hasFocus: () => false }, win: { addEventListener: vi.fn(), removeEventListener: vi.fn() } },
+        { os: "web", doc: { visibilityState: "visible" }, win: undefined },
+      ]) {
+        resetHookRuntime();
+        mockPlatformOS = setup.os;
+        if (setup.doc === undefined) Reflect.deleteProperty(globalThis, "document");
+        else Object.defineProperty(globalThis, "document", { value: setup.doc, configurable: true, writable: true });
+        if (setup.win === undefined) Reflect.deleteProperty(globalThis, "window");
+        else Object.defineProperty(globalThis, "window", { value: setup.win, configurable: true, writable: true });
+
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+        expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+        expect(vi.getTimerCount()).toBe(0);
+        if (setup.win) expect(setup.win.addEventListener).not.toHaveBeenCalled();
+
+        // Never idles out on RN/mobile or when document.hasFocus() is unavailable.
+        vi.advanceTimersByTime(WINDOW_IDLE_MS * 2);
+        renderHook(() => useOverview());
+        expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+
+        // RN AppState background still pauses polling cleanly.
+        appStateMock.currentState = "background";
+        for (const listener of appStateListeners) listener("background");
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
+
+        appStateMock.currentState = "active";
+        for (const listener of appStateListeners) listener("active");
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions).toMatchObject({ enabled: true });
+        expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+      }
     } finally {
       vi.useRealTimers();
     }

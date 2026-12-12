@@ -26,7 +26,6 @@ import {
   muxDiagnosticsRpc,
   muxOverviewRpc,
   muxPaneCreateRpc,
-  muxTargetRpc,
   muxWorkspaceCreateRpc,
 } from "../shared/rpc.js";
 import { muxSettings } from "../shared/settings.js";
@@ -352,8 +351,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     stops.push(stop);
 
     const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
-    const targetRes = muxTargetRpc.output.parse(await handlers.get("mux.target")!({}, { paseo: noChats }));
-    expect(targetRes.backendMode).toBe("auto");
+    expect(handlers.has("mux.target")).toBe(false);
 
     const overview = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: noChats }));
     expect(overview.connection.status).toBe("connected");

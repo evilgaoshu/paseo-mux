@@ -15,7 +15,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { muxDiagnosticsRpc, muxCompanionRpc, type PaseoUsageGuard } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
-import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, TARGET_QUERY_KEY, usageGuardBanner } from "./helpers.js";
+import { diagnosticsText, errorMessage, OVERVIEW_QUERY_KEY, usageGuardBanner } from "./helpers.js";
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
 import { Banner, Button } from "./ui/primitives.js";
 import { paletteFor, useStyles } from "./ui/styles.js";
@@ -201,56 +201,172 @@ const HARNESS_TOGGLES: readonly { key: HarnessSettingKey; label: string; hint: s
   { key: "enablePi", label: "Pi", hint: "Off: no new Pi discovery, import or launch. Open chats keep working." },
 ];
 
+export interface PathsDraft {
+  /** Server revision this draft was initialised or last synced against. */
+  revision: string;
+  /** Server path values at `revision` (baseline used to detect local edits). */
+  baseHerdrCoreSocket: string;
+  baseRexBin: string;
+  /** Current text in the path inputs. */
+  herdrCoreSocket: string;
+  rexBin: string;
+  /** Incremented whenever server values replace the draft so uncontrolled SettingsInput remounts. */
+  syncKey: number;
+  /**
+   * When an immediate toggle/select save in this form started while the draft matched `revision`,
+   * stores that revision so the resulting bump rebases `draft.revision` (if server paths didn't change).
+   */
+  rebaseFromRevision: string | null;
+}
+
+/**
+ * Reconciles the local paths draft against the latest server settings revision:
+ * - Clean drafts auto-sync to newer server values and revision (bumping `syncKey` when path values changed).
+ * - Dirty drafts created right before this form's own non-path save rebase onto the new revision when server paths
+ *   did not change.
+ * - Dirty drafts facing an external revision change keep their original `revision`, flagging a stale conflict instead
+ *   of silently overwriting newer server config.
+ */
+export function reconcilePathsDraft(
+  draft: PathsDraft,
+  settings: { revision: string; values: { herdrCoreSocketPath: string; rexBin: string } },
+): PathsDraft {
+  if (draft.revision === settings.revision) return draft;
+  const serverPathsMatchBase =
+    settings.values.herdrCoreSocketPath === draft.baseHerdrCoreSocket &&
+    settings.values.rexBin === draft.baseRexBin;
+  const isDraftEdited =
+    draft.herdrCoreSocket !== draft.baseHerdrCoreSocket ||
+    draft.rexBin !== draft.baseRexBin;
+  if (!isDraftEdited) {
+    return {
+      revision: settings.revision,
+      baseHerdrCoreSocket: settings.values.herdrCoreSocketPath,
+      baseRexBin: settings.values.rexBin,
+      herdrCoreSocket: settings.values.herdrCoreSocketPath,
+      rexBin: settings.values.rexBin,
+      syncKey: draft.syncKey + (serverPathsMatchBase ? 0 : 1),
+      rebaseFromRevision: null,
+    };
+  }
+  if (draft.rebaseFromRevision === draft.revision && serverPathsMatchBase) {
+    return {
+      ...draft,
+      revision: settings.revision,
+      rebaseFromRevision: null,
+    };
+  }
+  return draft.rebaseFromRevision === null ? draft : { ...draft, rebaseFromRevision: null };
+}
+
 function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme: PluginSurfaceProps["theme"]; compact: boolean }) {
   const queryClient = useQueryClient();
-  const [draft, setDraft] = useState(() => ({
+  const [draft, setDraft] = useState<PathsDraft>(() => ({
+    revision: settings.revision,
+    baseHerdrCoreSocket: settings.values.herdrCoreSocketPath,
+    baseRexBin: settings.values.rexBin,
     herdrCoreSocket: settings.values.herdrCoreSocketPath,
     rexBin: settings.values.rexBin,
-    revision: settings.revision,
+    syncKey: 0,
+    rebaseFromRevision: null,
   }));
+  const activeDraft = reconcilePathsDraft(draft, settings);
+  useEffect(() => {
+    if (activeDraft !== draft) setDraft(activeDraft);
+  }, [activeDraft, draft]);
+
+  const styles = useStyles(theme, compact);
   const palette = paletteFor(theme);
   const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
 
   const afterSave = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: TARGET_QUERY_KEY });
     void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
   }, [queryClient]);
 
+  const saveImmediate = useCallback(
+    async (patch: Partial<Ready["values"]>) => {
+      const priorRevision = settings.revision;
+      const shouldRebaseDraft = activeDraft.revision === priorRevision;
+      if (await settings.save({ ...settings.values, ...patch }, priorRevision)) {
+        if (shouldRebaseDraft) {
+          setDraft((d) => (d.revision === priorRevision ? { ...d, rebaseFromRevision: priorRevision } : d));
+        }
+        afterSave();
+      }
+    },
+    [settings, activeDraft.revision, afterSave],
+  );
+
   const toggleHarness = useCallback(
     async (key: HarnessSettingKey, enabled: boolean) => {
-      if (await settings.save({ ...settings.values, [key]: enabled }, settings.revision)) afterSave();
+      await saveImmediate({ [key]: enabled });
     },
-    [settings, afterSave],
+    [saveImmediate],
   );
   const toggleCompactTimeline = useCallback(
     async (compactTimeline: boolean) => {
-      if (await settings.save({ ...settings.values, compactTimeline }, settings.revision)) afterSave();
+      await saveImmediate({ compactTimeline });
     },
-    [settings, afterSave],
+    [saveImmediate],
   );
   const changeBackendMode = useCallback(
     async (backendMode: BackendMode) => {
-      if (await settings.save({ ...settings.values, backendMode }, settings.revision)) afterSave();
+      await saveImmediate({ backendMode });
     },
-    [settings, afterSave],
+    [saveImmediate],
   );
   const changeDefaultLaunchBackend = useCallback(
     async (defaultLaunchBackend: LaunchBackend) => {
-      if (await settings.save({ ...settings.values, defaultLaunchBackend }, settings.revision)) afterSave();
+      await saveImmediate({ defaultLaunchBackend });
     },
-    [settings, afterSave],
+    [saveImmediate],
   );
-  const changeHerdrCoreSocket = useCallback((herdrCoreSocket: string) => setDraft((d) => ({ ...d, herdrCoreSocket })), []);
-  const changeRexBin = useCallback((rexBin: string) => setDraft((d) => ({ ...d, rexBin })), []);
-  const pathsChanged = draft.herdrCoreSocket.trim() !== settings.values.herdrCoreSocketPath || draft.rexBin.trim() !== settings.values.rexBin;
+  const changeHerdrCoreSocket = useCallback(
+    (herdrCoreSocket: string) => setDraft((d) => ({ ...reconcilePathsDraft(d, settings), herdrCoreSocket })),
+    [settings],
+  );
+  const changeRexBin = useCallback(
+    (rexBin: string) => setDraft((d) => ({ ...reconcilePathsDraft(d, settings), rexBin })),
+    [settings],
+  );
+  const draftStale = activeDraft.revision !== settings.revision;
+  const pathsChanged =
+    activeDraft.herdrCoreSocket.trim() !== settings.values.herdrCoreSocketPath ||
+    activeDraft.rexBin.trim() !== settings.values.rexBin;
+  const reloadLatest = useCallback(async () => {
+    setDraft((d) => ({
+      revision: settings.revision,
+      baseHerdrCoreSocket: settings.values.herdrCoreSocketPath,
+      baseRexBin: settings.values.rexBin,
+      herdrCoreSocket: settings.values.herdrCoreSocketPath,
+      rexBin: settings.values.rexBin,
+      syncKey: d.syncKey + 1,
+      rebaseFromRevision: null,
+    }));
+    await settings.reload();
+  }, [settings]);
   const save = useCallback(async () => {
+    if (activeDraft.revision !== settings.revision) return;
+    const nextHerdrCoreSocket = activeDraft.herdrCoreSocket.trim();
+    const nextRexBin = activeDraft.rexBin.trim();
     const values = {
       ...settings.values,
-      herdrCoreSocketPath: draft.herdrCoreSocket.trim(),
-      rexBin: draft.rexBin.trim(),
+      herdrCoreSocketPath: nextHerdrCoreSocket,
+      rexBin: nextRexBin,
     };
-    if (await settings.save(values, settings.revision)) afterSave();
-  }, [settings, draft, afterSave]);
+    if (await settings.save(values, activeDraft.revision)) {
+      setDraft((d) => ({
+        ...d,
+        baseHerdrCoreSocket: nextHerdrCoreSocket,
+        baseRexBin: nextRexBin,
+        herdrCoreSocket: nextHerdrCoreSocket,
+        rexBin: nextRexBin,
+        syncKey: d.syncKey + (d.herdrCoreSocket !== nextHerdrCoreSocket || d.rexBin !== nextRexBin ? 1 : 0),
+        rebaseFromRevision: activeDraft.revision,
+      }));
+      afterSave();
+    }
+  }, [settings, activeDraft, afterSave]);
 
   return (
     <>
@@ -275,33 +391,69 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
             />
           ) : null}
           <SettingsInput
+            key={`herdr-core-socket:${activeDraft.syncKey}`}
             label="herdr-core socket path"
             hint="Optional Unix socket for herdr-core (hc). Empty uses HC_SOCKET or the default runtime socket."
-            initialValue={draft.herdrCoreSocket}
+            initialValue={activeDraft.herdrCoreSocket}
             placeholder="auto"
             disabled={settings.saving}
             onChangeText={changeHerdrCoreSocket}
           />
           <SettingsInput
+            key={`rex-bin:${activeDraft.syncKey}`}
             label="Rex binary path"
             hint="Optional path to the rex CLI. Empty uses rex on PATH. Mux never starts a Rex server."
-            initialValue={draft.rexBin}
+            initialValue={activeDraft.rexBin}
             placeholder="auto"
             disabled={settings.saving}
             onChangeText={changeRexBin}
           />
           <SettingsAction
             label="Apply paths"
-            hint={pathsChanged ? "The socket and binary paths above take effect when saved." : "No unsaved changes."}
+            hint={
+              draftStale
+                ? "Settings changed elsewhere. Reload the latest values before saving."
+                : pathsChanged
+                  ? "The socket and binary paths above take effect when saved."
+                  : "No unsaved changes."
+            }
             actionLabel={settings.saving ? "Saving…" : "Save"}
-            disabled={settings.saving || !pathsChanged}
+            disabled={settings.saving || !pathsChanged || draftStale}
             onPress={save}
           />
         </SettingsCard>
+        {draftStale ? (
+          <Banner
+            tone="warning"
+            title="Settings changed elsewhere"
+            styles={styles}
+            theme={theme}
+            action={(
+              <Button
+                kind="secondary"
+                label="Reload latest"
+                disabled={settings.saving}
+                onPress={() => void reloadLatest()}
+                styles={styles}
+              />
+            )}
+          >
+            Your unsaved path edits are based on an older settings revision and cannot be saved until you reload the latest server values.
+          </Banner>
+        ) : null}
         {settings.saveError ? (
           <Text accessibilityRole="alert" style={danger}>
             {settings.saveError}
           </Text>
+        ) : null}
+        {settings.saveError && !draftStale ? (
+          <Button
+            kind="outline"
+            label="Reload latest"
+            disabled={settings.saving}
+            onPress={() => void reloadLatest()}
+            styles={styles}
+          />
         ) : null}
       </SettingsSection>
       <SettingsSection title="Agents">

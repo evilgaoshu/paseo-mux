@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { FlatList, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
-import { clockSkewMs } from "./time.js";
 import {
   availableBackends,
   availableHosts,
@@ -32,6 +31,7 @@ import {
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
+import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
 import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { SortSheet } from "./ui/sort-sheet.js";
@@ -119,13 +119,19 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   // When all panes close and only empty workspaces remain, the sort bar is hidden; fall back to `project` so empty workspaces stay reachable.
   const activeSort: OverviewSort = items.length > 0 ? sort : DEFAULT_OVERVIEW_SORT;
   const referenceNowMs = useMemo(
-    () => parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined),
-    [data?.serverNow, query.dataUpdatedAt],
+    () =>
+      activeSort.by === "activity"
+        ? (parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined))
+        : undefined,
+    [activeSort.by, data?.serverNow, query.dataUpdatedAt],
   );
-  const sections = useMemo(
-    () => groupedSectionsOf(index, filter, search, activeHost, activeBackend, activeSort, { referenceNowMs }),
-    [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs],
-  );
+  const prevSectionsRef = useRef<readonly PaneSection[]>(EMPTY_SECTIONS);
+  const sections = useMemo(() => {
+    const next = groupedSectionsOf(index, filter, search, activeHost, activeBackend, activeSort, { referenceNowMs });
+    const stabilized = stabilizeSections(prevSectionsRef.current, next);
+    prevSectionsRef.current = stabilized;
+    return stabilized;
+  }, [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs]);
   const activeSortOption = overviewGroupOption(activeSort.by);
   const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
   const isCustomSort = activeSort.by !== DEFAULT_OVERVIEW_SORT.by || activeSort.dir !== DEFAULT_OVERVIEW_SORT.dir;
@@ -145,7 +151,13 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const launchAgents = useMemo(() => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled), [data?.enabledHarnesses, data?.piEnabled]);
 
   // Daemon clock offset passed down to leaf clocks so ticking never re-renders the screen or unchanged sections.
-  const skew = useMemo(() => clockSkewMs(data?.serverNow, query.dataUpdatedAt), [data?.serverNow, query.dataUpdatedAt]);
+  // Dead-banded (±1 s) so per-poll network/event-loop jitter does not invalidate React.memo on WorkspaceSection / PaneRow.
+  const prevSkewRef = useRef<number | null>(null);
+  const skew = useMemo(() => {
+    const next = stabilizeSkewMs(prevSkewRef.current, rawClockSkewMs(data?.serverNow, query.dataUpdatedAt));
+    prevSkewRef.current = next;
+    return next ?? 0;
+  }, [data?.serverNow, query.dataUpdatedAt]);
 
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;

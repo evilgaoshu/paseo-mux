@@ -15,7 +15,6 @@ import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION } from "../sh
 import {
   availableLaunchBackends,
   muxOverviewRpc,
-  muxTargetRpc,
   muxWorkspaceCreateRpc,
   type BackendsHealth,
 } from "../shared/rpc.js";
@@ -552,7 +551,7 @@ describe("Issue #163 launchAgent workspaceId passthrough, explicit backend & def
   });
 });
 
-describe("Issue #163 management RPCs (mux.workspace.create, mux.overview, mux.target)", () => {
+describe("Issue #163 management RPCs (mux.workspace.create, mux.overview)", () => {
   const noChats = { agents: { list: async () => ({ agents: [] }) } };
 
   function setupRpc(options: {
@@ -621,15 +620,11 @@ describe("Issue #163 management RPCs (mux.workspace.create, mux.overview, mux.ta
     }
   });
 
-  it("exposes defaultLaunchBackend in mux.overview and mux.target and ignores it when backendMode !== auto", async () => {
+  it("exposes defaultLaunchBackend in mux.overview and ignores it when backendMode !== auto", async () => {
     const hc = makeMockBackend({ idPrefix: "hc" });
     const tmux = makeMockBackend({ idPrefix: "tmux" });
     const { handlers, stop } = setupRpc({ backendMode: "herdr-core", defaultLaunchBackend: "tmux", hc, tmux });
     try {
-      const target = muxTargetRpc.output.parse(await handlers.get("mux.target")!({}, { paseo: noChats }));
-      expect(target.backendMode).toBe("herdr-core");
-      expect(target.defaultLaunchBackend).toBe("tmux");
-
       const overview = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({ noAutoStart: true }, { paseo: noChats }));
       expect(overview.defaultLaunchBackend).toBe("tmux");
 

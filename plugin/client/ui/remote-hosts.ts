@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as pluginClient from "@getpaseo/plugin/client";
 import * as reactQuery from "@tanstack/react-query";
 import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
@@ -28,6 +28,7 @@ import {
   useAppForeground,
   type OverviewRefetchQuery,
 } from "./base-hooks.js";
+import { useWindowAttention } from "./window-focus.js";
 
 // Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules (#152).
 type PaseoApi = ReturnType<typeof pluginClient.getPaseoClient>;
@@ -285,21 +286,23 @@ async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
 }
 
 /**
- * `polling` is false for a host out of the Host or Backend filter's scope or while the app is in the background (see
+ * `enabled` is false for a host out of the Host or Backend filter's scope or while the app is in the background (see
  * {@link remotePollServerIds}): the query stays observed under the same key, so its cached probe still renders, but it
- * neither polls nor refetches on invalidation until it is back in scope.
+ * neither polls nor refetches on invalidation until it is back in scope. `polling` additionally pauses periodic
+ * refetching while a visible desktop window is blurred or idle without blocking initial load or manual refreshes.
  */
 export function remoteHostQueryOptions(
   serverId: string,
-  polling: boolean,
+  enabled: boolean,
+  polling = enabled,
 ): UseQueryOptions<RemoteHostProbeData> {
   return {
     queryKey: remoteHostQueryKey(serverId),
     queryFn: () => probeRemoteHost(serverId),
-    enabled: polling,
+    enabled,
     retry: OVERVIEW_RETRY_COUNT,
     retryDelay: overviewRetryDelay,
-    refetchInterval: polling ? remoteHostRefetchInterval : false,
+    refetchInterval: enabled && polling ? remoteHostRefetchInterval : false,
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };
@@ -540,6 +543,8 @@ export function useRemoteHosts(
 ): RemoteHostsState {
   const normalizedCurrentServerId = currentServerId ?? null;
   const foreground = useAppForeground();
+  const attended = useWindowAttention(foreground);
+  const activePolling = foreground && attended;
   const queryClient = useQueryClient();
   const { supported: hasHostsSdk, hosts } = useSafeSdkHosts();
   const supported = hasHostsSdk && hasUseQueriesFn();
@@ -616,10 +621,28 @@ export function useRemoteHosts(
     [resolutions.byMachine, hostFilter, foreground, backendFilter, backendsByMachine],
   );
   const queries = useMemo(
-    () => resolutions.matchedServerIds.map((serverId) => remoteHostQueryOptions(serverId, pollServerIds.has(serverId))),
-    [resolutions.matchedServerIds, pollServerIds],
+    () =>
+      resolutions.matchedServerIds.map((serverId) =>
+        remoteHostQueryOptions(serverId, pollServerIds.has(serverId), attended),
+      ),
+    [resolutions.matchedServerIds, pollServerIds, attended],
   );
   const queryResults = useSafeQueries(queries);
+
+  const prevActivePollingRef = useRef(activePolling);
+  useEffect(() => {
+    const wasActive = prevActivePollingRef.current;
+    prevActivePollingRef.current = activePolling;
+    if (!wasActive && activePolling && supported && pollServerIds.size > 0) {
+      try {
+        void Promise.resolve(
+          queryClient.invalidateQueries({ queryKey: REMOTE_HOST_QUERY_KEY_PREFIX }, { cancelRefetch: false }),
+        ).catch(() => undefined);
+      } catch {
+        // Ignore mock or torn-down QueryClient errors.
+      }
+    }
+  }, [activePolling, supported, pollServerIds, queryClient]);
 
   const latestProbeByServer = new Map<string, MissingPluginMark>();
   resolutions.matchedServerIds.forEach((serverId, index) => {

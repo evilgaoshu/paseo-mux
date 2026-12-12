@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { settingsRpc } from "@getpaseo/plugin";
+import { muxSettings } from "../shared/settings.js";
 import { contrastRatio, derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
@@ -97,6 +99,7 @@ vi.mock("../client/ui/hooks.js", () => ({
 
 interface ElementNode {
   type: unknown;
+  key?: string | number | null;
   props?: Record<string, unknown>;
 }
 
@@ -403,7 +406,7 @@ describe("MuxSettings defaultLaunchBackend (Issue #163)", () => {
       expect.objectContaining({ backendMode: "auto", defaultLaunchBackend: "tmux" }),
       1,
     );
-    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "target"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
     expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
   });
 
@@ -443,7 +446,309 @@ describe("MuxSettings Timeline compactTimeline toggle", () => {
       expect.objectContaining({ compactTimeline: false }),
       1,
     );
-    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "target"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
     expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+  });
+});
+
+describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
+  async function loadSettingsModule() {
+    const modPath = "../client/settings.js";
+    return (await import(modPath)) as {
+      reconcilePathsDraft: (
+        draft: {
+          revision: string;
+          baseHerdrCoreSocket: string;
+          baseRexBin: string;
+          herdrCoreSocket: string;
+          rexBin: string;
+          syncKey: number;
+          rebaseFromRevision: string | null;
+        },
+        settings: { revision: string; values: { herdrCoreSocketPath: string; rexBin: string } },
+      ) => {
+        revision: string;
+        baseHerdrCoreSocket: string;
+        baseRexBin: string;
+        herdrCoreSocket: string;
+        rexBin: string;
+        syncKey: number;
+        rebaseFromRevision: string | null;
+      };
+    };
+  }
+
+  it("uses Paseo's revision-checked settings write RPC contract (requires revision and models conflict responses)", () => {
+    const rpc = settingsRpc(muxSettings.id);
+    expect(rpc.write.name).toBe("settings.mux-connection.write");
+    expect(rpc.write.input.safeParse({ values: {} }).success).toBe(false);
+    expect(rpc.write.input.safeParse({ revision: "rev-1", values: { backendMode: "auto" } }).success).toBe(true);
+    expect(rpc.write.output.safeParse({ status: "conflict", error: "Settings changed elsewhere" }).success).toBe(true);
+    expect(rpc.write.output.safeParse({ status: "saved", revision: "rev-2", values: { backendMode: "auto" } }).success).toBe(true);
+  });
+
+  it("reconcilePathsDraft auto-syncs clean drafts, preserves dirty conflicts, and rebases same-form non-path saves", async () => {
+    const { reconcilePathsDraft } = await loadSettingsModule();
+    const base = {
+      revision: "rev-1",
+      baseHerdrCoreSocket: "/v1.sock",
+      baseRexBin: "/v1/rex",
+      herdrCoreSocket: "/v1.sock",
+      rexBin: "/v1/rex",
+      syncKey: 0,
+      rebaseFromRevision: null,
+    };
+
+    // Unedited draft auto-syncs to newer server path values and increments syncKey.
+    const synced = reconcilePathsDraft(base, {
+      revision: "rev-2",
+      values: { herdrCoreSocketPath: "/v2.sock", rexBin: "/v1/rex" },
+    });
+    expect(synced).toEqual({
+      revision: "rev-2",
+      baseHerdrCoreSocket: "/v2.sock",
+      baseRexBin: "/v1/rex",
+      herdrCoreSocket: "/v2.sock",
+      rexBin: "/v1/rex",
+      syncKey: 1,
+      rebaseFromRevision: null,
+    });
+
+    // Unedited draft with unchanged server paths advances revision without remounting inputs.
+    const syncedSamePaths = reconcilePathsDraft(base, {
+      revision: "rev-2",
+      values: { herdrCoreSocketPath: "/v1.sock", rexBin: "/v1/rex" },
+    });
+    expect(syncedSamePaths.revision).toBe("rev-2");
+    expect(syncedSamePaths.syncKey).toBe(0);
+
+    // Dirty draft facing an external revision bump keeps its original revision (conflict).
+    const dirty = { ...base, herdrCoreSocket: "/local.sock" };
+    const stale = reconcilePathsDraft(dirty, {
+      revision: "rev-2",
+      values: { herdrCoreSocketPath: "/remote.sock", rexBin: "/v1/rex" },
+    });
+    expect(stale.revision).toBe("rev-1");
+    expect(stale.herdrCoreSocket).toBe("/local.sock");
+
+    // Dirty draft after this form's own non-path toggle rebases when server paths did not change.
+    const rebased = reconcilePathsDraft(
+      { ...dirty, rebaseFromRevision: "rev-1" },
+      { revision: "rev-2", values: { herdrCoreSocketPath: "/v1.sock", rexBin: "/v1/rex" } },
+    );
+    expect(rebased.revision).toBe("rev-2");
+    expect(rebased.herdrCoreSocket).toBe("/local.sock");
+    expect(rebased.rebaseFromRevision).toBeNull();
+
+    // Even with rebaseFromRevision set, if server paths changed concurrently, keep conflict.
+    const serverPathsMoved = reconcilePathsDraft(
+      { ...dirty, rebaseFromRevision: "rev-1" },
+      { revision: "rev-2", values: { herdrCoreSocketPath: "/remote.sock", rexBin: "/v1/rex" } },
+    );
+    expect(serverPathsMoved.revision).toBe("rev-1");
+    expect(serverPathsMoved.rebaseFromRevision).toBeNull();
+  });
+
+  it("auto-syncs an unedited draft when newer server settings arrive so Save stays disabled and inputs refresh", async () => {
+    mockSettingsState.revision = "rev-1";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      herdrCoreSocketPath: "/old.sock",
+      rexBin: "/old/rex",
+    };
+
+    const initialTree = await renderSettings();
+    const initialHcInput = collectElements(initialTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    expect(initialHcInput.props?.initialValue).toBe("/old.sock");
+    expect(initialHcInput.key).toBe("herdr-core-socket:0");
+
+    // Newer config arrives from server while user never touched the inputs.
+    mockSettingsState.revision = "rev-2";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      herdrCoreSocketPath: "/newer.sock",
+      rexBin: "/newer/rex",
+    };
+
+    const syncedTree = await renderSettings();
+    const syncedHcInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    const syncedRexInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const applyAction = collectElements(syncedTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+
+    expect(syncedHcInput.props?.initialValue).toBe("/newer.sock");
+    expect(syncedHcInput.key).toBe("herdr-core-socket:1");
+    expect(syncedRexInput.props?.initialValue).toBe("/newer/rex");
+    expect(syncedRexInput.key).toBe("rex-bin:1");
+    expect(applyAction.props?.disabled).toBe(true);
+    expect(collectElements(syncedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+  });
+
+  it("refuses to overwrite newer server config when a dirty draft is stale, shows a conflict banner, and recovers on Reload latest", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    const reload = mockSettingsState.reload as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      herdrCoreSocketPath: "/v1.sock",
+      rexBin: "/v1/rex",
+    };
+
+    const tree1 = await renderSettings();
+    const hcInput1 = collectElements(tree1, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    // User edits herdr-core socket path locally against rev-1.
+    (hcInput1.props!.onChangeText as (v: string) => void)("/local-draft.sock");
+
+    // Server config changes elsewhere to rev-2 before user saves.
+    mockSettingsState.revision = "rev-2";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      herdrCoreSocketPath: "/remote-newer.sock",
+      rexBin: "/remote-newer/rex",
+    };
+
+    const conflictTree = await renderSettings();
+    const applyAction = collectElements(conflictTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+    expect(applyAction.props?.disabled).toBe(true);
+    expect(applyAction.props?.hint).toContain("Settings changed elsewhere");
+
+    // Even if onPress is invoked directly, save() refuses to call settings.save with the newer revision.
+    await (applyAction.props!.onPress as () => Promise<void>)();
+    expect(save).not.toHaveBeenCalled();
+
+    // Conflict Banner is visible with a Reload latest action.
+    const banner = collectElements(conflictTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(banner).toBeDefined();
+    expect(textContent(banner)).toContain("Settings changed elsewhere");
+    const reloadBtn = collectElements(banner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button")[0]!;
+    expect(textContent(reloadBtn)).toBe("Reload latest");
+
+    // Clicking Reload latest reloads from server, updates inputs to rev-2 values, and clears the conflict banner.
+    await (reloadBtn.props!.onPress as () => Promise<void>)();
+    expect(reload).toHaveBeenCalledOnce();
+
+    const reloadedTree = await renderSettings();
+    expect(collectElements(reloadedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const reloadedHcInput = collectElements(reloadedTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    const reloadedRexInput = collectElements(reloadedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    expect(reloadedHcInput.props?.initialValue).toBe("/remote-newer.sock");
+    expect(reloadedRexInput.props?.initialValue).toBe("/remote-newer/rex");
+
+    // Subsequent edits save against rev-2 (draft.revision).
+    (reloadedHcInput.props!.onChangeText as (v: string) => void)("  /final.sock  ");
+    const editedTree = await renderSettings();
+    const saveAction = collectElements(editedTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+    expect(saveAction.props?.disabled).toBe(false);
+
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-3";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (saveAction.props!.onPress as () => Promise<void>)();
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ herdrCoreSocketPath: "/final.sock", rexBin: "/remote-newer/rex" }),
+      "rev-2",
+    );
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+
+    // After our own successful save advances revision to rev-3, no false conflict banner appears.
+    const afterSaveTree = await renderSettings();
+    expect(collectElements(afterSaveTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const afterSaveAction = collectElements(afterSaveTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+    expect(afterSaveAction.props?.disabled).toBe(true);
+  });
+
+  it("handles server-side conflict rejection without invalidating queries and offers Reload latest", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    const reload = mockSettingsState.reload as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      herdrCoreSocketPath: "/v1.sock",
+      rexBin: "",
+    };
+
+    const tree1 = await renderSettings();
+    const hcInput = collectElements(tree1, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    (hcInput.props!.onChangeText as (v: string) => void)("/my-edit.sock");
+
+    const editedTree = await renderSettings();
+    const applyAction = collectElements(editedTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+
+    // Server rejects rev-1 because another client already wrote rev-2 (client hasn't fetched rev-2 yet).
+    save.mockImplementationOnce(async () => {
+      mockSettingsState.saveError = "Settings were updated elsewhere. Reload and try again.";
+      return false;
+    });
+    await (applyAction.props!.onPress as () => Promise<void>)();
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ herdrCoreSocketPath: "/my-edit.sock" }),
+      "rev-1",
+    );
+    expect(mockInvalidateQueries).not.toHaveBeenCalled();
+
+    const rejectedTree = await renderSettings();
+    const alerts = collectElements(rejectedTree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert");
+    expect(alerts.some((el) => textContent(el).includes("Settings were updated elsewhere"))).toBe(true);
+    const reloadBtn = collectElements(
+      rejectedTree,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Reload latest",
+    )[0];
+    expect(reloadBtn).toBeDefined();
+
+    reload.mockImplementationOnce(async () => {
+      mockSettingsState.revision = "rev-2";
+      mockSettingsState.saveError = null;
+      mockSettingsState.values = {
+        ...(mockSettingsState.values as Record<string, unknown>),
+        herdrCoreSocketPath: "/server-v2.sock",
+      };
+    });
+    await (reloadBtn!.props!.onPress as () => Promise<void>)();
+    expect(reload).toHaveBeenCalledOnce();
+
+    const afterReloadTree = await renderSettings();
+    const refreshedInput = collectElements(afterReloadTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    expect(refreshedInput.props?.initialValue).toBe("/server-v2.sock");
+  });
+
+  it("rebases a dirty path draft after a same-form toggle save, but flags an external non-path revision bump as stale", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+
+    const tree1 = await renderSettings();
+    const hcInput = collectElements(tree1, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    (hcInput.props!.onChangeText as (v: string) => void)("/in-progress.sock");
+
+    const dirtyTree = await renderSettings();
+    const timelineSwitch = collectElements(
+      dirtyTree,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Compact tool & thinking activity",
+    )[0]!;
+
+    // Local toggle succeeds and bumps revision to rev-2 without changing paths.
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-2";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (timelineSwitch.props!.onValueChange as (next: boolean) => Promise<void>)(false);
+
+    const afterLocalToggle = await renderSettings();
+    expect(collectElements(afterLocalToggle, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const applyAfterLocal = collectElements(afterLocalToggle, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+    expect(applyAfterLocal.props?.disabled).toBe(false);
+
+    // Now an external revision bump to rev-3 arrives (not triggered by this form) -> conflict banner appears.
+    mockSettingsState.revision = "rev-3";
+    mockSettingsState.values = { ...(mockSettingsState.values as Record<string, unknown>), enableClaude: false };
+
+    const afterExternalBump = await renderSettings();
+    const banner = collectElements(afterExternalBump, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(banner).toBeDefined();
+    expect(textContent(banner)).toContain("Settings changed elsewhere");
+    const applyAfterExternal = collectElements(afterExternalBump, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+    expect(applyAfterExternal.props?.disabled).toBe(true);
   });
 });

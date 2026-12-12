@@ -233,10 +233,15 @@ vi.mock("../client/ui/hooks.js", async () => {
 
 interface FocusHarness {
   listeners: Map<string, Set<() => void>>;
+  docListeners: Map<string, Set<() => void>>;
   addEventListener: ReturnType<typeof vi.fn>;
   removeEventListener: ReturnType<typeof vi.fn>;
+  docAddEventListener: ReturnType<typeof vi.fn>;
+  docRemoveEventListener: ReturnType<typeof vi.fn>;
   setFocus(focused: boolean): void;
+  setVisibility(state: "visible" | "hidden"): void;
   dispatch(type: string): void;
+  dispatchDoc(type: string): void;
 }
 
 async function withFocusWindow(
@@ -244,7 +249,9 @@ async function withFocusWindow(
   run: (env: FocusHarness) => Promise<void> | void,
 ): Promise<void> {
   const listeners = new Map<string, Set<() => void>>();
+  const docListeners = new Map<string, Set<() => void>>();
   let hasFocus = initialHasFocus;
+  let visibilityState: "visible" | "hidden" = "visible";
   const origDoc = (globalThis as { document?: unknown }).document;
   const origWin = (globalThis as { window?: unknown }).window;
   const addEventListener = vi.fn((type: string, fn: () => void) => {
@@ -255,18 +262,42 @@ async function withFocusWindow(
   const removeEventListener = vi.fn((type: string, fn: () => void) => {
     listeners.get(type)?.delete(fn);
   });
-  (globalThis as { document?: unknown }).document = { hasFocus: () => hasFocus };
+  const docAddEventListener = vi.fn((type: string, fn: () => void) => {
+    const set = docListeners.get(type) ?? new Set<() => void>();
+    set.add(fn);
+    docListeners.set(type, set);
+  });
+  const docRemoveEventListener = vi.fn((type: string, fn: () => void) => {
+    docListeners.get(type)?.delete(fn);
+  });
+  (globalThis as { document?: unknown }).document = {
+    get visibilityState() {
+      return visibilityState;
+    },
+    hasFocus: () => hasFocus,
+    addEventListener: docAddEventListener,
+    removeEventListener: docRemoveEventListener,
+  };
   (globalThis as { window?: unknown }).window = { addEventListener, removeEventListener };
   try {
     await run({
       listeners,
+      docListeners,
       addEventListener,
       removeEventListener,
+      docAddEventListener,
+      docRemoveEventListener,
       setFocus: (focused) => {
         hasFocus = focused;
       },
+      setVisibility: (state) => {
+        visibilityState = state;
+      },
       dispatch: (type) => {
         for (const fn of listeners.get(type) ?? []) fn();
+      },
+      dispatchDoc: (type) => {
+        for (const fn of docListeners.get(type) ?? []) fn();
       },
     });
   } finally {
@@ -619,7 +650,7 @@ describe("MuxChatViewer attention scope and polling (#145)", () => {
     }
   });
 
-  it("stops the attention check while blurred and resumes it on focus or input that finds focus back", async () => {
+  it("releases the lease while blurred, stops all timers when hidden, and resumes on focus or input", async () => {
     await withFocusWindow(true, async (win) => {
       const { CHAT_VIEWER_RENEW_MS, CHAT_VIEWER_ATTENTION_CHECK_MS, MuxChatViewer } = await loadAttention();
       renderComponent(MuxChatViewer, props);
@@ -627,21 +658,29 @@ describe("MuxChatViewer attention scope and polling (#145)", () => {
       // Lease renewal + attention check.
       expect(vi.getTimerCount()).toBe(2);
 
-      // Blur to another app: lease released, and nothing keeps polling.
+      // Blur to another app while visible: lease released (no renewal timer), only the lightweight focus-recovery check stays armed.
       win.setFocus(false);
       win.dispatch("blur");
       renderComponent(MuxChatViewer, props);
       expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ viewing: false, seq: 2 });
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
 
-      // Hovering the unfocused window is input but not focus: still released, still not polling.
+      // Hovering the unfocused window is input but not focus: still released, no lease RPCs sent.
       win.dispatch("pointermove");
       renderComponent(MuxChatViewer, props);
       vi.advanceTimersByTime(CHAT_VIEWER_ATTENTION_CHECK_MS * 10);
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
 
-      // Focus returns: lease re-acquired at once, check restarted.
+      // Hiding the page stops even the lightweight focus-recovery check (0 timers off-screen).
+      win.setVisibility("hidden");
+      win.dispatchDoc("visibilitychange");
+      expect(vi.getTimerCount()).toBe(0);
+      win.setVisibility("visible");
+      win.dispatchDoc("visibilitychange");
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Focus returns: lease re-acquired at once, both timers running.
       win.setFocus(true);
       win.dispatch("focus");
       renderComponent(MuxChatViewer, props);
@@ -649,24 +688,24 @@ describe("MuxChatViewer attention scope and polling (#145)", () => {
       expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ viewing: true, seq: 3 });
       expect(vi.getTimerCount()).toBe(2);
 
-      // Focus comes back straight into an embedded frame (no `focus` on this window): the next input finds it.
+      // Focus comes back with outer input (no `focus` event): wakes immediately on input.
       win.setFocus(false);
       win.dispatch("blur");
       renderComponent(MuxChatViewer, props);
       expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ viewing: false, seq: 4 });
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
       win.setFocus(true);
       win.dispatch("pointerdown");
       renderComponent(MuxChatViewer, props);
       expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ viewing: true, seq: 5 });
       expect(vi.getTimerCount()).toBe(2);
 
-      // The resumed check still notices leaving the app from inside a frame (no blur reaches the window).
+      // The check still notices leaving the app from inside a frame (no blur reaches the window).
       win.setFocus(false);
       vi.advanceTimersByTime(CHAT_VIEWER_ATTENTION_CHECK_MS);
       renderComponent(MuxChatViewer, props);
       expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ viewing: false, seq: 6 });
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
       vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
       expect(mockMarkSeen).toHaveBeenCalledTimes(6);
 
@@ -675,6 +714,69 @@ describe("MuxChatViewer attention scope and polling (#145)", () => {
       for (const type of ["focus", "blur", "keydown", "pointerdown", "pointermove", "wheel", "touchstart"]) {
         expect(win.listeners.get(type)?.size ?? 0).toBe(0);
       }
+      expect(win.docListeners.get("visibilitychange")?.size ?? 0).toBe(0);
+    });
+  });
+
+  it("wakes up and renews the lease when focus returns directly into a cross-origin iframe without window focus or outer input (#154)", async () => {
+    await withFocusWindow(true, async (win) => {
+      const { CHAT_VIEWER_RENEW_MS, CHAT_VIEWER_IDLE_MS, CHAT_VIEWER_ATTENTION_CHECK_MS, MuxChatViewer } =
+        await loadAttention();
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      const viewerId = mockMarkSeen.mock.calls[0]![0].viewerId as string;
+
+      // User switches to another app; window stays visible on screen, blurred.
+      win.setFocus(false);
+      win.dispatch("blur");
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId, seq: 2 });
+
+      // Remain unfocused for longer than CHAT_VIEWER_IDLE_MS: zero lease renewals while truly blurred.
+      vi.advanceTimersByTime(CHAT_VIEWER_IDLE_MS * 2);
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+
+      // User clicks directly into a cross-origin/sandboxed iframe (or Cmd+Tabs back to it):
+      // `document.hasFocus()` becomes true, but NO `window` `focus` and NO outer DOM input events fire.
+      win.setFocus(true);
+      vi.advanceTimersByTime(CHAT_VIEWER_ATTENTION_CHECK_MS);
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(3);
+      expect(mockMarkSeen.mock.calls[2]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId, seq: 3 });
+
+      // Lease renewal resumes every CHAT_VIEWER_RENEW_MS.
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(4);
+      expect(mockMarkSeen.mock.calls[3]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId, seq: 4 });
+
+      // Backgrounding (`foreground = false`) releases the lease and clears every timer (no leaked intervals).
+      mockForeground = false;
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(5);
+      expect(mockMarkSeen.mock.calls[4]![0]).toEqual({ agentId: "agent-1", viewing: false, viewerId, seq: 5 });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Returning to foreground while focus lands inside an iframe wakes up immediately on visibilitychange.
+      win.setVisibility("hidden");
+      win.dispatchDoc("visibilitychange");
+      mockForeground = true;
+      win.setFocus(false);
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+
+      win.setFocus(true);
+      win.setVisibility("visible");
+      win.dispatchDoc("visibilitychange");
+      renderComponent(MuxChatViewer, props);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(6);
+      expect(mockMarkSeen.mock.calls[5]![0]).toEqual({ agentId: "agent-1", viewing: true, viewerId, seq: 6 });
+
+      resetHookRuntime();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(win.docListeners.get("visibilitychange")?.size ?? 0).toBe(0);
     });
   });
 
