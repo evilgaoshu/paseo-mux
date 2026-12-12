@@ -352,7 +352,6 @@ function HostRoot(props: Record<string, unknown>) {
       onChanged: noop,
       onMore: noop,
       onNew: noop,
-      onShowTerminals: noop,
     },
   }));
 }
@@ -420,14 +419,12 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
     const sectionCooling: PaneSection = {
       workspace: coolingItem.workspace,
       items: [coolingItem],
-      hiddenTerminals: 0,
       remoteMachines: [],
       hosts: ["local"],
     };
     const sectionUnchanged: PaneSection = {
       workspace: staticShell.workspace,
       items: [staticShell, slowIdle],
-      hiddenTerminals: 0,
       remoteMachines: [],
       hosts: ["local"],
     };

@@ -223,10 +223,9 @@ describe("dynamic Scheme A grouping and sorting", () => {
       "project:fallback:default",
     ]);
 
-    // Merged paseo-mux section: 3 agents sorted by urgency (blocked -> working -> idle), 1 hidden terminal, both backends, ambiguous local workspaces -> newWorkspaceId null.
+    // Merged paseo-mux section: 3 agents sorted by urgency (blocked -> working -> idle), then the plain terminal, both backends, ambiguous local workspaces -> newWorkspaceId null.
     const paseo = asc[1]!;
-    expect(ids(paseo.items)).toEqual(["tmux:%1", "hc:a1", "hc:wt1"]);
-    expect(paseo.hiddenTerminals).toBe(1);
+    expect(ids(paseo.items)).toEqual(["tmux:%1", "hc:a1", "hc:wt1", "hc:sh1"]);
     expect(paseo.backends).toEqual(["herdr-core", "tmux"]);
     expect(paseo.newWorkspaceId).toBeNull();
 
@@ -269,7 +268,7 @@ describe("dynamic Scheme A grouping and sorting", () => {
     expect(desc.map((s) => s.title)).toEqual(["sgcc", "homelab", LOCAL_HOST]);
   });
 
-  it("groups by agent harness (Antigravity, Claude Code, Codex, Pi, generics, Terminals last) and collapses plain terminals when agents exist", () => {
+  it("groups by agent harness (Antigravity, Claude Code, Codex, Pi, generics, Terminals last), listing plain terminals under all", () => {
     const workspaces: OverviewWorkspace[] = [
       ws("hc:ws:1", 1, "repo", [
         tab(1, "t", [
@@ -287,16 +286,17 @@ describe("dynamic Scheme A grouping and sorting", () => {
 
     const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "agent", dir: "asc" });
     expect(asc.map((s) => s.title)).toEqual(["Antigravity", "Claude Code", "Codex", "Pi", "Gemini", "opencode", "Terminals"]);
-    expect(asc.at(-1)).toMatchObject({ title: "Terminals", items: [], hiddenTerminals: 2, agentBadge: null, newWorkspaceId: null });
+    expect(asc.at(-1)).toMatchObject({ title: "Terminals", agentBadge: null, newWorkspaceId: null });
+    expect(ids(asc.at(-1)!.items)).toEqual(["t-vim", "t-zsh"]);
 
     const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "agent", dir: "desc" });
     expect(desc.map((s) => s.title)).toEqual(["opencode", "Gemini", "Pi", "Codex", "Claude Code", "Antigravity", "Terminals"]);
 
-    // Under `terminals` filter, Terminals expands directly with both plain panes.
+    // The `terminals` filter leaves only that group.
     const termOnly = groupedSections(workspaces, "terminals", "", "all", "all", { by: "agent", dir: "asc" });
-    expect(termOnly.map((s) => [s.title, ids(s.items), s.hiddenTerminals])).toEqual([["Terminals", ["t-vim", "t-zsh"], 0]]);
+    expect(termOnly.map((s) => [s.title, ids(s.items)])).toEqual([["Terminals", ["t-vim", "t-zsh"]]]);
 
-    // When an overview has ONLY plain terminals (no agents anywhere), `all` expands Terminals so screen is not blank.
+    // An overview with only plain terminals lists them too.
     const shellsOnly = [ws("hc:ws:1", 1, "shells", [tab(1, "t", [plain("t-zsh")])])];
     expect(groupedSections(shellsOnly, "all", "", "all", "all", { by: "agent", dir: "asc" }).map((s) => [s.title, ids(s.items)])).toEqual([
       ["Terminals", ["t-zsh"]],
@@ -344,12 +344,12 @@ describe("dynamic Scheme A grouping and sorting", () => {
     vi.setSystemTime(Date.parse("2031-06-01T00:00:00Z"));
 
     const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "activity" }, { referenceNowMs: NOW });
-    expect(desc.map((s) => [s.title, ids(s.items), s.hiddenTerminals])).toEqual([
-      ["Active now", ["a-recent", "a-working-notime"], 0],
-      ["Last hour", ["a-hour"], 0],
-      ["Today", ["a-today"], 0],
-      ["Earlier", ["a-earlier"], 0],
-      ["No recent activity", ["a-notime"], 1],
+    expect(desc.map((s) => [s.title, ids(s.items)])).toEqual([
+      ["Active now", ["a-recent", "a-working-notime"]],
+      ["Last hour", ["a-hour"]],
+      ["Today", ["a-today"]],
+      ["Earlier", ["a-earlier"]],
+      ["No recent activity", ["a-notime", "p-shell"]],
     ]);
 
     const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "activity", dir: "asc" }, { referenceNowMs: NOW });

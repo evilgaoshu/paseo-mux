@@ -60,7 +60,7 @@ const sample = [
 ];
 
 describe("filter buckets", () => {
-  it("puts each pane in at most one chip: done counts as idle, unknown only under All, plain panes only under Terminals", () => {
+  it("puts each pane in at most one chip: besides All: done counts as idle, unknown under none, plain panes under Terminals", () => {
     expect(PANE_FILTERS.map((f) => [f.id, f.label])).toEqual([
       ["all", "All"],
       ["blocked", "Needs you"],
@@ -85,11 +85,14 @@ describe("filter buckets", () => {
 
     expect(matchesFilter({ plain: false, status: "idle", finishedUnseen: true }, "finished")).toBe(true);
     expect(matchesFilter({ plain: false, status: "idle", finishedUnseen: true }, "all")).toBe(true);
+    expect(matchesFilter({ plain: true, status: "unknown" }, "all")).toBe(true);
+    expect(matchesFilter({ plain: true, status: "unknown" }, "terminals")).toBe(true);
+    expect(matchesFilter({ plain: true, status: "unknown" }, "idle")).toBe(false);
     expect(matchesFilter({ plain: false, status: "idle", finishedUnseen: true }, "idle")).toBe(false);
     expect(matchesFilter({ plain: false, status: "blocked", finishedUnseen: true }, "finished")).toBe(false);
   });
-  it("counts agents under All and plain panes separately", () => {
-    expect(filterCounts(flattenOverview(sample))).toEqual({ all: 4, blocked: 1, finished: 0, working: 1, idle: 1, terminals: 2 });
+  it("counts every pane under All, plain ones included, and plain panes again under Terminals", () => {
+    expect(filterCounts(flattenOverview(sample))).toEqual({ all: 6, blocked: 1, finished: 0, working: 1, idle: 1, terminals: 2 });
     expect(filterCounts([])).toEqual({ all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 0 });
 
     const withFinished = [
@@ -105,29 +108,27 @@ describe("filter buckets", () => {
       ]),
     ];
     const flat = flattenOverview(withFinished);
-    expect(filterCounts(flat)).toEqual({ all: 5, blocked: 1, finished: 2, working: 1, idle: 1, terminals: 1 });
+    expect(filterCounts(flat)).toEqual({ all: 6, blocked: 1, finished: 2, working: 1, idle: 1, terminals: 1 });
     expect(paneSections(withFinished, "finished", "").map((s) => ids(s.items))).toEqual([["f1", "f2"]]);
   });
 });
 
 describe("sections", () => {
-  it("lists every workspace in number order with its agents in tab and pane order, showing plain terminals when a workspace has no agents", () => {
+  it("lists every workspace in number order with its agents and plain terminals in tab and pane order", () => {
     const sections = paneSections(sample, "all", "");
     expect(sections.map((s) => s.workspace.label)).toEqual(["alpha", "beta", "gamma", "empty"]);
     expect(ids(sections[0]!.items)).toEqual(["a1", "a2", "a3"]);
-    expect(sections[1]!).toMatchObject({ hiddenTerminals: 1 });
-    expect(ids(sections[1]!.items)).toEqual(["b1"]);
-    expect(sections[2]!).toMatchObject({ hiddenTerminals: 0 });
+    expect(ids(sections[1]!.items)).toEqual(["b1", "b-sh"]);
     expect(ids(sections[2]!.items)).toEqual(["g-sh"]);
-    expect(sections[3]!).toMatchObject({ items: [], hiddenTerminals: 0 });
+    expect(sections[3]!.items).toEqual([]);
   });
-  it("a chip or a search leaves out workspaces with nothing to show, and hides no terminal count", () => {
-    expect(paneSections(sample, "blocked", "").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([["beta", ["b1"], 0]]);
+  it("a chip or a search leaves out workspaces with nothing to show", () => {
+    expect(paneSections(sample, "blocked", "").map((s) => [s.workspace.label, ids(s.items)])).toEqual([["beta", ["b1"]]]);
     expect(paneSections(sample, "terminals", "").map((s) => ids(s.items))).toEqual([["b-sh"], ["g-sh"]]);
     expect(paneSections(sample, "all", "deploy").map((s) => ids(s.items))).toEqual([["b1"]]);
     expect(paneSections(sample, "idle", "nothing like it")).toEqual([]);
   });
-  it("names remote machines, hidden terminals included, and keeps a workspace with a local pane in backend order", () => {
+  it("names remote machines, plain terminals included, and keeps a workspace with a local pane in backend order", () => {
     const remote = [
       ws(1, "lab", [tab(1, "t", [agent("hc:homelab/t1"), plain("hc:homelab/t2"), plain("hc:pi4/t3"), agent("hc:t4")])]),
       ws(2, "local", [tab(1, "t", [agent("hc:t5")])]),
@@ -138,7 +139,7 @@ describe("sections", () => {
     ]);
     expect(paneSections(remote, "blocked", "")).toEqual([]);
   });
-  it("counts the plain terminals a host lists when its workspaces have no agents", () => {
+  it("counts the plain terminals a host lists", () => {
     const shells = [
       ws(1, "local-ws", [tab(1, "t", [agent("hc:t1", { status: "working" })])]),
       ws(2, "lacc-shells", [tab(1, "t", [plain("hc:lacc/t2"), plain("hc:lacc/t3")])]),
@@ -168,19 +169,20 @@ describe("sections", () => {
     expect(availableHosts(mixed)).toEqual([LOCAL_HOST, "lacc"]);
     expect(paneHost(agent("hc:lacc/t1"))).toBe("lacc");
     expect(paneHost(agent("hc:t3"))).toBe(LOCAL_HOST);
-    expect(hostCounts(mixed, availableHosts(mixed), "all")).toEqual({ all: 3, [LOCAL_HOST]: 2, lacc: 1 });
+    expect(hostCounts(mixed, availableHosts(mixed), "all")).toEqual({ all: 4, [LOCAL_HOST]: 2, lacc: 2 });
     expect(hostCounts(mixed, availableHosts(mixed), "terminals")).toEqual({ all: 1, [LOCAL_HOST]: 0, lacc: 1 });
     expect(paneSections(mixed, "all", "", "lacc").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
-      ["remote-only", ["hc:lacc/t1"]],
+      ["remote-only", ["hc:lacc/t1", "hc:lacc/t2"]],
     ]);
     expect(paneSections(mixed, "all", "", LOCAL_HOST).map((s) => [s.workspace.label, ids(s.items)])).toEqual([
       ["local-ws", ["hc:t3", "rex:t4"]],
       ["empty-local", []],
     ]);
   });
-  it("with a search under All, only matching terminals are counted as hidden", () => {
-    expect(paneSections(sample, "all", "gamma")).toEqual([]);
-    expect(paneSections(sample, "all", "beta")[0]!).toMatchObject({ hiddenTerminals: 1 });
+  it("finds plain terminals with a search under All, by place and by program", () => {
+    expect(paneSections(sample, "all", "gamma").map((s) => ids(s.items))).toEqual([["g-sh"]]);
+    expect(paneSections(sample, "all", "vim").map((s) => ids(s.items))).toEqual([["g-sh"]]);
+    expect(paneSections(sample, "all", "beta").map((s) => ids(s.items))).toEqual([["b1", "b-sh"]]);
   });
 });
 
@@ -296,23 +298,23 @@ describe("backend filter", () => {
     expect(availableBackends([multiBackendWorkspaces[2]!, multiBackendWorkspaces[3]!], tmuxOnlyHealth)).toEqual(["rex", "tmux"]);
   });
 
-  it("filters sections by backend, including remote herdr-core, fallback terminals, and empty workspaces", () => {
-    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "herdr-core").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([
-      ["local-hc", ["hc:t3"], 0],
-      ["remote-hc", ["hc:lacc/t1"], 1],
+  it("filters sections by backend, including remote herdr-core, plain terminals, and empty workspaces", () => {
+    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "herdr-core").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
+      ["local-hc", ["hc:t3"]],
+      ["remote-hc", ["hc:lacc/t1", "hc:lacc/t2"]],
     ]);
-    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "rex").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([
-      ["rex-dev", ["rex:block:b1"], 1],
+    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "rex").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
+      ["rex-dev", ["rex:block:b1", "rex:block:b2"]],
     ]);
-    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "tmux").map((s) => [s.workspace.label, ids(s.items), s.hiddenTerminals])).toEqual([
-      ["tmux-shells", ["tmux:%1", "tmux:%2"], 0],
-      ["tmux-empty", [], 0],
+    expect(paneSections(multiBackendWorkspaces, "all", "", "all", "tmux").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
+      ["tmux-shells", ["tmux:%1", "tmux:%2"]],
+      ["tmux-empty", []],
     ]);
     // Combining remote host + non-herdr-core backend produces empty state.
     expect(paneSections(multiBackendWorkspaces, "all", "", "lacc", "rex")).toEqual([]);
     expect(paneSections(multiBackendWorkspaces, "all", "", "lacc", "tmux")).toEqual([]);
     expect(paneSections(multiBackendWorkspaces, "all", "", "lacc", "herdr-core").map((s) => [s.workspace.label, ids(s.items)])).toEqual([
-      ["remote-hc", ["hc:lacc/t1"]],
+      ["remote-hc", ["hc:lacc/t1", "hc:lacc/t2"]],
     ]);
   });
 
@@ -329,11 +331,11 @@ describe("backend filter", () => {
     const hosts = availableHosts(multiBackendWorkspaces);
     const backends = availableBackends(multiBackendWorkspaces);
 
-    // Backend counts under All (includes tmux fallback plain terminals) and Terminals
+    // Backend counts under All (plain terminals included) and Terminals
     expect(backendCounts(multiBackendWorkspaces, backends, "all", "all")).toEqual({
-      all: 5,
-      "herdr-core": 2,
-      rex: 1,
+      all: 7,
+      "herdr-core": 3,
+      rex: 2,
       tmux: 2,
     });
     expect(backendCounts(multiBackendWorkspaces, backends, "terminals", "all")).toEqual({
@@ -343,27 +345,27 @@ describe("backend filter", () => {
       tmux: 2,
     });
     expect(backendCounts(multiBackendWorkspaces, backends, "all", "lacc")).toEqual({
-      all: 1,
-      "herdr-core": 1,
+      all: 2,
+      "herdr-core": 2,
       rex: 0,
       tmux: 0,
     });
     expect(backendCounts(multiBackendWorkspaces, backends, "all", LOCAL_HOST)).toEqual({
-      all: 4,
+      all: 5,
       "herdr-core": 1,
-      rex: 1,
+      rex: 2,
       tmux: 2,
     });
 
     // Host counts scoped by backend filter
     expect(hostCounts(multiBackendWorkspaces, hosts, "all", "herdr-core")).toEqual({
-      all: 2,
+      all: 3,
       [LOCAL_HOST]: 1,
-      lacc: 1,
+      lacc: 2,
     });
     expect(hostCounts(multiBackendWorkspaces, hosts, "all", "rex")).toEqual({
-      all: 1,
-      [LOCAL_HOST]: 1,
+      all: 2,
+      [LOCAL_HOST]: 2,
       lacc: 0,
     });
     expect(hostCounts(multiBackendWorkspaces, hosts, "all", "tmux")).toEqual({
@@ -377,9 +379,9 @@ describe("backend filter", () => {
     const hcLocal = allItems.filter((item) => matchesHost(item.agent, LOCAL_HOST) && matchesBackend(item.agent, "herdr-core", item.workspace));
     expect(filterCounts(hcLocal)).toEqual({ all: 1, blocked: 1, finished: 0, working: 0, idle: 0, terminals: 0 });
     const hcRemote = allItems.filter((item) => matchesHost(item.agent, "lacc") && matchesBackend(item.agent, "herdr-core", item.workspace));
-    expect(filterCounts(hcRemote)).toEqual({ all: 1, blocked: 0, finished: 0, working: 1, idle: 0, terminals: 1 });
+    expect(filterCounts(hcRemote)).toEqual({ all: 2, blocked: 0, finished: 0, working: 1, idle: 0, terminals: 1 });
     const tmuxLocal = allItems.filter((item) => matchesHost(item.agent, LOCAL_HOST) && matchesBackend(item.agent, "tmux", item.workspace));
-    expect(filterCounts(tmuxLocal)).toEqual({ all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 2 });
+    expect(filterCounts(tmuxLocal)).toEqual({ all: 2, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 2 });
   });
 
   it("matches backend names in search queries", () => {
@@ -519,7 +521,7 @@ describe("remote poll gating", () => {
 });
 
 /**
- * `paneSections` as it was before #109 §2, verbatim: it re-flattened, re-sorted and re-grouped the overview on every call,
+ * `paneSections` as it was before #109 §2 (with `all` listing plain terminals, as it has since #192): it re-flattened, re-sorted and re-grouped the overview on every call,
  * and every Host and Backend chip count was one more call. The reference the single-pass index must match exactly.
  */
 function legacyPaneSections(
@@ -547,9 +549,7 @@ function legacyPaneSections(
         matchesHost(item.agent, hostFilter) &&
         matchesBackend(item.agent, backendFilter, item.workspace),
     );
-    const matched = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
-    const fallbackTerminals = showEmpty && matched.length === 0 ? own.filter((item) => item.agent.plain) : [];
-    const shown = matched.length > 0 ? matched : fallbackTerminals;
+    const shown = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
     const isEmptyWorkspace = workspace.tabs.every((tab) => tab.agents.length === 0);
     const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
     const backendMatches = backendFilter === "all" || backends.includes(backendFilter);
@@ -563,7 +563,6 @@ function legacyPaneSections(
         ...(workspace.backend ? { backend: workspace.backend } : {}),
       },
       items: shown,
-      hiddenTerminals: filter === "all" && fallbackTerminals.length === 0 ? own.filter((item) => item.agent.plain && matchesQuery(item, query)).length : 0,
       remoteMachines,
       hosts,
     });
@@ -660,7 +659,7 @@ describe("single-pass overview index", () => {
   });
 
   it("counts on every Host and Backend chip exactly the rows that chip would list, as the legacy per-chip calls did", () => {
-    const seen = { remote: false, fallback: false, zeroChip: false, empty: false };
+    const seen = { remote: false, plainOnly: false, zeroChip: false, empty: false };
     for (let seed = 1; seed <= SEEDS; seed++) {
       const workspaces = randomOverview(seeded(seed));
       const index = indexOverview(workspaces);
@@ -683,14 +682,14 @@ describe("single-pass overview index", () => {
               expect(counts.backends[backend], `${label} backend ${backend}`).toBe(listedRows(paneSectionsOf(index, filter, "", activeHost, backend)));
             }
             seen.zeroChip ||= Object.values(counts.hosts).includes(0);
-            seen.fallback ||=
+            seen.plainOnly ||=
               filter === "all" && paneSectionsOf(index, filter, "", activeHost, activeBackend).some((s) => s.items.length > 0 && s.items.every((item) => item.agent.plain));
           }
         }
       }
     }
     // The fixtures did exercise the cases the counts have to get right.
-    expect(seen).toEqual({ remote: true, fallback: true, zeroChip: true, empty: true });
+    expect(seen).toEqual({ remote: true, plainOnly: true, zeroChip: true, empty: true });
   });
 
   it("carries the flat pane list in flattenOverview's own order, sharing its pane objects with the sorted sections", () => {
