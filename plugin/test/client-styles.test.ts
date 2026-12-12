@@ -92,17 +92,14 @@ describe("client styles & primitives (Issue #21 P3)", () => {
 
     mockPlatform.OS = "ios";
     expect(monoFontFamily()).toBe("Menlo");
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     expect(useStyles(THEME, true).mono.fontFamily).toBe("Menlo");
 
     mockPlatform.OS = "android";
     expect(monoFontFamily()).toBe("monospace");
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     expect(useStyles(THEME, true).mono.fontFamily).toBe("monospace");
 
     mockPlatform.OS = "web";
     expect(monoFontFamily()).toBe(expectedWebStack);
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     expect(useStyles(THEME, false).mono.fontFamily).toBe(expectedWebStack);
   });
 
@@ -110,9 +107,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     const { MAX_WIDTH, useStyles } = await loadStyles();
     expect(MAX_WIDTH).toBe(820);
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const wideStyles = useStyles(THEME, false);
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const compactStyles = useStyles(THEME, true);
 
     expect(wideStyles.overviewContent.maxWidth).toBe(820);
@@ -125,7 +120,6 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     const { HIT, useStyles } = await loadStyles();
     const { IconButton } = await loadPrimitives();
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const compactStyles = useStyles(THEME, true);
     expect(compactStyles.searchBox.minHeight).toBeGreaterThanOrEqual(HIT);
     expect(compactStyles.search.flex).toBe(1);
@@ -161,7 +155,6 @@ describe("client styles & primitives (Issue #21 P3)", () => {
   it("renders Chip with accessibilityRole=tab + selected state for tablists and defaults to button elsewhere", async () => {
     const { useStyles } = await loadStyles();
     const { Chip } = await loadPrimitives();
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const styles = useStyles(THEME, true);
 
     const tabChip = Chip({
@@ -211,9 +204,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     const { HIT, useStyles } = await loadStyles();
     const { Badge, Chip } = await loadPrimitives();
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const compactStyles = useStyles(THEME, true);
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const wideStyles = useStyles(THEME, false);
 
     // Chip: hitSlop lifts 30-32pt pill to >= 44pt effective touch height in both compact and wide layouts.
@@ -302,9 +293,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
   it("keeps compact sheet actions single-column nowrap stretched so buttons span full width with centered labels", async () => {
     const { useStyles } = await loadStyles();
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const compactStyles = useStyles(THEME, true);
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const wideStyles = useStyles(THEME, false);
 
     expect(compactStyles.actions).toMatchObject({
@@ -327,7 +316,6 @@ describe("client styles & primitives (Issue #21 P3)", () => {
   it("enforces >= 44pt compact touch targets on sortTrigger and sortOption, and renders sort/group icons", async () => {
     const { HIT, useStyles } = await loadStyles();
     const { AgentGroupBadge, GroupByIcon, SortIcon } = await loadPrimitives();
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const compactStyles = useStyles(THEME, true);
 
     expect(compactStyles.sortTrigger.minHeight).toBeGreaterThanOrEqual(HIT);
@@ -345,7 +333,6 @@ describe("client styles & primitives (Issue #21 P3)", () => {
 
   it("defines Paseo-aligned hover, focus ring, and input focus styles without inner browser focus double-ring", async () => {
     const { useStyles } = await loadStyles();
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const styles = useStyles(THEME, false);
 
     expect(styles.hovered).toMatchObject({ opacity: 0.92 });

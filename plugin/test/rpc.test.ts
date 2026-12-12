@@ -9,6 +9,7 @@ import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
+import type { z } from "zod";
 import { muxAgentRestartRpc, muxDiagnosticsRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc, muxPaneCreateRpc, muxCompanionRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { FakeBackend } from "./fake-backend.js";
@@ -18,7 +19,7 @@ let dir: string;
 beforeEach(async () => { fake = await FakeBackend.create(); dir = await mkdtemp(join(tmpdir(), "rpc-test-")); });
 afterEach(async () => { await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
-type Handler = (input: any, ctx: any) => Promise<any> | any;
+type Handler = (input: unknown, ctx: unknown) => Promise<unknown> | unknown;
 function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
   registerSocketRpcs({ handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never }, {
@@ -31,7 +32,8 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
   });
   return {
     handlers,
-    call: (rpc: { name: string }, input: unknown, paseo: unknown = {}) => handlers.get(rpc.name)!(input, { paseo }),
+    call: <TOut>(rpc: { name: string; output: z.ZodType<TOut> }, input: unknown, paseo: unknown = {}): Promise<TOut> =>
+      handlers.get(rpc.name)!(input, { paseo }) as Promise<TOut>,
   };
 }
 
@@ -74,7 +76,7 @@ it("overview builds workspaces/tabs/agents with provider, cwd and paseo binding"
   expect(result.connection).toEqual({ status: "connected", version: "0.9.3" });
   const [ws] = result.workspaces;
   expect(ws.cwd).toBe("/first");
-  expect(ws.tabs.map((x: any) => x.tabId)).toEqual(["tab1", "tab2"]);
+  expect(ws.tabs.map((x) => x.tabId)).toEqual(["tab1", "tab2"]);
   const [a1] = ws.tabs[0].agents;
   expect(a1).toMatchObject({ terminalId: "t-p1", name: "paseo-abc", kind: "pi", provider: "mux-pi", paseoAgentId: "pa1", status: "working" });
   // The fake backend's ids belong to no current backend CLI, so there is nothing to attach with.

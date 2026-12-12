@@ -1,8 +1,13 @@
 import { createHash, type Hash } from "node:crypto";
-import { FileTail, type FileTailSnapshot } from "../file-tail.js";
+import {
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_LINE_BYTES,
+  FileTail,
+  type FileTailReadResult,
+} from "../file-tail.js";
 import type { TranscriptReader, TranscriptSnapshot, TranscriptUnreadableReason } from "./types.js";
 
-/** Maximum lines read from a single JSONL transcript before treating it as unknown. */
+/** Maximum lines buffered from a single JSONL transcript in legacy `parseSnapshot` mode before treating it as unknown. */
 export const DEFAULT_MAX_JSONL_LINES = 50_000;
 
 export interface JsonlRecord {
@@ -19,7 +24,7 @@ export function parseJsonlRecords(lines: readonly string[], startLineIndex = 0):
   const out: JsonlRecord[] = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
-    if (!raw || !raw.trim()) continue;
+    if (!raw?.trim()) continue;
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -63,15 +68,15 @@ export interface OpenJsonlTranscriptOptions<S = unknown> {
   resolvePath?: (signal?: AbortSignal) => Promise<string | null> | string | null;
   /** Parse complete lines into a `TranscriptSnapshot`. Used when `incremental` is not provided. */
   parseSnapshot?: (lines: readonly string[], ctx: { updatedAt?: string; path: string }) => ParsedJsonlSnapshot;
-  /** Incremental parser that folds only newly appended lines while `FileTail` generation is unchanged. */
+  /** Incremental parser that folds newly appended lines in bounded streaming chunks without retaining raw lines. */
   incremental?: IncrementalJsonlParser<S>;
   /** Poll interval in ms for `FileTail` and lazy path discovery (default 2000). */
   pollMs?: number;
-  /** Upper bound on lines retained before returning an `"unknown"` snapshot (default 50,000). */
+  /** Upper bound on lines before returning an `"unknown"` snapshot (default unlimited for `incremental`; 50,000 for legacy `parseSnapshot`). */
   maxLines?: number;
-  /** Upper bound on total file size in bytes before returning `"unknown"` (default 64 MiB). */
+  /** Upper bound on total file size in bytes before returning an `"unknown"` snapshot (default unlimited for `incremental`; 64 MiB for legacy `parseSnapshot`). */
   maxBytes?: number;
-  /** Upper bound on a single line in bytes before returning `"unknown"` (default 4 MiB). */
+  /** Upper bound on a single line in bytes before returning an `"unknown"` snapshot (default 4 MiB). */
   maxLineBytes?: number;
 }
 
@@ -121,27 +126,33 @@ function isPrefixOf(prefix: readonly string[], full: readonly string[]): boolean
 }
 
 /**
- * Adapter-neutral JSONL `TranscriptReader` built on `FileTail`.
+ * Adapter-neutral JSONL `TranscriptReader` built on streaming `FileTail`.
  * - Tolerates missing files before turn 1 (returns an empty `"idle"` snapshot instead of failing).
  * - Supports lazy path discovery (`resolvePath`) for timestamped or lazily created transcripts.
- * - Caches parsed snapshots while `(path, FileTailSnapshot)` is unchanged.
- * - Supports incremental `fold(state, newLines)` and incremental SHA-256 chain digests across pure appends.
+ * - Preserves cached `TranscriptSnapshot` object identity while the underlying file is unchanged.
+ * - In `incremental` mode, streams 64 KiB chunks directly into `fold(state, batch)` with zero raw-line
+ *   retention and no total-file-size or total-line-count cap (only `maxLineBytes` is enforced by default).
+ * - In legacy `parseSnapshot` mode, buffers lines locally under `DEFAULT_MAX_FILE_BYTES` / `DEFAULT_MAX_JSONL_LINES`.
  */
 export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOptions<S>): TranscriptReader {
-  const pollMs = options.pollMs ?? 2000;
-  const maxLines = options.maxLines ?? DEFAULT_MAX_JSONL_LINES;
-  const tailOptions = {
-    pollMs,
-    maxLines,
-    ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
-    ...(options.maxLineBytes !== undefined ? { maxLineBytes: options.maxLineBytes } : {}),
-  };
   if (!options.path && !options.resolvePath) {
     throw new Error("openJsonlTranscript requires either path or resolvePath");
   }
   if (!options.incremental && !options.parseSnapshot) {
     throw new Error("openJsonlTranscript requires either incremental or parseSnapshot");
   }
+
+  const pollMs = options.pollMs ?? 2000;
+  const isIncremental = Boolean(options.incremental);
+  const maxLines = isIncremental ? options.maxLines : (options.maxLines ?? DEFAULT_MAX_JSONL_LINES);
+  const maxBytes = isIncremental ? options.maxBytes : (options.maxBytes ?? DEFAULT_MAX_FILE_BYTES);
+  const maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+  const tailOptions = {
+    pollMs,
+    maxLineBytes,
+    ...(maxLines !== undefined ? { maxLines } : {}),
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+  };
 
   const readerToken = {};
   let nextChainEpoch = 0;
@@ -152,17 +163,32 @@ export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOpt
   let discoverTimer: NodeJS.Timeout | undefined;
   let discovering = false;
   const listeners = new Set<() => void>();
-  let cached: { path: string; read: FileTailSnapshot; snapshot: TranscriptSnapshot } | undefined;
+  let cached:
+    | {
+        path: string;
+        generation: number;
+        unusable: TranscriptUnreadableReason | undefined;
+        snapshot: TranscriptSnapshot;
+      }
+    | undefined;
   let incrementalState:
     | {
         path: string;
         generation: number;
-        lineCount: number;
         chainGen: number | undefined;
         state: S;
       }
     | undefined;
   let digestState: ChainDigestState | undefined;
+  /**
+   * Retained only for legacy non-incremental `parseSnapshot` callers that require the full line array.
+   * Bounded by `maxBytes` (default 64 MiB) and `maxLines` (default 50,000), and cleared on reset,
+   * missing, unusable, and `close()`. Never populated in `incremental` mode.
+   */
+  let bufferedLines: string[] = [];
+  // Serialize overlapping `snapshot()` calls so `incrementalState`, `digestState`, `bufferedLines`,
+  // and `cached` are never mutated concurrently across awaits.
+  let reads: Promise<unknown> = Promise.resolve();
 
   const resetIncremental = () => {
     incrementalState = undefined;
@@ -195,6 +221,46 @@ export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOpt
     const epoch = ++nextChainEpoch;
     digestState = { path, hash, length: chainIds.length, digest, epoch };
     return { digest, epoch };
+  };
+
+  const finalizeSnapshot = (
+    path: string,
+    generation: number,
+    parsed: ParsedJsonlSnapshot,
+    prefixPreserved: boolean,
+  ): TranscriptSnapshot => {
+    const { digest, epoch } = computeChainDigest(path, parsed.chainIds, prefixPreserved);
+    const rev: DefaultRevision = {
+      path,
+      chainIds: parsed.chainIds,
+      prefixDigest: digest,
+      readerToken,
+      chainEpoch: epoch,
+    };
+    const result: TranscriptSnapshot = {
+      ...parsed,
+      extendsPrevious:
+        parsed.extendsPrevious ??
+        ((previous) => {
+          if (previous.chainIds.length === 0) return true;
+          const earlier = revisions.get(previous);
+          if (!earlier) return previous.chainIds.every((id, index) => parsed.chainIds[index] === id);
+          if (earlier.path !== rev.path || parsed.chainIds.length < earlier.chainIds.length) return false;
+          if (parsed.chainIds.length === earlier.chainIds.length) return earlier.prefixDigest === rev.prefixDigest;
+          if (
+            earlier.readerToken !== undefined &&
+            earlier.readerToken === rev.readerToken &&
+            earlier.chainEpoch !== undefined &&
+            earlier.chainEpoch === rev.chainEpoch
+          ) {
+            return true;
+          }
+          return earlier.chainIds.every((id, index) => parsed.chainIds[index] === id);
+        }),
+    };
+    revisions.set(result, rev);
+    cached = { path, generation, unusable: undefined, snapshot: result };
+    return result;
   };
 
   const notify = () => {
@@ -230,119 +296,211 @@ export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOpt
     return tail;
   }
 
-  async function snapshot(signal?: AbortSignal): Promise<TranscriptSnapshot> {
+  async function readSnapshot(signal?: AbortSignal): Promise<TranscriptSnapshot> {
     signal?.throwIfAborted();
     if (closed) throw new Error("JSONL transcript reader is closed");
     const activeTail = await ensureTail(signal);
     if (!activeTail || !resolvedPath) return EMPTY_IDLE_SNAPSHOT;
-    const read = await activeTail.snapshot();
+    const currentPath = resolvedPath;
+
+    if (options.incremental) {
+      const inc = options.incremental;
+      let sawReset = false;
+      let consumerMutated = false;
+      const prevChainGen = incrementalState?.path === currentPath ? incrementalState.chainGen : undefined;
+      const prevCached = cached;
+      let read: FileTailReadResult;
+      try {
+        read = await activeTail.read(
+          {
+            onReset(event) {
+              consumerMutated = true;
+              sawReset = true;
+              cached = undefined;
+              resetIncremental();
+              if (event.exists && !event.unusable) {
+                const state = inc.createState({ path: currentPath });
+                incrementalState = {
+                  path: currentPath,
+                  generation: event.generation,
+                  chainGen: undefined,
+                  state,
+                };
+              }
+            },
+            onLines(batch, startLineIndex, { generation, updatedAt }) {
+              consumerMutated = true;
+              cached = undefined;
+              if (!incrementalState || incrementalState.path !== currentPath || incrementalState.generation !== generation) {
+                const state = inc.createState({ path: currentPath });
+                incrementalState = {
+                  path: currentPath,
+                  generation,
+                  chainGen: undefined,
+                  state,
+                };
+                sawReset = true;
+              }
+              inc.fold(incrementalState.state, batch, startLineIndex, { updatedAt, path: currentPath });
+            },
+          },
+          signal,
+        );
+      } catch (error) {
+        if (consumerMutated) {
+          resetIncremental();
+          cached = undefined;
+        }
+        throw error;
+      }
+      if (!read.unchanged) cached = undefined;
+      signal?.throwIfAborted();
+      if (closed) throw new Error("JSONL transcript reader is closed");
+      if (!read.exists) {
+        cached = undefined;
+        resetIncremental();
+        return EMPTY_IDLE_SNAPSHOT;
+      }
+      const unusableReason: TranscriptUnreadableReason | undefined =
+        read.unusable ?? (maxLines !== undefined && read.lineCount > maxLines ? "oversized" : undefined);
+      if (unusableReason) {
+        if (
+          read.unchanged &&
+          cached &&
+          cached.path === currentPath &&
+          cached.generation === read.generation &&
+          cached.unusable === unusableReason
+        ) {
+          return cached.snapshot;
+        }
+        resetIncremental();
+        // Too large (bytes, line length or line count) or unsafe to follow: say so, so the session never reads the empty
+        // snapshot as a branched conversation.
+        const unknown = emptySnapshot("unknown", read.updatedAt, unusableReason);
+        cached = { path: currentPath, generation: read.generation, unusable: unusableReason, snapshot: unknown };
+        return unknown;
+      }
+      if (
+        read.unchanged &&
+        cached &&
+        cached.path === currentPath &&
+        cached.generation === read.generation &&
+        cached.unusable === undefined
+      ) {
+        return cached.snapshot;
+      }
+      const ctx = { updatedAt: read.updatedAt, path: currentPath };
+      if (!incrementalState || incrementalState.path !== currentPath) {
+        const state = inc.createState({ path: currentPath });
+        incrementalState = {
+          path: currentPath,
+          generation: read.generation,
+          chainGen: undefined,
+          state,
+        };
+        sawReset = true;
+      }
+      const nextChainGen = inc.chainGeneration?.(incrementalState.state);
+      incrementalState.chainGen = nextChainGen;
+      const parsed = inc.toSnapshot(incrementalState.state, ctx);
+      const prefixPreserved =
+        !sawReset &&
+        (nextChainGen !== undefined
+          ? nextChainGen === prevChainGen
+          : Boolean(
+              prevCached &&
+                prevCached.path === currentPath &&
+                prevCached.unusable === undefined &&
+                isPrefixOf(prevCached.snapshot.chainIds, parsed.chainIds),
+            ));
+      return finalizeSnapshot(currentPath, read.generation, parsed, prefixPreserved);
+    }
+
+    // Legacy `parseSnapshot` mode: accumulate bounded lines locally for callers without an incremental parser.
+    let consumerMutated = false;
+    const prevCached = cached;
+    let read: FileTailReadResult;
+    try {
+      read = await activeTail.read(
+        {
+          onReset() {
+            consumerMutated = true;
+            cached = undefined;
+            bufferedLines = [];
+            digestState = undefined;
+          },
+          onLines(batch) {
+            consumerMutated = true;
+            cached = undefined;
+            for (const line of batch) bufferedLines.push(line);
+          },
+        },
+        signal,
+      );
+    } catch (error) {
+      if (consumerMutated) {
+        bufferedLines = [];
+        digestState = undefined;
+        cached = undefined;
+      }
+      throw error;
+    }
+    if (!read.unchanged) cached = undefined;
     signal?.throwIfAborted();
     if (closed) throw new Error("JSONL transcript reader is closed");
     if (!read.exists) {
       cached = undefined;
-      resetIncremental();
+      bufferedLines = [];
+      digestState = undefined;
       return EMPTY_IDLE_SNAPSHOT;
     }
-    if (read.unusable || read.lines.length > maxLines) {
-      if (cached && cached.path === resolvedPath && cached.read === read) {
+    const unusableReason: TranscriptUnreadableReason | undefined =
+      read.unusable ?? (maxLines !== undefined && read.lineCount > maxLines ? "oversized" : undefined);
+    if (unusableReason) {
+      if (
+        read.unchanged &&
+        cached &&
+        cached.path === currentPath &&
+        cached.generation === read.generation &&
+        cached.unusable === unusableReason
+      ) {
         return cached.snapshot;
       }
-      resetIncremental();
+      bufferedLines = [];
+      digestState = undefined;
       // Too large (bytes, line length or line count) or unsafe to follow: say so, so the session never reads the empty
       // snapshot as a branched conversation.
-      const unknown = emptySnapshot("unknown", read.updatedAt, read.unusable ?? "oversized");
-      cached = { path: resolvedPath, read, snapshot: unknown };
+      const unknown = emptySnapshot("unknown", read.updatedAt, unusableReason);
+      cached = { path: currentPath, generation: read.generation, unusable: unusableReason, snapshot: unknown };
       return unknown;
     }
-    if (cached && cached.path === resolvedPath && cached.read === read) {
+    if (
+      read.unchanged &&
+      cached &&
+      cached.path === currentPath &&
+      cached.generation === read.generation &&
+      cached.unusable === undefined
+    ) {
       return cached.snapshot;
     }
-    const ctx = { updatedAt: read.updatedAt, path: resolvedPath };
-    let parsed: ParsedJsonlSnapshot;
-    let prefixPreserved = false;
-    if (options.incremental) {
-      const inc = options.incremental;
-      const isAppend =
-        incrementalState !== undefined &&
-        incrementalState.path === resolvedPath &&
-        incrementalState.generation === read.generation &&
-        read.lines.length >= incrementalState.lineCount;
-      try {
-        if (isAppend) {
-          const prev = incrementalState!;
-          const startLineIndex = prev.lineCount;
-          if (read.lines.length > startLineIndex) {
-            const newLines = read.lines.slice(startLineIndex);
-            inc.fold(prev.state, newLines, startLineIndex, ctx);
-            prev.lineCount = read.lines.length;
-          }
-          const prevChainGen = prev.chainGen;
-          const nextChainGen = inc.chainGeneration?.(prev.state);
-          prev.chainGen = nextChainGen;
-          parsed = inc.toSnapshot(prev.state, ctx);
-          prefixPreserved =
-            nextChainGen !== undefined
-              ? nextChainGen === prevChainGen
-              : Boolean(cached && cached.path === resolvedPath && isPrefixOf(cached.snapshot.chainIds, parsed.chainIds));
-        } else {
-          const state = inc.createState({ path: resolvedPath });
-          if (read.lines.length > 0) {
-            inc.fold(state, read.lines, 0, ctx);
-          }
-          const nextChainGen = inc.chainGeneration?.(state);
-          incrementalState = {
-            path: resolvedPath,
-            generation: read.generation,
-            lineCount: read.lines.length,
-            chainGen: nextChainGen,
-            state,
-          };
-          parsed = inc.toSnapshot(state, ctx);
-          prefixPreserved = false;
-        }
-      } catch (error) {
-        resetIncremental();
-        throw error;
-      }
-    } else {
-      parsed = options.parseSnapshot!(read.lines, ctx);
-      prefixPreserved = Boolean(
-        cached &&
-          cached.path === resolvedPath &&
-          cached.read.generation === read.generation &&
-          isPrefixOf(cached.snapshot.chainIds, parsed.chainIds),
-      );
-    }
-    const { digest, epoch } = computeChainDigest(resolvedPath, parsed.chainIds, prefixPreserved);
-    const rev: DefaultRevision = {
-      path: resolvedPath,
-      chainIds: parsed.chainIds,
-      prefixDigest: digest,
-      readerToken,
-      chainEpoch: epoch,
-    };
-    const result: TranscriptSnapshot = {
-      ...parsed,
-      extendsPrevious: parsed.extendsPrevious ?? ((previous) => {
-        if (previous.chainIds.length === 0) return true;
-        const earlier = revisions.get(previous);
-        if (!earlier) return previous.chainIds.every((id, index) => parsed.chainIds[index] === id);
-        if (earlier.path !== rev.path || parsed.chainIds.length < earlier.chainIds.length) return false;
-        if (parsed.chainIds.length === earlier.chainIds.length) return earlier.prefixDigest === rev.prefixDigest;
-        if (
-          earlier.readerToken !== undefined &&
-          earlier.readerToken === rev.readerToken &&
-          earlier.chainEpoch !== undefined &&
-          earlier.chainEpoch === rev.chainEpoch
-        ) {
-          return true;
-        }
-        return earlier.chainIds.every((id, index) => parsed.chainIds[index] === id);
-      }),
-    };
-    revisions.set(result, rev);
-    cached = { path: resolvedPath, read, snapshot: result };
-    return result;
+    const ctx = { updatedAt: read.updatedAt, path: currentPath };
+    const parsed = options.parseSnapshot!(bufferedLines, ctx);
+    const prefixPreserved = Boolean(
+      !read.reset &&
+        prevCached &&
+        prevCached.path === currentPath &&
+        prevCached.generation === read.generation &&
+        prevCached.unusable === undefined &&
+        isPrefixOf(prevCached.snapshot.chainIds, parsed.chainIds),
+    );
+    return finalizeSnapshot(currentPath, read.generation, parsed, prefixPreserved);
+  }
+
+  async function snapshot(signal?: AbortSignal): Promise<TranscriptSnapshot> {
+    signal?.throwIfAborted();
+    const run = reads.then(() => readSnapshot(signal));
+    reads = run.catch(() => {});
+    return run;
   }
 
   return {
@@ -375,6 +533,7 @@ export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOpt
     close() {
       closed = true;
       cached = undefined;
+      bufferedLines = [];
       resetIncremental();
       listeners.clear();
       stopWatching();

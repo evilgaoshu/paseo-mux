@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { expandHome, resolveQuery, splitParent, TYPED_LIMIT } from "../server/folders.js";
+import type { z } from "zod";
 import { muxFoldersSuggestRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { FakeBackend } from "./fake-backend.js";
@@ -18,7 +19,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { await fake.close(); await rm(home, { recursive: true, force: true }); });
 
-type Handler = (input: any, ctx: any) => Promise<any>;
+type Handler = (input: unknown, ctx: unknown) => Promise<unknown>;
 function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
   registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
@@ -29,7 +30,8 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
     homedir: () => home,
     ...overrides,
   });
-  return (query: string, paseo: unknown = {}) => handlers.get(muxFoldersSuggestRpc.name)!({ query }, { paseo });
+  return (query: string, paseo: unknown = {}) =>
+    handlers.get(muxFoldersSuggestRpc.name)!({ query }, { paseo }) as Promise<z.infer<typeof muxFoldersSuggestRpc.output>>;
 }
 const paths = (r: { folders: { path: string }[] }) => r.folders.map((f) => f.path);
 
@@ -125,7 +127,7 @@ describe("mux.workspace.create with ~", () => {
       harnesses: [piAdapter], homedir: () => home,
       companionStatus: async () => ({ state: "current", path: "/fake/ext/paseo-mux-pi-input.ts" }),
     });
-    const out = await handlers.get(muxWorkspaceCreateRpc.name)!({ cwd: "~/docs" }, {});
+    const out = (await handlers.get(muxWorkspaceCreateRpc.name)!({ cwd: "~/docs" }, {})) as z.infer<typeof muxWorkspaceCreateRpc.output>;
     expect(out).toMatchObject({ label: "docs" });
     expect(out.cwd).toMatch(/docs$/);
     expect(fake.requestsFor("workspace.create")[0].params).toMatchObject({ label: "docs" });

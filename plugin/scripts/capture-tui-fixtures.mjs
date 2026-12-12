@@ -480,7 +480,7 @@ export function normalizeScreenForDiff(text) {
       .replace(/^\s{20,}(?:(?:auto|plan|accept-edits)\s*·\s*)?Gemini [^\n]*$/gm, "")
       .replace(/(?:^[ \u2800-\u28FF]*[\u2801-\u28FF][ \u2800-\u28FF]*\n){4,}/gm, "<SPLASH_ART>\n")
       .replace(
-        /^  To get started, describe a task or try one of these commands:\n\n(?:  \/[a-z]+ - [^\n]+\n)+/gm,
+        /^ {2}To get started, describe a task or try one of these commands:\n\n(?: {2}\/[a-z]+ - [^\n]+\n)+/gm,
         "<SPLASH_ART>\n",
       )
       .replace(/\n{3,}/g, "\n\n"),
@@ -2294,7 +2294,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
       const nextResult = await waitUntil(
         (plain, dead) => {
           if (action.expectPaneDead && !dead) return false;
-          if (action.waitNotMatch && action.waitNotMatch.test(plain)) return false;
+          if (action.waitNotMatch?.test(plain)) return false;
           if (action.waitFor && !action.waitFor.test(plain)) return false;
           return true;
         },

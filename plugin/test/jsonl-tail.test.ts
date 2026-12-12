@@ -159,4 +159,65 @@ describe("parseJsonlRecords & openJsonlTranscript", () => {
       reader.close();
     }
   });
+
+  it("serializes concurrent incremental snapshots and recovers cleanly from fold throws and aborts", async () => {
+    const file = join(dir, "concurrent-inc.jsonl");
+    const lines = Array.from({ length: 180 }, (_, i) =>
+      JSON.stringify({ id: `m${i}`, role: i % 2 === 0 ? "user" : "assistant", text: "x".repeat(900) }),
+    );
+    await writeFile(file, `${lines.join("\n")}\n`);
+
+    let failOnSecondBatch = true;
+    let batchCount = 0;
+    const reader = openJsonlTranscript({
+      path: file,
+      pollMs: 50,
+      incremental: {
+        createState: () => ({ count: 0, chainIds: [] as string[] }),
+        fold(state, batch) {
+          batchCount++;
+          if (failOnSecondBatch && batchCount === 2) {
+            failOnSecondBatch = false;
+            throw new Error("fold boom");
+          }
+          for (const rec of parseJsonlRecords(batch)) {
+            state.count++;
+            state.chainIds.push(String(rec.value.id));
+          }
+        },
+        chainGeneration: () => 0,
+        toSnapshot(state, { updatedAt }) {
+          return {
+            items: state.chainIds.map((id) => ({ id: `t:${id}`, type: "user_message" as const, text: id })),
+            timestamps: {},
+            updatedAt,
+            chainHead: state.chainIds.at(-1) ?? null,
+            chainIds: [...state.chainIds],
+            turnState: "idle",
+          };
+        },
+      },
+    });
+    try {
+      // Mid-read fold throw invalidates both FileTail and incrementalState; next snapshot resyncs completely.
+      await expect(reader.snapshot()).rejects.toThrow("fold boom");
+
+      // Concurrent snapshots run serially without duplicating lines and preserve object identity once cached.
+      const [s1, s2, s3] = await Promise.all([reader.snapshot(), reader.snapshot(), reader.snapshot()]);
+      expect(s1.chainIds).toHaveLength(lines.length);
+      expect(s2).toBe(s1);
+      expect(s3).toBe(s1);
+
+      // A pre-aborted snapshot must reject without corrupting cached/incremental state.
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("already aborted"));
+      await expect(reader.snapshot(preAborted.signal)).rejects.toThrow("already aborted");
+
+      const s4 = await reader.snapshot();
+      expect(s4).toBe(s1);
+      expect(s4.chainIds).toHaveLength(lines.length);
+    } finally {
+      reader.close();
+    }
+  });
 });

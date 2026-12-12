@@ -20,7 +20,7 @@ import {
   resolveCodexSessionFile,
   type CodexPathContext,
 } from "./paths.js";
-import { createCodexIncrementalParser, parseCodexSnapshot } from "./transcript.js";
+import { createCodexIncrementalParser } from "./transcript.js";
 
 export interface CodexTranscriptLocator extends TranscriptLocator {
   sessionId?: string;
@@ -107,12 +107,6 @@ export function openCodexTranscript(
   options: { pollMs?: number } = {},
 ): TranscriptReader {
   const namespace = `codex:${locator.nativeSessionKey}`;
-  const parseSnapshot = (lines: readonly string[], ctx: { updatedAt?: string }) =>
-    parseCodexSnapshot(lines, {
-      namespace,
-      updatedAt: ctx.updatedAt,
-      expectedSessionId: locator.sessionId,
-    });
   const incremental = createCodexIncrementalParser({
     namespace,
     expectedSessionId: locator.sessionId,
@@ -121,7 +115,6 @@ export function openCodexTranscript(
   if (locator.path) {
     return openJsonlTranscript({
       path: locator.path,
-      parseSnapshot,
       incremental,
       pollMs: options.pollMs,
     });
@@ -130,7 +123,6 @@ export function openCodexTranscript(
   const sessionId = locator.sessionId ?? locator.nativeSessionKey;
   return openJsonlTranscript({
     resolvePath: (signal) => findCodexRolloutFile(sessionId, locator.pathContext, signal),
-    parseSnapshot,
     incremental,
     pollMs: options.pollMs,
   });

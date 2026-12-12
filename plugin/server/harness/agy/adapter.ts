@@ -150,7 +150,6 @@ export function openAgyTranscript(
   return openJsonlTranscript({
     resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
     pollMs: options.pollMs,
-    parseSnapshot: (lines, { updatedAt }) => parseAgySnapshot(lines, namespace, updatedAt),
     incremental: createAgyIncrementalParser(namespace),
   });
 }

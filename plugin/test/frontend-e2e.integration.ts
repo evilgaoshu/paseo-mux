@@ -696,6 +696,7 @@ esac
     // Declarative `mux-home` pill renders on live Mux chats; `mux-model` stays hidden on `native-default` (#194).
     const agyHomePill = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-home");
     await agyHomePill.waitFor({ state: "visible", timeout: 15_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     expect((await agyHomePill.innerText()).trim()).toBe("Mux");
     expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
 
@@ -761,6 +762,7 @@ esac
     const modelPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible");
     await homePill.waitFor({ state: "visible", timeout: 15_000 });
     await modelPill.waitFor({ state: "visible", timeout: 15_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     expect((await modelPill.innerText()).trim()).toBe("claude-opus-4-6");
     const homeBox = await homePill.boundingBox();
     const modelBox = await modelPill.boundingBox();
@@ -772,6 +774,7 @@ esac
     await modelPill.click();
     const modelPopover = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model-popover");
     await modelPopover.waitFor({ state: "visible", timeout: 10_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     const popoverText = await modelPopover.innerText();
     expect(popoverText).toContain("Active model");
     expect(popoverText).toContain("claude-opus-4-6");
@@ -844,6 +847,7 @@ esac
     await waitFor(
       "Backend selector visible for existing workspace in NewSheet",
       async () => {
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
         const text = await dialog.innerText();
         return /backend/i.test(text) && text.includes("herdr-core") && text.includes("tmux") ? true : undefined;
       },
@@ -853,6 +857,7 @@ esac
     await waitFor(
       "NewSheet target updated after switching backend to herdr-core",
       async () => {
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
         const text = await dialog.innerText();
         return text.includes("on herdr-core instead of adding a tab to e2e-ws") ? true : undefined;
       },
@@ -899,12 +904,79 @@ esac
     await paneDialog.waitFor({ state: "detached", timeout: 10_000 });
   }, 60_000);
 
+  it("shows Mux sidebar and workspace row attention badges matching overview counts and opens Mux via keyboard shortcut (Issue #194)", async () => {
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+
+    // Leave Mux overview for a workspace chat tab first so both badges and the global open-Mux shortcut are tested from outside Mux.
+    const wsRow = desktopPage.getByTestId("sidebar-project-workspace-list-scroll").getByText("work", { exact: true }).last();
+    await wsRow.waitFor({ state: "visible", timeout: 15_000 });
+    await wsRow.click();
+    const agyTab = desktopPage.getByTestId(`workspace-tab-agent_${agyAgentId}`);
+    await agyTab.waitFor({ state: "visible", timeout: 15_000 });
+    await agyTab.click();
+    await desktopPage.getByLabel("Search panes").waitFor({ state: "detached", timeout: 10_000 });
+
+    // Sidebar Mux entry trailing badge and `work` workspace row badge both report the 1 blocked Claude pane.
+    const sidebarBlockedBadge = desktopPage.getByTestId("mux-sidebar-badge-blocked");
+    await sidebarBlockedBadge.waitFor({ state: "visible", timeout: 15_000 });
+    expect(((await sidebarBlockedBadge.textContent()) ?? "").trim()).toBe("1");
+
+    const workspaceBlockedBadge = desktopPage
+      .getByTestId("sidebar-project-workspace-list-scroll")
+      .locator("[aria-label='1 Mux agent blocked']")
+      .first();
+    await workspaceBlockedBadge.waitFor({ state: "visible", timeout: 15_000 });
+    expect(((await workspaceBlockedBadge.textContent()) ?? "").trim()).toBe("1");
+
+    // Global shortcut `Mod+Shift+M` opens the Mux overview directly from the chat view.
+    await desktopPage.keyboard.press(`${modKey}+Shift+M`);
+    await desktopPage.getByLabel("Search panes").waitFor({ state: "visible", timeout: 15_000 });
+    await desktopPage.getByText("e2e-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
+
+    // Confirm the overview's `Needs you` count matches the sidebar and workspace badge counts.
+    const needsYouCount = await desktopPage.evaluate<number>(
+      `(() => {
+        const tabs = [...document.querySelectorAll("[role='tablist'][aria-label='Status'] [role='tab']")];
+        const tab = tabs.find((el) => (el.innerText || "").includes("Needs you"));
+        const match = tab ? /(\\d+)/.exec(tab.innerText || "") : null;
+        return match ? Number(match[1]) : NaN;
+      })()`,
+    );
+    expect(needsYouCount).toBe(1);
+
+    // Shortcut `Mod+Shift+J` jumps straight to the blocked Claude trust-prompt chat.
+    await desktopPage.keyboard.press(`${modKey}+Shift+J`);
+    await waitFor(
+      "Mod+Shift+J to open the blocked Claude agent tab",
+      async () => {
+        const selected = await desktopPage
+          .getByTestId(`workspace-tab-agent_${trustAgentId}`)
+          .getAttribute("aria-selected")
+          .catch(() => null);
+        return selected === "true" ? true : undefined;
+      },
+      15_000,
+    );
+  }, 60_000);
+
   it("enforces 390×844 mobile viewport sheet button geometry, zero text overflow/drift, and no duplicate warning banners (PR #177, PR #182)", async () => {
     // Dedicated fresh 390×844 BrowserContext so compact layout mounts cleanly from initial render.
     const mobileContext = await browser!.newContext({ viewport: { width: 390, height: 844 } });
     try {
       const mobilePage = await preparePage(mobileContext, origin, pageErrors);
       await approvePluginIfPrompted(mobilePage);
+
+      // Open the mobile sidebar drawer and verify both Mux attention badges render cleanly before entering Mux overview (#194).
+      const menuBtn = mobilePage.getByTestId("menu-button");
+      await menuBtn.waitFor({ state: "visible", timeout: 15_000 });
+      await menuBtn.click();
+      const mobileSidebarBadge = mobilePage.getByTestId("mux-sidebar-badge-blocked");
+      await mobileSidebarBadge.waitFor({ state: "visible", timeout: 15_000 });
+      expect(((await mobileSidebarBadge.textContent()) ?? "").trim()).toBe("1");
+      const mobileWorkspaceBadge = mobilePage.locator("[aria-label='1 Mux agent blocked']").first();
+      await mobileWorkspaceBadge.waitFor({ state: "visible", timeout: 15_000 });
+      expect(((await mobileWorkspaceBadge.textContent()) ?? "").trim()).toBe("1");
+
       await openMuxOverview(mobilePage, "e2e-ws");
       await mobilePage.screenshot({ path: shot("06-overview-390.png") });
 

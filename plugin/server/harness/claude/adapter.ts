@@ -204,8 +204,6 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
 
 export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: { pollMs?: number } = {}): TranscriptReader {
   const namespace = `claude:${locator.nativeSessionKey}`;
-  const parseSnapshot = (lines: readonly string[], ctx: { updatedAt?: string }) =>
-    parseClaudeSnapshot(lines, namespace, ctx.updatedAt);
   const incremental = createClaudeIncrementalParser(namespace);
 
   if (locator.ref?.kind === "id" && !locator.resolved) {
@@ -214,7 +212,6 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
     const pathContext = locator.pathContext;
     return openJsonlTranscript({
       resolvePath: (signal) => resolveClaudeSessionFile(ref, { ...pathContext, cwd, signal }),
-      parseSnapshot,
       incremental,
       pollMs: options.pollMs,
     });
@@ -222,7 +219,6 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
 
   return openJsonlTranscript({
     path: locator.path,
-    parseSnapshot,
     incremental,
     pollMs: options.pollMs,
   });

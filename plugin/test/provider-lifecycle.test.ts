@@ -2,7 +2,7 @@ import { createSocketProvider } from "./support/socket-backend.js";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderRegistration, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { type ProviderHooks } from "../server/provider.js";
+import type { ProviderHooks } from "../server/provider.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import type { HarnessAdapter } from "../server/harness/types.js";

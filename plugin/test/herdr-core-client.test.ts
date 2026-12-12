@@ -882,7 +882,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       status: { app: "claude-code", state: "idle" },
       foreground: { pid: 701, name: "claude", argv: ["claude"], cwd: "/remote" },
     };
-    let listTerm: Record<string, unknown> = liveTerm;
+    const listTerm: Record<string, unknown> = liveTerm;
 
     fake
       .on("terminal.list", () => ({ terminals: [listTerm] }))

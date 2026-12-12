@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { muxDiagnosticsRpc, diagnosticsSchema } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
 import { diagnosticsText } from "../client/helpers.js";
 import { FakeBackend } from "./fake-backend.js";
 
@@ -21,7 +21,7 @@ const RPC_TOP_KEYS = ["agents", "backend", "cliVersions", "companion", "companio
 
 const safeGuard = (configPath: string) => ({ configPath, usageEnabled: false as const, safe: true, warning: null });
 
-type Handler = (input: any, ctx: any) => Promise<any>;
+type Handler = (input: unknown, ctx: unknown) => Promise<unknown>;
 function setup(overrides: Partial<SocketRpcDeps> = {}) {
   const handlers = new Map<string, Handler>();
   registerSocketRpcs({ handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never }, {
@@ -35,7 +35,7 @@ function setup(overrides: Partial<SocketRpcDeps> = {}) {
     ...overrides,
   });
   return (paseo: unknown = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } }) =>
-    handlers.get(muxDiagnosticsRpc.name)!({}, { paseo });
+    handlers.get(muxDiagnosticsRpc.name)!({}, { paseo }) as Promise<Diagnostics>;
 }
 
 const agentRow = (id: string, kind: string | null) => ({

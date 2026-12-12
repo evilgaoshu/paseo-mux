@@ -66,7 +66,7 @@ export class RexAgents {
     args.push("--json");
 
     const { stdout } = await this.transport.runServerFor(null, args, { signal: options.signal });
-    this.snapshots.invalidateHostCache(null);
+    this.snapshots.invalidateHostCache(null, { structural: true });
     const created = asRecord(parseJsonSafe(stdout));
     const rawSessionId = asString(created?.session_id) ?? asString(created?.id);
     if (!rawSessionId) {
@@ -113,7 +113,7 @@ export class RexAgents {
     const target = parseRexWorkspaceTarget(workspaceId);
     if (!target) throw new BackendError("invalid_params", `Invalid Rex workspace_id: ${workspaceId}`);
     await this.transport.runServerFor(target.host, ["kill", target.id], { signal: options.signal });
-    this.snapshots.invalidateHostCache(target.host);
+    this.snapshots.invalidateHostCache(target.host, { structural: true });
     return { type: "ok" };
   }
 
@@ -151,7 +151,7 @@ export class RexAgents {
     args.push("--focus=false", "--json");
 
     const { stdout } = await this.transport.runServerFor(host, args, { signal: options.signal });
-    this.snapshots.invalidateHostCache(host);
+    this.snapshots.invalidateHostCache(host, { structural: true });
     const created = asRecord(parseJsonSafe(stdout));
     const windowId = asString(created?.window_id) ?? asString(created?.id);
     const blockId =
@@ -185,7 +185,7 @@ export class RexAgents {
     await this.transport.runServerFor(target.host, ["window", "close", "-s", match.sessionId, target.id], {
       signal: options.signal,
     });
-    this.snapshots.invalidateHostCache(target.host);
+    this.snapshots.invalidateHostCache(target.host, { structural: true });
     return { type: "ok" };
   }
 
@@ -198,7 +198,7 @@ export class RexAgents {
     this.blocks.customNames.delete(closedPaneId);
     this.blocks.revisionByBlock.delete(closedPaneId);
     this.blocks.pendingLaunches.delete(closedPaneId);
-    this.snapshots.invalidateHostCache(block.host);
+    this.snapshots.invalidateHostCache(block.host, { structural: true });
     if (!block.host) {
       await clearRexSessionHook(block.id, this.config.hookOpts);
     }
@@ -450,7 +450,7 @@ export class RexAgents {
     args.push("--keep-open", "--focus=false", "--json", "--", ...argv);
 
     const { stdout } = await this.transport.runServerFor(host, args, { signal: options.signal });
-    this.snapshots.invalidateHostCache(host);
+    this.snapshots.invalidateHostCache(host, { structural: true });
     const created = asRecord(parseJsonSafe(stdout));
     const windowId = asString(created?.window_id);
     const blockId =

@@ -622,37 +622,47 @@ function buildRichAgyLines(): string[] {
 }
 
 describe("FileTail generation metadata (#18-4)", () => {
-  it("keeps generation constant across pure appends and increments on every reset condition", async () => {
+  it("keeps generation constant across pure appends, delivers only new lines, and increments on every reset condition", async () => {
     const file = join(tempDir, "gen.jsonl");
     const tail = new FileTail(file, { pollMs: 50 });
     openCleanups.push(() => tail.close());
 
     // Missing file
-    const sMissing1 = await tail.snapshot();
-    const sMissing2 = await tail.snapshot();
+    const sMissing1 = await tail.readDelta();
+    const sMissing2 = await tail.readDelta();
     expect(sMissing1.exists).toBe(false);
     expect(sMissing1.generation).toBeGreaterThan(0);
     expect(sMissing2.generation).toBe(sMissing1.generation);
+    expect(sMissing2.unchanged).toBe(true);
 
     // Initial creation -> increments generation
     await writeFile(file, "header-1\nline-1\n");
-    const s1 = await tail.snapshot();
+    const s1 = await tail.readDelta();
+    expect(s1.reset).toBe(true);
     expect(s1.generation).toBeGreaterThan(sMissing1.generation);
+    expect(s1.lines).toEqual(["header-1", "line-1"]);
 
-    // Pure appends (including partial line) -> generation stays constant
+    // Pure appends (including partial line) -> generation stays constant and only new lines are delivered
     await appendFile(file, "line-2\npart");
-    const s2 = await tail.snapshot();
+    const s2 = await tail.readDelta();
+    expect(s2.reset).toBe(false);
     expect(s2.generation).toBe(s1.generation);
-    expect(s2.lines).toEqual(["header-1", "line-1", "line-2"]);
+    expect(s2.startLineIndex).toBe(2);
+    expect(s2.lineCount).toBe(3);
+    expect(s2.lines).toEqual(["line-2"]);
 
     await appendFile(file, "-complete\n");
-    const s3 = await tail.snapshot();
+    const s3 = await tail.readDelta();
+    expect(s3.reset).toBe(false);
     expect(s3.generation).toBe(s1.generation);
-    expect(s3.lines).toEqual(["header-1", "line-1", "line-2", "part-complete"]);
+    expect(s3.startLineIndex).toBe(3);
+    expect(s3.lineCount).toBe(4);
+    expect(s3.lines).toEqual(["part-complete"]);
 
     // Truncation -> increments generation
     await writeFile(file, "header-1\n");
-    const sTrunc = await tail.snapshot();
+    const sTrunc = await tail.readDelta();
+    expect(sTrunc.reset).toBe(true);
     expect(sTrunc.generation).toBeGreaterThan(s3.generation);
     expect(sTrunc.lines).toEqual(["header-1"]);
 
@@ -664,7 +674,8 @@ describe("FileTail generation metadata (#18-4)", () => {
       await fh.close();
     }
     await appendFile(file, "after-hdr\n");
-    const sHdr = await tail.snapshot();
+    const sHdr = await tail.readDelta();
+    expect(sHdr.reset).toBe(true);
     expect(sHdr.generation).toBeGreaterThan(sTrunc.generation);
     expect(sHdr.lines).toEqual(["header-2", "after-hdr"]);
 
@@ -672,14 +683,16 @@ describe("FileTail generation metadata (#18-4)", () => {
     const replacement = join(tempDir, "rotated.jsonl");
     await writeFile(replacement, "header-2\nafter-hdr\nrotated\n");
     await rename(replacement, file);
-    const sRot = await tail.snapshot();
+    const sRot = await tail.readDelta();
+    expect(sRot.reset).toBe(true);
     expect(sRot.generation).toBeGreaterThan(sHdr.generation);
     expect(sRot.lines).toEqual(["header-2", "after-hdr", "rotated"]);
 
     // Deletion -> increments generation
     await rm(file);
-    const sDel = await tail.snapshot();
+    const sDel = await tail.readDelta();
     expect(sDel.exists).toBe(false);
+    expect(sDel.reset).toBe(true);
     expect(sDel.generation).toBeGreaterThan(sRot.generation);
   });
 });

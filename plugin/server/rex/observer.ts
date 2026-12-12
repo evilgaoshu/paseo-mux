@@ -4,17 +4,36 @@ import type { Readable } from "node:stream";
 import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../backend/types.js";
 import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
 import { matchesSubscription } from "../backend/observer-hub.js";
+import {
+  parseRexEvent,
+  type ParsedRexEvent,
+  type RexBlockRefreshRequest,
+  type RexBlockRefreshScope,
+} from "./parse.js";
 
 export const DEFAULT_REX_DEBOUNCE_MS = 80;
+/**
+ * Default minimum spacing between the starts of two full host snapshot reconciles on a local Rex observer.
+ * Incremental block events (`process_changed`, `program_status_changed`, `title_changed`, `pwd_changed`,
+ * `child_exited`) patch state directly with zero subprocesses, and un-patchable block events use targeted
+ * single-block refreshes; this floor ensures bursts of structural/unknown events cannot trigger a subprocess storm.
+ */
+export const DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS = 1_500;
 /**
  * Minimum spacing between the starts of two snapshot fetches of a remote host's observer. A remote fetch is a full
  * `rex -S <host>` scan over SSH (sessions, layouts and one inspect per block), so a burst of pushed events must not run
  * them back to back; the first event after a quiet spell still reconciles after `debounceMs`.
  */
 export const DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS = 5_000;
+/**
+ * Periodic full-reconcile safety-net interval so a silently dropped event can never leave in-memory state stale
+ * indefinitely. Set `safetyReconcileIntervalMs: 0` to disable.
+ */
+export const DEFAULT_REX_SAFETY_RECONCILE_INTERVAL_MS = 60_000;
 export const DEFAULT_REX_MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 5000;
+const MAX_PENDING_INCREMENTAL_EVENTS = 1024;
 
 export interface RexChildProcess extends EventEmitter {
   readonly stdout: Readable | null;
@@ -32,6 +51,12 @@ export interface RexObserverSnapshot {
   agents: AgentInfo[];
 }
 
+export type RexIncrementalEventResult =
+  | { kind: "patched"; snapshot: RexObserverSnapshot }
+  | { kind: "noop" }
+  | { kind: "refresh_block"; request: RexBlockRefreshRequest }
+  | { kind: "full_reconcile" };
+
 export interface RexObserverOptions {
   rexBin?: string;
   /** Optional lazy resolver for the `rex` executable path (e.g. macOS Rex.app bundle fallback). */
@@ -41,15 +66,41 @@ export interface RexObserverOptions {
   env?: Readonly<Record<string, string | undefined>>;
   spawnRex?: RexSpawnFn;
   snapshot: (signal?: AbortSignal) => Promise<RexObserverSnapshot>;
+  /**
+   * Optional incremental event handler: patches cached host state directly from a parsed Rex NDJSON event
+   * (zero CLI subprocesses) and returns the updated snapshot, or requests a targeted block refresh or full reconcile.
+   */
+  applyEvent?: (
+    event: ParsedRexEvent,
+    signal?: AbortSignal,
+  ) => Promise<RexIncrementalEventResult> | RexIncrementalEventResult;
+  /**
+   * Optional targeted block refresh handler: refreshes ONLY the requested block(s) instead of scanning every
+   * session/window/block on the host. Returning `null` falls back to a full host reconcile.
+   */
+  refreshBlocks?: (
+    requests: readonly RexBlockRefreshRequest[],
+    signal?: AbortSignal,
+  ) => Promise<RexObserverSnapshot | null>;
   subscriptions?: readonly SubscriptionDescriptor[];
   signal?: AbortSignal;
   debounceMs?: number;
   /**
-   * Minimum ms between the starts of two snapshot fetches (default 0: back to back). Events arriving sooner coalesce
-   * into one trailing reconcile, which still fetches live once the interval has passed.
+   * Minimum ms between the starts of two full host snapshot fetches (default `DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS`
+   * for local, `DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS` for remote). Events arriving sooner coalesce into one
+   * trailing reconcile, which still fetches live once the interval has passed.
    */
   minReconcileIntervalMs?: number;
-  /** Tests: clock for `minReconcileIntervalMs` (default `Date.now`). */
+  /**
+   * Minimum ms between the starts of two targeted single-block refresh batches
+   * (default `minReconcileIntervalMs` for remote, `Math.min(250, minReconcileIntervalMs)` for local).
+   */
+  minBlockRefreshIntervalMs?: number;
+  /**
+   * Periodic full-reconcile safety-net interval in ms (default `DEFAULT_REX_SAFETY_RECONCILE_INTERVAL_MS`, 0 disables).
+   */
+  safetyReconcileIntervalMs?: number;
+  /** Tests: clock for reconcile interval spacing (default `Date.now`). */
   now?: () => number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
@@ -78,6 +129,7 @@ function wantsEvent(
 function paneChanged(prev: PaneInfo, next: PaneInfo): boolean {
   return (
     prev.title !== next.title ||
+    prev.terminal_title !== next.terminal_title ||
     prev.label !== next.label ||
     prev.cwd !== next.cwd ||
     prev.foreground_cwd !== next.foreground_cwd ||
@@ -89,37 +141,71 @@ function paneChanged(prev: PaneInfo, next: PaneInfo): boolean {
   );
 }
 
-const IGNORED_SESSION_INNER_EVENTS = new Set([
-  "client_connected",
-  "client_disconnected",
-  "block_owner_changed",
-]);
-
 /**
- * True when a Rex `events --all --json` NDJSON object represents a real state change worth reconciling.
- * Strictly ignores `client_joined`/`client_left` and `session_event` `client_connected`/`client_disconnected`/
- * `block_owner_changed` so our own CLI probes never trigger an infinite reconcile loop.
+ * True when a Rex `events --all --json` NDJSON object represents a real state change worth processing.
+ * Strictly ignores `client_joined`/`client_left`, `session_event` `client_connected`/`client_disconnected`/
+ * `block_owner_changed`, non-terminal block events, and cosmetic terminal events so CLI probes never loop.
  */
 export function isRelevantRexEvent(raw: unknown): boolean {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const rec = raw as Record<string, unknown>;
-  const type = typeof rec.type === "string" ? rec.type : typeof rec.event === "string" ? rec.event : "";
-  if (type === "client_joined" || type === "client_left") return false;
-  if (type === "session_created" || type === "session_destroyed" || type === "block_event") {
-    return true;
+  return parseRexEvent(raw).kind !== "ignore";
+}
+
+function mergeRefreshRequest(
+  map: Map<string, RexBlockRefreshRequest>,
+  incoming: RexBlockRefreshRequest,
+): void {
+  const existing = map.get(incoming.blockId);
+  if (!existing) {
+    map.set(incoming.blockId, {
+      blockId: incoming.blockId,
+      sessionId: incoming.sessionId,
+      scopes: new Set(incoming.scopes),
+      created: incoming.created,
+    });
+    return;
   }
-  if (type === "session_event") {
-    const payload = rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload)
-      ? (rec.payload as Record<string, unknown>)
-      : null;
-    const inner = payload?.event && typeof payload.event === "object" && !Array.isArray(payload.event)
-      ? (payload.event as Record<string, unknown>)
-      : null;
-    const innerType = typeof inner?.type === "string" ? inner.type : "";
-    if (innerType && IGNORED_SESSION_INNER_EVENTS.has(innerType)) return false;
-    return true;
+  if (!existing.sessionId && incoming.sessionId) {
+    existing.sessionId = incoming.sessionId;
   }
-  return false;
+  if (!existing.created && incoming.created) {
+    existing.created = incoming.created;
+  }
+  if (incoming.scopes.has("all") || existing.scopes.has("all")) {
+    existing.scopes = new Set<RexBlockRefreshScope>(["all"]);
+  } else {
+    for (const s of incoming.scopes) existing.scopes.add(s);
+  }
+}
+
+function eventToRefreshRequest(event: ParsedRexEvent): RexBlockRefreshRequest | null {
+  switch (event.kind) {
+    case "block_refresh":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set([event.scope]) };
+    case "block_process_changed":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set(["process"]) };
+    case "block_program_status_changed":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set(["program_status"]) };
+    case "block_title_changed":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set(["title"]) };
+    case "block_pwd_changed":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set(["pwd"]) };
+    case "block_child_exited":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set(["process", "program_status"]) };
+    case "block_label_changed":
+      return { blockId: event.blockId, sessionId: event.sessionId, scopes: new Set(["all"]) };
+    case "block_created":
+      if (event.windowId && event.sessionId) {
+        return {
+          blockId: event.blockId,
+          sessionId: event.sessionId,
+          scopes: new Set(["all"]),
+          created: { windowId: event.windowId, label: event.label, focused: event.focused },
+        };
+      }
+      return null;
+    default:
+      return null;
+  }
 }
 
 function defaultSpawnRex(rexBin: string): RexSpawnFn {
@@ -139,10 +225,24 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
   const rexBin = options.rexBin ?? "rex";
   const server = options.server ?? null;
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS);
-  const minReconcileIntervalMs = Math.max(0, options.minReconcileIntervalMs ?? 0);
+  const minReconcileIntervalMs = Math.max(
+    0,
+    options.minReconcileIntervalMs ??
+      (server ? DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS : DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS),
+  );
+  const minBlockRefreshIntervalMs = Math.max(
+    0,
+    options.minBlockRefreshIntervalMs ?? (server ? minReconcileIntervalMs : Math.min(250, minReconcileIntervalMs)),
+  );
+  const safetyReconcileIntervalMs = Math.max(
+    0,
+    options.safetyReconcileIntervalMs ?? DEFAULT_REX_SAFETY_RECONCILE_INTERVAL_MS,
+  );
   const now = options.now ?? (() => Date.now());
-  /** Start of the latest snapshot fetch (priming or reconcile); spaces the next one by `minReconcileIntervalMs`. */
+  /** Start of the latest full snapshot fetch (priming or reconcile); spaces the next one by `minReconcileIntervalMs`. */
   let lastFetchStartedAt = Number.NEGATIVE_INFINITY;
+  /** Start of the latest targeted block refresh; spaces bursts by `minBlockRefreshIntervalMs`. */
+  let lastBlockRefreshStartedAt = Number.NEGATIVE_INFINITY;
   const reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
   const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
   const maxLineBytes = Math.max(1, options.maxLineBytes ?? DEFAULT_REX_MAX_LINE_BYTES);
@@ -150,7 +250,9 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
 
   let closed = false;
   let activeChild: RexChildProcess | null = null;
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let fullTimer: ReturnType<typeof setTimeout> | null = null;
+  let blockTimer: ReturnType<typeof setTimeout> | null = null;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
   let wakeLoop: (() => void) | null = null;
   const controller = new AbortController();
@@ -164,14 +266,26 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
     fn?.();
   };
 
+  const clearConnectionTimers = () => {
+    if (fullTimer) {
+      clearTimeout(fullTimer);
+      fullTimer = null;
+    }
+    if (blockTimer) {
+      clearTimeout(blockTimer);
+      blockTimer = null;
+    }
+    if (safetyTimer) {
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+  };
+
   const close = () => {
     if (closed) return;
     closed = true;
     controller.abort();
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
+    clearConnectionTimers();
     if (sleepTimer) {
       clearTimeout(sleepTimer);
       sleepTimer = null;
@@ -329,8 +443,13 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
         const outQueue: SubscriptionEventEnvelope[] = [];
         let streamEnded = false;
         let streamError: string | null = null;
-        let dirty = false;
-        let reconciling = false;
+        let fullDirty = false;
+        let resyncPending = false;
+        let fullReconciling = false;
+        let blockRefreshing = false;
+        let drainingEvents = false;
+        const pendingBlockRefreshes = new Map<string, RexBlockRefreshRequest>();
+        const eventQueue: ParsedRexEvent[] = [];
         let wakeQueue: (() => void) | null = null;
 
         const notifyQueue = () => {
@@ -339,20 +458,61 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
           fn?.();
         };
 
-        const runReconcile = async (emitEvents: boolean) => {
-          if (closed || reconciling) return;
-          reconciling = true;
+        const armSafetyTimer = () => {
+          if (safetyTimer) {
+            clearTimeout(safetyTimer);
+            safetyTimer = null;
+          }
+          if (closed || streamEnded || safetyReconcileIntervalMs <= 0) return;
+          safetyTimer = setTimeout(() => {
+            safetyTimer = null;
+            if (!closed && !streamEnded) {
+              scheduleFullReconcile(false);
+            }
+          }, safetyReconcileIntervalMs);
+          safetyTimer.unref?.();
+        };
+
+        const schedulePendingWork = () => {
+          if (closed || streamEnded) return;
+          if (fullDirty) {
+            scheduleFullReconcile(false);
+          }
+          if (eventQueue.length > 0 && !fullReconciling && !blockRefreshing && !drainingEvents) {
+            void drainEventQueue();
+            return;
+          }
+          if (pendingBlockRefreshes.size > 0 && !fullDirty && !fullReconciling && !blockRefreshing && !drainingEvents) {
+            scheduleBlockRefresh();
+          }
+        };
+
+        const runFullReconcile = async (emitEvents: boolean) => {
+          if (closed || streamEnded || fullReconciling || drainingEvents || blockRefreshing) return;
+          fullReconciling = true;
+          if (blockTimer) {
+            clearTimeout(blockTimer);
+            blockTimer = null;
+          }
           try {
             do {
-              dirty = false;
+              const shouldEmitResync = resyncPending;
+              fullDirty = false;
+              resyncPending = false;
+              eventQueue.length = 0;
+              pendingBlockRefreshes.clear();
               lastFetchStartedAt = now();
               const snap = await options.snapshot(controller.signal);
               if (closed) return;
               const events = diffAndBuildEvents(known, snap, emitEvents);
               for (const ev of events) outQueue.push(ev);
-              if (events.length > 0) notifyQueue();
+              if (shouldEmitResync) {
+                outQueue.push({ event: "observer.resync", data: undefined });
+              }
+              if (events.length > 0 || shouldEmitResync) notifyQueue();
+              armSafetyTimer();
               // Spaced observers hand a burst that arrived meanwhile back to the scheduler instead of refetching now.
-            } while (dirty && !closed && minReconcileIntervalMs === 0);
+            } while (fullDirty && !closed && minReconcileIntervalMs === 0);
           } catch (err) {
             if (!closed) {
               streamError = err instanceof Error ? err.message : String(err);
@@ -360,26 +520,184 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
               notifyQueue();
             }
           } finally {
-            reconciling = false;
+            fullReconciling = false;
           }
-          if (dirty && !closed && !streamEnded) scheduleReconcile();
+          schedulePendingWork();
         };
 
-        const scheduleReconcile = () => {
-          if (closed) return;
-          dirty = true;
-          if (reconciling) return;
+        const scheduleFullReconcile = (emitResync = false) => {
+          if (closed || streamEnded) return;
+          fullDirty = true;
+          if (emitResync) resyncPending = true;
+          pendingBlockRefreshes.clear();
+          if (blockTimer) {
+            clearTimeout(blockTimer);
+            blockTimer = null;
+          }
+          if (fullReconciling || drainingEvents || blockRefreshing) return;
           const wait = Math.max(debounceMs, lastFetchStartedAt + minReconcileIntervalMs - now());
           if (wait <= 0) {
-            void runReconcile(true);
+            void runFullReconcile(true);
             return;
           }
-          if (debounceTimer) return;
-          debounceTimer = setTimeout(() => {
-            debounceTimer = null;
-            void runReconcile(true);
+          if (fullTimer) return;
+          fullTimer = setTimeout(() => {
+            fullTimer = null;
+            void runFullReconcile(true);
           }, wait);
-          debounceTimer.unref?.();
+          fullTimer.unref?.();
+        };
+
+        const runBlockRefresh = async () => {
+          if (closed || streamEnded || fullDirty || fullReconciling || blockRefreshing || drainingEvents) return;
+          if (pendingBlockRefreshes.size === 0) return;
+          if (!options.refreshBlocks) {
+            scheduleFullReconcile(false);
+            return;
+          }
+          blockRefreshing = true;
+          try {
+            do {
+              const batch = [...pendingBlockRefreshes.values()];
+              pendingBlockRefreshes.clear();
+              lastBlockRefreshStartedAt = now();
+              const snap = await options.refreshBlocks(batch, controller.signal);
+              if (closed) return;
+              if (!snap) {
+                // Target block unknown, vanished, or host state invalidated -> fall back to full reconcile.
+                fullDirty = true;
+                break;
+              }
+              const events = diffAndBuildEvents(known, snap, true);
+              for (const ev of events) outQueue.push(ev);
+              if (events.length > 0) notifyQueue();
+            } while (
+              pendingBlockRefreshes.size > 0 &&
+              !closed &&
+              !streamEnded &&
+              !fullDirty &&
+              minBlockRefreshIntervalMs === 0
+            );
+          } catch (err) {
+            if (!closed) {
+              streamError = err instanceof Error ? err.message : String(err);
+              streamEnded = true;
+              notifyQueue();
+            }
+          } finally {
+            blockRefreshing = false;
+          }
+          schedulePendingWork();
+        };
+
+        const scheduleBlockRefresh = () => {
+          if (closed || streamEnded || fullDirty || fullReconciling || blockRefreshing || drainingEvents) return;
+          if (pendingBlockRefreshes.size === 0) return;
+          if (!options.refreshBlocks) {
+            scheduleFullReconcile(false);
+            return;
+          }
+          const wait = Math.max(debounceMs, lastBlockRefreshStartedAt + minBlockRefreshIntervalMs - now());
+          if (wait <= 0) {
+            void runBlockRefresh();
+            return;
+          }
+          if (blockTimer) return;
+          blockTimer = setTimeout(() => {
+            blockTimer = null;
+            void runBlockRefresh();
+          }, wait);
+          blockTimer.unref?.();
+        };
+
+        const enqueueBlockRefresh = (req: RexBlockRefreshRequest) => {
+          if (closed || streamEnded) return;
+          if (fullDirty && !fullReconciling) {
+            // An unstarted full reconcile will fetch all blocks anyway.
+            return;
+          }
+          mergeRefreshRequest(pendingBlockRefreshes, req);
+          if (!fullReconciling) {
+            scheduleBlockRefresh();
+          }
+        };
+
+        const drainEventQueue = async () => {
+          if (closed || streamEnded || drainingEvents || fullReconciling || blockRefreshing) return;
+          if (!options.applyEvent) return;
+          drainingEvents = true;
+          try {
+            while (eventQueue.length > 0 && !closed && !streamEnded && !fullReconciling && !blockRefreshing) {
+              const ev = eventQueue.shift()!;
+              const result = await options.applyEvent(ev, controller.signal);
+              if (closed || streamEnded) return;
+              if (result.kind === "patched") {
+                const events = diffAndBuildEvents(known, result.snapshot, true);
+                for (const outEv of events) outQueue.push(outEv);
+                if (events.length > 0) notifyQueue();
+              } else if (result.kind === "refresh_block") {
+                enqueueBlockRefresh(result.request);
+              } else if (result.kind === "full_reconcile") {
+                fullDirty = true;
+                pendingBlockRefreshes.clear();
+                if (blockTimer) {
+                  clearTimeout(blockTimer);
+                  blockTimer = null;
+                }
+              }
+            }
+          } catch (err) {
+            if (!closed) {
+              streamError = err instanceof Error ? err.message : String(err);
+              streamEnded = true;
+              notifyQueue();
+            }
+          } finally {
+            drainingEvents = false;
+          }
+          schedulePendingWork();
+        };
+
+        const handleParsedEvent = (parsed: ParsedRexEvent) => {
+          if (parsed.kind === "ignore") return;
+          if (parsed.kind === "resync") {
+            eventQueue.length = 0;
+            scheduleFullReconcile(true);
+            return;
+          }
+          if (parsed.kind === "full_reconcile") {
+            scheduleFullReconcile(false);
+            return;
+          }
+          if (!options.applyEvent) {
+            if (options.refreshBlocks) {
+              const req = eventToRefreshRequest(parsed);
+              if (req) {
+                enqueueBlockRefresh(req);
+                return;
+              }
+            }
+            scheduleFullReconcile(false);
+            return;
+          }
+          if (fullReconciling) {
+            // An event landed while a full scan is actively in flight: queue a targeted refresh for that block
+            // (or a trailing full reconcile for block_closed) so the in-flight scan cannot leave stale state behind.
+            const req = eventToRefreshRequest(parsed);
+            if (req && options.refreshBlocks) {
+              enqueueBlockRefresh(req);
+            } else {
+              fullDirty = true;
+            }
+            return;
+          }
+          if (eventQueue.length >= MAX_PENDING_INCREMENTAL_EVENTS) {
+            eventQueue.length = 0;
+            scheduleFullReconcile(true);
+            return;
+          }
+          eventQueue.push(parsed);
+          void drainEventQueue();
         };
 
         // Prime initial snapshot before spawning the push stream.
@@ -388,6 +706,7 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
           const initialSnap = await options.snapshot(controller.signal);
           if (closed) return;
           diffAndBuildEvents(known, initialSnap, false);
+          armSafetyTimer();
         } catch (err) {
           if (closed) return;
           const msg = err instanceof Error ? err.message : String(err);
@@ -465,9 +784,7 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
             if (!line) continue;
             try {
               const parsed = JSON.parse(line) as unknown;
-              if (isRelevantRexEvent(parsed)) {
-                scheduleReconcile();
-              }
+              handleParsedEvent(parseRexEvent(parsed));
             } catch {
               // Ignore malformed lines.
             }
@@ -504,10 +821,9 @@ export function createRexObserver(options: RexObserverOptions): BackendSubscript
           });
         }
 
-        if (debounceTimer) {
-          clearTimeout(debounceTimer);
-          debounceTimer = null;
-        }
+        clearConnectionTimers();
+        eventQueue.length = 0;
+        pendingBlockRefreshes.clear();
         if (activeChild === child) {
           try {
             child.kill("SIGTERM");

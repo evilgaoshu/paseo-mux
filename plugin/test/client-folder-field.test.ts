@@ -89,7 +89,7 @@ vi.mock("react", async () => {
     },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
-    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+    useEffect: (effect: () => undefined | (() => void), deps?: readonly unknown[]) => {
       const idx = hooks.effectIndex++;
       if (!(idx in hooks.effectDeps) || depsChanged(hooks.effectDeps[idx], deps)) {
         hooks.cleanups[idx]?.();

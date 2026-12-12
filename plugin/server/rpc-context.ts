@@ -1,5 +1,5 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
-import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
 import type { CliVersions, CompanionStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
@@ -9,6 +9,7 @@ import type { AdapterResolver } from "./harness/resolve.js";
 import type { PaneBackendClient } from "./backend/composite.js";
 import type { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { MuxNotifier } from "./notifications.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import type { ActiveBackendResolver } from "./rpc-backend.js";
 import type { AttachCommands } from "./rpc-attach.js";
@@ -25,7 +26,7 @@ export interface ManagementDeps {
    * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
    * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
    */
-  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; rexBin?: string; enabled?(adapterId: string): boolean }>;
+  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; rexBin?: string; notificationsEnabled?: boolean; enabled?(adapterId: string): boolean }>;
   /**
    * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
    * throws when it is unreachable. Production leaves it out and supplies the clients below.
@@ -62,6 +63,8 @@ export interface ManagementDeps {
   openSessions?: OpenSessions;
   /** Shared finished-unseen state store; defaults to a fresh in-memory store. */
   finishedUnseen?: FinishedUnseenStore;
+  /** Optional Paseo native notifications sender (`server.notifications`); absent on older hosts or tests. */
+  notifications?: PluginNotifications;
   /** Shared live pending-steer state store; defaults to a fresh in-memory store. */
   pendingSteers?: PendingSteerStore;
   /** Environment the CLI would resolve its socket with; defaults to `process.env`. */
@@ -117,6 +120,7 @@ export interface ManagementContext {
   enabledMap: (enabled: (adapterId: string) => boolean) => Record<string, boolean>;
   stamper: StateStamper;
   finishedUnseen: FinishedUnseenStore;
+  notifier: MuxNotifier;
   pendingSteers: PendingSteerStore;
   /** Chat agent id -> its bound terminal, refreshed by each overview with a chat list and by `mux.pane.seen` lookups. */
   agentIdToTerminalId: Map<string, string>;

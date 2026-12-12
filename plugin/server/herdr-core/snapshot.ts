@@ -458,10 +458,12 @@ export class HerdrCoreSnapshots {
       this.addresses.pendingLaunches.delete(term.address);
     }
     const rawPending = this.addresses.pendingLaunches.get(term.address);
-    const pendingLaunch =
-      rawPending && this.config.now() - rawPending.startedAt < 60_000
-        ? rawPending
-        : (rawPending ? (this.addresses.pendingLaunches.delete(term.address), undefined) : undefined);
+    let pendingLaunch: typeof rawPending;
+    if (rawPending && this.config.now() - rawPending.startedAt < 60_000) {
+      pendingLaunch = rawPending;
+    } else if (rawPending) {
+      this.addresses.pendingLaunches.delete(term.address);
+    }
 
     const agent: AgentInfo | null = agentKind
       ? {

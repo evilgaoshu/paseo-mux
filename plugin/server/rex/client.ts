@@ -69,6 +69,7 @@ import {
 } from "./ids.js";
 import {
   createRexObserver,
+  DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS,
   DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS,
   type RexChildProcess,
   type RexObserverSnapshot,
@@ -181,6 +182,9 @@ export class RexClient implements PaneBackend {
       transport: this.transport,
       blocks: this.blocks,
       inspectBlock: (block, inspectOptions) => this.inspector.inspectBlock(block, inspectOptions),
+      inspectBlockForRefresh: (block, inspectOptions) => this.inspector.inspectBlockForRefresh(block, inspectOptions),
+      applyBlockEvent: (state, event, evOptions) => this.inspector.applyBlockEvent(state, event, evOptions),
+      refreshBlockState: (state, scopes, refOptions) => this.inspector.refreshBlockState(state, scopes, refOptions),
     });
     this.inspector = new RexInspector({ config, transport: this.transport, snapshots: this.snapshots, blocks: this.blocks });
     this.agents = new RexAgents({
@@ -418,6 +422,10 @@ export class RexClient implements PaneBackend {
 
   private observeHost(server: string | null, subscriptions: SubscriptionDescriptor[], signal?: AbortSignal): BackendSubscription {
     const key = server ? `host:${server}` : "local";
+    const defaultReconcileIntervalMs = server
+      ? Math.min(DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, this.config.remoteCacheTtlMs)
+      : Math.min(DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS, this.config.localCacheTtlMs);
+    const minReconcileIntervalMs = this.config.minReconcileIntervalMs ?? defaultReconcileIntervalMs;
     return this.observerHub.subscribe(
       key,
       subscriptions,
@@ -428,18 +436,20 @@ export class RexClient implements PaneBackend {
           server,
           env: this.config.baseEnv,
           spawnRex: this.config.spawnRex,
-          // Always fetch live for the observed host so pushed `rex events` never diff against a stale TTL cache. The
-          // local fetch is shared with (and cached for) overview polls; see fetchLocalSnapshotLive.
+          // Always fetch live for the observed host so pushed `rex events` never diff against a stale TTL cache.
+          // Local and remote fetches also update the shared TTL cache so overview polls reuse them.
           snapshot: (snapSignal) =>
-            (server
-              ? this.snapshots.fetchHostSnapshot(server, { signal: snapSignal })
-              : this.snapshots.fetchLocalSnapshotLive({ signal: snapSignal })
-            ).then((snap) => ({ panes: snap.panes, agents: snap.agents })),
+            this.snapshots
+              .fetchObservedHostSnapshot(server, { signal: snapSignal })
+              .then((snap) => ({ panes: snap.panes, agents: snap.agents })),
+          applyEvent: (event, evSignal) =>
+            this.snapshots.applyObservedEvent(server, event, { signal: evSignal }),
+          refreshBlocks: (requests, refSignal) =>
+            this.snapshots.refreshObservedBlocks(server, requests, { signal: refSignal }),
           signal: upstreamSignal,
           debounceMs: this.config.debounceMs,
-          // A remote fetch is a full SSH scan: space a burst's fetches, never longer than the host's cache TTL (0 when
-          // tests inject the runner). Each fetch is still live, and the last event of a burst is always reconciled.
-          ...(server ? { minReconcileIntervalMs: Math.min(DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, this.config.remoteCacheTtlMs) } : {}),
+          minReconcileIntervalMs,
+          safetyReconcileIntervalMs: this.config.safetyReconcileIntervalMs,
         }),
       { signal },
     );
