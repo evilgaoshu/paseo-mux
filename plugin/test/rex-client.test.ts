@@ -3941,6 +3941,139 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       client.dispose();
     }
   });
+
+  it("enforces live expected_pid in pane.send_text (match, mismatch, read failure/unsupported, and invalid_params write zero bytes)", async () => {
+    const cliCalls: string[][] = [];
+    let processReplyMode: "match" | "mismatch" | "fail" | "unsupported" = "match";
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "send-text-pid-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      promptEnterDelayMs: 0,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        cliCalls.push([...rest]);
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+        }
+        if (rest[0] === "window") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W",
+                  focused_block_id: "block:b-1",
+                  layers: [
+                    { blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "input_mode") return { stdout: JSON.stringify({ mode: "normal" }), stderr: "" };
+          if (method === "modes") return { stdout: JSON.stringify({ bracketed_paste: true }), stderr: "" };
+          if (method === "process") {
+            if (processReplyMode === "fail") {
+              throw new Error("rex process probe failed");
+            }
+            if (processReplyMode === "unsupported") {
+              throw new Error("method_not_found");
+            }
+            const fgPid = processReplyMode === "match" ? 5050 : 6060;
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 4000, name: "zsh" },
+                foreground: { pid: fgPid, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const writeCalls = () => cliCalls.filter((c) => c[0] === "send" || c.includes("block.event"));
+
+    try {
+      // Warm cache via listPanes so we verify send_text with expected_pid performs a fresh block list & live process read.
+      await client.listPanes();
+      const windowListsBefore = cliCalls.filter((c) => c[0] === "window").length;
+
+      // 1. Matching live foreground PID succeeds (both bracketed and literal).
+      await client.request("pane.send_text", {
+        pane_id: "rex:block:b-1",
+        text: "/tmp/img.png",
+        bracketed: true,
+        expected_pid: 5050,
+      });
+      await client.request("pane.send_text", {
+        pane_id: "rex:block:b-1",
+        text: "hello",
+        bracketed: false,
+        expected_pid: 5050,
+      });
+      expect(cliCalls.filter((c) => c[0] === "window").length).toBeGreaterThan(windowListsBefore);
+      expect(writeCalls()).toHaveLength(2);
+
+      // 2. Mismatched live foreground PID rejects with `process_changed` and writes zero bytes.
+      const writesBefore = writeCalls().length;
+      processReplyMode = "mismatch";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "rex:block:b-1",
+          text: "/tmp/img2.png",
+          bracketed: true,
+          expected_pid: 5050,
+        }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "rex:block:b-1",
+          text: "no-write",
+          bracketed: false,
+          expected_pid: 5050,
+        }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      expect(writeCalls().length).toBe(writesBefore);
+
+      // 3. Process read failure and unsupported method both reject and write zero bytes.
+      processReplyMode = "fail";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "rex:block:b-1",
+          text: "/tmp/fail.png",
+          bracketed: true,
+          expected_pid: 5050,
+        }),
+      ).rejects.toThrow("rex process probe failed");
+      processReplyMode = "unsupported";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "rex:block:b-1",
+          text: "/tmp/unsup.png",
+          bracketed: true,
+          expected_pid: 5050,
+        }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      expect(writeCalls().length).toBe(writesBefore);
+
+      // 4. Invalid expected_pid rejects with `invalid_params` and writes zero bytes.
+      processReplyMode = "match";
+      await expect(
+        client.sendText("rex:block:b-1", "/tmp/bad.png", { expectedPid: -3 }, true),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+      expect(writeCalls().length).toBe(writesBefore);
+    } finally {
+      client.dispose();
+    }
+  });
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {

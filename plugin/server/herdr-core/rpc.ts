@@ -52,10 +52,17 @@ export class HerdrCoreRpc {
     text: string,
     timeoutMs: number,
     signal?: AbortSignal,
+    prefetchedTerm?: HcTerminal,
   ): Promise<void> {
     const safeText = sanitizeBracketedText(text);
     if (!safeText) return;
-    await this.sendFramedInput(addr, Buffer.from(`\x1b[200~${safeText}\x1b[201~`, "utf8"), timeoutMs, signal);
+    await this.sendFramedInput(
+      addr,
+      Buffer.from(`\x1b[200~${safeText}\x1b[201~`, "utf8"),
+      timeoutMs,
+      signal,
+      prefetchedTerm,
+    );
   }
 
   /**
@@ -68,10 +75,12 @@ export class HerdrCoreRpc {
     payloadBytes: Buffer,
     timeoutMs: number,
     signal?: AbortSignal,
+    prefetchedTerm?: HcTerminal,
   ): Promise<void> {
     const effective = this.scope.effectiveSignal(signal);
     if (payloadBytes.byteLength === 0) return;
-    const term = (await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal;
+    const term =
+      prefetchedTerm ?? ((await this.rpcCall("terminal.get", { terminal: addr }, timeoutMs, effective)) as HcTerminal);
     const cols = typeof term?.cols === "number" && term.cols > 0 ? term.cols : DEFAULT_ATTACH_COLS;
     const rows = typeof term?.rows === "number" && term.rows > 0 ? term.rows : DEFAULT_ATTACH_ROWS;
 

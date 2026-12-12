@@ -59,6 +59,27 @@ export function isAbortedOrRetiredError(error: unknown): boolean {
   return error instanceof BackendError && (error.code === "aborted" || error.code === "client_retired");
 }
 
+/**
+ * `BackendError.code` values proven to be thrown strictly before any byte is written to the
+ * target PTY across all backends (`herdr-core`, Rex, tmux).
+ *
+ * Transport, timeout, abort, retirement, and raw errors (`hc_timeout`, `hc_unavailable`,
+ * `hc_closed`, `aborted`, `client_retired`, `payload_too_large`, etc.) are intentionally
+ * excluded because they can occur after bytes have already reached the terminal.
+ */
+export const DEFINITE_PRE_WRITE_ERRORS: ReadonlySet<string> = new Set([
+  "empty_agent_prompt",
+  "agent_not_found",
+  "agent_not_ready",
+  "agent_blocked",
+  "invalid_params",
+  "ambiguous_agent_target",
+  "pane_not_found",
+  "process_changed",
+  "hc_unsupported",
+  "unknown_method",
+]);
+
 /** `agent.prompt` wait options. */
 export interface AgentPromptWaitOptions {
   until?: Array<"idle" | "working" | "blocked" | "done" | "unknown">;

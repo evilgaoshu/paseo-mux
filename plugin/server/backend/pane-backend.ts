@@ -86,8 +86,11 @@ export interface BackendParams {
    * Type text; no Enter is appended. `bracketed: true` wraps it in a bracketed paste. Non-bracketed text is literal:
    * backends may turn "\n" into Enter (herdr-core sends CR) and drop other control characters; use `pane.send_keys`
    * for keys.
+   *
+   * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group is this PID.
+   * Enforced before writing by herdr-core, Rex, and tmux; backends without it must reject (`invalid_params`) rather than ignore it.
    */
-  "pane.send_text": { pane_id: string; text: string; bracketed?: boolean };
+  "pane.send_text": { pane_id: string; text: string; bracketed?: boolean; expected_pid?: number };
   "agent.list": { terminal_id?: string };
   "agent.get": { target: string };
   "agent.rename": { target: string; name: string | null };
@@ -177,6 +180,11 @@ export interface GuardedSendKeysOptions extends RequestOptions {
   markPromptSubmitted?: boolean;
 }
 
+export interface SendTextOptions extends RequestOptions {
+  /** Optional expected foreground process group PID to re-verify live immediately before writing. */
+  expectedPid?: number;
+}
+
 export interface StartAgentParams {
   kind: string;
   name?: string;
@@ -257,7 +265,7 @@ export interface PaneBackend {
     keys: readonly string[],
     options?: GuardedSendKeysOptions,
   ): Promise<GuardedSendKeysResult>;
-  sendText(paneId: string, text: string, options?: RequestOptions, bracketed?: boolean): Promise<OkResult>;
+  sendText(paneId: string, text: string, options?: SendTextOptions, bracketed?: boolean): Promise<OkResult>;
   /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. */
   agentList(options?: RequestOptions, terminalId?: string): Promise<AgentListResult>;
   agentGet(target: string, options?: RequestOptions): Promise<AgentInfoResult>;
@@ -388,8 +396,27 @@ export function dispatchBackendRequest<M extends BackendMethod>(
           },
         );
       }
-      case "pane.send_text":
-        return backend.sendText(String(raw.pane_id ?? ""), String(raw.text ?? ""), options, raw.bracketed === true);
+      case "pane.send_text": {
+        let expectedPid: number | undefined;
+        if (raw.expected_pid !== undefined) {
+          if (
+            typeof raw.expected_pid !== "number" ||
+            !Number.isSafeInteger(raw.expected_pid) ||
+            raw.expected_pid <= 0
+          ) {
+            return Promise.reject(
+              new BackendError("invalid_params", `Invalid expected_pid: ${String(raw.expected_pid)}`),
+            );
+          }
+          expectedPid = raw.expected_pid;
+        }
+        return backend.sendText(
+          String(raw.pane_id ?? ""),
+          String(raw.text ?? ""),
+          expectedPid !== undefined ? { ...options, expectedPid } : options,
+          raw.bracketed === true,
+        );
+      }
       case "agent.list":
         return backend.agentList(options, str(raw.terminal_id));
       case "agent.get":

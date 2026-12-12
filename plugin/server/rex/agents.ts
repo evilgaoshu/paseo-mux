@@ -1,6 +1,7 @@
 import { sleep } from "../backend/async.js";
 import type { SendKeysOptions } from "../backend/pane-backend.js";
 import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import type { SendTextOptions } from "../backend/pane-backend.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -420,11 +421,15 @@ export class RexAgents {
   async sendText(
     paneId: string,
     text: string,
-    options: RequestOptions = {},
+    options: SendTextOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
     if (!parseRexPaneTarget(paneId)) {
       throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    }
+    const expectedPid = options.expectedPid;
+    if (expectedPid !== undefined && (!Number.isSafeInteger(expectedPid) || expectedPid <= 0)) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(expectedPid)}`);
     }
     if (!text) return { type: "ok" };
     if (bracketed) {
@@ -438,9 +443,15 @@ export class RexAgents {
           "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
         );
       }
-      const block = await this.inspector.resolveBlockTarget(paneId, options);
+      const block = await this.inspector.resolveBlockTarget(paneId, options, expectedPid !== undefined);
       const nsPaneId = toRexPaneId(block.id, block.host);
-      const { inputMode, modes } = await this.inspector.inspectWriteState(block, options);
+      const [{ inputMode, modes }, livePid] = await Promise.all([
+        this.inspector.inspectWriteState(block, options),
+        expectedPid !== undefined ? this.inspector.inspectLiveForegroundPid(block, options) : Promise.resolve(undefined),
+      ]);
+      if (expectedPid !== undefined && livePid !== expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
       const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
       if (blockReason) {
         throw new BackendError("agent_not_ready", blockReason);
@@ -474,8 +485,14 @@ export class RexAgents {
         "Literal pane text must not contain control characters; use pane.send_keys for keys",
       );
     }
-    const block = await this.inspector.resolveBlockTarget(paneId, options);
-    const inputMode = await this.inspector.inspectInputMode(block, options);
+    const block = await this.inspector.resolveBlockTarget(paneId, options, expectedPid !== undefined);
+    const [inputMode, livePid] = await Promise.all([
+      this.inspector.inspectInputMode(block, options),
+      expectedPid !== undefined ? this.inspector.inspectLiveForegroundPid(block, options) : Promise.resolve(undefined),
+    ]);
+    if (expectedPid !== undefined && livePid !== expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
+    }
     const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id, block.host), inputMode);
     if (blockReason) {
       throw new BackendError("agent_not_ready", blockReason);

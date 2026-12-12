@@ -1,5 +1,6 @@
 import type { SendKeysOptions } from "../backend/pane-backend.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import type { SendTextOptions } from "../backend/pane-backend.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import {
@@ -185,7 +186,22 @@ export class TmuxPaneIo {
     return { type: "ok" };
   }
 
-  private async assertPaneWritable(paneId: string, rawPane: string, options: RequestOptions): Promise<void> {
+  private async assertPaneWritable(
+    paneId: string,
+    rawPane: string,
+    options: SendTextOptions,
+  ): Promise<void> {
+    if (options.expectedPid !== undefined) {
+      const { proc, paneInMode, paneDead } = await this.processes.getLiveProcess(paneId, options);
+      const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(rawPane), { paneInMode, paneDead });
+      if (blockReason) {
+        throw new BackendError("agent_not_ready", blockReason);
+      }
+      if (proc.foreground_process_group_id !== options.expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      return;
+    }
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const pane = rawPanes.find((p) => p.id === rawPane);
     if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
@@ -198,11 +214,17 @@ export class TmuxPaneIo {
   async sendText(
     paneId: string,
     text: string,
-    options: RequestOptions = {},
+    options: SendTextOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (
+      options.expectedPid !== undefined &&
+      (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+    }
     if (!text) return { type: "ok" };
     if (bracketed) {
       const safeText = sanitizeBracketedText(text);
