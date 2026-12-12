@@ -4,8 +4,9 @@ import { sleep as defaultSleep } from "../backend/async.js";
 import {
   APPROVAL_PROMPT_TITLE_RE,
   APPROVAL_SPINNER_GLYPHS_RE,
-  hashGuardedScreen,
-} from "../backend/guarded-write.js";
+  locateApprovalDialog,
+} from "../backend/approval-anchor.js";
+import { hashGuardedScreen } from "../backend/guarded-write.js";
 import {
   AgentInfoSchema,
   GuardedSendKeysResultSchema,
@@ -81,7 +82,7 @@ export interface ParsedDialog {
   /**
    * Stable identity of the decision being asked: the question plus the context the TUI draws next to it
    * (the command / file above it, or below it until the first option), with cursors and spinners removed.
-   * `null` when no recognisable question is visible.
+   * `null` when no recognisable question is visible, or the visible one is not credibly the live dialog (#215).
    */
   key: string | null;
   /** Label of the uniquely selected option (numbering stripped), or `null` when none or multiple cursor lines are visible. */
@@ -452,75 +453,38 @@ function buildAnchoredPreview(
   return (upperLines.length > 0 ? [...upperLines, lowerText].join("\n") : lowerText).trim();
 }
 
-export function parseDialog(screenText: string, label: string, harness?: ApprovalHarnessId): ParsedDialog {
-  const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
-
-  let titleIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (PROMPT_TITLE_RE.test(lines[i]!)) {
-      titleIdx = i;
-      break;
-    }
+/** Generic card for a screen without a credible live question: shows the bottom of the screen, never approvable. */
+function unrecognizedDialog(lines: readonly string[], label: string): ParsedDialog {
+  const meaningful = lines.filter((line) => line.trim().length > 0 && !isDialogBoundary(line));
+  let preview = meaningful.slice(-MAX_DIALOG_LINES).join("\n").trim();
+  if (preview.length > MAX_DIALOG_CHARS) {
+    preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
   }
-  if (titleIdx < 0) {
-    const meaningful = lines.filter((line) => line.trim().length > 0 && !isDialogBoundary(line));
-    let preview = meaningful.slice(-MAX_DIALOG_LINES).join("\n").trim();
-    if (preview.length > MAX_DIALOG_CHARS) {
-      preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
-    }
-    const detail: ProviderToolCallDetail = {
+  return {
+    title: `${label} needs approval`,
+    preview,
+    contextPreview: preview,
+    detail: {
       type: "plain_text",
       label: "Terminal approval",
       text: preview || `${label} is waiting for approval in the terminal.`,
-    };
-    return {
-      title: `${label} needs approval`,
-      preview,
-      contextPreview: preview,
-      detail,
-      fingerprint: hashPreview(preview, label),
-      key: null,
-      highlighted: null,
-      options: [],
-      highlightedOption: null,
-    };
-  }
+    },
+    fingerprint: hashPreview(preview, label),
+    key: null,
+    highlighted: null,
+    options: [],
+    highlightedOption: null,
+  };
+}
+
+export function parseDialog(screenText: string, label: string, harness?: ApprovalHarnessId): ParsedDialog {
+  const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
+
+  const anchor = locateApprovalDialog(lines);
+  if (!anchor || anchor.verdict === "superseded") return unrecognizedDialog(lines, label);
+  const { titleIdx, lowerEnd, lastOptionOrCursorIdx } = anchor;
 
   const upper = collectUpperDialogContext(lines, titleIdx);
-  // Pre-scan below `titleIdx` up to the first outer dialog frame boundary so footer-like text
-  // inside a command preview (after a numbered line like `1. Step one`) cannot break `lowerLines`
-  // before the real option block at the bottom of the dialog.
-  let lowerEnd = lines.length;
-  let lastOptionOrCursorIdx = -1;
-  {
-    let scanNestedDepth = 0;
-    for (let i = titleIdx + 1; i < lines.length; i++) {
-      const line = lines[i]!;
-      if (isDialogBoundary(line)) {
-        if (BOX_TOP_BORDER_RE.test(line) && hasMatchingBoxBottom(lines, i)) {
-          scanNestedDepth += 1;
-          continue;
-        }
-        if (BOX_BOTTOM_BORDER_RE.test(line) && scanNestedDepth > 0) {
-          scanNestedDepth -= 1;
-          continue;
-        }
-        if (scanNestedDepth > 0) {
-          continue;
-        }
-        lowerEnd = i;
-        break;
-      }
-      if (
-        scanNestedDepth === 0 &&
-        (NUMBERED_OPTION_RE.test(line) ||
-          (CURSOR_MARKER_RE.test(line) && line.replace(CURSOR_MARKER_RE, "").trim().length > 0))
-      ) {
-        lastOptionOrCursorIdx = i;
-      }
-    }
-  }
-
   const lowerLines: string[] = [lines[titleIdx]!];
   const below: string[] = [];
   let inOptions = false;
@@ -577,6 +541,9 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       : upper;
   const above = effectiveUpper.upperLines.slice(-MAX_CONTEXT_LINES);
   const preview = buildAnchoredPreview(effectiveUpper.upperLines, lowerLines, previewFirstOptionIdx);
+  // Too much unexplained text below to be sure this is the live dialog: keep its excerpt in `preview`, but the card
+  // (`contextPreview` / `detail`) shows the bottom of the screen and nothing can be approved.
+  if (anchor.verdict === "unclear") return { ...unrecognizedDialog(lines, label), preview };
   const contextPreview =
     parsedOptions.options.length > 0
       ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
@@ -741,7 +708,7 @@ export function createTuiApprovalSupport(
       ) {
         return { ...snapshot(), pending: [] };
       }
-      const nextReason = dialog.options.length > 0 ? dialog.contextPreview : dialog.preview;
+      const nextReason = dialog.options.length > 0 || dialog.key === null ? dialog.contextPreview : dialog.preview;
       const active = state.active;
       // Paseo never re-renders a card it already shows, so a different decision must get a different id.
       const sameDecision = active !== null && (active.key === null || dialog.key === null || active.key === dialog.key);
