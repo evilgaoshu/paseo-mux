@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
-import type { CliVersions } from "../shared/rpc.js";
-import { sanitizeCliVersion } from "./diagnostics.js";
+import type { CliVersions, RexStatus } from "../shared/rpc.js";
+import { abbreviateHome, sanitizeCliVersion } from "./diagnostics.js";
 import { expandHomePath, resolveRexBin } from "./rex/transport.js";
 
 export { sanitizeCliVersion };
@@ -219,6 +219,69 @@ function writeCacheEntry(
   cache.set(key, { value: cloneCliVersions(value), fetchedAt: currentNow });
 }
 
+function buildRexVersionTarget(command: string): CliVersionTarget {
+  return {
+    id: "rex",
+    command,
+    // Same no-autostart guard RexClient puts on every call (flag + env): a diagnostics probe must never start Rex.
+    args: ["--autostart=false", "version"],
+    fallbackArgs: [["--autostart=false", "--version"]],
+    extraEnv: { REX_AUTOSTART: "0" },
+  };
+}
+
+async function runCliTargetWithFallback(
+  target: CliVersionTarget,
+  runner: CliVersionRunner,
+  runOpts: CliVersionRunOptions,
+): Promise<string | null> {
+  const attempt = async (args: readonly string[]): Promise<string | null> => {
+    try {
+      return sanitizeCliVersion(await runner({ ...target, args }, runOpts), runOpts.home);
+    } catch {
+      return null;
+    }
+  };
+  const primary = await attempt(target.args);
+  if (primary !== null) return primary;
+  for (const altArgs of target.fallbackArgs ?? []) {
+    const fallback = await attempt(altArgs);
+    if (fallback !== null) return fallback;
+  }
+  return null;
+}
+
+/**
+ * Resolve the configured or auto-discovered `rex` CLI path (home-abbreviated with `~`) and probe its
+ * version with `--autostart=false` + `REX_AUTOSTART=0` (never starting a Rex server).
+ */
+export async function probeRexBinaryStatus(options: {
+  env?: Readonly<Record<string, string | undefined>>;
+  home?: string;
+  rexBin?: string;
+  timeoutMs?: number;
+  maxBufferBytes?: number;
+  run?: CliVersionRunner;
+  findRex?: (rexBin?: string) => Promise<string | null>;
+} = {}): Promise<RexStatus> {
+  const env = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_CLI_VERSION_TIMEOUT_MS);
+  const maxBufferBytes = Math.max(1024, options.maxBufferBytes ?? DEFAULT_CLI_VERSION_MAX_BUFFER_BYTES);
+  const runner = options.run ?? defaultRunner;
+  const resolved = options.findRex
+    ? await options.findRex(options.rexBin).catch(() => null)
+    : await resolveRexBin({ rexBin: options.rexBin, home, env }).catch(() => null);
+  if (!resolved) return { resolvedPath: null, version: null };
+  const runOpts: CliVersionRunOptions = { env, home, timeoutMs, maxBufferBytes };
+  const version = await runCliTargetWithFallback(buildRexVersionTarget(resolved), runner, runOpts);
+  // If user configured an explicit path that does not run, avoid claiming it as a valid detected binary.
+  if (options.rexBin?.trim() && version === null) {
+    return { resolvedPath: null, version: null };
+  }
+  return { resolvedPath: abbreviateHome(resolved, home), version };
+}
+
 /**
  * Probe installed Paseo, backend (`herdr-core`, `rex`, `tmux`), and adapter-declared agent CLI
  * versions in parallel with bounded timeout, bounded output, home abbreviation, and TTL caching.
@@ -256,34 +319,12 @@ export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): P
   const paseoTarget: CliVersionTarget = { id: "paseo", command: "paseo", args: ["--version"] };
   const backendTargets: readonly CliVersionTarget[] = [
     { id: "herdrCore", command: "herdr-core", args: ["--version"] },
-    {
-      id: "rex",
-      command: explicitRex || "rex",
-      // Same no-autostart guard RexClient puts on every call (flag + env): a diagnostics probe must never start Rex.
-      args: ["--autostart=false", "version"],
-      fallbackArgs: [["--autostart=false", "--version"]],
-      extraEnv: { REX_AUTOSTART: "0" },
-    },
+    buildRexVersionTarget(explicitRex || "rex"),
     { id: "tmux", command: "tmux", args: ["-V"] },
   ];
   const runOpts: CliVersionRunOptions = { env, home, timeoutMs, maxBufferBytes };
-
-  const safeRun = async (target: CliVersionTarget): Promise<string | null> => {
-    const attempt = async (args: readonly string[]): Promise<string | null> => {
-      try {
-        return sanitizeCliVersion(await runner({ ...target, args }, runOpts), home);
-      } catch {
-        return null;
-      }
-    };
-    const primary = await attempt(target.args);
-    if (primary !== null) return primary;
-    for (const altArgs of target.fallbackArgs ?? []) {
-      const fallback = await attempt(altArgs);
-      if (fallback !== null) return fallback;
-    }
-    return null;
-  };
+  const safeRun = (target: CliVersionTarget): Promise<string | null> =>
+    runCliTargetWithFallback(target, runner, runOpts);
 
   const runPromise = (async (): Promise<CliVersions> => {
     const [paseo, herdrCore, rex, tmux, ...agentVersions] = await Promise.all([

@@ -169,9 +169,12 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       sortTriggerText: { color: c.foreground, fontSize: 13, fontWeight: "500" as const },
       sortTriggerDir: { flexShrink: 0 },
+      filterTriggerActive: { backgroundColor: p.accentTint, borderColor: p.readableAccent },
+      filterTriggerTextActive: { color: p.readableAccent, fontSize: 13, fontWeight: "600" as const },
 
       // Filter chips (unified full-pill geometry across Status, Host, Backend, and sheet pickers)
       filterRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "wrap" as const },
+      filterRowSingle: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "nowrap" as const },
       filterLabel: { color: c.foregroundMuted, fontSize: 12, width: 56, flexShrink: 0 },
       chip: { ...pill, backgroundColor: c.surface1, borderColor: p.borderControl },
       chipOn: { ...pill, backgroundColor: p.accentTint, borderColor: "transparent" },
@@ -222,6 +225,7 @@ export function useStyles(theme: Theme, compact: boolean) {
         borderRadius: RADIUS.pill,
       },
       iconButtonPressed: { backgroundColor: c.surface2, opacity: 0.85 },
+      iconButtonDimmed: { opacity: 0 },
       iconText: { color: c.foregroundMuted },
 
       // Badges (Paseo native StatusBadge pill family)
@@ -398,6 +402,22 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneMetaPin: { flexShrink: 0, maxWidth: "50%" as const },
       glyph: { width: 18, alignItems: "center" as const, justifyContent: "center" as const, flexShrink: 0 },
       unseenDot: { width: 8, height: 8, borderRadius: RADIUS.pill, backgroundColor: p.statusSuccess, flexShrink: 0 },
+      leadingBadgeWrap: { position: "relative" as const, flexShrink: 0 },
+      cornerDot: {
+        position: "absolute" as const,
+        bottom: -2,
+        right: -2,
+        width: 9,
+        height: 9,
+        borderRadius: RADIUS.pill,
+        borderWidth: 1.5,
+        borderColor: c.surface1,
+      },
+      cornerDotAccent: { backgroundColor: p.readableAccent },
+      cornerDotSuccess: { backgroundColor: p.statusSuccess },
+      cornerDotWarning: { backgroundColor: p.statusWarning },
+      cornerDotDanger: { backgroundColor: p.statusDanger },
+      cornerDotMuted: { backgroundColor: c.foregroundMuted },
       harnessBadge: {
         width: 24,
         height: 24,
@@ -428,6 +448,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       sortOptionSelected: { backgroundColor: p.accentTint },
       sortOptionCheck: { flexShrink: 0 },
+      newSheetListCard: { maxHeight: compact ? 190 : 220 },
+      codeInline: { fontFamily: monoFontFamily(), backgroundColor: p.surface3, color: c.foreground, fontSize: 11 },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
       // In compact column mode, `flexWrap: "wrap"` triggers Yoga's multi-line column path where `alignContent`
       // defaults to `flex-start`, shrinking stretched buttons to a left-aligned column and mis-centering labels.

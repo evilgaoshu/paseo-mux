@@ -69,19 +69,19 @@
 
 ### 1. Mux 总览界面 —— 一屏掌控所有 Agent 与 Terminal
 
-从 Paseo 侧边栏、命令中心或任意 Mux 聊天的输入框 **Mux** 胶囊进入总览页。每个 Agent 行都提供 **Open chat / Attach chat**（进入完整对话），`tmux` 与 `herdr-core` 行还提供 **Open terminal**（进入实时终端）；普通 `tmux` / `herdr-core` Shell 面板则直接作为 Paseo 终端打开。
+从 Paseo 侧边栏、命令中心或任意 Mux 聊天的输入框 **Mux** 胶囊进入总览页。每个 Agent 行都提供 **Chat**（进入或按需自动附着完整对话），`tmux` 与 `herdr-core` 行还提供 **Terminal**（进入实时终端）；普通 `tmux` / `herdr-core` Shell 面板则直接作为 Paseo 终端打开。
 
-![Paseo 桌面端 Mux 总览真实运行截图：包含 Needs you 提示横幅、Status 筛选、Antigravity/Claude Code/Codex 列表以及 Open chat 和 Open terminal 按钮](docs/images/showcase-desktop-mux.png)
+![Paseo 桌面端 Mux 总览真实运行截图：包含 Needs you 提示横幅、Status 筛选、Antigravity/Claude Code/Codex 列表以及 Chat 和 Terminal 按钮](docs/images/showcase-desktop-mux.png)
 
 ### 2. 完整 Agent Chat —— 原生时间线、工具调用与运行中 Steer
 
-点击 **Open chat / Attach chat** 即可将运行在终端面板中的 Agent 作为完整 Paseo 对话打开，自动加载历史记录、工具调用、可点击代码行链接、`[Allow]`/`[Deny]` 审批卡片、图片/文件发送、运行中 **Steer** 与 **Stop**（`Esc`）。
+点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为完整 Paseo 对话打开，自动加载历史记录、工具调用、可点击代码行链接、`[Allow]`/`[Deny]` 审批卡片、图片/文件发送、运行中 **Steer** 与 **Stop**（`Esc`）。输入框旁还提供直达底层面板的 **Terminal** 胶囊，以及带 `Live:` 前缀的实时模型信息胶囊。
 
 ![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](docs/images/showcase-desktop-chat.png)
 
 ### 3. 实时 Terminal —— 同一进程，随时切回原生终端
 
-点击 **Open terminal**（或直接切换到右侧终端标签页）即可在 Paseo 内直连**同一个正在运行的 `tmux` / `herdr-core` 面板**。关闭终端标签页仅会 detach，不会终止后台面板或 Agent 进程。*（Rex 块没有交互式 CLI attach 命令，如需直接操作终端请在 Rex 应用内打开。）*
+点击行尾的 **Terminal** 按钮、聊天输入框旁的 **Terminal** 胶囊或右侧终端标签页，即可在 Paseo 内直连**同一个正在运行的 `tmux` / `herdr-core` 面板**。关闭终端标签页仅会 detach，不会终止后台面板或 Agent 进程。*（Rex 块没有交互式 CLI attach 命令，如需直接操作终端请在 Rex 应用内打开。）*
 
 ![Paseo 桌面端实时 Terminal 标签页附着到同一个 Claude Code tmux 面板的真实截图，展示与 Chat 中完全同步的 Claude Code TUI 输出](docs/images/showcase-desktop-terminal.png)
 
@@ -98,8 +98,8 @@
 | 场景 | 在 Paseo 中可直接完成的操作 |
 |---|---|
 | **完整 Agent Chat** | 一键附着到正在运行的终端 Agent（自动加载历史对话），或通过 **+ New** 启动新会话。支持完整时间线与工具调用展示、发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、终端审批 `[Allow]`/`[Deny]` 卡片、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
-| **实时 Terminal** | 随时点击 **Open terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。*（Rex 块由 GUI 托管，不支持 CLI 终端 attach。）* |
-| **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`、`tmux` 面板，支持按 **Project**（默认）、**Host**、**Agent**、**Backend** 或 **Activity** 分组与排序，并按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）、**Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）和 **Backend** 快速筛选。 |
+| **实时 Terminal** | 随时点击行尾或输入框旁的 **Terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。*（Rex 块由 GUI 托管，不支持 CLI 终端 attach。）* |
+| **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`、`tmux` 面板，支持按 **Project**（默认，本机与已匹配主机优先）、**Host**、**Agent**、**Backend** 或 **Activity** 分组与排序；顶部单行按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）快速筛选，并可通过 **Filter** 弹窗按 **Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）及 **Backend** 精细过滤。 |
 | **桌面与手机状态同步** | 卡在确认弹窗的 Agent 会在顶部 **Needs you** 横幅高亮提示，并在侧边栏与工作区行显示状态角标及可选原生通知；你在后台未查看时完成的回复会打上绿色 **Finished** 未读圆点，由 Daemon 持久化并在桌面端与手机端实时同步。 |
 
 ---

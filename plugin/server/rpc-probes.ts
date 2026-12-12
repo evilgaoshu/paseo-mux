@@ -43,7 +43,11 @@ export interface StatusProbes {
    * The foreground program of each pane with no agent (one `pane.process_info` each, bounded). A pane the backend can't read, or one
    * that answers too slowly, has no entry: the row then says "Terminal" instead of a program name.
    */
-  readPrograms(req: BackendRequestFn, plain: readonly AgentInfo[]): Promise<Map<string, { name: string; isShell: boolean }>>;
+  readPrograms(
+    req: BackendRequestFn,
+    plain: readonly AgentInfo[],
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+  ): Promise<Map<string, { name: string; isShell: boolean }>>;
   /**
    * Display-only longest-running descendant subprocess for each local agent in `candidates`.
    * Reuses any `PaneProcessInfo` already fetched in the same RPC call and skips remote panes.
@@ -164,12 +168,10 @@ export function createStatusProbes({
   const readPrograms = async (
     req: BackendRequestFn,
     plain: readonly AgentInfo[],
+    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
   ): Promise<Map<string, { name: string; isShell: boolean }>> => {
     const entries = await Promise.all(plain.map(async (agent): Promise<[string, { name: string; isShell: boolean }] | null> => {
-      const info = await withDeadline(
-        req("pane.process_info", { pane_id: agent.pane_id, cached: true }).then((reply) => PaneProcessInfoResultSchema.parse(reply).process_info, () => null),
-        FACTS_DEADLINE_MS,
-      );
+      const info = await fetchCachedPaneProcess(req, agent.pane_id, processCache);
       if (!info) return null;
       const leader = info.foreground_processes.find((candidate) => candidate.pid === info.foreground_process_group_id) ?? info.foreground_processes[0];
       const name = leader?.name?.replace(/^-/, "").trim();

@@ -1,27 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
-import { availableLaunchBackends, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
+import { availableLaunchBackends, backendSupportsTerminalAttach, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { cancelPendingTerminalFocus, openWorkspaceTerminal } from "../terminal-focus.js";
 import { FolderField } from "../folder-field.js";
-import { agentBlockedReason, backendLabel, backendOf, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
+import { agentBlockedReason, backendLabel, backendOf, compactHomePath, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
 import type { FlatAgent, SectionNewTarget } from "../view.js";
 import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
-import type { Navigation, Styles, Theme } from "./styles.js";
+import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 /** A workspace the sheet can open something in; `remoteMachines` is non-empty when its panes run on another machine. */
 type Workspace = FlatAgent["workspace"] & { remoteMachines: readonly string[] };
 /** Where the new pane goes: a new tab in an existing backend workspace, a new workspace in a folder, or awaiting a group choice. */
 type Where = { kind: "workspace"; id: string } | { kind: "folder" } | { kind: "choose" };
 
-/** Show workspace search & collapse toggle once the workspace list exceeds this count (avoids a chip wall on mobile). */
-export const NEW_SHEET_COLLAPSE_THRESHOLD = 8;
-/** Number of workspace chips shown while collapsed (always retaining the active/targeted workspace). */
-export const NEW_SHEET_COLLAPSED_COUNT = 6;
+/** Show the workspace search input once the workspace list exceeds this count. */
+export const NEW_SHEET_COLLAPSE_THRESHOLD = 4;
 
 function matchesWorkspaceFilter(candidate: Workspace, query: string): boolean {
   const needle = query.trim().toLowerCase();
@@ -127,7 +125,6 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   });
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [workspaceFilterFocused, setWorkspaceFilterFocused] = useState(false);
-  const [workspacesExpanded, setWorkspacesExpanded] = useState(false);
   const [name, setName] = useState("");
   const [nameFocused, setNameFocused] = useState(false);
   const [chosenBackend, setChosenBackend] = useState<LaunchBackendWire | null>(null);
@@ -195,9 +192,27 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     }
     return seen.size >= 2;
   }, [launchBackends.length, workspaces]);
+  const multiHost = useMemo(() => workspaces.some((candidate) => candidate.remoteMachines.length > 0), [workspaces]);
   // An agent needs a local folder to start in: a remote workspace, or one reported without a folder, only takes a terminal.
   const blockedReason = agent ? agentBlockedReason(workspace) : null;
   const agentBlocked = blockedReason !== null;
+  const effectiveTargetBackend: BackendKind | null = usesSelectedWorkspace
+    ? workspaceBackend
+    : activeBackend !== "auto"
+      ? activeBackend
+      : backends?.mode === "rex"
+        ? "rex"
+        : backends?.mode === "herdr-core"
+          ? "herdr-core"
+          : backends?.mode === "tmux"
+            ? "tmux"
+            : (launchBackends[0] ?? null);
+  const terminalBlockedReason =
+    !agent && effectiveTargetBackend !== null && !backendSupportsTerminalAttach(effectiveTargetBackend)
+      ? `${backendLabel(effectiveTargetBackend)} panes cannot attach interactively in Paseo. Choose an agent, or pick a herdr-core or tmux workspace.`
+      : null;
+  const terminalBlocked = terminalBlockedReason !== null;
+  const submitBlockedReason = blockedReason ?? terminalBlockedReason;
   const resolveHome = useResolveHome();
   const place = workspace
     ? (usesSelectedWorkspace ? workspaceText(workspace) : shortPath(workspace.cwd!.trim()))
@@ -263,7 +278,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const needsChoice = where.kind === "choose";
 
   const start = useCallback(() => {
-    if (starting || !navigation || agentBlocked || needsChoice) return;
+    if (starting || !navigation || agentBlocked || terminalBlocked || needsChoice) return;
     const invalid = where.kind === "folder" ? validateFolder(folder) : null;
     setLocalError(invalid);
     if (invalid) return;
@@ -285,7 +300,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
         }
       },
     });
-  }, [starting, navigation, agentBlocked, needsChoice, where.kind, folder, completionMessage, mutate]);
+  }, [starting, navigation, agentBlocked, terminalBlocked, needsChoice, where.kind, folder, completionMessage, mutate]);
 
   const pickFolder = useCallback((next: string) => {
     setFolder(next);
@@ -315,29 +330,8 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     () => (isFilteringWorkspaces ? sortedWorkspaces.filter((ws) => matchesWorkspaceFilter(ws, workspaceFilter)) : sortedWorkspaces),
     [isFilteringWorkspaces, sortedWorkspaces, workspaceFilter],
   );
-  const canCollapseWorkspaces = showWorkspaceControls && !isFilteringWorkspaces;
-  const visibleWorkspaces = useMemo(() => {
-    if (!canCollapseWorkspaces || workspacesExpanded) return filteredWorkspaces;
-    const pinnedIds = new Set<string>(targetWorkspaceIds);
-    if (where.kind === "workspace") pinnedIds.add(where.id);
-    const pinned = filteredWorkspaces.filter((ws) => pinnedIds.has(ws.id));
-    const rest = filteredWorkspaces.filter((ws) => !pinnedIds.has(ws.id));
-    const limit = Math.max(NEW_SHEET_COLLAPSED_COUNT, pinned.length);
-    return [...pinned, ...rest].slice(0, limit);
-  }, [canCollapseWorkspaces, workspacesExpanded, filteredWorkspaces, targetWorkspaceIds, where]);
-  const hiddenWorkspaceCount = filteredWorkspaces.length - visibleWorkspaces.length;
+  const visibleWorkspaces = filteredWorkspaces;
   const chooserGroupTitle = initialTarget?.kind === "choose" ? initialTarget.title : null;
-  const targetDuplicateNames = useMemo(() => {
-    if (targetIdSet.size === 0) return false;
-    const names = new Set<string>();
-    for (const ws of sortedWorkspaces) {
-      if (!targetIdSet.has(ws.id)) continue;
-      const text = workspaceText(ws);
-      if (names.has(text)) return true;
-      names.add(text);
-    }
-    return false;
-  }, [sortedWorkspaces, targetIdSet]);
 
   return (
     <>
@@ -372,47 +366,109 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
             style={[styles.input, workspaceFilterFocused && styles.inputFocused]}
           />
         ) : null}
-        <View style={styles.wrap}>
-          {visibleWorkspaces.map((candidate) => {
-            const candidateBackend = multiBackend ? backendOf({ backend: candidate.backend, workspaceId: candidate.id }) : null;
-            const parts = [workspaceText(candidate)];
-            if (targetDuplicateNames && targetIdSet.has(candidate.id) && candidate.cwd?.trim()) {
-              parts.push(shortPath(candidate.cwd.trim()));
-            }
-            if (candidateBackend) parts.push(backendLabel(candidateBackend));
-            if (candidate.remoteMachines.length) parts.push(`on ${candidate.remoteMachines.join(", ")}`);
-            return (
-              <Chip
-                key={candidate.id}
-                label={parts.join(" · ")}
-                selected={where.kind === "workspace" && where.id === candidate.id}
+        <View style={styles.card}>
+          <ScrollView style={styles.newSheetListCard} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+            <View accessibilityRole="radiogroup" accessibilityLabel="In">
+              {visibleWorkspaces.map((candidate, index) => {
+                const selected = where.kind === "workspace" && where.id === candidate.id;
+                const candidateBackend = backendOf({ backend: candidate.backend, workspaceId: candidate.id });
+                const hostPart =
+                  candidate.remoteMachines.length > 0
+                    ? candidate.remoteMachines.join(", ")
+                    : multiHost
+                      ? "local"
+                      : null;
+                const backendPart =
+                  candidateBackend && (multiBackend || candidate.remoteMachines.length > 0 || multiHost)
+                    ? backendLabel(candidateBackend)
+                    : null;
+                const metaSuffix = [hostPart, backendPart].filter(Boolean).join(" · ");
+                const cwdText = candidate.cwd?.trim() ? (compactHomePath(candidate.cwd.trim()) ?? candidate.cwd.trim()) : null;
+                const displayTitle = workspaceText(candidate);
+                const spokenLabel = [displayTitle, metaSuffix, cwdText].filter(Boolean).join(", ");
+                return (
+                  <Pressable
+                    key={candidate.id}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected, disabled: starting }}
+                    aria-checked={selected}
+                    accessibilityLabel={spokenLabel}
+                    disabled={starting}
+                    onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
+                    style={({ pressed, hovered, focused }: WebPressableState) => [
+                      styles.sortOption,
+                      index === 0 && { borderTopWidth: 0 },
+                      selected && styles.sortOptionSelected,
+                      hovered && !starting && (selected ? styles.hovered : styles.surfaceHovered),
+                      focused && !starting && styles.focusedInset,
+                      pressed && !starting && styles.pressed,
+                      starting && styles.disabled,
+                    ]}
+                  >
+                    <View style={styles.grow}>
+                      <Text
+                        style={selected ? [styles.strong, { color: toneColor(theme, "accent") }] : styles.strong}
+                        numberOfLines={1}
+                      >
+                        {displayTitle}
+                        {metaSuffix ? <Text style={styles.muted}>{` · ${metaSuffix}`}</Text> : null}
+                      </Text>
+                      {cwdText ? (
+                        <Text style={[styles.small, styles.mono]} numberOfLines={1}>{cwdText}</Text>
+                      ) : null}
+                    </View>
+                    {selected ? (
+                      <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
+                        <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
+                      </View>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+              <Pressable
+                key="__new-folder__"
+                accessibilityRole="radio"
+                accessibilityState={{ checked: where.kind === "folder", disabled: starting }}
+                aria-checked={where.kind === "folder"}
+                accessibilityLabel="New folder…"
                 disabled={starting}
-                onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
-                styles={styles}
-                theme={theme}
-              />
-            );
-          })}
-          <Chip label="New folder…" selected={where.kind === "folder"} disabled={starting} onPress={() => setWhere({ kind: "folder" })} styles={styles} theme={theme} />
+                onPress={() => setWhere({ kind: "folder" })}
+                style={({ pressed, hovered, focused }: WebPressableState) => [
+                  styles.sortOption,
+                  visibleWorkspaces.length === 0 && { borderTopWidth: 0 },
+                  where.kind === "folder" && styles.sortOptionSelected,
+                  hovered && !starting && (where.kind === "folder" ? styles.hovered : styles.surfaceHovered),
+                  focused && !starting && styles.focusedInset,
+                  pressed && !starting && styles.pressed,
+                  starting && styles.disabled,
+                ]}
+              >
+                <Icon
+                  name="FolderPlus"
+                  size={15}
+                  color={where.kind === "folder" ? toneColor(theme, "accent") : theme.colors.foregroundMuted}
+                />
+                <View style={styles.grow}>
+                  <Text
+                    style={where.kind === "folder" ? [styles.strong, { color: toneColor(theme, "accent") }] : styles.strong}
+                    numberOfLines={1}
+                  >
+                    New folder…
+                  </Text>
+                </View>
+                {where.kind === "folder" ? (
+                  <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
+                    <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
+                  </View>
+                ) : null}
+              </Pressable>
+            </View>
+          </ScrollView>
         </View>
         {isFilteringWorkspaces && filteredWorkspaces.length === 0 ? (
           <Text style={styles.small}>{`No workspaces match “${workspaceFilter.trim()}”.`}</Text>
         ) : null}
-        {canCollapseWorkspaces && (hiddenWorkspaceCount > 0 || workspacesExpanded) ? (
-          <View style={styles.actions}>
-            <Button
-              kind="outline"
-              label={workspacesExpanded ? "Show fewer workspaces" : `Show all ${sortedWorkspaces.length} workspaces`}
-              disabled={starting}
-              onPress={() => setWorkspacesExpanded((prev) => !prev)}
-              styles={styles}
-            />
-          </View>
-        ) : null}
-        {workspace?.cwd ? (
-          <Text style={styles.small} numberOfLines={1}>{workspace.remoteMachines.length ? `${workspace.remoteMachines.join(", ")}: ${workspace.cwd}` : workspace.cwd}</Text>
-        ) : null}
-        {blockedReason ? <Text style={styles.warning}>{blockedReason}</Text> : null}
+        {submitBlockedReason ? <Text accessibilityRole="alert" style={styles.warning}>{submitBlockedReason}</Text> : null}
         {where.kind === "folder" ? (
           <View style={styles.stack}>
             <FolderField
@@ -424,7 +480,11 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
               onSubmitEditing={start}
               styles={styles}
             />
-            <Text style={styles.small}>A new workspace opens in this folder. `~` is expanded on the daemon host.</Text>
+            <Text style={styles.small}>
+              {"A new workspace opens in this folder. "}
+              <Text style={styles.codeInline}>~</Text>
+              {" expands on the daemon host."}
+            </Text>
           </View>
         ) : null}
       </SheetSection>
@@ -470,7 +530,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
       </SheetSection>
 
       <View style={styles.actions}>
-        <Button kind="primary" label={startLabel} disabled={starting || !navigation || agentBlocked || needsChoice} onPress={start} styles={styles} />
+        <Button kind="primary" label={startLabel} disabled={starting || !navigation || agentBlocked || terminalBlocked || needsChoice} onPress={start} styles={styles} />
       </View>
       <ErrorText error={localError ?? (error ? errorMessage(error) : null)} styles={styles} />
     </>

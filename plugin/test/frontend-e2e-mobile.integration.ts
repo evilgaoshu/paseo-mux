@@ -391,7 +391,18 @@ async function inspectMobileOverviewGeometry(page: Page): Promise<OverviewGeomet
     for (const tab of document.querySelectorAll("[role='tablist'] [role='tab']")) {
       const r = tab.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
-      if (r.left < -1 || r.right > vw + 1) {
+      let scroller = tab.parentElement;
+      while (scroller && scroller !== document.body) {
+        const ox = getComputedStyle(scroller).overflowX;
+        if (ox === "auto" || ox === "scroll") break;
+        scroller = scroller.parentElement;
+      }
+      if (scroller && scroller !== document.body) {
+        const sr = scroller.getBoundingClientRect();
+        if (sr.left < -1 || sr.right > vw + 1 || r.width > sr.width + 1) {
+          clippedTabs.push({ label: (tab.innerText || "").trim(), left: Math.round(r.left), right: Math.round(r.right) });
+        }
+      } else if (r.left < -1 || r.right > vw + 1) {
         clippedTabs.push({ label: (tab.innerText || "").trim(), left: Math.round(r.left), right: Math.round(r.right) });
       }
     }
@@ -626,15 +637,15 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await openMuxOverview(page, "mob-ws");
       // Wait for both tmux and herdr-core workspaces + Needs you banner to settle.
       await page.getByText("1 agent needs you", { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
-      await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "visible", timeout: 15_000 });
+      await page.locator("[aria-label='Filter panes']").first().waitFor({ state: "visible", timeout: 15_000 });
       await page.waitForTimeout(250);
       await page.screenshot({ path: shot(opts.overviewShot) });
 
-      // 1. Overview geometry: Needs you banner, Status + Backend filter chip rows, zero horizontal overflow, unclipped buttons.
+      // 1. Overview geometry: Needs you banner, single-row Status filter chip row + FilterSheet, zero horizontal overflow, unclipped buttons.
       const geom = await inspectMobileOverviewGeometry(page);
       expect(geom.viewportWidth, `${profile.name} viewportWidth`).toBe(width);
       expect(geom.docScrollWidth, `${profile.name} overview horizontal overflow`).toBeLessThanOrEqual(width);
-      expect(geom.tablistLabels, `${profile.name} filter rows`).toEqual(expect.arrayContaining(["Status", "Backend"]));
+      expect(geom.tablistLabels, `${profile.name} filter rows`).toEqual(["Status"]);
       expect(geom.clippedTabs, `${profile.name} clipped filter chips`).toEqual([]);
       expect(geom.clippedButtons, `${profile.name} clipped overview buttons`).toEqual([]);
       expect(geom.needsYouBanner, `${profile.name} Needs you banner`).not.toBeNull();
@@ -642,6 +653,14 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(geom.needsYouBanner!.right).toBeLessThanOrEqual(width + 1);
       expect(geom.needsYouBanner!.top).toBeGreaterThanOrEqual(0);
       expect(geom.needsYouBanner!.bottom).toBeLessThanOrEqual(height);
+
+      // 1b. FilterSheet opens cleanly on mobile and renders Host + Backend filters without horizontal overflow.
+      await page.locator("[aria-label='Filter panes']").first().tap();
+      await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "visible", timeout: 10_000 });
+      await page.waitForTimeout(200);
+      expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
+      await page.locator("button, [role='button']").filter({ hasText: /^Done$/ }).last().tap();
+      await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "detached", timeout: 10_000 });
 
       // 2. Touch interaction + explicit Refresh RPC check (on iPhone 15 Pro).
       // Note on React Native Web RefreshControl: Paseo's Expo Web bundle uses `react-native-web`'s `RefreshControl`,
@@ -726,7 +745,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await newBtn.tap();
       await page.getByText("New folder…", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
       // Pick existing workspace `mob-ws` so Run + In + Backend + Name + primary submit button all render (tallest layout).
-      const wsChip = page.locator("button, [role='button']").filter({ hasText: /mob-ws/ }).last();
+      const wsChip = page.locator("[role='radiogroup'] [role='radio']").filter({ hasText: /mob-ws/ }).last();
       await wsChip.waitFor({ state: "visible", timeout: 10_000 });
       await wsChip.tap();
       await page.waitForTimeout(250);

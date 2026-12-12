@@ -51,8 +51,8 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
 }
 
 /** A small in-row pill button; `hitSlop` stretches its compact box to a comfortable touch target. */
-export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPress, styles }: {
-  label: string; accessibilityLabel: string; on?: boolean; warn?: boolean; disabled?: boolean; onPress(): void; styles: Styles;
+export function RowButton({ label, accessibilityLabel, icon, on, warn, disabled, onPress, styles }: {
+  label: string; accessibilityLabel: string; icon?: ReactNode; on?: boolean; warn?: boolean; disabled?: boolean; onPress(): void; styles: Styles;
 }) {
   const box = warn ? styles.rowButtonWarn : on ? styles.rowButtonOn : styles.rowButton;
   const textStyle = warn ? styles.rowButtonTextWarn : on ? styles.rowButtonTextOn : styles.rowButtonText;
@@ -72,14 +72,23 @@ export function RowButton({ label, accessibilityLabel, on, warn, disabled, onPre
         disabled && styles.disabled,
       ]}
     >
+      {icon ? <View accessibilityElementsHidden importantForAccessibility="no">{icon}</View> : null}
       <Text style={textStyle} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
 }
 
 /** A circular, icon-only ghost button with a spoken label. */
-export function IconButton({ icon, label, onPress, styles, color, size = 16, disabled }: {
-  icon: string; label: string; onPress(): void; styles: Styles; color?: string; size?: number; disabled?: boolean;
+export function IconButton({ icon, label, onPress, styles, color, size = 16, disabled, dimmed = false, onFocusChange }: {
+  icon: string;
+  label: string;
+  onPress(): void;
+  styles: Styles;
+  color?: string;
+  size?: number;
+  disabled?: boolean;
+  dimmed?: boolean;
+  onFocusChange?(focused: boolean): void;
 }) {
   const iconColor = color ?? styles.iconText?.color;
   return (
@@ -89,9 +98,12 @@ export function IconButton({ icon, label, onPress, styles, color, size = 16, dis
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
+      onFocus={onFocusChange ? () => onFocusChange(true) : undefined}
+      onBlur={onFocusChange ? () => onFocusChange(false) : undefined}
       hitSlop={6}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         styles.iconButton,
+        dimmed && !hovered && !focused && !pressed && !disabled && styles.iconButtonDimmed,
         hovered && !disabled && styles.surfaceHovered,
         focused && !disabled && styles.focused,
         pressed && !disabled && styles.iconButtonPressed,

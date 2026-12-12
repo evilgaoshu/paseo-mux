@@ -28,6 +28,7 @@ let mockSettingsState: Record<string, unknown>;
 let mockCompanionQuery: { data?: Record<string, unknown>; error?: unknown };
 let mockInstallState: { isPending: boolean; error?: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockRpcFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
+let mockRexStatusFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
 let mockCopyText: ReturnType<typeof vi.fn<(text: string) => Promise<void>>>;
 let mockInvalidateQueries: ReturnType<typeof vi.fn<(filters?: unknown) => Promise<void>>>;
 
@@ -69,7 +70,7 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useRpc: () => mockRpcFn,
+  useRpc: (contract?: { name?: string }) => (contract?.name === "mux.rex.status" ? mockRexStatusFn : mockRpcFn),
   useSettings: () => mockSettingsState,
 }));
 
@@ -199,6 +200,7 @@ beforeEach(() => {
   mockCompanionQuery = { data: { state: "current", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" } };
   mockInstallState = { isPending: false, error: undefined, mutate: vi.fn() };
   mockRpcFn = vi.fn<(input: unknown) => Promise<unknown>>();
+  mockRexStatusFn = vi.fn<(input: unknown) => Promise<unknown>>(async () => ({ resolvedPath: null, version: null }));
   mockCopyText = vi.fn<(text: string) => Promise<void>>(async () => {});
   mockInvalidateQueries = vi.fn<(filters?: unknown) => Promise<void>>(async () => {});
 });
@@ -600,7 +602,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     expect(serverPathsMoved.rebaseFromRevision).toBeNull();
   });
 
-  it("auto-syncs an unedited draft when newer server settings arrive so Save stays disabled and inputs refresh", async () => {
+  it("auto-syncs an unedited draft when newer server settings arrive so Apply paths stays hidden and inputs refresh", async () => {
     mockSettingsState.revision = "rev-1";
     mockSettingsState.values = {
       ...(mockSettingsState.values as Record<string, unknown>),
@@ -612,6 +614,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     const initialHcInput = collectElements(initialTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
     expect(initialHcInput.props?.initialValue).toBe("/old.sock");
     expect(initialHcInput.key).toBe("herdr-core-socket:0");
+    expect(collectElements(initialTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")).toEqual([]);
 
     // Newer config arrives from server while user never touched the inputs.
     mockSettingsState.revision = "rev-2";
@@ -624,14 +627,27 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     const syncedTree = await renderSettings();
     const syncedHcInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
     const syncedRexInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
-    const applyAction = collectElements(syncedTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
 
     expect(syncedHcInput.props?.initialValue).toBe("/newer.sock");
     expect(syncedHcInput.key).toBe("herdr-core-socket:1");
     expect(syncedRexInput.props?.initialValue).toBe("/newer/rex");
     expect(syncedRexInput.key).toBe("rex-bin:1");
-    expect(applyAction.props?.disabled).toBe(true);
+    expect(collectElements(syncedTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")).toEqual([]);
     expect(collectElements(syncedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+  });
+
+  it("shows Rex binary path auto-discovery hint and detected path/version from mux.rex.status", async () => {
+    mockRexStatusFn.mockResolvedValueOnce({
+      resolvedPath: "~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+      version: "rex 1.0.1",
+    });
+
+    await renderSettings();
+    await Promise.resolve();
+    const tree = await renderSettings();
+    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    expect(rexInput.props?.hint).toContain("PATH, ~/.local/bin/rex, and macOS Rex Server.app");
+    expect(rexInput.props?.hint).toContain("Detected: ~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex (rex 1.0.1)");
   });
 
   it("refuses to overwrite newer server config when a dirty draft is stale, shows a conflict banner, and recovers on Reload latest", async () => {
@@ -703,11 +719,10 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
     expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
 
-    // After our own successful save advances revision to rev-3, no false conflict banner appears.
+    // After our own successful save advances revision to rev-3, no false conflict banner appears and Apply paths hides again.
     const afterSaveTree = await renderSettings();
     expect(collectElements(afterSaveTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
-    const afterSaveAction = collectElements(afterSaveTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
-    expect(afterSaveAction.props?.disabled).toBe(true);
+    expect(collectElements(afterSaveTree, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")).toEqual([]);
   });
 
   it("handles server-side conflict rejection without invalidating queries and offers Reload latest", async () => {

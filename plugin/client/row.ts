@@ -217,7 +217,13 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     const formatted = formatBlockingSubprocess(agent.blockingSubprocess);
     if (formatted) lines.push({ label: "Running", value: formatted });
   }
+  const pidTty = [agent.pid ? `PID ${agent.pid}` : null, agent.tty ?? null].filter(Boolean);
+  if (pidTty.length > 0) lines.push({ label: "Process", value: pidTty.join(" · ") });
   if (agent.cwd) lines.push({ label: "Folder", value: agent.cwd });
-  lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
+  if (agent.paneId === agent.terminalId) {
+    lines.push({ label: "Pane ID", value: agent.paneId });
+  } else {
+    lines.push({ label: "Pane ID", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
+  }
   return lines;
 }

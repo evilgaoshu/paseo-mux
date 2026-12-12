@@ -43,10 +43,23 @@ let mockImportMutationState: {
   mutate: ReturnType<typeof vi.fn>;
 };
 
+let stateSlots: unknown[] = [];
+let stateCursor = 0;
+
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
   return {
     ...actual,
+    useState: <T,>(init: T | (() => T)) => {
+      const idx = stateCursor++;
+      if (!(idx in stateSlots)) {
+        stateSlots[idx] = typeof init === "function" ? (init as () => T)() : init;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateSlots[idx] as T) : next;
+      };
+      return [stateSlots[idx] as T, setState] as const;
+    },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
   };
@@ -68,6 +81,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
   useToast: () => ({ show: vi.fn(), error: vi.fn() }),
 }));
 
@@ -226,6 +240,7 @@ async function renderPaneRow(opts: {
     PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
     PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
   };
+  stateCursor = 0;
   const onMore = opts.onMore ?? vi.fn();
   const onClosePane = "onClosePane" in opts ? opts.onClosePane : vi.fn();
   const tree = PaneRow.type({
@@ -256,6 +271,8 @@ function findMetaRow(metaTree: unknown, styles: TestStyles): ElementNode | undef
 }
 
 beforeEach(() => {
+  stateSlots = [];
+  stateCursor = 0;
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   useTickMock.mockClear();
@@ -504,7 +521,39 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
 
     const wideRender = await renderPaneRow({ item: degradedPi, compact: false, canEnablePiInput: true });
     const wideButtons = collectElements(wideRender.tree, (el) => el.type === RowButton);
-    expect(wideButtons.map((b) => b.props?.label)).toEqual(["Enable input", "Attach chat", "Open terminal"]);
+    expect(wideButtons.map((b) => [b.props?.label, (b.props?.icon as ElementNode | undefined)?.props?.name])).toEqual([
+      ["Enable input", "Zap"],
+      ["Chat", "MessageSquare"],
+      ["Terminal", "Terminal"],
+    ]);
+    expect(wideButtons.map((b) => [b.props?.label, Boolean(b.props?.on), Boolean(b.props?.warn)])).toEqual([
+      ["Enable input", false, true],
+      ["Chat", true, false],
+      ["Terminal", false, false],
+    ]);
+  });
+
+  it("strips leading ✳ / spinner glyphs from titles and omits duplicate agent text when title equals harness", async () => {
+    const duplicateClaude = makeItem({
+      title: "✳ Claude Code",
+      kind: "claude",
+      harness: "Claude Code",
+      provider: "mux-claude",
+    });
+    const rendered = await renderPaneRow({ item: duplicateClaude, compact: false });
+    const titleRow = collectElements(rendered.metaTree, (el) => el.type === "View" && el.props?.style === rendered.styles.paneTitleRow)[0];
+    const titleTexts = collectElements(titleRow, (el) => el.type === "Text").map(textContent);
+    expect(titleTexts).toEqual(["Claude Code"]);
+
+    const customClaude = makeItem({
+      title: "✳ PONG",
+      kind: "claude",
+      harness: "Claude Code",
+      provider: "mux-claude",
+    });
+    const customRendered = await renderPaneRow({ item: customClaude, compact: false });
+    const customTitleRow = collectElements(customRendered.metaTree, (el) => el.type === "View" && el.props?.style === customRendered.styles.paneTitleRow)[0];
+    expect(collectElements(customTitleRow, (el) => el.type === "Text").map(textContent)).toEqual(["PONG", "Claude Code"]);
   });
 
   it("gives title priority over truncatable harness label and remote host Badge on wide line 1, and hides redundant harness text on compact", async () => {
@@ -681,7 +730,7 @@ describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
     const item = makeItem({ status: "blocked" });
     const wide = await renderPaneRow({ item, compact: false });
     expect(useOpenAgentInFlightSpy).toHaveBeenCalledWith(item.agent.terminalId);
-    const chat = collectElements(wide.tree, (el) => el.type === RowButton && typeof el.props?.label === "string" && /chat|Opening/.test(el.props.label as string));
+    const chat = collectElements(wide.tree, (el) => el.type === RowButton && typeof el.props?.label === "string" && /Chat|Opening/.test(el.props.label as string));
     expect(chat.map((el) => el.props?.label)).toEqual(["Opening…"]);
     expect(chat[0]!.props?.disabled).toBe(true);
     const metaTexts = collectElements(findMetaRow(wide.metaTree, wide.styles), (el) => el.type === "Text");
@@ -696,14 +745,14 @@ describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
     // Nothing in flight anywhere: the row offers its chat again.
     mockOpenAgentInFlight = false;
     const idle = await renderPaneRow({ item, compact: false });
-    const idleChat = collectElements(idle.tree, (el) => el.type === RowButton && typeof el.props?.label === "string" && /chat|Opening/.test(el.props.label as string));
-    expect(idleChat.map((el) => el.props?.label)).toEqual(["Attach chat"]);
+    const idleChat = collectElements(idle.tree, (el) => el.type === RowButton && typeof el.props?.label === "string" && /Chat|Opening/.test(el.props.label as string));
+    expect(idleChat.map((el) => el.props?.label)).toEqual(["Chat"]);
     expect(idleChat[0]!.props?.disabled).toBe(false);
   });
 });
 
 describe("PaneRow finished-unseen indicator", () => {
-  it("renders mux-unseen-dot immediately before the title and shows Finished in wide line 2 when idle/done and unseen", async () => {
+  it("renders mux-unseen-dot on the bottom-right corner of the leading icon box and shows Finished in wide line 2 when idle/done and unseen", async () => {
     for (const status of ["idle", "done"] as const) {
       const { metaTree, styles, toneColor } = await renderPaneRow({
         item: makeItem({ status, finishedUnseen: true }),
@@ -714,21 +763,20 @@ describe("PaneRow finished-unseen indicator", () => {
       expect(dots[0]!.props?.accessibilityElementsHidden).toBe(true);
       expect(dots[0]!.props?.importantForAccessibility).toBe("no");
       expect(flattenStyle(dots[0]!.props?.style)).toMatchObject({
-        width: 8,
-        height: 8,
+        width: 9,
+        height: 9,
         backgroundColor: toneColor(THEME, "success"),
-        flexShrink: 0,
       });
 
       const titleRow = collectElements(
         metaTree,
-        (el) => el.type === "View" && el.props?.style === styles.paneTitleRow && Array.isArray(el.props?.children) && collectElements(el, (c) => c.props?.testID === "mux-unseen-dot").length === 1,
+        (el) => el.type === "View" && el.props?.style === styles.paneTitleRow && Array.isArray(el.props?.children),
       )[0];
       expect(titleRow).toBeDefined();
+      expect(collectElements(titleRow, (c) => c.props?.testID === "mux-unseen-dot")).toEqual([]);
       const visibleChildren = (titleRow!.props!.children as unknown[]).filter(Boolean) as ElementNode[];
-      expect(visibleChildren[0]!.props?.testID).toBe("mux-unseen-dot");
-      expect(visibleChildren[1]!.type).toBe("Text");
-      expect(textContent(visibleChildren[1])).toBe("Fix mobile layout");
+      expect(visibleChildren[0]!.type).toBe("Text");
+      expect(textContent(visibleChildren[0])).toBe("Fix mobile layout");
 
       const metaRow = findMetaRow(metaTree, styles);
       const texts = collectElements(metaRow, (el) => el.type === "Text");
@@ -798,8 +846,8 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
 
     const buttons = collectElements(tree, (el) => el.type === RowButton);
     expect(buttons.map((b) => [b.props?.label, b.props?.on])).toEqual([
-      ["Open chat", true],
-      ["Open terminal", false],
+      ["Chat", true],
+      ["Terminal", undefined],
     ]);
 
     const pressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
@@ -837,8 +885,8 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     const hcRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: false });
     const hcButtons = collectElements(hcRender.tree, (el) => el.type === RowButton);
     expect(hcButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([
-      ["Attach chat", true],
-      ["Open terminal", false],
+      ["Chat", true],
+      ["Terminal", undefined],
     ]);
     const hcPressable = collectElements(hcRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(hcPressable.props?.accessibilityHint).toBe("Attaches a chat");
@@ -853,7 +901,7 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     });
     const rexRender = await renderPaneRow({ item: rexRemoteUnbound, remoteHosts, compact: false });
     const rexButtons = collectElements(rexRender.tree, (el) => el.type === RowButton);
-    expect(rexButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Attach chat", true]]);
+    expect(rexButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Chat", true]]);
     const rexPressable = collectElements(rexRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(rexPressable.props?.accessibilityHint).toBe("Attaches a chat");
 
@@ -877,7 +925,7 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     );
     const rexBoundRender = await renderPaneRow({ item: rexRemoteUnbound, remoteHosts: rexBoundHosts, compact: false });
     const rexBoundButtons = collectElements(rexBoundRender.tree, (el) => el.type === RowButton);
-    expect(rexBoundButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Open chat", true]]);
+    expect(rexBoundButtons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Chat", true]]);
     const rexBoundPressable = collectElements(rexBoundRender.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(rexBoundPressable.props?.accessibilityHint).toBe("Opens its chat");
 
@@ -907,10 +955,10 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
     expect(mockOpenTerminalState.mutate).not.toHaveBeenCalled();
     expect(mockOpenAgentState.open).not.toHaveBeenCalled();
 
-    // Wide rows keep an explicit Open terminal button, but it isn't the highlighted primary action.
+    // Wide rows keep a neutral Terminal button (`on` is never set).
     const wideRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: false });
     const buttons = collectElements(wideRender.tree, (el) => el.type === RowButton);
-    expect(buttons.map((b) => [b.props?.label, b.props?.on, b.props?.disabled])).toEqual([["Open terminal", false, false]]);
+    expect(buttons.map((b) => [b.props?.label, b.props?.on, b.props?.disabled])).toEqual([["Terminal", undefined, false]]);
 
     // Settled states (offline etc.) still fall back to the terminal.
     const offline = makeRemoteHosts(
@@ -928,7 +976,7 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
 
     const wideRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: false });
     const buttons = collectElements(wideRender.tree, (el) => el.type === RowButton);
-    expect(buttons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Open terminal", true]]);
+    expect(buttons.map((b) => [b.props?.label, b.props?.on])).toEqual([["Terminal", undefined]]);
 
     const compactRender = await renderPaneRow({ item: remoteUnbound, remoteHosts, compact: true });
     expect(compactRender.contentNode?.props).toMatchObject({ primary: "openTerminal", busy: false, pressDisabled: false, pending: null });
@@ -963,10 +1011,21 @@ describe("PaneRow inline close button (Scheme B)", () => {
     const { tree } = await renderPaneRow({ item, compact: false, onClosePane, onMore });
 
     const iconButtons = collectElements(tree, (el) => el.type === IconButton);
-    expect(iconButtons.map((b) => [b.props?.icon, b.props?.label, b.props?.disabled])).toEqual([
-      ["X", "Close Build worker", false],
-      ["Ellipsis", "More for Build worker", undefined],
+    expect(iconButtons.map((b) => [b.props?.icon, b.props?.label, b.props?.disabled, b.props?.dimmed])).toEqual([
+      ["X", "Close Build worker", false, true],
+      ["Ellipsis", "More for Build worker", undefined, undefined],
     ]);
+
+    // Hovering or focusing × reveals it (`dimmed: false`); leaving dims it back (`dimmed: true`).
+    const rowView = collectElements(tree, (el) => el.type === "View" && typeof el.props?.onPointerEnter === "function")[0]!;
+    (rowView.props!.onPointerEnter as () => void)();
+    const hoveredRender = await renderPaneRow({ item, compact: false, onClosePane, onMore });
+    expect(collectElements(hoveredRender.tree, (el) => el.type === IconButton)[0]!.props?.dimmed).toBe(false);
+    (rowView.props!.onPointerLeave as () => void)();
+    (iconButtons[0]!.props!.onFocusChange as (focused: boolean) => void)(true);
+    const focusedRender = await renderPaneRow({ item, compact: false, onClosePane, onMore });
+    expect(collectElements(focusedRender.tree, (el) => el.type === IconButton)[0]!.props?.dimmed).toBe(false);
+    (iconButtons[0]!.props!.onFocusChange as (focused: boolean) => void)(false);
 
     (iconButtons[0]!.props!.onPress as () => void)();
     expect(onClosePane).toHaveBeenCalledOnce();

@@ -1,6 +1,7 @@
 import type { BackendKind } from "../shared/rpc.js";
 import type { BackendCapabilities } from "./backend/pane-backend.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
+import { resolveRexBin } from "./rex/transport.js";
 import type { ManagementDeps } from "./rpc-context.js";
 import { findOnPath } from "./rpc-support.js";
 
@@ -49,6 +50,7 @@ export function backendKindOfId(id: string): BackendKind | undefined {
 export interface AttachCommands {
   findTmuxBinary(): Promise<string | null>;
   findHerdrCoreBinary(): Promise<string | null>;
+  findRexBinary(opts?: { rexBin?: string; home?: string }): Promise<string | null>;
   safeHcArgsFor(terminalId: string): string[] | null;
   safeRexArgsFor(terminalId: string, sessionId?: string): string[] | null;
   tmuxArgsFor(terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[];
@@ -68,6 +70,8 @@ export function createAttachCommands(deps: ManagementDeps, now: () => number): A
     deps.findTmux ? deps.findTmux() : findOnPath("tmux", deps.env, { now });
   const findHerdrCoreBinary = (): Promise<string | null> =>
     deps.findHerdrCore ? deps.findHerdrCore() : findOnPath("herdr-core", deps.env, { now });
+  const findRexBinary = (opts?: { rexBin?: string; home?: string }): Promise<string | null> =>
+    deps.findRex ? deps.findRex(opts?.rexBin) : resolveRexBin({ rexBin: opts?.rexBin, home: opts?.home, env: deps.env });
   const safeHcArgsFor = (terminalId: string): string[] | null => {
     try {
       return deps.hcAttachArgs ? deps.hcAttachArgs(terminalId) : defaultHcAttachArgs(terminalId);
@@ -110,5 +114,5 @@ export function createAttachCommands(deps: ManagementDeps, now: () => number): A
     if (isTmuxBackendId(terminalId)) return tmuxAttachSpec(terminalId, pane);
     return null;
   };
-  return { findTmuxBinary, findHerdrCoreBinary, safeHcArgsFor, safeRexArgsFor, tmuxArgsFor, terminalAttachFor };
+  return { findTmuxBinary, findHerdrCoreBinary, findRexBinary, safeHcArgsFor, safeRexArgsFor, tmuxArgsFor, terminalAttachFor };
 }

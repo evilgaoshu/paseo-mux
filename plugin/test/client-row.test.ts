@@ -153,7 +153,12 @@ describe("panes with no agent", () => {
   it("the inline details name the program and never invents agent facts", () => {
     const lines = detailLines(plain(), NOW);
     expect(lines).toContainEqual({ label: "Running", value: "zsh (shell)" });
-    expect(lines.map((line) => line.label)).toEqual(["Running", "Folder", "Pane", "Terminal"]);
+    expect(lines.map((line) => line.label)).toEqual(["Running", "Folder", "Pane ID", "Terminal"]);
+
+    const sameIds = detailLines(plain({ terminalId: "rex:block:1", paneId: "rex:block:1", pid: 24216, tty: "/dev/ttys017" }), NOW);
+    expect(sameIds).toContainEqual({ label: "Process", value: "PID 24216 · /dev/ttys017" });
+    expect(sameIds).toContainEqual({ label: "Pane ID", value: "rex:block:1" });
+    expect(sameIds.some((line) => line.label === "Terminal")).toBe(false);
   });
   it("the label falls back to the program name", () => {
     expect(agentLabel({ title: null, name: null, kind: null, terminalId: "t-1", program: "zsh" })).toBe("zsh");

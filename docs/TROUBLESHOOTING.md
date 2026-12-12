@@ -124,9 +124,9 @@ A failed launch names what it created and the backend command to inspect it.
 
 **Couldn't open a chat: …** on a row means attaching to the running agent failed. Use **Import it instead**, then Paseo's **Import session** in that workspace.
 
-## Open in terminal is missing
+## Terminal / Open in terminal is missing
 
-The button runs the backend's own attach command (`herdr-core attach`, `tmux attach-session … ; select-pane`). It is hidden when the daemon can't find that CLI on its `PATH`. Rex blocks can't be attached from a terminal; use the Rex app.
+The **Terminal** button (and **Open in terminal** inside **⋯** details) runs the backend's own attach command (`herdr-core attach`, `tmux attach-session … ; select-pane`). It is hidden when the daemon can't find that CLI on its `PATH`. Rex blocks can't be attached from a terminal; use the Rex app.
 
 ## Remote host chats can't attach
 

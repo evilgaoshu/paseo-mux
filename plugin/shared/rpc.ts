@@ -29,6 +29,11 @@ export type BlockingSubprocess = z.infer<typeof blockingSubprocessSchema>;
 export const backendKindSchema = z.enum(["herdr-core", "tmux", "rex"]);
 export type BackendKind = z.infer<typeof backendKindSchema>;
 
+/** True when a backend supports interactive CLI terminal attach (`BackendCapabilities.terminalAttach`). */
+export function backendSupportsTerminalAttach(backend: BackendKind | null | undefined): boolean {
+  return backend === "herdr-core" || backend === "tmux";
+}
+
 export const backendModeSchema = z.enum(["auto", "herdr-core", "tmux", "rex"]);
 export type BackendModeWire = z.infer<typeof backendModeSchema>;
 
@@ -177,6 +182,10 @@ export const overviewAgentSchema = z.object({
   sessionRef: z.object({ kind: z.string(), value: z.string() }).nullable().default(null),
   /** Display-only longest-running descendant subprocess for a local Working agent; never used for control decisions. */
   blockingSubprocess: blockingSubprocessSchema.nullable().default(null),
+  /** Active foreground PID (or shell PID) when sampled for this overview snapshot; display-only in Details. */
+  pid: z.number().int().positive().nullable().optional(),
+  /** Controlling TTY device path when sampled for this overview snapshot; display-only in Details. */
+  tty: z.string().max(120).nullable().optional(),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 
@@ -635,4 +644,19 @@ export const muxPaneViewingSub = defineSubscription({
   event: z.object({
     cleared: z.boolean(),
   }),
+});
+
+export const rexStatusSchema = z.object({
+  /** Auto-discovered or explicitly configured `rex` CLI path (home-abbreviated with `~`), or null if not found. */
+  resolvedPath: z.string().nullable(),
+  /** Version reported by `rex --autostart=false version` (never auto-starts a Rex server), or null if unavailable. */
+  version: z.string().nullable(),
+});
+export type RexStatus = z.infer<typeof rexStatusSchema>;
+
+/** Probe the resolved `rex` CLI path and version without starting a Rex server (for Mux Settings feedback). */
+export const muxRexStatusRpc = defineRpc({
+  name: "mux.rex.status",
+  input: z.object({}),
+  output: rexStatusSchema,
 });
