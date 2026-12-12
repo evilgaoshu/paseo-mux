@@ -435,7 +435,7 @@ describe("SortSheet Paseo-native picker", () => {
     return { tree, onChange, onClose };
   }
 
-  it("lists all 5 dimensions, switches to a new dimension with its default direction, and toggles direction when tapping the active dimension", async () => {
+  it("lists all 5 dimensions, updates grouping without auto-closing, and does not flip direction on re-tap", async () => {
     const { tree, onChange, onClose } = await renderSortSheet({ by: "project", dir: "asc" });
     const radios = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
     expect(radios).toHaveLength(OVERVIEW_GROUP_OPTIONS.length);
@@ -455,37 +455,83 @@ describe("SortSheet Paseo-native picker", () => {
     expect(selectedStyle).toEqual(expect.arrayContaining([expect.objectContaining({ opacity: 0.92 }), expect.objectContaining({ outlineWidth: 2, outlineOffset: -2 })]));
     expect(unselectedStyle).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: expect.any(String) }), expect.objectContaining({ outlineWidth: 2, outlineOffset: -2 })]));
 
-    // Tapping Activity switches to activity with its default direction ("desc" = newest first) and closes.
+    // Tapping Activity switches to activity with its default direction ("desc" = newest first) WITHOUT closing the sheet.
     (radios[4]!.props!.onPress as () => void)();
     expect(onChange).toHaveBeenCalledWith({ by: "activity", dir: "desc" });
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
 
-    // Tapping the already-selected Project option flips asc -> desc and closes.
+    // Re-tapping the already-selected Project radio neither flips direction nor closes the sheet.
     onChange.mockClear();
-    onClose.mockClear();
     (radios[0]!.props!.onPress as () => void)();
-    expect(onChange).toHaveBeenCalledWith({ by: "project", dir: "desc" });
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("renders contextual Order chips inside an aligned tablist/tab role and updates sort direction directly", async () => {
-    const checkDimension = async (by: OverviewGroupBy, expectedLabels: [string, string], clickIndex: number, expectedDir: "asc" | "desc") => {
+  it("renders contextual Order chips with Lucide direction icons and lets users configure group and order in one session before closing", async () => {
+    const checkDimension = async (by: OverviewGroupBy, expectedLabels: [string, string], expectedDirs: ["asc" | "desc", "asc" | "desc"], clickIndex: number) => {
       const { tree, onChange, onClose } = await renderSortSheet({ by, dir: defaultSortDirection(by) });
       const orderGroup = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Order")[0];
       expect(orderGroup).toBeDefined();
       expect(orderGroup!.props?.accessibilityRole).toBe("tablist");
       const chips = collectElements(orderGroup, (el) => typeof el.type === "function" && (el.type as { name?: string }).name === "Chip");
       expect(chips.map((c) => c.props?.label)).toEqual(expectedLabels);
-      for (const chip of chips) {
+      chips.forEach((chip, i) => {
         expect(chip.props?.accessibilityRole).toBe("tab");
-      }
+        const icon = chip.props?.icon as ElementNode | undefined;
+        expect(typeof icon?.type).toBe("function");
+        expect((icon?.type as { name?: string } | undefined)?.name).toBe("SortDirectionIcon");
+        expect(icon?.props?.dir).toBe(expectedDirs[i]);
+        expect(icon?.props?.size).toBe(12);
+      });
+
+      // Re-tapping the already-selected order chip is a no-op and keeps the sheet open.
+      const selectedIdx = chips.findIndex((c) => c.props?.selected === true);
+      (chips[selectedIdx]!.props!.onPress as () => void)();
+      expect(onChange).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Switching to the opposite order updates sort WITHOUT auto-closing.
       (chips[clickIndex]!.props!.onPress as () => void)();
-      expect(onChange).toHaveBeenCalledWith({ by, dir: expectedDir });
-      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledWith({ by, dir: expectedDirs[clickIndex] });
+      expect(onClose).not.toHaveBeenCalled();
     };
 
-    await checkDimension("project", ["A → Z", "Z → A"], 1, "desc");
-    await checkDimension("host", ["Local first (A → Z)", "Remote first (Z → A)"], 1, "desc");
-    await checkDimension("activity", ["Newest first", "Oldest first"], 1, "asc");
+    await checkDimension("project", ["A → Z", "Z → A"], ["asc", "desc"], 1);
+    await checkDimension("host", ["Local first (A → Z)", "Remote first (Z → A)"], ["asc", "desc"], 1);
+    await checkDimension("activity", ["Newest first", "Oldest first"], ["desc", "asc"], 1);
+
+    // Multi-step session: switch Group by -> switch Order -> close via Done button (and Modal onOpenChange).
+    let currentSort: OverviewSort = { by: "project", dir: "asc" };
+    const onChange = vi.fn((next: OverviewSort) => {
+      currentSort = next;
+    });
+    const onClose = vi.fn();
+
+    const step1 = await renderSortSheet(currentSort, onChange, onClose);
+    const hostRadio = collectElements(step1.tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio")[1]!;
+    (hostRadio.props!.onPress as () => void)();
+    expect(currentSort).toEqual({ by: "host", dir: "asc" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const step2 = await renderSortSheet(currentSort, onChange, onClose);
+    const orderChips = collectElements(
+      collectElements(step2.tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Order")[0],
+      (el) => typeof el.type === "function" && (el.type as { name?: string }).name === "Chip",
+    );
+    (orderChips[1]!.props!.onPress as () => void)();
+    expect(currentSort).toEqual({ by: "host", dir: "desc" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const step3 = await renderSortSheet(currentSort, onChange, onClose);
+    const doneBtn = collectElements(step3.tree, (el) => typeof el.type === "function" && (el.type as { name?: string }).name === "Button" && el.props?.label === "Done")[0];
+    expect(doneBtn).toBeDefined();
+    expect(doneBtn!.props?.kind).toBe("primary");
+    (doneBtn!.props!.onPress as () => void)();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Sheet's native close / backdrop dismissal also invokes onClose.
+    const modal = step3.tree as ElementNode;
+    (modal.props!.onOpenChange as (next: boolean) => void)(false);
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });

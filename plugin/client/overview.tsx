@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { FlatList, TextInput } from "@getpaseo/plugin/client/ui";
+import { FlatList, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { clockSkewMs } from "./time.js";
@@ -128,6 +128,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   );
   const activeSortOption = overviewGroupOption(activeSort.by);
   const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
+  const isCustomSort = activeSort.by !== DEFAULT_OVERVIEW_SORT.by || activeSort.dir !== DEFAULT_OVERVIEW_SORT.dir;
+  const sortIconColor = compact && isCustomSort ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({
@@ -332,10 +334,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
                 pressed && styles.pressed,
               ]}
             >
-              <SortIcon color={theme.colors.foregroundMuted} size={14} />
-              <Text style={styles.sortTriggerText} numberOfLines={1}>{activeSortOption.label}</Text>
+              <View accessibilityElementsHidden importantForAccessibility="no">
+                <SortIcon color={sortIconColor} size={14} />
+              </View>
+              {compact ? null : <Text style={styles.sortTriggerText} numberOfLines={1}>{activeSortOption.label}</Text>}
               <View style={styles.sortTriggerDir} accessibilityElementsHidden importantForAccessibility="no">
-                <SortDirectionIcon dir={sort.dir} color={theme.colors.foregroundMuted} size={12} />
+                <SortDirectionIcon dir={activeSort.dir} color={sortIconColor} size={12} />
               </View>
             </Pressable>
           </View>
@@ -437,7 +441,9 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
 
   // Shown below the header only while there are no sections; the three cases never overlap.
   const emptyState = !data && !query.error ? (
-    <Text style={styles.muted}>Loading…</Text>
+    <View style={styles.loadingState} accessibilityLabel="Loading Mux" accessibilityState={{ busy: true }}>
+      <Loading />
+    </View>
   ) : connected && workspaces.length === 0 ? (
     <View style={[styles.card, styles.empty]}>
       <Text style={styles.strong}>No workspaces yet</Text>

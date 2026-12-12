@@ -74,6 +74,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   copyText: (text: string) => mockCopyText(text),
   Icon: "Icon",
+  Loading: "Loading",
   ProviderIcon: undefined,
   SettingsAction: "SettingsAction",
   SettingsCard: "SettingsCard",
@@ -196,6 +197,24 @@ beforeEach(() => {
   mockRpcFn = vi.fn<(input: unknown) => Promise<unknown>>();
   mockCopyText = vi.fn<(text: string) => Promise<void>>(async () => {});
   mockInvalidateQueries = vi.fn<(filters?: unknown) => Promise<void>>(async () => {});
+});
+
+describe("MuxSettings native Loading state (Issue #195)", () => {
+  it("renders Paseo's native <Loading /> inside a bounded relative container while settings are loading", async () => {
+    mockSettingsState = { status: "loading" };
+
+    const tree = (await renderSettings()) as ElementNode;
+    expect(tree.type).toBe("View");
+    expect(tree.props).toMatchObject({
+      accessibilityLabel: "Loading settings",
+      accessibilityState: { busy: true },
+      style: expect.objectContaining({ position: "relative", width: "100%" }),
+    });
+    expect((tree.props?.style as { minHeight?: number })?.minHeight).toBeGreaterThanOrEqual(120);
+    const loadingNodes = collectElements(tree, (el) => el.type === "Loading");
+    expect(loadingNodes).toHaveLength(1);
+    expect(textContent(tree)).not.toContain("Loading settings…");
+  });
 });
 
 describe("MuxSettings WCAG AA contrast via paletteFor (Issue #21 P3)", () => {

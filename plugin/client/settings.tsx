@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Text } from "react-native";
+import { Text, View } from "react-native";
 import { useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
 import {
   copyText,
+  Loading,
   SettingsAction,
   SettingsCard,
   SettingsInput,
@@ -336,8 +337,16 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
 
 export function MuxSettings({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(muxSettings);
+  const compact = layout?.compact ?? false;
+  const styles = useStyles(theme, compact);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
-  if (settings.status === "loading") return <Text style={fg}>Loading settings…</Text>;
+  if (settings.status === "loading") {
+    return (
+      <View style={styles.loadingState} accessibilityLabel="Loading settings" accessibilityState={{ busy: true }}>
+        <Loading />
+      </View>
+    );
+  }
   if (settings.status !== "ready")
     return (
       <SettingsSection title="Mux">
@@ -348,5 +357,5 @@ export function MuxSettings({ theme, layout }: PluginSurfaceProps) {
         ) : null}
       </SettingsSection>
     );
-  return <MuxSettingsForm settings={settings} theme={theme} compact={layout?.compact ?? false} />;
+  return <MuxSettingsForm settings={settings} theme={theme} compact={compact} />;
 }

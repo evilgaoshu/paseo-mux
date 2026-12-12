@@ -195,15 +195,40 @@ export function Badge({ label, tone = "muted", size = "sm", dot, icon, styles, s
   );
 }
 
-/** A tinted call-out: the left edge carries the tone, the text says what it is. */
+const BANNER_TONE_ICONS: Record<StatusTone, string> = {
+  danger: "CircleAlert",
+  warning: "TriangleAlert",
+  success: "CircleCheck",
+  accent: "Info",
+  muted: "Info",
+};
+
+/** Compact Paseo-style notice: leading tone icon, title + body, and inline (wide) or stacked (compact) actions. */
 export function Banner({ tone, title, children, action, styles, theme }: {
   tone: StatusTone; title?: string; children?: ReactNode; action?: ReactNode; styles: Styles; theme: Theme;
 }) {
-  const edge = useMemo(() => [styles.banner, { borderLeftColor: toneColor(theme, tone) }], [styles, theme, tone]);
+  const iconColor = toneColor(theme, tone);
+  const iconTone =
+    tone === "success"
+      ? styles.bannerIconSuccess
+      : tone === "warning"
+        ? styles.bannerIconWarning
+        : tone === "danger"
+          ? styles.bannerIconDanger
+          : tone === "accent"
+            ? styles.bannerIconAccent
+            : styles.bannerIconMuted;
   return (
-    <View accessibilityRole="alert" style={edge}>
-      {title ? <Text style={styles.strong}>{title}</Text> : null}
-      {typeof children === "string" ? <Text style={styles.muted} selectable>{children}</Text> : children}
+    <View accessibilityRole="alert" style={styles.banner}>
+      <View style={title ? styles.bannerLead : [styles.bannerLead, styles.bannerLeadCentered]}>
+        <View style={[styles.bannerIcon, iconTone]} accessibilityElementsHidden importantForAccessibility="no">
+          <Icon name={BANNER_TONE_ICONS[tone]} size={14} color={iconColor} />
+        </View>
+        <View style={styles.bannerBody}>
+          {title ? <Text style={styles.bannerTitle}>{title}</Text> : null}
+          {typeof children === "string" ? <Text style={styles.bannerText} selectable>{children}</Text> : children}
+        </View>
+      </View>
       {action ? <View style={styles.actions}>{action}</View> : null}
     </View>
   );
