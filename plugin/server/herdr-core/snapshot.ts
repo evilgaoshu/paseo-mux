@@ -1,7 +1,7 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import { rollupStatus } from "../backend/shell-quote.js";
-import { raceAbort } from "../backend/async.js";
+import { mapConcurrent, raceAbort } from "../backend/async.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type {
@@ -45,6 +45,9 @@ import {
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreRpc } from "./rpc.js";
 
+/** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
+const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
+
 /** Snapshot/spaces caching, terminal mapping and process identity of `HerdrCoreClient`. */
 export class HerdrCoreSnapshots {
   private readonly config: HerdrCoreConfig;
@@ -70,6 +73,11 @@ export class HerdrCoreSnapshots {
     this.snapshotCache.invalidate();
     this.spacesCache = null;
     this.spacesInFlight = null;
+  }
+
+  /** Return the cached snapshot if still within TTL, else `null`. */
+  fresh(): HerdrCoreSnapshot | null {
+    return this.snapshotCache.fresh();
   }
 
   /**
@@ -307,8 +315,10 @@ export class HerdrCoreSnapshots {
     const spaces = new Map<string, string>();
     const tabs = new Map<string, string>();
     const terminalsByPaneId = new Map<string, HcTerminal>();
-    for (const term of terminals) {
-      const mapped = await this.mapTerminal(term);
+    const mappedList = await mapConcurrent(terminals, SNAPSHOT_TERMINAL_CONCURRENCY, (term) => this.mapTerminal(term));
+    for (let i = 0; i < terminals.length; i++) {
+      const term = terminals[i]!;
+      const mapped = mappedList[i]!;
       panes.push(mapped.pane);
       terminalsByPaneId.set(mapped.pane.pane_id, term);
       if (mapped.agent) agents.push(mapped.agent);

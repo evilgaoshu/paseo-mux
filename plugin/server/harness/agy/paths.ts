@@ -11,6 +11,15 @@ const execFileAsync = promisify(execFile);
 const LSOF_PATH = "/usr/sbin/lsof";
 const LSOF_TIMEOUT_MS = 2000;
 
+/** TTL (ms) for caching macOS `lsof` open-file lock hits per PID (avoids spawning `lsof` on every poll). */
+export const AGY_LSOF_CACHE_TTL_MS = 10_000;
+/** Shorter TTL (ms) when macOS `lsof` fails or no matching presence lock is open yet (e.g. fresh launch). */
+export const AGY_LSOF_MISS_TTL_MS = 2_000;
+/** Maximum number of PIDs retained in {@link AgyLsofCache}. */
+export const AGY_LSOF_CACHE_MAX_ENTRIES = 256;
+
+const monotonicNow = (): number => performance.now();
+
 /** Maximum transcript path length accepted from an external source. */
 const MAX_PATH_LENGTH = 4096;
 
@@ -197,7 +206,7 @@ async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string
   return targets;
 }
 
-async function listOpenFilesDarwin(pid: number): Promise<string[] | null> {
+async function execLsofDarwin(pid: number): Promise<string[] | null> {
   try {
     const { stdout } = await execFileAsync(LSOF_PATH, ["-nP", "-Fn", "-p", String(pid)], {
       encoding: "utf8",
@@ -209,6 +218,151 @@ async function listOpenFilesDarwin(pid: number): Promise<string[] | null> {
   } catch {
     return null;
   }
+}
+
+export interface AgyLsofCacheOptions {
+  /** TTL (ms) for a PID with a matching presence lock (default {@link AGY_LSOF_CACHE_TTL_MS}). */
+  ttlMs?: number;
+  /** Shorter TTL (ms) when `lsof` fails or finds no matching presence lock yet (default {@link AGY_LSOF_MISS_TTL_MS}). */
+  missTtlMs?: number;
+  /** Maximum number of cached PID entries (default {@link AGY_LSOF_CACHE_MAX_ENTRIES}). */
+  maxEntries?: number;
+  /** Injectable open-file lister (for tests). Defaults to `/usr/sbin/lsof`. */
+  listOpenFiles?: (pid: number) => Promise<string[] | null>;
+  /** Monotonic clock in ms (for tests). Defaults to `performance.now`. */
+  now?: () => number;
+}
+
+interface AgyLsofCacheEntry {
+  seq: number;
+  lockPaths: string[] | null;
+  expiresAt: number;
+}
+
+function filterLiveLockPaths(targets: string[] | null): string[] | null {
+  if (targets === null) return null;
+  return targets.filter((target) => Boolean(target) && !target.endsWith(" (deleted)") && target.endsWith(".lock"));
+}
+
+function hasMatchingLockPrefix(lockPaths: readonly string[], prefixes?: readonly string[]): boolean {
+  if (lockPaths.length === 0) return false;
+  if (!prefixes || prefixes.length === 0) return true;
+  return lockPaths.some((target) => {
+    const norm = normalize(target);
+    return prefixes.some((prefix) => norm.startsWith(prefix));
+  });
+}
+
+/**
+ * Bounded short-TTL + single-flight cache for macOS `/usr/sbin/lsof` PID open-file queries.
+ * Retains only non-deleted `.lock` paths per PID so memory stays minimal and repeated snapshots
+ * do not fork `lsof` on every poll cycle.
+ */
+export class AgyLsofCache {
+  private readonly ttlMs: number;
+  private readonly missTtlMs: number;
+  private readonly maxEntries: number;
+  private readonly listOpenFiles: (pid: number) => Promise<string[] | null>;
+  private readonly now: () => number;
+  private readonly entries = new Map<number, AgyLsofCacheEntry>();
+  private readonly inflight = new Map<number, { seq: number; promise: Promise<string[] | null> }>();
+  private generation = 0;
+  private nextSeq = 0;
+
+  constructor(options: AgyLsofCacheOptions = {}) {
+    this.ttlMs = Math.max(0, options.ttlMs ?? AGY_LSOF_CACHE_TTL_MS);
+    this.missTtlMs = Math.max(0, options.missTtlMs ?? AGY_LSOF_MISS_TTL_MS);
+    this.maxEntries = Math.max(1, options.maxEntries ?? AGY_LSOF_CACHE_MAX_ENTRIES);
+    this.listOpenFiles = options.listOpenFiles ?? execLsofDarwin;
+    this.now = options.now ?? monotonicNow;
+  }
+
+  /** Number of PIDs currently held in the cache. */
+  get size(): number {
+    return this.entries.size;
+  }
+
+  /** Clear all cached entries and prevent in-flight lookups from repopulating stale results. */
+  clear(): void {
+    this.generation += 1;
+    this.entries.clear();
+    this.inflight.clear();
+  }
+
+  /** Invalidate a single PID entry. */
+  delete(pid: number): void {
+    this.entries.delete(pid);
+  }
+
+  private evictIfNeeded(now: number): void {
+    if (this.entries.size <= this.maxEntries) return;
+    for (const [key, entry] of this.entries) {
+      if (now >= entry.expiresAt) this.entries.delete(key);
+    }
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  get(pid: number, options: { fresh?: boolean; prefixes?: readonly string[] } = {}): Promise<string[] | null> {
+    const fresh = options.fresh === true;
+    const now = this.now();
+    if (!fresh) {
+      const cached = this.entries.get(pid);
+      if (cached) {
+        if (now < cached.expiresAt) {
+          this.entries.delete(pid);
+          this.entries.set(pid, cached);
+          return Promise.resolve(cached.lockPaths);
+        }
+        this.entries.delete(pid);
+      }
+      const pending = this.inflight.get(pid);
+      if (pending) return pending.promise;
+    }
+
+    const gen = this.generation;
+    const seq = ++this.nextSeq;
+    const promise = Promise.resolve()
+      .then(() => this.listOpenFiles(pid))
+      .then(
+        (rawTargets) => filterLiveLockPaths(rawTargets),
+        () => null,
+      )
+      .then((lockPaths) => {
+        if (gen === this.generation) {
+          const prev = this.entries.get(pid);
+          if (!prev || seq > prev.seq) {
+            const completedAt = this.now();
+            const isHit = lockPaths !== null && hasMatchingLockPrefix(lockPaths, options.prefixes);
+            const ttl = isHit ? this.ttlMs : this.missTtlMs;
+            if (ttl > 0) {
+              this.entries.delete(pid);
+              this.entries.set(pid, { seq, lockPaths, expiresAt: completedAt + ttl });
+              this.evictIfNeeded(completedAt);
+            } else {
+              this.entries.delete(pid);
+            }
+          }
+        }
+        if (this.inflight.get(pid)?.seq === seq) {
+          this.inflight.delete(pid);
+        }
+        return lockPaths;
+      });
+    this.inflight.set(pid, { seq, promise });
+    return promise;
+  }
+}
+
+/** Shared macOS `lsof` cache used by {@link readAgyPidSessionId}. */
+export const sharedAgyLsofCache = new AgyLsofCache();
+
+/** Clear the process-wide macOS `agy` `lsof` cache (intended for tests and explicit resets). */
+export function clearAgyLsofCache(): void {
+  sharedAgyLsofCache.clear();
 }
 
 /**
@@ -227,6 +381,10 @@ export async function readAgyPidSessionId(
     procRoot?: string;
     platform?: NodeJS.Platform;
     listOpenFiles?: (pid: number) => Promise<string[] | null>;
+    /** Bypass the macOS `lsof` cache and force a fresh lookup. */
+    fresh?: boolean;
+    /** Injectable macOS `lsof` cache instance (for deterministic tests). */
+    lsofCache?: AgyLsofCache;
   } = {},
 ): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
@@ -244,7 +402,7 @@ export async function readAgyPidSessionId(
     : ctx.procRoot
       ? await listOpenFilesLinux(pid, ctx.procRoot)
       : platform === "darwin"
-        ? await listOpenFilesDarwin(pid)
+        ? await (ctx.lsofCache ?? sharedAgyLsofCache).get(pid, { fresh: ctx.fresh, prefixes })
         : await listOpenFilesLinux(pid, "/proc");
   if (!targets) return null;
 
