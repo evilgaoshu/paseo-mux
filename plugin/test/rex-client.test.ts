@@ -47,12 +47,20 @@ import {
   toRexWorkspaceId,
   writeRexSessionHook,
 } from "../server/rex/client.js";
-import { extractResumeArgvs, extractResumeRecords } from "../server/rex/parse.js";
+import { extractResumeArgvs, extractResumeRecords, parseProcessPayload } from "../server/rex/parse.js";
+import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
+import { createCompositeBackend } from "../server/backend/composite.js";
+import { PsTableCache } from "../server/backend/ps-table-cache.js";
 import { readHint } from "../server/backend/attach.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { launchAgent } from "../server/launch.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { isClaudeProcess } from "../server/harness/claude/adapter.js";
+import { isCodexProcess } from "../server/harness/codex/adapter.js";
+import { isPiProcess } from "../server/harness/pi/adapter.js";
+import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
+import { defaultResolveTty } from "../server/herdr-core/parse.js";
 import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
 import { createFixtureExecRex, hasRecordedRexFixtures, loadRexFixtureBundle } from "./fixtures/rex/replay.js";
@@ -264,7 +272,9 @@ describe("RexClient (mocked execRex runner)", () => {
     const stoppedRex = createRexClient({
       execRex: async (args, opts) => {
         seenCalls.push({ args, env: opts?.env });
-        if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "0.5.1" }), stderr: "" };
+        if (args[0] === "--autostart=false" && args[1] === "version") {
+          return { stdout: JSON.stringify({ rex_version: "0.5.1" }), stderr: "" };
+        }
         const err = Object.assign(new Error("server unreachable"), { code: 4 });
         throw err;
       },
@@ -272,7 +282,9 @@ describe("RexClient (mocked execRex runner)", () => {
     const stoppedStatus = await stoppedRex.rexStatus();
     expect(stoppedStatus).toMatchObject({ installed: true, running: false, version: "0.5.1", sessions: 0 });
     await expect(stoppedRex.ping()).rejects.toMatchObject({ code: "rex_unavailable" });
-    expect(seenCalls.some((c) => c.args[0] === "--autostart=false" && c.env?.REX_AUTOSTART === "0")).toBe(true);
+    expect(seenCalls.length).toBeGreaterThanOrEqual(2);
+    expect(seenCalls[0]?.args).toEqual(["--autostart=false", "version", "--json"]);
+    expect(seenCalls.every((c) => c.args[0] === "--autostart=false" && c.env?.REX_AUTOSTART === "0")).toBe(true);
   });
 
   it("maps sessions/windows/blocks, OSC 7501 status, 4-layer session refs (hook/argv/claude-pid/OSC 7577), prompts, steer, paste, keys, capture, and lifecycle", async () => {
@@ -303,11 +315,11 @@ describe("RexClient (mocked execRex runner)", () => {
       env: {},
       execRex: async (args, opts) => {
         recordedCalls.push({ args: [...args], stdin: opts?.stdin, env: opts?.env });
-        if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
         expect(args[0]).toBe("--autostart=false");
         expect(opts?.env?.REX_AUTOSTART).toBe("0");
         const rest = args.slice(1);
         const cmd = rest[0];
+        if (cmd === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 31 }), stderr: "" };
         if (cmd === "server" && rest[1] === "status") {
           return { stdout: JSON.stringify({ rex_version: "1.0.1", session_count: 1 }), stderr: "" };
         }
@@ -537,9 +549,9 @@ describe("RexClient (mocked execRex runner)", () => {
       readProcArgv: async () => null,
       execRex: async (args, opts) => {
         sent.push({ args: [...args], stdin: opts?.stdin });
-        if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
-        const rest = args.slice(1);
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
         const cmd = rest[0];
+        if (cmd === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
         if (cmd === "ls") {
           return { stdout: JSON.stringify({ sessions: created ? [{ session_id: "session:s-9", label: "repo" }] : [] }), stderr: "" };
         }
@@ -787,8 +799,8 @@ describe("RexClient (mocked execRex runner)", () => {
       },
       execRex: async (args) => {
         seenCalls.push([...args]);
-        if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
         let idx = args[0] === "--autostart=false" ? 1 : 0;
+        if (args[idx] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
         let host: string | null = null;
         if (args[idx] === "-S") {
           host = args[idx + 1] ?? null;
@@ -1882,8 +1894,8 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
-        if (args[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
-        const rest = args.slice(1);
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
         if (rest[0] === "ls") {
           return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
         }
@@ -1993,6 +2005,435 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       expect(piStale?.agent_session).toBeNull();
     } finally {
       client.dispose();
+    }
+  });
+
+  it("parses foreground.script for interpreter-based agent detection without full argv and normalizes TTY strings", () => {
+    const claudeProc = parseProcessPayload(
+      "rex:block:b-claude",
+      {
+        child: { pid: 5000, name: "zsh", path: "/bin/zsh" },
+        foreground: {
+          pid: 5001,
+          name: "node",
+          path: "/opt/homebrew/bin/node",
+          argv0: "node",
+          script: "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+          cwd: "/Users/alice/repo",
+        },
+      },
+      null,
+    );
+    expect(claudeProc.foreground_processes[0]).toMatchObject({
+      pid: 5001,
+      name: "node",
+      argv0: "node",
+      argv: ["node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
+      cmdline: "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+    });
+    expect(claudeProc.tty).toBeNull();
+    expect(isClaudeProcess(claudeProc)).toBe(true);
+
+    const codexProc = parseProcessPayload(
+      "rex:block:b-codex",
+      {
+        tty: "s003",
+        foreground: {
+          pid: 5002,
+          name: "node",
+          argv0: "node",
+          script: "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+        },
+      },
+      "/repo",
+    );
+    expect(codexProc.tty).toBe("/dev/ttys003");
+    expect(isCodexProcess(codexProc)).toBe(true);
+
+    const piProc = parseProcessPayload(
+      "rex:block:b-pi",
+      {
+        tty: "pts/4",
+        foreground: {
+          pid: 5003,
+          name: "node",
+          argv0: "node",
+          script: "/usr/local/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
+        },
+      },
+      "/repo",
+    );
+    expect(piProc.tty).toBe("/dev/pts/4");
+    expect(isPiProcess(piProc)).toBe(true);
+
+    const pyProc = parseProcessPayload(
+      "rex:block:b-py",
+      {
+        tty: "??",
+        foreground: { pid: 5004, name: "python3", argv0: "python3", script: "/work/run.py" },
+      },
+      "/work",
+    );
+    expect(pyProc.tty).toBeNull();
+    expect(pyProc.foreground_processes[0]?.argv).toEqual(["python3", "/work/run.py"]);
+
+    // Explicit multi-arg argv is preserved verbatim without duplicating `script`; blank script is ignored.
+    const explicitProc = parseProcessPayload(
+      "rex:block:b-explicit",
+      {
+        foreground: {
+          pid: 5005,
+          name: "node",
+          argv: ["node", "/opt/cli.js", "--resume", "abc"],
+          script: "/opt/cli.js",
+        },
+      },
+      null,
+    );
+    expect(explicitProc.foreground_processes[0]?.argv).toEqual(["node", "/opt/cli.js", "--resume", "abc"]);
+
+    const blankScriptProc = parseProcessPayload(
+      "rex:block:b-blank",
+      { foreground: { pid: 5006, name: "node", argv0: "node", script: "   " } },
+      null,
+    );
+    expect(blankScriptProc.foreground_processes[0]?.argv).toEqual(["node"]);
+  });
+
+  it("enriches local Rex blocks with macOS ps argv + TTY (preserving foreground.script on short argv, upgrading on fuller argv, skipping remote)", async () => {
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    const claudeResumeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const psCache = new PsTableCache({
+      now: () => 10_000,
+      execFile: async () => ({
+        stdout: [
+          ` 6000  6000  6001 Ss   ttys007  ${lstart} zsh              -zsh`,
+          ` 6001  6001  6001 S+   ttys007  ${lstart} node             node /opt/lib/@anthropic-ai/claude-code/cli.js --resume ${claudeResumeId}`,
+          ` 6010  6010  6011 Ss   ttys008  ${lstart} zsh              -zsh`,
+          ` 6011  6011  6011 S+   ttys008  ${lstart} node             node`,
+        ].join("\n"),
+      }),
+    });
+
+    const argvCalls: number[] = [];
+    const ttyCalls: number[] = [];
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "enrich-hooks"),
+      env: {},
+      includeRemoteHosts: true,
+      localCacheTtlMs: 2000,
+      remoteCacheTtlMs: 2000,
+      readProcArgv: async (pid) => {
+        argvCalls.push(pid);
+        return defaultReadProcArgv(pid, { platform: "darwin", psTableCache: psCache });
+      },
+      readProcTty: async (pid) => {
+        ttyCalls.push(pid);
+        return defaultReadProcTty(pid, { platform: "darwin", psTableCache: psCache });
+      },
+      execRex: async (args) => {
+        let idx = args[0] === "--autostart=false" ? 1 : 0;
+        let host: string | null = null;
+        if (args[idx] === "-S") {
+          host = args[idx + 1] ?? null;
+          idx += 2;
+        }
+        const rest = args.slice(idx);
+        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+        if (!host && rest[0] === "hosts" && rest[1] === "list") {
+          return { stdout: JSON.stringify({ hosts: [{ host: { label: "devbox" } }] }), stderr: "" };
+        }
+        if (rest[0] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              sessions: [{ session_id: host ? "session:sr-1" : "session:s-1", label: host ?? "local" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [{ window_id: host ? "window:wr-1" : "window:w-1", label: "Main", active: true }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: host
+                ? [{ block_id: "block:br-1", window_id: "window:wr-1", creator_name: "com.superlogical.terminal", label: "remote" }]
+                : [
+                    { block_id: "block:b-rich", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "rich" },
+                    { block_id: "block:b-short", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "short" },
+                  ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const bid = rest[rest.indexOf("-b") + 1];
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: bid }), stderr: "" };
+          if (method === "program_status" || method === "program_resume_records") {
+            return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          }
+          if (method === "process") {
+            if (host === "devbox") {
+              // Remote block with colliding local PID 6001: MUST NOT touch local ps/proc, yet detects Claude via foreground.script!
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 6000, name: "zsh" },
+                  foreground: {
+                    pid: 6001,
+                    name: "node",
+                    argv0: "node",
+                    script: "/opt/lib/@anthropic-ai/claude-code/cli.js",
+                    cwd: "/repo",
+                  },
+                }),
+                stderr: "",
+              };
+            }
+            if (bid === "block:b-rich") {
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 6000, name: "zsh" },
+                  foreground: {
+                    pid: 6001,
+                    name: "node",
+                    argv0: "node",
+                    script: "/opt/lib/@anthropic-ai/claude-code/cli.js",
+                    cwd: "/repo",
+                  },
+                }),
+                stderr: "",
+              };
+            }
+            // Short OS argv (`["node"]`) must NOT downgrade `foreground.script`
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 6010, name: "zsh" },
+                foreground: {
+                  pid: 6011,
+                  name: "node",
+                  argv0: "node",
+                  script: "/opt/lib/@openai/codex/bin/codex.js",
+                  cwd: "/repo",
+                },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    try {
+      const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+      // 1. Local block upgraded from foreground.script to full ps argv -> detected as claude AND resolved --resume ref!
+      const localRich = agents.agents.find((a) => a.pane_id === "rex:block:b-rich");
+      expect(localRich?.agent).toBe("claude");
+      expect(localRich?.agent_session).toEqual({
+        source: "rex:claude",
+        agent: "claude",
+        kind: "id",
+        value: claudeResumeId,
+      });
+
+      // 2. Local block where ps only returned ["node"] kept foreground.script -> still detected as codex!
+      const localShort = agents.agents.find((a) => a.pane_id === "rex:block:b-short");
+      expect(localShort?.agent).toBe("codex");
+
+      // 3. Remote block skipped local enrichment completely, yet still detected claude via foreground.script!
+      const remoteClaude = agents.agents.find((a) => a.pane_id === "rex:devbox/block:br-1");
+      expect(remoteClaude?.agent).toBe("claude");
+      expect(remoteClaude?.agent_session).toBeNull();
+
+      // 4. Local pane_process_info carries enriched macOS canonical TTYs; remote stays tty: null.
+      const richProc = await client.paneProcessInfo("rex:block:b-rich", {}, true);
+      expect(richProc.process_info.tty).toBe("/dev/ttys007");
+      const shortProc = await client.paneProcessInfo("rex:block:b-short", {}, true);
+      expect(shortProc.process_info.tty).toBe("/dev/ttys008");
+      expect(shortProc.process_info.foreground_processes[0]?.argv).toEqual([
+        "node",
+        "/opt/lib/@openai/codex/bin/codex.js",
+      ]);
+
+      const remoteProc = await client.paneProcessInfo("rex:devbox/block:br-1", {}, true);
+      expect(remoteProc.process_info.tty).toBeNull();
+      // Local enrichment only ever ran for the two local PIDs (6001 and 6011), never for the remote block.
+      expect(argvCalls.sort()).toEqual([6001, 6011]);
+      expect(ttyCalls.sort()).toEqual([6001, 6011]);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("falls back to shell_pid when foreground pid has no resolvable TTY on local Rex panes", async () => {
+    const ttyLookups: number[] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "tty-fallback-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      readProcTty: async (pid) => {
+        ttyLookups.push(pid);
+        return pid === 8000 ? "/dev/pts/5" : null;
+      },
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "shell" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 8000, name: "zsh" },
+                foreground: { pid: 8001, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    try {
+      const info = await client.paneProcessInfo("rex:block:b-1");
+      expect(info.process_info.tty).toBe("/dev/pts/5");
+      expect(ttyLookups).toEqual([8001, 8000]);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("deduplicates a Rex pane against tmux in CompositeBackend on macOS once TTY is enriched via PsTableCache", async () => {
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    const psCache = new PsTableCache({
+      now: () => 20_000,
+      execFile: async () => ({
+        stdout: [
+          ` 7000  7000  7001 Ss   ttys012  ${lstart} zsh              -zsh`,
+          ` 7001  7001  7001 S+   s012     ${lstart} node             node /opt/lib/@anthropic-ai/claude-code/cli.js`,
+        ].join("\n"),
+      }),
+    });
+
+    const rexClient = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "dedup-rex-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      localCacheTtlMs: 2000,
+      readProcArgv: (pid) => defaultReadProcArgv(pid, { platform: "darwin", psTableCache: psCache }),
+      readProcTty: (pid) => defaultReadProcTty(pid, { platform: "darwin", psTableCache: psCache }),
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "claude" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_status" || method === "program_resume_records") {
+            return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          }
+          if (method === "process") {
+            // Real Rex omits `tty` and full `argv`!
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 7000, name: "zsh" },
+                foreground: {
+                  pid: 7001,
+                  name: "node",
+                  argv0: "node",
+                  script: "/opt/lib/@anthropic-ai/claude-code/cli.js",
+                  cwd: "/repo",
+                },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const SEP = TMUX_FIELD_SEP;
+    const tmuxClient = createTmuxClient({
+      hookStore: { stateDir: join(dir, "dedup-tmux-hooks"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-sessions") return { stdout: `$0${SEP}dev${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-windows") return { stdout: `@0${SEP}$0${SEP}0${SEP}main${SEP}1${SEP}1\n`, stderr: "" };
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%1`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `7000`, `/dev/ttys012`, `node`, `claude`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: "Ready\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 7000,
+        foreground_process_group_id: 7001,
+        tty: seed.paneTty, // `/dev/ttys012` as emitted by macOS tmux
+        foreground_processes: [
+          {
+            pid: 7001,
+            name: "node",
+            argv0: "node",
+            argv: ["node", "/opt/lib/@anthropic-ai/claude-code/cli.js"],
+            cmdline: "node /opt/lib/@anthropic-ai/claude-code/cli.js",
+            cwd: "/repo",
+          },
+        ],
+      }),
+    });
+
+    // Also confirm herdr-core's defaultResolveTty produces the exact same canonical TTY on macOS.
+    expect(await defaultResolveTty(7000, { platform: "darwin", psTableCache: psCache })).toBe("/dev/ttys012");
+
+    const composite = createCompositeBackend({ mode: "auto", rex: rexClient, tmux: tmuxClient });
+    try {
+      const panes = PaneListResultSchema.parse(await composite.request("pane.list"));
+      expect(panes.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-1"]);
+
+      const agents = AgentListResultSchema.parse(await composite.request("agent.list"));
+      expect(agents.agents.map((a) => a.pane_id)).toEqual(["rex:block:b-1"]);
+    } finally {
+      rexClient.dispose();
     }
   });
 });
