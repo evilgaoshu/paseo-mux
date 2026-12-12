@@ -91,13 +91,14 @@ export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
           </View>
         </SheetSection>
         <SheetSection label="Order" styles={styles}>
-          <View style={styles.wrap} accessibilityRole="radiogroup" accessibilityLabel="Order">
+          <View style={styles.wrap} accessibilityRole="tablist" accessibilityLabel="Order">
             {directionChoices.map((choice) => (
               <Chip
                 key={choice.dir}
                 label={choice.label}
                 selected={sort.dir === choice.dir}
                 onPress={() => selectDirection(choice.dir)}
+                accessibilityRole="tab"
                 styles={styles}
                 theme={theme}
               />

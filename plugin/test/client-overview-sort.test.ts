@@ -455,13 +455,17 @@ describe("SortSheet Paseo-native picker", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("renders contextual Order chips and updates sort direction directly", async () => {
+  it("renders contextual Order chips inside an aligned tablist/tab role and updates sort direction directly", async () => {
     const checkDimension = async (by: OverviewGroupBy, expectedLabels: [string, string], clickIndex: number, expectedDir: "asc" | "desc") => {
       const { tree, onChange, onClose } = await renderSortSheet({ by, dir: defaultSortDirection(by) });
       const orderGroup = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Order")[0];
       expect(orderGroup).toBeDefined();
+      expect(orderGroup!.props?.accessibilityRole).toBe("tablist");
       const chips = collectElements(orderGroup, (el) => typeof el.type === "function" && (el.type as { name?: string }).name === "Chip");
       expect(chips.map((c) => c.props?.label)).toEqual(expectedLabels);
+      for (const chip of chips) {
+        expect(chip.props?.accessibilityRole).toBe("tab");
+      }
       (chips[clickIndex]!.props!.onPress as () => void)();
       expect(onChange).toHaveBeenCalledWith({ by, dir: expectedDir });
       expect(onClose).toHaveBeenCalledTimes(1);

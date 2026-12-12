@@ -1380,6 +1380,29 @@ describe("MuxOverviewScreen virtualized list", () => {
     )[0];
     expect(hostTrigger!.props?.accessibilityLabel).toBe("Sort and group: Host, Local first (A → Z)");
 
+    // When all panes close leaving only empty workspace(s) while a non-project sort is active,
+    // the screen falls back to default project grouping so empty workspaces stay reachable instead of showing an empty dead-end.
+    const emptyWorkspaceData = {
+      ...data,
+      workspaces: [
+        {
+          workspaceId: "hc:ws:empty",
+          number: 1,
+          label: "empty-project",
+          focused: true,
+          cwd: "/Users/yue/Repo/empty-project",
+          status: "idle",
+          backend: "herdr-core" as const,
+          tabs: [],
+        },
+      ],
+    };
+    const emptyAfterHostTree = await renderOverview(emptyWorkspaceData);
+    expect(collectElements(emptyAfterHostTree, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { title?: string }).title)).toEqual([
+      "empty-project",
+    ]);
+    expect(overviewList(emptyAfterHostTree).props?.ListEmptyComponent).toBeNull();
+
     // Fresh mount (resetHooks) has no persistence and always starts at Project ascending.
     resetHooks();
     const freshTree = await renderOverview(data);

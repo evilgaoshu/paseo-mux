@@ -116,16 +116,18 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   );
   const perHostCounts = chips.hosts;
   const perBackendCounts = chips.backends;
+  // When all panes close and only empty workspaces remain, the sort bar is hidden; fall back to `project` so empty workspaces stay reachable.
+  const activeSort: OverviewSort = items.length > 0 ? sort : DEFAULT_OVERVIEW_SORT;
   const referenceNowMs = useMemo(
     () => parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined),
     [data?.serverNow, query.dataUpdatedAt],
   );
   const sections = useMemo(
-    () => groupedSectionsOf(index, filter, search, activeHost, activeBackend, sort, { referenceNowMs }),
-    [index, filter, search, activeHost, activeBackend, sort, referenceNowMs],
+    () => groupedSectionsOf(index, filter, search, activeHost, activeBackend, activeSort, { referenceNowMs }),
+    [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs],
   );
-  const activeSortOption = overviewGroupOption(sort.by);
-  const activeSortDirectionLabel = sort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
+  const activeSortOption = overviewGroupOption(activeSort.by);
+  const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({
