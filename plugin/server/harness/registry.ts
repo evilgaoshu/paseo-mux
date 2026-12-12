@@ -58,15 +58,18 @@ export function buildAgentCliBaselines(adapters: readonly HarnessAdapter[] = har
 export const defaultAgentCliBaselines: Readonly<Record<string, string>> = buildAgentCliBaselines(harnesses);
 
 /**
- * Build a neutral `AgentProbeTable` from registered dedicated `HarnessAdapter`s
- * (skipping `"any"` fallback adapters such as `genericAdapter`).
+ * Build a neutral `AgentProbeTable` from registered `HarnessAdapter`s.
+ * Dedicated adapters (`nativeKinds: string[]`) take precedence; fallback adapters (`nativeKinds: "any"`)
+ * may contribute explicit allowlisted probes via `processProbes`.
  */
 export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): AgentProbeTable {
-  const entries: AgentProcessProbe[] = [];
+  const dedicated: AgentProcessProbe[] = [];
+  const claimedKinds = new Set<string>();
   for (const adapter of adapters) {
     if (!Array.isArray(adapter.nativeKinds) || adapter.nativeKinds.length === 0) continue;
     const kind = adapter.nativeKinds[0]!;
-    entries.push({
+    for (const nativeKind of adapter.nativeKinds) claimedKinds.add(nativeKind);
+    dedicated.push({
       kind,
       appHints: [...adapter.nativeKinds, ...(adapter.appHints ?? [])],
       isProcess: (proc) => adapter.isOccupant(proc),
@@ -74,7 +77,16 @@ export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): Agent
       ...(adapter.pidSessionStrategy ? { pidStrategy: adapter.pidSessionStrategy } : {}),
     });
   }
-  return createAgentProbeTable(entries);
+  const extra: AgentProcessProbe[] = [];
+  for (const adapter of adapters) {
+    if (!adapter.processProbes?.length) continue;
+    for (const probe of adapter.processProbes) {
+      if (claimedKinds.has(probe.kind)) continue;
+      claimedKinds.add(probe.kind);
+      extra.push(probe);
+    }
+  }
+  return createAgentProbeTable([...dedicated, ...extra]);
 }
 
 /** Default probe table derived from the built-in harness registry and registered for backend drivers. */

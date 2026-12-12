@@ -47,7 +47,7 @@
 ### 2. 主流 CLI Agent 全覆盖
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / 其他`**
 
-为 Claude Code、Codex、Antigravity、Pi 提供原生适配器（完整 JSONL 时间线、工具调用、上下文/配额遥测、`[Allow]`/`[Deny]` 审批卡、Pi 实时模型与思考控制），并通过 **Generic (Mux)** 兼容 OpenCode、OMP 及其他任意终端 Agent。
+为 Claude Code、Codex、Antigravity、Pi 提供原生适配器（完整 JSONL 时间线、工具调用、上下文/配额遥测、`[Allow]`/`[Deny]` 审批卡、Pi 实时模型与思考控制），并通过 **Generic (Mux)** 发现白名单内的通用终端 Agent（`omp`、`opencode`、`gemini`、`aider`），提供仅附着的屏幕采样会话。
 
 </td>
 <td width="33%" valign="top">
@@ -112,7 +112,7 @@
 | **Codex (Mux)** | 本地 rollout JSONL | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 上下文与配额遥测、`/` 命令、`[Allow]`/`[Deny]` 审批卡片 |
 | **Antigravity (Mux)** | 本地 `agy` 会话记录 | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 手动刷新配额、`/` 命令、`[Allow]`/`[Deny]` 审批卡片 |
 | **Pi (Mux)** | Pi 会话文件 | Pi Input Companion UDS；未安装时回退到后端输入（尽力而为的可见屏幕草稿检测 + `Esc` 停止） | 安装 Companion 后支持实时模型/思考深度控制与原生中止 |
-| **Generic (Mux)** | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 兼容其他终端类 Agent |
+| **Generic (Mux)** | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 仅附着发现白名单通用 CLI（`omp`、`opencode`、`gemini`、`aider`）；不支持启动、重启或审批卡片 |
 
 **支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，支持 Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（仅连接模式 CLI + NDJSON 事件流，支持本地与远程主机，仅支持 Chat，无 CLI 终端 attach） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，支持 Chat + 实时 Terminal）。
 
