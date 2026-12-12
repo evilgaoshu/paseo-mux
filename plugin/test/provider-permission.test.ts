@@ -10,7 +10,9 @@ import {
 import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { formatApprovalOptions, MAX_SETTLED_CARDS, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
-import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
+import { createTuiApprovalSupport, UNRECOGNIZED_BLIND_CARD_POLLS } from "../server/harness/tui-approvals.js";
+import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
+import { loadStaticTuiFixture } from "./support/tui-replay.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import type { PermissionResponder } from "../server/host.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -1055,4 +1057,404 @@ it("keeps concurrent withdrawAll() cards until answerPaseo finishes so zero dupl
   for (let i = 0; i < count; i++) {
     expect(resolvedIds(rig.events).filter((id) => id === `burst-${i}`)).toHaveLength(1);
   }
+});
+
+// ---- Blind-card deferral and safe upgrade through ApprovalController (#271 P0-1) ----
+
+const TUI_BLIND_UPGRADE_ADAPTERS: ReadonlyArray<{
+  harness: ApprovalHarnessId;
+  label: string;
+  command: string;
+  realScreen: string;
+}> = [
+  {
+    harness: "claude",
+    label: "Claude Code",
+    command: "rm -rf build/",
+    realScreen: loadStaticTuiFixture("claude", "approval-bash").screen.replaceAll("touch PASEO_TUI_FIXTURE.txt", "rm -rf build/"),
+  },
+  {
+    harness: "codex",
+    label: "Codex",
+    command: "rm -rf build/",
+    realScreen: loadStaticTuiFixture("codex", "approval-command").screen.replaceAll("touch PASEO_TUI_FIXTURE.txt", "rm -rf build/"),
+  },
+  {
+    harness: "agy",
+    label: "Antigravity",
+    command: "rm -rf build/",
+    realScreen: [
+      "Command",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Requesting permission for:",
+      "  rm -rf build/",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. No, cancel",
+      "esc to cancel",
+    ].join("\n"),
+  },
+];
+
+interface TuiControllerRig {
+  session: MuxHarnessSession;
+  agent: AgentInfo;
+  events: ProviderEvent[];
+  sentKeys: string[][];
+  sleeps: number[];
+  responded: Array<{ requestId: string; response: ProviderPermissionResponse }>;
+  setScreen(next: string): void;
+  setReadError(error: Error | null): void;
+  setAgentGetHook(hook: (() => Promise<void>) | null): void;
+  setPaneReadAfterHook(hook: (() => void) | null): void;
+  release(count?: number): Promise<void>;
+}
+
+async function setupTuiController(options: {
+  harness: ApprovalHarnessId;
+  label: string;
+  initialStatus?: AgentInfo["agent_status"];
+  initialScreen?: string;
+  initialReadError?: Error | null;
+  open?: boolean;
+}): Promise<TuiControllerRig> {
+  let screen = options.initialScreen ?? "⠋ Loading…";
+  let readError: Error | null = options.initialReadError ?? null;
+  let agentGetHook: (() => Promise<void>) | null = null;
+  let paneReadAfterHook: (() => void) | null = null;
+  const agent = makeAgent(options.initialStatus ?? "idle");
+  const store = new FakeTranscript();
+  store.set([{ id: "u1", kind: "user", text: "build project" }]);
+  const adapter = {
+    ...makeFakeAdapter(store),
+    label: options.label,
+    ...createTuiApprovalSupport({ label: options.label, harness: options.harness, sleep: async () => {} }),
+  };
+  const events: ProviderEvent[] = [];
+  const sentKeys: string[][] = [];
+  const sleeps: number[] = [];
+  const waiting: Array<() => void> = [];
+  const responded: TuiControllerRig["responded"] = [];
+  const binding = bindingOf(agent, adapter);
+  const session: MuxHarnessSession = new MuxHarnessSession(`tui-ctrl-${options.harness}`, binding, {
+    adapter,
+    listAgents: async () => [agent],
+    request: mockBackendRequest(async (method, params = {}) => {
+      if (method === "pane.read") {
+        if (readError) throw readError;
+        const reply = { type: "pane_read", read: { pane_id: agent.pane_id, text: screen } };
+        paneReadAfterHook?.();
+        return reply;
+      }
+      if (method === "agent.get") {
+        if (agentGetHook) await agentGetHook();
+        return { type: "agent_info", agent };
+      }
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: agent.pane_id,
+            foreground_process_group_id: 100,
+            tty: "/dev/pts/tui",
+            foreground_processes: [{ pid: 100, name: options.harness }],
+          },
+        };
+      }
+      if (method === "pane.guarded_send_keys") {
+        const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+        if (params.expected_screen_hash !== hashGuardedScreen(screen, hashMode)) {
+          return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+        }
+        sentKeys.push(params.keys as string[]);
+        return { type: "ok", mode: "best-effort" };
+      }
+      return { type: "agent_prompted", agent };
+    }),
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: (event) => { events.push(ProviderEventSchema.parse(event)); },
+    getPaseo: () => ({
+      agents: {
+        ref: () => ({
+          respondToPermission: async ({ requestId, response }: { requestId: string; response: ProviderPermissionResponse }) => {
+            responded.push({ requestId, response });
+            await session.approvals.respond(requestId, response);
+          },
+        }),
+      },
+    } satisfies PermissionResponder),
+    approvalSleep: (ms, signal) => new Promise<void>((resolve) => {
+      sleeps.push(ms);
+      const done = () => resolve();
+      waiting.push(done);
+      signal.addEventListener("abort", done, { once: true });
+    }),
+  });
+  sessions.push(session);
+  if (options.open !== false) await session.open(config, "skip");
+  return {
+    session,
+    agent,
+    events,
+    sentKeys,
+    sleeps,
+    responded,
+    setScreen: (next) => { screen = next; },
+    setReadError: (error) => { readError = error; },
+    setAgentGetHook: (hook) => { agentGetHook = hook; },
+    setPaneReadAfterHook: (hook) => { paneReadAfterHook = hook; },
+    release: async (count = 1) => {
+      for (let i = 0; i < count; i++) {
+        await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+        waiting.shift()?.();
+      }
+    },
+  };
+}
+
+it("defers transient loading frames through ApprovalController so zero blind cards or bogus withdrawn rows are emitted (#271)", async () => {
+  const tc = TUI_BLIND_UPGRADE_ADAPTERS[0]!;
+  const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "⠋ Loading dialog…" });
+
+  rig.agent.agent_status = "blocked";
+  await rig.session.live.reconcile();
+  // Poll 1 saw a loading frame: no card emitted yet, polling loop stays alive on `wasBlocked`.
+  await vi.waitFor(() => expect(rig.sleeps).toEqual([250]));
+  expect(permissions(rig.events)).toEqual([]);
+
+  // Real dialog renders before the 250ms burst poll.
+  rig.setScreen(tc.realScreen);
+  await rig.release(1);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+
+  const card = permissions(rig.events)[0]!;
+  expect(card.title).not.toBe(`${tc.label} needs approval`);
+  expect(card.detail).toEqual({ type: "shell", command: tc.command });
+  expect(card.description).toContain(tc.command);
+  expect(rows(rig.events)).toEqual([]);
+
+  await rig.session.approvals.respond(card.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rig.sentKeys).toEqual([["enter"]]);
+  expect(rows(rig.events).map((row) => [row.data.outcome, row.data.source])).toEqual([["approved", "paseo"]]);
+});
+
+it("keeps polling after initialPoll() defers a loading frame on an already-blocked session, while still emitting recognised cards before session.ready (#271)", async () => {
+  const tc = TUI_BLIND_UPGRADE_ADAPTERS[2]!;
+
+  // 1. Already blocked on a recognised dialog at open -> emitted BEFORE session.ready.
+  const readyRig = await setupTuiController({
+    harness: tc.harness,
+    label: tc.label,
+    initialStatus: "blocked",
+    initialScreen: tc.realScreen,
+    open: false,
+  });
+  await readyRig.session.open(config, "skip");
+  const permIdx = readyRig.events.findIndex((e) => e.type === "session.permission");
+  const readyIdx = readyRig.events.findIndex((e) => e.type === "session.ready");
+  expect(permIdx).toBeGreaterThan(-1);
+  expect(permIdx).toBeLessThan(readyIdx);
+
+  // 2. Already blocked on a loading frame at open -> initialPoll defers, loop stays alive via wasBlocked, next poll emits real card.
+  const deferredRig = await setupTuiController({
+    harness: tc.harness,
+    label: tc.label,
+    initialStatus: "blocked",
+    initialScreen: "Accessing workspace:\n/tmp/pmx-workspace",
+    open: false,
+  });
+  await deferredRig.session.open(config, "skip");
+  expect(permissions(deferredRig.events)).toEqual([]);
+  await vi.waitFor(() => expect(deferredRig.sleeps).toEqual([250]));
+
+  deferredRig.setScreen(tc.realScreen);
+  await deferredRig.release(1);
+  await vi.waitFor(() => expect(permissions(deferredRig.events)).toHaveLength(1));
+  expect(permissions(deferredRig.events)[0]!.detail).toEqual({ type: "shell", command: tc.command });
+  expect(rows(deferredRig.events)).toEqual([]);
+});
+
+it.each(TUI_BLIND_UPGRADE_ADAPTERS)(
+  "$harness: ApprovalController withdraws an emitted blind card with a truthful note and emits a new card id on real dialog upgrade (#271)",
+  async ({ harness: harnessId, label, command, realScreen }) => {
+    for (const startMode of ["loading", "read_error"] as const) {
+      const rig = await setupTuiController({
+        harness: harnessId,
+        label,
+        initialScreen: "⠋ Still rendering…",
+        initialReadError: startMode === "read_error" ? new Error("pane.read failed") : null,
+      });
+
+      rig.agent.agent_status = "blocked";
+      await rig.session.live.reconcile();
+
+      // Deferral polls produce no blind card yet.
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        await vi.waitFor(() => expect(rig.sleeps.length).toBeGreaterThanOrEqual(i));
+        expect(permissions(rig.events)).toEqual([]);
+        await rig.release(1);
+      }
+      // After UNRECOGNIZED_BLIND_CARD_POLLS consecutive unrecognised polls, blind card appears.
+      await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+      const blindCard = permissions(rig.events)[0]!;
+      expect(blindCard.title).toBe(`${label} needs approval`);
+      expect(blindCard.description ?? "").not.toContain(command);
+
+      // Real dialog arrives on the next poll -> new session.permission event with new id + truthful withdrawal of blind card.
+      rig.setReadError(null);
+      rig.setScreen(realScreen);
+      await rig.release(1);
+      await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+      await vi.waitFor(() => expect(resolvedIds(rig.events)).toContain(blindCard.id));
+
+      const realCard = permissions(rig.events)[1]!;
+      expect(realCard.id).not.toBe(blindCard.id);
+      expect(realCard.detail).toEqual({ type: "shell", command });
+      expect(realCard.description).toContain(command);
+
+      // Blind card withdrawal row MUST tell the truth — never "Decided in the terminal; details were not retained".
+      const withdrawnRow = rows(rig.events).find((row) => row.id === blindCard.id);
+      expect(withdrawnRow).toBeDefined();
+      expect(withdrawnRow!.data.outcome).toBe("withdrawn");
+      expect(describeDecision(withdrawnRow!.data)).toBe("Replaced by a card with full dialog details");
+      expect(describeDecision(withdrawnRow!.data)).not.toContain("Decided in the terminal");
+
+      // Late Allow click on old blind card id sends ZERO keys.
+      await rig.session.approvals.respond(blindCard.id, { behavior: "allow", selectedActionId: "allow" });
+      expect(rig.sentKeys).toEqual([]);
+
+      // Allow on the new full card sends ["enter"] and records approved.
+      await rig.session.approvals.respond(realCard.id, { behavior: "allow", selectedActionId: "allow" });
+      expect(rig.sentKeys).toEqual([["enter"]]);
+      const approvedRow = rows(rig.events).find((row) => row.id === realCard.id);
+      expect(approvedRow?.data.outcome).toBe("approved");
+    }
+  },
+);
+
+it("handles a concurrent Allow on a blind card racing with upgrade in ApprovalController with zero keys and no bogus agent-changed warning (#271)", async () => {
+  const tc = TUI_BLIND_UPGRADE_ADAPTERS[0]!;
+  const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "⠋ Loading…" });
+
+  rig.agent.agent_status = "blocked";
+  await rig.session.live.reconcile();
+  for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+    await vi.waitFor(() => expect(rig.sleeps.length).toBeGreaterThanOrEqual(i));
+    await rig.release(1);
+  }
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+  const blindCard = permissions(rig.events)[0]!;
+
+  // Pause the blind card's Allow inside `agent.get` while the next poll upgrades to the real dialog.
+  let enteredAgentGet!: () => void;
+  const agentGetEntered = new Promise<void>((resolve) => { enteredAgentGet = resolve; });
+  let releaseAgentGet!: () => void;
+  const agentGetGate = new Promise<void>((resolve) => { releaseAgentGet = resolve; });
+  rig.setAgentGetHook(async () => {
+    rig.setAgentGetHook(null);
+    enteredAgentGet();
+    await agentGetGate;
+  });
+
+  const racingAllow = rig.session.approvals.respond(blindCard.id, { behavior: "allow", selectedActionId: "allow" });
+  await agentGetEntered;
+
+  rig.setScreen(tc.realScreen);
+  await rig.release(1);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+  const realCard = permissions(rig.events)[1]!;
+  expect(realCard.id).not.toBe(blindCard.id);
+
+  releaseAgentGet();
+  await racingAllow;
+
+  expect(rig.sentKeys).toEqual([]);
+  expect(notices(rig.events).some((n) => n.id === "approval-agent-changed")).toBe(false);
+  const blindRow = rows(rig.events).find((row) => row.id === blindCard.id);
+  expect(blindRow?.data.outcome).toBe("withdrawn");
+  expect(describeDecision(blindRow!.data)).toBe("Replaced by a card with full dialog details");
+
+  // Upgraded card remains open and approvable.
+  await rig.session.approvals.respond(realCard.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rig.sentKeys).toEqual([["enter"]]);
+});
+
+it("classifies a blind-card Allow that returns not_pending before apply() registers the replacement card as superseded, not agent-changed (#271)", async () => {
+  const tc = TUI_BLIND_UPGRADE_ADAPTERS[0]!;
+  const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "⠋ Loading…" });
+
+  rig.agent.agent_status = "blocked";
+  await rig.session.live.reconcile();
+  for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+    await vi.waitFor(() => expect(rig.sleeps.length).toBeGreaterThanOrEqual(i));
+    await rig.release(1);
+  }
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+  const blindCard = permissions(rig.events)[0]!;
+
+  // Pause the blind card's Allow inside `agent.get`, then release it in the exact microtask
+  // where `pane.read` returns the real dialog — BEFORE `pollNow()` reaches `apply()`/`show()`.
+  let enteredAgentGet!: () => void;
+  const agentGetEntered = new Promise<void>((resolve) => { enteredAgentGet = resolve; });
+  let releaseAgentGet!: () => void;
+  const agentGetGate = new Promise<void>((resolve) => { releaseAgentGet = resolve; });
+  rig.setAgentGetHook(async () => {
+    rig.setAgentGetHook(null);
+    enteredAgentGet();
+    await agentGetGate;
+  });
+
+  const racingAllow = rig.session.approvals.respond(blindCard.id, { behavior: "allow", selectedActionId: "allow" });
+  await agentGetEntered;
+
+  rig.setScreen(tc.realScreen);
+  rig.setPaneReadAfterHook(() => {
+    rig.setPaneReadAfterHook(null);
+    // Queue `agentGetGate` resolution right after `snapshotApprovals` mutates `state.active`
+    // and BEFORE `pollNow()` finishes `apply()`.
+    queueMicrotask(() => releaseAgentGet());
+  });
+  await rig.release(1);
+  await racingAllow;
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+
+  expect(rig.sentKeys).toEqual([]);
+  expect(notices(rig.events).some((n) => n.id === "approval-agent-changed")).toBe(false);
+  const blindRow = rows(rig.events).find((row) => row.id === blindCard.id);
+  expect(blindRow?.data.outcome).toBe("withdrawn");
+  expect(describeDecision(blindRow!.data)).toBe("Replaced by a card with full dialog details");
+
+  const realCard = permissions(rig.events)[1]!;
+  await rig.session.approvals.respond(realCard.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rig.sentKeys).toEqual([["enter"]]);
+});
+
+it("surfaces a blind card after sustained unrecognised frames in ApprovalController where Allow is refused and Deny sends Esc (#271)", async () => {
+  const tc = TUI_BLIND_UPGRADE_ADAPTERS[1]!;
+  const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "Unrecognised custom prompt [y/n]" });
+
+  rig.agent.agent_status = "blocked";
+  await rig.session.live.reconcile();
+  for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+    await vi.waitFor(() => expect(rig.sleeps.length).toBeGreaterThanOrEqual(i));
+    expect(permissions(rig.events)).toEqual([]);
+    await rig.release(1);
+  }
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+  const blind1 = permissions(rig.events)[0]!;
+  expect(blind1.title).toBe(`${tc.label} needs approval`);
+
+  // Allow on blind card is refused with zero keys written.
+  await rig.session.approvals.respond(blind1.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rig.sentKeys).toEqual([]);
+  expect(notices(rig.events).some((n) => n.id === "approval-dialog-changed")).toBe(true);
+
+  // Next poll re-shows a fresh blind card; Deny sends ["esc"].
+  await rig.release(1);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+  const blind2 = permissions(rig.events)[1]!;
+  await rig.session.approvals.respond(blind2.id, { behavior: "deny", selectedActionId: "deny" });
+  expect(rig.sentKeys).toEqual([["esc"]]);
+  expect(rows(rig.events).find((row) => row.id === blind2.id)?.data.outcome).toBe("denied");
 });

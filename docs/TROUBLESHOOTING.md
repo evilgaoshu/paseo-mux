@@ -61,7 +61,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 ## Allow or Deny was refused
 
-`dialog_changed`: the terminal dialog no longer matches the card (it redrew or moved on). `unsafe_selection`: the highlighted option is not a one-time yes (for example "always allow"). Mux won't press it; answer in the terminal.
+`dialog_changed`: the terminal dialog no longer matches the card (it redrew or moved on). `unsafe_selection`: the highlighted option is not a one-time yes (for example "always allow"). Mux won't press it; answer in the terminal. A generic `<Agent> needs approval` card (shown only if a blocked screen stays unrecognised) never accepts Allow and is replaced by a fresh card (`Replaced by a card with full dialog details`) once the dialog becomes recognisable.
 
 ## Session hook missing or outdated
 
