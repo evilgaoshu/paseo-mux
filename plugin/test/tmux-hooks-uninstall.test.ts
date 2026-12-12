@@ -3,7 +3,8 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } 
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main as runInstallTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
 import { main as runInstallPiCompanion } from "../scripts/install-pi-companion.mjs";
 import { main as runUninstallHooks } from "../scripts/uninstall-hooks.mjs";
@@ -282,5 +283,230 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     // Symlinked settings.json untouched by uninstall as well
     expect((await lstat(claudeSettings)).isSymbolicLink()).toBe(true);
     expect(await readFile(managedTarget, "utf8")).toBe(managedContent);
+  });
+
+  it("install-tmux-hooks --uninstall removes only hook-written state and preserves attachments, agy-quota.json, and finished-unseen.json (including accurate --dry-run)", async () => {
+    const fakeHome = join(dir, "home-hook-only");
+    const claudeDir = join(fakeHome, ".claude");
+    const codexDir = join(fakeHome, ".codex");
+    const agyDir = join(fakeHome, ".gemini", "config");
+    const piDir = join(fakeHome, ".pi", "agent");
+    await mkdir(claudeDir, { recursive: true });
+    await mkdir(codexDir, { recursive: true });
+    await mkdir(agyDir, { recursive: true });
+    await mkdir(piDir, { recursive: true });
+
+    expect(runInstallTmuxHooks(["--optional"], {}, fakeHome)).toBe(0);
+    expect(runInstallPiCompanion(["--optional"], {}, fakeHome)).toBe(0);
+
+    const stateBase = join(fakeHome, ".local", "state", "paseo-mux");
+    const hookStateFiles: Array<[string, string]> = [
+      ["tmux-sessions", "pane-1.json"],
+      ["tmux-sessions", "pane-1.json.4242.tmp"],
+      ["tmux-sessions", ".rec-abc123.tmp"],
+      ["hc-sessions", "addr-t1.json"],
+      ["rex-sessions", "block-b1.json"],
+      ["hooks", "pane-2.json"],
+    ];
+    for (const [sub, fileName] of hookStateFiles) {
+      await mkdir(join(stateBase, sub), { recursive: true });
+      await writeFile(join(stateBase, sub, fileName), '{"hook":true}\n');
+    }
+    const claudeQuotaPath = join(stateBase, "claude-quota.json");
+    const claudeQuotaTmp = join(stateBase, ".claude-quota-xyz.tmp");
+    await writeFile(claudeQuotaPath, '{"fiveHour":{"usedPercent":10}}\n');
+    await writeFile(claudeQuotaTmp, "{}\n");
+
+    // Plugin runtime state NOT written by hooks — MUST survive `install-tmux-hooks --uninstall`
+    const attachmentPath = join(stateBase, "attachments", "12345678-1234-4234-8234-1234567890ab.png");
+    const agyQuotaPath = join(stateBase, "agy-quota.json");
+    const agyQuotaTmp = join(stateBase, "agy-quota.json.4242.0a1b2c3d.tmp");
+    const finishedUnseenPath = join(stateBase, "finished-unseen.json");
+    const finishedUnseenTmp = join(stateBase, "finished-unseen.json.4242.0a1b2c3d.tmp");
+    await mkdir(join(stateBase, "attachments"), { recursive: true });
+    await writeFile(attachmentPath, "png-bytes");
+    await writeFile(agyQuotaPath, '{"updatedAt":"2026-01-01T00:00:00Z"}\n');
+    await writeFile(agyQuotaTmp, "{}\n");
+    await writeFile(finishedUnseenPath, '{"version":1,"entries":[]}\n');
+    await writeFile(finishedUnseenTmp, "{}\n");
+
+    // 1. Dry-run hook-only uninstall touches nothing and reports ONLY hook-written artifacts
+    const hookDryLogs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      hookDryLogs.push(String(msg ?? ""));
+    });
+    try {
+      expect(runInstallTmuxHooks(["--uninstall", "--dry-run"], {}, fakeHome)).toBe(0);
+    } finally {
+      logSpy.mockRestore();
+    }
+    const hookDryOutput = hookDryLogs.join("\n");
+    expect(hookDryOutput).toContain(join(stateBase, "tmux-sessions", "pane-1.json"));
+    expect(hookDryOutput).toContain(join(stateBase, "hc-sessions", "addr-t1.json"));
+    expect(hookDryOutput).toContain(join(stateBase, "rex-sessions", "block-b1.json"));
+    expect(hookDryOutput).toContain(join(stateBase, "hooks", "pane-2.json"));
+    expect(hookDryOutput).toContain(claudeQuotaPath);
+    expect(hookDryOutput).not.toContain("attachments");
+    expect(hookDryOutput).not.toContain("agy-quota.json");
+    expect(hookDryOutput).not.toContain("finished-unseen.json");
+
+    // Nothing deleted by dry-run
+    expect(existsSync(join(stateBase, "tmux-sessions", "pane-1.json"))).toBe(true);
+    expect(existsSync(attachmentPath)).toBe(true);
+    expect(existsSync(agyQuotaPath)).toBe(true);
+    expect(existsSync(finishedUnseenPath)).toBe(true);
+
+    // 2. Real hook-only uninstall removes hooks & hook-written state, preserves runtime state & Pi companion
+    expect(runInstallTmuxHooks(["--uninstall"], {}, fakeHome)).toBe(0);
+    expect(existsSync(join(claudeDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(false);
+    expect(existsSync(join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh"))).toBe(false);
+    expect(existsSync(join(codexDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(false);
+    expect(existsSync(join(agyDir, "hooks", "paseo-mux-tmux-session.sh"))).toBe(false);
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-tmux-session.ts"))).toBe(false);
+    expect(existsSync(join(stateBase, "tmux-sessions"))).toBe(false);
+    expect(existsSync(join(stateBase, "hc-sessions"))).toBe(false);
+    expect(existsSync(join(stateBase, "rex-sessions"))).toBe(false);
+    expect(existsSync(join(stateBase, "hooks"))).toBe(false);
+    expect(existsSync(claudeQuotaPath)).toBe(false);
+    expect(existsSync(claudeQuotaTmp)).toBe(false);
+
+    // Unrelated runtime state & Pi companion MUST survive intact
+    expect(await readFile(attachmentPath, "utf8")).toBe("png-bytes");
+    expect(await readFile(agyQuotaPath, "utf8")).toBe('{"updatedAt":"2026-01-01T00:00:00Z"}\n');
+    expect(await readFile(agyQuotaTmp, "utf8")).toBe("{}\n");
+    expect(await readFile(finishedUnseenPath, "utf8")).toBe('{"version":1,"entries":[]}\n');
+    expect(await readFile(finishedUnseenTmp, "utf8")).toBe("{}\n");
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-pi-input.ts"))).toBe(true);
+
+    // 3. Full uninstall (`uninstall-hooks.mjs`) dry-run & real run still clean everything cleanly (with no duplicate logs)
+    const fullDryLogs: string[] = [];
+    const fullLogSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      fullDryLogs.push(String(msg ?? ""));
+    });
+    try {
+      expect(runUninstallHooks(["--dry-run"], {}, fakeHome)).toBe(0);
+    } finally {
+      fullLogSpy.mockRestore();
+    }
+    expect(fullDryLogs.filter((line) => line.endsWith(`: ${attachmentPath}`))).toHaveLength(1);
+    expect(fullDryLogs.filter((line) => line.endsWith(`: ${agyQuotaPath}`))).toHaveLength(1);
+    expect(fullDryLogs.filter((line) => line.endsWith(`: ${agyQuotaTmp}`))).toHaveLength(1);
+    expect(fullDryLogs.filter((line) => line.endsWith(`: ${finishedUnseenPath}`))).toHaveLength(1);
+    expect(fullDryLogs.filter((line) => line.endsWith(`: ${finishedUnseenTmp}`))).toHaveLength(1);
+
+    expect(runUninstallHooks([], {}, fakeHome)).toBe(0);
+    expect(existsSync(attachmentPath)).toBe(false);
+    expect(existsSync(agyQuotaPath)).toBe(false);
+    expect(existsSync(agyQuotaTmp)).toBe(false);
+    expect(existsSync(finishedUnseenPath)).toBe(false);
+    expect(existsSync(finishedUnseenTmp)).toBe(false);
+    expect(existsSync(join(piDir, "extensions", "paseo-mux-pi-input.ts"))).toBe(false);
+    expect(existsSync(stateBase)).toBe(false);
+  });
+
+  it("install-tmux-hooks --uninstall CLI honors PASEO_MUX_*_STATE_DIR overrides while preserving guardrails and runtime state", async () => {
+    const fakeHome = join(dir, "home-cli-overrides");
+    const xdgState = join(dir, "xdg-state");
+    const stateBase = join(xdgState, "paseo-mux");
+    const customTmux = join(dir, "custom-tmux");
+    const customHc = join(dir, "custom-hc");
+    const customRex = join(dir, "custom-rex");
+    const outsidePrecious = join(dir, "outside-precious.json");
+    const outsideDir = join(dir, "outside-dir");
+
+    await mkdir(join(fakeHome, ".claude"), { recursive: true });
+    await mkdir(join(stateBase, "attachments"), { recursive: true });
+    await mkdir(join(customTmux, "nested"), { recursive: true });
+    await mkdir(customHc, { recursive: true });
+    await mkdir(customRex, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    await writeFile(outsidePrecious, '{"precious":true}\n');
+    await writeFile(join(outsideDir, "keep.txt"), "precious-dir\n");
+
+    // Known hook records in custom override dirs + unknown files + symlinked known-name file
+    await writeFile(join(customTmux, "pane-7.json"), "{}\n");
+    await writeFile(join(customTmux, "keep.txt"), "keep-tmux\n");
+    await writeFile(join(customTmux, "nested", "data.txt"), "keep-nested\n");
+    await symlink(outsidePrecious, join(customTmux, "pane-99.json"));
+    await writeFile(join(customHc, "addr-t9.json"), "{}\n");
+    await writeFile(join(customRex, "block-b9.json"), "{}\n");
+
+    // Symlinked default hc-sessions dir + symlinked claude-quota.json
+    await symlink(outsideDir, join(stateBase, "hc-sessions"));
+    await symlink(outsidePrecious, join(stateBase, "claude-quota.json"));
+
+    // Runtime state that must survive hook-only uninstall
+    const attachmentPath = join(stateBase, "attachments", "12345678-1234-4234-8234-1234567890ab.png");
+    const agyQuotaPath = join(stateBase, "agy-quota.json");
+    const finishedUnseenPath = join(stateBase, "finished-unseen.json");
+    await writeFile(attachmentPath, "png");
+    await writeFile(agyQuotaPath, "{}\n");
+    await writeFile(finishedUnseenPath, '{"version":1,"entries":[]}\n');
+
+    // Known-named file in $HOME must survive dangerous override check
+    await writeFile(join(fakeHome, "pane-1.json"), "{}\n");
+
+    const env = {
+      PATH: process.env.PATH,
+      HOME: fakeHome,
+      XDG_STATE_HOME: xdgState,
+      PASEO_MUX_TMUX_STATE_DIR: customTmux,
+      PASEO_MUX_HC_STATE_DIR: customHc,
+      PASEO_MUX_REX_STATE_DIR: customRex,
+    };
+
+    // Execute standalone CLI script to verify direct invocation defaults to hook-only scope
+    const scriptPath = fileURLToPath(new URL("../scripts/install-tmux-hooks.mjs", import.meta.url));
+    const dryOut = execFileSync(process.execPath, [scriptPath, "--uninstall", "--dry-run"], {
+      env,
+      encoding: "utf8",
+    });
+    expect(dryOut).toContain(join(customTmux, "pane-7.json"));
+    expect(dryOut).toContain(join(customHc, "addr-t9.json"));
+    expect(dryOut).toContain(join(customRex, "block-b9.json"));
+    expect(dryOut).not.toContain("attachments");
+    expect(dryOut).not.toContain("agy-quota.json");
+    expect(dryOut).not.toContain("finished-unseen.json");
+
+    execFileSync(process.execPath, [scriptPath, "--uninstall"], {
+      env,
+      encoding: "utf8",
+    });
+
+    // Known hook records removed, empty override dirs removed
+    expect(existsSync(join(customTmux, "pane-7.json"))).toBe(false);
+    expect(existsSync(customHc)).toBe(false);
+    expect(existsSync(customRex)).toBe(false);
+
+    // Unknown files, nested dir, symlinks, outside targets preserved
+    expect(await readFile(join(customTmux, "keep.txt"), "utf8")).toBe("keep-tmux\n");
+    expect(await readFile(join(customTmux, "nested", "data.txt"), "utf8")).toBe("keep-nested\n");
+    expect((await lstat(join(customTmux, "pane-99.json"))).isSymbolicLink()).toBe(true);
+    expect((await lstat(join(stateBase, "hc-sessions"))).isSymbolicLink()).toBe(true);
+    expect((await lstat(join(stateBase, "claude-quota.json"))).isSymbolicLink()).toBe(true);
+    expect(await readFile(outsidePrecious, "utf8")).toBe('{"precious":true}\n');
+    expect(await readFile(join(outsideDir, "keep.txt"), "utf8")).toBe("precious-dir\n");
+
+    // Runtime state preserved
+    expect(await readFile(attachmentPath, "utf8")).toBe("png");
+    expect(await readFile(agyQuotaPath, "utf8")).toBe("{}\n");
+    expect(await readFile(finishedUnseenPath, "utf8")).toBe('{"version":1,"entries":[]}\n');
+
+    // Dangerous override paths ($HOME, /tmp, /) still rejected in hook-only scope
+    expect(
+      runInstallTmuxHooks(
+        ["--uninstall"],
+        {
+          HOME: fakeHome,
+          XDG_STATE_HOME: xdgState,
+          PASEO_MUX_TMUX_STATE_DIR: fakeHome,
+          PASEO_MUX_HC_STATE_DIR: "/tmp",
+          PASEO_MUX_REX_STATE_DIR: "/",
+        },
+        fakeHome,
+      ),
+    ).toBe(0);
+    expect(existsSync(join(fakeHome, "pane-1.json"))).toBe(true);
   });
 });

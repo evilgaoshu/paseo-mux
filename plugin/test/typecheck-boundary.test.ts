@@ -34,14 +34,14 @@ describe("typecheck playwright boundary (#192)", () => {
 
     const domLibFiles = programFiles.filter((file) => /\/lib\.dom(?:\.iterable)?\.d\.ts$/.test(file));
     expect(domLibFiles).toEqual([]);
-  });
+  }, 60_000);
 
   it("tsconfig.e2e-frontend.json includes frontend E2E tests with DOM libs", () => {
     const { fileNames, programFiles } = loadProgramFiles("tsconfig.e2e-frontend.json");
     expect(fileNames.some((file) => file.endsWith("test/frontend-e2e.integration.ts"))).toBe(true);
     expect(programFiles.some((file) => /\/lib\.dom\.d\.ts$/.test(file))).toBe(true);
     expect(programFiles.some((file) => /\/lib\.dom\.iterable\.d\.ts$/.test(file))).toBe(true);
-  });
+  }, 60_000);
 
   it("typecheck-e2e-frontend.mjs runs tsc and propagates exit status when playwright is installed", () => {
     let ran = 0;

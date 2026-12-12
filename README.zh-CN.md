@@ -99,8 +99,8 @@
 |---|---|
 | **完整 Agent Chat** | 一键附着到正在运行的终端 Agent（自动加载历史对话），或通过 **+ New** 启动新会话。支持完整时间线与工具调用展示、发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、终端审批 `[Allow]`/`[Deny]` 卡片、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
 | **实时 Terminal** | 随时点击 **Open terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。*（Rex 块由 GUI 托管，不支持 CLI 终端 attach。）* |
-| **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`、`tmux` 面板，按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）、**Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）和 **Backend** 快速筛选。 |
-| **桌面与手机状态同步** | 卡在确认弹窗的 Agent 会在顶部 **Needs you** 横幅高亮提示；你在后台未查看时完成的回复会打上绿色 **Finished** 未读圆点，由 Daemon 持久化并在桌面端与手机端实时同步。 |
+| **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`、`tmux` 面板，支持按 **Project**（默认）、**Host**、**Agent**、**Backend** 或 **Activity** 分组与排序，并按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）、**Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）和 **Backend** 快速筛选。 |
+| **桌面与手机状态同步** | 卡在确认弹窗的 Agent 会在顶部 **Needs you** 横幅高亮提示，并在侧边栏与工作区行显示状态角标及可选原生通知；你在后台未查看时完成的回复会打上绿色 **Finished** 未读圆点，由 Daemon 持久化并在桌面端与手机端实时同步。 |
 
 ---
 
@@ -136,7 +136,7 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 | **输入与停止** | 通过 Agent API | 经安全校验写入面板；Stop 发送 `Esc`（Pi 优先通过 Companion，否则降级后端回退 + `Esc`） |
 | **权限审批** | Paseo 内置权限提示 | 将终端原生确认弹窗转为 `[Allow]`/`[Deny]` 卡片（仅确认单次允许） |
 | **模型 / 模式 / 思考** | 在 Paseo Profile 中配置 | 在终端内设置（Pi 支持在 Paseo 内实时调整模型与思考级别） |
-| **全局总览** | Paseo Workspaces | **Mux** 总览页：跨后端、跨主机聚合全部面板，含状态筛选与搜索 |
+| **全局总览** | Paseo Workspaces | **Mux** 总览页：跨后端、跨主机聚合全部面板，含分组排序、状态筛选、搜索与快捷键 |
 
 </details>
 

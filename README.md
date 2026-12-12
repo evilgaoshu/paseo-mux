@@ -99,8 +99,8 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 |---|---|
 | **Full Agent Chats** | Attach to running agents (loading prior conversation history) or launch fresh ones via **+ New**. Stream full transcripts with tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer `[Allow]`/`[Deny]` approval cards, inspect context & quota telemetry, and switch Pi models/thinking live. |
 | **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (`Open terminal`) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. *(Rex blocks are GUI-managed and don't support CLI terminal attach.)* |
-| **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view, filter by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach), and **Backend**. |
-| **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
+| **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view; group & sort by **Project** (default), **Host**, **Agent**, **Backend**, or **Activity**; and filter by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach), and **Backend**. |
+| **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out, sidebar/workspace attention badges, and optional native notifications; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
 
 ---
 
@@ -136,7 +136,7 @@ Paseo can run Claude Code, Codex, Antigravity, Pi and others as daemon-managed s
 | **Sending & Stop** | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: via input companion, or degraded backend fallback + `Esc`) |
 | **Approvals** | Paseo permission prompts | Terminal's own dialog as an `[Allow]`/`[Deny]` card (one-time confirm only) |
 | **Model, mode, thinking** | Picked in Paseo profiles | Set in the terminal (Pi: live model and thinking controls in Paseo) |
-| **Overview** | Paseo workspaces | **Mux** screen: every pane across backends & hosts, who needs you, search and filters |
+| **Overview** | Paseo workspaces | **Mux** screen: every pane across backends & hosts, who needs you, grouping/sorting, search, filters, and shortcuts |
 
 </details>
 

@@ -59,7 +59,9 @@ export default function contribute(server: PluginServerContext) {
     finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
   );
   if (finishedUnseenFilePath) void finishedUnseen.load();
-  const pendingSteers = new PendingSteerStore();
+  const pendingSteers = new PendingSteerStore({
+    isActive: (agentId, owner) => openSessions.hasActive(agentId, owner),
+  });
   // Paseo gives every hook and RPC handler the plugin's one PaseoApi, which stays valid until the plugin stops.
   // Provider code has no other way to reach it, so capture it from whichever fires first: our own cards fire
   // permission hooks, any agent's turn or creation fires the others, and the Mux screen calls our RPCs. Only
