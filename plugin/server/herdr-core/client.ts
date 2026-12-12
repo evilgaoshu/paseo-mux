@@ -7,6 +7,7 @@ import {
   type GuardedSendKeysOptions,
   type InterruptPaneOptions,
   type PaneBackend,
+  type SendKeysOptions,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
@@ -309,7 +310,7 @@ export class HerdrCoreClient implements PaneBackend {
     return this.agents.readPane(paneId, params, options);
   }
 
-  paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.paneSendKeys(paneId, keys, options);
   }
 

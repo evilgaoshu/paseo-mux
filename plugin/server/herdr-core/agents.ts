@@ -8,7 +8,7 @@ import {
 } from "../backend/shell-quote.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { InterruptPaneOptions } from "../backend/pane-backend.js";
+import type { InterruptPaneOptions, SendKeysOptions } from "../backend/pane-backend.js";
 import {
   PaneInterruptOutcomeSchema,
   type AgentInfo,
@@ -259,9 +259,21 @@ export class HerdrCoreAgents {
     };
   }
 
-  async paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  async paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (options.checkWritable || options.expectedPid !== undefined) {
+      const liveTerm = await this.fetchLiveTerminal(addr, options);
+      if (!liveTerm) {
+        throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+      }
+      if (options.expectedPid !== undefined) {
+        const liveProc = buildProcessInfo(liveTerm, null);
+        if (liveProc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      }
+    }
     if (!keys.length) return { type: "ok" };
     await this.rpc.rpcCall(
       "terminal.keys",

@@ -425,6 +425,9 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
           },
         };
       }
+      if (method === "pane.send_keys") {
+        return { type: "ok" };
+      }
       if (method === "agent.start") {
         starts.push(params ?? {});
         phase = "restarted";
@@ -606,6 +609,9 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         if (method === "agent.prompt") {
           prompts.push(params ?? {});
           throw new Error("must not send in-process prompt");
+        }
+        if (method === "pane.send_keys") {
+          return { type: "ok" };
         }
         if (method === "agent.start") {
           starts.push(params ?? {});

@@ -1070,7 +1070,16 @@ export class PromptController {
       ) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
-      await session.deps.request("pane.send_keys", { pane_id: agent.pane_id, keys: [...keys] }, { signal: session.signal });
+      await session.deps.request(
+        "pane.send_keys",
+        {
+          pane_id: agent.pane_id,
+          keys: [...keys],
+          check_writable: true,
+          expected_pid: liveProc.foreground_process_group_id,
+        },
+        { signal: session.signal },
+      );
       if (!session.current(generation)) return;
       state.tracker.interruptRequested();
       const interruptedTurnId = state.tracker.activeTurn;

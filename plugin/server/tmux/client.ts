@@ -6,6 +6,7 @@ import {
   type BackendResults,
   type GuardedSendKeysOptions,
   type PaneBackend,
+  type SendKeysOptions,
 } from "../backend/pane-backend.js";
 import { sleep } from "../backend/async.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
@@ -407,7 +408,7 @@ export class TmuxClient implements PaneBackend {
   paneSendKeys(
     paneId: string,
     keys: readonly string[],
-    options: RequestOptions = {},
+    options: SendKeysOptions = {},
   ): Promise<{ type: "ok" }> {
     return this.paneIo.paneSendKeys(paneId, keys, options);
   }

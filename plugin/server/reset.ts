@@ -513,6 +513,25 @@ export async function resetAgentInPane(
           throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`);
         }
         if (signal.aborted) throw abortedError();
+        // Verify the pane can accept automated writes (not in copy-mode, dead, or at a hidden password prompt)
+        // and still has the expected foreground PID BEFORE sending SIGTERM so nothing is killed unnecessarily.
+        try {
+          await call("pane.send_keys", {
+            pane_id: target.paneId,
+            keys: [],
+            check_writable: true,
+            expected_pid: pid,
+          });
+        } catch (error) {
+          if (signal.aborted) throw abortedError();
+          if (!(error instanceof BackendError && error.code === "unknown_method")) {
+            throw fail(
+              "not_ready",
+              `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`,
+            );
+          }
+        }
+        if (signal.aborted) throw abortedError();
         kill(pid, "SIGTERM");
         for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
           await sleep(POLL_MS);

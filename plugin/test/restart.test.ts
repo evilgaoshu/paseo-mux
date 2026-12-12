@@ -242,11 +242,28 @@ it("allows null restarted agent_session for sessionRefTiming='lazy' adapters whi
 it("clears leftover shell line input with ctrl+e + ctrl+u (never ctrl+c) before agent.start, and skips clearing if a non-shell process is foreground (#154)", async () => {
   const shellRig = rig();
   await expect(restartAgent(shellRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
-  const clearIdx = shellRig.calls.findIndex((c) => c.method === "pane.send_keys");
+  const preKillProbeIdx = shellRig.calls.findIndex(
+    (c) => c.method === "pane.send_keys" && Array.isArray(c.params?.keys) && c.params.keys.length === 0,
+  );
+  const clearIdx = shellRig.calls.findIndex(
+    (c) => c.method === "pane.send_keys" && Array.isArray(c.params?.keys) && c.params.keys.length > 0,
+  );
   const startIdx = shellRig.calls.findIndex((c) => c.method === "agent.start");
-  expect(clearIdx).toBeGreaterThan(-1);
+  expect(preKillProbeIdx).toBeGreaterThan(-1);
+  expect(shellRig.calls[preKillProbeIdx]?.params).toEqual({
+    pane_id: "w1:p1",
+    keys: [],
+    check_writable: true,
+    expected_pid: 10,
+  });
+  expect(clearIdx).toBeGreaterThan(preKillProbeIdx);
   expect(startIdx).toBeGreaterThan(clearIdx);
-  expect(shellRig.calls[clearIdx]?.params).toEqual({ pane_id: "w1:p1", keys: ["ctrl+e", "ctrl+u"] });
+  expect(shellRig.calls[clearIdx]?.params).toEqual({
+    pane_id: "w1:p1",
+    keys: ["ctrl+e", "ctrl+u"],
+    check_writable: true,
+    expected_pid: 5,
+  });
   expect(shellRig.calls.filter((c) => c.method === "pane.send_keys").flatMap((c) => (c.params?.keys as string[]) ?? [])).not.toContain("ctrl+c");
 
   // If another non-shell process (e.g. vim) took over instead of a shell, never send ctrl+e/ctrl+u into it.
@@ -255,7 +272,11 @@ it("clears leftover shell line input with ctrl+e + ctrl+u (never ctrl+c) before 
     startErrors: Array.from({ length: 25 }, () => new BackendError("agent_pane_busy", "pane is busy")),
   });
   await expect(restartAgent(busyRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(RestartError);
-  expect(busyRig.calls.some((c) => c.method === "pane.send_keys")).toBe(false);
+  expect(
+    busyRig.calls
+      .filter((c) => c.method === "pane.send_keys")
+      .flatMap((c) => (c.params?.keys as string[]) ?? []),
+  ).toEqual([]);
 });
 
 it("freezes an active session claiming a restarted pane so an immediate rebind never races the 2s poll (#192)", () => {

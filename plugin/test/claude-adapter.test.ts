@@ -305,10 +305,12 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
       fake.pushEvent({ event: "pane.updated", data: { pane_id: "w1:p1" } });
       await waitFor(() => session.state.binding.sessionRef?.value === sessionId);
 
-      // Interrupt while working -> sends ["esc"] via pane.send_keys.
+      // Interrupt while working -> sends ["esc"] via guarded pane.send_keys.
       await session.interrupt("int-1");
       expect(fake.requestsFor("pane.send_keys")).toEqual([
-        expect.objectContaining({ params: { pane_id: "w1:p1", keys: ["esc"] } }),
+        expect.objectContaining({
+          params: { pane_id: "w1:p1", keys: ["esc"], check_writable: true, expected_pid: process.pid },
+        }),
       ]);
 
       // Write transcript lines and transition agent to idle.

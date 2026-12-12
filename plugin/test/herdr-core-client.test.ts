@@ -2263,4 +2263,56 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
       client.dispose();
     }
   });
+
+  it("guards pane.send_keys against finished terminals and expected_pid mismatch when requested (#271 P0-3)", async () => {
+    let state: "live" | "finished" = "live";
+    let fgPid = 702;
+    fake
+      .on("terminal.get", () => ({
+        address: "t1",
+        pid: 700,
+        cwd: "/repo",
+        state,
+        turn: 1,
+        labels: { "herdr.space": "repo", "herdr.tab": "1" },
+        status: { app: "claude-code", state: "working" },
+        foreground: { pid: fgPid, name: "claude", argv: ["claude"], cwd: "/repo" },
+      }))
+      .on("terminal.keys", () => ({ ok: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    try {
+      const keyCalls = () => fake.calls.filter((c) => c.method === "terminal.keys");
+
+      // Zero-key probe succeeds without sending any terminal.keys RPC.
+      await expect(
+        client.request("pane.send_keys", { pane_id: "hc:t1", keys: [], check_writable: true, expected_pid: 702 }),
+      ).resolves.toEqual({ type: "ok" });
+      expect(keyCalls()).toEqual([]);
+
+      // PID mismatch refuses with process_changed and zero writes.
+      fgPid = 799;
+      await expect(
+        client.request("pane.send_keys", { pane_id: "hc:t1", keys: ["esc"], check_writable: true, expected_pid: 702 }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      expect(keyCalls()).toEqual([]);
+
+      // Finished terminal refuses with pane_not_found and zero writes.
+      fgPid = 702;
+      state = "finished";
+      await expect(
+        client.request("pane.send_keys", { pane_id: "hc:t1", keys: ["esc"], check_writable: true, expected_pid: 702 }),
+      ).rejects.toMatchObject({ code: "pane_not_found" });
+      expect(keyCalls()).toEqual([]);
+
+      // Live terminal with matching PID sends keys once.
+      state = "live";
+      await expect(
+        client.request("pane.send_keys", { pane_id: "hc:t1", keys: ["esc"], check_writable: true, expected_pid: 702 }),
+      ).resolves.toEqual({ type: "ok" });
+      expect(keyCalls().map((c) => c.params)).toEqual([{ terminal: "t1", keys: ["esc"] }]);
+    } finally {
+      client.dispose();
+    }
+  });
 });
