@@ -1418,8 +1418,15 @@ esac
     };
     const panesBefore = await listTmuxPaneIds();
 
-    // Open Mux Overview and launch PaneSheet for `E2E Steer Claude`.
+    // Open Mux Overview, force a fresh overview read so `E2E Steer Claude` carries its bound `paseoAgentId`
+    // (rather than a stale cached snapshot from before `client.createAgent` ran in the previous test), and open PaneSheet.
     await openMuxOverview(desktopPage, "e2e-ws");
+    const refreshBeforeRestart = desktopPage
+      .locator("button[aria-label='Refresh']:visible, [role='button'][aria-label='Refresh']:visible")
+      .first();
+    if (await refreshBeforeRestart.isVisible().catch(() => false)) {
+      await refreshBeforeRestart.click();
+    }
     const moreSteerBtn = desktopPage
       .locator("button[aria-label='More for E2E Steer Claude']:visible, [role='button'][aria-label='More for E2E Steer Claude']:visible")
       .first();
@@ -1428,6 +1435,8 @@ esac
 
     const paneDialog = desktopPage.locator("[role='dialog']").first();
     await paneDialog.waitFor({ state: "visible", timeout: 10_000 });
+    // `Open chat` (vs `Attach a chat`) proves PaneSheet has hydrated the bound `paseoAgentId` before we trigger Restart.
+    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Open chat$/ }).first().waitFor({ state: "visible", timeout: 15_000 });
     const restartTrigger = paneDialog.locator("button, [role='button']").filter({ hasText: /^Restart agent$/ }).first();
     await restartTrigger.waitFor({ state: "visible", timeout: 10_000 });
     await restartTrigger.click();
@@ -1465,7 +1474,11 @@ esac
       async () => {
         const overview = await call(muxOverviewRpc, {});
         const row = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === fakeClaudePaneId);
-        return row?.paseoAgentId && row.paseoAgentId !== fakeClaudeAgentId ? row.paseoAgentId : undefined;
+        if (row?.paseoAgentId && row.paseoAgentId !== fakeClaudeAgentId) return row.paseoAgentId;
+        const alerts = await readObservedAlerts(desktopPage).catch(() => []);
+        throw new Error(
+          `oldAgentId=${fakeClaudeAgentId} row=${JSON.stringify(row ? { terminalId: row.terminalId, kind: row.kind, status: row.status, paseoAgentId: row.paseoAgentId, inputMode: row.inputMode } : null)} alerts=${JSON.stringify(alerts.slice(-5))}`,
+        );
       },
       25_000,
     );

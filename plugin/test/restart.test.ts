@@ -1,5 +1,7 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { paneClaims } from "../server/pane-claims.js";
 import { RestartError, restartAgent } from "../server/restart.js";
+import type { MuxHarnessSession } from "../server/session.js";
 import { BackendError } from "../server/backend/types.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -167,4 +169,48 @@ it("clears leftover shell line input with ctrl+e + ctrl+u (never ctrl+c) before 
   });
   await expect(restartAgent(busyRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(RestartError);
   expect(busyRig.calls.some((c) => c.method === "pane.send_keys")).toBe(false);
+});
+
+it("freezes an active session claiming a restarted pane so an immediate rebind never races the 2s poll (#192)", () => {
+  const freezeOld = vi.fn();
+  const oldState = {
+    outcome: "active" as "active" | "readonly",
+    binding: { terminalId: "tmux:%99", occupant: { pid: 1001, tty: "/dev/ttys001" } },
+  };
+  const oldSession = {
+    isAborted: false,
+    state: oldState,
+    freeze(title: string, description: string) {
+      freezeOld(title, description);
+      oldState.outcome = "readonly";
+    },
+  } as unknown as MuxHarnessSession;
+  const freshSession = {
+    isAborted: false,
+    state: {
+      outcome: "active" as const,
+      binding: { terminalId: "tmux:%99", occupant: { pid: 2002, tty: "/dev/ttys001" } },
+    },
+    freeze: vi.fn(),
+  } as unknown as MuxHarnessSession;
+
+  const releaseOld = paneClaims.claim("multi-backend", "tmux:%99", oldSession);
+  expect(releaseOld).not.toBeNull();
+  try {
+    // Before freezeRestarted, the fresh session cannot claim the pane.
+    expect(paneClaims.claim("multi-backend", "tmux:%99", freshSession)).toBeNull();
+
+    // Passing the same PID does not freeze the session.
+    paneClaims.freezeRestarted("tmux:%99", 1001);
+    expect(freezeOld).not.toHaveBeenCalled();
+
+    // Confirmed replacement PID freezes the old session immediately and unblocks claim.
+    paneClaims.freezeRestarted("tmux:%99", 2002);
+    expect(freezeOld).toHaveBeenCalledOnce();
+    const releaseFresh = paneClaims.claim("multi-backend", "tmux:%99", freshSession);
+    expect(releaseFresh).not.toBeNull();
+    releaseFresh?.();
+  } finally {
+    releaseOld?.();
+  }
 });
