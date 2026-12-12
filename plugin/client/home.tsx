@@ -14,25 +14,78 @@ import { muxChatReconnectRpc, type ReconnectSkipReason } from "../shared/rpc.js"
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
+import { isForegroundState, useAppForeground } from "./ui/base-hooks.js";
 import { monoFontFamily, SPACE } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
+
+/**
+ * Maximum character length for the compact composer model badge label (preserves thinking suffix).
+ * Paseo's `ComposerPill` caps pill width at `160px` (`~110px` text box after icon/padding/gap), which fits
+ * ~17 characters at `fontSize.sm`; capping here prevents host tail-ellipsis from clipping ` · <thinking>`.
+ */
+export const MAX_RUNTIME_MODEL_BADGE_LENGTH = 17;
+/** Minimum interval between background -> foreground catch-up detail refreshes for the same agent. */
+export const AGENT_DETAIL_FOREGROUND_COOLDOWN_MS = 5_000;
+/** Minimum interval between background -> foreground catch-up auto-reconnects for the same agent. */
+export const AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS = 20_000;
 
 export interface RuntimeModelInfo {
   readonly model?: string | null;
   readonly thinkingOptionId?: string | null;
 }
 
-export function formatRuntimeModelBadge(runtimeInfo: RuntimeModelInfo | null | undefined): string | null {
+function splitRuntimeModelParts(runtimeInfo: RuntimeModelInfo | null | undefined): {
+  readonly baseModel: string;
+  readonly suffix: string;
+} | null {
   const rawModel = runtimeInfo?.model?.trim();
   if (!rawModel || rawModel === NATIVE_DEFAULT_MODEL) return null;
   const slash = rawModel.lastIndexOf("/");
   const shortModel = slash >= 0 ? rawModel.slice(slash + 1) : rawModel;
   if (!shortModel) return null;
   const thinking = runtimeInfo?.thinkingOptionId?.trim();
-  if (!thinking || thinking === "off") return shortModel;
+  if (!thinking || thinking === "off") {
+    return { baseModel: shortModel, suffix: "" };
+  }
   // Avoid duplicating a thinking suffix already embedded in the model id (e.g. `gemini-4-neon-high`).
-  if (shortModel.toLowerCase().endsWith(`-${thinking.toLowerCase()}`)) return shortModel;
-  return `${shortModel} · ${thinking}`;
+  if (shortModel.toLowerCase().endsWith(`-${thinking.toLowerCase()}`)) {
+    const splitAt = shortModel.length - thinking.length - 1;
+    return { baseModel: shortModel.slice(0, splitAt), suffix: shortModel.slice(splitAt) };
+  }
+  return { baseModel: shortModel, suffix: ` · ${thinking}` };
+}
+
+/** Untruncated model + thinking label used for `ComposerPill.title` (`accessibilityLabel` and tooltip). */
+export function formatRuntimeModelFullLabel(runtimeInfo: RuntimeModelInfo | null | undefined): string | null {
+  const parts = splitRuntimeModelParts(runtimeInfo);
+  return parts ? `${parts.baseModel}${parts.suffix}` : null;
+}
+
+/**
+ * Compact model + thinking label for `ComposerPill`. Because `ComposerPill` takes a plain string `label`
+ * rendered with single-line tail truncation, string truncation is used for long model names so the thinking
+ * effort suffix (` · <effort>` or embedded `-<effort>`) is always preserved.
+ */
+export function formatRuntimeModelBadge(
+  runtimeInfo: RuntimeModelInfo | null | undefined,
+  maxLength: number = MAX_RUNTIME_MODEL_BADGE_LENGTH,
+): string | null {
+  const parts = splitRuntimeModelParts(runtimeInfo);
+  if (!parts) return null;
+  const full = `${parts.baseModel}${parts.suffix}`;
+  if (!Number.isFinite(maxLength) || maxLength <= 0 || full.length <= maxLength) {
+    return full;
+  }
+  const budget = maxLength - parts.suffix.length - 1; // Reserve 1 char for "…".
+  if (budget <= 0) {
+    return parts.suffix
+      ? parts.baseModel
+        ? `…${parts.suffix}`
+        : parts.suffix
+      : `${full.slice(0, Math.max(1, maxLength - 1))}…`;
+  }
+  const head = parts.baseModel.slice(0, budget).replace(/[-_.\s]+$/, "") || parts.baseModel.slice(0, budget);
+  return `${head}…${parts.suffix}`;
 }
 
 type UseToastFn = typeof PaseoUi.useToast;
@@ -110,6 +163,7 @@ interface AgentDetailEntry {
   inFlight: boolean;
   pendingRefresh: boolean;
   lastTrigger: unknown;
+  lastRefreshAt: number | null;
   lastPaseo: PluginPaseoApi | null;
   unsubscribe: (() => void) | null;
 }
@@ -180,6 +234,7 @@ function acquireAgentDetailEntry(agentId: string, paseo: PluginPaseoApi | null):
       inFlight: false,
       pendingRefresh: false,
       lastTrigger: undefined,
+      lastRefreshAt: null,
       lastPaseo: paseo,
       unsubscribe: null,
     };
@@ -223,22 +278,52 @@ function acquireAgentDetailEntry(agentId: string, paseo: PluginPaseoApi | null):
   };
 }
 
-function requestAgentDetailRefresh(agentId: string, paseo: PluginPaseoApi | null, trigger: unknown): void {
+function requestAgentDetailRefresh(
+  agentId: string,
+  paseo: PluginPaseoApi | null,
+  trigger: unknown,
+  options: { readonly force?: boolean; readonly minIntervalMs?: number } = {},
+): void {
   const entry = entriesByAgent.get(agentId);
   if (!entry || !paseo || typeof paseo.agents?.ref !== "function") return;
-  if (entry.lastTrigger === trigger) return;
-  entry.lastTrigger = trigger;
-  entry.lastPaseo = paseo;
-  if (entry.inFlight) {
-    entry.pendingRefresh = true;
-    return;
+  if (!isForegroundState()) return;
+  const now = Date.now();
+  if (options.force) {
+    const hasUnseenTrigger = entry.lastTrigger !== trigger || entry.pendingRefresh;
+    if (
+      !hasUnseenTrigger &&
+      options.minIntervalMs !== undefined &&
+      entry.lastRefreshAt !== null &&
+      now - entry.lastRefreshAt < options.minIntervalMs
+    ) {
+      return;
+    }
+    if (entry.inFlight) {
+      if (hasUnseenTrigger) {
+        entry.lastTrigger = trigger;
+        entry.pendingRefresh = true;
+      }
+      return;
+    }
+    entry.lastTrigger = trigger;
+    entry.lastPaseo = paseo;
+  } else {
+    if (entry.lastTrigger === trigger) return;
+    entry.lastTrigger = trigger;
+    entry.lastPaseo = paseo;
+    if (entry.inFlight) {
+      entry.pendingRefresh = true;
+      return;
+    }
   }
 
   const run = (activePaseo: PluginPaseoApi) => {
+    if (!isForegroundState()) return;
     const ref = activePaseo.agents.ref(agentId);
     if (typeof ref?.refresh !== "function") return;
     entry.inFlight = true;
     entry.pendingRefresh = false;
+    entry.lastRefreshAt = Date.now();
     void Promise.resolve(ref.refresh())
       .then(
         (result) => {
@@ -250,7 +335,7 @@ function requestAgentDetailRefresh(agentId: string, paseo: PluginPaseoApi | null
       )
       .finally(() => {
         entry.inFlight = false;
-        if (entriesByAgent.get(agentId) === entry && entry.pendingRefresh && entry.lastPaseo) {
+        if (entriesByAgent.get(agentId) === entry && entry.pendingRefresh && entry.lastPaseo && isForegroundState()) {
           entry.pendingRefresh = false;
           run(entry.lastPaseo);
         }
@@ -281,7 +366,9 @@ function readAgentDetail(agentId: string): MuxAgentDetail | null {
 function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
   const snapshot = useAgent(agentId) as AgentSnapshotLike | null;
   const paseo = usePaseo();
+  const foreground = useAppForeground();
   const [fetched, setFetched] = useState<MuxAgentDetail | null>(() => readAgentDetail(agentId));
+  const prevForegroundRef = useRef(foreground);
 
   useEffect(() => {
     const release = acquireAgentDetailEntry(agentId, paseo);
@@ -296,11 +383,22 @@ function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
   }, [agentId, paseo]);
 
   useEffect(() => {
+    const wasForeground = prevForegroundRef.current;
+    prevForegroundRef.current = foreground;
+    if (!foreground) return;
     if (!snapshot || !selectIsLiveMuxAgent(snapshot)) return;
     // Skip redundant refresh if a future host already supplies both fields on `useAgent`.
     if (snapshot.runtimeInfo !== undefined && snapshot.lastError !== undefined) return;
+    if (!wasForeground) {
+      // Returned to foreground: perform one catch-up refresh, guarded by cooldown.
+      requestAgentDetailRefresh(agentId, paseo, snapshot, {
+        force: true,
+        minIntervalMs: AGENT_DETAIL_FOREGROUND_COOLDOWN_MS,
+      });
+      return;
+    }
     requestAgentDetailRefresh(agentId, paseo, snapshot);
-  }, [agentId, paseo, snapshot]);
+  }, [agentId, foreground, paseo, snapshot]);
 
   if (!snapshot || !selectIsLiveMuxAgent(snapshot)) return null;
   const activeFetched = fetched && fetched.agentId === agentId ? fetched : null;
@@ -428,26 +526,28 @@ function MuxModelPillActive({
 }) {
   const detail = useMuxAgentDetail(agentId);
   const paseo = usePaseo();
+  const foreground = useAppForeground();
   const provider = detail?.provider ?? null;
   const rawModel = detail?.runtimeInfo?.model?.trim() || null;
 
   useEffect(() => {
-    if (provider !== "mux-pi" || !rawModel || !paseo?.providers) return;
+    if (!foreground || provider !== "mux-pi" || !rawModel || !paseo?.providers) return;
     void getCatalogFollower(paseo)({ provider, runtimeInfo: { model: rawModel } });
-  }, [paseo, provider, rawModel]);
+  }, [foreground, paseo, provider, rawModel]);
 
   const handlePress = useCallback(() => {
     openPopover(MuxModelPopover);
   }, [openPopover]);
 
+  const fullModelLabel = formatRuntimeModelFullLabel(detail?.runtimeInfo);
   const modelLabel = formatRuntimeModelBadge(detail?.runtimeInfo);
-  if (!modelLabel) return null;
+  if (!modelLabel || !fullModelLabel) return null;
 
   return (
     <ComposerPill
       icon="Cpu"
       label={modelLabel}
-      title={`Active model: ${modelLabel}`}
+      title={`Active model: ${fullModelLabel}`}
       onPress={handlePress}
     />
   );
@@ -475,6 +575,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const paseo = usePaseo();
   const reconnectRpc = useRpc(muxChatReconnectRpc);
   const toast = useOptionalToast();
+  const foreground = useAppForeground();
   const shouldShow = needsReconnect(detail);
   const [uiState, setUiState] = useState<ReconnectUiState>({
     agentId,
@@ -485,6 +586,8 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const activeAgentRef = useRef(agentId);
   const autoTriggeredForRef = useRef<string | null>(null);
   const toastRef = useRef<ToastApi | null>(toast);
+  const prevForegroundRef = useRef(foreground);
+  const lastAutoReconnectAtRef = useRef<number | null>(null);
   activeAgentRef.current = agentId;
   toastRef.current = toast;
 
@@ -561,13 +664,29 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
     [agentId, paseo, reconnectRpc],
   );
 
-  // Trigger one non-forced reconnect when a visible Mux chat enters error / closed-with-lastError.
+  // Trigger one non-forced reconnect when a visible Mux chat enters error / closed-with-lastError
+  // while in the foreground, or once on returning to the foreground (guarded by cooldown) if still disconnected.
   useEffect(() => {
-    if (!shouldShow) return;
-    if (autoTriggeredForRef.current === agentId) return;
-    autoTriggeredForRef.current = agentId;
-    runReconnect(false);
-  }, [agentId, shouldShow, runReconnect]);
+    const wasForeground = prevForegroundRef.current;
+    prevForegroundRef.current = foreground;
+    if (!foreground || !shouldShow) return;
+    if (autoTriggeredForRef.current !== agentId) {
+      autoTriggeredForRef.current = agentId;
+      lastAutoReconnectAtRef.current = Date.now();
+      runReconnect(false);
+      return;
+    }
+    if (!wasForeground) {
+      const now = Date.now();
+      if (
+        lastAutoReconnectAtRef.current === null ||
+        now - lastAutoReconnectAtRef.current >= AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS
+      ) {
+        lastAutoReconnectAtRef.current = now;
+        runReconnect(false);
+      }
+    }
+  }, [agentId, foreground, shouldShow, runReconnect]);
 
   const handlePress = useCallback(() => {
     runReconnect(true);

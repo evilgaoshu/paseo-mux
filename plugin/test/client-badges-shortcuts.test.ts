@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { overviewAttentionCounts, normalizeDirPath, workspaceAttentionCounts } from "../client/badges.js";
+import {
+  cachedWorkspaceAttentionCounts,
+  normalizeDirPath,
+  overviewAttentionCounts,
+  workspaceAttentionCounts,
+  workspaceAttentionCountsByDirectory,
+} from "../client/badges.js";
+import * as badgesModule from "../client/badges.js";
 import { handleNotificationOpen, parseOverviewParams } from "../client/notifications.js";
 import {
   ACTION_JUMP_NEXT_BLOCKED,
@@ -234,6 +241,22 @@ describe("overviewAttentionCounts & workspaceAttentionCounts", () => {
     expect(workspaceAttentionCounts(workspaces, "/repo")).toEqual({ blocked: 2, finished: 1 });
     // Unmatched directory returns 0/0.
     expect(workspaceAttentionCounts(workspaces, "/other", allDirs)).toEqual({ blocked: 0, finished: 0 });
+
+    // Batch aggregation & shared per-snapshot cache are 100% identical to workspaceAttentionCounts across every case.
+    const byDir = workspaceAttentionCountsByDirectory(workspaces, allDirs);
+    for (const dir of [...allDirs, "/repo/", "/other"]) {
+      const expected = workspaceAttentionCounts(workspaces, dir, allDirs);
+      expect(cachedWorkspaceAttentionCounts(workspaces, dir, allDirs)).toEqual(expected);
+      const norm = normalizeDirPath(dir)!;
+      if (allDirs.includes(norm)) {
+        expect(byDir.get(norm) ?? { blocked: 0, finished: 0 }).toEqual(expected);
+      }
+    }
+    // Fallback when allWorkspaceDirectories is omitted or excludes the target dir also matches identically.
+    expect(cachedWorkspaceAttentionCounts(workspaces, "/repo")).toEqual(workspaceAttentionCounts(workspaces, "/repo"));
+    expect(cachedWorkspaceAttentionCounts(workspaces, "/repo-other", allDirs)).toEqual(
+      workspaceAttentionCounts(workspaces, "/repo-other", allDirs),
+    );
   });
 });
 
@@ -329,6 +352,95 @@ describe("MuxSidebarItem & MuxWorkspaceRowBadge rendering", () => {
       layout: { compact: false, platform: "web" },
     });
     expect(none).toBeNull();
+  });
+
+  it("shares a single aggregated result per overview snapshot across all MuxWorkspaceRowBadge instances while staying a plain function (#251)", async () => {
+    const { MuxSidebarItem, MuxWorkspaceRowBadge } = await loadSidebar();
+    // Critical Paseo constraint: registered components MUST be plain functions, never React.memo.
+    expect(typeof MuxSidebarItem).toBe("function");
+    expect((MuxSidebarItem as unknown as { $$typeof?: unknown }).$$typeof).toBeUndefined();
+    expect(typeof MuxWorkspaceRowBadge).toBe("function");
+    expect((MuxWorkspaceRowBadge as unknown as { $$typeof?: unknown }).$$typeof).toBeUndefined();
+
+    const dirs = Array.from({ length: 20 }, (_, i) => `/repos/project-${i}`);
+    dirs.push("/repos/project-0/sub", "/repos/project-0/.worktrees/feat");
+
+    const workspaces: OverviewWorkspace[] = [
+      makeWorkspace("hc:ws:1", 1, "/repos/project-0", [
+        makeAgent("hc:t1", { status: "blocked", cwd: "/repos/project-0" }),
+        makeAgent("hc:t2", { status: "idle", finishedUnseen: true, cwd: "/repos/project-0/src" }),
+        makeAgent("hc:t3", { status: "blocked", cwd: "/repos/project-0/sub/deep" }),
+        makeAgent("hc:t4", { status: "blocked", cwd: "/repos/project-0/.worktrees/feat/pkg" }),
+        makeAgent("hc:homelab/t5", { status: "blocked", cwd: "/repos/project-0" }),
+        makeAgent("hc:t6", { status: "done", finishedUnseen: true, cwd: "/repos/project-7" }),
+      ]),
+    ];
+    mockOverviewData = { workspaces };
+    mockWorkspacesResult = dirs.map((d) => ({ key: d, items: [] }));
+
+    // Spy on a getter/proxy of cached lookup: verify rendering 22 workspace badges executes the overview
+    // scan ONLY ONCE for this overview snapshot (not 22x), and recomputes once on a fresh snapshot.
+    const filterTabsSpy = vi.fn();
+    const countedWorkspaces: OverviewWorkspace[] = workspaces.map((ws) => ({
+      ...ws,
+      get tabs() {
+        filterTabsSpy();
+        return ws.tabs;
+      },
+    }));
+    mockOverviewData = { workspaces: countedWorkspaces };
+
+    const renderedCounts = new Map<string, { blocked: number; finished: number }>();
+    for (let i = 0; i < dirs.length; i++) {
+      const dir = dirs[i]!;
+      mockWorkspaceSnapshot = { id: `ws-${i}`, directory: dir };
+      const tree = MuxWorkspaceRowBadge({
+        workspaceId: `ws-${i}`,
+        host: { id: "host-1", label: "Local" },
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+      });
+      const badges = collectElements(tree, (el) => el.type === "WorkspaceRowBadge");
+      const blocked = Number(badges.find((b) => b.props?.tone === "warning")?.props?.label ?? 0);
+      const finished = Number(badges.find((b) => b.props?.tone === "success")?.props?.label ?? 0);
+      renderedCounts.set(dir, { blocked, finished });
+      expect({ blocked, finished }).toEqual(workspaceAttentionCounts(workspaces, dir, dirs));
+    }
+
+    // All 22 MuxWorkspaceRowBadge renders shared ONE aggregation pass!
+    expect(filterTabsSpy).toHaveBeenCalledTimes(1);
+    expect(renderedCounts.get("/repos/project-0")).toEqual({ blocked: 1, finished: 1 });
+    expect(renderedCounts.get("/repos/project-0/sub")).toEqual({ blocked: 1, finished: 0 });
+    expect(renderedCounts.get("/repos/project-0/.worktrees/feat")).toEqual({ blocked: 1, finished: 0 });
+    expect(renderedCounts.get("/repos/project-7")).toEqual({ blocked: 0, finished: 1 });
+
+    // A new overview snapshot recomputes once and updates counts.
+    const nextWorkspaces: OverviewWorkspace[] = [
+      {
+        ...workspaces[0]!,
+        get tabs() {
+          filterTabsSpy();
+          return workspaces[0]!.tabs;
+        },
+      },
+    ];
+    mockOverviewData = { workspaces: nextWorkspaces };
+    mockWorkspaceSnapshot = { id: "ws-0", directory: "/repos/project-0" };
+    MuxWorkspaceRowBadge({
+      workspaceId: "ws-0",
+      host: { id: "host-1", label: "Local" },
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+    });
+    mockWorkspaceSnapshot = { id: "ws-7", directory: "/repos/project-7" };
+    MuxWorkspaceRowBadge({
+      workspaceId: "ws-7",
+      host: { id: "host-1", label: "Local" },
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+    });
+    expect(filterTabsSpy).toHaveBeenCalledTimes(2);
+    expect(typeof badgesModule.cachedWorkspaceAttentionCounts).toBe("function");
   });
 });
 

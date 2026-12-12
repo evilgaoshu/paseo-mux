@@ -29,7 +29,7 @@ function getVisibilityDocument(): VisibilityDocument | undefined {
  * the overview never stalls on "Loading…" waiting for an AppState change event that may not come.
  */
 export function isForegroundState(
-  appState: string | undefined = AppState.currentState,
+  appState: string | undefined = AppState?.currentState,
   visibilityState: string | undefined = getVisibilityDocument()?.visibilityState,
 ): boolean {
   const appActive = appState !== "background" && appState !== "inactive";
@@ -45,12 +45,12 @@ let detachForegroundSources: (() => void) | null = null;
 
 function attachForegroundSources(): void {
   if (detachForegroundSources) return;
-  sharedAppState = AppState.currentState;
+  sharedAppState = AppState?.currentState;
   const notify = () => {
     const next = isForegroundState(sharedAppState);
     for (const listener of foregroundListeners) listener(next);
   };
-  const subscription = AppState.addEventListener?.("change", (next) => {
+  const subscription = AppState?.addEventListener?.("change", (next) => {
     sharedAppState = next;
     notify();
   });
