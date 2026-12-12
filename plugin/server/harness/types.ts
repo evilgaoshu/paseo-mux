@@ -222,6 +222,8 @@ export interface PendingApproval {
   approvalMode?: string;
   /** Structured TUI options observed for this approval, when available. */
   options?: readonly ApprovalOptionDescriptor[];
+  /** Earlier placeholder/unrecognised approval card id replaced by this fuller card. */
+  supersedes?: string;
   createdAt: string;
 }
 export interface PendingQuestionItem {
@@ -270,7 +272,7 @@ export type Decision =
   | { type: "chat" };
 export type ResolveResult =
   | { type: "resolved"; outcome: DecisionRecord; mode?: GuardedWriteMode }
-  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode }
+  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode; superseded?: boolean }
   | { type: "uncertain"; message: string };
 /** Session observation context passed to approval adapters that interact via the terminal backend. */
 export interface ApprovalContext {

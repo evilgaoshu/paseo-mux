@@ -32,6 +32,7 @@ const UNCERTAIN_POLLS = 2;
 const MAX_DESCRIPTION_CHARS = 2048;
 const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection"]);
 const GONE_REFUSALS = new Set(["unknown_request", "not_pending", "ref_mismatch", "identity_mismatch", "no_session"]);
+const SUPERSEDED_WITHDRAW_NOTE = "Replaced by a card with full dialog details";
 
 /** Maximum number of settled (`resolved` / `withdrawn`) cards retained in memory for dedup and late-ack handling. */
 export const MAX_SETTLED_CARDS = MAX_DECISIONS;
@@ -280,6 +281,12 @@ export class ApprovalController {
     for (const card of this.cards.values()) if (card.state === "open" && !card.visible && card.hold > 0) return true;
     return false;
   }
+  private isSuperseded(id: string): boolean {
+    for (const card of this.cards.values()) {
+      if (card.native.kind === "tool" && card.native.supersedes === id) return true;
+    }
+    return false;
+  }
   private active(): boolean { return !this.closed && !this.session.isAborted && this.session.state.outcome === "active"; }
 
   private async sleep(ms: number): Promise<boolean> {
@@ -289,12 +296,12 @@ export class ApprovalController {
   }
 
   /** Immediate, 250 ms, 500 ms, then every second while blocked or cards are open. */
-  private startLoop(): void {
+  private startLoop(options: { skipImmediate?: boolean } = {}): void {
     if (this.looping || !this.active()) return;
     this.looping = true;
     void (async () => {
       try {
-        await this.pollSerial();
+        if (!options.skipImmediate) await this.pollSerial();
         for (const delay of BURST_DELAYS_MS) {
           if (!(await this.sleep(delay))) return;
           await this.pollSerial();
@@ -339,13 +346,18 @@ export class ApprovalController {
         id: "blocked", severity: "warning", title: "Needs approval in the terminal", dismissed: true } });
     }
     await this.apply(result.pending, result.outcomes, result.cursor);
-    if (this.hasOpenCards()) this.startLoop();
+    if (this.session.state.status === "blocked") this.wasBlocked = true;
+    if (this.wasBlocked || this.hasOpenCards()) this.startLoop({ skipImmediate: true });
   }
 
   private async apply(pending: PendingDecision[], outcomes: DecisionRecord[], cursor: number): Promise<void> {
     this.cursor = cursor;
     for (const record of [...outcomes].sort((a, b) => a.seq - b.seq)) await this.observeOutcome(record);
     const pendingIds = new Set(pending.map((entry) => entry.id));
+    const supersededIds = new Set<string>();
+    for (const entry of pending) {
+      if (entry.kind === "tool" && entry.supersedes) supersededIds.add(entry.supersedes);
+    }
     for (const entry of pending) {
       const card = this.cards.get(entry.id);
       if (card) {
@@ -356,10 +368,13 @@ export class ApprovalController {
         }
       } else if (!this.decisions.some((stored) => stored.id === entry.id)) this.show(entry);
     }
-    // Pending is authoritative: an open card the harness no longer lists was decided where we couldn't see it.
+    // Pending is authoritative: an open card the harness no longer lists was either replaced by a fuller card
+    // or decided where we couldn't see it.
     for (const card of [...this.cards.values()]) {
       if (card.state === "open" && !pendingIds.has(card.id)) {
-        const note = "Decided in the terminal; details were not retained";
+        const note = supersededIds.has(card.id)
+          ? SUPERSEDED_WITHDRAW_NOTE
+          : "Decided in the terminal; details were not retained";
         await this.withdraw(card, note, note);
       }
     }
@@ -729,6 +744,8 @@ export class ApprovalController {
       await this.withdraw(card, note, note, { inHandler: true });
       this.notice("approval-dialog-changed", "warning", "The request changed", result.message);
       this.startLoop();
+    } else if (result.type === "rejected" && result.code === "not_pending" && (result.superseded || this.isSuperseded(permissionId))) {
+      await this.withdraw(card, SUPERSEDED_WITHDRAW_NOTE, SUPERSEDED_WITHDRAW_NOTE, { inHandler: true });
     } else if (result.type === "rejected" && (GONE_REFUSALS.has(result.code) || result.code === "already_resolved")) {
       const note = "Card withdrawn: the agent changed; decide in the terminal";
       await this.withdraw(card, note, note, { inHandler: true });

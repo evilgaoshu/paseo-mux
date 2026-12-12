@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { createTuiApprovalSupport, isOneTimeAllowOption, parseDialog } from "../server/harness/tui-approvals.js";
+import {
+  createTuiApprovalSupport,
+  isOneTimeAllowOption,
+  parseDialog,
+  UNRECOGNIZED_BLIND_CARD_POLLS,
+} from "../server/harness/tui-approvals.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
@@ -139,11 +144,11 @@ describe("createTuiApprovalSupport", () => {
     expect(driver.sentKeys).toHaveLength(2);
   });
 
-  it("keeps pending.id stable across redraws (loading frame -> real trust dialog -> async status bar / spinner changes) so zero bogus 'Decided in the terminal' cards are emitted", async () => {
+  it("defers transient loading frames without emitting a blind card, then keeps real dialog pending.id stable across footer and spinner redraws (#271)", async () => {
     const agyInitial = AGY_TRUST_NAV_DENY_SEQ.steps[0]!.screen;
     const agyWithFooter = AGY_TRUST_NAV_DENY_SEQ.steps[2]!.screen;
     const frames = [
-      // Frame 1: initial draw before prompt text finishes rendering (fallback title)
+      // Frame 1: initial draw before prompt text finishes rendering (unrecognised loading frame -> deferred)
       "Accessing workspace:\n/tmp/pmx-workspace",
       // Frame 2: real captured trust prompt before async model footer paints
       agyInitial,
@@ -171,9 +176,17 @@ describe("createTuiApprovalSupport", () => {
     const target: ConfigTarget = { pid: 893877, ref: { kind: "id", value: "pending:hc:t11" }, instanceId: "893877@1" };
     const ctx: ApprovalContext = { pane, status: "blocked" };
 
+    // Frame 1: loading frame produces NO blind card at all (preventing both blind Allow and bogus withdrawal rows).
+    const loadingSnap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+    expect(loadingSnap).not.toBe("unsupported");
+    if (loadingSnap === "unsupported") return;
+    expect(loadingSnap.pending).toEqual([]);
+    expect(loadingSnap.outcomes).toEqual([]);
+
+    // Frames 2..4: real trust dialog gets one card and keeps its id stable across async footer/spinner redraws.
     const ids: string[] = [];
     let lastTitle = "";
-    for (let i = 0; i < frames.length; i++) {
+    for (let i = 1; i < frames.length; i++) {
       const snap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
       expect(snap).not.toBe("unsupported");
       if (snap === "unsupported") return;
@@ -973,7 +986,11 @@ describe("createTuiApprovalSupport", () => {
 
     it("refuses Allow on a card that never showed a recognisable question", async () => {
       const h = harness("Loading…");
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        expect(await h.snap()).toEqual([]);
+      }
       const [card] = await h.snap();
+      expect(card).toBeDefined();
       expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
       expect(h.sentKeys).toEqual([]);
     });
@@ -1445,7 +1462,11 @@ describe("createTuiApprovalSupport", () => {
 
     it("preserves PR #39 Deny double-null fail-safe behavior while still using guarded write", async () => {
       const h = harness("⠋ Loading frame 1");
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        expect(await h.snap()).toEqual([]);
+      }
       const [card] = await h.snap();
+      expect(card).toBeDefined();
       // Preview shifts (spinner redraw) while key remains null; Deny must still pass sameDialog and send ["esc"].
       h.state.screen = "⠙ Loading frame 2";
       const res = await h.resolve(card!.id, "deny");
@@ -1506,11 +1527,14 @@ describe("createTuiApprovalSupport", () => {
       const [stillSecond] = await h.snap();
       expect(stillSecond?.id).toBe(second!.id);
 
-      // Leaving blocked resets the episode so a future blocked episode's initial loading frame is shown again.
+      // Leaving blocked resets the episode so a future blocked episode's persistently unrecognised screen surfaces a blind card after deferral.
       h.state.status = "working";
       expect(await h.snap()).toEqual([]);
       h.state.status = "blocked";
       h.state.screen = "Loading next prompt…";
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        expect(await h.snap()).toEqual([]);
+      }
       const [freshFallback] = await h.snap();
       expect(freshFallback).toBeDefined();
       expect(freshFallback!.kind === "tool" && freshFallback!.title).toBe("Antigravity needs approval");
@@ -1518,13 +1542,283 @@ describe("createTuiApprovalSupport", () => {
 
     it("suppresses post-deny transitioning frames after a PR #39 double-null Deny until status leaves blocked", async () => {
       const h = harness("⠋ Loading frame 1", { label: "Antigravity", harness: "agy" });
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        expect(await h.snap()).toEqual([]);
+      }
       const [card] = await h.snap();
+      expect(card).toBeDefined();
       h.state.screen = "⠙ Loading frame 2";
       expect(await h.resolve(card!.id, "deny")).toMatchObject({ type: "resolved", outcome: { outcome: "denied" } });
 
       // Redrawing screen while still blocked must not re-emit another fallback card.
       h.state.screen = "Cancelled in terminal";
-      expect(await h.snap()).toEqual([]);
+      for (let i = 0; i < UNRECOGNIZED_BLIND_CARD_POLLS + 1; i++) {
+        expect(await h.snap()).toEqual([]);
+      }
+    });
+
+    describe("blind card upgrade safety (#271 P0-1)", () => {
+      const ADAPTER_CASES: ReadonlyArray<{
+        harness: ApprovalHarnessId;
+        label: string;
+        command: string;
+        realScreen: string;
+      }> = [
+        {
+          harness: "claude",
+          label: "Claude Code",
+          command: "rm -rf build/",
+          realScreen: CLAUDE_APPROVAL_BASH.replaceAll("touch PASEO_TUI_FIXTURE.txt", "rm -rf build/"),
+        },
+        {
+          harness: "codex",
+          label: "Codex",
+          command: "rm -rf build/",
+          realScreen: CODEX_APPROVAL_COMMAND.replaceAll("touch PASEO_TUI_FIXTURE.txt", "rm -rf build/"),
+        },
+        {
+          harness: "agy",
+          label: "Antigravity",
+          command: "rm -rf build/",
+          realScreen: [
+            "Command",
+            "────────────────────────────────────────",
+            "Requesting permission for:",
+            "  rm -rf build/",
+            "",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. No, cancel",
+            "esc to cancel",
+          ].join("\n"),
+        },
+      ];
+
+      it.each(ADAPTER_CASES)(
+        "$harness: blind card from loading frames gets a fresh id on real dialog upgrade; old id Allow and Deny send zero keys; new id Allow sends Enter",
+        async ({ harness: harnessId, label, command, realScreen }) => {
+          const h = harness("⠋ Loading dialog…", { label, harness: harnessId });
+
+          // Initial loading frames are deferred (no premature blind card).
+          for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+            expect(await h.snap()).toEqual([]);
+          }
+          // Persistent unrecognised screen eventually emits a blind card.
+          const [blind] = await h.snap();
+          expect(blind).toBeDefined();
+          expect(blind!.kind).toBe("tool");
+          if (blind!.kind === "tool") {
+            expect(blind!.title).toBe(`${label} needs approval`);
+            expect(blind!.reason).not.toContain(command);
+          }
+
+          // Real dialog renders -> MUST get a NEW pending.id carrying `supersedes: blind.id`.
+          h.state.screen = realScreen;
+          const [real] = await h.snap();
+          expect(real).toBeDefined();
+          expect(real!.id).not.toBe(blind!.id);
+          expect(real!.kind).toBe("tool");
+          if (real!.kind === "tool") {
+            expect(real!.supersedes).toBe(blind!.id);
+            expect(real!.detail).toEqual({ type: "shell", command });
+            expect(real!.reason).toContain(command);
+          }
+
+          // Clicking Allow on the OLD blind card id MUST be rejected (not_pending) with ZERO keys sent.
+          expect(await h.resolve(blind!.id, "allow")).toMatchObject({ type: "rejected", code: "not_pending" });
+          expect(h.sentKeys).toEqual([]);
+
+          // Clicking Deny on the OLD blind card id MUST also return not_pending with ZERO keys sent (never cancelling the upgraded dialog).
+          expect(await h.resolve(blind!.id, "deny")).toMatchObject({ type: "rejected", code: "not_pending" });
+          expect(h.sentKeys).toEqual([]);
+
+          // Clicking Allow on the NEW card id sends ["enter"].
+          expect(await h.resolve(real!.id, "allow")).toMatchObject({
+            type: "resolved",
+            outcome: { id: real!.id, outcome: "approved", source: "paseo" },
+          });
+          expect(h.sentKeys).toEqual([["enter"]]);
+        },
+      );
+
+      it.each(ADAPTER_CASES)(
+        "$harness: blind card from pane.read failures upgrades to a fresh id on recovery; old id Allow sends zero keys; new id Allow sends Enter",
+        async ({ harness: harnessId, label, command, realScreen }) => {
+          const sentKeys: string[][] = [];
+          let readShouldFail = true;
+          const screen = realScreen;
+          const controller = new AbortController();
+          const pane: PaneObservation = {
+            terminalId: `hc:${harnessId}-read-fail`,
+            paneId: () => `hc:${harnessId}-read-fail`,
+            request: mockBackendRequest(async (method, params = {}) => {
+              if (method === "pane.read") {
+                if (readShouldFail) throw new Error("pane.read EAGAIN");
+                return { type: "pane_read", read: { pane_id: `hc:${harnessId}-read-fail`, text: screen } };
+              }
+              if (method === "agent.get") {
+                return { type: "agent_info", agent: makeAgent({ terminal_id: `hc:${harnessId}-read-fail`, pane_id: `hc:${harnessId}-read-fail`, agent_status: "blocked" }) };
+              }
+              if (method === "pane.process_info") {
+                return {
+                  type: "pane_process_info",
+                  process_info: { pane_id: `hc:${harnessId}-read-fail`, foreground_process_group_id: PID, tty: "/dev/pts/12", foreground_processes: [{ pid: PID, name: harnessId }] },
+                };
+              }
+              if (method === "pane.guarded_send_keys") {
+                const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+                if (params.expected_screen_hash !== hashGuardedScreen(screen, hashMode)) {
+                  return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+                }
+                sentKeys.push(params.keys as string[]);
+                return { type: "ok", mode: "best-effort" };
+              }
+              return {};
+            }),
+            signal: controller.signal,
+          };
+          const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: `s-${harnessId}` }, instanceId: `${PID}@1` };
+          const support = createTuiApprovalSupport({ label, harness: harnessId, sleep: async () => {} });
+          const ctx: ApprovalContext = { pane, status: "blocked" };
+
+          for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+            const snap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+            expect(snap !== "unsupported" && snap.pending).toEqual([]);
+          }
+          const blindSnap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+          expect(blindSnap !== "unsupported" && blindSnap.pending).toHaveLength(1);
+          const blind = blindSnap !== "unsupported" ? blindSnap.pending[0]! : null;
+          expect(blind?.kind === "tool" && blind.title).toBe(`${label} needs approval`);
+
+          // Screen read recovers -> fresh id with full command details.
+          readShouldFail = false;
+          const realSnap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+          expect(realSnap !== "unsupported" && realSnap.pending).toHaveLength(1);
+          const real = realSnap !== "unsupported" ? realSnap.pending[0]! : null;
+          expect(real!.id).not.toBe(blind!.id);
+          expect(real!.kind === "tool" && real!.supersedes).toBe(blind!.id);
+          expect(real!.kind === "tool" && real!.detail).toEqual({ type: "shell", command });
+
+          // Old blind id Allow -> rejected with zero keys.
+          expect(await support.resolveApproval!(target, blind!.id, { type: "allow" }, controller.signal, ctx)).toMatchObject({
+            type: "rejected",
+            code: "not_pending",
+          });
+          expect(sentKeys).toEqual([]);
+
+          // New id Allow -> sends Enter.
+          expect(await support.resolveApproval!(target, real!.id, { type: "allow" }, controller.signal, ctx)).toMatchObject({
+            type: "resolved",
+            outcome: { id: real!.id, outcome: "approved" },
+          });
+          expect(sentKeys).toEqual([["enter"]]);
+        },
+      );
+
+      it("rejects concurrent Allow and Deny on a blind card when an upgrade lands mid-resolve without wiping the new card", async () => {
+        for (const decisionType of ["allow", "deny"] as const) {
+          const sentKeys: string[][] = [];
+          let screen = "⠋ Loading…";
+          let releaseAgentGet: (() => void) | null = null;
+          const agentGetEntered = new Promise<void>((resolve) => {
+            releaseAgentGet = resolve;
+          });
+          let continueAgentGet!: () => void;
+          const agentGetGate = new Promise<void>((resolve) => {
+            continueAgentGet = resolve;
+          });
+          let gateNextAgentGet = false;
+          const controller = new AbortController();
+          const pane: PaneObservation = {
+            terminalId: "hc:race-1",
+            paneId: () => "hc:race-1",
+            request: mockBackendRequest(async (method, params = {}) => {
+              if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:race-1", text: screen } };
+              if (method === "agent.get") {
+                if (gateNextAgentGet) {
+                  gateNextAgentGet = false;
+                  releaseAgentGet?.();
+                  await agentGetGate;
+                }
+                return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:race-1", pane_id: "hc:race-1", agent_status: "blocked" }) };
+              }
+              if (method === "pane.process_info") {
+                return {
+                  type: "pane_process_info",
+                  process_info: { pane_id: "hc:race-1", foreground_process_group_id: PID, tty: "/dev/pts/13", foreground_processes: [{ pid: PID, name: "claude" }] },
+                };
+              }
+              if (method === "pane.guarded_send_keys") {
+                const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+                if (params.expected_screen_hash !== hashGuardedScreen(screen, hashMode)) {
+                  return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
+                }
+                sentKeys.push(params.keys as string[]);
+                return { type: "ok", mode: "best-effort" };
+              }
+              return {};
+            }),
+            signal: controller.signal,
+          };
+          const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-race" }, instanceId: `${PID}@1` };
+          const support = createTuiApprovalSupport({ label: "Claude Code", harness: "claude", sleep: async () => {} });
+          const ctx: ApprovalContext = { pane, status: "blocked" };
+
+          for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+            await support.snapshotApprovals!(target, null, controller.signal, ctx);
+          }
+          const blindSnap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+          const blind = blindSnap !== "unsupported" ? blindSnap.pending[0]! : null;
+          expect(blind).toBeDefined();
+
+          // Start resolve(blind.id) and pause inside `agent.get`.
+          gateNextAgentGet = true;
+          const pendingResolve = support.resolveApproval!(target, blind!.id, { type: decisionType }, controller.signal, ctx);
+          await agentGetEntered;
+
+          // Concurrent poll sees the real dialog and upgrades state.active to `real`.
+          screen = CLAUDE_APPROVAL_BASH.replaceAll("touch PASEO_TUI_FIXTURE.txt", "rm -rf build/");
+          const upgradedSnap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+          const real = upgradedSnap !== "unsupported" ? upgradedSnap.pending[0]! : null;
+          expect(real).toBeDefined();
+          expect(real!.id).not.toBe(blind!.id);
+
+          // Unblock the stale resolve call: must reject with not_pending, send ZERO keys, and NOT clear `real`.
+          continueAgentGet();
+          expect(await pendingResolve).toMatchObject({ type: "rejected", code: "not_pending" });
+          expect(sentKeys).toEqual([]);
+
+          // The upgraded real card is still active and approvable.
+          expect(await support.resolveApproval!(target, real!.id, { type: "allow" }, controller.signal, ctx)).toMatchObject({
+            type: "resolved",
+            outcome: { id: real!.id, outcome: "approved" },
+          });
+          expect(sentKeys).toEqual([["enter"]]);
+        }
+      });
+
+      it("keeps a recognised card's id and details stable across transient unrecognised flicker frames (reverse direction)", async () => {
+        const realScreen = CLAUDE_APPROVAL_BASH.replaceAll("touch PASEO_TUI_FIXTURE.txt", "rm -rf build/");
+        const h = harness(realScreen, { label: "Claude Code", harness: "claude" });
+
+        // Recognised dialog appears immediately on poll 1.
+        const [first] = await h.snap();
+        expect(first).toBeDefined();
+        expect(first!.kind === "tool" && first!.detail).toEqual({ type: "shell", command: "rm -rf build/" });
+
+        // Transient unrecognised flicker frame keeps the exact same id and title/details.
+        h.state.screen = "⠋ redrawing…";
+        const [duringFlicker] = await h.snap();
+        expect(duringFlicker!.id).toBe(first!.id);
+        expect(duringFlicker!.kind === "tool" && duringFlicker!.detail).toEqual({ type: "shell", command: "rm -rf build/" });
+
+        // Real dialog returns -> still same id, Allow succeeds.
+        h.state.screen = realScreen;
+        const [afterFlicker] = await h.snap();
+        expect(afterFlicker!.id).toBe(first!.id);
+        expect(await h.resolve(first!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+        expect(h.sentKeys).toEqual([["enter"]]);
+      });
     });
   });
 
@@ -1602,6 +1896,9 @@ describe("createTuiApprovalSupport", () => {
           },
         },
       );
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        expect((await driver.snap()).pending).toEqual([]);
+      }
       const [card] = (await driver.snap()).pending;
       const allowed = await driver.resolve(card!.id, "allow");
       expect({ guardedWrites, sentKeys: driver.sentKeys }).toEqual({ guardedWrites: 0, sentKeys: [] });
@@ -1619,6 +1916,9 @@ describe("createTuiApprovalSupport", () => {
         agent: "claude",
         steps: [{ label: "initial", screen, status: "blocked" }],
       });
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        expect((await driver.snap()).pending).toEqual([]);
+      }
       const [card] = (await driver.snap()).pending;
       expect(card?.kind === "tool" && card.title).toBe("Claude Code needs approval");
       expect(card?.kind === "tool" && card.reason).toContain("Delete remote branch main");
