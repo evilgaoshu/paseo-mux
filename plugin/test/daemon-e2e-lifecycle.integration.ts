@@ -1,8 +1,8 @@
 /**
  * End-to-end Agent Lifecycle gate (Issue #180 Stage 1.3 / #143 section 3 remaining items):
  * Runs a deterministic zero-token fake Claude process (`test/support/fake-claude.mjs`) inside real
- * tmux panes (and real herdr-core panes when `herdr-core` is available) driven through a real,
- * isolated `paseo daemon` and `@getpaseo/client`.
+ * tmux panes, real herdr-core panes and real Rex blocks driven through a real, isolated `paseo daemon` and
+ * `@getpaseo/client` (one suite per backend).
  *
  * Covers:
  * 1. Bind existing pane via `createAgent` (`muxBind`) + `sendMessage` -> pane receives input and completes a turn.
@@ -16,8 +16,8 @@
  *    (read-only) state and refuses writes with zero bytes reaching the replacement process (#22 / #78).
  * 7. Plugin reload (`reloadPlugin`): binding recovers and subsequent messages complete cleanly.
  *
- * Strict isolation: never touches `~/.paseo`, user's daily tmux server, user's herdr-core socket, or user agent
- * config dirs. Copies `plugin/` without `node_modules/` into `/tmp/pmx-lc-*` before installing.
+ * Strict isolation: never touches `~/.paseo`, user's daily tmux server, user's herdr-core socket, user's Rex server
+ * (`REX_RUNTIME_DIR` points into the sandbox), or user agent config dirs. Copies `plugin/` without `node_modules/` into `/tmp/pmx-lc-*` before installing.
  * Zero LLM token usage.
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
@@ -31,6 +31,7 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
+import { parseRexVersionJson } from "../server/rex/client.js";
 import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
 import {
@@ -48,6 +49,7 @@ const PLUGIN_ID = "paseo-mux";
 const SETTINGS_ID = "mux-connection";
 const HC_BIN = "herdr-core";
 const HC_SESSION = "s";
+const REX_BIN = "rex";
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE_CLAUDE_SRC = join(PLUGIN_DIR, "test", "support", "fake-claude.cjs");
 
@@ -59,15 +61,28 @@ function hasBinary(bin: string, args: string[]): boolean {
 const hasPaseo = hasBinary("paseo", ["--version"]);
 const hasTmux = hasBinary("tmux", ["-V"]);
 const hasHerdrCore = hasBinary(HC_BIN, ["--version"]);
+/** Superlogical `rex` only: Debian/Fedora ship an unrelated Perl `rex` that has no `version --json`. */
+const hasRex = (() => {
+  const res = spawnSync(REX_BIN, ["--autostart=false", "version", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, REX_AUTOSTART: "0" },
+    timeout: 10_000,
+  });
+  return res.error === undefined && res.status === 0 && parseRexVersionJson(res.stdout ?? "") !== null;
+})();
 const required = process.env.PASEO_MUX_E2E_REQUIRED === "1";
 const tmuxRunnable = hasPaseo && hasTmux;
 const herdrRunnable = hasPaseo && hasHerdrCore;
+const rexRunnable = hasPaseo && hasRex;
 
 if (!tmuxRunnable && required) {
   throw new Error(`PASEO_MUX_E2E_REQUIRED=1 but ${hasPaseo ? "" : "paseo "}${hasTmux ? "" : "tmux "}is missing from PATH`);
 }
 if (!herdrRunnable && required) {
   throw new Error(`PASEO_MUX_E2E_REQUIRED=1 but ${hasPaseo ? "" : "paseo "}${hasHerdrCore ? "" : "herdr-core "}is missing from PATH`);
+}
+if (!rexRunnable && required) {
+  throw new Error(`PASEO_MUX_E2E_REQUIRED=1 but ${hasPaseo ? "" : "paseo "}${hasRex ? "" : "Superlogical rex "}is missing from PATH`);
 }
 
 /** Env prefixes and names that could point the daemon or plugin at the user's real state; all are dropped. */
@@ -123,6 +138,10 @@ function sandboxEnv(
     TMUX_TMPDIR: root,
     HC_SESSION,
     HC_SOCKET: hcSocketPath,
+    // Rex keeps its socket under `/run/user/<uid>/rex` unless `REX_RUNTIME_DIR` says otherwise (`XDG_RUNTIME_DIR` is
+    // not enough), so every suite points it into the sandbox: no plugin or test call can reach the user's Rex server.
+    REX_RUNTIME_DIR: join(root, "r"),
+    REX_AUTOSTART: "0",
     FAKE_CLAUDE_EVENT_LOG: eventLogPath,
     FAKE_CLAUDE_GATE_DIR: gateDir,
     FAKE_CLAUDE_TURN_MS: "250",
@@ -241,7 +260,7 @@ function extractAgentNotices(snapshot: unknown): Array<{ id?: string; title?: st
 }
 
 interface BackendDriver {
-  readonly backend: "tmux" | "herdr-core";
+  readonly backend: "tmux" | "herdr-core" | "rex";
   readonly suiteName: string;
   readonly runnable: boolean;
   startBackend?(ctx: SandboxContext): Promise<void>;
@@ -265,10 +284,14 @@ interface SandboxContext {
   daemon: ChildProcess | undefined;
   client: DaemonClient;
   trackedHcPids: Set<number>;
+  /** `rex server run` pid of the Rex suite. */
+  trackedRexPids: Set<number>;
   invoke: (method: string, input: unknown) => Promise<unknown>;
   call: <I extends ZodType, O extends ZodType>(contract: PluginRpcContract<I, O>, input: z.input<I>) => Promise<z.output<O>>;
   tmux: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
   hc: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  /** `rex --autostart=false ...` against the sandbox Rex server. */
+  rex: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
   recordHcServerPids: () => Promise<void>;
 }
 
@@ -283,7 +306,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
 
     beforeAll(async () => {
       // Short path under `/tmp` keeps macOS Unix socket paths (paseo, tmux, herdr-core holder) under 104 bytes.
-      const root = await realpath(await mkdtemp(`/tmp/pmx-lc-${driver.backend === "tmux" ? "t" : "h"}-`));
+      const root = await realpath(await mkdtemp(`/tmp/pmx-lc-${driver.backend === "tmux" ? "t" : driver.backend === "rex" ? "r" : "h"}-`));
       const paseoHome = join(root, "paseo");
       const socket = join(root, "d.sock");
       const workDir = join(root, "w");
@@ -347,6 +370,9 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       delete hcServerEnv.HC_SOCKET;
 
       const trackedHcPids = new Set<number>();
+      const trackedRexPids = new Set<number>();
+      const rex = (args: string[]) =>
+        execFileAsync(REX_BIN, ["--autostart=false", ...args], { env, cwd: workDir, timeout: 10_000 });
       const tmux = (args: string[]) => execFileAsync("tmux", args, { env, timeout: 10_000 });
       const hc = (args: string[]) => execFileAsync(HC_BIN, args, { env: hcServerEnv, timeout: 10_000 });
       const recordHcServerPids = async () => {
@@ -377,10 +403,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         daemon: undefined,
         client: undefined as unknown as DaemonClient,
         trackedHcPids,
+        trackedRexPids,
         invoke: () => Promise.reject(new Error("client not initialized")),
         call: () => Promise.reject(new Error("client not initialized")),
         tmux,
         hc,
+        rex,
         recordHcServerPids,
       };
       ctx = tempCtx;
@@ -447,7 +475,8 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         values: {
           ...read.values,
           backendMode: driver.backend,
-          rexBin: join(root, "no-rex"),
+          // Empty `rexBin` auto-discovers the real `rex` on PATH; other suites point it at an absent path.
+          rexBin: driver.backend === "rex" ? "" : join(root, "no-rex"),
           ...(driver.backend === "herdr-core" ? { herdrCoreSocketPath: hcSocketPath } : {}),
         },
       })) as { status: string };
@@ -517,6 +546,19 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       }
       if (hcSurvivors.length > 0) {
         problems.push(`herdr-core processes survived teardown: ${hcSurvivors.join(", ")}`);
+      }
+
+      // Verify the sandbox Rex server exited cleanly.
+      const rexSurvivors = [...ctx.trackedRexPids].filter(pidAlive);
+      for (const pid of rexSurvivors) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      if (rexSurvivors.length > 0) {
+        problems.push(`rex server survived teardown: ${rexSurvivors.join(", ")}`);
       }
 
       if (ctx.root) {
@@ -979,5 +1021,86 @@ registerBackendLifecycleSuite({
     const parsed = JSON.parse(stdout) as Array<{ state?: string }> | { terminals?: Array<{ state?: string }> };
     const terms = Array.isArray(parsed) ? parsed : (parsed?.terminals ?? []);
     return terms.filter((t) => t?.state !== "finished").length;
+  },
+});
+
+interface RexListedBlock {
+  sessionId: string;
+  blockId: string;
+}
+
+async function listRexBlocks(ctx: SandboxContext): Promise<RexListedBlock[]> {
+  const { stdout } = await ctx.rex(["ls", "--json"]);
+  const sessions = (JSON.parse(stdout) as { sessions?: Array<{ session_id?: string }> }).sessions ?? [];
+  const out: RexListedBlock[] = [];
+  for (const session of sessions) {
+    if (typeof session.session_id !== "string") continue;
+    const { stdout: blocksOut } = await ctx.rex(["block", "ls", "-s", session.session_id, "--json"]);
+    const blocks = (JSON.parse(blocksOut) as { blocks?: Array<{ block_id?: string; placement?: string }> }).blocks ?? [];
+    for (const block of blocks) {
+      if (typeof block.block_id === "string") out.push({ sessionId: session.session_id, blockId: block.block_id });
+    }
+  }
+  return out;
+}
+
+registerBackendLifecycleSuite({
+  backend: "rex",
+  suiteName: "agent lifecycle E2E on isolated paseo daemon + real Rex (test:e2e:daemon)",
+  runnable: rexRunnable,
+  async startBackend(ctx) {
+    // Refuse to start unless the CLI resolves to the sandbox socket (never the user's `/run/user/<uid>/rex`).
+    const sandboxSocket = join(ctx.root, "r", "server.sock");
+    const probe = spawnSync(REX_BIN, ["--autostart=false", "server", "status", "--json"], {
+      encoding: "utf8",
+      env: ctx.env,
+      timeout: 10_000,
+    });
+    if (probe.status === 0 || !`${probe.stderr}`.includes(sandboxSocket)) {
+      throw new Error(`rex does not resolve to the sandbox socket ${sandboxSocket}: ${probe.stdout}${probe.stderr}`);
+    }
+    // The server's env (PATH with the fake `claude`, FAKE_CLAUDE_*, HOME) is what every block shell inherits.
+    const out = openSync(join(ctx.root, "rex-server.out"), "a");
+    const server = spawn(
+      REX_BIN,
+      ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
+      { env: ctx.env, cwd: ctx.workDir, stdio: ["ignore", out, out] },
+    );
+    closeSync(out);
+    if (server.pid) ctx.trackedRexPids.add(server.pid);
+    await waitFor("rex server", async () => {
+      const { stdout } = await ctx.rex(["server", "status", "--json"]);
+      const status = JSON.parse(stdout) as { endpoint?: string };
+      if (status.endpoint !== `unix://${sandboxSocket}`) {
+        throw new Error(`rex server listens on ${status.endpoint}, expected the sandbox socket`);
+      }
+      return true;
+    }, 15_000);
+  },
+  async stopBackend(ctx) {
+    try {
+      const { stdout } = await ctx.rex(["ls", "--json"]);
+      const sessions = (JSON.parse(stdout) as { sessions?: Array<{ session_id?: string }> }).sessions ?? [];
+      for (const session of sessions) {
+        if (typeof session.session_id === "string") await ctx.rex(["kill", session.session_id]).catch(() => undefined);
+      }
+    } catch {
+      // Server not running.
+    }
+    await ctx.rex(["server", "stop"]).catch(() => undefined);
+    const deadline = Date.now() + 5_000;
+    while ([...ctx.trackedRexPids].some(pidAlive) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  },
+  async launchFakeClaudeInPane(ctx, terminalId) {
+    const blockId = terminalId.slice("rex:".length);
+    const block = (await listRexBlocks(ctx)).find((b) => b.blockId === blockId);
+    if (!block) throw new Error(`Rex block ${blockId} not found in the sandbox server`);
+    await ctx.rex(["send", "-s", block.sessionId, "-b", block.blockId, join(ctx.binDir, "claude")]);
+    await ctx.rex(["send-key", "-s", block.sessionId, "-b", block.blockId, "enter"]);
+  },
+  async countBackendPanes(ctx) {
+    return (await listRexBlocks(ctx)).length;
   },
 });
