@@ -40,7 +40,7 @@ export interface NotifyPaneInput {
 
 export interface MuxNotifierOptions {
   /** Paseo host notification sender (`server.notifications?.send.bind(server.notifications)`). */
-  send?: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult> | void;
+  send?: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult> | PluginNotificationSendResult | undefined;
   /** Active-viewer check wired to `FinishedUnseenStore.isViewing(terminalId, paseoAgentId)`. */
   isViewing?: (terminalId: string, paseoAgentId?: string | null) => boolean;
 }

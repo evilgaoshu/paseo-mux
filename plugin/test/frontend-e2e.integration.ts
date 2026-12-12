@@ -919,14 +919,14 @@ esac
     // Sidebar Mux entry trailing badge and `work` workspace row badge both report the 1 blocked Claude pane.
     const sidebarBlockedBadge = desktopPage.getByTestId("mux-sidebar-badge-blocked");
     await sidebarBlockedBadge.waitFor({ state: "visible", timeout: 15_000 });
-    expect((await sidebarBlockedBadge.innerText()).trim()).toBe("1");
+    expect(((await sidebarBlockedBadge.textContent()) ?? "").trim()).toBe("1");
 
     const workspaceBlockedBadge = desktopPage
       .getByTestId("sidebar-project-workspace-list-scroll")
       .locator("[aria-label='1 Mux agent blocked']")
       .first();
     await workspaceBlockedBadge.waitFor({ state: "visible", timeout: 15_000 });
-    expect((await workspaceBlockedBadge.innerText()).trim()).toBe("1");
+    expect(((await workspaceBlockedBadge.textContent()) ?? "").trim()).toBe("1");
 
     // Global shortcut `Mod+Shift+M` opens the Mux overview directly from the chat view.
     await desktopPage.keyboard.press(`${modKey}+Shift+M`);
@@ -972,10 +972,10 @@ esac
       await menuBtn.click();
       const mobileSidebarBadge = mobilePage.getByTestId("mux-sidebar-badge-blocked");
       await mobileSidebarBadge.waitFor({ state: "visible", timeout: 15_000 });
-      expect((await mobileSidebarBadge.innerText()).trim()).toBe("1");
+      expect(((await mobileSidebarBadge.textContent()) ?? "").trim()).toBe("1");
       const mobileWorkspaceBadge = mobilePage.locator("[aria-label='1 Mux agent blocked']").first();
       await mobileWorkspaceBadge.waitFor({ state: "visible", timeout: 15_000 });
-      expect((await mobileWorkspaceBadge.innerText()).trim()).toBe("1");
+      expect(((await mobileWorkspaceBadge.textContent()) ?? "").trim()).toBe("1");
 
       await openMuxOverview(mobilePage, "e2e-ws");
       await mobilePage.screenshot({ path: shot("06-overview-390.png") });

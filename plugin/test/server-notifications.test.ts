@@ -522,7 +522,7 @@ describe("registerManagementRpcs notification integration", () => {
 
     let remoteStatus: "working" | "blocked" | "idle" = "working";
     let remoteSeq = 1;
-    let remoteCompletionSeq = 0;
+    const remoteCompletionSeq = 0;
 
     const currentAgents = () => [
       {
