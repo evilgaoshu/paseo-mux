@@ -12,10 +12,12 @@ import {
   AgentPromptedResultSchema,
   GuardedSendKeysResultSchema,
   PaneInterruptResultSchema,
+  PaneProcessInfoResultSchema,
   PaneReadResultSchema,
   type AgentSessionRef,
 } from "./backend/protocol.js";
 import { BackendError } from "./backend/types.js";
+import { isPlainShellForeground } from "./shell.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import {
   assertSafeAttachmentPath,
@@ -37,6 +39,13 @@ const DEFINITE_PROMPT_REJECTIONS = new Set([
 ]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
+/**
+ * Bounded observation window (ms) after sending interrupt keys on backends without `nativeInterrupt`
+ * (aligned with the 3 s native interrupt watch). Emits `still_working` warning if the turn stays active;
+ * never auto-resends keys.
+ */
+export const DEFAULT_FALLBACK_INTERRUPT_CONFIRM_MS = 3_000;
+export const DEFAULT_FALLBACK_INTERRUPT_POLL_MS = 500;
 
 export type PromptResult = Extract<ProviderEvent, { type: "session.prompt_result" }>["result"];
 
@@ -147,6 +156,8 @@ export class PromptController {
    * (managed via `withWrittenNotSubmitted`'s `try / finally`).
    */
   private writtenNotSubmittedFormat: ((reason: string) => string) | null = null;
+  private interruptWatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private interruptWatchSeq = 0;
 
   constructor(private readonly session: MuxHarnessSession, options?: { maxResultCache?: number }) {
     this.maxResultCache = Math.max(1, options?.maxResultCache ?? MAX_PROMPT_RESULT_CACHE);
@@ -286,6 +297,85 @@ export class PromptController {
     this.results.clear();
     this.inFlight = null;
     this.writtenNotSubmittedFormat = null;
+    this.cancelInterruptWatch();
+  }
+
+  /** Stop any active post-interrupt confirmation watch without clearing prompt idempotency records. */
+  cancelInterruptWatch(): void {
+    this.interruptWatchSeq++;
+    if (this.interruptWatchTimer !== null) {
+      clearTimeout(this.interruptWatchTimer);
+      this.interruptWatchTimer = null;
+    }
+  }
+
+  /**
+   * Observe a non-`nativeInterrupt` Stop for a bounded window without ever resending keys.
+   * Reconciles live state until either the turn ends (`!active()`) or the window expires —
+   * emitting the same `still_working` warning as native interrupt if the agent is still working/blocked.
+   */
+  private watchFallbackInterrupt(generation: number, turnId: string, keyLabel: string): void {
+    this.cancelInterruptWatch();
+    const session = this.session;
+    const state = session.state;
+    const seq = this.interruptWatchSeq;
+    const confirmMs = Math.max(0, session.deps.interruptConfirmMs ?? DEFAULT_FALLBACK_INTERRUPT_CONFIRM_MS);
+    const pollMs = Math.max(10, session.deps.interruptPollMs ?? DEFAULT_FALLBACK_INTERRUPT_POLL_MS);
+    const maxPolls = Math.max(1, Math.ceil(confirmMs / pollMs) + 2);
+    const startedAt = session.now();
+    let polls = 0;
+
+    const active = (): boolean =>
+      this.interruptWatchSeq === seq &&
+      session.current(generation) &&
+      state.outcome === "active" &&
+      state.connected &&
+      state.tracker.activeTurn === turnId &&
+      (state.tracker.isActive || state.tracker.isUncertain);
+
+    const scheduleNext = (): void => {
+      if (!active()) return;
+      const remaining = confirmMs - (session.now() - startedAt);
+      const delay = remaining <= 0 ? 0 : Math.min(pollMs, remaining);
+      const timer = setTimeout(() => {
+        if (this.interruptWatchTimer === timer) this.interruptWatchTimer = null;
+        void tick();
+      }, delay);
+      timer.unref?.();
+      this.interruptWatchTimer = timer;
+    };
+
+    const tick = async (): Promise<void> => {
+      if (!active()) return;
+      polls++;
+      try {
+        await session.live.reconcile();
+      } catch {
+        return;
+      }
+      if (!active()) return;
+      const elapsed = session.now() - startedAt;
+      if (elapsed >= confirmMs) {
+        if (state.status === "working" || state.status === "blocked") {
+          session.emit({
+            type: "session.notice",
+            sessionId: session.sessionId,
+            notice: {
+              id: "interrupt-pending",
+              severity: "warning",
+              title: "Interrupt has not ended the turn",
+              description: `Sent ${keyLabel}, but the agent is still working; check the attached terminal.`,
+            },
+          });
+          state.tracker.interruptRequested({ noticed: true });
+        }
+        return;
+      }
+      if (polls >= maxPolls) return;
+      scheduleNext();
+    };
+
+    scheduleNext();
   }
 
   async prompt(prompt: ProviderPrompt): Promise<void> {
@@ -909,8 +999,8 @@ export class PromptController {
         done();
         return;
       }
+      const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
       if (session.deps.capabilities?.(agent.pane_id)?.nativeInterrupt) {
-        const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
         let nativeSupported = true;
         let rawResult: unknown;
         try {
@@ -956,9 +1046,37 @@ export class PromptController {
           return;
         }
       }
+      // Backends without `nativeInterrupt` (or an older backend returning `unknown_method`):
+      // re-verify the live foreground process and occupant immediately before sending keys
+      // (never cached), send interrupt keys ONCE (never auto-resend), and observe for a bounded window.
+      const rawProc = await session.deps.request(
+        "pane.process_info",
+        { pane_id: agent.pane_id },
+        { signal: session.signal },
+      );
+      if (!session.current(generation)) return;
+      const parsedProc = PaneProcessInfoResultSchema.safeParse(rawProc);
+      if (!parsedProc.success) {
+        throw new BackendError("unavailable", "Could not verify the foreground process before sending interrupt");
+      }
+      const liveProc = parsedProc.data.process_info;
+      if (
+        liveProc.pane_id !== agent.pane_id ||
+        !liveProc.foreground_process_group_id ||
+        (typeof expectedPid === "number" && Number.isFinite(expectedPid) && expectedPid > 0 &&
+          liveProc.foreground_process_group_id !== expectedPid) ||
+        isPlainShellForeground(liveProc) ||
+        !session.adapter.isOccupant(liveProc)
+      ) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
       await session.deps.request("pane.send_keys", { pane_id: agent.pane_id, keys: [...keys] }, { signal: session.signal });
       if (!session.current(generation)) return;
       state.tracker.interruptRequested();
+      const interruptedTurnId = state.tracker.activeTurn;
+      if (interruptedTurnId) {
+        this.watchFallbackInterrupt(generation, interruptedTurnId, keys.join("+") || "interrupt");
+      }
     } catch (error) {
       if (session.isAborted) return;
       session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {

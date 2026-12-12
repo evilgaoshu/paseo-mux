@@ -8,12 +8,14 @@ import {
   type PluginComposerPillPopoverProps,
   type PluginPaseoApi,
 } from "@getpaseo/plugin/client";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { ComposerPill, Icon } from "@getpaseo/plugin/client/ui";
-import { muxChatReconnectRpc } from "../shared/rpc.js";
+import { muxChatReconnectRpc, type ReconnectSkipReason } from "../shared/rpc.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
 import { monoFontFamily, SPACE } from "./ui/styles.js";
+import { useRegisterToast } from "./ui/toast-hook.js";
 
 export interface RuntimeModelInfo {
   readonly model?: string | null;
@@ -31,6 +33,43 @@ export function formatRuntimeModelBadge(runtimeInfo: RuntimeModelInfo | null | u
   // Avoid duplicating a thinking suffix already embedded in the model id (e.g. `gemini-4-neon-high`).
   if (shortModel.toLowerCase().endsWith(`-${thinking.toLowerCase()}`)) return shortModel;
   return `${shortModel} · ${thinking}`;
+}
+
+type UseToastFn = typeof PaseoUi.useToast;
+type ToastApi = ReturnType<UseToastFn>;
+
+function getUseToast(): UseToastFn | undefined {
+  if (!("useToast" in PaseoUi)) return undefined;
+  const candidate = (PaseoUi as Partial<typeof PaseoUi>).useToast;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+const noopUseToast = (): ToastApi | null => null;
+
+function useOptionalToast(): ToastApi | null {
+  const hook = getUseToast() ?? noopUseToast;
+  return hook();
+}
+
+export function formatReconnectSkipReason(reason: unknown): string {
+  switch (reason as ReconnectSkipReason | undefined) {
+    case "already_connected":
+      return "chat is already connected";
+    case "in_flight":
+      return "reconnect is already in progress";
+    case "cooldown":
+      return "reconnect was just attempted; try again in a moment";
+    case "backend_unavailable":
+      return "terminal backend is unavailable";
+    case "pane_unavailable":
+      return "pane or agent is no longer available";
+    case "reload_failed":
+      return "failed to reload the chat";
+    case "stopped":
+      return "Mux plugin is stopping";
+    default:
+      return "backend or pane is unavailable";
+  }
 }
 
 export function needsReconnect(
@@ -283,6 +322,7 @@ function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
  * Exported as a plain function component (never `React.memo`).
  */
 export function MuxHomePill({ agentId, workspaceId, openScreen }: PluginComposerPillItemProps) {
+  useRegisterToast();
   const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
   const handlePress = useCallback(() => {
     openScreen({ screenId: OVERVIEW_SCREEN_ID });
@@ -434,6 +474,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const detail = useMuxAgentDetail(agentId);
   const paseo = usePaseo();
   const reconnectRpc = useRpc(muxChatReconnectRpc);
+  const toast = useOptionalToast();
   const shouldShow = needsReconnect(detail);
   const [uiState, setUiState] = useState<ReconnectUiState>({
     agentId,
@@ -443,7 +484,9 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const mountedRef = useRef(true);
   const activeAgentRef = useRef(agentId);
   const autoTriggeredForRef = useRef<string | null>(null);
+  const toastRef = useRef<ToastApi | null>(toast);
   activeAgentRef.current = agentId;
+  toastRef.current = toast;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -483,6 +526,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
         console.warn(`[mux] Reconnect failed for ${agentId}: ${reason}`);
         if (force && mountedRef.current && activeAgentRef.current === agentId) {
           setUiState({ agentId, status: "failed", reason });
+          toastRef.current?.error?.(`Reconnect failed: ${reason}`);
         }
       };
       if (!pending) {
@@ -494,12 +538,16 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
           if (!force || !mountedRef.current || activeAgentRef.current !== agentId) return;
           const payload =
             result && typeof result === "object"
-              ? (result as { reconnected?: unknown; skipped?: unknown })
+              ? (result as { reconnected?: unknown; skipped?: unknown; skipReasons?: unknown })
               : null;
           const reconnected = Boolean(Array.isArray(payload?.reconnected) && payload.reconnected.includes(agentId));
           const skipped = Boolean(Array.isArray(payload?.skipped) && payload.skipped.includes(agentId));
           if (skipped && !reconnected) {
-            reportFailure("backend or pane is unavailable");
+            const rawSkipReason =
+              payload?.skipReasons && typeof payload.skipReasons === "object" && !Array.isArray(payload.skipReasons)
+                ? (payload.skipReasons as Record<string, unknown>)[agentId]
+                : undefined;
+            reportFailure(formatReconnectSkipReason(rawSkipReason));
             return;
           }
           setUiState({ agentId, status: "idle", reason: null });

@@ -492,6 +492,7 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     expect(headerButton.props).toMatchObject({
       accessibilityRole: "button",
       accessibilityState: { expanded: false },
+      "aria-expanded": false,
     });
     const collapsedIcons = collectElements(collapsed, (el) => el.type === "Icon");
     expect(collapsedIcons.map((el) => el.props?.name)).toEqual(["ChevronRight"]);
@@ -506,6 +507,7 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     const expanded = renderRow(data);
     const expandedHeader = collectElements(expanded, (el) => el.type === "Pressable")[0]!;
     expect(expandedHeader.props?.accessibilityState).toEqual({ expanded: true, disabled: false });
+    expect(expandedHeader.props?.["aria-expanded"]).toBe(true);
     const expandedIcons = collectElements(expanded, (el) => el.type === "Icon");
     expect(expandedIcons.map((el) => el.props?.name)).toEqual([
       "ChevronDown",
@@ -536,6 +538,7 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     expect(pressables).toHaveLength(2);
     const stepButton = pressables[1]!;
     expect(stepButton.props?.accessibilityState).toEqual({ expanded: false });
+    expect(stepButton.props?.["aria-expanded"]).toBe(false);
 
     // Tap step s6 to reveal subtitle, error (in readable statusDanger), and selectable detail.
     (stepButton.props!.onPress as () => void)();

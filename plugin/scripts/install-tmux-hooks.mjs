@@ -652,9 +652,14 @@ export function planTargets(env, home) {
  * @param {readonly string[]} argv
  * @param {Readonly<Record<string, string | undefined>>} [env]
  * @param {string} [home]
+ * @param {{ stateCleanupScope?: "hooks" | "all" }} [options]
  * @returns {number}
  */
-export function main(argv, env = process.env, home = os.homedir()) {
+export function main(argv, env = process.env, home = os.homedir(), options = {}) {
+  const stateCleanupScope = options.stateCleanupScope ?? "hooks";
+  if (stateCleanupScope !== "hooks" && stateCleanupScope !== "all") {
+    throw new RangeError(`Unknown stateCleanupScope: ${String(stateCleanupScope)}`);
+  }
   const known = new Set(["--optional", "--dry-run", "--uninstall", "--status", "--force"]);
   const unknown = argv.find((arg) => !known.has(arg));
   if (unknown !== undefined) {
@@ -785,7 +790,7 @@ export function main(argv, env = process.env, home = os.homedir()) {
     }
   }
   if (uninstall) {
-    cleanupStateDirs({ env, home, dryRun, log: (msg) => console.log(msg) });
+    cleanupStateDirs({ env, home, dryRun, scope: stateCleanupScope, log: (msg) => console.log(msg) });
   }
   return 0;
 }

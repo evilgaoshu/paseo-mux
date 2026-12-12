@@ -105,6 +105,7 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
       accessibilityLabel={accessibilityLabel}
       accessibilityHint={expanded ? "Collapse approval details" : "Expand full approval details"}
       accessibilityState={{ expanded }}
+      aria-expanded={expanded}
       onPress={() => setExpanded((prev) => !prev)}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         containerStyle,

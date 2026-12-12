@@ -122,7 +122,6 @@ export function rowTexts(
   const readOnly = !degraded && agent.inputReady === false;
   const inputAlert = degraded || readOnly;
   const state: CacheState = classifyCache(agent.cache, agent.status, nowMs);
-  const speechNow = Math.floor(nowMs / 60_000) * 60_000;
   const cache = cacheText(state, opts.compact);
   // A pane with no agent has no agent state, so no "state since" either.
   const stateDur = agent.plain ? null : stateDurationText(agent.stateChangedAt, agent.stateChangedExact, nowMs);
@@ -179,8 +178,9 @@ export function rowTexts(
     headSuffix,
     cache,
     alert: cacheAlert || (!expanded && inputAlert),
-    // The screen-reader sentence changes once a minute, not with the second-by-second countdown.
-    speech: agentSpeech(item, label, classifyCache(agent.cache, agent.status, speechNow), speechNow),
+    // Every time fact inside `agentSpeech` is already bucketed to whole minutes (or "less than a minute"), so passing
+    // real `state` and `nowMs` keeps spoken durations aligned with the visible text while changing at most once a minute.
+    speech: agentSpeech(item, label, state, nowMs),
   };
 }
 
@@ -218,6 +218,10 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     if (formatted) lines.push({ label: "Running", value: formatted });
   }
   if (agent.cwd) lines.push({ label: "Folder", value: agent.cwd });
-  lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
+  if (agent.paneId === agent.terminalId) {
+    lines.push({ label: "Pane", value: agent.paneId });
+  } else {
+    lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
+  }
   return lines;
 }

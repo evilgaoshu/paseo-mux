@@ -42,6 +42,8 @@ export const backendsHealthSchema = z.object({
     available: z.boolean(),
     version: z.string().nullable().default(null),
     terminals: z.number().int().nonnegative().default(0),
+    /** Cached remote live terminal count when known; omitted when unknown. */
+    remoteTerminals: z.number().int().nonnegative().optional(),
     error: z.string().nullable().default(null),
   }).optional(),
   tmux: z.object({
@@ -56,6 +58,8 @@ export const backendsHealthSchema = z.object({
     available: z.boolean(),
     version: z.string().nullable().default(null),
     sessions: z.number().int().nonnegative().default(0),
+    /** Cached remote session count when known; omitted when unknown. */
+    remoteSessions: z.number().int().nonnegative().optional(),
     error: z.string().nullable().default(null),
   }).optional(),
 });
@@ -397,6 +401,17 @@ export const muxChatReadyRpc = defineRpc({
   output: z.object({ flushed: z.number().int() }),
 });
 
+export const reconnectSkipReasonSchema = z.enum([
+  "already_connected",
+  "in_flight",
+  "cooldown",
+  "backend_unavailable",
+  "pane_unavailable",
+  "reload_failed",
+  "stopped",
+]);
+export type ReconnectSkipReason = z.infer<typeof reconnectSkipReasonSchema>;
+
 /**
  * Reconnect stale non-archived `mux-*` Paseo chats whose backing terminal/agent is still live,
  * using `paseo.agents.ref(id).reload()` so Paseo reopens `session.open("replay")`, reconciles
@@ -412,6 +427,11 @@ export const muxChatReconnectRpc = defineRpc({
   output: z.object({
     reconnected: z.array(z.string()),
     skipped: z.array(z.string()),
+    /**
+     * Optional per-agent reason why an id in `skipped` was not reconnected.
+     * Omitted when no chat was skipped (and absent from older daemons).
+     */
+    skipReasons: z.record(z.string(), reconnectSkipReasonSchema).optional(),
   }),
 });
 

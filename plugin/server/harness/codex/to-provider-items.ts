@@ -197,6 +197,178 @@ function mapCodexToolDetail(name: string, input: unknown, rawOutput?: unknown): 
   };
 }
 
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})/;
+const ENV_CONTEXT_OPEN_RE = /^[ \t]*<environment_context>[ \t]*$/;
+const ENV_CONTEXT_CLOSE_RE = /^[ \t]*<\/environment_context>[ \t]*$/;
+const ENV_CONTEXT_SINGLE_LINE_RE = /^[ \t]*<environment_context>.*<\/environment_context>[ \t]*$/;
+const TURN_ABORTED_OPEN_RE = /^[ \t]*<turn_aborted>[ \t]*$/;
+const TURN_ABORTED_CLOSE_RE = /^[ \t]*<\/turn_aborted>[ \t]*$/;
+const TURN_ABORTED_SINGLE_LINE_RE = /^[ \t]*<turn_aborted>.*<\/turn_aborted>[ \t]*$/;
+const AGENTS_MD_HEADER_RE = /^[ \t]*# AGENTS\.md instructions for .+\S/;
+const INSTRUCTIONS_OPEN_RE = /^[ \t]*<INSTRUCTIONS>[ \t]*$/;
+const INSTRUCTIONS_CLOSE_RE = /^[ \t]*<\/INSTRUCTIONS>[ \t]*$/;
+
+function isMatchingFenceClose(line: string, fenceChar: string, fenceLen: number): boolean {
+  const closeMatch = FENCE_OPEN_RE.exec(line);
+  return (
+    closeMatch !== null &&
+    closeMatch[1]![0] === fenceChar &&
+    closeMatch[1]!.length >= fenceLen &&
+    line.slice(closeMatch[0].length).trim() === ""
+  );
+}
+
+function findClosingTagLine(
+  lines: readonly string[],
+  startIdx: number,
+  closeRe: RegExp,
+  respectFences = false,
+): number {
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (respectFences) {
+      if (fenceChar === null) {
+        const openMatch = FENCE_OPEN_RE.exec(line);
+        if (openMatch) {
+          fenceChar = openMatch[1]![0]!;
+          fenceLen = openMatch[1]!.length;
+          continue;
+        }
+      } else {
+        if (isMatchingFenceClose(line, fenceChar, fenceLen)) {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+        continue;
+      }
+    }
+    if (closeRe.test(line)) return i;
+  }
+  return -1;
+}
+
+/**
+ * Strip confirmed Codex-injected context wrapper blocks from a `role: "user"` message text:
+ * - `<environment_context>...</environment_context>`
+ * - `# AGENTS.md instructions for <path>\n\n<INSTRUCTIONS>...</INSTRUCTIONS>`
+ * - `<turn_aborted>...</turn_aborted>`
+ *
+ * Blocks inside markdown code fences, inline mentions/quotes, unclosed tags, and all other XML
+ * tags are left untouched. Returns `""` when the entire text consists solely of injected blocks
+ * and whitespace.
+ */
+export function stripCodexInjectedContext(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const kept: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+
+  const collapseBoundaryBlankLine = (endIdx: number): number => {
+    if (
+      kept.length > 0 &&
+      kept[kept.length - 1]!.trim() === "" &&
+      endIdx + 1 < lines.length &&
+      lines[endIdx + 1]!.trim() === ""
+    ) {
+      return endIdx + 1;
+    }
+    return endIdx;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+
+    if (fenceChar !== null) {
+      kept.push(line);
+      if (isMatchingFenceClose(line, fenceChar, fenceLen)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    if (fenceOpen) {
+      fenceChar = fenceOpen[1]![0]!;
+      fenceLen = fenceOpen[1]!.length;
+      kept.push(line);
+      continue;
+    }
+
+    if (ENV_CONTEXT_SINGLE_LINE_RE.test(line) || TURN_ABORTED_SINGLE_LINE_RE.test(line)) {
+      i = collapseBoundaryBlankLine(i);
+      continue;
+    }
+
+    if (ENV_CONTEXT_OPEN_RE.test(line)) {
+      const end = findClosingTagLine(lines, i + 1, ENV_CONTEXT_CLOSE_RE);
+      if (end !== -1) {
+        i = collapseBoundaryBlankLine(end);
+        continue;
+      }
+    }
+
+    if (TURN_ABORTED_OPEN_RE.test(line)) {
+      const end = findClosingTagLine(lines, i + 1, TURN_ABORTED_CLOSE_RE);
+      if (end !== -1) {
+        i = collapseBoundaryBlankLine(end);
+        continue;
+      }
+    }
+
+    if (AGENTS_MD_HEADER_RE.test(line)) {
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && lines[nextIdx]!.trim() === "") nextIdx++;
+      if (nextIdx < lines.length && INSTRUCTIONS_OPEN_RE.test(lines[nextIdx]!)) {
+        let end = findClosingTagLine(lines, nextIdx + 1, INSTRUCTIONS_CLOSE_RE, true);
+        if (end === -1) end = findClosingTagLine(lines, nextIdx + 1, INSTRUCTIONS_CLOSE_RE, false);
+        if (end !== -1) {
+          i = collapseBoundaryBlankLine(end);
+          continue;
+        }
+      }
+    }
+
+    kept.push(line);
+  }
+
+  return kept.join("\n").trim();
+}
+
+/**
+ * Extract user-authored message text from a Codex `response_item` `message` (`role: "user"`),
+ * stripping confirmed Codex-injected context blocks before bounding so large injections (such as
+ * `AGENTS.md`) never truncate user text and injected-only messages return `undefined`.
+ */
+export function extractCodexUserMessageText(content: unknown, limit = 32_768): string | undefined {
+  if (typeof content === "string") {
+    const cleaned = stripCodexInjectedContext(content);
+    return cleaned ? bounded(cleaned, limit) : undefined;
+  }
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    const part = record(block);
+    if (!part) continue;
+    const text = nonEmptyString(part.text);
+    if (text && (part.type === "input_text" || part.type === "output_text" || part.type === "text" || part.type === undefined)) {
+      const cleaned = stripCodexInjectedContext(text);
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  const joined = parts.join("\n").trim();
+  if (joined) return bounded(joined, limit);
+  if (content.some((block) => {
+    const type = record(block)?.type;
+    return type === "input_image" || type === "image";
+  })) {
+    return "[Image attached]";
+  }
+  return undefined;
+}
+
 function extractMessageText(content: unknown, limit = 32_768): string | undefined {
   if (typeof content === "string") return bounded(content, limit);
   if (!Array.isArray(content)) return undefined;
@@ -390,15 +562,17 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
       switch (payload.type) {
         case "message": {
           if (payload.role === "developer" || payload.role === "system") break;
-          const text = extractMessageText(payload.content);
-          if (!text) break;
           const nativeId = nonEmptyString(payload.id);
           if (payload.role === "user") {
+            const text = extractCodexUserMessageText(payload.content);
+            if (!text) break;
             addSeen(state.responseUserByTurn, turnIdx, text);
             suppressMirrors("user", turnIdx, text);
             const id = makeId("user", nativeId);
             emit({ type: "user_message", id, messageId: nativeId ?? id, text });
           } else if (payload.role === "assistant") {
+            const text = extractMessageText(payload.content);
+            if (!text) break;
             addSeen(state.responseAssistantByTurn, turnIdx, text);
             suppressMirrors("assistant", turnIdx, text);
             emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
@@ -637,10 +811,13 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
     const payload = record(entry.payload);
     if (!payload) continue;
     if (payload.type === "message") {
-      const text = extractMessageText(payload.content);
-      if (!text) continue;
-      if (payload.role === "user") addSeen(responseUserByTurn, scanTurn, text);
-      else if (payload.role === "assistant") addSeen(responseAssistantByTurn, scanTurn, text);
+      if (payload.role === "user") {
+        const text = extractCodexUserMessageText(payload.content);
+        if (text) addSeen(responseUserByTurn, scanTurn, text);
+      } else if (payload.role === "assistant") {
+        const text = extractMessageText(payload.content);
+        if (text) addSeen(responseAssistantByTurn, scanTurn, text);
+      }
     } else if (payload.type === "reasoning") {
       const text = extractReasoningText(payload);
       if (text) addSeen(responseReasoningByTurn, scanTurn, text);
@@ -690,13 +867,15 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
       switch (payload.type) {
         case "message": {
           if (payload.role === "developer" || payload.role === "system") break;
-          const text = extractMessageText(payload.content);
-          if (!text) break;
           const nativeId = nonEmptyString(payload.id);
           if (payload.role === "user") {
+            const text = extractCodexUserMessageText(payload.content);
+            if (!text) break;
             const id = makeId("user", nativeId);
             emit({ type: "user_message", id, messageId: nativeId ?? id, text });
           } else if (payload.role === "assistant") {
+            const text = extractMessageText(payload.content);
+            if (!text) break;
             emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
           }
           break;

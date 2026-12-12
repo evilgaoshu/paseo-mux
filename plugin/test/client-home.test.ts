@@ -112,6 +112,20 @@ describe("openNewPane", () => {
     expect(open).toHaveBeenCalledExactlyOnceWith("/ws");
     expect((await openNewPane({ workspaces: { open } } as never, fresh, null, "api")).note).toMatch(/Opened a new terminal in api/);
   });
+  it("reports an accurate Rex-app note for local and remote Rex panes without calling openMuxTerminal (QA-17)", async () => {
+    const open = vi.fn();
+    const localRex = await openNewPane({ workspaces: { open } } as never, { terminalId: "rex:block:b1", paneId: "rex:block:b1", cwd: "/repo", attach: null }, "/repo", "work");
+    expect(localRex).toEqual({
+      agentId: null,
+      note: "Created a new pane in work. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+    const remoteRex = await openNewPane({ workspaces: { open } } as never, { terminalId: "rex:homelab/block:b2", paneId: "rex:homelab/block:b2", cwd: null, attach: null }, "/srv", "homelab-ws");
+    expect(remoteRex).toEqual({
+      agentId: null,
+      note: "Created a new pane in homelab-ws. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+    expect(open).not.toHaveBeenCalled();
+  });
 });
 
 describe("launchMuxAgent & availableLaunchAgents", () => {
@@ -438,7 +452,10 @@ const mockAgentReload = vi.fn(async (_agentId: string) => ({}));
 const mockProvidersListModels = vi.fn(async (_provider: string) => ({ models: [{ id: "native-default" }] }));
 const mockProvidersRefresh = vi.fn(async (_opts: unknown) => ({}));
 const mockReconnectRpc = vi.fn(async (_input: unknown): Promise<unknown> => ({ reconnected: [], skipped: [] }));
+const mockToastError = vi.fn();
+const mockToastShow = vi.fn();
 let mockRpcSupported = true;
+let mockToastSupported = true;
 let mockPaseoInstance: Record<string, unknown>;
 
 function makeMockPaseo() {
@@ -542,6 +559,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   ComposerPill: "ComposerPill",
   Icon: "Icon",
+  useToast: () => (mockToastSupported ? { error: mockToastError, show: mockToastShow } : undefined),
 }));
 
 const DARK_COLORS: ThemeColors = {
@@ -565,6 +583,7 @@ async function loadHomeModule() {
   const modPath = "../client/home.js";
   return (await import(modPath)) as {
     formatRuntimeModelBadge: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined) => string | null;
+    formatReconnectSkipReason: (reason: unknown) => string;
     needsReconnect: (agent: { status?: string | null; lastError?: string | null } | null | undefined) => boolean;
     MuxHomePill: (props: Record<string, unknown>) => unknown;
     MuxModelPill: (props: Record<string, unknown>) => unknown;
@@ -603,7 +622,10 @@ describe("Declarative Mux composer pills", () => {
     mockProvidersRefresh.mockClear();
     mockReconnectRpc.mockReset();
     mockReconnectRpc.mockResolvedValue({ reconnected: [], skipped: [] });
+    mockToastError.mockClear();
+    mockToastShow.mockClear();
     mockRpcSupported = true;
+    mockToastSupported = true;
     mockPaseoInstance = makeMockPaseo();
   });
 
@@ -931,5 +953,123 @@ describe("Declarative Mux composer pills", () => {
     expect(mockAgentReload).toHaveBeenCalledExactlyOnceWith("a");
     (pill.props!.onPress as () => void)();
     expect(mockAgentReload).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps server reconnect skipReasons, shows error toast on manual click failure only, and stays silent on auto-reconnect failure (#247, #251)", async () => {
+    const { formatReconnectSkipReason, MuxReconnectPill } = await loadHomeModule();
+    expect(formatReconnectSkipReason("already_connected")).toBe("chat is already connected");
+    expect(formatReconnectSkipReason("in_flight")).toBe("reconnect is already in progress");
+    expect(formatReconnectSkipReason("cooldown")).toBe("reconnect was just attempted; try again in a moment");
+    expect(formatReconnectSkipReason("backend_unavailable")).toBe("terminal backend is unavailable");
+    expect(formatReconnectSkipReason("pane_unavailable")).toBe("pane or agent is no longer available");
+    expect(formatReconnectSkipReason("reload_failed")).toBe("failed to reload the chat");
+    expect(formatReconnectSkipReason("stopped")).toBe("Mux plugin is stopping");
+    expect(formatReconnectSkipReason(undefined)).toBe("backend or pane is unavailable");
+    expect(formatReconnectSkipReason("future_unknown_reason")).toBe("backend or pane is unavailable");
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Auto-reconnect rejection MUST NOT show a toast!
+      mockReconnectRpc
+        .mockRejectedValueOnce(new Error("auto failure"))
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "already_connected" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "backend_unavailable" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "reload_failed" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"] }) // legacy daemon without skipReasons
+        .mockRejectedValueOnce(new Error("rpc timeout"))
+        .mockResolvedValueOnce({ reconnected: ["a"], skipped: [] });
+
+      mockAgentSnapshots.set("a", { id: "a", provider: "mux-claude", workspaceId: "ws-1", status: "error" });
+      mockFullAgents.set("a", { id: "a", provider: "mux-claude", workspaceId: "ws-1", status: "error", lastError: null });
+      const root = createInstance(MuxReconnectPill, makePillProps({ agentId: "a" }));
+      const initialPill = renderInstance(root) as ElementNode;
+      await flushMicrotasks();
+      expect(mockToastError).not.toHaveBeenCalled();
+
+      // Auto-reconnect skipped on another agent also MUST NOT show a toast.
+      mockReconnectRpc.mockResolvedValueOnce({ reconnected: [], skipped: ["b"], skipReasons: { b: "pane_unavailable" } });
+      mockAgentSnapshots.set("b", { id: "b", provider: "mux-claude", workspaceId: "ws-1", status: "error" });
+      mockFullAgents.set("b", { id: "b", provider: "mux-claude", workspaceId: "ws-1", status: "error", lastError: null });
+      // Restore queue order for "a" after checking auto-skip on "b"
+      mockReconnectRpc.mockReset();
+      mockReconnectRpc
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["b"], skipReasons: { b: "pane_unavailable" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "already_connected" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "backend_unavailable" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "reload_failed" } })
+        .mockResolvedValueOnce({ reconnected: [], skipped: ["a"] })
+        .mockRejectedValueOnce(new Error("rpc timeout"))
+        .mockResolvedValueOnce({ reconnected: ["a"], skipped: [] });
+
+      const rootB = createInstance(MuxReconnectPill, makePillProps({ agentId: "b" }));
+      renderInstance(rootB);
+      await flushMicrotasks();
+      expect(mockToastError).not.toHaveBeenCalled();
+
+      // Manual click 1: already_connected -> specific reason in title AND toast.error
+      (initialPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const pill1 = renderInstance(root) as ElementNode;
+      expect(pill1.props).toMatchObject({
+        label: "Reconnect failed",
+        title: "Reconnect failed: chat is already connected. Tap to retry.",
+      });
+      expect(mockToastError).toHaveBeenLastCalledWith("Reconnect failed: chat is already connected");
+
+      // Manual click 2: backend_unavailable
+      (pill1.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const pill2 = renderInstance(root) as ElementNode;
+      expect(pill2.props).toMatchObject({
+        title: "Reconnect failed: terminal backend is unavailable. Tap to retry.",
+      });
+      expect(mockToastError).toHaveBeenLastCalledWith("Reconnect failed: terminal backend is unavailable");
+
+      // Manual click 3: reload_failed
+      (pill2.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const pill3 = renderInstance(root) as ElementNode;
+      expect(pill3.props).toMatchObject({
+        title: "Reconnect failed: failed to reload the chat. Tap to retry.",
+      });
+      expect(mockToastError).toHaveBeenLastCalledWith("Reconnect failed: failed to reload the chat");
+
+      // Manual click 4: legacy daemon without skipReasons -> fallback copy + toast
+      (pill3.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const pill4 = renderInstance(root) as ElementNode;
+      expect(pill4.props).toMatchObject({
+        title: "Reconnect failed: backend or pane is unavailable. Tap to retry.",
+      });
+      expect(mockToastError).toHaveBeenLastCalledWith("Reconnect failed: backend or pane is unavailable");
+
+      // Manual click 5: RPC rejection -> error message in toast
+      (pill4.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const pill5 = renderInstance(root) as ElementNode;
+      expect(pill5.props).toMatchObject({
+        title: "Reconnect failed: rpc timeout. Tap to retry.",
+      });
+      expect(mockToastError).toHaveBeenLastCalledWith("Reconnect failed: rpc timeout");
+      const toastCountBeforeSuccess = mockToastError.mock.calls.length;
+
+      // Manual click 6: succeeds -> no new error toast
+      (pill5.props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(mockToastError).toHaveBeenCalledTimes(toastCountBeforeSuccess);
+
+      // Old host without toast API degrades cleanly without throwing
+      mockToastSupported = false;
+      mockReconnectRpc.mockResolvedValueOnce({ reconnected: [], skipped: ["a"], skipReasons: { a: "in_flight" } });
+      const pillAfterSuccess = renderInstance(root) as ElementNode;
+      (pillAfterSuccess.props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect((renderInstance(root) as ElementNode).props).toMatchObject({
+        label: "Reconnect failed",
+        title: "Reconnect failed: reconnect is already in progress. Tap to retry.",
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

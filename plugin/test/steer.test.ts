@@ -7,6 +7,7 @@ import {
   type PendingSteersSnapshot,
 } from "../shared/pending-steers.js";
 import { bindingOf } from "../server/binding.js";
+import { OpenSessions } from "../server/bound-sessions.js";
 import { PendingSteerStore } from "../server/pending-steers.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -455,5 +456,114 @@ describe("prompt.steer", () => {
     }
     expect(session2.state.pendingSteers).toEqual([]);
     expect(pendingSteers.get("agent-steer")).toEqual(emptyPendingSteersSnapshot("agent-steer"));
+  });
+
+  it("protects live OpenSessions from PendingSteerStore cap eviction, blocks post-close/freeze publish, and clears even if reader.close throws (#251)", async () => {
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "a0", kind: "assistant", text: "Ready" }]);
+    let currentAgent = makeAgent({ agent_status: "idle" });
+    const openSessions = new OpenSessions();
+    const pendingSteers = new PendingSteerStore({
+      maxEntries: 1,
+      isActive: (agentId, owner) => openSessions.hasActive(agentId, owner),
+    });
+
+    let throwOnReaderClose = false;
+    const baseAdapter = makeFakeAdapter(transcript);
+    const adapter: HarnessAdapter = {
+      ...baseAdapter,
+      supportsSteer: true,
+      submitPrompt: async () => ({ type: "accepted" }),
+      openTranscript: (locator) => {
+        const reader = baseAdapter.openTranscript(locator);
+        return {
+          ...reader,
+          close: () => {
+            reader.close();
+            if (throwOnReaderClose) throw new Error("reader close failure");
+          },
+        };
+      },
+    };
+
+    const session = new MuxHarnessSession("s-steer-cap-live", bindingOf(currentAgent, adapter), {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: "hc:t1", foreground_process_group_id: 77, tty: "/dev/pts/1", foreground_processes: [{ pid: 77, name: "fake" }] },
+          };
+        }
+        return {};
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: () => {},
+      pendingSteers,
+    });
+    openSessions.add(session);
+    session.signal.addEventListener("abort", () => openSessions.delete(session), { once: true });
+
+    try {
+      await session.open(baseConfig, "skip");
+      await session.prompt({
+        clientMessageId: "turn-cap",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Start" }] },
+      });
+      currentAgent = makeAgent({ agent_status: "working", state_change_seq: 2 });
+      transcript.append({ id: "u1", kind: "user", text: "Start" });
+      await session.live.reconcile();
+
+      await session.prompt({
+        clientMessageId: "steer-live",
+        delivery: "steer",
+        input: { type: "message", content: [{ type: "text", text: "still queued" }] },
+      });
+      expect(openSessions.hasActive("agent-steer", session)).toBe(true);
+      expect(pendingSteers.get("agent-steer").items.map((i) => i.text)).toEqual(["still queued"]);
+
+      // Stale inserts past maxEntries=1 must NEVER evict the active session's queued steer.
+      pendingSteers.set("stale-a", {
+        agentId: "stale-a",
+        harness: FAKE_HARNESS_ID,
+        harnessLabel: adapter.label,
+        items: [{ id: "st-1", text: "stale a", queuedAt: "2026-12-12T00:00:00.000Z" }],
+        terminalEditHint: null,
+      });
+      pendingSteers.set("stale-b", {
+        agentId: "stale-b",
+        harness: FAKE_HARNESS_ID,
+        harnessLabel: adapter.label,
+        items: [{ id: "st-2", text: "stale b", queuedAt: "2026-12-12T00:00:01.000Z" }],
+        terminalEditHint: null,
+      });
+      expect(pendingSteers.get("agent-steer").items.map((i) => i.text)).toEqual(["still queued"]);
+      expect(pendingSteers.get("stale-a")).toEqual(emptyPendingSteersSnapshot("stale-a"));
+
+      // Even if reader.close() throws during close(), pendingSteers must still be cleared (no leak).
+      throwOnReaderClose = true;
+      expect(() => session.close()).toThrow("reader close failure");
+      expect(openSessions.hasActive("agent-steer", session)).toBe(false);
+      expect(pendingSteers.get("agent-steer")).toEqual(emptyPendingSteersSnapshot("agent-steer"));
+
+      // A late publishPendingSteers() on a closed session must never re-insert into the store.
+      session.state.pendingSteers.push({
+        id: "late-1",
+        clientMessageId: "late-1",
+        text: "ghost steer",
+        pastedImages: 0,
+        previousUserIds: new Set(),
+        queuedAt: "2026-12-12T00:00:02.000Z",
+        idleSince: null,
+      });
+      session.publishPendingSteers();
+      expect(pendingSteers.get("agent-steer")).toEqual(emptyPendingSteersSnapshot("agent-steer"));
+    } finally {
+      throwOnReaderClose = false;
+      if (!session.isAborted) session.close();
+      openSessions.delete(session);
+    }
   });
 });

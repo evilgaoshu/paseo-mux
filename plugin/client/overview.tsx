@@ -50,6 +50,7 @@ import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
 import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type WebPressableState } from "./ui/styles.js";
+import { useRegisterToast } from "./ui/toast-hook.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
@@ -63,11 +64,6 @@ const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
 function optionalExport<M extends object, K extends keyof M>(mod: M, key: K): M[K] | undefined {
   return key in mod ? mod[key] : undefined;
-}
-
-function useOptionalToast() {
-  const hook = optionalExport(PaseoUi, "useToast");
-  return typeof hook === "function" ? hook() : null;
 }
 
 function useOptionalOpenAgent(
@@ -299,7 +295,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
 
   // Guard optional 0.20+ hooks so older hosts and lightweight unit-test mocks stay compatible.
-  const toast = useOptionalToast();
+  const toast = useRegisterToast();
   const openAgentHandle = useOptionalOpenAgent(navigation, refresh, remoteHosts);
   const markPaneSeen = useOptionalMarkPaneSeen();
 
@@ -670,7 +666,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
 
   // Shown below the header only while there are no sections; the three cases never overlap.
   const emptyState = !data && !query.error ? (
-    <View style={styles.loadingState} accessibilityLabel="Loading Mux" accessibilityState={{ busy: true }}>
+    <View style={styles.loadingState} accessibilityLabel="Loading Mux" accessibilityState={{ busy: true }} aria-busy={true}>
       <Loading />
     </View>
   ) : connected && workspaces.length === 0 ? (

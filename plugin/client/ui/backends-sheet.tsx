@@ -46,7 +46,9 @@ export function backendStatusRows(backends: BackendsHealth | undefined): Backend
         isError: false,
       });
     } else if (hc.available) {
-      const count = `${hc.terminals} ${hc.terminals === 1 ? "terminal" : "terminals"}`;
+      const local = `${hc.terminals} ${hc.terminals === 1 ? "terminal" : "terminals"}`;
+      const remote = hc.remoteTerminals && hc.remoteTerminals > 0 ? ` (+${hc.remoteTerminals} remote)` : "";
+      const count = `${local}${remote}`;
       const parts = [hc.version?.trim() || null, count].filter(Boolean);
       rows.push({
         backend: "herdr-core",
@@ -80,7 +82,9 @@ export function backendStatusRows(backends: BackendsHealth | undefined): Backend
         isError: false,
       });
     } else if (rex.available) {
-      const count = `${rex.sessions} ${rex.sessions === 1 ? "session" : "sessions"}`;
+      const local = `${rex.sessions} ${rex.sessions === 1 ? "session" : "sessions"}`;
+      const remote = rex.remoteSessions && rex.remoteSessions > 0 ? ` (+${rex.remoteSessions} remote)` : "";
+      const count = `${local}${remote}`;
       const parts = [rex.version?.trim() || null, count].filter(Boolean);
       rows.push({
         backend: "rex",

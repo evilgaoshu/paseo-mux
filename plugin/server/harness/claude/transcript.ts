@@ -64,11 +64,42 @@ export interface ClaudeUsageSummary {
   contextWindowMaxTokens?: number;
 }
 
-/** Context window max tokens for Claude Code models (`1M` for `[1m]`/`1m` variants, `200k` for standard Claude models). */
+/**
+ * Context window max tokens for Claude Code models (`1M` for `[1m]`/`1m` variants, `200k` for standard Claude models).
+ * Returns `undefined` for unknown/custom/proxy models rather than fabricating a 200k limit.
+ */
 export function claudeContextWindowMax(model: string | undefined): number | undefined {
   if (!model) return undefined;
   if (/\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i.test(model)) return 1_000_000;
   if (/claude|opus|sonnet|haiku/i.test(model)) return 200_000;
+  return undefined;
+}
+
+function extractModelContextWindows(rawModelUsage: unknown, target: Map<string, number>): void {
+  const usageMap = record(rawModelUsage);
+  if (!usageMap) return;
+  for (const [modelId, rawEntry] of Object.entries(usageMap)) {
+    const trimmedId = modelId.trim();
+    if (!trimmedId) continue;
+    const entry = record(rawEntry);
+    const cw = entry?.contextWindow ?? entry?.context_window;
+    if (typeof cw === "number" && Number.isSafeInteger(cw) && cw > 0) {
+      target.set(trimmedId, cw);
+    }
+  }
+}
+
+function lookupModelContextWindow(
+  model: string | undefined,
+  windows: ReadonlyMap<string, number> | undefined,
+): number | undefined {
+  if (!model || !windows || windows.size === 0) return undefined;
+  const exact = windows.get(model);
+  if (exact !== undefined) return exact;
+  const lower = model.toLowerCase();
+  for (const [key, value] of windows) {
+    if (key.toLowerCase() === lower) return value;
+  }
   return undefined;
 }
 
@@ -77,6 +108,7 @@ export interface ParsedClaudeTranscript {
   readonly title?: string;
   readonly fallbackModel?: string;
   readonly totalCostUsd?: number;
+  readonly modelContextWindows?: ReadonlyMap<string, number>;
 }
 
 function assistantMessageId(entry: ClaudeEntry): string | undefined {
@@ -254,6 +286,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
   let title: string | undefined;
   let fallbackModel: string | undefined;
   let totalCostUsd: number | undefined;
+  const modelContextWindows = new Map<string, number>();
 
   const allNodes: ClaudeEntry[] = [];
   const byUuid = new Map<string, ClaudeEntry>();
@@ -277,6 +310,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
       if (typeof value.totalCostUSD === "number" && Number.isFinite(value.totalCostUSD) && value.totalCostUSD >= 0) {
         totalCostUsd = value.totalCostUSD;
       }
+      extractModelContextWindows(value.modelUsage, modelContextWindows);
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
@@ -299,13 +333,20 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
   }
 
   const { branch } = reconstructClaudeBranch(allNodes, byUuid);
-  return { branch, title, fallbackModel, totalCostUsd };
+  return {
+    branch,
+    title,
+    fallbackModel,
+    totalCostUsd,
+    ...(modelContextWindows.size > 0 ? { modelContextWindows } : {}),
+  };
 }
 
 export interface ClaudeTranscriptState {
   title?: string;
   fallbackModel?: string;
   totalCostUsd?: number;
+  modelContextWindows: Map<string, number>;
   allNodes: ClaudeEntry[];
   byUuid: Map<string, ClaudeEntry>;
   hasTreeLinks: boolean;
@@ -321,6 +362,7 @@ export interface ClaudeTranscriptState {
 
 export function createClaudeTranscriptState(): ClaudeTranscriptState {
   return {
+    modelContextWindows: new Map(),
     allNodes: [],
     byUuid: new Map(),
     hasTreeLinks: false,
@@ -376,6 +418,7 @@ export function foldClaudeTranscriptLinesIncremental(
       if (typeof value.totalCostUSD === "number" && Number.isFinite(value.totalCostUSD) && value.totalCostUSD >= 0) {
         state.totalCostUsd = value.totalCostUSD;
       }
+      extractModelContextWindows(value.modelUsage, state.modelContextWindows);
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
@@ -472,15 +515,124 @@ export function foldClaudeTranscriptLinesIncremental(
   return { kind: "append", entries: appended };
 }
 
-/** True when a `user` entry is purely a Claude CLI synthetic wrapper rather than an actual prompt. */
+const SYNTHETIC_USER_PREFIX_RE =
+  /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name|bash-input|bash-stdout|bash-stderr)(?:\s*\/?>|\s)/;
+
+const INTERRUPT_ESC_TEXT = "[Request interrupted by user]";
+const INTERRUPT_TOOL_USE_TEXT = "[Request interrupted by user for tool use]";
+
+export type ClaudeInterruptKind = "esc" | "tool_use";
+
+export interface ClaudeInterruptContext {
+  readonly turnActive: boolean;
+  readonly hasPendingTools: boolean;
+  readonly prevWasRejectedToolResult: boolean;
+}
+
+/**
+ * True when a `user` entry is purely a Claude CLI synthetic wrapper rather than an actual prompt.
+ *
+ * Local commands (`/cost`, `/context`, `/clear`, etc.) in older Claude Code write `<command-name>` first
+ * (and newer Claude Code 2.1.332+ writes `system` `subtype: "local_command"`), while `!` bash mode writes
+ * `<bash-input>` / `<bash-stdout>` / `<bash-stderr>`.
+ *
+ * IMPORTANT: `<command-message>` is intentionally NOT matched here because custom slash commands and skills
+ * that DO start a real model turn emit `<command-message>name</command-message>\n<command-name>/name</command-name>`
+ * with `<command-message>` first.
+ */
 export function isSyntheticUserText(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
-  return (
-    trimmed.startsWith("<local-command-caveat>") ||
-    trimmed.startsWith("<local-command-stdout>") ||
-    trimmed.startsWith("<command-name>")
-  );
+  return SYNTHETIC_USER_PREFIX_RE.test(trimmed);
+}
+
+/** True when a `user` entry carries a rejected or interrupted `tool_result` (e.g. Deny / Esc during tool use). */
+export function isRejectedOrInterruptedToolResult(entry: ClaudeEntry): boolean {
+  if (entry.type !== "user") return false;
+  const toolUseResult = entry.raw.toolUseResult;
+  if (record(toolUseResult)?.interrupted === true) return true;
+  if (typeof toolUseResult === "string" && /\b(?:rejected|interrupted)\b/i.test(toolUseResult)) return true;
+  const content = record(entry.raw.message)?.content;
+  if (!Array.isArray(content)) return false;
+  return content.some((block) => {
+    const part = record(block);
+    return part?.type === "tool_result" && part.is_error === true;
+  });
+}
+
+function hasExplicitHumanPromptMarkers(raw: Row): boolean {
+  if (typeof raw.promptSource === "string" && raw.promptSource.length > 0) return true;
+  if (record(raw.origin)?.kind === "human") return true;
+  if (raw.turnOrigin === "human") return true;
+  if (typeof raw.rowSource === "string" && raw.rowSource !== "harness") return true;
+  return false;
+}
+
+function hasExplicitHarnessInterruptMarkers(raw: Row): boolean {
+  if (raw.rowSource === "harness") return true;
+  if (typeof raw.interruptedMessageId === "string" && raw.interruptedMessageId.trim().length > 0) return true;
+  return false;
+}
+
+/**
+ * Classify a `user` entry as a Claude Code Esc / Deny interrupt marker (`"esc"` or `"tool_use"`),
+ * or `null` when it is a normal user prompt or unrelated entry.
+ *
+ * Structural evidence is prioritized so a real user typing `[Request interrupted by user]` is NEVER
+ * misclassified:
+ * - Real typed prompts in Claude Code store `message.content` as a plain string and carry human-prompt
+ *   markers (`promptSource`, `origin.kind === "human"`, `turnOrigin === "human"`).
+ * - Claude Code interrupt markers store `message.content` as a block array containing a single exact
+ *   interrupt text block (optionally alongside `tool_result` blocks) and, on Claude 2.1.332+, carry
+ *   `rowSource: "harness"` (and `interruptedMessageId` when interrupting an assistant message).
+ * - On older Claude Code builds without `rowSource`, a single-block array matching the exact interrupt
+ *   text with no human-prompt markers is accepted only when contextual evidence confirms an active turn
+ *   or a rejected/interrupted tool result.
+ */
+export function classifyClaudeInterruptEntry(
+  entry: ClaudeEntry,
+  context: ClaudeInterruptContext,
+): ClaudeInterruptKind | null {
+  if (entry.type !== "user") return null;
+  if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return null;
+  if (hasExplicitHumanPromptMarkers(entry.raw)) return null;
+
+  const content = record(entry.raw.message)?.content;
+  // Real typed prompts use string content; Claude Code's interrupt markers are always array text blocks.
+  if (!Array.isArray(content) || content.length === 0) return null;
+
+  let nonToolBlocks = 0;
+  let interruptKind: ClaudeInterruptKind | null = null;
+  let hasRejectedToolResultInSameEntry = false;
+  for (const block of content) {
+    const part = record(block);
+    if (!part) return null;
+    if (part.type === "tool_result") {
+      if (part.is_error === true) hasRejectedToolResultInSameEntry = true;
+      continue;
+    }
+    nonToolBlocks++;
+    if (nonToolBlocks > 1 || part.type !== "text" || typeof part.text !== "string") return null;
+    const trimmed = part.text.trim();
+    if (trimmed === INTERRUPT_ESC_TEXT) interruptKind = "esc";
+    else if (trimmed === INTERRUPT_TOOL_USE_TEXT) interruptKind = "tool_use";
+    else return null;
+  }
+  if (!interruptKind) return null;
+
+  if (hasExplicitHarnessInterruptMarkers(entry.raw)) return interruptKind;
+
+  if (interruptKind === "tool_use") {
+    const sameEntryInterrupted =
+      hasRejectedToolResultInSameEntry ||
+      record(entry.raw.toolUseResult)?.interrupted === true ||
+      (typeof entry.raw.toolUseResult === "string" && /\b(?:rejected|interrupted)\b/i.test(entry.raw.toolUseResult));
+    return sameEntryInterrupted || context.prevWasRejectedToolResult || context.hasPendingTools || context.turnActive
+      ? "tool_use"
+      : null;
+  }
+
+  return context.turnActive || context.hasPendingTools ? "esc" : null;
 }
 
 export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
@@ -540,6 +692,7 @@ export interface ClaudeObservationState {
   lastTurnEnd?: NativeTurnEnd;
   lastTurnEndId?: string;
   pendingToolIds: Set<string>;
+  lastEntryWasRejectedToolResult: boolean;
   totalInput: number;
   totalOutput: number;
   totalCacheRead: number;
@@ -552,6 +705,7 @@ export function createClaudeObservationState(): ClaudeObservationState {
   return {
     turnState: "idle",
     pendingToolIds: new Set(),
+    lastEntryWasRejectedToolResult: false,
     totalInput: 0,
     totalOutput: 0,
     totalCacheRead: 0,
@@ -567,6 +721,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.turnState = "working";
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = false;
       }
       continue;
     }
@@ -584,15 +739,35 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
           }
         }
       }
-      if (sawToolResult || extractUserPromptText(entry)) {
+      const interruptKind = classifyClaudeInterruptEntry(entry, {
+        turnActive: state.turnState === "working",
+        hasPendingTools: state.pendingToolIds.size > 0,
+        prevWasRejectedToolResult: state.lastEntryWasRejectedToolResult,
+      });
+      if (interruptKind !== null) {
+        state.pendingToolIds.clear();
+        state.turnState = "idle";
+        state.lastTurnEnd = "aborted";
+        state.lastTurnEndId = entry.id;
+        state.lastEntryWasRejectedToolResult = false;
+        continue;
+      }
+      if (sawToolResult) {
         state.turnState = "working";
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = isRejectedOrInterruptedToolResult(entry);
+      } else if (extractUserPromptText(entry)) {
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = false;
       }
       continue;
     }
 
     if (entry.type === "assistant") {
+      state.lastEntryWasRejectedToolResult = false;
       const message = record(entry.raw.message);
       const recordedModel = string(message?.model);
       if (recordedModel) state.recordedModel = recordedModel;
@@ -629,6 +804,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
       }
 
       if (entry.raw.isApiErrorMessage === true || (typeof entry.raw.error === "string" && entry.raw.error.trim())) {
+        state.pendingToolIds.clear();
         state.turnState = "idle";
         state.lastTurnEnd = "error";
         state.lastTurnEndId = entry.id;
@@ -659,6 +835,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
       const subtype = string(entry.raw.subtype);
       if (subtype === "turn_duration") {
         state.pendingToolIds.clear();
+        state.lastEntryWasRejectedToolResult = false;
         state.turnState = "idle";
         state.lastTurnEnd = state.lastTurnEnd ?? "completed";
         state.lastTurnEndId = entry.id;
@@ -669,6 +846,8 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
             typeof entry.raw.maxRetries === "number" &&
             entry.raw.retryAttempt < entry.raw.maxRetries);
         if (!isTransientRetry) {
+          state.pendingToolIds.clear();
+          state.lastEntryWasRejectedToolResult = false;
           state.turnState = "idle";
           state.lastTurnEnd = "error";
           state.lastTurnEndId = entry.id;
@@ -680,10 +859,11 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
 
 export function claudeObservationFromState(
   state: ClaudeObservationState,
-  options: { fallbackModel?: string; totalCostUsd?: number } = {},
+  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
 ): ClaudeObservation {
   const model = state.recordedModel ?? options.fallbackModel;
-  const contextWindowMaxTokens = claudeContextWindowMax(model);
+  const contextWindowMaxTokens =
+    lookupModelContextWindow(model, options.modelContextWindows) ?? claudeContextWindowMax(model);
   const usage: ClaudeUsageSummary | undefined =
     state.sawAnyTokenUsage || options.totalCostUsd !== undefined
       ? {
@@ -717,7 +897,7 @@ export function claudeObservationFromState(
  */
 export function observeClaudeBranch(
   branch: readonly ClaudeEntry[],
-  options: { fallbackModel?: string; totalCostUsd?: number } = {},
+  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
 ): ClaudeObservation {
   const state = createClaudeObservationState();
   foldClaudeObservation(state, branch);

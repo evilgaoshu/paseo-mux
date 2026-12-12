@@ -7,7 +7,7 @@ import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { MuxHomePill, MuxModelPill, MuxReconnectPill } from "./client/home";
 import { handleNotificationOpen } from "./client/notifications";
-import { registerMuxActionsAndKeybindings } from "./client/shortcuts";
+import { registerMuxActionsAndKeybindings, runQuotaRefresh } from "./client/shortcuts";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
 import { registerCrossHostViewerRpc, registerCrossHostViewerSubscribe } from "./client/cross-host-viewer";
 import { registerOverviewSubscriber } from "./client/overview-subscription";
@@ -16,7 +16,7 @@ import { ActivityGroupRow } from "./client/activity-group-row";
 import { DecisionRow } from "./client/decision-row";
 import { ACTIVITY_GROUP_KIND, ACTIVITY_GROUP_VERSION, ActivityGroupDataSchema } from "./shared/activity-group";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
-import { muxOverviewSub, muxPaneSeenRpc, muxPaneViewingSub, muxQuotaRefreshRpc } from "./shared/rpc";
+import { muxOverviewSub, muxPaneSeenRpc, muxPaneViewingSub } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -58,7 +58,7 @@ export default function contribute(client: PluginClientContext) {
       argumentHint: "",
       context: "agent",
       onSubmit: async ({ rpc }) => {
-        await rpc(muxQuotaRefreshRpc, { adapterId: "agy" });
+        await runQuotaRefresh(rpc);
       },
     }));
   }

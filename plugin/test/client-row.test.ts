@@ -28,6 +28,75 @@ describe("accessibility label", () => {
     expect(two.times).not.toBe(one.times); // the visible countdown does tick
     expect(one.speech).toContain("less than a minute");
   });
+
+  it("matches visual state duration, last activity, and cache countdown without minute-boundary floor drift (#249)", () => {
+    // Timestamp at :50, `nowMs` at :55 (59s after the minute boundary, 5m 5s elapsed).
+    // Flooring `nowMs` to :00 before subtracting previously dropped up to 59.9s, yielding "4 minutes" vs visual "5m".
+    const baseMs = Date.parse("2026-11-12T12:00:50.000Z");
+    const now5m5s = Date.parse("2026-11-12T12:05:55.900Z");
+    const now1m5s = Date.parse("2026-11-12T12:01:55.000Z");
+
+    // 1. State duration (exact and lower-bound): visual and spoken agree across non-aligned timestamps.
+    const exactIdle = item({ status: "idle", stateChangedAt: new Date(baseMs).toISOString(), stateChangedExact: true });
+    const exact5m = rowTexts(exactIdle, "Worker", now5m5s, { compact: false, grouped: true, expanded: true });
+    expect(exact5m.times).toContain("idle 5m");
+    expect(exact5m.speech).toContain("idle for 5 minutes");
+    expect(exact5m.speech).not.toContain("4 minutes");
+
+    const exact1m = rowTexts(exactIdle, "Worker", now1m5s, { compact: false, grouped: true, expanded: true });
+    expect(exact1m.times).toContain("idle 1m");
+    expect(exact1m.speech).toContain("idle for 1 minute");
+    expect(exact1m.speech).not.toContain("less than a minute");
+
+    const boundIdle = item({ status: "idle", stateChangedAt: new Date(baseMs).toISOString(), stateChangedExact: false });
+    const bound5m = rowTexts(boundIdle, "Worker", now5m5s, { compact: false, grouped: true, expanded: true });
+    expect(bound5m.times).toContain("idle ≥ 5m");
+    expect(bound5m.speech).toContain("idle for at least 5 minutes");
+
+    const bound1m = rowTexts(boundIdle, "Worker", now1m5s, { compact: false, grouped: true, expanded: true });
+    expect(bound1m.times).toContain("idle ≥ 1m");
+    expect(bound1m.speech).toContain("idle for at least 1 minute");
+
+    // 2. Last activity duration: visual "active 5m ago" / "active 1m ago" matches spoken wording.
+    const activeRow = item({ status: "idle", lastActivityAt: new Date(baseMs).toISOString() });
+    const active5m = rowTexts(activeRow, "Worker", now5m5s, { compact: false, grouped: true });
+    expect(active5m.times).toBe("active 5m ago");
+    expect(active5m.speech).toContain("active 5 minutes ago");
+
+    const active1m = rowTexts(activeRow, "Worker", now1m5s, { compact: false, grouped: true });
+    expect(active1m.times).toBe("active 1m ago");
+    expect(active1m.speech).toContain("active 1 minute ago");
+
+    // 3. Prompt cache countdown: anchor at 12:00:50 with 300s TTL -> coldAt = 12:05:50.
+    // Flooring `nowMs` previously overestimated remaining time and even spoke future tense after cache went cold.
+    const cachedRow = item({
+      status: "idle",
+      cache: { provider: "anthropic" as const, anchorAt: new Date(baseMs).toISOString(), ttlSec: 300, ttlKnown: false },
+    });
+    const warm2m55sLeft = rowTexts(cachedRow, "Worker", Date.parse("2026-11-12T12:02:55.000Z"), { compact: false, grouped: true });
+    expect(warm2m55sLeft.times).toBe("cache cold in 2m (est.)");
+    expect(warm2m55sLeft.speech).toContain("cache estimated cold in 2 minutes");
+
+    const cooling55sLeft = rowTexts(cachedRow, "Worker", Date.parse("2026-11-12T12:04:55.000Z"), { compact: false, grouped: true });
+    expect(cooling55sLeft.times).toBe("cache cold in 55s ⚠\uFE0E (est.)");
+    expect(cooling55sLeft.speech).toContain("cache estimated cold in less than a minute");
+
+    const cold5sAgo = rowTexts(cachedRow, "Worker", Date.parse("2026-11-12T12:05:55.000Z"), { compact: false, grouped: true });
+    expect(cold5sAgo.times).toBe("cache cold just now (est.)");
+    expect(cold5sAgo.speech).toContain("cache estimated cold less than a minute ago");
+
+    const cold1m5sAgo = rowTexts(cachedRow, "Worker", Date.parse("2026-11-12T12:06:55.000Z"), { compact: false, grouped: true });
+    expect(cold1m5sAgo.times).toBe("cache cold 1m ago (est.)");
+    expect(cold1m5sAgo.speech).toContain("cache estimated cold 1 minute ago");
+
+    // 4. Minute-bucket stability: sweeping 60 consecutive seconds inside [5m00s, 5m59s] produces one constant speech string,
+    // transitioning only at the exact 6m00s duration boundary.
+    const baselineSpeech = rowTexts(exactIdle, "Worker", baseMs + 5 * 60_000, { compact: false, grouped: true }).speech;
+    for (let sec = 1; sec < 60; sec++) {
+      expect(rowTexts(exactIdle, "Worker", baseMs + 5 * 60_000 + sec * 1000, { compact: false, grouped: true }).speech).toBe(baselineSpeech);
+    }
+    expect(rowTexts(exactIdle, "Worker", baseMs + 6 * 60_000, { compact: false, grouped: true }).speech).toContain("idle for 6 minutes");
+  });
 });
 
 describe("hostile times in the details sheet", () => {
@@ -413,5 +482,21 @@ describe("finished-unseen wording", () => {
       blockingSubprocess: { command: "npm test", elapsedSec: 42 },
     });
     expect(rowTexts(degradedWorking, "Fix tests", NOW, { compact: false, grouped: true }).times).toBe("degraded (fallback)");
+  });
+});
+
+describe("detailLines Pane/Terminal deduplication (QA-25)", () => {
+  it("shows only one Pane line when paneId and terminalId are identical across herdr-core, Rex, and tmux", () => {
+    for (const id of ["hc:t1", "hc:homelab/t3", "rex:block:b1", "rex:box/block:b2", "tmux:%1"]) {
+      const lines = detailLines(item({ paneId: id, terminalId: id }, id), NOW);
+      expect(lines.filter((l) => l.label === "Pane")).toEqual([{ label: "Pane", value: id }]);
+      expect(lines.filter((l) => l.label === "Terminal")).toEqual([]);
+    }
+  });
+
+  it("keeps both Pane and Terminal lines when paneId and terminalId differ", () => {
+    const lines = detailLines(item({ paneId: "p1", terminalId: "t1" }, "t1"), NOW);
+    expect(lines.filter((l) => l.label === "Pane")).toEqual([{ label: "Pane", value: "p1" }]);
+    expect(lines.filter((l) => l.label === "Terminal")).toEqual([{ label: "Terminal", value: "t1" }]);
   });
 });
