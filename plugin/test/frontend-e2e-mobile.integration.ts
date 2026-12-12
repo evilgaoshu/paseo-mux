@@ -26,7 +26,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
-import { muxOverviewRpc, muxPaneCreateRpc, muxPaneSeenRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import { muxOverviewRpc, muxPaneCreateRpc, muxPaneSeenRpc, muxWorkspaceCreateRpc, type MuxOverview } from "../shared/rpc.js";
 import { UPSTREAM_BASELINES } from "../server/compat.js";
 import { loadRecordedTuiSequence, TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
 import {
@@ -277,6 +277,33 @@ async function readPageText(page: Page): Promise<string> {
 interface WsRpcCounter {
   readonly count: (rpcName: string) => number;
   readonly matching: (rpcName: string) => string[];
+  /** Newest overview snapshots pushed to this page (oldest first), reduced to each agent pane's status and unseen flag. */
+  readonly overviewPushes: () => readonly OverviewPushSummary[];
+}
+
+interface OverviewPushSummary {
+  readonly at: string;
+  readonly panes: readonly string[];
+}
+
+const MAX_OVERVIEW_PUSH_SUMMARIES = 12;
+
+function summarizeOverviewPanes(overview: Pick<MuxOverview, "workspaces">): string[] {
+  return overview.workspaces
+    .flatMap((w) => w.tabs.flatMap((t) => t.agents))
+    .filter((a) => !a.plain)
+    .map((a) => `${a.terminalId} ${a.kind} ${a.status}${a.finishedUnseen ? " UNSEEN" : ""}`);
+}
+
+/** Finds the overview snapshot inside a received `plugin.rpc.event` frame, wherever the host nests it. */
+function findPushedOverview(value: unknown, depth = 0): MuxOverview | null {
+  if (!value || typeof value !== "object" || depth > 6) return null;
+  if ("connection" in value && "workspaces" in value && Array.isArray(value.workspaces)) return value as MuxOverview;
+  for (const child of Object.values(value)) {
+    const found = findPushedOverview(child, depth + 1);
+    if (found) return found;
+  }
+  return null;
 }
 
 async function preparePage(
@@ -287,11 +314,23 @@ async function preparePage(
 ): Promise<{ page: Page; wsCounter: WsRpcCounter }> {
   const page = await context.newPage();
   const sentFrames: string[] = [];
+  const overviewPushes: OverviewPushSummary[] = [];
   browserLogs.attachPage(page, pageLabel);
   page.on("websocket", (ws) => {
     ws.on("framesent", (frame) => {
       if (typeof frame.payload === "string") {
         sentFrames.push(frame.payload);
+      }
+    });
+    ws.on("framereceived", (frame) => {
+      if (typeof frame.payload !== "string" || !frame.payload.includes("plugin.rpc.event")) return;
+      try {
+        const overview = findPushedOverview(JSON.parse(frame.payload));
+        if (!overview) return;
+        overviewPushes.push({ at: new Date().toISOString(), panes: summarizeOverviewPanes(overview) });
+        if (overviewPushes.length > MAX_OVERVIEW_PUSH_SUMMARIES) overviewPushes.shift();
+      } catch {
+        // Diagnostics only: an unparsable frame must never fail the test.
       }
     });
   });
@@ -316,6 +355,7 @@ async function preparePage(
     wsCounter: {
       count: (rpcName: string) => sentFrames.filter((payload) => payload.includes(rpcName)).length,
       matching: (rpcName: string) => sentFrames.filter((payload) => payload.includes(rpcName)),
+      overviewPushes: () => overviewPushes,
     },
   };
 }
@@ -1591,6 +1631,29 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         15_000,
       );
 
+      // Names the row that kept its dot and separates "never marked seen" (serverPanes), "push never arrived"
+      // (overviewPushes) and "arrived but not rendered" (dotRows still set after a clean push).
+      const failWithDotDiagnostics = async (error: unknown, page: Page, ws: WsRpcCounter, screenshot: string): Promise<never> => {
+        const pushes = [...ws.overviewPushes()];
+        const dotRows = await page
+          .evaluate<string[]>(
+            `[...document.querySelectorAll("[data-testid='mux-unseen-dot']")].map((el) => el.closest("[aria-label]")?.getAttribute("aria-label") || "(unlabelled row)")`,
+          )
+          .catch((e) => [`(unreadable: ${String(e)})`]);
+        await page.screenshot({ path: shot(screenshot) }).catch(() => {});
+        const overview = await call(muxOverviewRpc, {}).catch(() => null);
+        throw new Error(
+          `${(error as Error).message}\n` +
+            `failedAt=${new Date().toISOString()} fakeClaude=${fakeClaudePaneId} approval=${approvalPaneId} pi=${piPaneId}\n` +
+            `dotRows=${JSON.stringify(dotRows)}\n` +
+            `serverPanes=${JSON.stringify(overview ? summarizeOverviewPanes(overview) : null)}\n` +
+            `overviewPushes=${pushes.map((p) => `\n  ${p.at} ${JSON.stringify(p.panes)}`).join("") || "(none)"}\n` +
+            `overviewSubs=${JSON.stringify(ws.matching("mux.overview.subscribe"))}\n` +
+            `desktopViewingSubs=${JSON.stringify(desktopWs.matching("mux.pane.viewing"))}\n` +
+            `mobileViewingSubs=${JSON.stringify(mobileWs.matching("mux.pane.viewing"))}`,
+        );
+      };
+
       // --- Part B: Finished Unread Green Dot Bidirectional Sync (Mobile -> Desktop, then Desktop -> Mobile) ---
       // Put BOTH Desktop and Mobile on Mux Overview and start from a clean `seen` baseline (0 unseen dots).
       await call(muxPaneSeenRpc, { terminalId: fakeClaudePaneId });
@@ -1697,20 +1760,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         async () => ((await desktopPage.getByTestId("mux-unseen-dot").count()) === 0 ? true : undefined),
         25_000,
         100,
-      ).catch(async (error) => {
-        const overview = await call(muxOverviewRpc, {}).catch(() => null);
-        const fakeRow = overview?.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === fakeClaudePaneId);
-        const dotRows = await desktopPage.evaluate<string[]>(
-          `[...document.querySelectorAll("[data-testid='mux-unseen-dot']")].map((el) => (el.parentElement?.innerText || "").trim())`,
-        );
-        throw new Error(
-          `${(error as Error).message}\n` +
-            `serverFakeRow=${JSON.stringify({ status: fakeRow?.status, finishedUnseen: fakeRow?.finishedUnseen })}\n` +
-            `desktopDotRows=${JSON.stringify(dotRows)}\n` +
-            `desktopOverviewSubs=${JSON.stringify(desktopWs.matching("mux.overview.subscribe"))}\n` +
-            `mobileViewingSubs=${JSON.stringify(mobileWs.matching("mux.pane.viewing"))}`,
-        );
-      });
+      ).catch((error) => failWithDotDiagnostics(error, desktopPage, desktopWs, "21-dual-sync-desktop-dot-stuck.png"));
       const desktopClearElapsedMs = Date.now() - mobileOpenedAt;
       expect(
         desktopClearElapsedMs,
@@ -1768,7 +1818,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         async () => ((await mobilePage.getByTestId("mux-unseen-dot").count()) === 0 ? true : undefined),
         25_000,
         100,
-      );
+      ).catch((error) => failWithDotDiagnostics(error, mobilePage, mobileWs, "22-dual-sync-mobile-dot-stuck.png"));
       const mobileClearElapsedMs = Date.now() - desktopOpenedAt;
       expect(
         mobileClearElapsedMs,
