@@ -2,7 +2,7 @@ import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } f
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
-import { realpath as defaultRealpath, stat } from "node:fs/promises";
+import { access, constants, realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
 import { sleep as defaultSleep } from "./backend/async.js";
 import { BackendError } from "./backend/types.js";
@@ -39,7 +39,7 @@ export interface LaunchDeps {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Injected for tests; default random `paseo-<6 hex>`. */
   makeName?: () => string;
-  /** Injected for tests; default fs.stat on the path. Must reject for missing or non-directory paths. */
+  /** Injected for tests; default fs.stat + fs.access(X_OK) on the path. Must reject for missing, non-directory, or non-enterable paths. */
   checkDirectory?: (path: string) => Promise<void>;
   /** Injected for tests; default fs.promises.realpath. Used only when reported and requested paths differ as strings. */
   realpath?: (path: string) => Promise<string>;
@@ -99,6 +99,7 @@ const PANE_TAIL_LINES = 5;
 
 async function defaultCheckDirectory(path: string): Promise<void> {
   if (!(await stat(path)).isDirectory()) throw new Error(`${path} is not a directory`);
+  await access(path, constants.X_OK);
 }
 
 function normalizePath(path: string): string {
@@ -221,7 +222,7 @@ export async function launchAgent(
     try {
       await checkDirectory(cwd);
     } catch (error) {
-      throw new LaunchError(`Working directory does not exist or is not a directory: ${cwd} (${describe(error)})`, "invalid_cwd");
+      throw new LaunchError(`Working directory does not exist, is not a directory, or is not accessible: ${cwd} (${describe(error)})`, "invalid_cwd");
     }
     if (signal.aborted) throw abortedError();
 
