@@ -221,6 +221,7 @@ node plugin/scripts/uninstall-hooks.mjs
 | **[USAGE.md](docs/USAGE.md)** | Mux screen walkthrough, chatting, terminals, remote hosts (`herdr-core` & `Rex`), read-only freeze reasons, settings, and `agent.metadata.mux` contract |
 | **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Fixes for specific notices, connection issues, and companion setup |
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Contributor map, module seams, turn lifecycle, and delivery failure codes |
+| **[AGENTS.md](AGENTS.md)** | Commands, hard constraints, and safety invariants for coding agents working on this repo |
 | **[Issues](https://github.com/evilgaoshu/paseo-mux/issues)** | Report bugs — include output from `paseo plugin logs paseo-mux` |
 
 ---

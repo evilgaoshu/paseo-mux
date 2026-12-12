@@ -221,6 +221,7 @@ node plugin/scripts/uninstall-hooks.mjs
 | **[USAGE.md](docs/USAGE.md)** | Mux 界面详解、Chat 与 Terminal 使用、远程主机（`herdr-core` 与 `Rex`）、只读冻结原因、设置项及 `agent.metadata.mux` 编排契约 |
 | **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | 常见提示排查、连接故障处理与 Pi Companion 配置 |
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 贡献者地图、模块边界、回合生命周期与投递错误码 |
+| **[AGENTS.md](AGENTS.md)** | 供编码 Agent 阅读的开发命令、硬性约束与安全不变量 |
 | **[Issues](https://github.com/evilgaoshu/paseo-mux/issues)** | 反馈问题时请附上 `paseo plugin logs paseo-mux` 日志 |
 
 ---
